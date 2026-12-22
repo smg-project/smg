@@ -354,6 +354,34 @@ class ShardTableTests(unittest.TestCase):
             for need in target.get("required-features", []):
                 self.assertIn(need, on, f"the kv shard would skip tests/{target['name']}.rs")
 
+    def _assert_engine_shard_enables_test_target_features(self, manifest_rel: str) -> None:
+        manifest = tomllib.loads((REPO / manifest_rel).read_text())
+        package = manifest["package"]["name"]
+        commands = script("commands", "engine").splitlines()
+        line = next(text for text in commands if f"-p {package} " in text and "--features" in text)
+        match = re.search(r"--features (\S+)", line)
+        self.assertIsNotNone(match, f"the engine shard command for {package} lacks --features")
+        todo = ["default"] + [
+            feature.split("/", 1)[1]
+            for feature in match.group(1).split(",")
+            if feature.startswith(f"{package}/")
+        ]
+        on = feature_closure(manifest, todo)
+        required = [
+            (target["name"], need)
+            for target in manifest.get("test", [])
+            for need in target.get("required-features", [])
+        ]
+        self.assertTrue(required, f"{manifest_rel} has no [[test]] target with required-features")
+        for target_name, need in required:
+            self.assertIn(need, on, f"the engine shard would skip tests/{target_name}.rs")
+
+    def test_the_engine_shard_turns_on_every_feature_a_grpc_client_test_target_requires(self):
+        self._assert_engine_shard_enables_test_target_features("crates/grpc_client/Cargo.toml")
+
+    def test_the_engine_shard_turns_on_every_feature_an_engine_servicer_test_target_requires(self):
+        self._assert_engine_shard_enables_test_target_features("crates/engine_servicer/Cargo.toml")
+
     def test_the_kv_shard_builds_the_example_controller_outside_the_workspace(self):
         # The example controller is also built where a user stands: its own
         # script writes it outside the workspace with the crate named by
@@ -819,6 +847,13 @@ class LintModeTests(unittest.TestCase):
             matched,
             "lint default-build does not clippy smg-grand-central with --all-targets under the "
             f"gateway's feature set ({sorted(gw_closure)}); calls: {calls}",
+        )
+
+    def test_default_build_lints_engine_servicer_without_test_util(self):
+        calls = self._run_lint_default_build()
+        self.assertIn(
+            "clippy -p engine-servicer --all-targets -- -D warnings",
+            calls,
         )
 
 

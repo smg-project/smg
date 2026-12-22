@@ -144,9 +144,9 @@ commands_of() {
             # The Gateway API crate without its Kubernetes controller: the pure compiler and matcher.
             echo "-p smg-gateway-api --no-default-features" ;;
         engine)
-            # `engine-port` is on for the cases of the client crate's engine port: no package of the shard
-            # asks for it, so nothing else would turn it on.
-            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port" ;;
+            # `engine-port` and both `test-util` features are on for engine-port, `in_memory_transport`,
+            # and `in_process_servicer`: no package of the shard asks for them, so nothing else would turn them on.
+            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util" ;;
         kv)
             # The example controller rides the Grand Central crate's invocation: it asks for the crate's
             # `controller` feature, which this line turns on already, so nothing is built twice.
@@ -247,6 +247,9 @@ lint() {
             for features in $(discovery_feature_sets) test-util; do
                 (set -x; cargo clippy -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
             done
+            # The `engine` shard and the all-features leg build engine-servicer's tests with
+            # `test-util` on; this is where they build and lint without it.
+            (set -x; cargo clippy -p engine-servicer --all-targets -- -D warnings)
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
             (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)

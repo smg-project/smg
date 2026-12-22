@@ -553,28 +553,105 @@ fn push_user_or_system_message<
     rest.deserialize_map(UserSystemVisitor { is_user, out, fit })
 }
 
+#[cold]
+#[inline(never)]
+fn dup_message_field<E: de::Error>(name: &'static str) -> E {
+    de::Error::duplicate_field(name)
+}
+
+#[cold]
+#[inline(never)]
+fn missing_message_field<E: de::Error>(name: &'static str) -> E {
+    de::Error::missing_field(name)
+}
+
+enum AssistantField {
+    Content,
+    ToolCalls,
+    Refusal,
+    Name,
+    Audio,
+    FunctionCall,
+    ReasoningContent,
+    Reasoning,
+    Tools,
+    Other,
+}
+
+struct AssistantKeySeed<A>(std::marker::PhantomData<fn() -> A>);
+
+impl<'de, A> de::DeserializeSeed<'de> for AssistantKeySeed<A> {
+    type Value = AssistantField;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, A> de::Visitor<'de> for AssistantKeySeed<A> {
+    type Value = AssistantField;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match value {
+            "content" => AssistantField::Content,
+            "tool_calls" => AssistantField::ToolCalls,
+            "refusal" => AssistantField::Refusal,
+            "name" => AssistantField::Name,
+            "audio" => AssistantField::Audio,
+            "function_call" => AssistantField::FunctionCall,
+            "reasoning_content" => AssistantField::ReasoningContent,
+            "reasoning" => AssistantField::Reasoning,
+            "tools" => AssistantField::Tools,
+            _ => AssistantField::Other,
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_rare_assistant_field<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    field: AssistantField,
+    seen: u16,
+    audio: &mut Option<ChatAssistantAudio>,
+    function_call: &mut Option<Box<FunctionCallResponse>>,
+    tools: &mut Option<Box<Value>>,
+) -> Result<u16, A::Error> {
+    let (bit, label) = match field {
+        AssistantField::Audio => (1 << 4, "audio"),
+        AssistantField::FunctionCall => (1 << 5, "function_call"),
+        AssistantField::Tools => (1 << 8, "tools"),
+        _ => {
+            skip_unknown_message_field(map)?;
+            return Ok(seen);
+        }
+    };
+    if seen & bit != 0 {
+        return Err(dup_message_field(label));
+    }
+    match field {
+        AssistantField::Audio => crate::embedding::write_fresh_field(audio, map.next_value()?),
+        AssistantField::FunctionCall => {
+            crate::embedding::write_fresh_field(function_call, map.next_value()?);
+        }
+        AssistantField::Tools => crate::embedding::write_fresh_field(tools, map.next_value()?),
+        _ => {}
+    }
+    Ok(seen | bit)
+}
+
 #[inline(never)]
 fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMessage>>(
     rest: D,
     out: &mut S,
     fit: bool,
 ) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    #[serde(field_identifier, rename_all = "snake_case")]
-    enum Field {
-        Content,
-        Refusal,
-        Name,
-        Audio,
-        ToolCalls,
-        FunctionCall,
-        ReasoningContent,
-        Reasoning,
-        Tools,
-        #[serde(other)]
-        Other,
-    }
-
     struct FittedToolCalls(Option<Vec<ToolCall>>);
 
     impl<'de> Deserialize<'de> for FittedToolCalls {
@@ -596,95 +673,88 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
             formatter.write_str("an assistant chat message")
         }
 
+        #[inline(always)]
         fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut content: Option<Option<MessageContent>> = None;
-            let mut refusal: Option<Option<String>> = None;
-            let mut name: Option<Option<String>> = None;
-            let mut audio: Option<Option<ChatAssistantAudio>> = None;
-            let mut tool_calls: Option<FittedToolCalls> = None;
-            let mut function_call: Option<Option<Box<FunctionCallResponse>>> = None;
-            let mut reasoning_content: Option<Option<String>> = None;
-            let mut reasoning: Option<Option<String>> = None;
-            let mut tools: Option<Option<Box<Value>>> = None;
+            let mut seen: u16 = 0;
+            let mut content: Option<MessageContent> = None;
+            let mut tool_calls: Option<Vec<ToolCall>> = None;
+            let mut refusal: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut audio: Option<ChatAssistantAudio> = None;
+            let mut function_call: Option<Box<FunctionCallResponse>> = None;
+            let mut reasoning_content: Option<String> = None;
+            let mut reasoning: Option<String> = None;
+            let mut tools: Option<Box<Value>> = None;
 
-            while let Some(key) = map.next_key()? {
+            while let Some(key) =
+                map.next_key_seed(AssistantKeySeed::<A>(std::marker::PhantomData))?
+            {
                 match key {
-                    Field::Content => {
-                        if content.is_some() {
-                            return Err(de::Error::duplicate_field("content"));
+                    AssistantField::Content => {
+                        if seen & 1 != 0 {
+                            return Err(dup_message_field("content"));
                         }
-                        content = Some(map.next_value()?);
+                        seen |= 1;
+                        crate::embedding::write_fresh_field(&mut content, map.next_value()?);
                     }
-                    Field::Refusal => {
-                        if refusal.is_some() {
-                            return Err(de::Error::duplicate_field("refusal"));
+                    AssistantField::ToolCalls => {
+                        if seen & 2 != 0 {
+                            return Err(dup_message_field("tool_calls"));
                         }
-                        refusal = Some(map.next_value()?);
+                        seen |= 2;
+                        crate::embedding::write_fresh_field(
+                            &mut tool_calls,
+                            map.next_value::<FittedToolCalls>()?.0,
+                        );
                     }
-                    Field::Name => {
-                        if name.is_some() {
-                            return Err(de::Error::duplicate_field("name"));
+                    AssistantField::Refusal
+                    | AssistantField::Name
+                    | AssistantField::ReasoningContent
+                    | AssistantField::Reasoning => {
+                        let (bit, label, slot) = match key {
+                            AssistantField::Refusal => (1 << 2, "refusal", &mut refusal),
+                            AssistantField::Name => (1 << 3, "name", &mut name),
+                            AssistantField::ReasoningContent => {
+                                (1 << 6, "reasoning_content", &mut reasoning_content)
+                            }
+                            _ => (1 << 7, "reasoning", &mut reasoning),
+                        };
+                        if seen & bit != 0 {
+                            return Err(dup_message_field(label));
                         }
-                        name = Some(map.next_value()?);
+                        seen |= bit;
+                        crate::embedding::write_fresh_field(slot, map.next_value()?);
                     }
-                    Field::Audio => {
-                        if audio.is_some() {
-                            return Err(de::Error::duplicate_field("audio"));
-                        }
-                        audio = Some(map.next_value()?);
-                    }
-                    Field::ToolCalls => {
-                        if tool_calls.is_some() {
-                            return Err(de::Error::duplicate_field("tool_calls"));
-                        }
-                        tool_calls = Some(map.next_value()?);
-                    }
-                    Field::FunctionCall => {
-                        if function_call.is_some() {
-                            return Err(de::Error::duplicate_field("function_call"));
-                        }
-                        function_call = Some(map.next_value()?);
-                    }
-                    Field::ReasoningContent => {
-                        if reasoning_content.is_some() {
-                            return Err(de::Error::duplicate_field("reasoning_content"));
-                        }
-                        reasoning_content = Some(map.next_value()?);
-                    }
-                    Field::Reasoning => {
-                        if reasoning.is_some() {
-                            return Err(de::Error::duplicate_field("reasoning"));
-                        }
-                        reasoning = Some(map.next_value()?);
-                    }
-                    Field::Tools => {
-                        if tools.is_some() {
-                            return Err(de::Error::duplicate_field("tools"));
-                        }
-                        tools = Some(map.next_value()?);
-                    }
-                    Field::Other => {
-                        map.next_value::<de::IgnoredAny>()?;
+                    other => {
+                        seen = read_rare_assistant_field(
+                            &mut map,
+                            other,
+                            seen,
+                            &mut audio,
+                            &mut function_call,
+                            &mut tools,
+                        )?;
                     }
                 }
             }
 
-            let reasoning =
-                AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())?;
+            let reasoning = if seen & ((1 << 6) | (1 << 7)) != 0 {
+                AssistantReasoning::from_pair(reasoning_content, reasoning)?
+            } else {
+                AssistantReasoning { text: None }
+            };
             let out = self.out.ensure_vec(self.fit);
             crate::kind_read::Sink::push(
                 out,
                 ChatMessage::Assistant {
-                    content: content.flatten(),
-                    refusal: refusal.flatten(),
-                    name: name.flatten(),
-                    audio: audio.flatten(),
-                    tool_calls: tool_calls.and_then(|v| v.0),
-                    function_call: function_call.flatten(),
+                    content,
+                    refusal,
+                    name,
+                    audio,
+                    tool_calls,
+                    function_call,
                     reasoning,
-                    ext: KimiAssistantExt {
-                        tools: tools.flatten(),
-                    },
+                    ext: KimiAssistantExt { tools },
                 },
                 false,
             );
@@ -695,28 +765,123 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
     rest.deserialize_map(AssistantVisitor { out, fit })
 }
 
+enum ToolField {
+    Content,
+    ToolCallId,
+    Other,
+}
+
+struct ToolKeySeed<A>(std::marker::PhantomData<fn() -> A>);
+
+impl<'de, A> de::DeserializeSeed<'de> for ToolKeySeed<A> {
+    type Value = ToolField;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, A> de::Visitor<'de> for ToolKeySeed<A> {
+    type Value = ToolField;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match value {
+            "content" => ToolField::Content,
+            "tool_call_id" => ToolField::ToolCallId,
+            _ => ToolField::Other,
+        })
+    }
+}
+
 #[inline(never)]
 fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMessage>>(
     rest: D,
     out: &mut S,
     fit: bool,
 ) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    struct ToolFields {
-        content: MessageContent,
-        tool_call_id: String,
+    struct ToolVisitor<'a, S> {
+        out: &'a mut S,
+        fit: bool,
     }
-    let fields = ToolFields::deserialize(rest)?;
-    let out = out.ensure_vec(fit);
-    crate::kind_read::Sink::push(
-        out,
-        ChatMessage::Tool {
-            content: fields.content,
-            tool_call_id: fields.tool_call_id,
-        },
-        false,
-    );
-    Ok(())
+
+    impl<'de, S: crate::kind_read::Sink<ChatMessage>> de::Visitor<'de> for ToolVisitor<'_, S> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a tool chat message")
+        }
+
+        #[inline(always)]
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut content: Option<MessageContent> = None;
+            let mut tool_call_id: Option<String> = None;
+
+            while let Some(key) = map.next_key_seed(ToolKeySeed::<A>(std::marker::PhantomData))? {
+                match key {
+                    ToolField::Content => {
+                        if content.is_some() {
+                            return Err(dup_message_field("content"));
+                        }
+                        crate::embedding::write_fresh_field(&mut content, Some(map.next_value()?));
+                    }
+                    ToolField::ToolCallId => {
+                        if tool_call_id.is_some() {
+                            return Err(dup_message_field("tool_call_id"));
+                        }
+                        crate::embedding::write_fresh_field(
+                            &mut tool_call_id,
+                            Some(map.next_value()?),
+                        );
+                    }
+                    ToolField::Other => skip_unknown_message_field(&mut map)?,
+                }
+            }
+
+            let content = content.ok_or_else(|| missing_message_field("content"))?;
+            let tool_call_id = tool_call_id.ok_or_else(|| missing_message_field("tool_call_id"))?;
+            let out = self.out.ensure_vec(self.fit);
+            crate::kind_read::Sink::push(
+                out,
+                ChatMessage::Tool {
+                    content,
+                    tool_call_id,
+                },
+                false,
+            );
+            Ok(())
+        }
+        #[cold]
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let content = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+            let tool_call_id = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+            let out = self.out.ensure_vec(self.fit);
+            crate::kind_read::Sink::push(
+                out,
+                ChatMessage::Tool {
+                    content,
+                    tool_call_id,
+                },
+                false,
+            );
+            Ok(())
+        }
+    }
+
+    rest.deserialize_struct(
+        "Tool",
+        &["content", "tool_call_id"],
+        ToolVisitor { out, fit },
+    )
 }
 
 #[cold]
@@ -1305,6 +1470,19 @@ impl<'de> de::DeserializeSeed<'de> for ChatMessageListSeed {
     }
 }
 
+#[cfg(feature = "axum")]
+struct ChatPollMessageListSeed;
+
+#[cfg(feature = "axum")]
+impl<'de> de::DeserializeSeed<'de> for ChatPollMessageListSeed {
+    type Value = Vec<ChatMessage>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        crate::kind_read::list(deserializer)
+    }
+}
+
 struct NullAsFalseSeed;
 
 impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
@@ -1413,6 +1591,14 @@ macro_rules! chat_request_optional_fields {
                     _ => None,
                 }
             }
+
+            #[inline]
+            fn from_optional_str(key: &str) -> Option<Self> {
+                match key {
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
         }
 
         const _: () = assert!(ChatRequestField::COUNT <= u64::BITS as usize);
@@ -1458,7 +1644,7 @@ macro_rules! chat_request_optional_fields {
                 }
                 loop {
                     let Some(next) =
-                        map.next_key_seed(ChatRequestKeySeed::<false>(&mut unknown_key))?
+                        map.next_key_seed(ChatRequestKeySeed::<false, 0>(&mut unknown_key))?
                     else {
                         return Ok(seen);
                     };
@@ -1562,7 +1748,7 @@ fn lookup_optional_or_unknown_chat_key(
     slot: &mut Option<String>,
     key: &str,
 ) -> Option<ChatRequestField> {
-    if let Some(field) = ChatRequestField::from_str(key) {
+    if let Some(field) = ChatRequestField::from_optional_str(key) {
         return Some(field);
     }
     store_unknown_chat_key(slot, key);
@@ -1582,9 +1768,11 @@ fn lookup_optional_or_store_owned_chat_key(
     None
 }
 
-struct ChatRequestKeySeed<'a, const FAST: bool>(&'a mut Option<String>);
+struct ChatRequestKeySeed<'a, const FAST: bool, const TAG: u8 = 0>(&'a mut Option<String>);
 
-impl<'de, const FAST: bool> de::DeserializeSeed<'de> for ChatRequestKeySeed<'_, FAST> {
+impl<'de, const FAST: bool, const TAG: u8> de::DeserializeSeed<'de>
+    for ChatRequestKeySeed<'_, FAST, TAG>
+{
     type Value = Option<ChatRequestField>;
 
     #[inline(always)]
@@ -1593,7 +1781,7 @@ impl<'de, const FAST: bool> de::DeserializeSeed<'de> for ChatRequestKeySeed<'_, 
     }
 }
 
-impl<'de, const FAST: bool> de::Visitor<'de> for ChatRequestKeySeed<'_, FAST> {
+impl<'de, const FAST: bool, const TAG: u8> de::Visitor<'de> for ChatRequestKeySeed<'_, FAST, TAG> {
     type Value = Option<ChatRequestField>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -1670,18 +1858,19 @@ fn missing_required_chat_field<E: de::Error>(seen: u64) -> E {
     }
 }
 
-/// Every slot must stay heap-free: `write_fresh_field` forgets the default it replaces.
 #[expect(
     deprecated,
     reason = "initializing deprecated wire fields of ChatCompletionRequest with wire defaults"
 )]
 #[inline(always)]
-fn wire_default_chat_request() -> ChatCompletionRequest {
-    // Built before the literal so LLVM does not stage `None` temps across `RandomState::new()`.
-    let other = Map::new();
+fn wire_default_chat_request_with(
+    messages: Vec<ChatMessage>,
+    model: String,
+    other: Map<String, Value>,
+) -> ChatCompletionRequest {
     ChatCompletionRequest {
-        messages: Vec::new(),
-        model: String::new(),
+        messages,
+        model,
         frequency_penalty: None,
         function_call: None,
         functions: None,
@@ -1736,6 +1925,14 @@ fn wire_default_chat_request() -> ChatCompletionRequest {
     }
 }
 
+/// Every slot must stay heap-free: `write_fresh_field` forgets the default it replaces.
+#[inline(always)]
+fn wire_default_chat_request() -> ChatCompletionRequest {
+    // Built before the literal so LLVM does not stage `None` temps across `RandomState::new()`.
+    let other = Map::new();
+    wire_default_chat_request_with(Vec::new(), String::new(), other)
+}
+
 struct ChatCompletionRequestVisitor<'a>(&'a mut ChatCompletionRequest);
 
 impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
@@ -1753,7 +1950,9 @@ impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
         let req = self.0;
         let mut seen: u64 = 0;
         let mut unknown_key: Option<String> = None;
-        while let Some(field) = map.next_key_seed(ChatRequestKeySeed::<true>(&mut unknown_key))? {
+        while let Some(field) =
+            map.next_key_seed(ChatRequestKeySeed::<true, 0>(&mut unknown_key))?
+        {
             match field {
                 Some(known) => {
                     let bit = known.bit();
@@ -1792,12 +1991,6 @@ impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
 }
 
 impl ChatCompletionRequest {
-    #[cfg(feature = "axum")]
-    #[inline(always)]
-    pub(crate) fn wire_default() -> Self {
-        wire_default_chat_request()
-    }
-
     #[inline(always)]
     pub(crate) fn deserialize_into<'de, D: Deserializer<'de>>(
         &mut self,
@@ -1805,6 +1998,224 @@ impl ChatCompletionRequest {
     ) -> Result<(), D::Error> {
         deserializer.deserialize_map(ChatCompletionRequestVisitor(self))
     }
+}
+
+#[cfg(feature = "axum")]
+type ChatPoll = std::task::Poll<
+    Result<crate::validated::ValidatedJson<ChatCompletionRequest>, axum::response::Response>,
+>;
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn finish_chat_after_unknown<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    req: &mut ChatCompletionRequest,
+    unknown_key: &mut Option<String>,
+    seen: u64,
+) -> Result<u64, A::Error> {
+    insert_unknown_chat_field(&mut req.other, unknown_key, map)?;
+    while let Some(next) = map.next_key_seed(ChatRequestKeySeed::<false, 1>(unknown_key))? {
+        let Some(known) = next else {
+            insert_unknown_chat_field(&mut req.other, unknown_key, map)?;
+            continue;
+        };
+        if seen & known.bit() != 0 {
+            return Err(de::Error::duplicate_field(known.name()));
+        }
+        return finish_chat_request_with_optional_fields(known, map, req, seen | known.bit());
+    }
+    Ok(seen)
+}
+
+#[cfg(feature = "axum")]
+enum ChatColdFirst {
+    Known(ChatRequestField),
+    Unknown,
+}
+
+#[cfg(feature = "axum")]
+struct ChatPollSlot {
+    messages: Vec<ChatMessage>,
+    model: String,
+    cold: ChatPoll,
+}
+
+#[cfg(feature = "axum")]
+struct ChatPollVisitor<'a>(&'a mut ChatPollSlot);
+
+#[cfg(feature = "axum")]
+impl<'de> de::Visitor<'de> for ChatPollVisitor<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct ChatCompletionRequest")
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        const MESSAGES_BIT: u64 = ChatRequestField::Messages.bit();
+        const MODEL_BIT: u64 = ChatRequestField::Model.bit();
+        const REQUIRED_MASK: u64 = MESSAGES_BIT | MODEL_BIT;
+
+        let slot = self.0;
+        let mut seen: u64 = 0;
+        let mut unknown_key: Option<String> = None;
+        let mut cold_first: Option<ChatColdFirst> = None;
+        while let Some(field) =
+            map.next_key_seed(ChatRequestKeySeed::<true, 1>(&mut unknown_key))?
+        {
+            match field {
+                Some(ChatRequestField::Messages) => {
+                    if seen & MESSAGES_BIT != 0 {
+                        return Err(de::Error::duplicate_field("messages"));
+                    }
+                    seen |= MESSAGES_BIT;
+                    write_fresh_field(
+                        &mut slot.messages,
+                        map.next_value_seed(ChatPollMessageListSeed)?,
+                    );
+                }
+                Some(ChatRequestField::Model) => {
+                    if seen & MODEL_BIT != 0 {
+                        return Err(de::Error::duplicate_field("model"));
+                    }
+                    seen |= MODEL_BIT;
+                    write_fresh_field(&mut slot.model, map.next_value()?);
+                }
+                Some(optional) => {
+                    cold_first = Some(ChatColdFirst::Known(optional));
+                    break;
+                }
+                None => {
+                    cold_first = Some(ChatColdFirst::Unknown);
+                    break;
+                }
+            }
+        }
+        if let Some(first) = cold_first {
+            let messages = std::mem::take(&mut slot.messages);
+            let model = std::mem::take(&mut slot.model);
+            let other = Map::new();
+            slot.cold = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+                wire_default_chat_request_with(messages, model, other),
+            )));
+            if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut slot.cold
+            {
+                seen = match first {
+                    ChatColdFirst::Known(optional) => finish_chat_request_with_optional_fields(
+                        optional,
+                        &mut map,
+                        req,
+                        seen | optional.bit(),
+                    )?,
+                    ChatColdFirst::Unknown => {
+                        finish_chat_after_unknown(&mut map, req, &mut unknown_key, seen)?
+                    }
+                };
+            }
+            if seen & REQUIRED_MASK != REQUIRED_MASK {
+                return Err(missing_required_chat_field(seen));
+            }
+            return Ok(false);
+        }
+        if seen != REQUIRED_MASK {
+            return Err(missing_required_chat_field(seen));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn finish_chat_with_provider(
+    messages: Vec<ChatMessage>,
+    model: String,
+    provider: ProviderProfile,
+) -> ChatPoll {
+    let other = Map::new();
+    let mut req = wire_default_chat_request_with(messages, model, other);
+    match req.normalize_and_validate_with(provider) {
+        Ok(()) => std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))),
+        Err(err) => std::task::Poll::Ready(Err(crate::validated::validation_rejection(&err))),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
+    let bytes = bytes.into();
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: std::task::Poll::Pending,
+        };
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
+        let parsed = de.deserialize_map(ChatPollVisitor(&mut slot));
+        drop(guard);
+        if let Ok(is_hot) = parsed {
+            if de.end().is_ok() {
+                drop(de);
+                drop(bytes);
+                if !is_hot {
+                    if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) =
+                        &mut slot.cold
+                    {
+                        if let Err(err) = crate::validated::check(req) {
+                            slot.cold = std::task::Poll::Ready(Err(err));
+                        }
+                    }
+                    return slot.cold;
+                }
+                let ChatPollSlot {
+                    mut messages,
+                    model,
+                    ..
+                } = slot;
+                let provider = ProviderProfile::for_model(&model);
+                let fast_ok = match provider {
+                    ProviderProfile::Generic => {
+                        let has_root = crate::profile::normalize_generic_chat_and_check_root_parts(
+                            &model,
+                            &mut messages,
+                        );
+                        !has_root && !messages.is_empty()
+                    }
+                    ProviderProfile::OpenAi => {
+                        crate::profile::strip_foreign_chat_extensions_parts(
+                            &model,
+                            &mut messages,
+                            ProviderProfile::OpenAi,
+                        );
+                        !messages.is_empty()
+                            && !messages.iter().any(|m| {
+                                matches!(
+                                    m,
+                                    ChatMessage::Root { .. }
+                                        | ChatMessage::Tool { .. }
+                                        | ChatMessage::Assistant {
+                                            tool_calls: Some(_),
+                                            ..
+                                        }
+                                )
+                            })
+                    }
+                    _ => false,
+                };
+                if !fast_ok {
+                    return finish_chat_with_provider(messages, model, provider);
+                }
+                let other = Map::new();
+                return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+                    wire_default_chat_request_with(messages, model, other),
+                )));
+            }
+        }
+    }
+    crate::validated::poll_stock_ready(bytes)
 }
 
 /// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
@@ -2783,6 +3194,16 @@ impl ChatCompletionRequest {
     #[inline]
     pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
         let provider = ProviderProfile::for_model(&self.model);
+        self.normalize_and_validate_with(provider)
+    }
+
+    // Keep in sync with `typed_poll_chat`, which mirrors this method's two-field Generic/OpenAi subset.
+    #[cfg(feature = "axum")]
+    #[inline]
+    fn normalize_and_validate_with(
+        &mut self,
+        provider: ProviderProfile,
+    ) -> Result<(), ValidationErrors> {
         #[expect(
             deprecated,
             reason = "checking deprecated functions and function_call fields"
@@ -5241,6 +5662,189 @@ mod content_tests {
             let request: ChatCompletionRequest =
                 serde_json::from_str(&body).expect("the body reads");
             assert_eq!(request.messages.len(), 12);
+        }
+    }
+
+    #[test]
+    fn assistant_and_tool_message_direct_push_matches_derived_and_value_parity() {
+        let wrap = |msg: &str| format!(r#"{{"model":"m","messages":[{msg}]}}"#);
+
+        let accepted: &[&str] = &[
+            r#"{"role":"assistant"}"#,
+            r#"{"role":"assistant","content":null}"#,
+            r#"{"role":"assistant","content":"Hello!"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"part text"}]}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":null}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":[]}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"f2","arguments":"{}"}},{"id":"c3","type":"function","function":{"name":"f3","arguments":"{}"}}]}"#,
+            r#"{"role":"assistant","content":"ok","refusal":"nope","name":"bot","audio":{"id":"a1"},"function_call":{"name":"fn1","arguments":"{}"},"reasoning_content":"step 1","reasoning":null,"tools":[{"type":"function"}]}"#,
+            r#"{"role":"assistant","content":null,"refusal":null,"name":null,"audio":null,"function_call":null,"reasoning_content":null,"reasoning":"think 2","tools":null}"#,
+            r#"{"role":"assistant","content":"ok","tools":{"$serde_json::private::RawValue":"[1,2,3]"}}"#,
+            r#"{"role":"assistant","content":"ok","tools":{"$serde_json::private::Number":"42"}}"#,
+            r#"{"role":"assistant","content":"ok","unknown_a":1,"unknown_b":{"nested":[true,null]}}"#,
+            r#"{"role":"assistant","extra":{"k":1,"k":2}}"#,
+            r#"{"content":"late","name":"bot","role":"assistant","reasoning":"r"}"#,
+            r#"{"a":1,"b":2,"c":3,"d":4,"content":"spilled","role":"assistant"}"#,
+            r#"{"role":"tool","tool_call_id":"c1","content":"{\"temp_c\":18,\"condition\":\"sunny\"}"}"#,
+            r#"{"role":"tool","content":"plain","tool_call_id":"c2"}"#,
+            r#"{"role":"tool","tool_call_id":"c3","content":[{"type":"text","text":"part tool"}]}"#,
+            r#"{"role":"tool","tool_call_id":"c4","content":"ok","extra":{"k":1,"k":2}}"#,
+            r#"{"tool_call_id":"c5","content":"late tool","role":"tool"}"#,
+            r#"{"x":1,"y":2,"z":3,"w":4,"tool_call_id":"c6","content":"spilled tool","role":"tool"}"#,
+            r#"["tool","ok","c1"]"#,
+        ];
+
+        for &msg in accepted {
+            let direct = {
+                #[cfg(feature = "axum")]
+                let _guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
+                serde_json::from_str::<ChatCompletionRequest>(&wrap(msg))
+            }
+            .unwrap_or_else(|e| panic!("direct failed {msg}: {e}"));
+            let derived_req: ChatCompletionRequest = serde_json::from_str(&wrap(msg))
+                .unwrap_or_else(|e| panic!("derived req failed {msg}: {e}"));
+            let derived: ChatMessage =
+                serde_json::from_str(msg).unwrap_or_else(|e| panic!("derived failed {msg}: {e}"));
+            let val: serde_json::Value = serde_json::from_str(msg).expect("valid json");
+            let from_val: ChatMessage = serde_json::from_value(val)
+                .unwrap_or_else(|e| panic!("from_value failed {msg}: {e}"));
+            assert_eq!(
+                format!("{:?}", direct.messages[0]),
+                format!("{:?}", derived_req.messages[0]),
+                "direct vs derived_req on {msg}"
+            );
+            assert_eq!(
+                format!("{:?}", direct.messages[0]),
+                format!("{derived:?}"),
+                "direct vs derived on {msg}"
+            );
+            assert_eq!(
+                format!("{:?}", direct.messages[0]),
+                format!("{from_val:?}"),
+                "direct vs value on {msg}"
+            );
+            assert_eq!(
+                serde_json::to_string(&direct.messages[0]).expect("ser direct"),
+                serde_json::to_string(&derived).expect("ser derived"),
+                "wire mismatch on {msg}"
+            );
+            if let ChatMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } = &direct.messages[0]
+            {
+                assert_eq!(
+                    calls.capacity(),
+                    calls.len(),
+                    "tool_calls not fitted on {msg}"
+                );
+            }
+        }
+
+        let refused: &[(&str, &str)] = &[
+            (
+                r#"{"role":"assistant","role":"assistant"}"#,
+                "duplicate field `role`",
+            ),
+            (
+                r#"{"role":"assistant","content":null,"content":null}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"role":"assistant","content":null,"content":"x"}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"role":"assistant","tool_calls":null,"tool_calls":null}"#,
+                "duplicate field `tool_calls`",
+            ),
+            (
+                r#"{"role":"assistant","refusal":null,"refusal":"a"}"#,
+                "duplicate field `refusal`",
+            ),
+            (
+                r#"{"role":"assistant","name":null,"name":"b"}"#,
+                "duplicate field `name`",
+            ),
+            (
+                r#"{"role":"assistant","audio":null,"audio":{"id":"a"}}"#,
+                "duplicate field `audio`",
+            ),
+            (
+                r#"{"role":"assistant","function_call":null,"function_call":null}"#,
+                "duplicate field `function_call`",
+            ),
+            (
+                r#"{"role":"assistant","reasoning_content":"a","reasoning_content":"b"}"#,
+                "duplicate field `reasoning_content`",
+            ),
+            (
+                r#"{"role":"assistant","reasoning":"a","reasoning":"b"}"#,
+                "duplicate field `reasoning`",
+            ),
+            (
+                r#"{"role":"assistant","tools":null,"tools":null}"#,
+                "duplicate field `tools`",
+            ),
+            (
+                r#"{"role":"assistant","reasoning_content":"a","reasoning":"b"}"#,
+                "reasoning",
+            ),
+            (
+                r#"{"role":"assistant","content":123}"#,
+                "a string or a list of content parts",
+            ),
+            (r#"{"role":"assistant","tool_calls":"bad"}"#, "a sequence"),
+            (r#"["assistant","hi"]"#, ""),
+            (
+                r#"{"role":"tool","tool_call_id":"c1"}"#,
+                "missing field `content`",
+            ),
+            (
+                r#"{"role":"tool","content":"ok"}"#,
+                "missing field `tool_call_id`",
+            ),
+            (r#"{"role":"tool"}"#, "missing field `content`"),
+            (
+                r#"{"role":"tool","role":"tool","content":"ok","tool_call_id":"c1"}"#,
+                "duplicate field `role`",
+            ),
+            (
+                r#"{"role":"tool","content":"a","content":"b","tool_call_id":"c1"}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"role":"tool","content":"a","tool_call_id":"c1","tool_call_id":"c2"}"#,
+                "duplicate field `tool_call_id`",
+            ),
+            (
+                r#"{"role":"tool","content":null,"tool_call_id":"c1"}"#,
+                "a string or a list of content parts",
+            ),
+            (
+                r#"{"role":"tool","content":"ok","tool_call_id":null}"#,
+                "a string",
+            ),
+            (r#"["tool","ok"]"#, ""),
+            (r#"["tool","ok","c1","extra"]"#, ""),
+        ];
+
+        for &(msg, needle) in refused {
+            let err = {
+                #[cfg(feature = "axum")]
+                let _guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
+                serde_json::from_str::<ChatCompletionRequest>(&wrap(msg))
+            }
+            .expect_err(&format!("direct expected error for {msg}"));
+            let derived_err = serde_json::from_str::<ChatCompletionRequest>(&wrap(msg))
+                .expect_err(&format!("derived expected error for {msg}"));
+            if !needle.is_empty() {
+                assert!(
+                    err.to_string().contains(needle),
+                    "expected `{needle}` in `{err}` (derived: `{derived_err}`) for {msg}"
+                );
+            }
         }
     }
 }

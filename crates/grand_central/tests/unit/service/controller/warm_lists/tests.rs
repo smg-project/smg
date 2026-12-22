@@ -557,6 +557,7 @@ fn pd_and_epd_roles_prefill_cells_and_preserve_decision_parity() {
         issued_micros: 0,
         untold: false,
         canary: false,
+        named: false,
         prefill_row,
         held_tokens: 0,
     };

@@ -52,16 +52,9 @@ use crate::{
 
 const MODEL: &str = "m";
 const WORKER_URL: &str = "grpc://127.0.0.1:41001";
-const RECONNECT_FLOOR: Duration = Duration::from_millis(100);
+const RECONNECT_INITIAL_STEP: Duration = Duration::from_millis(100);
+const RECONNECT_FLOOR: Duration = Duration::from_millis(50);
 const RECONNECT_CAP: Duration = Duration::from_secs(5);
-const EXPECTED_DOUBLING_GAPS: [Duration; 6] = [
-    Duration::from_millis(100),
-    Duration::from_millis(200),
-    Duration::from_millis(400),
-    Duration::from_millis(800),
-    Duration::from_millis(1_600),
-    Duration::from_millis(3_200),
-];
 const WAIT_BOUND: Duration = Duration::from_secs(120);
 
 type BatchTx = mpsc::UnboundedSender<Result<KvEventBatch, Status>>;
@@ -440,6 +433,23 @@ fn backoff_gaps(partition_start: Instant, calls: &[SubscribeCall]) -> Vec<Durati
         .collect()
 }
 
+fn assert_jittered_backoff(gaps: &[Duration], min_attempts: usize, max_attempts: usize) {
+    assert!(
+        (min_attempts..=max_attempts).contains(&gaps.len()),
+        "expected {min_attempts}..={max_attempts} reconnect attempts, got {}: {gaps:?}",
+        gaps.len()
+    );
+    let mut step = RECONNECT_INITIAL_STEP;
+    for (index, &gap) in gaps.iter().enumerate() {
+        let floor = step / 2;
+        assert!(
+            gap >= floor && gap <= step,
+            "reconnect gap {index} ({gap:?}) outside [{floor:?}, {step:?}]: {gaps:?}"
+        );
+        step = step.saturating_mul(2).min(RECONNECT_CAP);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degradation() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -496,7 +506,7 @@ async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degr
             let now = Instant::now();
             assert!(
                 now.duration_since(prev) >= RECONNECT_FLOOR,
-                "reconnect attempt violated 100ms backoff floor: {:?}",
+                "reconnect attempt violated 50ms backoff floor: {:?}",
                 now.duration_since(prev)
             );
             prev = now;
@@ -513,7 +523,7 @@ async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degr
 
         assert!(reconnects.iter().all(|call| call.start_seq == 3));
         let gaps = backoff_gaps(partition_start, &reconnects);
-        assert_eq!(gaps, EXPECTED_DOUBLING_GAPS);
+        assert_jittered_backoff(&gaps, 6, 7);
 
         send_and_mirror(
             &tx2,
@@ -620,7 +630,7 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             let now = Instant::now();
             assert!(
                 now.duration_since(prev) >= RECONNECT_FLOOR,
-                "partition reconnect violated 100ms backoff floor: {:?}",
+                "partition reconnect violated 50ms backoff floor: {:?}",
                 now.duration_since(prev)
             );
             prev = now;
@@ -645,9 +655,7 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
         );
         assert!(partition_attempts.iter().all(|call| call.start_seq == 3));
         let gaps = backoff_gaps(partition_start, &partition_attempts);
-        let mut expected_gaps = EXPECTED_DOUBLING_GAPS.to_vec();
-        expected_gaps.extend([RECONNECT_CAP; 11]);
-        assert_eq!(gaps, expected_gaps);
+        assert_jittered_backoff(&gaps, 17, 29);
 
         // OutOfRange resync clears pre-partition blocks synchronously before the zero-cursor stream opens.
         reference.apply_cleared(0);
