@@ -2460,65 +2460,85 @@ pub enum ResponseInputOutputItem {
 /// its tagged variant and lands in the same fallback. Both are read field
 /// by field instead, so the refusal names the field (`content[1].detail:
 /// unknown variant ...`); every other item is read in place when its `type` names
-/// a tagged shape — first by [`try_take_hot_tagged_item`] for the four hot kinds
+/// a tagged shape — first by [`try_push_hot_tagged_item`] for the four hot kinds
 /// (`message`, `reasoning`, `function_call`, `function_call_output`) and directly
 /// by [`TaggedItem`] for every other tagged kind (or when declined) — and by the
 /// derived reader otherwise or on refusal (see [`typed_item_refusal`]).
-struct InputItem(ResponseInputOutputItem);
-
-impl<'de> Deserialize<'de> for InputItem {
-    #[inline(never)]
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = ItemFields::deserialize(deserializer)?;
-        let has = |name: &str| fields.get(name).is_some();
-        let type_idx = fields.0.iter().position(|(key, _)| key == "type");
-        let kind = type_idx.and_then(|idx| fields.0[idx].1.as_str());
-        // A message without a `type` carries a role and a content, or one of them and no `id`; a
-        // `message` with an `id` and string `content` is read field by field so its refusal names
-        // the field.
-        let by_field = if type_idx.is_some() {
-            kind == Some("message")
-                && (!has("id") || fields.get("content").is_some_and(Value::is_string))
-        } else {
-            (has("role") && has("content")) || (!has("id") && (has("role") || has("content")))
-        };
+#[inline(never)]
+fn push_input_item<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    out: &mut Vec<ResponseInputOutputItem>,
+) -> Result<(), D::Error> {
+    let mut fields = ItemFields::deserialize(deserializer)?;
+    let (mut type_idx, mut id_idx, mut role_idx, mut content_idx, mut phase_idx) =
+        (None, None, None, None, None);
+    for (idx, (key, _)) in fields.0.iter().enumerate() {
+        match key.as_str() {
+            "type" => type_idx = Some(idx),
+            "id" => id_idx = Some(idx),
+            "role" => role_idx = Some(idx),
+            "content" => content_idx = Some(idx),
+            "phase" => phase_idx = Some(idx),
+            _ => {}
+        }
+    }
+    let kind = type_idx.and_then(|idx| fields.0[idx].1.as_str());
+    // A message without a `type` carries a role and a content, or one of them and no `id`; a
+    // `message` with an `id` and string `content` is read field by field so its refusal names
+    // the field.
+    let by_field = if type_idx.is_some() {
+        kind == Some("message")
+            && (id_idx.is_none() || content_idx.is_some_and(|idx| fields.0[idx].1.is_string()))
+    } else {
+        (role_idx.is_some() && content_idx.is_some())
+            || (id_idx.is_none() && (role_idx.is_some() || content_idx.is_some()))
+    };
+    if by_field {
         let tag = (kind == Some("message")).then_some(SimpleInputMessageTypeTag::Message);
-        let is_hot = matches!(
+        return push_simple_input_message(out, fields, role_idx, content_idx, phase_idx, tag)
+            .map_err(serde::de::Error::custom);
+    }
+    if let Some(idx) = type_idx {
+        if matches!(
             kind,
             Some("message" | "reasoning" | "function_call" | "function_call_output")
-        );
-        let item = if by_field {
-            simple_input_message(fields, tag)
-        } else {
-            // An item reference carries a `type` and has no tagged shape.
-            let in_place = type_idx
-                .filter(|_| kind.is_some_and(|kind| kind != "item_reference"))
-                .and_then(|idx| {
-                    (if is_hot {
-                        try_take_hot_tagged_item(idx, &mut fields)
-                    } else {
-                        None
-                    })
-                    .or_else(|| {
-                        let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
-                        tagged_item(
-                            &fields.0[idx].1,
-                            MapDeserializer::<_, serde_json::Error>::new(entries),
-                        )
-                        .ok()
-                    })
-                });
-            match in_place {
-                Some(item) => Ok(item),
-                None => {
-                    let item = Value::Object(fields.0.into_iter().collect());
-                    ResponseInputOutputItem::deserialize(&item)
-                        .map_err(|error| typed_item_refusal(&item, error))
-                }
-            }
-        };
-        item.map(InputItem).map_err(serde::de::Error::custom)
+        ) && try_push_hot_tagged_item(out, idx, &mut fields).is_some()
+        {
+            return Ok(());
+        }
     }
+    push_cold_input_item(out, fields, type_idx).map_err(serde::de::Error::custom)
+}
+
+#[cold]
+#[inline(never)]
+fn push_cold_input_item(
+    out: &mut Vec<ResponseInputOutputItem>,
+    fields: ItemFields,
+    type_idx: Option<usize>,
+) -> Result<(), String> {
+    let kind = type_idx.and_then(|idx| fields.0[idx].1.as_str());
+    // An item reference carries a `type` and has no tagged shape.
+    let in_place = type_idx
+        .filter(|_| kind.is_some_and(|kind| kind != "item_reference"))
+        .and_then(|idx| {
+            let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
+            tagged_item(
+                &fields.0[idx].1,
+                MapDeserializer::<_, serde_json::Error>::new(entries),
+            )
+            .ok()
+        });
+    let item = match in_place {
+        Some(item) => item,
+        None => {
+            let item = Value::Object(fields.0.into_iter().collect());
+            ResponseInputOutputItem::deserialize(&item)
+                .map_err(|error| typed_item_refusal(&item, error))?
+        }
+    };
+    out.push(item);
+    Ok(())
 }
 
 /// An item's fields, read one entry at a time so a repeated key is refused
@@ -2539,13 +2559,6 @@ impl<'de> Deserialize<'de> for InputItem {
 struct ItemFields(Vec<(String, Value)>);
 
 impl ItemFields {
-    fn get(&self, name: &str) -> Option<&Value> {
-        self.0
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-    }
-
     fn take(&mut self, name: &str) -> Option<Value> {
         let at = self.0.iter().position(|(key, _)| key == name)?;
         Some(self.0.swap_remove(at).1)
@@ -2575,16 +2588,24 @@ impl<'de> Deserialize<'de> for ItemFields {
     }
 }
 
-/// A message read field by field (see [`InputItem`]): the fields of
+/// A message read field by field (see [`push_input_item`]): the fields of
 /// [`ResponseInputOutputItem::SimpleInputMessage`] one by one so a refusal
 /// names its field, the content parts each from the buffered value so a
 /// part's refusal names its field too (see [`content_part_refusal`]).
-fn simple_input_message(
+fn push_simple_input_message(
+    out: &mut Vec<ResponseInputOutputItem>,
     mut fields: ItemFields,
+    role_idx: Option<usize>,
+    content_idx: Option<usize>,
+    phase_idx: Option<usize>,
     r#type: Option<SimpleInputMessageTypeTag>,
-) -> Result<ResponseInputOutputItem, String> {
-    let role = required_string(&mut fields, "role")?;
-    let content = match fields.take("content") {
+) -> Result<(), String> {
+    let role = match role_idx.map(|i| std::mem::take(&mut fields.0[i].1)) {
+        Some(Value::String(text)) => text,
+        Some(other) => field_value_error("role", other)?,
+        None => return Err("missing field `role`".to_string()),
+    };
+    let content = match content_idx.map(|i| std::mem::take(&mut fields.0[i].1)) {
         Some(Value::String(text)) => StringOrContentParts::String(text),
         Some(Value::Array(parts)) => StringOrContentParts::Array(if parts.is_empty() {
             Vec::new()
@@ -2601,13 +2622,18 @@ fn simple_input_message(
         }
         None => return Err("missing field `content`".to_string()),
     };
-    let phase = optional_message_phase(&mut fields)?;
-    Ok(ResponseInputOutputItem::SimpleInputMessage {
+    let phase = match phase_idx.map(|i| std::mem::take(&mut fields.0[i].1)) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if parse_message_phase(&s).is_some() => parse_message_phase(&s),
+        Some(other) => Some(field_value_error("phase", other)?),
+    };
+    out.push(ResponseInputOutputItem::SimpleInputMessage {
         content,
         role,
         r#type,
         phase,
-    })
+    });
+    Ok(())
 }
 
 /// The parts under `field`, each from its buffered value so a refusal names
@@ -2735,7 +2761,7 @@ where
 /// The tagged shapes of [`ResponseInputOutputItem`] on their own, keyed by
 /// variant name and read by [`tagged_item`], which is what the public
 /// reader's tag reads, with no buffered copy of the item. The request
-/// reader reads a typed item through it (see [`InputItem`]). So does the
+/// reader reads a typed item through it (see [`push_input_item`]). So does the
 /// error path (see [`typed_item_refusal`]): the public reader falls back
 /// to its two untagged shapes (a message sent without a tag, an item
 /// reference) and reports their fallthrough text when a tagged variant
@@ -3182,14 +3208,6 @@ fn parse_message_phase(text: &str) -> Option<MessagePhase> {
     }
 }
 
-fn optional_message_phase(fields: &mut ItemFields) -> Result<Option<MessagePhase>, String> {
-    match fields.take("phase") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if parse_message_phase(&s).is_some() => Ok(parse_message_phase(&s)),
-        Some(other) => field_value_error("phase", other).map(Some),
-    }
-}
-
 fn obj_type(m: &serde_json::Map<String, Value>) -> Option<&str> {
     m.iter()
         .find(|(k, _)| k.as_str() == "type")
@@ -3222,6 +3240,29 @@ fn parse_details(v: &Value) -> Option<(Detail, Option<FileDetail>)> {
 
 type PartExtras = Vec<(usize, Vec<Annotation>, Option<ChatLogProbs>)>;
 
+#[cold]
+#[inline(never)]
+fn parse_output_text_extras(
+    idx: usize,
+    ann: Option<&Value>,
+    lp: Option<&Value>,
+    extras: &mut PartExtras,
+) -> Option<()> {
+    let ann = match ann {
+        Some(v) => Vec::deserialize(v).ok()?,
+        None => Vec::new(),
+    };
+    let lp = match lp {
+        Some(v) => Some(ChatLogProbs::deserialize(v).ok()?),
+        None => None,
+    };
+    if extras.is_empty() {
+        extras.reserve_exact(1);
+    }
+    extras.push((idx, ann, lp));
+    Some(())
+}
+
 fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
     let mut extras = Vec::new();
     for (idx, value) in parts.iter().enumerate() {
@@ -3230,23 +3271,19 @@ fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
             Some("input_text") => has_str(m, "text"),
             Some("refusal") => has_str(m, "refusal"),
             Some("output_text") => {
-                let (mut has_text, mut ann, mut lp): (bool, Option<Vec<Annotation>>, _) =
-                    (false, None, None);
+                let (mut has_text, mut ann, mut lp) = (false, None, None);
                 for (k, v) in m {
                     match k.as_str() {
                         "text" => has_text = v.is_string(),
                         "annotations" if v.as_array().is_some_and(Vec::is_empty) => {}
-                        "annotations" if v.is_array() => ann = Some(Vec::deserialize(v).ok()?),
+                        "annotations" if v.is_array() => ann = Some(v),
                         "annotations" => return None,
-                        "logprobs" if !v.is_null() => lp = Some(ChatLogProbs::deserialize(v).ok()?),
+                        "logprobs" if !v.is_null() => lp = Some(v),
                         _ => {}
                     }
                 }
                 if has_text && (ann.is_some() || lp.is_some()) {
-                    if extras.is_empty() {
-                        extras.reserve_exact(1);
-                    }
-                    extras.push((idx, ann.unwrap_or_default(), lp));
+                    parse_output_text_extras(idx, ann, lp, &mut extras)?;
                 }
                 has_text
             }
@@ -3270,9 +3307,9 @@ fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
     Some(extras)
 }
 
-fn take_parts(parts: Vec<Value>, extras: PartExtras) -> Vec<ResponseContentPart> {
+fn take_parts(parts: Vec<Value>, mut extras: PartExtras) -> Vec<ResponseContentPart> {
     use ResponseContentPart as P;
-    let mut ex = extras.into_iter().peekable();
+    let mut ex_idx = 0usize;
     let mut out = Vec::with_capacity(parts.len());
     for (i, value) in parts.into_iter().enumerate() {
         let Value::Object(m) = value else { continue };
@@ -3283,12 +3320,32 @@ fn take_parts(parts: Vec<Value>, extras: PartExtras) -> Vec<ResponseContentPart>
             Some("input_image") => 4,
             _ => 5,
         };
-        let (mut text, mut refusal) = (String::new(), String::new());
+        if kind == 1 {
+            out.push(P::InputText {
+                text: take_map_str(m, "text").unwrap_or_default(),
+            });
+            continue;
+        }
+        if kind == 3 {
+            let (annotations, logprobs) = if ex_idx < extras.len() && extras[ex_idx].0 == i {
+                let slot = &mut extras[ex_idx];
+                ex_idx += 1;
+                (std::mem::take(&mut slot.1), slot.2.take())
+            } else {
+                (Vec::new(), None)
+            };
+            out.push(P::OutputText {
+                text: take_map_str(m, "text").unwrap_or_default(),
+                annotations,
+                logprobs,
+            });
+            continue;
+        }
+        let mut refusal = String::new();
         let (mut d, mut fd, mut data, mut id, mut url, mut name) =
             (None, None, None, None, None, None);
         for (k, v) in m {
             match (k.as_str(), v) {
-                ("text", Value::String(s)) => text = s,
                 ("refusal", Value::String(s)) => refusal = s,
                 ("detail", v) => {
                     (d, fd) = parse_details(&v).map_or((None, None), |(a, b)| (Some(a), b));
@@ -3302,18 +3359,7 @@ fn take_parts(parts: Vec<Value>, extras: PartExtras) -> Vec<ResponseContentPart>
             }
         }
         out.push(match kind {
-            1 => P::InputText { text },
             2 => P::Refusal { refusal },
-            3 => {
-                let (annotations, logprobs) = ex
-                    .next_if(|x| x.0 == i)
-                    .map_or_else(Default::default, |x| (x.1, x.2));
-                P::OutputText {
-                    text,
-                    annotations,
-                    logprobs,
-                }
-            }
             4 => P::InputImage {
                 detail: d,
                 file_id: id,
@@ -3366,20 +3412,24 @@ fn take_opt_str(entries: &mut [(String, Value)], idx: Option<usize>) -> Option<S
     }
 }
 
-/// Moves the four hot kinds out of `f`; returning `None` leaves `f` untouched
-/// because every check runs before the first `std::mem::take`.
+/// Moves the four hot kinds out of `f` directly into `out`; returning `None`
+/// leaves `f` untouched because every check runs before the first `std::mem::take`.
 #[inline(never)]
-fn try_take_hot_tagged_item(i: usize, f: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+fn try_push_hot_tagged_item(
+    out: &mut Vec<ResponseInputOutputItem>,
+    i: usize,
+    f: &mut ItemFields,
+) -> Option<()> {
     match f.0[i].1.as_str()? {
-        "message" => try_take_message(f),
-        "reasoning" => try_take_reasoning(f),
-        "function_call" => try_take_function_item(f, false),
-        "function_call_output" => try_take_function_item(f, true),
+        "message" => try_push_message(out, f),
+        "reasoning" => try_push_reasoning(out, f),
+        "function_call" => try_push_function_item(out, f, false),
+        "function_call_output" => try_push_function_item(out, f, true),
         _ => None,
     }
 }
 
-fn try_take_message(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+fn try_push_message(out: &mut Vec<ResponseInputOutputItem>, fields: &mut ItemFields) -> Option<()> {
     let (mut id, mut role, mut content, mut status, mut phase) = (None, None, None, None, None);
     for (idx, (key, val)) in fields.0.iter().enumerate() {
         match key.as_str() {
@@ -3403,16 +3453,20 @@ fn try_take_message(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> 
         Value::Array(p) => take_parts(p, extras),
         _ => Vec::new(),
     };
-    Some(ResponseInputOutputItem::Message {
+    out.push(ResponseInputOutputItem::Message {
         id: take_opt_str(e, Some(id)).unwrap_or_default(),
         role: take_opt_str(e, Some(role)).unwrap_or_default(),
         content,
         status: take_opt_str(e, status),
         phase,
-    })
+    });
+    Some(())
 }
 
-fn try_take_reasoning(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+fn try_push_reasoning(
+    out: &mut Vec<ResponseInputOutputItem>,
+    fields: &mut ItemFields,
+) -> Option<()> {
     let (mut id, mut summary, mut content, mut enc, mut status) = (None, None, None, None, None);
     let tagged = |idx, val: &Value, tag| match val {
         Value::Null => Some(None),
@@ -3436,7 +3490,7 @@ fn try_take_reasoning(fields: &mut ItemFields) -> Option<ResponseInputOutputItem
         }
     }
     let e = &mut fields.0;
-    Some(ResponseInputOutputItem::Reasoning {
+    out.push(ResponseInputOutputItem::Reasoning {
         id: take_opt_str(e, id),
         summary: take_tagged_texts(e, summary, |text| SummaryTextContent::SummaryText { text }),
         content: take_tagged_texts(e, content, |text| ResponseReasoningContent::ReasoningText {
@@ -3444,7 +3498,8 @@ fn try_take_reasoning(fields: &mut ItemFields) -> Option<ResponseInputOutputItem
         }),
         encrypted_content: take_opt_str(e, enc),
         status: take_opt_str(e, status),
-    })
+    });
+    Some(())
 }
 
 fn take_caller(e: &mut [(String, Value)], caller: Option<(usize, bool)>) -> Option<ToolCallCaller> {
@@ -3459,7 +3514,11 @@ fn take_caller(e: &mut [(String, Value)], caller: Option<(usize, bool)>) -> Opti
     }
 }
 
-fn try_take_function_item(f: &mut ItemFields, is_output: bool) -> Option<ResponseInputOutputItem> {
+fn try_push_function_item(
+    dst: &mut Vec<ResponseInputOutputItem>,
+    f: &mut ItemFields,
+    is_output: bool,
+) -> Option<()> {
     use ResponseInputOutputItem as I;
     let (mut id, mut call_id, mut caller, mut name, mut ns) = (None, None, None, None, None);
     let (mut args, mut out, mut status) = (None, None, None);
@@ -3498,7 +3557,7 @@ fn try_take_function_item(f: &mut ItemFields, is_output: bool) -> Option<Respons
             (Value::Array(p), Some(ex)) => StringOrContentParts::Array(take_parts(p, ex)),
             _ => StringOrContentParts::Array(Vec::new()),
         };
-        return Some(I::FunctionCallOutput {
+        dst.push(I::FunctionCallOutput {
             id: take_opt_str(e, id),
             call_id: take_opt_str(e, call_id),
             caller: take_caller(e, caller),
@@ -3507,10 +3566,11 @@ fn try_take_function_item(f: &mut ItemFields, is_output: bool) -> Option<Respons
             output,
             status: take_opt_str(e, status),
         });
+        return Some(());
     }
     let (ci, ni, ai) = (call_id?, name?, args?);
     let e = &mut f.0;
-    Some(I::FunctionToolCall {
+    dst.push(I::FunctionToolCall {
         id: take_opt_str(e, id),
         call_id: take_opt_str(e, Some(ci)).unwrap_or_default(),
         caller: take_caller(e, caller),
@@ -3519,7 +3579,8 @@ fn try_take_function_item(f: &mut ItemFields, is_output: bool) -> Option<Respons
         arguments: take_opt_str(e, Some(ai)).unwrap_or_default(),
         output: take_opt_str(e, out),
         status: take_opt_str(e, status),
-    })
+    });
+    Some(())
 }
 
 /// The value as serde describes a refused one (`integer `7``, `map`, ...).
@@ -5161,7 +5222,7 @@ pub enum ResponseInput {
 /// whole value, tried the items and then the text, and reported a refusal
 /// inside one item as "data did not match any variant of untagged enum
 /// ResponseInput" at `input`, naming no item; this one keeps the item's own
-/// refusal under its index, each item read by its shape (see `InputItem`).
+/// refusal under its index, each item read by its shape (see `push_input_item`).
 impl<'de> Deserialize<'de> for ResponseInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct PushInputItem<'a>(&'a mut Vec<ResponseInputOutputItem>);
@@ -5174,9 +5235,7 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 self,
                 deserializer: D,
             ) -> Result<(), D::Error> {
-                let InputItem(item) = InputItem::deserialize(deserializer)?;
-                self.0.push(item);
-                Ok(())
+                push_input_item(deserializer, self.0)
             }
         }
 
@@ -6878,6 +6937,47 @@ mod response_ser {
         v.serialize(s)
     }
 
+    struct FSlot<const S: u8, T>(T);
+    impl<const S: u8, T: Serialize> Serialize for FSlot<S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            self.0.serialize(s)
+        }
+    }
+
+    struct FOptRef<'a, const S: u8, T>(&'a Option<T>);
+    impl<const S: u8, T: Serialize> Serialize for FOptRef<'_, S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                Some(v) => s.serialize_some(v),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
+    struct FOptVal<const S: u8, T>(Option<T>);
+    impl<const S: u8, T: Serialize> Serialize for FOptVal<S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match &self.0 {
+                Some(v) => s.serialize_some(v),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
+    struct FOptCold<'a, const S: u8, T>(&'a Option<T>);
+    impl<const S: u8, T: Serialize> Serialize for FOptCold<'_, S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                Some(v) => ser_cold_some(v, s),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
     struct Slot<const S: u8, const COLD: bool, T>(T);
     impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Slot<S, COLD, T> {
         #[inline(always)]
@@ -6886,18 +6986,6 @@ mod response_ser {
                 ser_cold(&self.0, s)
             } else {
                 self.0.serialize(s)
-            }
-        }
-    }
-
-    struct Opt<const S: u8, const COLD: bool, T>(Option<T>);
-    impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Opt<S, COLD, T> {
-        #[inline(always)]
-        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
-            match &self.0 {
-                Some(v) if COLD => ser_cold_some(v, s),
-                Some(v) => s.serialize_some(v),
-                None => s.serialize_none(),
             }
         }
     }
@@ -7008,7 +7096,20 @@ mod response_ser {
         }};
     }
 
+    macro_rules! emit_fields {
+        ($st:ident, { $( $kind:ident $k:literal => $e:expr );* $(;)? }) => {{
+            $( ser_struct!(@emit $st, $kind $k, $e); )*
+        }};
+    }
+
     macro_rules! impl_ser_structs {
+        (@fn #[$attr:meta] $fn_name:ident($ty:ident) { $( $kind:ident $f:ident => $e:expr );* $(;)? }) => {
+            #[$attr]
+            fn $fn_name<Ser: Serializer>(val: &$ty, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                let $ty { $( $f, )* } = val;
+                ser_struct! { s, stringify!($ty), { $( $kind stringify!($f) => $e );* } }
+            }
+        };
         ($( #[$attr:meta] $ty:ident { $( $kind:ident $f:ident => $e:expr );* $(;)? } )*) => {
             $(
                 impl Serialize for $ty {
@@ -7080,11 +7181,11 @@ mod response_ser {
                                 + extra.len(),
                         ))?;
                         m.serialize_entry("type", &Slot::<111, false, _>("function"))?;
-                        m.serialize_entry("name", &Slot::<112, false, _>(name.as_str()))?;
+                        m.serialize_entry("name", &Slot::<112, false, _>(name))?;
                         if let Some(d) = description {
-                            m.serialize_entry("description", &Slot::<113, false, _>(d.as_str()))?;
+                            m.serialize_entry("description", &Slot::<113, false, _>(d))?;
                         }
-                        m.serialize_entry("parameters", &Opt::<114, false, _>(parameters.as_ref()))?;
+                        m.serialize_entry("parameters", &FOptRef::<114, _>(parameters))?;
                         if let Some(v) = strict {
                             m.serialize_entry("strict", &Slot::<115, false, _>(*v))?;
                         }
@@ -7127,10 +7228,10 @@ mod response_ser {
         } = f;
         ser_struct! { map s, {
             req "type" => Slot::<64, false, _>("function");
-            req "name" => Slot::<65, false, _>(name.as_str());
-            optbare "description" => description.as_deref().map(Slot::<66, false, _>);
-            req "parameters" => Opt::<67, false, _>(parameters.as_ref());
-            optbare "strict" => strict.map(Slot::<68, false, _>);
+            req "name" => Slot::<65, false, _>(name);
+            optbare "description" => description.as_ref().map(Slot::<66, false, _>);
+            req "parameters" => FOptRef::<67, _>(parameters);
+            optbare "strict" => strict.as_ref().map(Slot::<68, false, _>);
         }}
     }
 
@@ -7146,7 +7247,7 @@ mod response_ser {
 
     impl_tagged_enum! {
         #[inline(always)] SummaryTextContent {
-            hot { SummaryText { text } => "summary_text" slot 46 [req text => Slot::<47, false, _>(text.as_str())]; }
+            hot { SummaryText { text } => "summary_text" slot 46 [req text => Slot::<47, false, _>(text)]; }
             cold {}
         }
     }
@@ -7165,7 +7266,7 @@ mod response_ser {
         #[inline(always)] ResponseContentPart {
             hot {
                 OutputText { text, annotations, logprobs } => "output_text" slot 43 [
-                    req text => Slot::<44, false, _>(text.as_str());
+                    req text => Slot::<44, false, _>(text);
                     req annotations => Slice::<45, false, _>(annotations.as_slice());
                     opt logprobs => logprobs.as_ref().map(Slot::<75, false, _>);
                 ];
@@ -7198,7 +7299,7 @@ mod response_ser {
             let SummaryTextContent::SummaryText { text } = self.0;
             ser_struct! { s, "SummaryTextContent", {
                 req "type" => Slot::<82, false, _>("summary_text");
-                req "text" => Slot::<83, false, _>(text.as_str());
+                req "text" => Slot::<83, false, _>(text);
             }}
         }
     }
@@ -7207,20 +7308,19 @@ mod response_ser {
     impl Serialize for FastPart<'_> {
         #[inline(always)]
         fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
-            let text = match self.0 {
-                ResponseContentPart::OutputText { text, .. } => text.as_str(),
-                _ => "",
-            };
             ser_struct! { s, "ResponseContentPart", {
                 req "type" => Slot::<84, false, _>("output_text");
-                req "text" => Slot::<85, false, _>(text);
+                req "text" => Slot::<85, false, _>(match self.0 {
+                    ResponseContentPart::OutputText { text, .. } => text.as_str(),
+                    _ => "",
+                });
                 req "annotations" => EmptySeq::<80>;
                 opt "logprobs" => Option::<()>::None;
             }}
         }
     }
 
-    struct FastSinglePart<'a>(&'a str);
+    struct FastSinglePart<'a>(&'a String);
     impl Serialize for FastSinglePart<'_> {
         #[inline(always)]
         fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
@@ -7233,7 +7333,7 @@ mod response_ser {
         }
     }
 
-    struct FastSingleSummary<'a>(&'a str);
+    struct FastSingleSummary<'a>(&'a String);
     impl Serialize for FastSingleSummary<'_> {
         #[inline(always)]
         fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
@@ -7247,7 +7347,7 @@ mod response_ser {
     #[inline(never)]
     fn ser_fast_message_1<Ser: Serializer>(
         item: &ResponseOutputItem,
-        text: &str,
+        part: FastSinglePart<'_>,
         s: Ser,
     ) -> Result<Ser::Ok, Ser::Error> {
         let ResponseOutputItem::Message {
@@ -7262,10 +7362,10 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<91, false, _>("message");
-            req "id" => Slot::<92, false, _>(id.as_str());
-            req "role" => Slot::<93, false, _>(role.as_str());
-            req "content" => SingleSeq::<94, _>(FastSinglePart(text));
-            req "status" => Slot::<95, false, _>(status.as_str());
+            req "id" => Slot::<92, false, _>(id);
+            req "role" => Slot::<93, false, _>(role);
+            req "content" => SingleSeq::<94, _>(part);
+            req "status" => Slot::<95, false, _>(status);
             opt "phase" => phase.as_ref().map(Slot::<96, false, _>);
         }}
     }
@@ -7287,10 +7387,10 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<48, false, _>("message");
-            req "id" => Slot::<49, false, _>(id.as_str());
-            req "role" => Slot::<50, false, _>(role.as_str());
+            req "id" => Slot::<49, false, _>(id);
+            req "role" => Slot::<50, false, _>(role);
             req "content" => MapSlice::<51, _, _>(content.as_slice(), FastPart);
-            req "status" => Slot::<52, false, _>(status.as_str());
+            req "status" => Slot::<52, false, _>(status);
             opt "phase" => phase.as_ref().map(Slot::<74, false, _>);
         }}
     }
@@ -7298,7 +7398,7 @@ mod response_ser {
     #[inline(never)]
     fn ser_fast_reasoning_1<Ser: Serializer>(
         item: &ResponseOutputItem,
-        summary_text: &str,
+        summary: FastSingleSummary<'_>,
         s: Ser,
     ) -> Result<Ser::Ok, Ser::Error> {
         let ResponseOutputItem::Reasoning {
@@ -7312,11 +7412,11 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<99, false, _>("reasoning");
-            req "id" => Slot::<100, false, _>(id.as_str());
-            req "summary" => SingleSeq::<101, _>(FastSingleSummary(summary_text));
+            req "id" => Slot::<100, false, _>(id);
+            req "summary" => SingleSeq::<101, _>(summary);
             req "content" => EmptySeq::<102>;
-            opt "encrypted_content" => encrypted_content.as_deref().map(Slot::<103, false, _>);
-            opt "status" => status.as_deref().map(Slot::<104, false, _>);
+            opt "encrypted_content" => encrypted_content.as_ref().map(Slot::<103, false, _>);
+            opt "status" => status.as_ref().map(Slot::<104, false, _>);
         }}
     }
 
@@ -7337,11 +7437,11 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<53, false, _>("reasoning");
-            req "id" => Slot::<54, false, _>(id.as_str());
+            req "id" => Slot::<54, false, _>(id);
             req "summary" => MapSlice::<55, _, _>(summary.as_slice(), FastSummary);
             req "content" => EmptySeq::<81>;
-            opt "encrypted_content" => encrypted_content.as_deref().map(Slot::<73, false, _>);
-            opt "status" => status.as_deref().map(Slot::<57, false, _>);
+            opt "encrypted_content" => encrypted_content.as_ref().map(Slot::<73, false, _>);
+            opt "status" => status.as_ref().map(Slot::<57, false, _>);
         }}
     }
 
@@ -7364,13 +7464,13 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<58, false, _>("function_call");
-            opt "id" => id.as_deref().map(Slot::<59, false, _>);
-            req "call_id" => Slot::<60, false, _>(call_id.as_str());
-            req "name" => Slot::<61, false, _>(name.as_str());
-            opt "namespace" => namespace.as_deref().map(Slot::<71, false, _>);
-            req "arguments" => Slot::<62, false, _>(arguments.as_str());
-            opt "output" => output.as_deref().map(Slot::<72, false, _>);
-            req "status" => Slot::<63, false, _>(status.as_str());
+            opt "id" => id.as_ref().map(Slot::<59, false, _>);
+            req "call_id" => Slot::<60, false, _>(call_id);
+            req "name" => Slot::<61, false, _>(name);
+            opt "namespace" => namespace.as_ref().map(Slot::<71, false, _>);
+            req "arguments" => Slot::<62, false, _>(arguments);
+            opt "output" => output.as_ref().map(Slot::<72, false, _>);
+            req "status" => Slot::<63, false, _>(status);
         }}
     }
 
@@ -7392,10 +7492,10 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<105, false, _>("message");
-            req "id" => Slot::<106, false, _>(id.as_str());
-            req "role" => Slot::<107, false, _>(role.as_str());
+            req "id" => Slot::<106, false, _>(id);
+            req "role" => Slot::<107, false, _>(role);
             req "content" => Slice::<86, false, _>(content.as_slice());
-            req "status" => Slot::<108, false, _>(status.as_str());
+            req "status" => Slot::<108, false, _>(status);
             opt "phase" => phase.as_ref().map(Slot::<109, false, _>);
         }}
     }
@@ -7432,11 +7532,11 @@ mod response_ser {
         slow_items! {
             hot {
                 Reasoning { id, summary, content, encrypted_content, status } => "reasoning" [
-                    req id => id.as_str();
+                    req id => id;
                     req summary => Slice::<87, false, _>(summary.as_slice());
                     req content => Slice::<56, true, _>(content.as_slice());
-                    opt encrypted_content => encrypted_content.as_deref();
-                    opt status => status.as_deref();
+                    opt encrypted_content => encrypted_content.as_ref();
+                    opt status => status.as_ref();
                 ];
             }
             cold {
@@ -7470,7 +7570,9 @@ mod response_ser {
                         text,
                         annotations,
                         logprobs: None,
-                    }] if annotations.is_empty() => ser_fast_message_1(self, text, s),
+                    }] if annotations.is_empty() => {
+                        ser_fast_message_1(self, FastSinglePart(text), s)
+                    }
                     [_] => ser_slow_message(self, s),
                     slice if slice.iter().all(is_fast_part) => ser_fast_message(self, s),
                     _ => ser_slow_message(self, s),
@@ -7479,7 +7581,7 @@ mod response_ser {
                     summary, content, ..
                 } if content.is_empty() => match summary.as_slice() {
                     [SummaryTextContent::SummaryText { text }] => {
-                        ser_fast_reasoning_1(self, text, s)
+                        ser_fast_reasoning_1(self, FastSingleSummary(text), s)
                     }
                     _ => ser_fast_reasoning(self, s),
                 },
@@ -7494,11 +7596,11 @@ mod response_ser {
         IncompleteDetails { req reason => Slot::<110, false, _>(reason); }
         #[inline(always)]
         ReasoningInfo {
-            req effort => Opt::<32, false, _>(effort.as_deref());
-            req summary => Opt::<33, false, _>(summary.as_deref());
-            opt mode => mode.as_deref().map(Slot::<76, false, _>);
-            opt context => context.as_deref().map(Slot::<77, false, _>);
-            opt generate_summary => generate_summary.as_deref().map(Slot::<78, false, _>);
+            req effort => FOptRef::<32, _>(effort);
+            req summary => FOptRef::<33, _>(summary);
+            opt mode => mode.as_ref().map(Slot::<76, false, _>);
+            opt context => context.as_ref().map(Slot::<77, false, _>);
+            opt generate_summary => generate_summary.as_ref().map(Slot::<78, false, _>);
         }
         #[inline(always)]
         TextConfig {
@@ -7517,42 +7619,128 @@ mod response_ser {
             req input_tokens_details => Slot::<39, false, _>(input_tokens_details);
             req output_tokens_details => Slot::<40, false, _>(output_tokens_details);
         }
-        #[inline]
-        ResponsesResponse {
-            req id => Slot::<0, false, _>(id.as_str());
-            req object => Slot::<1, false, _>(object.as_str());
-            req created_at => Slot::<2, false, _>(*created_at);
-            req completed_at => Opt::<3, false, _>(*completed_at);
-            req background => Opt::<4, false, _>(*background);
+    }
+
+    impl_ser_structs! {
+        @fn #[inline] ser_zst_response(ResponsesResponse) {
+            req id => FSlot::<0, _>(id);
+            req object => FSlot::<1, _>(object);
+            req created_at => FSlot::<2, _>(*created_at);
+            req completed_at => FOptRef::<3, _>(completed_at);
+            req background => FOptRef::<4, _>(background);
             optbare conversation => conversation.as_deref().map(|id| Slot::<79, false, _>(response_conversation::ResponseConversation { id }));
-            req status => Slot::<5, false, _>(status);
-            req error => Opt::<6, true, _>(error.as_ref());
-            req incomplete_details => Opt::<7, true, _>(incomplete_details.as_ref());
-            req instructions => Opt::<8, false, _>(instructions.as_deref());
-            req max_output_tokens => Opt::<9, false, _>(*max_output_tokens);
-            req max_tool_calls => Opt::<10, false, _>(*max_tool_calls);
-            req model => Slot::<11, false, _>(model.as_str());
+            req status => FSlot::<5, _>(status);
+            req error => FOptCold::<6, _>(error);
+            req incomplete_details => FOptCold::<7, _>(incomplete_details);
+            req instructions => FOptRef::<8, _>(instructions);
+            req max_output_tokens => FOptRef::<9, _>(max_output_tokens);
+            req max_tool_calls => FOptRef::<10, _>(max_tool_calls);
+            req model => FSlot::<11, _>(model);
             req output => Slice::<12, false, _>(output.as_slice());
-            req parallel_tool_calls => Slot::<13, false, _>(*parallel_tool_calls);
-            req previous_response_id => Opt::<14, false, _>(previous_response_id.as_deref());
-            req prompt_cache_key => Opt::<15, false, _>(prompt_cache_key.as_deref());
-            req prompt_cache_retention => Opt::<16, true, _>(prompt_cache_retention.as_ref());
-            req reasoning => Opt::<17, false, _>(reasoning.as_ref());
-            req service_tier => Opt::<18, false, _>(service_tier.as_ref());
-            req store => Slot::<19, false, _>(*store);
-            req temperature => Opt::<20, false, _>(*temperature);
-            req text => Opt::<21, false, _>(text.as_ref());
+            req parallel_tool_calls => FSlot::<13, _>(*parallel_tool_calls);
+            req previous_response_id => FOptRef::<14, _>(previous_response_id);
+            req prompt_cache_key => FOptRef::<15, _>(prompt_cache_key);
+            req prompt_cache_retention => FOptCold::<16, _>(prompt_cache_retention);
+            req reasoning => FOptRef::<17, _>(reasoning);
+            req service_tier => FOptRef::<18, _>(service_tier);
+            req store => FSlot::<19, _>(*store);
+            req temperature => FOptRef::<20, _>(temperature);
+            req text => FOptRef::<21, _>(text);
             req tool_choice => SerToolChoice(tool_choice);
             req tools => Slice::<23, false, _>(tools.as_slice());
-            req top_logprobs => Opt::<24, false, _>(*top_logprobs);
-            req top_p => Opt::<25, false, _>(*top_p);
-            req truncation => Opt::<26, false, _>(truncation.as_deref());
-            req usage => Opt::<27, false, _>(usage.as_ref());
-            req user => Opt::<28, false, _>(user.as_deref());
-            req safety_identifier => Opt::<29, false, _>(safety_identifier.as_deref());
-            req frequency_penalty => Opt::<30, false, _>(*frequency_penalty);
-            req presence_penalty => Opt::<31, false, _>(*presence_penalty);
+            req top_logprobs => FOptRef::<24, _>(top_logprobs);
+            req top_p => FOptRef::<25, _>(top_p);
+            req truncation => FOptRef::<26, _>(truncation);
+            req usage => FOptRef::<27, _>(usage);
+            req user => FOptRef::<28, _>(user);
+            req safety_identifier => FOptRef::<29, _>(safety_identifier);
+            req frequency_penalty => FOptRef::<30, _>(frequency_penalty);
+            req presence_penalty => FOptRef::<31, _>(presence_penalty);
             req metadata => Meta(metadata);
+        }
+    }
+
+    // Split `top_logprobs..metadata` into a nocapture by-value `SerializeStruct` tail
+    // stage so it stays below LLVM's CaptureTracking cutoff and keeps `&mut Vec<u8>` in
+    // a register across the tail fields without an O(N) pre-scan over `output`/`tools`.
+    struct FastClassicUsage<'a>(&'a UsageInfo);
+    impl Serialize for FastClassicUsage<'_> {
+        #[inline(never)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            crate::common::UsageInfoSlot::<15>(self.0).serialize(s)
+        }
+    }
+
+    struct FastUsage<'a>(&'a ResponsesUsage);
+    impl Serialize for FastUsage<'_> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                ResponsesUsage::Classic(u) => FastClassicUsage(u).serialize(s),
+                ResponsesUsage::Modern(u) => u.serialize(s),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn ser_tail<S: SerializeStruct>(
+        resp: &ResponsesResponse,
+        mut st: S,
+    ) -> Result<S::Ok, S::Error> {
+        emit_fields!(st, {
+            req "top_logprobs" => FOptRef::<24, _>(&resp.top_logprobs);
+            req "top_p" => FOptRef::<25, _>(&resp.top_p);
+            req "truncation" => FOptRef::<26, _>(&resp.truncation);
+            req "usage" => FOptVal::<27, _>(resp.usage.as_ref().map(FastUsage));
+            req "user" => FOptRef::<28, _>(&resp.user);
+            req "safety_identifier" => FOptRef::<29, _>(&resp.safety_identifier);
+            req "frequency_penalty" => FOptRef::<30, _>(&resp.frequency_penalty);
+            req "presence_penalty" => FOptRef::<31, _>(&resp.presence_penalty);
+            req "metadata" => Meta(&resp.metadata);
+        });
+        st.end()
+    }
+
+    impl Serialize for ResponsesResponse {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            // Zero-sized value-tree serializers (e.g. `serde_json::to_value`) keep the
+            // stock single-function encoder so `to_value` stays compact and unregressed.
+            if size_of::<Ser>() == 0 {
+                return ser_zst_response(self, s);
+            }
+            let mut st = s.serialize_struct(
+                "ResponsesResponse",
+                33 + usize::from(self.conversation.is_some()),
+            )?;
+            emit_fields!(st, {
+                req "id" => FSlot::<0, _>(&self.id);
+                req "object" => FSlot::<1, _>(&self.object);
+                req "created_at" => FSlot::<2, _>(self.created_at);
+                req "completed_at" => FOptRef::<3, _>(&self.completed_at);
+                req "background" => FOptRef::<4, _>(&self.background);
+                optbare "conversation" => self.conversation.as_deref().map(|id| Slot::<79, false, _>(response_conversation::ResponseConversation { id }));
+                req "status" => FSlot::<5, _>(&self.status);
+                req "error" => FOptCold::<6, _>(&self.error);
+                req "incomplete_details" => FOptCold::<7, _>(&self.incomplete_details);
+                req "instructions" => FOptRef::<8, _>(&self.instructions);
+                req "max_output_tokens" => FOptRef::<9, _>(&self.max_output_tokens);
+                req "max_tool_calls" => FOptRef::<10, _>(&self.max_tool_calls);
+                req "model" => FSlot::<11, _>(&self.model);
+                req "output" => Slice::<12, false, _>(self.output.as_slice());
+                req "parallel_tool_calls" => FSlot::<13, _>(self.parallel_tool_calls);
+                req "previous_response_id" => FOptRef::<14, _>(&self.previous_response_id);
+                req "prompt_cache_key" => FOptRef::<15, _>(&self.prompt_cache_key);
+                req "prompt_cache_retention" => FOptCold::<16, _>(&self.prompt_cache_retention);
+                req "reasoning" => FOptRef::<17, _>(&self.reasoning);
+                req "service_tier" => FOptRef::<18, _>(&self.service_tier);
+                req "store" => FSlot::<19, _>(self.store);
+                req "temperature" => FOptRef::<20, _>(&self.temperature);
+                req "text" => FOptRef::<21, _>(&self.text);
+                req "tool_choice" => SerToolChoice(&self.tool_choice);
+                req "tools" => Slice::<23, true, _>(self.tools.as_slice());
+            });
+            ser_tail(self, st)
         }
     }
 }
@@ -9086,6 +9274,10 @@ mod tests {
             r#"{"role":"user","content":[{"type":"input_file","filename":"a.pdf","detail":{"low":null}}]}"#,
             r#"{"type":"function_call","call_id":"c1","name":"f","caller":{"type":"program","caller_id":"p1"}}"#,
             r#"{"type":"function_call_output","call_id":"c1","caller":{"type":"program","caller_id":"p1"}}"#,
+            r#"{"type":"mcp_approval_request","id":"mcpr_1","server_label":"docs","name":"search","arguments":"{}"}"#,
+            r#"{"type":"unknown_future_item","id":"x"}"#,
+            r#"{"\u0074ype":"message","id":"m8","role":"user","content":[{"\u0074ype":"input_text","\u0074ext":"caf\u00e9"}]}"#,
+            r#"{"type":"message","id":"m9","role":"user","content":[{"type":"input_text","text":"0"},{"type":"input_text","text":"1"},{"type":"input_text","text":"2"},{"type":"input_text","text":"3"},{"type":"input_text","text":"4"},{"type":"input_text","text":"5"},{"type":"input_text","text":"6"},{"type":"input_text","text":"7"},{"type":"input_text","text":"8"},{"type":"input_image","image_url":"https://e/9.png","detail":"low"}]}"#,
         ];
         for raw in cases {
             let value: Value = serde_json::from_str(raw).expect("valid JSON");

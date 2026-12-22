@@ -19,12 +19,18 @@ pub(super) fn stating_facts(
     facts_at: impl Fn(usize, &mut FixedFacts),
 ) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
     let list = pool(size);
-    let members = PublishedList::with_facts(Arc::clone(&list), |worker| {
-        let at = list.iter().position(|held| Arc::ptr_eq(held, worker));
-        let mut facts = FixedFacts::default();
-        facts_at(at.expect("a worker of the list"), &mut facts);
-        facts
-    });
+    let facts = (0..list.len())
+        .map(|at| {
+            let mut facts = FixedFacts::default();
+            facts_at(at, &mut facts);
+            facts
+        })
+        .collect();
+    let members = PublishedList::stating_with_summary(
+        Arc::clone(&list),
+        facts,
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     (list, members)
 }
 

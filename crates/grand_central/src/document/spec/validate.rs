@@ -11,6 +11,7 @@ use self::{
     },
     canary::{canary_by, canary_lacks, canary_sides, check_canary, check_shadow},
     profile::{accounting_of, check_own_rings, check_profile},
+    refusal::{capacity_written_at, BLOCK_WITH_NO_ANSWER},
     sessions::{check_issued_id, check_session_rules, check_sessions, session_rule},
 };
 use super::{
@@ -1137,8 +1138,6 @@ fn check_keys_alike(document: &PolicySpec, beside: &BesideAPair<'_>) -> Result<(
 const KEY_BY_ESTIMATE: &str = "a key chosen by a request's estimated uncached tokens";
 const RING_BY_ESTIMATE: &str =
     "a reading of a hash ring chosen by a request's estimated uncached tokens";
-const NAME_BESIDE_AN_ESTIMATE: &str =
-    "a profile that a request names where its estimated uncached tokens choose its binding";
 
 fn check_estimated_alike(
     document: &PolicySpec,
@@ -1148,13 +1147,6 @@ fn check_estimated_alike(
     rings: &[Option<RingRead>],
 ) -> Result<(), SpecError> {
     let specs = &document.bindings;
-    let named = |at: usize, binding: &BindingSpec| {
-        let allowed = binding.profile_override == Override::Allowed;
-        allowed.then(|| SpecError::NotInBuild {
-            path: format!("bindings[{at}].override"),
-            what: NAME_BESIDE_AN_ESTIMATE,
-        })
-    };
     let ring = |name: &str| {
         let place = positions.get(name).copied()?;
         Some((place, rings.get(usize::from(place))?.as_ref()?))
@@ -1176,9 +1168,6 @@ fn check_estimated_alike(
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
         };
-        if let Some(refused) = named(first, earlier) {
-            return Err(refused);
-        }
         let own = sources.of_binding(earlier);
         let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
         if most != u32::MAX && beside.leaves_to_none(first) {
@@ -1190,9 +1179,6 @@ fn check_estimated_alike(
         for (second, later) in behind {
             if !beside.share_a_request(first, second) {
                 continue;
-            }
-            if let Some(refused) = named(second, later) {
-                return Err(refused);
             }
             let at = At::new(format!("bindings[{second}]"));
             let differs = |path, what| {
@@ -1575,6 +1561,13 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
+    /// Predicate for whether any binding can reach a profile name, directly, as a shadow or
+    /// canary, or through `override: allowed`; an empty bindings list reaches every profile.
+    pub fn reached_profiles(&self) -> impl Fn(&str) -> bool + '_ {
+        let reached = (!self.bindings.is_empty()).then(|| Reached::by(&self.bindings));
+        move |name| reached.as_ref().is_none_or(|r| r.takes(name))
+    }
+
     /// Validate the document and build the engine; the needs summary comes with it.
     pub fn validate(&self) -> Result<Engine, SpecError> {
         self.validate_with(&[])
@@ -1662,7 +1655,7 @@ impl PolicySpec {
         let mut holders = Vec::new();
         let mut rings = Vec::new();
         let mut plain = Vec::new();
-        let reached = matches_requests.then(|| Reached::by(&self.bindings));
+        let mut reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         // Override variants displace a binding's profile after the base document checked its
         // sent timing.
@@ -1716,6 +1709,16 @@ impl PolicySpec {
             counts_worker_load: catalog.counts_worker_load(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
+        if !host.answers_refusal_blocks {
+            let b = &self.bindings;
+            for (name, profile) in &self.profiles {
+                if let Some(path) = capacity_written_at(profile, name) {
+                    if b.is_empty() || reached.get_or_insert_with(|| Reached::by(b)).takes(name) {
+                        deferred.note(path, BLOCK_WITH_NO_ANSWER);
+                    }
+                }
+            }
+        }
         check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings that name them.

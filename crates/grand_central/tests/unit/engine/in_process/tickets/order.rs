@@ -6,6 +6,7 @@ const AGE: Duration = Duration::from_millis(500);
 const LARGE: Part = Part {
     tokens: 64,
     uncached: 0,
+    output: 0,
 };
 
 fn entry(bands: (i32, i32)) -> BandTerms {
@@ -85,6 +86,7 @@ fn of_sizes<const N: usize>(
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -298,6 +300,7 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,

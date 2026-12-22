@@ -970,7 +970,7 @@ impl PDRouter {
             decode.redacted_url()
         );
 
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) =
             overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
                 .or_else(|| {
@@ -3637,6 +3637,7 @@ impl RouterTrait for PDRouter {
                         Some(placement::classify_miss(
                             miss,
                             prefills.as_slice(),
+                            prefills.summary(),
                             model_id,
                             false,
                         ))
@@ -3651,6 +3652,15 @@ impl RouterTrait for PDRouter {
                             model_id,
                             refusal,
                         ),
+                        Some(placement::MissVerdict::AllOverloaded(Some(block))) => {
+                            let mut resp = error::create_error(
+                                block.status(),
+                                "no_prefill_servers",
+                                "No available prefill servers to count tokens",
+                            );
+                            resp.headers_mut().extend(block.headers().iter().cloned());
+                            resp
+                        }
                         _ => error::service_unavailable(
                             "no_prefill_servers",
                             "No available prefill servers to count tokens",
@@ -3665,7 +3675,7 @@ impl RouterTrait for PDRouter {
         if let Some(response) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(
                 "PDRouter::route_messages_count_tokens",

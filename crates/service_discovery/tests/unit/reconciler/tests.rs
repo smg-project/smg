@@ -831,4 +831,194 @@ async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_u
     assert_eq!(*mode, WorkerRegistrationMode::Upsert);
 }
 
+#[tokio::test]
+async fn a_mismatched_discovery_id_stays_visible_for_removal_and_keeps_host_refresh_across_a_b_a() {
+    use parking_lot::Mutex;
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobs};
+
+    struct RefreshingHost {
+        inner: Arc<TestHost>,
+        owed: Mutex<HashSet<EndpointKey>>,
+    }
+
+    impl DiscoveryHost for RefreshingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.inner.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.inner.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.inner.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.inner.jobs()
+        }
+
+        fn take_refresh(&self, endpoint: &EndpointKey, _discovery_id: &str) -> bool {
+            self.owed.lock().remove(endpoint)
+        }
+    }
+
+    let (inner, jobs) = TestHost::recording();
+    let worker_a = published("10.0.0.1:8080", "pod-a:8080");
+    let worker_b = published("10.0.0.1:8080", "pod-b:8080");
+    register_with_labels(
+        &inner,
+        "http://10.0.0.1:8080",
+        &[
+            (DISCOVERY_PROVIDER_LABEL, "file"),
+            (DISCOVERY_ID_LABEL, "pod-a:8080"),
+            (DISCOVERY_SPEC_HASH_LABEL, &worker_a.fingerprint()),
+        ],
+    );
+    let host = RefreshingHost {
+        inner,
+        owed: Mutex::new(HashSet::from([key("10.0.0.1:8080")])),
+    };
+
+    reconcile(
+        &desired_state_of(slice::from_ref(&worker_b)),
+        DiscoveryKind::File,
+        &host,
+        time::Instant::now(),
+    )
+    .await;
+    assert!(
+        matches!(
+            jobs.queued().as_slice(),
+            [Queued::Remove { .. }, Queued::Add { spec, .. }]
+                if spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str) == Some("pod-b:8080")
+        ),
+        "mismatched pass must queue removal of A and add of B: {:?}",
+        jobs.queued()
+    );
+    assert!(
+        host.owed.lock().contains(&key("10.0.0.1:8080")),
+        "mismatched pass must not consume A's refresh"
+    );
+
+    reconcile(
+        &desired_state_of(slice::from_ref(&worker_a)),
+        DiscoveryKind::File,
+        &host,
+        time::Instant::now(),
+    )
+    .await;
+    assert!(
+        matches!(
+            jobs.queued().as_slice(),
+            [Queued::Remove { .. }, Queued::Add { .. }, Queued::Add { spec, .. }]
+                if spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str) == Some("pod-a:8080")
+        ),
+        "reverting to A must consume refresh and queue add of A: {:?}",
+        jobs.queued()
+    );
+    assert!(host.owed.lock().is_empty());
+
+    reconcile(
+        &desired_state_of(slice::from_ref(&worker_a)),
+        DiscoveryKind::File,
+        &host,
+        time::Instant::now(),
+    )
+    .await;
+    assert_eq!(jobs.queued().len(), 3, "refresh runs for one pass only");
+}
+
+#[tokio::test]
+async fn reconcile_with_refresh_adds_desired_removes_unpublished_and_skips_final_drain_owed_workers(
+) {
+    use parking_lot::Mutex;
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobs};
+
+    struct RefreshingHost {
+        inner: Arc<TestHost>,
+        owed: Mutex<HashSet<EndpointKey>>,
+    }
+
+    impl DiscoveryHost for RefreshingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.inner.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.inner.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.inner.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.inner.jobs()
+        }
+
+        fn take_refresh(&self, endpoint: &EndpointKey, _discovery_id: &str) -> bool {
+            self.owed.lock().remove(endpoint)
+        }
+    }
+
+    let (inner, jobs) = TestHost::recording();
+    let desired_worker = published("http://10.0.0.1:8000", "inst-1");
+    let unpublished_worker = published("http://10.0.0.2:8000", "inst-2");
+    let draining_worker = published("10.0.0.3:8000", "inst-3");
+    for (url, worker) in [
+        ("http://10.0.0.1:8000", &desired_worker),
+        ("http://10.0.0.2:8000", &unpublished_worker),
+        ("http://10.0.0.3:8000", &draining_worker),
+    ] {
+        register_with_labels(
+            &inner,
+            url,
+            &[
+                (DISCOVERY_PROVIDER_LABEL, "file"),
+                (DISCOVERY_ID_LABEL, &worker.discovery_id),
+                (DISCOVERY_SPEC_HASH_LABEL, &worker.fingerprint()),
+            ],
+        );
+    }
+    inner
+        .registry
+        .get_by_url("http://10.0.0.3:8000")
+        .expect("draining worker")
+        .set_status(WorkerStatus::Draining);
+    jobs.hold_for_another_job("http://10.0.0.3:8000");
+
+    let host = RefreshingHost {
+        inner,
+        owed: Mutex::new(HashSet::from([
+            key("http://10.0.0.1:8000"),
+            key("http://10.0.0.2:8000"),
+            key("http://10.0.0.3:8000"),
+        ])),
+    };
+    let desired = desired_state_of(&[desired_worker, draining_worker]);
+
+    reconcile(&desired, DiscoveryKind::File, &host, time::Instant::now()).await;
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for queued in jobs.queued() {
+        match queued {
+            Queued::Add { spec, .. } => added.push(key(&spec.url)),
+            Queued::Remove { url, .. } => removed.push(key(&url)),
+        }
+    }
+    assert_eq!(added, vec![key("http://10.0.0.1:8000")]);
+    assert_eq!(removed, vec![key("http://10.0.0.2:8000")]);
+    assert!(
+        !host.owed.lock().contains(&key("http://10.0.0.1:8000")),
+        "desired worker consumed its refresh mark"
+    );
+    assert!(
+        host.owed.lock().contains(&key("http://10.0.0.2:8000"))
+            && host.owed.lock().contains(&key("http://10.0.0.3:8000")),
+        "unpublished and final-drain workers must not consume refresh marks"
+    );
+}
+
 mod found_passes;
