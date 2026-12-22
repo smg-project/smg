@@ -207,8 +207,9 @@ impl Bed {
         Ok(())
     }
 
-    /// How many generation requests a worker says it received, whoever sent
-    /// them, across any restarts or kills in this bed.
+    /// How many generation requests (or encode calls, for an encode worker) a
+    /// worker says it received, whoever sent them, across any restarts or kills
+    /// in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
         Ok(self.ops_counts(client, worker).await?.0)
     }
@@ -223,12 +224,17 @@ impl Bed {
         if !worker.alive {
             return Ok((worker.prior_received, worker.prior_calls.clone()));
         }
+        let field = if worker.role() == cell::Role::Encode {
+            "encodes"
+        } else {
+            "requests"
+        };
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let row = rows(&ops)
             .find(|row| row["worker"] == worker.listener.as_str())
             .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
-        let current = row["requests"]
+        let current = row[field]
             .as_u64()
             .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
         Ok((
@@ -249,12 +255,17 @@ impl Bed {
                 worker.prior_calls.clone(),
             ));
         }
+        let field = if worker.role() == cell::Role::Encode {
+            "encodes"
+        } else {
+            "requests"
+        };
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let row = rows(&ops)
             .find(|r| r["worker"] == worker.listener.as_str())
             .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
-        let reqs = row["requests"]
+        let reqs = row[field]
             .as_u64()
             .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
         let aborts = row["aborts"]["count"]
@@ -416,7 +427,7 @@ pub(super) fn mock_worker(
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);
     }
-    if worker.is_pair_side() {
+    if worker.is_disaggregated() {
         command.args(["--worker-type", worker.role().as_str()]);
     }
     if let Some(bootstrap) = bootstrap_port {

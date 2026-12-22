@@ -549,3 +549,62 @@ async fn wait_worker_skips_fault_poll_for_canned_and_times_out_missing_realistic
     assert!(err.contains("/admin/fault/http:7002 not ready"), "{err}");
     assert!(fault_polls.load(Ordering::SeqCst) >= 1);
 }
+
+#[test]
+fn encode_worker_passes_role_and_bootstrap_port() {
+    let encode: cell::Worker =
+        serde_yaml::from_str("{ name: e1, wire: grpc, role: encode }").unwrap();
+    let words: Vec<String> = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &encode,
+        (7021, 7022),
+        Some(7023),
+    )
+    .as_std()
+    .get_args()
+    .map(|word| word.to_string_lossy().into_owned())
+    .collect();
+    assert_eq!(
+        words,
+        [
+            "--host",
+            HOST,
+            "--http-count",
+            "0",
+            "--grpc-base-port",
+            "7021",
+            "--grpc-count",
+            "1",
+            "--tokenizer",
+            TOKENIZER,
+            "--worker-type",
+            "encode",
+            "--bootstrap-base-port",
+            "7023",
+            "--admin-port",
+            "7022",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn received_reads_encodes_count_for_encode_workers() {
+    use serde_json::json;
+
+    use crate::{
+        bed::tests::{serving, with_admin},
+        http,
+    };
+
+    let mut bed = bed_of(&[("e1", "grpc://127.0.0.1:7021")]);
+    bed.workers[0].place.spec.role = Some(Some(cell::Role::Encode));
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "grpc:7021", "requests": 0, "encodes": 5 }]
+        })
+    });
+    with_admin(&mut bed, "e1", &admin, "grpc:7021");
+    let client = http::client().unwrap();
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
+}
