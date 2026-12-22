@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{
+    identity::basic::ConnectionMode, jobs::WorkerRegistrationMode, workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -63,12 +65,18 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             .or_else(|| app_context.router_config.chat_template.clone());
 
         for worker in workers {
+            let allow_supersede = match context.data.registration_mode {
+                WorkerRegistrationMode::CreateOnly => true,
+                WorkerRegistrationMode::ReplaceById { .. } => false,
+                WorkerRegistrationMode::Upsert => worker.revision() == 0,
+            };
             submit_tokenizer_job(
                 app_context,
                 job_queue,
                 worker.model_id(),
                 labels,
                 chat_template.clone(),
+                allow_supersede,
             )
             .await;
         }
@@ -87,13 +95,14 @@ pub(crate) async fn submit_tokenizer_job(
     model_id: &str,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
+    allow_supersede: bool,
 ) {
-    let tokenizer_path: String = if let Some(source) = tokenizer_source(
+    let resolved = if let Some(resolved) = tokenizer_source(
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
     ) {
-        source.to_string()
+        resolved
     } else {
         // The queue counts accepted loads per model. Only replace the retry hint with a
         // missing source error when the model has neither a tokenizer nor a load in flight.
@@ -113,6 +122,7 @@ pub(crate) async fn submit_tokenizer_job(
         return;
     };
 
+    let tokenizer_path = resolved.source.to_string();
     info!(
         "Submitting tokenizer registration job for model {} from {}",
         model_id, tokenizer_path
@@ -126,6 +136,8 @@ pub(crate) async fn submit_tokenizer_job(
         cache_config: app_context.router_config.tokenizer_cache.to_option(),
         fail_on_duplicate: false,
         for_worker: true,
+        inferred_from_model_id: resolved.inferred_from_model_id,
+        supersede_inferred: allow_supersede && !resolved.inferred_from_model_id,
     };
 
     if let Err(e) = job_queue
@@ -145,22 +157,35 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedTokenizerSource<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) inferred_from_model_id: bool,
+}
+
 /// Some workers report only `model_id`. Use it after the worker's path labels and the router's
 /// `--tokenizer-path` and `--model-path`, ignoring empty values. If loading that ID fails,
 /// the gateway may fetch a gRPC worker's bundle. For ZMQ, the gateway must be able to load
 /// the fallback ID itself as a path or Hub ID.
-fn tokenizer_source<'a>(
+pub(crate) fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
-) -> Option<&'a str> {
+) -> Option<ResolvedTokenizerSource<'a>> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
-    label("tokenizer_path")
+    let explicit = label("tokenizer_path")
         .or_else(|| label("model_path"))
         .or_else(|| router_tokenizer_path.filter(usable))
-        .or_else(|| router_model_path.filter(usable))
-        .or_else(|| label("model_id"))
+        .or_else(|| router_model_path.filter(usable));
+    let (source, inferred_from_model_id) = match explicit {
+        Some(source) => (source, false),
+        None => (label("model_id")?, true),
+    };
+    Some(ResolvedTokenizerSource {
+        source,
+        inferred_from_model_id,
+    })
 }
 
 #[cfg(test)]

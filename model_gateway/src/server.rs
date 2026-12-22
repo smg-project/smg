@@ -2082,6 +2082,8 @@ async fn start_workflow_engines(
             cache_config: config.router_config.tokenizer_cache.to_option(),
             fail_on_duplicate: false,
             for_worker: false,
+            inferred_from_model_id: false,
+            supersede_inferred: true,
         };
 
         let job = Job::AddTokenizer {

@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
-use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
+use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome, TokenizerProvenance};
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -90,9 +90,9 @@ impl ReleaseTokenizerStep {
     /// and run [`Self::put_back`] separately. A load can hold the per-name lock past the
     /// step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
-        let Some(entry) = app_context
+        let Some((entry, provenance)) = app_context
             .tokenizer_registry
-            .remove_if_id(model_id, entry_id)
+            .remove_if_id_with_provenance(model_id, entry_id)
         else {
             return false;
         };
@@ -101,7 +101,7 @@ impl ReleaseTokenizerStep {
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
             )]
-            tokio::spawn(Self::put_back(Arc::clone(app_context), entry));
+            tokio::spawn(Self::put_back(Arc::clone(app_context), entry, provenance));
             return false;
         }
         app_context.multimodal_config_registry.remove(&entry.id);
@@ -117,13 +117,14 @@ impl ReleaseTokenizerStep {
 
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
     /// in which case its entry wins and the old ID's config and ownership record can go.
-    async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
-        let tokenizer = Arc::clone(&entry.tokenizer);
+    async fn put_back(
+        app_context: Arc<AppContext>,
+        entry: TokenizerEntry,
+        provenance: TokenizerProvenance,
+    ) {
         match app_context
             .tokenizer_registry
-            .load(&entry.id, &entry.name, &entry.source, || async {
-                Ok(tokenizer)
-            })
+            .restore_if_absent(&entry, provenance)
             .await
         {
             Ok(LoadOutcome::Loaded { .. }) => {

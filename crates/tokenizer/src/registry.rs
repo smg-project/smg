@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use rustc_hash::FxBuildHasher;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -8,6 +8,17 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::traits::Tokenizer;
+
+/// Provenance of a registered tokenizer entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TokenizerProvenance {
+    /// Startup, operator, or explicitly labeled source; never superseded in place.
+    #[default]
+    Explicit,
+    /// Worker fallback inferred from `model_id`; an explicit load may supersede it.
+    WorkerInferred,
+}
 
 /// Outcome of a tokenizer load operation
 #[derive(Debug, Clone)]
@@ -27,6 +38,41 @@ impl LoadOutcome {
 
     pub fn is_newly_loaded(&self) -> bool {
         matches!(self, LoadOutcome::Loaded { .. })
+    }
+}
+
+/// Outcome of a provenance-aware tokenizer load operation.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ProvenanceLoadOutcome {
+    Loaded { id: String },
+    Replaced { id: String, replaced_id: String },
+    AlreadyExists { id: String },
+}
+
+impl ProvenanceLoadOutcome {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Loaded { id } | Self::Replaced { id, .. } | Self::AlreadyExists { id } => id,
+        }
+    }
+
+    pub fn is_newly_loaded(&self) -> bool {
+        matches!(self, Self::Loaded { .. } | Self::Replaced { .. })
+    }
+
+    pub fn replaced_id(&self) -> Option<&str> {
+        match self {
+            Self::Replaced { replaced_id, .. } => Some(replaced_id.as_str()),
+            Self::Loaded { .. } | Self::AlreadyExists { .. } => None,
+        }
+    }
+
+    fn into_load_outcome(self) -> LoadOutcome {
+        match self {
+            Self::Loaded { id } | Self::Replaced { id, .. } => LoadOutcome::Loaded { id },
+            Self::AlreadyExists { id } => LoadOutcome::AlreadyExists { id },
+        }
     }
 }
 
@@ -50,6 +96,9 @@ pub struct TokenizerEntry {
     pub tokenizer: Arc<dyn Tokenizer>,
 }
 
+#[derive(Clone)]
+struct StoredEntry(TokenizerEntry, TokenizerProvenance);
+
 /// Tokenizers keyed by UUID, with a name -> UUID secondary index
 ///
 /// - Concurrent access through `DashMap`. The two lookup maps hash with Fx: their keys are the
@@ -58,7 +107,7 @@ pub struct TokenizerEntry {
 /// - Per-name locking prevents duplicate loading.
 pub struct TokenizerRegistry {
     /// Loaded tokenizers by UUID
-    tokenizers: DashMap<String, TokenizerEntry, FxBuildHasher>,
+    tokenizers: DashMap<String, StoredEntry, FxBuildHasher>,
     /// Secondary index: name -> UUID
     name_to_id: DashMap<String, String, FxBuildHasher>,
     loading_locks: DashMap<String, Arc<Mutex<()>>>,
@@ -103,6 +152,50 @@ impl TokenizerRegistry {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<dyn Tokenizer>, String>>,
     {
+        let prov = TokenizerProvenance::Explicit;
+        self.load_with_provenance(id, name, source, prov, false, loader)
+            .await
+            .map(ProvenanceLoadOutcome::into_load_outcome)
+    }
+
+    /// Restore a removed entry with its provenance under the per-name lock only if `name` is absent.
+    pub async fn restore_if_absent(
+        &self,
+        entry: &TokenizerEntry,
+        provenance: TokenizerProvenance,
+    ) -> Result<LoadOutcome, LoadError> {
+        let (id, name, source) = (&entry.id, &entry.name, &entry.source);
+        let tok = Arc::clone(&entry.tokenizer);
+        self.load_with_provenance(id, name, source, provenance, false, || async { Ok(tok) })
+            .await
+            .map(ProvenanceLoadOutcome::into_load_outcome)
+    }
+
+    fn existing_id(&self, name: &str, supersede: bool) -> Option<String> {
+        let id = self.name_to_id.get(name)?;
+        let replaces = supersede
+            && self
+                .tokenizers
+                .get(id.as_str())
+                .is_some_and(|s| s.1 == TokenizerProvenance::WorkerInferred);
+        (!replaces).then(|| id.clone())
+    }
+
+    /// Load and register a tokenizer with `provenance`. When `supersede_inferred` is true and
+    /// `provenance` is [`TokenizerProvenance::Explicit`], replaces an existing
+    /// [`TokenizerProvenance::WorkerInferred`] entry under the per-name lock.
+    pub async fn load_with_provenance<Fut>(
+        &self,
+        id: &str,
+        name: &str,
+        source: &str,
+        provenance: TokenizerProvenance,
+        supersede_inferred: bool,
+        loader: impl FnOnce() -> Fut,
+    ) -> Result<ProvenanceLoadOutcome, LoadError>
+    where
+        Fut: std::future::Future<Output = Result<Arc<dyn Tokenizer>, String>>,
+    {
         if name.is_empty() {
             return Err(LoadError::EmptyName);
         }
@@ -110,12 +203,11 @@ impl TokenizerRegistry {
             return Err(LoadError::EmptySource);
         }
 
+        let supersede = supersede_inferred && provenance == TokenizerProvenance::Explicit;
         // Fast path: already loaded by name
-        if let Some(existing_id) = self.name_to_id.get(name) {
+        if let Some(existing_id) = self.existing_id(name, supersede) {
             debug!("Tokenizer already registered for name: {}", name);
-            return Ok(LoadOutcome::AlreadyExists {
-                id: existing_id.clone(),
-            });
+            return Ok(ProvenanceLoadOutcome::AlreadyExists { id: existing_id });
         }
 
         debug!("Tokenizer cache miss for name: {}", name);
@@ -134,11 +226,9 @@ impl TokenizerRegistry {
         let _mutex_guard = lock.lock_owned().await;
 
         // Re-check under the lock: another load may have published the name meanwhile
-        if let Some(existing_id) = self.name_to_id.get(name) {
+        if let Some(existing_id) = self.existing_id(name, supersede) {
             debug!("Tokenizer loaded by another thread for name: {}", name);
-            return Ok(LoadOutcome::AlreadyExists {
-                id: existing_id.clone(),
-            });
+            return Ok(ProvenanceLoadOutcome::AlreadyExists { id: existing_id });
         }
 
         info!("Loading tokenizer '{}' from source: {}", name, source);
@@ -153,16 +243,32 @@ impl TokenizerRegistry {
             tokenizer,
         };
 
-        // Store the entry first, then publish its name.
-        self.tokenizers.insert(id.to_string(), entry);
-        self.name_to_id.insert(name.to_string(), id.to_string());
+        // Hold the name shard lock across both writes so `remove_by_id(id)` waits.
+        let replaced_id = {
+            let slot = self.name_to_id.entry(name.to_string());
+            self.tokenizers
+                .insert(id.to_string(), StoredEntry(entry, provenance));
+            match slot {
+                Entry::Occupied(mut s) => Some(s.insert(id.to_string())).filter(|old| old != id),
+                Entry::Vacant(s) => {
+                    s.insert(id.to_string());
+                    None
+                }
+            }
+        };
+        if let Some(replaced_id) = replaced_id {
+            self.tokenizers.remove(&replaced_id);
+            info!("Replaced inferred tokenizer '{name}' (old id: {replaced_id}, new id: {id})");
+            let id = id.to_string();
+            return Ok(ProvenanceLoadOutcome::Replaced { id, replaced_id });
+        }
 
         info!(
             "Successfully registered tokenizer '{}' with id: {}",
             name, id
         );
 
-        Ok(LoadOutcome::Loaded { id: id.to_string() })
+        Ok(ProvenanceLoadOutcome::Loaded { id: id.to_string() })
     }
 
     #[cfg(test)]
@@ -173,8 +279,6 @@ impl TokenizerRegistry {
         source: &str,
         tokenizer: Arc<dyn Tokenizer>,
     ) -> Option<String> {
-        use dashmap::mapref::entry::Entry;
-
         match self.name_to_id.entry(name.to_string()) {
             Entry::Occupied(_) => {
                 debug!(
@@ -192,7 +296,10 @@ impl TokenizerRegistry {
                 };
 
                 info!("Registering tokenizer '{}' with id: {}", name, id);
-                self.tokenizers.insert(id.to_string(), entry);
+                self.tokenizers.insert(
+                    id.to_string(),
+                    StoredEntry(entry, TokenizerProvenance::Explicit),
+                );
                 name_entry.insert(id.to_string());
                 Some(id.to_string())
             }
@@ -200,13 +307,21 @@ impl TokenizerRegistry {
     }
 
     pub fn get_by_id(&self, id: &str) -> Option<TokenizerEntry> {
-        self.tokenizers.get(id).map(|e| e.clone())
+        self.tokenizers.get(id).map(|e| e.0.clone())
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<TokenizerEntry> {
         self.name_to_id
             .get(name)
-            .and_then(|id| self.tokenizers.get(id.as_str()).map(|e| e.clone()))
+            .and_then(|id| self.tokenizers.get(id.as_str()).map(|e| e.0.clone()))
+    }
+
+    pub fn get_by_name_with_provenance(
+        &self,
+        name: &str,
+    ) -> Option<(TokenizerEntry, TokenizerProvenance)> {
+        let id = self.name_to_id.get(name)?;
+        self.tokenizers.get(id.as_str()).map(|s| (s.0.clone(), s.1))
     }
 
     /// Get a tokenizer, trying the name first, then the ID
@@ -214,17 +329,22 @@ impl TokenizerRegistry {
         let by_name = self.name_to_id.get(name_or_id).and_then(|id| {
             self.tokenizers
                 .get(id.as_str())
-                .map(|e| Arc::clone(&e.tokenizer))
+                .map(|e| Arc::clone(&e.0.tokenizer))
         });
         by_name.or_else(|| {
             self.tokenizers
                 .get(name_or_id)
-                .map(|e| Arc::clone(&e.tokenizer))
+                .map(|e| Arc::clone(&e.0.tokenizer))
         })
     }
 
     pub fn contains(&self, name: &str) -> bool {
         self.name_to_id.contains_key(name)
+    }
+
+    pub fn provenance_of(&self, name: &str) -> Option<TokenizerProvenance> {
+        let id = self.name_to_id.get(name)?;
+        self.tokenizers.get(id.as_str()).map(|s| s.1)
     }
 
     pub fn contains_id(&self, id: &str) -> bool {
@@ -242,7 +362,7 @@ impl TokenizerRegistry {
     /// List all registered tokenizers, sorted by name.
     pub fn list(&self) -> Vec<TokenizerEntry> {
         let mut entries: Vec<TokenizerEntry> =
-            self.tokenizers.iter().map(|e| e.value().clone()).collect();
+            self.tokenizers.iter().map(|e| e.0.clone()).collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries
     }
@@ -255,10 +375,10 @@ impl TokenizerRegistry {
     /// together) goes by its ID alone, and the name stays that other entry's. That publication
     /// is held read-locked through the removal, so a removal of the other entry by name or a
     /// put-back of this one under its ID waits on it, and no name is left mapping to a removed
-    /// entry. An entry `load` has stored and not yet published is not taken, so a name never
-    /// outlives its entry.
+    /// entry. `load` holds the name shard across storing and publishing (so a racing `remove_by_id`
+    /// waits instead of taking it as an orphan), and an unpublished entry is not taken.
     pub fn remove_by_id(&self, id: &str) -> Option<TokenizerEntry> {
-        let name = self.tokenizers.get(id)?.name.clone();
+        let name = self.tokenizers.get(id)?.0.name.clone();
         if let Some(entry) = self.remove_if_id(&name, id) {
             return Some(entry);
         }
@@ -268,26 +388,32 @@ impl TokenizerRegistry {
         if published.as_str() == id {
             return None;
         }
-        self.tokenizers.remove(id).map(|(_, entry)| entry)
+        self.tokenizers.remove(id).map(|(_, s)| s.0)
     }
 
     /// Remove the tokenizer under `name` when it is the entry with `id`
     ///
     /// For a removal that read the entry under its name and acts later: the name is taken
-    /// first, and only while it maps to `id`, then the entry under `id`. An entry `load` has
-    /// stored and not yet published (no name yet) is left alone, as is one that replaced the
-    /// inspected entry under the name (another ID). A name never outlives the entry it maps to.
-    /// Returns the entry if it was taken.
+    /// first, and only while it maps to `id`, then the entry under `id`. An unpublished entry
+    /// (e.g. mid-`remove`) or a replacement under another ID is left alone; a racing `load` holds
+    /// the name shard across both writes. Returns the entry if it was taken.
     pub fn remove_if_id(&self, name: &str, id: &str) -> Option<TokenizerEntry> {
-        self.name_to_id
-            .remove_if(name, |_, published| published == id)?;
-        self.tokenizers.remove(id).map(|(_, entry)| entry)
+        self.remove_if_id_with_provenance(name, id).map(|(e, _)| e)
+    }
+
+    pub fn remove_if_id_with_provenance(
+        &self,
+        name: &str,
+        id: &str,
+    ) -> Option<(TokenizerEntry, TokenizerProvenance)> {
+        self.name_to_id.remove_if(name, |_, cur| cur == id)?;
+        self.tokenizers.remove(id).map(|(_, s)| (s.0, s.1))
     }
 
     /// Remove a tokenizer by name; returns the entry if it was present.
     pub fn remove(&self, name: &str) -> Option<TokenizerEntry> {
         if let Some((_, id)) = self.name_to_id.remove(name) {
-            self.tokenizers.remove(&id).map(|(_, e)| e)
+            self.tokenizers.remove(&id).map(|(_, s)| s.0)
         } else {
             None
         }
@@ -325,7 +451,10 @@ mod tests {
     use dashmap::try_result::TryResult;
     use tokio::{sync::oneshot, time::sleep};
 
-    use crate::{mock::MockTokenizer, traits::Tokenizer, LoadError, TokenizerRegistry};
+    use crate::{
+        mock::MockTokenizer, traits::Tokenizer, LoadError, LoadOutcome, ProvenanceLoadOutcome,
+        TokenizerProvenance, TokenizerRegistry,
+    };
 
     #[tokio::test]
     async fn test_basic_operations() {
@@ -633,9 +762,9 @@ mod tests {
         assert!(registry.remove_if_id("model1", &id).is_none());
     }
 
-    /// `load` stores the entry, then publishes its name: a removal that took the stored entry
-    /// between the writes would leave the name mapping to nothing, so the removal by name and ID
-    /// takes nothing until the name is published.
+    /// A removal by name and ID while the name mapping is absent (for example between `remove`'s
+    /// two writes, name first and then entry) leaves the stored entry alone until a name mapping
+    /// is present.
     #[tokio::test]
     async fn test_remove_if_id_leaves_an_entry_not_yet_published() {
         let registry = TokenizerRegistry::new();
@@ -646,13 +775,14 @@ mod tests {
             })
             .await
             .unwrap();
-        // The registry as `load` leaves it between its two writes.
+        // The registry with `name_to_id` cleared before the `tokenizers` entry is removed
+        // (as between `remove`'s two writes).
         let (_, published) = registry.name_to_id.remove("model1").unwrap();
 
         assert!(registry.remove_if_id("model1", &id).is_none());
         assert!(registry.contains_id(&id), "the stored entry is not taken");
 
-        // The publish lands whole.
+        // With the name mapping present again, `remove_if_id` takes the entry.
         registry.name_to_id.insert("model1".to_string(), published);
         assert_eq!(registry.get_by_name("model1").unwrap().id, id);
         assert_eq!(registry.remove_if_id("model1", &id).unwrap().id, id);
@@ -690,8 +820,9 @@ mod tests {
         assert!(registry.is_empty());
     }
 
-    /// A removal by ID between `load`'s two writes takes nothing, so the publish lands whole
-    /// and the next removal takes the entry.
+    /// A removal by ID while the name mapping is absent (for example between `remove`'s two
+    /// writes, name first and then entry) leaves the stored entry alone; once a name mapping is
+    /// present, `remove_by_id` takes the entry.
     #[tokio::test]
     async fn test_remove_by_id_leaves_an_entry_not_yet_published() {
         let registry = TokenizerRegistry::new();
@@ -702,16 +833,174 @@ mod tests {
             })
             .await
             .unwrap();
-        // The registry as `load` leaves it between its two writes.
+        // The registry with `name_to_id` cleared before the `tokenizers` entry is removed
+        // (as between `remove`'s two writes).
         let (_, published) = registry.name_to_id.remove("model1").unwrap();
 
         assert!(registry.remove_by_id(&id).is_none());
         assert!(registry.contains_id(&id), "the stored entry is not taken");
 
-        // The publish lands whole, and the removal takes the entry then.
+        // With the name mapping present again, `remove_by_id` takes the entry.
         registry.name_to_id.insert("model1".to_string(), published);
         assert_eq!(registry.remove_by_id(&id).unwrap().id, id);
         assert!(registry.is_empty());
+    }
+
+    /// On a supersede, `load_with_provenance` holds the name's shard write lock across storing the
+    /// new entry so `remove_by_id(new_id)` waits on the name lock instead of deleting it as an
+    /// orphan while the name still points at the old ID.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_supersede_holds_names_publication_before_storing_new_entry() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let old_id = TokenizerRegistry::generate_id();
+        registry
+            .load_with_provenance(
+                &old_id,
+                "model1",
+                "inferred",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        // Hold `old_id`'s `tokenizers` shard read-locked and pick a `new_id` on the same shard so
+        // `tokenizers.insert(new_id, entry)` parks deterministically until `parked` drops.
+        let parked = registry.tokenizers.get(&old_id).unwrap();
+        let new_id = loop {
+            let candidate = TokenizerRegistry::generate_id();
+            if candidate != old_id
+                && matches!(
+                    registry.tokenizers.try_get_mut(&candidate),
+                    TryResult::Locked
+                )
+            {
+                break candidate;
+            }
+        };
+
+        let (loaded_tx, loaded_rx) = oneshot::channel();
+        let (publish_tx, publish_rx) = oneshot::channel();
+        let supersede = {
+            let registry = Arc::clone(&registry);
+            let new_id = new_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &new_id,
+                        "model1",
+                        "explicit",
+                        TokenizerProvenance::Explicit,
+                        true,
+                        || async move {
+                            loaded_tx.send(()).unwrap();
+                            publish_rx.await.unwrap();
+                            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                        },
+                    )
+                    .await
+            })
+        };
+        loaded_rx.await.unwrap();
+        publish_tx.send(()).unwrap();
+
+        // While `tokenizers.insert` is parked, the name's shard must already be write-locked
+        // (twice running, a millisecond apart, matching the orphan-removal lock test below).
+        let mut locked = 0;
+        for _ in 0..500 {
+            if matches!(registry.name_to_id.try_get_mut("model1"), TryResult::Locked) {
+                locked += 1;
+                if locked == 2 {
+                    break;
+                }
+            } else {
+                locked = 0;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        drop(parked);
+        let outcome = supersede.await.unwrap().unwrap();
+        assert_eq!(
+            locked, 2,
+            "supersede must hold the name's shard lock while storing the new entry"
+        );
+        assert_eq!(outcome.id(), new_id);
+        assert_eq!(outcome.replaced_id(), Some(old_id.as_str()));
+        assert_eq!(registry.get_by_name("model1").unwrap().id, new_id);
+        assert!(!registry.contains_id(&old_id));
+    }
+
+    /// Racing `remove_by_id(new_id)` against a supersede never leaves a name pointing at a
+    /// deleted entry (`contains(name) && get_by_name(name).is_none()`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_remove_by_id_racing_supersede_leaves_no_dangling_name() {
+        for _ in 0..100 {
+            let registry = Arc::new(TokenizerRegistry::new());
+            let old_id = TokenizerRegistry::generate_id();
+            registry
+                .load_with_provenance(
+                    &old_id,
+                    "model1",
+                    "inferred",
+                    TokenizerProvenance::WorkerInferred,
+                    false,
+                    || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+                )
+                .await
+                .unwrap();
+
+            let new_id = TokenizerRegistry::generate_id();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let remover = {
+                let registry = Arc::clone(&registry);
+                let new_id = new_id.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::task::spawn_blocking(move || {
+                    barrier.wait();
+                    for _ in 0..256 {
+                        if let Some(entry) = registry.remove_by_id(&new_id) {
+                            return Some(entry.id);
+                        }
+                    }
+                    None
+                })
+            };
+            let supersede = {
+                let registry = Arc::clone(&registry);
+                let new_id = new_id.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    registry
+                        .load_with_provenance(
+                            &new_id,
+                            "model1",
+                            "explicit",
+                            TokenizerProvenance::Explicit,
+                            true,
+                            || async move {
+                                barrier.wait();
+                                Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                            },
+                        )
+                        .await
+                        .unwrap()
+                })
+            };
+
+            let _ = supersede.await.unwrap();
+            let removed = remover.await.unwrap();
+            if registry.contains("model1") {
+                assert!(
+                    registry.get_by_name("model1").is_some(),
+                    "name must never outlive its entry (removed={removed:?})"
+                );
+            }
+            if removed.is_some() {
+                assert!(!registry.contains("model1"));
+                assert!(registry.is_empty());
+            }
+        }
     }
 
     /// Yields until the per-name lock under `name` has `clones` strong references (the map's
@@ -895,5 +1184,482 @@ mod tests {
             "the cancelled waiter removes the entry"
         );
         assert_eq!(registry.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_explicit_load_supersedes_worker_inferred_entry() {
+        let registry = TokenizerRegistry::new();
+        let inferred_id = TokenizerRegistry::generate_id();
+        let inferred_tok = Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>;
+
+        let first = registry
+            .load_with_provenance(
+                &inferred_id,
+                "model1",
+                "inferred-source",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || {
+                    let tok = Arc::clone(&inferred_tok);
+                    async move { Ok(tok) }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            first,
+            ProvenanceLoadOutcome::Loaded { ref id } if id == &inferred_id
+        ));
+        assert_eq!(
+            registry.provenance_of("model1"),
+            Some(TokenizerProvenance::WorkerInferred)
+        );
+
+        // Plain `load` and non-superseding `load_with_provenance` keep the inferred entry.
+        let plain_id = TokenizerRegistry::generate_id();
+        let plain = registry
+            .load(&plain_id, "model1", "plain-source", || async {
+                panic!("plain load must not supersede existing entries");
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            plain,
+            LoadOutcome::AlreadyExists { ref id } if id == &inferred_id
+        ));
+        let non_superseding = registry
+            .load_with_provenance(
+                &plain_id,
+                "model1",
+                "non-superseding-explicit",
+                TokenizerProvenance::Explicit,
+                false,
+                || async {
+                    panic!("supersede_inferred = false must not supersede inferred entries");
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!non_superseding.is_newly_loaded());
+        assert_eq!(non_superseding.id(), inferred_id);
+
+        let in_flight = registry.get("model1").unwrap();
+        assert!(Arc::ptr_eq(&in_flight, &inferred_tok));
+
+        let explicit_id = TokenizerRegistry::generate_id();
+        let explicit_tok = Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>;
+        let second = registry
+            .load_with_provenance(
+                &explicit_id,
+                "model1",
+                "explicit-source",
+                TokenizerProvenance::Explicit,
+                true,
+                || {
+                    let tok = Arc::clone(&explicit_tok);
+                    async move { Ok(tok) }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(second.is_newly_loaded());
+        assert_eq!(second.id(), explicit_id);
+        assert_eq!(second.replaced_id(), Some(inferred_id.as_str()));
+        assert_eq!(
+            registry.provenance_of("model1"),
+            Some(TokenizerProvenance::Explicit)
+        );
+
+        let (entry, provenance) = registry.get_by_name_with_provenance("model1").unwrap();
+        assert_eq!(entry.id, explicit_id);
+        assert_eq!(entry.source, "explicit-source");
+        assert_eq!(provenance, TokenizerProvenance::Explicit);
+        assert!(Arc::ptr_eq(&entry.tokenizer, &explicit_tok));
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.contains_id(&inferred_id));
+
+        // In-flight handle acquired before replacement keeps encoding cleanly.
+        let encoded = in_flight.encode("hello world", false).unwrap();
+        assert!(!encoded.token_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_explicit_entry_is_never_superseded() {
+        let registry = TokenizerRegistry::new();
+        let explicit_id = TokenizerRegistry::generate_id();
+
+        registry
+            .load(&explicit_id, "model1", "explicit-source", || async {
+                Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .unwrap();
+
+        for (source, provenance) in [
+            ("second-explicit", TokenizerProvenance::Explicit),
+            ("inferred-source", TokenizerProvenance::WorkerInferred),
+        ] {
+            let other_id = TokenizerRegistry::generate_id();
+            let outcome = registry
+                .load_with_provenance(&other_id, "model1", source, provenance, true, || async {
+                    panic!("loader must not run when an explicit entry already exists");
+                })
+                .await
+                .unwrap();
+            assert!(!outcome.is_newly_loaded());
+            assert_eq!(outcome.id(), explicit_id);
+            assert_eq!(outcome.replaced_id(), None);
+        }
+
+        let entry = registry.get_by_name("model1").unwrap();
+        assert_eq!(entry.id, explicit_id);
+        assert_eq!(entry.source, "explicit-source");
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_worker_inferred_does_not_supersede_worker_inferred() {
+        let registry = TokenizerRegistry::new();
+        let id1 = TokenizerRegistry::generate_id();
+        let id2 = TokenizerRegistry::generate_id();
+
+        registry
+            .load_with_provenance(
+                &id1,
+                "model1",
+                "inferred-1",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        let outcome = registry
+            .load_with_provenance(
+                &id2,
+                "model1",
+                "inferred-2",
+                TokenizerProvenance::WorkerInferred,
+                true,
+                || async { panic!("second inferred load must not call loader") },
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.is_newly_loaded());
+        assert_eq!(outcome.id(), id1);
+        assert_eq!(registry.get_by_name("model1").unwrap().source, "inferred-1");
+    }
+
+    #[tokio::test]
+    async fn test_failed_explicit_supersede_keeps_worker_inferred_entry() {
+        let registry = TokenizerRegistry::new();
+        let inferred_id = TokenizerRegistry::generate_id();
+
+        registry
+            .load_with_provenance(
+                &inferred_id,
+                "model1",
+                "inferred-source",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        let explicit_id = TokenizerRegistry::generate_id();
+        let err = registry
+            .load_with_provenance(
+                &explicit_id,
+                "model1",
+                "bad-explicit",
+                TokenizerProvenance::Explicit,
+                true,
+                || async { Err("path not found".to_string()) },
+            )
+            .await;
+        assert!(matches!(err, Err(LoadError::LoadFailed(_))));
+
+        let (entry, provenance) = registry.get_by_name_with_provenance("model1").unwrap();
+        assert_eq!(entry.id, inferred_id);
+        assert_eq!(entry.source, "inferred-source");
+        assert_eq!(provenance, TokenizerProvenance::WorkerInferred);
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_explicit_load_supersedes_in_flight_inferred_load() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let (inferred_started_tx, inferred_started_rx) = oneshot::channel();
+        let (inferred_finish_tx, inferred_finish_rx) = oneshot::channel();
+        let inferred_id = TokenizerRegistry::generate_id();
+
+        let inferred_task = {
+            let registry = Arc::clone(&registry);
+            let inferred_id = inferred_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &inferred_id,
+                        "model1",
+                        "inferred-source",
+                        TokenizerProvenance::WorkerInferred,
+                        false,
+                        || async move {
+                            inferred_started_tx.send(()).unwrap();
+                            inferred_finish_rx.await.unwrap();
+                            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                        },
+                    )
+                    .await
+            })
+        };
+        inferred_started_rx.await.unwrap();
+
+        let explicit_id = TokenizerRegistry::generate_id();
+        let explicit_task = {
+            let registry = Arc::clone(&registry);
+            let explicit_id = explicit_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &explicit_id,
+                        "model1",
+                        "explicit-source",
+                        TokenizerProvenance::Explicit,
+                        true,
+                        || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+                    )
+                    .await
+            })
+        };
+        // Both loads share the same per-name lock (map + inferred + explicit = 3).
+        wait_for_lock_clones(&registry, "model1", 3).await;
+
+        inferred_finish_tx.send(()).unwrap();
+        let inferred_outcome = inferred_task.await.unwrap().unwrap();
+        assert!(matches!(
+            inferred_outcome,
+            ProvenanceLoadOutcome::Loaded { ref id } if id == &inferred_id
+        ));
+
+        let explicit_outcome = explicit_task.await.unwrap().unwrap();
+        assert_eq!(explicit_outcome.id(), explicit_id);
+        assert_eq!(explicit_outcome.replaced_id(), Some(inferred_id.as_str()));
+
+        let (entry, provenance) = registry.get_by_name_with_provenance("model1").unwrap();
+        assert_eq!(entry.id, explicit_id);
+        assert_eq!(entry.source, "explicit-source");
+        assert_eq!(provenance, TokenizerProvenance::Explicit);
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.contains_id(&inferred_id));
+        assert!(registry.loading_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_inferred_load_waiting_on_explicit_load_does_not_replace_it() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let (explicit_started_tx, explicit_started_rx) = oneshot::channel();
+        let (explicit_finish_tx, explicit_finish_rx) = oneshot::channel();
+        let explicit_id = TokenizerRegistry::generate_id();
+
+        let explicit_task = {
+            let registry = Arc::clone(&registry);
+            let explicit_id = explicit_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &explicit_id,
+                        "model1",
+                        "explicit-source",
+                        TokenizerProvenance::Explicit,
+                        true,
+                        || async move {
+                            explicit_started_tx.send(()).unwrap();
+                            explicit_finish_rx.await.unwrap();
+                            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                        },
+                    )
+                    .await
+            })
+        };
+        explicit_started_rx.await.unwrap();
+
+        let inferred_id = TokenizerRegistry::generate_id();
+        let inferred_task = {
+            let registry = Arc::clone(&registry);
+            let inferred_id = inferred_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &inferred_id,
+                        "model1",
+                        "inferred-source",
+                        TokenizerProvenance::WorkerInferred,
+                        false,
+                        || async {
+                            panic!("waiting inferred load must not run after explicit publishes");
+                        },
+                    )
+                    .await
+            })
+        };
+        wait_for_lock_clones(&registry, "model1", 3).await;
+
+        explicit_finish_tx.send(()).unwrap();
+        assert!(explicit_task.await.unwrap().unwrap().is_newly_loaded());
+        let inferred_outcome = inferred_task.await.unwrap().unwrap();
+        assert!(!inferred_outcome.is_newly_loaded());
+        assert_eq!(inferred_outcome.id(), explicit_id);
+
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.get_by_name("model1").unwrap().id, explicit_id);
+        assert!(registry.loading_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_explicit_loads_against_inferred_entry_load_once() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let inferred_id = TokenizerRegistry::generate_id();
+        registry
+            .load_with_provenance(
+                &inferred_id,
+                "model1",
+                "inferred-source",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        let (first_started_tx, first_started_rx) = oneshot::channel();
+        let (first_finish_tx, first_finish_rx) = oneshot::channel();
+        let first_id = TokenizerRegistry::generate_id();
+        let first = {
+            let registry = Arc::clone(&registry);
+            let first_id = first_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &first_id,
+                        "model1",
+                        "explicit-1",
+                        TokenizerProvenance::Explicit,
+                        true,
+                        || async move {
+                            first_started_tx.send(()).unwrap();
+                            first_finish_rx.await.unwrap();
+                            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                        },
+                    )
+                    .await
+            })
+        };
+        first_started_rx.await.unwrap();
+
+        let second_id = TokenizerRegistry::generate_id();
+        let second = {
+            let registry = Arc::clone(&registry);
+            let second_id = second_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &second_id,
+                        "model1",
+                        "explicit-2",
+                        TokenizerProvenance::Explicit,
+                        true,
+                        || async {
+                            panic!("second explicit load must see the first explicit entry");
+                        },
+                    )
+                    .await
+            })
+        };
+        wait_for_lock_clones(&registry, "model1", 3).await;
+
+        first_finish_tx.send(()).unwrap();
+        let first_outcome = first.await.unwrap().unwrap();
+        assert_eq!(first_outcome.id(), first_id);
+        assert_eq!(first_outcome.replaced_id(), Some(inferred_id.as_str()));
+
+        let second_outcome = second.await.unwrap().unwrap();
+        assert!(!second_outcome.is_newly_loaded());
+        assert_eq!(second_outcome.id(), first_id);
+
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.get_by_name("model1").unwrap().id, first_id);
+        assert!(!registry.contains_id(&inferred_id));
+        assert!(registry.loading_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_restore_if_absent_preserves_provenance_and_never_supersedes() {
+        let registry = TokenizerRegistry::new();
+        let inferred_id = TokenizerRegistry::generate_id();
+        registry
+            .load_with_provenance(
+                &inferred_id,
+                "model1",
+                "inferred-source",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        let (removed, provenance) = registry
+            .remove_if_id_with_provenance("model1", &inferred_id)
+            .unwrap();
+        assert_eq!(provenance, TokenizerProvenance::WorkerInferred);
+
+        let restored = registry
+            .restore_if_absent(&removed, provenance)
+            .await
+            .unwrap();
+        assert!(matches!(restored, LoadOutcome::Loaded { ref id } if id == &inferred_id));
+        assert_eq!(
+            registry.provenance_of("model1"),
+            Some(TokenizerProvenance::WorkerInferred)
+        );
+
+        // Restoring an explicit entry must not supersede a fresh worker-inferred entry.
+        let explicit_id = TokenizerRegistry::generate_id();
+        registry
+            .load(&explicit_id, "model2", "old-explicit", || async {
+                Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .unwrap();
+        let (removed_explicit, explicit_prov) = registry
+            .remove_if_id_with_provenance("model2", &explicit_id)
+            .unwrap();
+        assert_eq!(explicit_prov, TokenizerProvenance::Explicit);
+        let fresh_inferred_id = TokenizerRegistry::generate_id();
+        registry
+            .load_with_provenance(
+                &fresh_inferred_id,
+                "model2",
+                "fresh-inferred",
+                TokenizerProvenance::WorkerInferred,
+                false,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        let outcome = registry
+            .restore_if_absent(&removed_explicit, explicit_prov)
+            .await
+            .unwrap();
+        assert!(!outcome.is_newly_loaded());
+        assert_eq!(outcome.id(), fresh_inferred_id);
+        assert_eq!(
+            registry.get_by_name("model2").unwrap().id,
+            fresh_inferred_id
+        );
     }
 }

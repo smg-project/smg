@@ -39,7 +39,7 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
-    let workers = tokenizer_workers(&registry, "m");
+    let workers = tokenizer_workers(&registry, "m", None);
     let statuses: Vec<_> = workers.iter().map(|worker| worker.status()).collect();
     assert_eq!(statuses, [Ready, Pending]);
 }
@@ -151,6 +151,8 @@ fn test_tokenizer_config_request_serialization() {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -186,6 +188,8 @@ fn test_tokenizer_config_request_fail_on_duplicate_true() {
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -209,6 +213,8 @@ fn test_tokenizer_config_request_with_cache() {
         }),
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -418,6 +424,8 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
         cache_config: None,
         fail_on_duplicate: false,
         for_worker,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
     };
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -472,6 +480,61 @@ async fn a_workers_load_that_publishes_after_its_last_worker_left_releases_the_e
     assert!(!app_context.worker_loaded_tokenizers.contains("t1"));
 }
 
+#[tokio::test]
+async fn a_superseding_worker_load_that_publishes_after_the_last_worker_left_releases_both_ids() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let app_context = app_context(serving("m"));
+
+    let inferred = TokenizerConfigRequest {
+        id: "t-inferred".to_string(),
+        for_worker: true,
+        inferred_from_model_id: true,
+        ..request("m", dir.path())
+    };
+    let entry = registered(&app_context, inferred).await;
+    assert_eq!(entry.id, "t-inferred");
+    assert!(app_context.worker_loaded_tokenizers.contains("t-inferred"));
+
+    // All workers leave before the superseding explicit worker load finishes.
+    for worker in app_context.worker_registry.get_by_model("m").iter() {
+        app_context.worker_registry.remove_by_url(worker.url());
+    }
+    load(&app_context, "t-explicit", "m", source, true).await;
+
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert_eq!(app_context.tokenizer_registry.len(), 0);
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-inferred"));
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-explicit"));
+}
+
+#[tokio::test]
+async fn an_operator_load_superseding_a_worker_inferred_entry_clears_worker_ownership() {
+    let dir = test_support::tokenizer_dir();
+    let app_context = app_context(serving("m"));
+
+    let inferred = TokenizerConfigRequest {
+        id: "t-inferred".to_string(),
+        for_worker: true,
+        inferred_from_model_id: true,
+        ..request("m", dir.path())
+    };
+    registered(&app_context, inferred).await;
+    assert!(app_context.worker_loaded_tokenizers.contains("t-inferred"));
+
+    let operator = TokenizerConfigRequest {
+        id: "t-operator".to_string(),
+        for_worker: false,
+        inferred_from_model_id: false,
+        fail_on_duplicate: true,
+        ..request("m", dir.path())
+    };
+    let entry = registered(&app_context, operator).await;
+    assert_eq!(entry.id, "t-operator");
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-inferred"));
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-operator"));
+}
+
 /// A failed job keeps the fetch error: it names the first failure, not
 /// one for every worker tried.
 #[tokio::test]
@@ -494,7 +557,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, None)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -517,6 +580,8 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
     }
 }
 
@@ -922,8 +987,8 @@ async fn a_names_chat_template_and_cache_stay_its_own() {
         .is_none());
 }
 
-/// A local load that fails on its chat template falls through to the
-/// workers, as every other local failure does, where the gateway runs
+/// A worker load that fails on its chat template locally falls through to the
+/// workers, as every other worker local failure does, where the gateway runs
 /// without remote code.
 #[tokio::test]
 async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
@@ -932,7 +997,13 @@ async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
     let app_context = app_context(WorkerRegistry::new());
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
-        create_tokenizer_workflow_data(request("unreadable", dir.path()), Arc::clone(&app_context)),
+        create_tokenizer_workflow_data(
+            TokenizerConfigRequest {
+                for_worker: true,
+                ..request("unreadable", dir.path())
+            },
+            Arc::clone(&app_context),
+        ),
     );
 
     let error = LoadTokenizerStep
@@ -1029,6 +1100,281 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
 
     assert!(released.is_ok(), "{:?}", released.err());
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
+}
+
+use smg_grpc_client::mlx_proto::mlx_engine_server::{MlxEngine, MlxEngineServer};
+use tokio::sync::mpsc;
+
+struct StubMlxTokenizerServer {
+    bundle: StreamBundle,
+}
+
+#[async_trait::async_trait]
+impl MlxEngine for StubMlxTokenizerServer {
+    type GenerateStream = tokio_stream::wrappers::ReceiverStream<
+        Result<smg_grpc_client::mlx_proto::GenerateResponse, Status>,
+    >;
+    type GetTokenizerStream = tokio_stream::wrappers::ReceiverStream<
+        Result<smg_grpc_client::common_proto::GetTokenizerChunk, Status>,
+    >;
+
+    async fn generate(
+        &self,
+        _: Request<smg_grpc_client::mlx_proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        Err(Status::unimplemented("stub"))
+    }
+
+    async fn health_check(
+        &self,
+        _: Request<smg_grpc_client::mlx_proto::HealthCheckRequest>,
+    ) -> Result<Response<smg_grpc_client::mlx_proto::HealthCheckResponse>, Status> {
+        Err(Status::unimplemented("stub"))
+    }
+
+    async fn abort(
+        &self,
+        _: Request<smg_grpc_client::mlx_proto::AbortRequest>,
+    ) -> Result<Response<smg_grpc_client::mlx_proto::AbortResponse>, Status> {
+        Err(Status::unimplemented("stub"))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: Request<smg_grpc_client::mlx_proto::GetModelInfoRequest>,
+    ) -> Result<Response<smg_grpc_client::mlx_proto::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("stub"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: Request<smg_grpc_client::mlx_proto::GetServerInfoRequest>,
+    ) -> Result<Response<smg_grpc_client::mlx_proto::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("stub"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: Request<smg_grpc_client::common_proto::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx
+            .send(Ok(smg_grpc_client::common_proto::GetTokenizerChunk {
+                data: self.bundle.compressed_data.clone(),
+                sha256: self.bundle.sha256.clone(),
+            }))
+            .await;
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+    }
+}
+
+async fn spawn_mlx_tokenizer_server(template: &str) -> (String, tokio::task::JoinHandle<()>) {
+    let dir = test_support::tokenizer_dir();
+    let tokenizer_json = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let bundle = bundle_of([
+        ("tokenizer.json", tokenizer_json),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({ "chat_template": template }).to_string(),
+        ),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server = MlxEngineServer::new(StubMlxTokenizerServer { bundle });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test gRPC server aborted before test returns"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(server)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    (format!("grpc://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn an_unreadable_explicit_source_does_not_promote_an_inferred_workers_bundle() {
+    use smg_worker::identity::basic::RuntimeType;
+
+    let (url_a, handle_a) = spawn_mlx_tokenizer_server("from-worker-a").await;
+    let (url_b, handle_b) = spawn_mlx_tokenizer_server("from-worker-b").await;
+
+    let workers = WorkerRegistry::new();
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url_a)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .status(WorkerStatus::Ready)
+            .label("model_id", "m")
+            .build(),
+    );
+    workers.register(worker_a).unwrap();
+    let app_context = app_context(workers);
+
+    // Seed Worker A's inferred bundle under "m".
+    let inferred_req = TokenizerConfigRequest {
+        id: "tok-inferred".to_string(),
+        name: "m".to_string(),
+        source: "/not-on-gateway/inferred".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+        inferred_from_model_id: true,
+        supersede_inferred: false,
+    };
+    let entry = registered(&app_context, inferred_req).await;
+    assert_eq!(entry.id, "tok-inferred");
+    assert_eq!(rendered(&entry), "from-worker-a");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
+    );
+
+    // An unreadable explicit path with no matching worker (both worker and operator) must fail
+    // and preserve Worker A's WorkerInferred entry instead of promoting Worker A's bundle.
+    for for_worker in [true, false] {
+        let bad_explicit = TokenizerConfigRequest {
+            id: format!("tok-bad-{for_worker}"),
+            name: "m".to_string(),
+            source: "/no/such/explicit/tokenizer".to_string(),
+            chat_template_path: None,
+            cache_config: None,
+            fail_on_duplicate: !for_worker,
+            for_worker,
+            inferred_from_model_id: false,
+            supersede_inferred: true,
+        };
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            create_tokenizer_workflow_data(bad_explicit, Arc::clone(&app_context)),
+        );
+        let result = LoadTokenizerStep.execute(&mut ctx).await;
+        assert!(
+            result.is_err(),
+            "unreadable explicit source (for_worker={for_worker}) must not promote inferred worker bundle"
+        );
+        assert_eq!(
+            app_context.tokenizer_registry.get_by_name("m").unwrap().id,
+            "tok-inferred"
+        );
+        assert_eq!(
+            app_context.tokenizer_registry.provenance_of("m"),
+            Some(TokenizerProvenance::WorkerInferred)
+        );
+    }
+
+    // A pending worker B whose explicit tokenizer_path label matches the unreadable gateway path
+    // supplies its own bundle instead of Ready Worker A's bundle and promotes to Explicit.
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url_b)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .status(WorkerStatus::Pending)
+            .label("tokenizer_path", "/pod-b/tokenizer")
+            .build(),
+    );
+    app_context.worker_registry.register(worker_b).unwrap();
+
+    let matching_explicit = TokenizerConfigRequest {
+        id: "tok-worker-b".to_string(),
+        name: "m".to_string(),
+        source: "/pod-b/tokenizer".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
+    };
+    let replaced = registered(&app_context, matching_explicit).await;
+    assert_eq!(replaced.id, "tok-worker-b");
+    assert_eq!(rendered(&replaced), "from-worker-b");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::Explicit)
+    );
+
+    handle_a.abort();
+    handle_b.abort();
+}
+
+#[tokio::test]
+async fn an_unreadable_non_worker_source_never_falls_back_to_worker_bundles() {
+    use smg_worker::identity::basic::RuntimeType;
+
+    let (url, handle) = spawn_mlx_tokenizer_server("from-worker").await;
+    let workers = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .status(WorkerStatus::Ready)
+            .label("tokenizer_path", "/no/such/operator/source")
+            .build(),
+    );
+    workers.register(worker).unwrap();
+    let app_context = app_context(workers);
+
+    let operator_req = || TokenizerConfigRequest {
+        id: "tok-op".to_string(),
+        name: "m".to_string(),
+        source: "/no/such/operator/source".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: true,
+        for_worker: false,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
+    };
+
+    // Seed an inferred entry, fail the first attempt, then delete the inferred entry before
+    // retrying (simulating DELETE during the workflow retry delay). Neither attempt may fall back
+    // to the gRPC worker's bundle.
+    let inferred = TokenizerConfigRequest {
+        id: "tok-inferred".to_string(),
+        name: "m".to_string(),
+        source: "/not-on-gateway/inferred".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+        inferred_from_model_id: true,
+        supersede_inferred: false,
+    };
+    registered(&app_context, inferred).await;
+
+    let mut attempt1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(operator_req(), Arc::clone(&app_context)),
+    );
+    assert!(
+        LoadTokenizerStep.execute(&mut attempt1).await.is_err(),
+        "operator load must fail while inferred entry exists"
+    );
+
+    assert!(app_context.tokenizer_registry.remove("m").is_some());
+
+    let mut retry_after_delete = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(operator_req(), Arc::clone(&app_context)),
+    );
+    let retry_result = LoadTokenizerStep.execute(&mut retry_after_delete).await;
+    assert!(
+        retry_result.is_err(),
+        "operator/startup load (!for_worker) must never fall back to a worker bundle after DELETE"
+    );
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+
+    handle.abort();
 }
 
 type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
@@ -1274,7 +1620,7 @@ fn dp_ranks_of_one_engine_deduplicate_to_one_tokenizer_worker_preserving_ready_p
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", None);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| (worker.base_url().to_owned(), worker.status()))
@@ -1326,7 +1672,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, None)
         .await
         .expect("failover to second engine should succeed");
 
@@ -1360,7 +1706,7 @@ fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers()
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", None);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| {
@@ -1411,7 +1757,7 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, None)
         .await
         .expect("failover to rank with valid key should succeed");
 
@@ -1419,4 +1765,51 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_matching_pending_dp_rank_is_not_discarded_by_a_non_matching_ready_sibling() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) =
+        spawn_tokenizer_engine(Arc::clone(&calls), Some(Arc::new(bundle)), None).await;
+
+    let workers = WorkerRegistry::new();
+    let ready_rank = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(0, 2)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .label("model_id", "m")
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let matching_pending_rank = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(1, 2)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .label("model_id", "m")
+        .label("tokenizer_path", "/explicit/tok")
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+    workers.register(Arc::new(ready_rank)).unwrap();
+    workers.register(Arc::new(matching_pending_rank)).unwrap();
+
+    let tokenizer =
+        fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, Some("/explicit/tok"))
+            .await
+            .expect("matching pending DP rank must be fetched instead of discarded by dedup");
+
+    server.abort();
+
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

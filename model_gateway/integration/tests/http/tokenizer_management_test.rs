@@ -310,3 +310,84 @@ async fn a_detokenize_body_of_the_wrong_type_is_a_400_in_the_public_envelope() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
     assert_eq!(public_envelope(&text)["code"], "model_not_found", "{text}");
 }
+
+/// An operator `POST /v1/tokenizers` supersedes a `WorkerInferred` entry and
+/// clears its worker-owned mark, then rejects a further `POST` with 409 once
+/// the entry is `Explicit`.
+#[tokio::test]
+async fn an_operator_post_supersedes_a_worker_inferred_entry_and_then_rejects_duplicates() {
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer, TokenizerProvenance};
+
+    let (app, context) = app_and_context_with_a_loaded_tokenizer().await;
+    let inferred_id = "inferred-tok-id";
+    context
+        .tokenizer_registry
+        .load_with_provenance(
+            inferred_id,
+            "inferred-model",
+            "/inferred/source",
+            TokenizerProvenance::WorkerInferred,
+            false,
+            || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("seed inferred tokenizer: {e}"));
+    context
+        .worker_loaded_tokenizers
+        .insert(inferred_id.to_string());
+
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("a temp dir: {e}"));
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"hello":0,"<unk>":1},"unk_token":"<unk>"}}"#,
+    )
+    .unwrap_or_else(|e| panic!("write tokenizer.json: {e}"));
+    let source = dir
+        .path()
+        .to_str()
+        .unwrap_or_else(|| panic!("a UTF-8 path"));
+
+    let body = format!(r#"{{"name":"inferred-model","source":"{source}"}}"#);
+    let (status, text) = send(&app, "POST", "/v1/tokenizers", Some(&body)).await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "operator POST must supersede WorkerInferred entry: {text}"
+    );
+    let accepted: AddTokenizerResponse = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("not an AddTokenizerResponse ({e}): {text}"));
+
+    let status_path = format!("/v1/tokenizers/{}/status", accepted.id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, text) = send(&app, "GET", &status_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let answer: AddTokenizerResponse = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("not an AddTokenizerResponse ({e}): {text}"));
+        if !matches!(answer.status.as_str(), "pending" | "processing") {
+            assert_eq!(answer.status, "completed", "{text}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "operator supersede did not complete in 30 s: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (status, text) = send(&app, "GET", "/v1/tokenizers/inferred-model", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let info: TokenizerInfo =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("not a TokenizerInfo ({e}): {text}"));
+    assert_eq!(info.id, accepted.id);
+    assert_eq!(info.source, source);
+    assert!(!context.worker_loaded_tokenizers.contains(inferred_id));
+    assert!(!context.worker_loaded_tokenizers.contains(&accepted.id));
+
+    // Once explicit, another operator POST is rejected with 409.
+    let (status, text) = send(&app, "POST", "/v1/tokenizers", Some(&body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    let refusal = envelope(&text);
+    assert_eq!(refusal.code, "TOKENIZER_ALREADY_EXISTS");
+    assert!(refusal.error.contains(&accepted.id), "{}", refusal.error);
+}

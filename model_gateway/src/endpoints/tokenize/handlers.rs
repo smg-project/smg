@@ -5,7 +5,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use llm_tokenizer::{registry::TokenizerEntry, traits::Tokenizer, TokenizerRegistry};
+use llm_tokenizer::{
+    registry::TokenizerEntry, traits::Tokenizer, TokenizerProvenance, TokenizerRegistry,
+};
 use openai_protocol::{
     tokenize::{
         AddTokenizerRequest, AddTokenizerResponse, CountResult, DetokenizeRequest,
@@ -194,9 +196,8 @@ pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -
 
 /// Handle POST /v1/tokenizers - async version using job queue
 pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerRequest) -> Response {
-    // Reject blank names and sources before queuing. The load job rejects empty strings after
-    // a 202, but accepts whitespace-only names. A whitespace-only source fails local loading
-    // and falls back to fetching from a worker under the requested name.
+    // Reject blank names and sources before queuing. The load job rejects empty strings only
+    // after a 202, and accepts whitespace-only names.
     if request.name.trim().is_empty() {
         return refusal(
             StatusCode::BAD_REQUEST,
@@ -213,7 +214,11 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         );
     }
 
-    if let Some(entry) = context.tokenizer_registry.get_by_name(&request.name) {
+    if let Some((entry, _)) = context
+        .tokenizer_registry
+        .get_by_name_with_provenance(&request.name)
+        .filter(|(_, provenance)| *provenance != TokenizerProvenance::WorkerInferred)
+    {
         return refusal(
             StatusCode::CONFLICT,
             "TOKENIZER_ALREADY_EXISTS",
@@ -244,6 +249,8 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let job = Job::AddTokenizer {
