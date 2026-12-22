@@ -51,6 +51,9 @@ use zeromq::{
     PubSocket, RouterSocket, ZmqError, ZmqMessage,
 };
 
+mod bind;
+pub use bind::{bind, bind_ephemeral, BoundPublisher};
+
 use crate::engine::{unix_seconds, Engine, Place, Published};
 
 /// The engines' end-of-replay marker: `(-1).to_bytes(8, "big", signed=True)`.
@@ -74,18 +77,41 @@ impl std::str::FromStr for Wire {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct KvZmqConfig {
-    pub(crate) host: String,
-    /// PUB port; the replay ROUTER, when enabled, binds `port + 1`.
-    pub(crate) port: u16,
-    pub(crate) replay: bool,
-    pub(crate) topic: String,
-    pub(crate) buffer_steps: usize,
-    /// `None` for a gRPC worker and for a ZMQ rank 0 alone in its process; the vLLM wire sends 0
-    /// for `None`, the SGLang wire sends nil.
-    pub(crate) dp_rank: Option<i32>,
-    pub(crate) wire: Wire,
+/// Where and how one worker publishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvZmqConfig {
+    pub host: String,
+    pub port: u16,
+    pub replay_port: Option<u16>,
+    pub topic: String,
+    pub buffer_steps: usize,
+    /// Advertised DP rank; `None` encodes as `0` on vLLM and `nil` on SGLang.
+    pub dp_rank: Option<i32>,
+    pub wire: Wire,
+}
+
+impl Default for KvZmqConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            replay_port: Some(0),
+            topic: String::new(),
+            buffer_steps: 10_000,
+            dp_rank: None,
+            wire: Wire::Vllm,
+        }
+    }
+}
+
+impl KvZmqConfig {
+    pub fn pub_endpoint(&self) -> String {
+        tcp_endpoint(&self.host, self.port)
+    }
+
+    pub fn replay_endpoint(&self) -> Option<String> {
+        self.replay_port.map(|port| tcp_endpoint(&self.host, port))
+    }
 }
 
 fn tcp_endpoint(host: &str, port: u16) -> String {
@@ -98,31 +124,33 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
 
 /// Bind the sockets and publish the engine's events until its event channel
 /// closes.
-pub(crate) async fn serve(engine: Engine, cfg: KvZmqConfig) {
-    let mut publisher = PubSocket::new();
-    let endpoint = tcp_endpoint(&cfg.host, cfg.port);
-    if let Err(e) = publisher.bind(&endpoint).await {
-        tracing::error!("kv-events publisher failed to bind {endpoint}: {e}");
-        return;
+pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
+    match bind(&cfg).await {
+        Ok(bound) => run_on(engine, cfg, bound).await,
+        Err(e) => tracing::error!("{e}"),
     }
-    let mut replay = None;
-    if cfg.replay {
-        let mut router = RouterSocket::new();
-        let replay_endpoint = tcp_endpoint(&cfg.host, cfg.port.saturating_add(1));
-        if let Err(e) = router.bind(&replay_endpoint).await {
-            tracing::error!("kv-events replay failed to bind {replay_endpoint}: {e}");
-            return;
-        }
-        replay = Some(router);
-    }
+}
+
+/// Publish on already-bound sockets (for example from [`bind_ephemeral`]).
+pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) {
+    run_until(engine, cfg, bound, std::future::pending()).await;
+}
+
+pub(crate) async fn run_until(
+    engine: Engine,
+    cfg: KvZmqConfig,
+    bound: BoundPublisher,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
     tracing::info!(
-        "kv-events publisher {} on {endpoint} ({:?} wire, replay {}, topic {:?})",
+        "kv-events publisher {} on {} ({:?} wire, replay {}, topic {:?})",
         engine.name(),
+        bound.endpoint(),
         cfg.wire,
-        if cfg.replay { "on" } else { "off" },
+        bound.replay_endpoint().unwrap_or("off"),
         cfg.topic
     );
-    run(engine, cfg, publisher, replay).await;
+    run(engine, cfg, bound.publisher, bound.replay, shutdown).await;
 }
 
 async fn run(
@@ -130,6 +158,7 @@ async fn run(
     cfg: KvZmqConfig,
     mut publisher: PubSocket,
     mut replay: Option<RouterSocket>,
+    shutdown: impl std::future::Future<Output = ()>,
 ) {
     let mut events = engine.subscribe_published();
     let mut state = Publisher::new(
@@ -139,6 +168,8 @@ async fn run(
         cfg.wire,
     );
     let mut generation = engine.fault_status().generation;
+    // Release the sender handle so dropping the caller's Engine closes `events`.
+    drop(engine);
     if cfg.wire == Wire::Sglang {
         // SGLang's scheduler clears its cache at startup and says so.
         let message = state.publish(&startup_cleared(), &[]);
@@ -146,8 +177,11 @@ async fn run(
             tracing::warn!("kv-events publish failed: {e}");
         }
     }
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
+            biased;
+            () = &mut shutdown => break,
             item = events.next() => {
                 let Some(item) = item else { break };
                 if item.generation != generation {
@@ -171,6 +205,11 @@ async fn run(
                 }
             }
         }
+    }
+    // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
+    let _ = publisher.close().await;
+    if let Some(router) = replay {
+        let _ = router.close().await;
     }
 }
 
@@ -634,7 +673,7 @@ mod tests {
 
     type RelayedStore = (Option<u32>, Vec<(i64, usize)>);
     use tokio::{sync::mpsc, time::timeout};
-    use zeromq::{DealerSocket, SubSocket};
+    use zeromq::{prelude::Socket, DealerSocket, SubSocket};
 
     use super::*;
     use crate::engine::{EngineParams, GenEvent, NewRequest};
@@ -1338,31 +1377,21 @@ mod tests {
     #[tokio::test]
     async fn sglang_publisher_starts_with_all_blocks_cleared() {
         let engine = Engine::spawn(EngineParams::default());
-        let mut pub_socket = PubSocket::new();
-        pub_socket
-            .bind("tcp://127.0.0.1:0")
-            .await
-            .expect("pub binds");
-        let mut router = RouterSocket::new();
-        let replay_endpoint = router
-            .bind("tcp://127.0.0.1:0")
-            .await
-            .expect("router binds")
+        let bound = bind_ephemeral(true).await.expect("ephemeral bind");
+        let replay_endpoint = bound
+            .replay_endpoint()
+            .expect("replay endpoint")
             .to_string();
         let cfg = KvZmqConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            replay: true,
-            topic: String::new(),
             buffer_steps: 100,
-            dp_rank: None,
             wire: Wire::Sglang,
+            ..KvZmqConfig::default()
         };
         #[expect(
             clippy::disallowed_methods,
             reason = "the publisher ends with the engine when the test drops it"
         )]
-        let _publisher = tokio::spawn(run(engine.clone(), cfg, pub_socket, Some(router)));
+        let _publisher = tokio::spawn(run_on(engine.clone(), cfg, bound));
         let mut dealer = DealerSocket::new();
         dealer
             .connect(&replay_endpoint)
@@ -1407,32 +1436,22 @@ mod tests {
     #[tokio::test]
     async fn a_subscriber_gets_live_frames_and_can_replay_what_it_missed() {
         let engine = Engine::spawn(EngineParams::default());
-        let mut pub_socket = PubSocket::new();
-        let endpoint = pub_socket
-            .bind("tcp://127.0.0.1:0")
-            .await
-            .expect("pub binds")
-            .to_string();
-        let mut router = RouterSocket::new();
-        let replay_endpoint = router
-            .bind("tcp://127.0.0.1:0")
-            .await
-            .expect("router binds")
+        let bound = bind_ephemeral(true).await.expect("ephemeral bind");
+        let endpoint = bound.endpoint().to_string();
+        let replay_endpoint = bound
+            .replay_endpoint()
+            .expect("replay endpoint")
             .to_string();
         let cfg = KvZmqConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            replay: true,
             topic: "kv".to_string(),
             buffer_steps: 100,
-            dp_rank: None,
-            wire: Wire::Vllm,
+            ..KvZmqConfig::default()
         };
         #[expect(
             clippy::disallowed_methods,
             reason = "the publisher ends with the engine when the test drops it"
         )]
-        let _publisher = tokio::spawn(run(engine.clone(), cfg, pub_socket, Some(router)));
+        let _publisher = tokio::spawn(run_on(engine.clone(), cfg, bound));
 
         let mut sub = SubSocket::new();
         sub.subscribe("kv").await.expect("subscribe");
