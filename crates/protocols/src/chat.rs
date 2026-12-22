@@ -553,28 +553,105 @@ fn push_user_or_system_message<
     rest.deserialize_map(UserSystemVisitor { is_user, out, fit })
 }
 
+#[cold]
+#[inline(never)]
+fn dup_message_field<E: de::Error>(name: &'static str) -> E {
+    de::Error::duplicate_field(name)
+}
+
+#[cold]
+#[inline(never)]
+fn missing_message_field<E: de::Error>(name: &'static str) -> E {
+    de::Error::missing_field(name)
+}
+
+enum AssistantField {
+    Content,
+    ToolCalls,
+    Refusal,
+    Name,
+    Audio,
+    FunctionCall,
+    ReasoningContent,
+    Reasoning,
+    Tools,
+    Other,
+}
+
+struct AssistantKeySeed<A>(std::marker::PhantomData<fn() -> A>);
+
+impl<'de, A> de::DeserializeSeed<'de> for AssistantKeySeed<A> {
+    type Value = AssistantField;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, A> de::Visitor<'de> for AssistantKeySeed<A> {
+    type Value = AssistantField;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match value {
+            "content" => AssistantField::Content,
+            "tool_calls" => AssistantField::ToolCalls,
+            "refusal" => AssistantField::Refusal,
+            "name" => AssistantField::Name,
+            "audio" => AssistantField::Audio,
+            "function_call" => AssistantField::FunctionCall,
+            "reasoning_content" => AssistantField::ReasoningContent,
+            "reasoning" => AssistantField::Reasoning,
+            "tools" => AssistantField::Tools,
+            _ => AssistantField::Other,
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_rare_assistant_field<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    field: AssistantField,
+    seen: u16,
+    audio: &mut Option<ChatAssistantAudio>,
+    function_call: &mut Option<Box<FunctionCallResponse>>,
+    tools: &mut Option<Box<Value>>,
+) -> Result<u16, A::Error> {
+    let (bit, label) = match field {
+        AssistantField::Audio => (1 << 4, "audio"),
+        AssistantField::FunctionCall => (1 << 5, "function_call"),
+        AssistantField::Tools => (1 << 8, "tools"),
+        _ => {
+            skip_unknown_message_field(map)?;
+            return Ok(seen);
+        }
+    };
+    if seen & bit != 0 {
+        return Err(dup_message_field(label));
+    }
+    match field {
+        AssistantField::Audio => crate::embedding::write_fresh_field(audio, map.next_value()?),
+        AssistantField::FunctionCall => {
+            crate::embedding::write_fresh_field(function_call, map.next_value()?);
+        }
+        AssistantField::Tools => crate::embedding::write_fresh_field(tools, map.next_value()?),
+        _ => {}
+    }
+    Ok(seen | bit)
+}
+
 #[inline(never)]
 fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMessage>>(
     rest: D,
     out: &mut S,
     fit: bool,
 ) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    #[serde(field_identifier, rename_all = "snake_case")]
-    enum Field {
-        Content,
-        Refusal,
-        Name,
-        Audio,
-        ToolCalls,
-        FunctionCall,
-        ReasoningContent,
-        Reasoning,
-        Tools,
-        #[serde(other)]
-        Other,
-    }
-
     struct FittedToolCalls(Option<Vec<ToolCall>>);
 
     impl<'de> Deserialize<'de> for FittedToolCalls {
@@ -596,95 +673,88 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
             formatter.write_str("an assistant chat message")
         }
 
+        #[inline(always)]
         fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut content: Option<Option<MessageContent>> = None;
-            let mut refusal: Option<Option<String>> = None;
-            let mut name: Option<Option<String>> = None;
-            let mut audio: Option<Option<ChatAssistantAudio>> = None;
-            let mut tool_calls: Option<FittedToolCalls> = None;
-            let mut function_call: Option<Option<Box<FunctionCallResponse>>> = None;
-            let mut reasoning_content: Option<Option<String>> = None;
-            let mut reasoning: Option<Option<String>> = None;
-            let mut tools: Option<Option<Box<Value>>> = None;
+            let mut seen: u16 = 0;
+            let mut content: Option<MessageContent> = None;
+            let mut tool_calls: Option<Vec<ToolCall>> = None;
+            let mut refusal: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut audio: Option<ChatAssistantAudio> = None;
+            let mut function_call: Option<Box<FunctionCallResponse>> = None;
+            let mut reasoning_content: Option<String> = None;
+            let mut reasoning: Option<String> = None;
+            let mut tools: Option<Box<Value>> = None;
 
-            while let Some(key) = map.next_key()? {
+            while let Some(key) =
+                map.next_key_seed(AssistantKeySeed::<A>(std::marker::PhantomData))?
+            {
                 match key {
-                    Field::Content => {
-                        if content.is_some() {
-                            return Err(de::Error::duplicate_field("content"));
+                    AssistantField::Content => {
+                        if seen & 1 != 0 {
+                            return Err(dup_message_field("content"));
                         }
-                        content = Some(map.next_value()?);
+                        seen |= 1;
+                        crate::embedding::write_fresh_field(&mut content, map.next_value()?);
                     }
-                    Field::Refusal => {
-                        if refusal.is_some() {
-                            return Err(de::Error::duplicate_field("refusal"));
+                    AssistantField::ToolCalls => {
+                        if seen & 2 != 0 {
+                            return Err(dup_message_field("tool_calls"));
                         }
-                        refusal = Some(map.next_value()?);
+                        seen |= 2;
+                        crate::embedding::write_fresh_field(
+                            &mut tool_calls,
+                            map.next_value::<FittedToolCalls>()?.0,
+                        );
                     }
-                    Field::Name => {
-                        if name.is_some() {
-                            return Err(de::Error::duplicate_field("name"));
+                    AssistantField::Refusal
+                    | AssistantField::Name
+                    | AssistantField::ReasoningContent
+                    | AssistantField::Reasoning => {
+                        let (bit, label, slot) = match key {
+                            AssistantField::Refusal => (1 << 2, "refusal", &mut refusal),
+                            AssistantField::Name => (1 << 3, "name", &mut name),
+                            AssistantField::ReasoningContent => {
+                                (1 << 6, "reasoning_content", &mut reasoning_content)
+                            }
+                            _ => (1 << 7, "reasoning", &mut reasoning),
+                        };
+                        if seen & bit != 0 {
+                            return Err(dup_message_field(label));
                         }
-                        name = Some(map.next_value()?);
+                        seen |= bit;
+                        crate::embedding::write_fresh_field(slot, map.next_value()?);
                     }
-                    Field::Audio => {
-                        if audio.is_some() {
-                            return Err(de::Error::duplicate_field("audio"));
-                        }
-                        audio = Some(map.next_value()?);
-                    }
-                    Field::ToolCalls => {
-                        if tool_calls.is_some() {
-                            return Err(de::Error::duplicate_field("tool_calls"));
-                        }
-                        tool_calls = Some(map.next_value()?);
-                    }
-                    Field::FunctionCall => {
-                        if function_call.is_some() {
-                            return Err(de::Error::duplicate_field("function_call"));
-                        }
-                        function_call = Some(map.next_value()?);
-                    }
-                    Field::ReasoningContent => {
-                        if reasoning_content.is_some() {
-                            return Err(de::Error::duplicate_field("reasoning_content"));
-                        }
-                        reasoning_content = Some(map.next_value()?);
-                    }
-                    Field::Reasoning => {
-                        if reasoning.is_some() {
-                            return Err(de::Error::duplicate_field("reasoning"));
-                        }
-                        reasoning = Some(map.next_value()?);
-                    }
-                    Field::Tools => {
-                        if tools.is_some() {
-                            return Err(de::Error::duplicate_field("tools"));
-                        }
-                        tools = Some(map.next_value()?);
-                    }
-                    Field::Other => {
-                        map.next_value::<de::IgnoredAny>()?;
+                    other => {
+                        seen = read_rare_assistant_field(
+                            &mut map,
+                            other,
+                            seen,
+                            &mut audio,
+                            &mut function_call,
+                            &mut tools,
+                        )?;
                     }
                 }
             }
 
-            let reasoning =
-                AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())?;
+            let reasoning = if seen & ((1 << 6) | (1 << 7)) != 0 {
+                AssistantReasoning::from_pair(reasoning_content, reasoning)?
+            } else {
+                AssistantReasoning { text: None }
+            };
             let out = self.out.ensure_vec(self.fit);
             crate::kind_read::Sink::push(
                 out,
                 ChatMessage::Assistant {
-                    content: content.flatten(),
-                    refusal: refusal.flatten(),
-                    name: name.flatten(),
-                    audio: audio.flatten(),
-                    tool_calls: tool_calls.and_then(|v| v.0),
-                    function_call: function_call.flatten(),
+                    content,
+                    refusal,
+                    name,
+                    audio,
+                    tool_calls,
+                    function_call,
                     reasoning,
-                    ext: KimiAssistantExt {
-                        tools: tools.flatten(),
-                    },
+                    ext: KimiAssistantExt { tools },
                 },
                 false,
             );
@@ -695,28 +765,123 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
     rest.deserialize_map(AssistantVisitor { out, fit })
 }
 
+enum ToolField {
+    Content,
+    ToolCallId,
+    Other,
+}
+
+struct ToolKeySeed<A>(std::marker::PhantomData<fn() -> A>);
+
+impl<'de, A> de::DeserializeSeed<'de> for ToolKeySeed<A> {
+    type Value = ToolField;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, A> de::Visitor<'de> for ToolKeySeed<A> {
+    type Value = ToolField;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match value {
+            "content" => ToolField::Content,
+            "tool_call_id" => ToolField::ToolCallId,
+            _ => ToolField::Other,
+        })
+    }
+}
+
 #[inline(never)]
 fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMessage>>(
     rest: D,
     out: &mut S,
     fit: bool,
 ) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    struct ToolFields {
-        content: MessageContent,
-        tool_call_id: String,
+    struct ToolVisitor<'a, S> {
+        out: &'a mut S,
+        fit: bool,
     }
-    let fields = ToolFields::deserialize(rest)?;
-    let out = out.ensure_vec(fit);
-    crate::kind_read::Sink::push(
-        out,
-        ChatMessage::Tool {
-            content: fields.content,
-            tool_call_id: fields.tool_call_id,
-        },
-        false,
-    );
-    Ok(())
+
+    impl<'de, S: crate::kind_read::Sink<ChatMessage>> de::Visitor<'de> for ToolVisitor<'_, S> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a tool chat message")
+        }
+
+        #[inline(always)]
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut content: Option<MessageContent> = None;
+            let mut tool_call_id: Option<String> = None;
+
+            while let Some(key) = map.next_key_seed(ToolKeySeed::<A>(std::marker::PhantomData))? {
+                match key {
+                    ToolField::Content => {
+                        if content.is_some() {
+                            return Err(dup_message_field("content"));
+                        }
+                        crate::embedding::write_fresh_field(&mut content, Some(map.next_value()?));
+                    }
+                    ToolField::ToolCallId => {
+                        if tool_call_id.is_some() {
+                            return Err(dup_message_field("tool_call_id"));
+                        }
+                        crate::embedding::write_fresh_field(
+                            &mut tool_call_id,
+                            Some(map.next_value()?),
+                        );
+                    }
+                    ToolField::Other => skip_unknown_message_field(&mut map)?,
+                }
+            }
+
+            let content = content.ok_or_else(|| missing_message_field("content"))?;
+            let tool_call_id = tool_call_id.ok_or_else(|| missing_message_field("tool_call_id"))?;
+            let out = self.out.ensure_vec(self.fit);
+            crate::kind_read::Sink::push(
+                out,
+                ChatMessage::Tool {
+                    content,
+                    tool_call_id,
+                },
+                false,
+            );
+            Ok(())
+        }
+        #[cold]
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let content = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+            let tool_call_id = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+            let out = self.out.ensure_vec(self.fit);
+            crate::kind_read::Sink::push(
+                out,
+                ChatMessage::Tool {
+                    content,
+                    tool_call_id,
+                },
+                false,
+            );
+            Ok(())
+        }
+    }
+
+    rest.deserialize_struct(
+        "Tool",
+        &["content", "tool_call_id"],
+        ToolVisitor { out, fit },
+    )
 }
 
 #[cold]
@@ -5497,6 +5662,189 @@ mod content_tests {
             let request: ChatCompletionRequest =
                 serde_json::from_str(&body).expect("the body reads");
             assert_eq!(request.messages.len(), 12);
+        }
+    }
+
+    #[test]
+    fn assistant_and_tool_message_direct_push_matches_derived_and_value_parity() {
+        let wrap = |msg: &str| format!(r#"{{"model":"m","messages":[{msg}]}}"#);
+
+        let accepted: &[&str] = &[
+            r#"{"role":"assistant"}"#,
+            r#"{"role":"assistant","content":null}"#,
+            r#"{"role":"assistant","content":"Hello!"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"part text"}]}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":null}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":[]}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}"#,
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"f2","arguments":"{}"}},{"id":"c3","type":"function","function":{"name":"f3","arguments":"{}"}}]}"#,
+            r#"{"role":"assistant","content":"ok","refusal":"nope","name":"bot","audio":{"id":"a1"},"function_call":{"name":"fn1","arguments":"{}"},"reasoning_content":"step 1","reasoning":null,"tools":[{"type":"function"}]}"#,
+            r#"{"role":"assistant","content":null,"refusal":null,"name":null,"audio":null,"function_call":null,"reasoning_content":null,"reasoning":"think 2","tools":null}"#,
+            r#"{"role":"assistant","content":"ok","tools":{"$serde_json::private::RawValue":"[1,2,3]"}}"#,
+            r#"{"role":"assistant","content":"ok","tools":{"$serde_json::private::Number":"42"}}"#,
+            r#"{"role":"assistant","content":"ok","unknown_a":1,"unknown_b":{"nested":[true,null]}}"#,
+            r#"{"role":"assistant","extra":{"k":1,"k":2}}"#,
+            r#"{"content":"late","name":"bot","role":"assistant","reasoning":"r"}"#,
+            r#"{"a":1,"b":2,"c":3,"d":4,"content":"spilled","role":"assistant"}"#,
+            r#"{"role":"tool","tool_call_id":"c1","content":"{\"temp_c\":18,\"condition\":\"sunny\"}"}"#,
+            r#"{"role":"tool","content":"plain","tool_call_id":"c2"}"#,
+            r#"{"role":"tool","tool_call_id":"c3","content":[{"type":"text","text":"part tool"}]}"#,
+            r#"{"role":"tool","tool_call_id":"c4","content":"ok","extra":{"k":1,"k":2}}"#,
+            r#"{"tool_call_id":"c5","content":"late tool","role":"tool"}"#,
+            r#"{"x":1,"y":2,"z":3,"w":4,"tool_call_id":"c6","content":"spilled tool","role":"tool"}"#,
+            r#"["tool","ok","c1"]"#,
+        ];
+
+        for &msg in accepted {
+            let direct = {
+                #[cfg(feature = "axum")]
+                let _guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
+                serde_json::from_str::<ChatCompletionRequest>(&wrap(msg))
+            }
+            .unwrap_or_else(|e| panic!("direct failed {msg}: {e}"));
+            let derived_req: ChatCompletionRequest = serde_json::from_str(&wrap(msg))
+                .unwrap_or_else(|e| panic!("derived req failed {msg}: {e}"));
+            let derived: ChatMessage =
+                serde_json::from_str(msg).unwrap_or_else(|e| panic!("derived failed {msg}: {e}"));
+            let val: serde_json::Value = serde_json::from_str(msg).expect("valid json");
+            let from_val: ChatMessage = serde_json::from_value(val)
+                .unwrap_or_else(|e| panic!("from_value failed {msg}: {e}"));
+            assert_eq!(
+                format!("{:?}", direct.messages[0]),
+                format!("{:?}", derived_req.messages[0]),
+                "direct vs derived_req on {msg}"
+            );
+            assert_eq!(
+                format!("{:?}", direct.messages[0]),
+                format!("{derived:?}"),
+                "direct vs derived on {msg}"
+            );
+            assert_eq!(
+                format!("{:?}", direct.messages[0]),
+                format!("{from_val:?}"),
+                "direct vs value on {msg}"
+            );
+            assert_eq!(
+                serde_json::to_string(&direct.messages[0]).expect("ser direct"),
+                serde_json::to_string(&derived).expect("ser derived"),
+                "wire mismatch on {msg}"
+            );
+            if let ChatMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } = &direct.messages[0]
+            {
+                assert_eq!(
+                    calls.capacity(),
+                    calls.len(),
+                    "tool_calls not fitted on {msg}"
+                );
+            }
+        }
+
+        let refused: &[(&str, &str)] = &[
+            (
+                r#"{"role":"assistant","role":"assistant"}"#,
+                "duplicate field `role`",
+            ),
+            (
+                r#"{"role":"assistant","content":null,"content":null}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"role":"assistant","content":null,"content":"x"}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"role":"assistant","tool_calls":null,"tool_calls":null}"#,
+                "duplicate field `tool_calls`",
+            ),
+            (
+                r#"{"role":"assistant","refusal":null,"refusal":"a"}"#,
+                "duplicate field `refusal`",
+            ),
+            (
+                r#"{"role":"assistant","name":null,"name":"b"}"#,
+                "duplicate field `name`",
+            ),
+            (
+                r#"{"role":"assistant","audio":null,"audio":{"id":"a"}}"#,
+                "duplicate field `audio`",
+            ),
+            (
+                r#"{"role":"assistant","function_call":null,"function_call":null}"#,
+                "duplicate field `function_call`",
+            ),
+            (
+                r#"{"role":"assistant","reasoning_content":"a","reasoning_content":"b"}"#,
+                "duplicate field `reasoning_content`",
+            ),
+            (
+                r#"{"role":"assistant","reasoning":"a","reasoning":"b"}"#,
+                "duplicate field `reasoning`",
+            ),
+            (
+                r#"{"role":"assistant","tools":null,"tools":null}"#,
+                "duplicate field `tools`",
+            ),
+            (
+                r#"{"role":"assistant","reasoning_content":"a","reasoning":"b"}"#,
+                "reasoning",
+            ),
+            (
+                r#"{"role":"assistant","content":123}"#,
+                "a string or a list of content parts",
+            ),
+            (r#"{"role":"assistant","tool_calls":"bad"}"#, "a sequence"),
+            (r#"["assistant","hi"]"#, ""),
+            (
+                r#"{"role":"tool","tool_call_id":"c1"}"#,
+                "missing field `content`",
+            ),
+            (
+                r#"{"role":"tool","content":"ok"}"#,
+                "missing field `tool_call_id`",
+            ),
+            (r#"{"role":"tool"}"#, "missing field `content`"),
+            (
+                r#"{"role":"tool","role":"tool","content":"ok","tool_call_id":"c1"}"#,
+                "duplicate field `role`",
+            ),
+            (
+                r#"{"role":"tool","content":"a","content":"b","tool_call_id":"c1"}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"role":"tool","content":"a","tool_call_id":"c1","tool_call_id":"c2"}"#,
+                "duplicate field `tool_call_id`",
+            ),
+            (
+                r#"{"role":"tool","content":null,"tool_call_id":"c1"}"#,
+                "a string or a list of content parts",
+            ),
+            (
+                r#"{"role":"tool","content":"ok","tool_call_id":null}"#,
+                "a string",
+            ),
+            (r#"["tool","ok"]"#, ""),
+            (r#"["tool","ok","c1","extra"]"#, ""),
+        ];
+
+        for &(msg, needle) in refused {
+            let err = {
+                #[cfg(feature = "axum")]
+                let _guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
+                serde_json::from_str::<ChatCompletionRequest>(&wrap(msg))
+            }
+            .expect_err(&format!("direct expected error for {msg}"));
+            let derived_err = serde_json::from_str::<ChatCompletionRequest>(&wrap(msg))
+                .expect_err(&format!("derived expected error for {msg}"));
+            if !needle.is_empty() {
+                assert!(
+                    err.to_string().contains(needle),
+                    "expected `{needle}` in `{err}` (derived: `{derived_err}`) for {msg}"
+                );
+            }
         }
     }
 }

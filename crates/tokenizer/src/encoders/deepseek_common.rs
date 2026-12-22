@@ -182,18 +182,7 @@ thread_local! {
 /// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
 #[inline]
 pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
-    let obj = msg.as_object()?;
-    if obj.len() <= SMALL_OBJECT_MAX {
-        #[cfg(test)]
-        SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
-        for (k, v) in obj {
-            if k == key {
-                return Some(v);
-            }
-        }
-        return None;
-    }
-    obj.get(key)
+    crate::small_map::get(msg.as_object()?, key, SMALL_OBJECT_MAX)
 }
 
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer
@@ -1310,13 +1299,16 @@ mod tests {
                 probes.push(format!("k{}", len - 1));
             }
             for key in &probes {
-                SMALL_SCAN_HITS.with(|c| c.set(0));
+                crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
+                crate::small_map::HASHED_LOOKUPS.with(|c| c.set(0));
                 assert_eq!(field(&val, key), val.get(key), "len={len} key={key}");
-                let hits = SMALL_SCAN_HITS.with(|c| c.get());
                 assert_eq!(
-                    hits,
-                    usize::from(len <= 6),
-                    "len={len} key={key} fast-path gate"
+                    (
+                        crate::small_map::LINEAR_LOOKUPS.with(|c| c.get()),
+                        crate::small_map::HASHED_LOOKUPS.with(|c| c.get()),
+                    ),
+                    if len <= 6 { (1, 0) } else { (0, 1) },
+                    "len={len} key={key} small_map dispatch"
                 );
             }
         }
@@ -1377,19 +1369,18 @@ mod tests {
         let assert_turn_matches_map_get = |msg: &Value, label: &str| {
             let slice = [msg.clone()];
             SMALL_SCAN_HITS.with(|c| c.set(0));
+            crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
             let turn = Turn::read(0, &slice).unwrap();
-            let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let scan_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let turn_linear = crate::small_map::LINEAR_LOOKUPS.with(|c| c.get());
             let tools = msg.get("tools").and_then(Value::as_array);
             let calls = msg.get("tool_calls").and_then(Value::as_array);
-            SMALL_SCAN_HITS.with(|c| c.set(0));
+            crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
             let _ = tools.map(|a| tools_from_openai_format(a));
             let _ = calls.map(|a| tool_calls_from_openai_format(a));
-            let helper_hits = SMALL_SCAN_HITS.with(|c| c.get());
-            assert_eq!(
-                total_hits,
-                usize::from(is_small(msg)) + helper_hits,
-                "{label} scan gate"
-            );
+            let helper_linear = crate::small_map::LINEAR_LOOKUPS.with(|c| c.get());
+            assert_eq!(scan_hits, usize::from(is_small(msg)), "{label} scan gate");
+            assert_eq!(turn_linear, helper_linear, "{label} helper linear lookups");
             let want_tools: Option<Vec<&Value>> = tools
                 .map(|a| {
                     a.iter()
