@@ -3647,32 +3647,79 @@ mod tests {
             );
         }
 
-        // In-order run with matching wide `tool`/`name` stays clean; stale wide `tool` is dirty.
-        let in_order_stale = [
-            json!({
-                "role": "assistant",
-                "tool_calls": [{"id": "c1", "function": {"name": "alpha", "arguments": {}}}]
-            }),
-            json!({"role": "tool", "id": "c1", "tool": "wrong", "content": "r1"}),
+        // In-order tool results across string, non-string, and missing `tool`/`name` combinations.
+        let call_turn = json!({
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "function": {"name": "alpha", "arguments": {}}}]
+        });
+        let expected_in_order = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"alpha\" index=\"1\"<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"alpha\" index=\"1\"<|sep|>r1",
+            "<|close|>message<|sep|><|end_of_msg|>",
+        );
+        let in_order_cases = [
+            (
+                "stale_tool",
+                json!({"role": "tool", "id": "c1", "tool": "wrong", "content": "r1"}),
+                true,
+            ),
+            (
+                "matching_tool",
+                json!({"role": "tool", "id": "c1", "tool": "alpha", "content": "r1"}),
+                false,
+            ),
+            (
+                "null_tool_stale_name",
+                json!({"role": "tool", "id": "c1", "tool": null, "name": "wrong", "content": "r1"}),
+                true,
+            ),
+            (
+                "absent_tool_stale_name",
+                json!({"role": "tool", "id": "c1", "name": "wrong", "content": "r1"}),
+                true,
+            ),
+            (
+                "matching_tool_beats_stale_name",
+                json!({"role": "tool", "id": "c1", "tool": "alpha", "name": "wrong", "content": "r1"}),
+                false,
+            ),
+            (
+                "stale_tool_beats_matching_name",
+                json!({"role": "tool", "id": "c1", "tool": "wrong", "name": "alpha", "content": "r1"}),
+                true,
+            ),
+            (
+                "int_tool_matching_name",
+                json!({"role": "tool", "id": "c1", "tool": 99, "name": "alpha", "content": "r1"}),
+                false,
+            ),
+            (
+                "neither_tool_nor_name",
+                json!({"role": "tool", "id": "c1", "content": "r1"}),
+                false,
+            ),
         ];
-        let in_order_clean = [
-            json!({
-                "role": "assistant",
-                "tool_calls": [{"id": "c1", "function": {"name": "alpha", "arguments": {}}}]
-            }),
-            json!({"role": "tool", "id": "c1", "tool": "alpha", "content": "r1"}),
-        ];
-        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
-            let stale: Vec<Value> = in_order_stale
-                .iter()
-                .map(|m| pad_message_deep(m.clone(), len, false))
-                .collect();
-            let clean: Vec<Value> = in_order_clean
-                .iter()
-                .map(|m| pad_message_deep(m.clone(), len, false))
-                .collect();
-            assert!(find_dirty_tool_run(&stale).is_some(), "stale len={len}");
-            assert!(find_dirty_tool_run(&clean).is_none(), "clean len={len}");
+        for (label, tool_msg, expect_dirty) in in_order_cases {
+            for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+                let shaped = vec![
+                    pad_message_deep(call_turn.clone(), len, false),
+                    pad_message_deep(tool_msg.clone(), len, false),
+                ];
+                assert_eq!(
+                    find_dirty_tool_run(&shaped).is_some(),
+                    expect_dirty,
+                    "{label} len={len}"
+                );
+                assert_eq!(
+                    apply_kimi_k3_xtml(&shaped, &p).unwrap(),
+                    expected_in_order,
+                    "{label} len={len}"
+                );
+            }
         }
     }
 
@@ -3927,6 +3974,7 @@ mod tests {
         let msgs = vec![
             json!({"role": "assistant", "reasoning_content": "step one"}),
             json!({"role": "assistant", "reasoning_content": "", "reasoning": "step two"}),
+            json!({"role": "assistant", "reasoning_content": "step three", "reasoning": "ignored fallback"}),
         ];
         let expected_on = concat!(
             "<|open|>message role=\"assistant\"<|sep|>",
@@ -3937,8 +3985,15 @@ mod tests {
             "<|open|>think<|sep|>step two<|close|>think<|sep|>",
             "<|open|>response<|sep|><|close|>response<|sep|>",
             "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>think<|sep|>step three<|close|>think<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
         );
         let expected_off = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|close|>message<|sep|><|end_of_msg|>",
             "<|open|>message role=\"assistant\"<|sep|>",
             "<|open|>response<|sep|><|close|>response<|sep|>",
             "<|close|>message<|sep|><|end_of_msg|>",
