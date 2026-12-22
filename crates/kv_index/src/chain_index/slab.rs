@@ -157,14 +157,24 @@ impl Run {
     pub(super) fn begin_update(&self) {
         // SeqCst against the inserters' `inflight` increment: either they see the odd version and
         // back off, or the writer sees their count and waits (see `wait_inflight`).
-        self.version.fetch_add(1, Ordering::SeqCst);
+        let v = self.version.load(Ordering::Relaxed);
+        let lo = v as u32;
+        let next = v
+            .wrapping_sub(u64::from(lo))
+            .wrapping_add(u64::from(lo.wrapping_add(1)));
+        self.version.store(next, Ordering::SeqCst);
         // A release fence ahead of every store of the step, so a reader that sees one of them fails
         // its version check; the increment alone orders nothing for that reader.
         fence(Ordering::Release);
     }
 
     pub(super) fn end_update(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        let v = self.version.load(Ordering::Relaxed);
+        let lo = v as u32;
+        let next = v
+            .wrapping_sub(u64::from(lo))
+            .wrapping_add(u64::from(lo.wrapping_add(1)));
+        self.version.store(next, Ordering::Release);
     }
 
     pub(super) fn reincarnate(
@@ -173,6 +183,7 @@ impl Run {
         start: usize,
         parent: u32,
         window: Window,
+        init: impl FnOnce(),
     ) {
         self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
         fence(Ordering::Release);
@@ -185,6 +196,7 @@ impl Run {
         self.children.store(window.children, Ordering::Relaxed);
         self.partials.store(window.partials, Ordering::Relaxed);
         writer.forwards.store(window.forwards, Ordering::Relaxed);
+        init();
         self.end_update();
     }
 }
@@ -393,6 +405,7 @@ impl RunSlab {
         self.alloc_with(start, parent, window, |_| {})
     }
 
+    /// Allocates a slot; on reuse, `init_coverage` runs under the slot's lock inside `reincarnate`.
     pub(super) fn alloc_with(
         &self,
         start: usize,
@@ -404,9 +417,8 @@ impl RunSlab {
             let (run, writer, coverage) = self.run_writer_and_coverage(id);
             let mut meta = writer.meta.lock();
             debug_assert!(meta.dead && coverage_is_empty(coverage, self.words));
-            init_coverage(coverage);
+            run.reincarnate(writer, start, parent, window, || init_coverage(coverage));
             meta.dead = false;
-            run.reincarnate(writer, start, parent, window);
             return Some(id);
         }
         let id = self

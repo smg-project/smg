@@ -365,6 +365,8 @@ struct TransitionTestHooks {
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(all(test, feature = "workflow"))]
+    after_removal_publish: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
@@ -2267,10 +2269,18 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Drop `url`'s reservation only while it still maps to `worker_id` and no worker is live.
     pub fn release_reservation_if_id(&self, url: &str, worker_id: &WorkerId) {
-        let _update = self.lock_global_for_reservation();
-        self.url_to_id.remove_if(url, |_, id| {
+        let update = self.lock_global_for_reservation();
+        self.drop_unused_reservation(url, worker_id, &update);
+    }
+
+    fn drop_unused_reservation(&self, url: &str, worker_id: &WorkerId, _update: &FleetUpdate) {
+        let released = self.url_to_id.remove_if(url, |_, id| {
             id == worker_id && !self.workers.contains_key(id)
         });
+        if released.is_some() {
+            self.worker_mutation_locks
+                .remove_if(worker_id, |_, lock| Arc::strong_count(lock) == 1);
+        }
     }
 
     #[cfg(not(test))]
@@ -2365,7 +2375,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.worker_mutation_locks.remove(worker_id);
             }
             #[cfg(feature = "workflow")]
-            self.release_empty_zmq_group(&worker);
+            self.release_empty_zmq_group(&worker, &update);
             self.worker_origins.remove(worker_id);
             self.import_records.remove(worker_id);
 
@@ -2378,6 +2388,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
             }
             self.membership_changed(update, false);
+            #[cfg(all(test, feature = "workflow"))]
+            self.pause_at_hook(|h| &mut h.after_removal_publish);
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.remove(worker_id);
             }
@@ -2399,6 +2411,21 @@ impl<G: Generation> WorkerRegistry<G> {
                 },
                 indexed_models,
             );
+
+            if keep_reservation {
+                drop(_guard);
+                drop(lock);
+                // Reap the lock if the kept reservation was dropped after `update` released.
+                // `lock` goes first, so a release after this read finds the map's reference alone.
+                let still_reserved = self
+                    .url_to_id
+                    .get(worker.url())
+                    .is_some_and(|bound| *bound == *worker_id);
+                if !still_reserved && !self.workers.contains_key(worker_id) {
+                    self.worker_mutation_locks
+                        .remove_if(worker_id, |_, current| Arc::strong_count(current) == 1);
+                }
+            }
 
             Some(worker)
         } else {

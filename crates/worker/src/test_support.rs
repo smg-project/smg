@@ -500,9 +500,18 @@ pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
 pub struct CountingConnector {
     connects: AtomicUsize,
     keys: Mutex<Vec<Option<String>>>,
+    #[cfg(test)]
+    tls: bool,
 }
 
 impl CountingConnector {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tls(mut self) -> Self {
+        self.tls = true;
+        self
+    }
+
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
@@ -540,6 +549,11 @@ impl EngineConnector for CountingConnector {
 
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn supports_tls(&self) -> bool {
+        self.tls
     }
 }
 
@@ -690,6 +704,10 @@ pub struct ScriptedConnector {
     engines: Vec<(RuntimeType, Arc<ScriptedAnswers>)>,
     connects: AtomicUsize,
     keeps_load_source: bool,
+    #[cfg(all(test, feature = "workflow"))]
+    tls: bool,
+    #[cfg(all(test, feature = "workflow"))]
+    dials: Mutex<Vec<(String, Option<String>)>>,
 }
 
 struct DownLoadSource;
@@ -702,6 +720,13 @@ impl LoadSource for DownLoadSource {
 }
 
 impl ScriptedConnector {
+    #[cfg(all(test, feature = "workflow"))]
+    #[must_use]
+    pub(crate) fn with_tls(mut self) -> Self {
+        self.tls = true;
+        self
+    }
+
     #[must_use]
     pub fn refusing_the_dial(mut self, reason: &str) -> Self {
         self.dial_refusal = Some(reason.to_string());
@@ -723,10 +748,28 @@ impl ScriptedConnector {
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
+
+    #[cfg(all(test, feature = "workflow"))]
+    pub(crate) fn dials(&self) -> Vec<(String, Option<String>)> {
+        self.dials.lock().clone()
+    }
 }
 
 #[async_trait]
 impl EngineConnector for ScriptedConnector {
+    #[cfg(all(test, feature = "workflow"))]
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.dials
+            .lock()
+            .push((base_url.to_owned(), dial.api_key().map(str::to_owned)));
+        self.connect_grpc(base_url, runtime).await
+    }
+
     async fn connect_grpc(
         &self,
         _base_url: &str,
@@ -756,6 +799,11 @@ impl EngineConnector for ScriptedConnector {
             Some(reason) => Err(reason.clone()),
             None => Ok(()),
         }
+    }
+
+    #[cfg(all(test, feature = "workflow"))]
+    fn supports_tls(&self) -> bool {
+        self.tls
     }
 
     async fn http_load_source(
