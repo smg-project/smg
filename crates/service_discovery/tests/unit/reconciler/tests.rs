@@ -831,4 +831,29 @@ async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_u
     assert_eq!(*mode, WorkerRegistrationMode::Upsert);
 }
 
+#[test]
+fn test_compute_actions_with_refresh_adds_desired_and_removes_unpublished_owed_workers() {
+    let desired_worker = published("http://10.0.0.1:8000", "inst-1");
+    let draining_worker = published("http://10.0.0.3:8000", "inst-3");
+    let desired = desired_state_of(&[desired_worker.clone(), draining_worker.clone()]);
+    let mut final_drain = owned("http://10.0.0.3:8000", "inst-3");
+    final_drain.drain = Drain::Final;
+    let registered = vec![
+        owned("http://10.0.0.1:8000", "inst-1"),
+        owned("http://10.0.0.2:8000", "inst-2"),
+        final_drain,
+    ];
+    let owed = HashSet::from([
+        key("http://10.0.0.1:8000"),
+        key("http://10.0.0.2:8000"),
+        key("http://10.0.0.3:8000"),
+    ]);
+
+    let actions = compute_actions_with_refresh(&desired, &registered, &owed);
+    let added: Vec<_> = actions.add.iter().map(|w| w.endpoint.key()).collect();
+    let removed: Vec<_> = actions.remove.iter().map(|t| t.endpoint.key()).collect();
+    assert_eq!(added, vec![key("http://10.0.0.1:8000")]);
+    assert_eq!(removed, vec![key("http://10.0.0.2:8000")]);
+}
+
 mod found_passes;

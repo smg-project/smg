@@ -1625,7 +1625,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
     let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
     let replacement = Arc::new(Node {
         children: new_children_map(),
-        text: NodeText::new("p"),
+        text: NodeText::new("p".to_string()),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&hel))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&hel) as usize),
@@ -2712,8 +2712,16 @@ fn the_scans_count_whole_characters_around_the_word_edges() {
                             format!("{wide:?} lead {lead} count {count} at {at} {replacement:?}");
                         assert_eq!(shared_prefix_count(&a, &b), chars, "{case}");
                         assert_eq!(shared_prefix_count(&b, &a), chars, "{case}");
-                        assert_eq!(shared_prefix_len(&a, &b), (chars, bytes), "{case}");
-                        assert_eq!(shared_prefix_len(&b, &a), (chars, bytes), "{case}");
+                        assert_eq!(
+                            shared_prefix_len(&a, b.as_bytes()),
+                            (chars, bytes),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            shared_prefix_len(&b, a.as_bytes()),
+                            (chars, bytes),
+                            "{case}"
+                        );
                     }
                 }
             }
@@ -3191,7 +3199,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
     let old_split = Arc::clone(tree.root.children.get(&'a').unwrap().value());
     let replacement = Arc::new(Node {
         children: new_children_map(),
-        text: NodeText::new("apex"),
+        text: NodeText::new("apex".to_string()),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3242,7 +3250,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
     // `Detached`.
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: NodeText::new("al"),
+        text: NodeText::new("al".to_string()),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3416,7 +3424,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
     let fresh_key = intern_tenant("fresh-w");
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: NodeText::new("abc"),
+        text: NodeText::new("abc".to_string()),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -3499,7 +3507,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
 
 #[test]
 fn seqlock_snapshot_fast_path_and_odd_version_retry() {
-    let text = NodeText::new("héllo世界");
+    let text = NodeText::new("héllo世界".to_string());
     let end = "héllo世界".len();
     SNAPSHOT_RETRIES.set(0);
     let s = text.snapshot(None);
@@ -3524,7 +3532,7 @@ fn seqlock_snapshot_fast_path_and_odd_version_retry() {
     }
     drop(wguard);
 
-    let text = NodeText::new("héllo世界");
+    let text = NodeText::new("héllo世界".to_string());
     let p_ptr = AtomicUsize::new(11);
     let retrying = Arc::new(AtomicBool::new(false));
     let done = AtomicBool::new(false);
@@ -3564,7 +3572,7 @@ fn seqlock_snapshot_fast_path_and_odd_version_retry() {
 
 #[test]
 fn seqlock_plan_split_multi_step_utf8_and_fallback() {
-    let text = NodeText::new("αβγδεζη");
+    let text = NodeText::new("αβγδεζη".to_string());
     let wguard = text.write_guard();
     assert!(wguard.plan_split("zzz", None).is_none());
     assert!(wguard.plan_split("αβγδεζη", None).is_none());
@@ -3650,7 +3658,7 @@ fn seqlock_from_snapshot_non_empty_root_clear_and_iter_fast_path() {
     let leaf = Arc::clone(same_char_tree.root.children.get(&'a').unwrap().value());
     let split_node = Arc::new(Node {
         children: new_children_map(),
-        text: NodeText::new("a"),
+        text: NodeText::new("a".to_string()),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&same_char_tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&same_char_tree.root) as usize),
@@ -3679,7 +3687,7 @@ fn seqlock_from_snapshot_non_empty_root_clear_and_iter_fast_path() {
     let race_leaf = Arc::clone(race_tree.root.children.get(&'a').unwrap().value());
     let race_split = Arc::new(Node {
         children: new_children_map(),
-        text: NodeText::new("a"),
+        text: NodeText::new("a".to_string()),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&race_tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&race_tree.root) as usize),
@@ -4351,6 +4359,27 @@ fn paused_iter_entries_drops_evicted_split_suffix_buffer() {
     sibling.remove_tenant_all(&tenant("t1"));
     let rest: Vec<String> = sib_iter.map(|(p, _)| p).collect();
     assert_eq!(rest, vec!["beta"]);
+
+    let active = Tree::new();
+    let kx = format!("{big}x");
+    active.insert_text(&big, "t_big");
+    active.insert_text(&kx, "t_big");
+    active.insert_text("beta", "t_keep");
+    let active_buf_weak = {
+        let node_k = Arc::clone(active.root.children.get(&'a').unwrap().value());
+        Arc::downgrade(&node_k.text.buf)
+    };
+    let mut active_iter = active.iter_entries();
+    assert_eq!(active_iter.next().expect("root entry").0, "");
+    assert_eq!(active_iter.next().expect("K entry").0, big);
+    active.insert_text(&big[..big.len() - 1], "t_big");
+    active.remove_tenant_all(&tenant("t_big"));
+    assert!(
+        active_buf_weak.upgrade().is_none(),
+        "paused iterator active frame must not retain evicted split suffix buffer"
+    );
+    let tail: Vec<String> = active_iter.map(|(p, _)| p).collect();
+    assert_eq!(tail, vec!["beta"]);
 }
 
 #[test]
@@ -4885,7 +4914,7 @@ fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
         ab_tenants.insert(TenantKey::clone(&t), get_epoch());
         let ab = Arc::new(Node {
             children: new_children_map(),
-            text: NodeText::new("ab"),
+            text: NodeText::new("ab".to_string()),
             tenant_last_access_time: ab_tenants,
             parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
             parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
@@ -5258,25 +5287,41 @@ fn clone_subtree_bounds_retries_under_alternating_churn() {
         .tenant_last_access_time
         .contains_key("P"));
 
+    struct ClearEnterSignal;
+    impl Drop for ClearEnterSignal {
+        fn drop(&mut self) {
+            CLONE_ENTER_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let budget = usize::from(Tree::CLONE_RECAPTURES);
+    let max_rounds = budget + 1;
     let done = AtomicBool::new(false);
+    let g_entered = Arc::new(AtomicBool::new(false));
+    let g_target = Arc::new(AtomicUsize::new(Arc::as_ptr(&d_g) as usize));
     let mut rounds = 0usize;
     let snap = thread::scope(|scope| {
         let mut g_guard = Some(d_g.last_tenant.write());
         let handle = scope.spawn(|| {
             let _done = SetOnDrop(&done);
+            CLONE_ENTER_SIGNAL.with(|slot| {
+                *slot.borrow_mut() = Some((Arc::clone(&g_target), Arc::clone(&g_entered)));
+            });
+            let _clear = ClearEnterSignal;
             deep.snapshot()
         });
 
-        for i in 0..10 {
+        for i in 0..(max_rounds * 2) {
             let t_name = format!("T{i}");
-            while Arc::strong_count(&d_g) < 3 && !done.load(Ordering::Acquire) {
+            while !g_entered.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
                 thread::yield_now();
             }
             if done.load(Ordering::Acquire) {
                 drop(g_guard.take());
                 break;
             }
-            if i == 5 {
+            g_entered.store(false, Ordering::Release);
+            if i == max_rounds {
                 rounds += 1;
                 drop(g_guard.take());
                 break;
@@ -5312,7 +5357,7 @@ fn clone_subtree_bounds_retries_under_alternating_churn() {
         handle.join().unwrap()
     });
 
-    assert_eq!(rounds, 5);
+    assert_eq!(rounds, max_rounds);
     let restored = Tree::from_snapshot(&snap);
     assert_prefix_closed(&restored, &restored.root, &mut String::new(), Some("P"));
     assert_eq!(restored.prefix_match_tenant(&abds_key, "A"), abds_key);
@@ -5327,7 +5372,7 @@ fn clone_subtree_bounds_retries_under_alternating_churn() {
             .matched_char_count,
         abds_key.chars().count()
     );
-    for i in 0..10 {
+    for i in 0..(max_rounds * 2) {
         let t_name = format!("T{i}");
         let sz = restored.tenant_char_size(&tenant(&t_name));
         let matched = restored.prefix_match_tenant(&abdsz_key, &t_name);
@@ -5336,7 +5381,7 @@ fn clone_subtree_bounds_retries_under_alternating_churn() {
             "transient tenant {t_name} broke prefix closure: size={sz}, matched={matched:?}"
         );
     }
-    assert_eq!(restored.tenant_char_size(&tenant("T4")), 0);
+    assert_eq!(restored.tenant_char_size(&tenant(&format!("T{budget}"))), 0);
     assert_eq!(
         restored.get_tenant_char_count(),
         restored.get_used_size_per_tenant()
@@ -5666,106 +5711,159 @@ fn snapshot_pins_replacement_edge_after_recapture_exhaustion() {
             self.0.store(true, Ordering::Release);
         }
     }
-    struct ClearRevalidateSignal;
-    impl Drop for ClearRevalidateSignal {
+    struct ClearCloneSignals;
+    impl Drop for ClearCloneSignals {
         fn drop(&mut self) {
             CLONE_REVALIDATE_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+            CLONE_ENTER_SIGNAL.with(|slot| *slot.borrow_mut() = None);
         }
     }
 
-    let tree = Tree::new();
-    tree.insert_text("a", "A");
-    tree.insert_text("abcdefg", "T");
-    tree.insert_text("abcdefg", "X");
-    tree.evict_by_tenant(&tenant("T"), 6 + NODE_WEIGHT);
-    tree.evict_by_tenant(&tenant("X"), 6 + NODE_WEIGHT);
+    let budget = usize::from(Tree::CLONE_RECAPTURES);
+    let full_key: String = ('a'..).take(budget + 3).collect();
+    let split_keys: Vec<&str> = (2..=budget + 2).rev().map(|len| &full_key[..len]).collect();
+    let run_case = |evict_x_to: usize| {
+        let tree = Tree::new();
+        tree.insert_text("a", "A");
+        tree.insert_text(&full_key, "T");
+        tree.insert_text(&full_key, "X");
+        let suffix_len = full_key.len() - 1;
+        tree.evict_by_tenant(&tenant("T"), suffix_len + NODE_WEIGHT);
+        tree.evict_by_tenant(&tenant("X"), suffix_len + NODE_WEIGHT);
 
-    let a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
-    let g_leaf = Arc::clone(a.children.get(&'b').unwrap().value());
-    assert!(!a.tenant_last_access_time.contains_key("T"));
-    assert!(!a.tenant_last_access_time.contains_key("X"));
-    assert!(g_leaf.tenant_last_access_time.contains_key("T"));
-    assert!(g_leaf.tenant_last_access_time.contains_key("X"));
+        let a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        let g_leaf = Arc::clone(a.children.get(&'b').unwrap().value());
+        assert!(!a.tenant_last_access_time.contains_key("T"));
+        assert!(!a.tenant_last_access_time.contains_key("X"));
+        assert!(g_leaf.tenant_last_access_time.contains_key("T"));
+        assert!(g_leaf.tenant_last_access_time.contains_key("X"));
 
-    let done = AtomicBool::new(false);
-    let revalidating = Arc::new(AtomicBool::new(false));
-    let a_ptr = Arc::as_ptr(&a) as usize;
-    let snap = thread::scope(|scope| {
-        let mut g_last = Some(g_leaf.last_tenant.write());
-        let handle = scope.spawn(|| {
-            let _done = SetOnDrop(&done);
-            CLONE_REVALIDATE_SIGNAL
-                .with(|slot| *slot.borrow_mut() = Some((a_ptr, Arc::clone(&revalidating))));
-            let _clear = ClearRevalidateSignal;
-            tree.snapshot()
+        let done = AtomicBool::new(false);
+        let revalidating = Arc::new(AtomicBool::new(false));
+        let enter_target = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let a_ptr = Arc::as_ptr(&a) as usize;
+        let snap = thread::scope(|scope| {
+            let mut g_last = Some(g_leaf.last_tenant.write());
+            let handle = scope.spawn(|| {
+                let _done = SetOnDrop(&done);
+                CLONE_REVALIDATE_SIGNAL
+                    .with(|slot| *slot.borrow_mut() = Some((a_ptr, Arc::clone(&revalidating))));
+                CLONE_ENTER_SIGNAL.with(|slot| {
+                    *slot.borrow_mut() = Some((Arc::clone(&enter_target), Arc::clone(&entered)));
+                });
+                let _clear = ClearCloneSignals;
+                tree.snapshot()
+            });
+
+            while Arc::strong_count(&g_leaf) < 3 && !done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            assert!(!done.load(Ordering::Acquire));
+            let mut a_wg = a.text.write_lock.try_lock();
+            assert!(a_wg.is_some());
+            drop(g_last.take());
+
+            let mut cur_edge: Option<NodeRef> = None;
+            for (i, split_key) in split_keys.iter().enumerate() {
+                let watching = cur_edge.as_ref().unwrap_or(&g_leaf);
+                while !revalidating.load(Ordering::Acquire)
+                    && Arc::strong_count(watching) >= 3
+                    && !done.load(Ordering::Acquire)
+                {
+                    thread::yield_now();
+                }
+                assert!(revalidating.load(Ordering::Acquire));
+                assert!(!done.load(Ordering::Acquire));
+                revalidating.store(false, Ordering::Release);
+
+                tree.insert_text(split_key, "A");
+                let next_edge = Arc::clone(a.children.get(&'b').unwrap().value());
+                assert_ne!(Arc::as_ptr(&next_edge), Arc::as_ptr(watching));
+                cur_edge = Some(next_edge);
+                let next_ref = cur_edge.as_ref().unwrap();
+                g_last = Some(g_leaf.last_tenant.write());
+                entered.store(false, Ordering::Release);
+                enter_target.store(Arc::as_ptr(next_ref) as usize, Ordering::Release);
+                drop(a_wg.take());
+
+                while !entered.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                assert!(entered.load(Ordering::Acquire));
+                assert!(!done.load(Ordering::Acquire));
+
+                if i < budget {
+                    a_wg = a.text.write_lock.try_lock();
+                    assert!(a_wg.is_some(), "unexpectedly pinned on recapture {i}");
+                    drop(g_last.take());
+                } else {
+                    while Arc::strong_count(&g_leaf) < 3 && !done.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    assert!(!done.load(Ordering::Acquire));
+                    assert!(a.text.write_lock.try_lock().is_none());
+                    tree.evict_by_tenant(&tenant("X"), evict_x_to);
+                    assert!(!next_ref.tenant_last_access_time.contains_key("X"));
+                    assert!(next_ref.tenant_last_access_time.contains_key("T"));
+                    drop(g_last.take());
+                }
+            }
+
+            handle.join().unwrap()
         });
 
-        while Arc::strong_count(&g_leaf) < 3 && !done.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        assert!(!done.load(Ordering::Acquire));
-        let mut a_wg = a.text.write_lock.try_lock();
-        assert!(a_wg.is_some());
-        drop(g_last.take());
-
-        let mut cur_edge: Option<NodeRef> = None;
-        for (i, split_key) in ["abcdef", "abcde", "abcd", "abc", "ab"].iter().enumerate() {
-            let watching = cur_edge.as_ref().unwrap_or(&g_leaf);
-            while !revalidating.load(Ordering::Acquire)
-                && Arc::strong_count(watching) >= 3
-                && !done.load(Ordering::Acquire)
-            {
-                thread::yield_now();
-            }
-            assert!(revalidating.load(Ordering::Acquire));
-            assert!(!done.load(Ordering::Acquire));
-            revalidating.store(false, Ordering::Release);
-
-            tree.insert_text(split_key, "A");
-            let next_edge = Arc::clone(a.children.get(&'b').unwrap().value());
-            assert_ne!(Arc::as_ptr(&next_edge), Arc::as_ptr(watching));
-            cur_edge = Some(next_edge);
-            let next_ref = cur_edge.as_ref().unwrap();
-            g_last = Some(g_leaf.last_tenant.write());
-            drop(a_wg.take());
-
-            while Arc::strong_count(next_ref) < 3 && !done.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-            assert!(!done.load(Ordering::Acquire));
-
-            if i < 4 {
-                for _ in 0..10_000 {
-                    a_wg = a.text.write_lock.try_lock();
-                    if a_wg.is_some() || done.load(Ordering::Acquire) {
-                        break;
-                    }
-                    thread::yield_now();
-                }
-                assert!(a_wg.is_some(), "unexpectedly pinned on recapture {i}");
-                drop(g_last.take());
-            } else {
-                while Arc::strong_count(&g_leaf) < 3 && !done.load(Ordering::Acquire) {
-                    thread::yield_now();
-                }
-                assert!(!done.load(Ordering::Acquire));
-                // Pinned final capture holds `a`'s guards; confirm `X` is pruned when evicted
-                // during that capture while live `T` is preserved.
-                assert!(a.text.write_lock.try_lock().is_none());
-                tree.evict_by_tenant(&tenant("X"), 0);
-                assert!(!next_ref.tenant_last_access_time.contains_key("X"));
-                assert!(next_ref.tenant_last_access_time.contains_key("T"));
-                drop(g_last.take());
-            }
-        }
-
-        handle.join().unwrap()
-    });
-
-    assert!(revalidating.load(Ordering::Acquire));
-    let restored = Tree::from_snapshot(&snap);
-    let rb = Arc::clone(
+        assert!(revalidating.load(Ordering::Acquire));
+        let restored = Tree::from_snapshot(&snap);
+        let rb = Arc::clone(
+            restored
+                .root
+                .children
+                .get(&'a')
+                .unwrap()
+                .children
+                .get(&'b')
+                .unwrap()
+                .value(),
+        );
+        assert_eq!(rb.text.as_str(), "b");
+        assert!(rb.tenant_last_access_time.contains_key("T"));
+        assert!(!rb.tenant_last_access_time.contains_key("X"));
+        assert_eq!(
+            restored.prefix_match_tenant(split_keys[0], "A"),
+            split_keys[0]
+        );
+        assert_eq!(
+            restored.tenant_char_size(&tenant("T")),
+            suffix_len * (NODE_WEIGHT + 1)
+        );
+        assert_eq!(restored.tenant_char_size(&tenant("X")), evict_x_to);
+        let hit = restored.match_prefix_with_counts(&full_key);
+        assert_eq!(hit.matched_char_count, full_key.len());
+        assert_eq!(
+            restored.get_tenant_char_count(),
+            restored
+                .get_used_size_per_tenant()
+                .into_iter()
+                .filter(|(_, s)| *s > 0)
+                .collect()
+        );
         restored
+    };
+
+    let full_restored = run_case(0);
+    assert_eq!(
+        full_restored
+            .match_prefix_with_counts(&full_key)
+            .tenant
+            .as_ref(),
+        "T"
+    );
+
+    let partial_units = (budget + 1) * (NODE_WEIGHT + 1);
+    let partial_restored = run_case(partial_units);
+    let mut cur = Arc::clone(
+        partial_restored
             .root
             .children
             .get(&'a')
@@ -5775,21 +5873,102 @@ fn snapshot_pins_replacement_edge_after_recapture_exhaustion() {
             .unwrap()
             .value(),
     );
-    assert_eq!(rb.text.as_str(), "b");
-    assert!(rb.tenant_last_access_time.contains_key("T"));
-    assert!(!rb.tenant_last_access_time.contains_key("X"));
-    assert_eq!(restored.prefix_match_tenant("abcdef", "A"), "abcdef");
-    assert_eq!(restored.tenant_char_size(&tenant("T")), 6 + 6 * NODE_WEIGHT);
-    assert_eq!(restored.tenant_char_size(&tenant("X")), 0);
-    let hit = restored.match_prefix_with_counts("abcdefg");
-    assert_eq!(hit.matched_char_count, 7);
-    assert_eq!(hit.tenant.as_ref(), "T");
-    assert_eq!(
-        restored.get_tenant_char_count(),
-        restored
-            .get_used_size_per_tenant()
-            .into_iter()
-            .filter(|(_, s)| *s > 0)
-            .collect()
-    );
+    for ch in full_key[2..].chars() {
+        let next = Arc::clone(cur.children.get(&ch).unwrap().value());
+        cur = next;
+        assert!(
+            cur.tenant_last_access_time.contains_key("X"),
+            "descendant {ch:?} must keep live tenant X on partial eviction"
+        );
+    }
+
+    // Verify prune handles a concurrently split multi-char descendant and its children.
+    let live = Tree::new();
+    live.insert_text("a", "A");
+    live.insert_text("acde", "X");
+    live.insert_text("acdef", "X");
+    live.insert_text("ac", "A");
+    let clone_tree = Tree::new();
+    clone_tree.insert_text("a", "A");
+    clone_tree.insert_text("acde", "X");
+    clone_tree.insert_text("acdef", "X");
+    let live_a = Arc::clone(live.root.children.get(&'a').unwrap().value());
+    let clone_a = Arc::clone(clone_tree.root.children.get(&'a').unwrap().value());
+    assert!(prune(&clone_a, Some(&live_a), "", &[intern_tenant("X")]));
+    let clone_cde = Arc::clone(clone_a.children.get(&'c').unwrap().value());
+    assert!(clone_cde.tenant_last_access_time.contains_key("X"));
+    assert!(clone_cde
+        .children
+        .get(&'f')
+        .unwrap()
+        .tenant_last_access_time
+        .contains_key("X"));
+
+    // A live child that matches only a proper prefix (`"cx"` vs `"cy"`) must not advance to `"y"`.
+    let div_live = Tree::new();
+    div_live.insert_text("a", "A");
+    div_live.insert_text("acx", "A");
+    div_live.insert_text("acxy", "X");
+    let div_clone = Tree::new();
+    div_clone.insert_text("a", "A");
+    div_clone.insert_text("acy", "X");
+    let div_live_a = Arc::clone(div_live.root.children.get(&'a').unwrap().value());
+    let div_clone_a = Arc::clone(div_clone.root.children.get(&'a').unwrap().value());
+    assert!(prune(
+        &div_clone_a,
+        Some(&div_live_a),
+        "",
+        &[intern_tenant("X")]
+    ));
+    assert!(div_clone_a.children.get(&'c').is_none());
+
+    // A stale `parent_ptr` during live lookup retries and finds the replacement child.
+    let retry_live = Tree::new();
+    retry_live.insert_text("a", "A");
+    retry_live.insert_text("ac", "X");
+    let retry_clone = Tree::new();
+    retry_clone.insert_text("a", "A");
+    retry_clone.insert_text("ac", "X");
+    let retry_live_a = Arc::clone(retry_live.root.children.get(&'a').unwrap().value());
+    let retry_clone_a = Arc::clone(retry_clone.root.children.get(&'a').unwrap().value());
+    let real_c = Arc::clone(retry_live_a.children.get(&'c').unwrap().value());
+    let stale_c = Arc::new(Node {
+        children: new_children_map(),
+        text: NodeText::new("c".to_string()),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(None),
+        parent_ptr: AtomicUsize::new(0),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    stale_c.text.version.store(1, Ordering::Release);
+    retry_live_a.children.insert('c', Arc::clone(&stale_c));
+    let retrying = Arc::new(AtomicBool::new(false));
+    let kept = thread::scope(|scope| {
+        let sig = Arc::clone(&retrying);
+        let h = scope.spawn(|| {
+            SNAPSHOT_RETRY_SIGNAL.with(|slot| *slot.borrow_mut() = Some(sig));
+            let res = prune(
+                &retry_clone_a,
+                Some(&retry_live_a),
+                "",
+                &[intern_tenant("X")],
+            );
+            SNAPSHOT_RETRY_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+            res
+        });
+        while !retrying.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        retry_live_a.children.insert('c', Arc::clone(&real_c));
+        stale_c.text.version.store(2, Ordering::Release);
+        h.join().unwrap()
+    });
+    assert!(kept);
+    assert!(retry_clone_a
+        .children
+        .get(&'c')
+        .unwrap()
+        .tenant_last_access_time
+        .contains_key("X"));
 }
