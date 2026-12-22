@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -28,6 +28,7 @@ impl GrpcSendPolicy for PoolTlsPolicyGuard {
 }
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
+pub(crate) type ConnectionSlot = Weak<ArcSwap<ConnectionCell>>;
 
 /// A stream of batches carrying an engine's load records, from a remote RPC or a native engine's
 /// cached reports.
@@ -56,6 +57,14 @@ impl EngineConnectionCache {
 
     pub(crate) fn adopt(&self, previous: &Self) {
         self.slot.store(previous.slot.load_full());
+    }
+
+    pub(crate) fn slot_weak(&self) -> ConnectionSlot {
+        Arc::downgrade(&self.slot.load_full())
+    }
+
+    pub(crate) fn slot_ptr_eq(&self, other: &ConnectionSlot) -> bool {
+        std::ptr::eq(Arc::as_ptr(&*self.slot.load()), other.as_ptr())
     }
 
     /// Retire only the cell the probe found dead. A later generation may

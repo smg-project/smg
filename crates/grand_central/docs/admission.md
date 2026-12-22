@@ -326,8 +326,8 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 - On a decode pool's load limit a request's part is one request and its whole prompt: the context that a decode worker holds.
   A decode's send counts whole under the credit's rule.
 
-- No load limit reads output tokens.
-  Nobody knows an answer's length at a decision, and the request's own bound, `request.max_output_tokens`, would hold a pool idle.
+- A send counts no output tokens: nobody knows an answer's length at a decision.
+  A load limit may still name `request.max_output_tokens` to test whether a worker has room for the request's own bound.
 
 - Output is counted at a request's end, where a limit reads it.
 
@@ -370,9 +370,12 @@ The scheduler uses only those that count sends.
 ### The values and the pool
 
 - **Which values.**
-  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens` and a declared `signal.<name>`.
-  `candidate.in_flight` is left out: it moves at each request's end, where no load limit is restated.
+  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single` and `prefill`), a declared `signal.<name>`, `request.prompt_tokens` and `request.max_output_tokens` (paired with at least one worker metric or signal limit).
   There is no second vocabulary.
+
+- **Request values.**
+  `request.prompt_tokens` and `request.max_output_tokens` are judged per request against each worker's published remaining room without latching its standing overload mark, never count as persistent sends, are omitted from the load-limit gauges, and enter `first-fit` and `best-fit` queue fit and ranking.
+  A request with no `max_tokens` counts zero output tokens.
 
 - **Which pool.**
   A pool is the workers of one side of a plan, for one model.
@@ -440,7 +443,7 @@ The scheduler uses only those that count sends.
 
 - **The running window as a limit.**
   `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
-  A positive reported window applies at any age.
+  A complete report's positive window applies at any age.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies.
 
 - **A worker that states no window is counted and not bound.**
@@ -452,7 +455,7 @@ The scheduler uses only those that count sends.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first report, and again while it holds none.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first complete report, and again while it holds none.
   Write the window as a label to bind the worker from its registration on.
 
 - **A label states one number for the whole worker.**
@@ -463,9 +466,11 @@ The scheduler uses only those that count sends.
   A label above 65,535 reads as 65,535.
   A label of zero, or one that is no number, states no window.
 
-- **A report of some ranks states their sum.**
-  A report that lists some of a worker's ranks alone states the windows and the running requests of those ranks.
-  The worker is held to them until a report lists every rank.
+- **A partial report keeps the last complete window.**
+  A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
+  Its window stays the last complete window, else the registration label.
+  A complete all-zero report or restart clears it.
+  A report that lists a worker's old and new rank IDs together, while its ranks are renumbered, states a window for itself alone: later partial reports keep the window from before.
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
@@ -569,10 +574,10 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 ### A request's part, a turn and a pick
 
 - **A request's part.**
-  A request adds to a load limit what its send adds to the load limit's `sent.` metrics: one request, and its prompt's tokens.
+  A request adds to a load limit what its send adds to the load limit's `sent.` metrics or `candidate.in_flight`: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
-- **An arrival checks capacity without testing the request's size.**
+- **Without a `request.` metric, an arrival checks capacity without testing the request's size.**
   A held request keeps its size.
   Until the ticket starves, `first-fit` and `best-fit` check it against one worker's remaining capacity in each pool ([the order inside a band](#the-order-inside-a-band)).
 
@@ -644,6 +649,7 @@ The tally counts a send until a report sampled at or after it states the work.
 A report ends the count of the sends before it, and such a load limit reads nothing of what the report states.
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
+On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
 
 **Missing measurements close the limits that need them.**
 A failed poll leaves the last sample and its original time intact.
@@ -880,7 +886,7 @@ Built too: a controller's side: it names the request's lease to the gateway that
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to eight queues, but for the reserve: a queue states a ceiling of its own.
-A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric.
+A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
 
@@ -1008,7 +1014,7 @@ Decision 57 gave the block these three parts.
 - The room goes on once, whatever the victim's host does with the wait.
   One ticket takes a turn by it.
 
-- **Under load limits of `sent.` metrics alone** the room waits for no report.
+- **Under load limits of `sent.` metrics or `candidate.in_flight` alone** the room waits for no report.
   It goes on in the call that ends the victim's placement, or sooner where a report let the victim's send go.
   That end restates the victim's own workers first, so their loads read the victim no more.
 
@@ -1714,7 +1720,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 | The gateway's mechanism | Under a spec that holds |
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
-| The prefill admission: a slot on a prefill worker, for every request. | Beside `--policy-spec` the start refuses its three flags: a load limit of the `prefill` role on `sent.in_flight` and the hold take its place (decision 42). Under a controller with no `--policy-spec` it stays. The hold comes first there, and a request that had its turn takes its slot like any pair. |
+| The prefill admission: a slot on a prefill worker, for every request. | Beside `--policy-spec` the start refuses its three flags: a load limit of the `prefill` role on `candidate.in_flight` and the hold take its place (decision 42). Under a controller with no `--policy-spec` it stays. The hold comes first there, and a request that had its turn takes its slot like any pair. |
 | The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit, one of the gateway's `--max-concurrent-requests` places. The time on a ticket does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 
@@ -1788,7 +1794,7 @@ A flag passes three steps, each in a release of its own:
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | A [rate limit](rate-limit.md) with `shared: true` gives the admission one budget per minute. Its `burst_s` bounds what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
-| 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | A load limit of the `prefill` role on `sent.in_flight`, and a queue of its admission's scheduler. | Hold requests that arrive at the same instant to the cap: each is checked before any of them is placed. Count the requests in flight under a controller's address: `sent.in_flight` is refused there. | Step 1 is taken beside `--policy-spec`, under a controller too: the start refuses the three flags there. Under a controller with no `--policy-spec` they stay. |
+| 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | A load limit of the `prefill` role on `candidate.in_flight`, and a queue of its admission's scheduler. | Hold requests that arrive at the same instant to the cap: each is checked before any of them is placed. Count the requests in flight under a controller's address: `candidate.in_flight` is refused there. | Step 1 is taken beside `--policy-spec`, under a controller too: the start refuses the three flags there. Under a controller with no `--policy-spec` they stay. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay until a load limit of the `decode` role counts the requests in flight. |
 | 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints each active threshold as a load limit. |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
@@ -2562,7 +2568,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, with its rows lent to the profile's stages as they are.
     A request that is not held pays nothing new.
 
-49. A decode pool's load limit sizes a request at its whole prompt, and no load limit reads output tokens.
+49. A decode pool's load limit sizes a request at its whole prompt, and without a `request.` metric, no load limit reads output tokens.
     Recommended: yes.
     Output is counted at a request's end, by a limit.
 

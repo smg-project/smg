@@ -50,6 +50,7 @@ mod fleet;
 mod labels;
 mod limits;
 mod membership;
+mod request_terms;
 mod sent_counts;
 mod shared;
 mod told;
