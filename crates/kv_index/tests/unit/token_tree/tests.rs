@@ -9015,3 +9015,50 @@ fn evict_tenant_revalidates_cached_unowned_ancestors_after_reattachment() {
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
+
+#[test]
+fn replay_attach_step_rejects_unowned_parent_without_leaking_guards() {
+    let tree = TokenTree::new();
+    let p = make_tokens(399_000, 1);
+    let c = make_tokens(399_100, 1);
+    let mut pc = p.clone();
+    pc.extend(&c);
+
+    tree.insert_tokens(&p, "t2");
+    tree.insert_tokens(&pc, "t2");
+    let (_, p_node) = root_child_for(&tree, &p);
+    let c_key = page_key_of(&c, PAGE_SIZE);
+    let c_node = Arc::clone(p_node.children.get(&c_key).expect("child C").value());
+    let t1 = intern_tenant("t1");
+
+    assert!(
+        !tree.replay_attach_step(
+            Some(&p_node),
+            &c_node,
+            c_key,
+            &t1,
+            next_timestamp(),
+            false,
+            None,
+        ),
+        "cold attach must fail when parent lost tenant ownership"
+    );
+    let mut locked = false;
+    assert!(
+        !tree.replay_attach_step(
+            Some(&p_node),
+            &c_node,
+            c_key,
+            &t1,
+            next_timestamp(),
+            false,
+            Some(&mut locked),
+        ),
+        "terminal cold attach must fail when parent lost tenant ownership"
+    );
+    assert!(!locked);
+    assert!(!c_node.tenant_last_access_time.contains_key("t1"));
+    assert_eq!(p_node.leaf_state.load(Ordering::Acquire), 0);
+    assert_eq!(c_node.leaf_state.load(Ordering::Acquire), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}

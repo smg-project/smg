@@ -165,6 +165,16 @@ impl TokenSpan {
     }
 
     #[inline]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
     fn shares_slice_at(&self, offset: usize, other: &Self) -> bool {
         Arc::ptr_eq(&self.buf, &other.buf) && self.start as usize + offset == other.start as usize
     }
@@ -593,6 +603,39 @@ fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 
     }
 }
 
+#[inline]
+fn acquire_leaf_state(state: &AtomicU32) {
+    if state
+        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
+    }
+}
+
+/// Borrowed counterpart to [`ExtendGuard`] for cold replay attach steps.
+struct ExtendRef<'a> {
+    node: &'a Node,
+    locked: bool,
+}
+
+impl<'a> ExtendRef<'a> {
+    #[inline]
+    fn lock(node: &'a Node) -> Self {
+        acquire_leaf_state(&node.leaf_state);
+        Self { node, locked: true }
+    }
+}
+
+impl Drop for ExtendRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.locked {
+            self.node.leaf_state.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 /// Lock order: parent `children` shard, child `leaf_state`, child `tokens`, `tenant_token_count`,
 /// then node/root `tenant_last_access_time` or `hashed` rows taken by credit, debit, and hash
 /// registration under the guard. Never lock a parent shard while held, and never wait for a leaf
@@ -621,13 +664,7 @@ impl ExtendGuard {
     #[inline]
     fn acquire(&mut self) {
         debug_assert!(!self.locked);
-        let state = &self.node.leaf_state;
-        if state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
-        }
+        acquire_leaf_state(&self.node.leaf_state);
         self.locked = true;
     }
 
@@ -899,6 +936,24 @@ impl Node {
             .take(MATCHED_TENANTS_CAP)
             .map(|entry| Arc::clone(entry.key()))
             .collect()
+    }
+
+    #[inline(never)]
+    fn touch_existing_tenant(&self, tenant: &TenantKey, ts: u64, track_lfu: bool) -> bool {
+        let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant) else {
+            return false;
+        };
+        *entry = ts;
+        drop(entry);
+        if track_lfu {
+            self.hit_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if ts & 0xF == 0 {
+            if let Some(mut guard) = self.last_tenant.try_write() {
+                *guard = Some(TenantKey::clone(tenant));
+            }
+        }
+        true
     }
 
     /// Returns true when this call newly attached the tenant: the atomic winner under concurrency,
@@ -1201,14 +1256,13 @@ impl TokenTree {
 
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
-        let (_, ends_at) = Self::insert_from(
+        let ends_at = self.insert_from_crediting(
             ExtendGuard::unlocked(Arc::clone(&self.root)),
             tokens,
-            TenantKey::clone(&tenant_id),
+            tenant_id,
             next_timestamp(),
             track_lfu,
             page_size,
-            |n| self.add_tenant_tokens(TenantKey::clone(&tenant_id), n),
         );
 
         if let Some(end) = ends_at {
@@ -1216,13 +1270,52 @@ impl TokenTree {
         }
     }
 
+    /// Out-of-line entry for production inserts so `match_and_insert_inner` does not inline
+    /// `insert_from_inner` twice and bloat its match/replay register pressure.
+    #[inline(never)]
+    fn insert_from_crediting(
+        &self,
+        current: ExtendGuard,
+        remaining: &[TokenId],
+        tenant_id: TenantKey,
+        ts: u64,
+        track_lfu: bool,
+        page_size: usize,
+    ) -> Option<ExtendGuard> {
+        Self::insert_from_inner(
+            current,
+            remaining,
+            &tenant_id,
+            ts,
+            track_lfu,
+            page_size,
+            |n| self.add_tenant_tokens_ref(&tenant_id, n),
+        )
+        .1
+    }
+
     /// The caller owns root bookkeeping; `credit` runs for each newly attached node under its guard,
     /// and the returned terminal node stays locked for hash registration. Non-root `current` must
     /// arrive locked with `tenant_id` already touched or verified under it.
+    #[cfg(test)]
     fn insert_from(
+        current: ExtendGuard,
+        remaining: &[TokenId],
+        tenant_id: TenantKey,
+        ts: u64,
+        track_lfu: bool,
+        page_size: usize,
+        credit: impl FnMut(usize),
+    ) -> (usize, Option<ExtendGuard>) {
+        Self::insert_from_inner(
+            current, remaining, &tenant_id, ts, track_lfu, page_size, credit,
+        )
+    }
+
+    fn insert_from_inner(
         mut current: ExtendGuard,
         mut remaining: &[TokenId],
-        tenant_id: TenantKey,
+        tenant_id: &TenantKey,
         ts: u64,
         track_lfu: bool,
         page_size: usize,
@@ -1255,7 +1348,7 @@ impl TokenTree {
                 Entry::Vacant(entry) => {
                     let new_node = ExtendGuard::locked_private(Arc::new(Node::new(remaining)));
                     new_node.set_parent(&current, page_key);
-                    new_node.touch_tenant(&tenant_id, ts, track_lfu);
+                    new_node.touch_tenant(tenant_id, ts, track_lfu);
                     entry.insert(Arc::clone(&new_node));
                     InsertStep::Done(remaining.len(), Some(new_node), None)
                 }
@@ -1275,7 +1368,7 @@ impl TokenTree {
                         drop(child_tokens);
                         let mut next = ExtendGuard::unlocked(child);
                         next.acquire();
-                        let newly_attached = next.touch_tenant(&tenant_id, ts, track_lfu);
+                        let newly_attached = next.touch_tenant(tenant_id, ts, track_lfu);
                         InsertStep::Continue {
                             next,
                             advance: common_len,
@@ -1297,7 +1390,7 @@ impl TokenTree {
                         // exactly once even against a concurrent same-tenant
                         // replay that raced the clone in `split_child`.
                         let newly_attached =
-                            intermediate_node.touch_tenant(&tenant_id, ts, track_lfu);
+                            intermediate_node.touch_tenant(tenant_id, ts, track_lfu);
 
                         // Replace entry with intermediate node; the input ends at it.
                         entry.insert(Arc::clone(&intermediate_node));
@@ -1321,7 +1414,7 @@ impl TokenTree {
                                 ExtendGuard::locked_private(Arc::new(Node::new(new_remaining)));
                             let new_page_key = page_key_of(new_remaining, page_size);
                             new_node.set_parent(&intermediate_node, new_page_key);
-                            new_node.touch_tenant(&tenant_id, ts, track_lfu);
+                            new_node.touch_tenant(tenant_id, ts, track_lfu);
                             intermediate_node
                                 .children
                                 .insert(new_page_key, Arc::clone(&new_node));
@@ -1333,7 +1426,7 @@ impl TokenTree {
 
                         // Attach before publication (see the prefix-split arm).
                         let newly_attached =
-                            intermediate_node.touch_tenant(&tenant_id, ts, track_lfu);
+                            intermediate_node.touch_tenant(tenant_id, ts, track_lfu);
 
                         entry.insert(Arc::clone(&intermediate_node));
 
@@ -1795,72 +1888,94 @@ impl TokenTree {
             &tenant_id,
         );
 
-        let path_len = path.len();
+        let need_terminal_guard = remaining.len() >= page_size || path_hash.is_some();
         let mut held_leaf: Option<ExtendGuard> = None;
 
-        // Each replay attach is made under the parent's child entry after confirming it still names
-        // the node; the detach takes that shard's write lock, so the two serialize.
+        // Non-terminal steps that already own `tenant_id` need no leaf guard: eviction cannot strip
+        // an ancestor while a descendant still owns the tenant, and a cold attach acquires the
+        // parent guard and re-verifies ownership before touching the child.
         let mut lost_edge = false;
-        for (i, step) in path.into_iter().enumerate() {
-            let (mut node, matched) = (ExtendGuard::unlocked(step.node), step.stamped);
-            let need_guard =
-                i + 1 < path_len || remaining.len() >= page_size || path_hash.is_some();
-            if matched.as_ref().is_some_and(|t| t == &tenant_id) {
-                if need_guard {
+        let last_step = if let Some(last) = path.pop() {
+            for (i, step) in path.iter().enumerate() {
+                let (node, matched) = (&step.node, &step.stamped);
+                let owned = if matched.as_ref().is_some_and(|t| t == &tenant_id) {
+                    if node.tenant_last_access_time.contains_key(&tenant_id) {
+                        if track_lfu {
+                            node.hit_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    node.touch_existing_tenant(&tenant_id, ts, track_lfu)
+                };
+                if !owned {
+                    let parent = if i == 0 {
+                        None
+                    } else {
+                        Some(&path[i - 1].node)
+                    };
+                    if !self.replay_attach_step(
+                        parent, &step.node, step.key, &tenant_id, ts, track_lfu, None,
+                    ) {
+                        lost_edge = true;
+                        break;
+                    }
+                }
+            }
+            Some(last)
+        } else {
+            None
+        };
+
+        if !lost_edge {
+            if let Some(last) = last_step {
+                let mut node = ExtendGuard::unlocked(last.node);
+                if need_terminal_guard {
                     node.acquire();
                 }
-                if node.tenant_last_access_time.contains_key(&tenant_id) {
-                    if track_lfu {
-                        node.hit_count.fetch_add(1, Ordering::Relaxed);
+                let owned = if last.stamped.as_ref().is_some_and(|t| t == &tenant_id) {
+                    if node.tenant_last_access_time.contains_key(&tenant_id) {
+                        if track_lfu {
+                            node.hit_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    node.touch_existing_tenant(&tenant_id, ts, track_lfu)
+                };
+                if owned {
                     held_leaf = Some(node);
-                    continue;
+                } else {
+                    // Release child guard before locking parent's leaf guard and children shard.
+                    node.unlock();
+                    let parent = path.last().map(|s| &s.node);
+                    let keep = need_terminal_guard.then_some(&mut node.locked);
+                    if self.replay_attach_step(
+                        parent, &node.node, last.key, &tenant_id, ts, track_lfu, keep,
+                    ) {
+                        held_leaf = Some(node);
+                    } else {
+                        lost_edge = true;
+                    }
                 }
-                // Release child guard before locking parent's children shard (lock order).
-                node.unlock();
             }
-            let parent = held_leaf.as_deref().unwrap_or(&self.root);
-            let edge = parent.children.get(&step.key);
-            if !edge
-                .as_ref()
-                .is_some_and(|edge| Arc::ptr_eq(edge.value(), &node))
-            {
-                lost_edge = true;
-                break;
-            }
-            // Credit the live length under the `tokens` read guard; a concurrent split truncates
-            // and clones the tenant map in one write section, and the match-time length would
-            // over-credit.
-            node.acquire();
-            let node_tokens = node.tokens.read();
-            let added = if node.touch_tenant(&tenant_id, ts, track_lfu) {
-                node_tokens.len()
-            } else {
-                0
-            };
-            drop(node_tokens);
-            drop(edge);
-            if added > 0 {
-                self.add_tenant_tokens(TenantKey::clone(&tenant_id), added);
-            }
-            if !need_guard {
-                node.unlock();
-            }
-            held_leaf = Some(node);
         }
 
         if lost_edge {
             drop(held_leaf);
             // A path node left the tree between match and replay; descend again from the root, and
             // `insert_from` credits only newly attached edges, so nothing is counted twice.
-            let (_, ends_at) = Self::insert_from(
+            let ends_at = self.insert_from_crediting(
                 ExtendGuard::unlocked(Arc::clone(&self.root)),
                 tokens,
-                TenantKey::clone(&tenant_id),
+                tenant_id,
                 ts,
                 track_lfu,
                 page_size,
-                |n| self.add_tenant_tokens(TenantKey::clone(&tenant_id), n),
             );
             before_record();
             if let Some(end) = ends_at {
@@ -1869,15 +1984,8 @@ impl TokenTree {
         } else if remaining.len() >= page_size {
             let fall_off =
                 held_leaf.unwrap_or_else(|| ExtendGuard::unlocked(Arc::clone(&self.root)));
-            let (_, ends_at) = Self::insert_from(
-                fall_off,
-                remaining,
-                TenantKey::clone(&tenant_id),
-                ts,
-                track_lfu,
-                page_size,
-                |n| self.add_tenant_tokens(TenantKey::clone(&tenant_id), n),
-            );
+            let ends_at = self
+                .insert_from_crediting(fall_off, remaining, tenant_id, ts, track_lfu, page_size);
             before_record();
             if let Some(end) = ends_at {
                 self.record_hash(&end, path_hash);
@@ -1889,6 +1997,65 @@ impl TokenTree {
         }
 
         result
+    }
+
+    /// Cold replay attach: locks `parent`'s leaf guard (verifying it still owns `tenant_id`),
+    /// checks the child edge under the shard guard, attaches under `node`'s leaf guard and
+    /// `tokens` read guard, and credits newly attached tokens before unlocking.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold replay attach path kept out of line from match_and_insert_inner"
+    )]
+    fn replay_attach_step(
+        &self,
+        parent: Option<&NodeRef>,
+        node: &NodeRef,
+        key: TokenPageKey,
+        tenant_id: &TenantKey,
+        ts: u64,
+        track_lfu: bool,
+        keep_guard: Option<&mut bool>,
+    ) -> bool {
+        let _parent_guard = match parent {
+            Some(p) => {
+                let guard = ExtendRef::lock(p);
+                if !p.tenant_last_access_time.contains_key(tenant_id) {
+                    return false;
+                }
+                Some(guard)
+            }
+            None => None,
+        };
+        let parent_node = parent.unwrap_or(&self.root);
+        let edge = parent_node.children.get(&key);
+        if !edge
+            .as_ref()
+            .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
+        {
+            return false;
+        }
+        // Credit the live length under the `tokens` read guard; a concurrent split truncates
+        // and clones the tenant map in one write section, and the match-time length would
+        // over-credit.
+        let mut node_guard = ExtendRef::lock(node);
+        let node_tokens = node.tokens.read();
+        let added = if node.touch_tenant(tenant_id, ts, track_lfu) {
+            node_tokens.len()
+        } else {
+            0
+        };
+        drop(node_tokens);
+        drop(edge);
+        if added > 0 {
+            self.add_tenant_tokens_ref(tenant_id, added);
+        }
+        if let Some(locked) = keep_guard {
+            node_guard.locked = false;
+            *locked = true;
+        }
+        true
     }
 
     /// Returns the prefix of `tokens` the tree matched and the tenant to route to.
@@ -2630,13 +2797,18 @@ impl TokenTree {
         self.total_token_count.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     fn add_tenant_tokens(&self, tenant_id: TenantKey, tokens: usize) {
+        self.add_tenant_tokens_ref(&tenant_id, tokens);
+    }
+
+    fn add_tenant_tokens_ref(&self, tenant_id: &TenantKey, tokens: usize) {
         if tokens == 0 {
             return;
         }
         let rows = &self.tenant_token_count;
-        let mut size = rows.get_mut(&tenant_id).unwrap_or_else(|| {
-            rows.entry(SizeKey::from(TenantKey::clone(&tenant_id)))
+        let mut size = rows.get_mut(tenant_id).unwrap_or_else(|| {
+            rows.entry(SizeKey::from(TenantKey::clone(tenant_id)))
                 .or_insert(0)
         });
         let was_zero = *size == 0;
@@ -2645,7 +2817,7 @@ impl TokenTree {
         // A size sweep can zero the count and clear the root row after `ensure_root_rows` ran;
         // restore both under this size-row guard, locking as `ensure_root_rows_cold` does.
         if was_zero && !self.root_tenants.contains(tenant_id.slot()) {
-            self.restore_root_row(&tenant_id);
+            self.restore_root_row(tenant_id);
         }
     }
 
