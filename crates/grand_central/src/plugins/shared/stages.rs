@@ -227,12 +227,11 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
         self.observes
     }
 
-    fn forwarded_lease_plugins(&self, mask: EventSet, _depth: u8, visit: &mut dyn FnMut(usize)) {
-        if mask
-            .intersection(self.observes)
-            .intersects(self.bound.sized_lease_events())
-        {
-            visit(self.bound.plugin_id());
+    fn lease_plugins(&self, mask: EventSet, _depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
+        let heard = mask.intersection(self.observes);
+        if !heard.is_empty() {
+            let sized = heard.intersects(self.bound.sized_lease_events());
+            f(self.bound.plugin_id(), heard, sized);
         }
     }
 }
@@ -301,12 +300,12 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
         self.fallback.as_deref().is_some_and(Filter::sizes_leases)
     }
 
-    fn sizes_leases_when(&self, forwarded: &dyn Fn(usize) -> bool) -> bool {
-        (self.bound.sizes_leases() && forwarded(self.bound.plugin_id()))
+    fn sizes_leases_when(&self, has: &dyn Fn(usize) -> bool) -> bool {
+        (self.bound.sizes_leases() && has(self.bound.plugin_id()))
             || self
                 .fallback
-                .as_ref()
-                .is_some_and(|fallback| fallback.sizes_leases_when(forwarded))
+                .as_deref()
+                .is_some_and(|f| f.sizes_leases_when(has))
     }
 
     fn retain(
@@ -592,15 +591,10 @@ macro_rules! forward_lifecycle {
                 (!self.forwards.observes.is_empty()).then_some(part)
             }
 
-            fn forwarded_lease_plugins(
-                &self,
-                mask: EventSet,
-                depth: u8,
-                visit: &mut dyn FnMut(usize),
-            ) {
-                self.forwards.forwarded_lease_plugins(mask, depth, visit);
+            fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
+                visit(&self.forwards);
                 if let Some(fallback) = &self.fallback {
-                    fallback.forwarded_lease_plugins(mask, depth, visit);
+                    visit(fallback);
                 }
             }
         }

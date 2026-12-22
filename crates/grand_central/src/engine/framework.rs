@@ -24,7 +24,7 @@ use super::{
 #[cfg(feature = "in-process")]
 use crate::policies::cache_aware::DEFAULT_THRESHOLD;
 #[cfg(feature = "in-process")]
-use crate::stages::lifecycle::forwarded_lease_plugins;
+use crate::stages::lifecycle::lease_plugins;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
@@ -7395,10 +7395,10 @@ impl Engine {
             || standing.stages_hear.intersects(EventSet::LEASE);
         let forwarded = |of: &Profile| {
             let mut ids = Vec::new();
-            for (stage, weighted) in of.scorers.iter().enumerate() {
-                forwarded_lease_plugins(&*weighted.scorer, &mut |id| ids.push((stage, id)));
+            for (i, w) in of.scorers.iter().enumerate() {
+                lease_plugins(&*w.scorer, &mut |id, h, _| ids.push((i, id, h)));
             }
-            forwarded_lease_plugins(&*of.picker, &mut |id| ids.push((usize::MAX, id)));
+            lease_plugins(&*of.picker, &mut |id, h, _| ids.push((usize::MAX, id, h)));
             ids
         };
         let mut places = HashMap::with_capacity(standing.profiles.len());
@@ -7569,11 +7569,7 @@ impl Engine {
 
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
-        let asked = |of: &Self, at: usize| {
-            of.sent_of
-                .get(at)
-                .is_some_and(|sent| sent.credit().is_some())
-        };
+        let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(|s| s.credit().is_some());
         let threshold =
             |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         let listed = || {

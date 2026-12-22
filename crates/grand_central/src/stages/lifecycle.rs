@@ -64,23 +64,26 @@ pub trait Lifecycle: Send + Sync {
         None
     }
 
-    #[doc(hidden)]
-    fn forwarded_lease_plugins(&self, mask: EventSet, depth: u8, visit: &mut dyn FnMut(usize)) {
-        let mask = mask.intersection(self.hears());
-        if mask.is_empty() {
-            return;
+    /// Visits each inner stage this stage forwards current-build lifecycle events to.
+    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
+        if let Some(part) = self.lasting_part() {
+            visit(part);
         }
+    }
+
+    #[doc(hidden)]
+    fn lease_plugins(&self, mask: EventSet, depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
         if let Some(next) = depth.checked_sub(1) {
-            if let Some(part) = self.lasting_part() {
-                part.forwarded_lease_plugins(mask, next, visit);
-            }
+            self.forwards_to(&mut |part| part.lease_plugins(mask, next, f));
         }
     }
 }
 
-pub(crate) fn forwarded_lease_plugins(stage: &dyn Lifecycle, visit: &mut dyn FnMut(usize)) {
-    const MAX_LASTING_DEPTH: u8 = 8;
-    stage.forwarded_lease_plugins(EventSet::LEASE, MAX_LASTING_DEPTH, visit);
+pub(crate) fn lease_plugins(stage: &dyn Lifecycle, f: &mut dyn FnMut(usize, EventSet, bool)) {
+    let mask = stage.hears().intersection(EventSet::LEASE);
+    if !mask.is_empty() {
+        stage.lease_plugins(mask, 16, f);
+    }
 }
 
 impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
@@ -130,8 +133,12 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
         (**self).lasting_part()
     }
 
-    fn forwarded_lease_plugins(&self, mask: EventSet, depth: u8, visit: &mut dyn FnMut(usize)) {
-        (**self).forwarded_lease_plugins(mask, depth, visit);
+    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
+        (**self).forwards_to(visit);
+    }
+
+    fn lease_plugins(&self, mask: EventSet, depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
+        (**self).lease_plugins(mask, depth, f);
     }
 }
 

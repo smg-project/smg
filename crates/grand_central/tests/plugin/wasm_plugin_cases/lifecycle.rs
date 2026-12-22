@@ -1142,7 +1142,8 @@ fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
     use smg_grand_central::{
         document::{AppliedSpec, PolicySpec},
         engine::{
-            InProcess, LendsLists, LentList, ListCell, Request, RequestMaker, Scorer, WorkerLists,
+            InProcess, LendsLists, LentList, ListCell, PairAdmission, PairLists, PartnerClasses,
+            Phase, Request, RequestMaker, Scorer, WorkerLists,
         },
         plugins::wasm::{WasmFilter, WasmScorer},
         stages::StageRegistry,
@@ -1151,9 +1152,24 @@ fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
     };
     use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
+    #[derive(Debug)]
+    struct Open;
+
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
     struct Asks<'a> {
         request: Request<'a>,
-        members: LentList<'a>,
+        prefill: LentList<'a>,
+        decode: LentList<'a>,
+        classes: &'a PartnerClasses,
     }
 
     impl RequestMaker for Asks<'_> {
@@ -1168,7 +1184,12 @@ fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
 
     impl LendsLists for Asks<'_> {
         fn workers(&self) -> WorkerLists<'_> {
-            WorkerLists::Single(self.members)
+            WorkerLists::Pair(PairLists::of(
+                self.prefill,
+                self.decode,
+                self.classes,
+                &Open,
+            ))
         }
     }
 
@@ -1225,42 +1246,66 @@ fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
                 "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
                 "profiles":{{
                     "a_prefill":{{"filter":["healthy","{filter}"],"pick":"round-robin"}},
-                    "z_decode":{{"filter":["healthy"],"score":["quiet_outer"],"pick":"best"}}
+                    "z_decode":{{"filter":["healthy"],"score":["quiet_outer"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
                 }},
                 "bindings":[
-                    {{"match":{{"model":"pd"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
-                    {{"match":{{"model":"*"}},"profile":"z_decode"}}
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
                 ]}}"#
         ))
         .expect("valid policy spec")
     };
 
-    let list: Arc<[Arc<dyn Worker>]> = (0..2)
-        .map(|at| ready_worker(&format!("http://worker-{at}:8000"), "m"))
+    let prefills: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://prefill-{at}:8000"), "m"))
         .collect();
+    let decodes: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://decode-{at}:8000"), "m"))
+        .collect();
+    let classes = PartnerClasses::number(2, [&[0, 1][..], &[0, 1][..]]);
     let gen1 =
         AppliedSpec::validate_in(&doc_of(1, "plugin_a"), &stages, &[]).expect("gen 1 validates");
+    assert!(
+        !AppliedSpec::validate_in(&doc_of(1, "plugin_b"), &stages, &[])
+            .expect("mismatched prefill filter validates")
+            .engine()
+            .sizes_prefill_sends(),
+        "prefill sizing must depend on matching the forwarded fallback's shared prefill filter"
+    );
     let host = InProcess::new(gen1);
     assert!(
         host.spec().engine().sizes_prefill_sends(),
         "gen 1 must size prefill sends via fallback A"
     );
 
-    let cell = ListCell::default();
+    let prefill_cell = ListCell::default();
+    let decode_cell = ListCell::default();
+    let mut req_facts = facts(1);
+    req_facts.phase = Phase::Prefill;
     let asks = Asks {
-        request: Request::of(b"request", facts(1)),
-        members: LentList::of(&list, &cell),
+        request: Request::of(b"request", req_facts),
+        prefill: LentList::of(&prefills, &prefill_cell),
+        decode: LentList::of(&decodes, &decode_cell),
+        classes: &classes,
     };
     let mut held = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
         .expect("a decision");
     let held_released = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
         .expect("second decision");
-    assert_eq!(plugin_a.stats().observed, 2);
+    assert_eq!(plugin_a.stats().observed, 4);
     assert_eq!(plugin_b.stats().observed, 0);
 
     use_b.store(true, Ordering::Relaxed);
     let gen2 =
         AppliedSpec::validate_in(&doc_of(2, "plugin_b"), &stages, &[]).expect("gen 2 validates");
+    assert!(
+        !AppliedSpec::validate_in(&doc_of(2, "plugin_a"), &stages, &[])
+            .expect("mismatched gen 2 prefill filter validates")
+            .engine()
+            .sizes_prefill_sends(),
+        "gen 2 prefill sizing must depend on matching fallback B's shared prefill filter"
+    );
     host.apply(gen2).expect("gen 2 applies");
     assert!(
         host.spec().engine().sizes_prefill_sends(),
@@ -1269,6 +1314,8 @@ fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
 
     assert!(held.take(0).is_some());
     held.dispatched(Instant::now());
+    assert!(held.take_decode(0).is_some());
+    held.dispatched_decode(Instant::now());
     drop(held);
     drop(held_released);
     assert_eq!(
@@ -1281,8 +1328,10 @@ fn wasm_quiet_scorer_replacing_fallback_does_not_carry_in_flight_leases() {
         .expect("gen 2 decision");
     assert!(held2.take(0).is_some());
     held2.dispatched(Instant::now());
+    assert!(held2.take_decode(0).is_some());
+    held2.dispatched_decode(Instant::now());
     drop(held2);
-    assert_eq!(plugin_b.stats().observed, 3);
+    assert_eq!(plugin_b.stats().observed, 6);
 }
 
 #[test]
@@ -1389,4 +1438,119 @@ fn wasm_disjoint_wrapper_does_not_size_prefill_sends() {
         (true, 1),
         "Dispatched-only wrapper over Dispatched-only WASM plugin must deliver and size"
     );
+}
+
+#[test]
+fn wasm_wrapped_quiet_scorer_with_fallback_sizes_prefill_sends() {
+    use smg_grand_central::{
+        document::{Needs, PolicySpec},
+        engine::{Candidate, Pick, Scorer, TieBand},
+        plugins::wasm::{WasmFilter, WasmScorer},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct HostWrapper(WasmScorer);
+
+    impl Lifecycle for HostWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.0.on_decision_issued(lease, decision);
+        }
+
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.0.lasting_part()
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
+            visit(&self.0);
+        }
+    }
+
+    impl Scorer for HostWrapper {
+        fn name(&self) -> &'static str {
+            "wrapped-quiet"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    let runtime = runtime();
+    let mut cfg_quiet = spec("quiet", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    cfg_quiet.observes = EventSet::NONE;
+    let quiet = loaded(&runtime, cfg_quiet);
+
+    let mut cfg_a = spec("plugin_a", guest::record_guest(), mode::KEEP_EVEN);
+    cfg_a.needs.prompt_size = true;
+    cfg_a.observes = EventSet::of([EventKind::Issued]);
+    let plugin_a = loaded(&runtime, cfg_a);
+
+    let probe = HostWrapper(WasmScorer::new(
+        quiet.bind(),
+        Some(Box::new(WasmScorer::new(plugin_a.bind(), None))),
+    ));
+    assert!(
+        probe.lasting_part().is_none(),
+        "host wrapper over quiet WasmScorer must keep lasting_part primary-only"
+    );
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        let mut stages = StageRegistry::builtin();
+        stages
+            .filter_with("plugin_a", {
+                let plugin_a = Arc::clone(&plugin_a);
+                move |_| Ok(Box::new(WasmFilter::new(plugin_a.bind(), None)))
+            })
+            .expect("a free name");
+        stages
+            .scorer_with("wrapped-quiet", {
+                let quiet = Arc::clone(&quiet);
+                let plugin_a = Arc::clone(&plugin_a);
+                move |_| {
+                    let fallback = Box::new(WasmScorer::new(plugin_a.bind(), None));
+                    Ok(Box::new(HostWrapper(WasmScorer::new(
+                        quiet.bind(),
+                        Some(fallback),
+                    ))))
+                }
+            })
+            .expect("a free name");
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","plugin_a"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["wrapped-quiet"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        let engine = doc.validate_in(&stages, &[]).expect("spec validates");
+        let before = plugin_a.stats().observed;
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+        assert_eq!(plugin_a.stats().observed - before, 1);
+        assert!(
+            engine.sizes_prefill_sends(),
+            "host wrapper over quiet WasmScorer with Issued fallback A must size prefill sends ({prefill}, {decode})"
+        );
+    }
 }

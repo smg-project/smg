@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{Binding, Engine, Profile};
 use crate::{
     document::spec::Needs,
-    stages::lifecycle::forwarded_lease_plugins,
+    stages::lifecycle::lease_plugins,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
         lease::EventSet,
@@ -120,21 +120,22 @@ impl Engine {
         }
         if engine.stages_hear.intersects(EventSet::LEASE) {
             let mut forwarded = Vec::new();
+            let mut push = |id, _, sized| {
+                if sized {
+                    forwarded.push(id);
+                }
+            };
             for profile in &engine.profiles {
                 for weighted in &profile.scorers {
-                    forwarded_lease_plugins(&*weighted.scorer, &mut |id| forwarded.push(id));
+                    lease_plugins(&*weighted.scorer, &mut push);
                 }
-                forwarded_lease_plugins(&*profile.picker, &mut |id| forwarded.push(id));
+                lease_plugins(&*profile.picker, &mut push);
             }
             if !forwarded.is_empty() {
                 let has = |id: usize| forwarded.contains(&id);
-                for (profile, named) in engine.profiles.iter().zip(&mut engine.named_by) {
-                    if !named.sizes_sends {
-                        named.sizes_sends = profile
-                            .filters
-                            .iter()
-                            .any(|filter| filter.sizes_leases_when(&has));
-                    }
+                for (p, named) in engine.profiles.iter().zip(&mut engine.named_by) {
+                    named.sizes_sends =
+                        named.sizes_sends || p.filters.iter().any(|f| f.sizes_leases_when(&has));
                 }
             }
         }
