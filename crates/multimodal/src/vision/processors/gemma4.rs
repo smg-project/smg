@@ -2301,13 +2301,14 @@ mod tests {
     #[test]
     fn non_x86_oversized_frame_does_not_decrement_pool_over_counter() {
         static OVER_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        const POST_RESIZE_SENTINEL: &str = "post-resize writer element_size sentinel";
         struct DummyWriter;
         impl StripWriter for DummyWriter {
             fn element_size(&self) -> usize {
-                2
+                std::panic::panic_any(POST_RESIZE_SENTINEL);
             }
             fn write_run(&self, _dst: &mut [u8], _src: &[u8], _channel: usize) {
-                panic!("short band must panic before write_run");
+                panic!("element_size panics before write_run");
             }
         }
 
@@ -2353,7 +2354,12 @@ mod tests {
                     &mut positions,
                 );
             }));
-            assert!(unwound.is_err());
+            let payload = unwound.expect_err("writer.element_size must unwind after resize");
+            assert_eq!(
+                payload.downcast_ref::<&str>().copied(),
+                Some(POST_RESIZE_SENTINEL),
+                "unwind must come from post-resize writer.element_size"
+            );
             assert_eq!(
                 OVER_POOL.held(),
                 over_cap,
