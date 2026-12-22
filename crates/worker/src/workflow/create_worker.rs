@@ -568,8 +568,8 @@ fn refresh_model_card(
         )+};
     }
     follow!(model_type, hf_model_type, architectures);
-    let (before_id2label, before_num_labels) = class_labels_for(operator_card, labels_before);
-    let (now_id2label, now_num_labels) = class_labels_for(operator_card, labels_now);
+    let (before_id2label, before_num_labels) = class_labels_for(operator_card, labels_before, None);
+    let (now_id2label, now_num_labels) = class_labels_for(operator_card, labels_now, None);
     let class_follows = (next.id2label == before_id2label && next.num_labels == before_num_labels)
         || (next.id2label.is_empty() && before_id2label.is_empty() && !now_id2label.is_empty());
     if class_follows {
@@ -629,11 +629,7 @@ fn card_from_labels(
     worker: Option<&str>,
 ) -> ModelCard {
     let mut card = non_class_card_from_labels(operator_card, model_id, labels, worker);
-    if let Some(id2label) = class_labels(labels, card.id2label.is_empty(), worker) {
-        card = card.with_id2label(id2label);
-    } else {
-        card.num_labels = resolved_num_labels(&card.id2label, card.num_labels);
-    }
+    (card.id2label, card.num_labels) = class_labels_for(operator_card, labels, worker);
     card
 }
 
@@ -707,9 +703,10 @@ fn resolved_num_labels(id2label: &HashMap<u32, String>, num_labels: u32) -> u32 
 fn class_labels_for(
     operator_card: Option<&ModelCard>,
     labels: &HashMap<String, String>,
+    worker: Option<&str>,
 ) -> (HashMap<u32, String>, u32) {
     let allow_synthetic = operator_card.is_none_or(|card| card.id2label.is_empty());
-    if let Some(id2label) = class_labels(labels, allow_synthetic, None) {
+    if let Some(id2label) = class_labels(labels, allow_synthetic, worker) {
         let num_labels = u32::try_from(id2label.len()).unwrap_or(u32::MAX);
         return (id2label, num_labels);
     }
