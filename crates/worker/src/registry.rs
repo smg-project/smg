@@ -99,6 +99,32 @@ impl Default for WorkerId {
     }
 }
 
+/// Reserved URL binding carrying both the [`WorkerId`] and the monotonic claim generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    id: WorkerId,
+    generation: u64,
+}
+
+impl Reservation {
+    pub fn id(&self) -> &WorkerId {
+        &self.id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// Result of a generation-checked reservation release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseReservationOutcome {
+    Released,
+    WorkerLive,
+    NotReserved,
+    Superseded,
+}
+
 /// Iteration order is unspecified: `remove` swaps the last entry into the freed slot.
 #[derive(Debug, Default)]
 struct WorkerIdIndex {
@@ -406,6 +432,10 @@ pub struct WorkerRegistry<G> {
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
 
+    reservation_generations: Arc<DashMap<String, u64, FxBuildHasher>>,
+
+    next_reservation_generation: AtomicU64,
+
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
 
     model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
@@ -480,6 +510,8 @@ impl<G: Generation> WorkerRegistry<G> {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            reservation_generations: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            next_reservation_generation: AtomicU64::new(1),
             worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
             model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
@@ -2213,11 +2245,32 @@ impl<G: Generation> WorkerRegistry<G> {
         model_ids
     }
 
-    /// Reserve (or retrieve) a stable UUID for a worker URL.
-    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+    /// Reserve (or adopt) a stable UUID for `url`, returning both the id and a monotonic claim
+    /// generation.
+    pub fn reserve_for_url(&self, url: &str) -> Reservation {
         // Under the fleet lock, so a removal mid-teardown cannot hand out the id it is unbinding.
         let _update = self.lock_global_for_reservation();
-        self.url_to_id.entry(url.to_string()).or_default().clone()
+        let id = self.url_to_id.entry(url.to_string()).or_default().clone();
+        let generation = self
+            .next_reservation_generation
+            .fetch_add(1, Ordering::Relaxed);
+        self.reservation_generations
+            .insert(url.to_string(), generation);
+        Reservation { id, generation }
+    }
+
+    /// Reserve (or retrieve) a stable UUID for a worker URL.
+    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        self.reserve_for_url(url).id
+    }
+
+    /// The reservation currently held for `url`, when reserved via [`Self::reserve_for_url`] or
+    /// [`Self::reserve_id_for_url`].
+    pub fn get_reservation_by_url(&self, url: &str) -> Option<Reservation> {
+        let _update = self.lock_global_for_reservation();
+        let id = self.url_to_id.get(url).map(|id| id.clone())?;
+        let generation = self.reservation_generations.get(url).map(|g| *g)?;
+        Some(Reservation { id, generation })
     }
 
     /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
@@ -2232,9 +2285,38 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Drop `url`'s reservation only while it still maps to `worker_id` and no worker is live.
     pub fn release_reservation_if_id(&self, url: &str, worker_id: &WorkerId) {
         let _update = self.lock_global_for_reservation();
-        self.url_to_id.remove_if(url, |_, id| {
+        let removed = self.url_to_id.remove_if(url, |_, id| {
             id == worker_id && !self.workers.contains_key(id)
         });
+        if removed.is_some() {
+            self.reservation_generations.remove(url);
+        }
+    }
+
+    /// Drop `url`'s reservation only while it still matches `reservation` and no worker is live,
+    /// running `before_release` under the reservation lock immediately before unbinding `url`.
+    pub fn release_reservation_if_generation(
+        &self,
+        url: &str,
+        reservation: &Reservation,
+        before_release: impl FnOnce(),
+    ) -> ReleaseReservationOutcome {
+        let _update = self.lock_global_for_reservation();
+        let Some(bound) = self.url_to_id.get(url).map(|id| id.clone()) else {
+            return ReleaseReservationOutcome::NotReserved;
+        };
+        if bound != reservation.id
+            || self.reservation_generations.get(url).map(|g| *g) != Some(reservation.generation)
+        {
+            return ReleaseReservationOutcome::Superseded;
+        }
+        if self.workers.contains_key(&reservation.id) {
+            return ReleaseReservationOutcome::WorkerLive;
+        }
+        before_release();
+        self.url_to_id.remove(url);
+        self.reservation_generations.remove(url);
+        ReleaseReservationOutcome::Released
     }
 
     #[cfg(not(test))]
@@ -2324,8 +2406,12 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             self.pool_sizes.left(worker.as_ref());
             if !keep_reservation {
-                self.url_to_id
+                let removed = self
+                    .url_to_id
                     .remove_if(worker.url(), |_, id| id == worker_id);
+                if removed.is_some() {
+                    self.reservation_generations.remove(worker.url());
+                }
                 self.worker_mutation_locks.remove(worker_id);
             }
             #[cfg(feature = "workflow")]

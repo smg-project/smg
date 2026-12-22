@@ -3542,3 +3542,298 @@ async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
         "a failed create must not erase a retry's newer reservation"
     );
 }
+
+#[tokio::test]
+async fn a_failed_dp_create_preserves_a_retrys_adopted_base_url_reservation_and_location() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+        time::Instant,
+    };
+
+    use smg_worker::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+        workflow::{find_workers_by_url, single_attempt},
+    };
+    use tokio::sync::Notify;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowError,
+    };
+
+    use crate::{
+        admin::worker_service::GetWorkerResponse,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::data::{WorkerRemovalWorkflowData, WorkerWorkflowData},
+    };
+
+    for claim_while_removal_in_flight in [false, true] {
+        let context = create_test_app_context();
+        let url = if claim_while_removal_in_flight {
+            "http://dp-retry-past-removal:8000"
+        } else {
+            "http://dp-retry-same-base-id:8000"
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retry_slot = Arc::new(Mutex::new(None));
+        let ranks_removed = Arc::new(Notify::new());
+        let allow_removal_finish = Arc::new(Notify::new());
+        let removal_finished = Arc::new(Notify::new());
+        let retry_started = Arc::new(Notify::new());
+        let allow_retry_finish = Arc::new(Notify::new());
+        let retry_finished = Arc::new(Notify::new());
+
+        let step_context = Arc::clone(&context);
+        let step_attempts = Arc::clone(&attempts);
+        let step_retry = Arc::clone(&retry_slot);
+        let step_ranks_removed = Arc::clone(&ranks_removed);
+        let step_allow_removal_finish = Arc::clone(&allow_removal_finish);
+        let step_retry_started = Arc::clone(&retry_started);
+        let step_allow_retry_finish = Arc::clone(&allow_retry_finish);
+        let step_retry_finished = Arc::clone(&retry_finished);
+        let step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+            let attempt = step_attempts.fetch_add(1, Ordering::SeqCst);
+            let context = Arc::clone(&step_context);
+            let retry_slot = Arc::clone(&step_retry);
+            let ranks_removed = Arc::clone(&step_ranks_removed);
+            let allow_removal_finish = Arc::clone(&step_allow_removal_finish);
+            let retry_started = Arc::clone(&step_retry_started);
+            let allow_retry_finish = Arc::clone(&step_allow_retry_finish);
+            let retry_finished = Arc::clone(&step_retry_finished);
+            let zero_drain = HealthCheckConfig {
+                drain_settle_secs: 0,
+                ..HealthCheckConfig::default()
+            };
+            if attempt == 0 {
+                let mut ranks: Vec<Arc<dyn Worker>> = Vec::with_capacity(2);
+                let mut entries = HashMap::new();
+                for rank in 0..2 {
+                    let worker: Arc<dyn Worker> = Arc::new(
+                        BasicWorkerBuilder::new(url)
+                            .model(ModelCard::new("m"))
+                            .dp_config(rank, 2)
+                            .health_config(zero_drain.clone())
+                            .build(),
+                    );
+                    let rank_id = context
+                        .worker_registry
+                        .register(Arc::clone(&worker))
+                        .expect("DP rank registers");
+                    entries.insert(rank_id.as_str().to_string(), worker.revision());
+                    ranks.push(worker);
+                }
+                run.data.actual_workers = Some(ranks);
+                Box::pin(async move {
+                    assert_eq!(
+                        queue_removal(&context, url, entries, WorkerJobAsker::Api).await,
+                        Ok(CleanupRemoval::Queued)
+                    );
+                    let queue = context
+                        .worker_job_queue
+                        .get()
+                        .expect("job queue initialized");
+                    if claim_while_removal_in_flight {
+                        tokio::time::timeout(Duration::from_secs(5), ranks_removed.notified())
+                            .await
+                            .expect("in-flight removal clears DP ranks");
+                        let status = queue
+                            .get_status(url)
+                            .expect("RemoveWorker status still active");
+                        assert_eq!(status.job_type, "RemoveWorker");
+                        assert_eq!(status.status, "processing");
+                    } else {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while (!find_workers_by_url(&context.worker_registry, url).is_empty()
+                            || queue.get_status(url).is_some())
+                            && Instant::now() < deadline
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    assert!(
+                        find_workers_by_url(&context.worker_registry, url).is_empty(),
+                        "DP cleanup removal must clear all ranks"
+                    );
+                    let retry = context
+                        .worker_service
+                        .create_worker(WorkerSpec::new(url))
+                        .await
+                        .expect("retry POST admitted after DP ranks are removed");
+                    *retry_slot.lock().unwrap() = Some(retry);
+                    tokio::time::timeout(Duration::from_secs(5), retry_started.notified())
+                        .await
+                        .expect("retry job reaches processing");
+                    if claim_while_removal_in_flight {
+                        allow_removal_finish.notify_one();
+                    }
+                    Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("dp_step"),
+                        message: "dp post-register step failed".to_string(),
+                    })
+                })
+            } else {
+                Box::pin(async move {
+                    retry_started.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), allow_retry_finish.notified())
+                        .await
+                        .expect("test releases retry job");
+                    for rank in 0..2 {
+                        let worker: Arc<dyn Worker> = Arc::new(
+                            BasicWorkerBuilder::new(url)
+                                .model(ModelCard::new("m"))
+                                .dp_config(rank, 2)
+                                .health_config(zero_drain.clone())
+                                .status(WorkerStatus::Ready)
+                                .build(),
+                        );
+                        context
+                            .worker_registry
+                            .register(worker)
+                            .expect("retry DP rank registers");
+                    }
+                    retry_finished.notify_one();
+                    Ok(StepResult::Success)
+                })
+            }
+        });
+
+        let engines = WorkflowEngines::new(&context.router_config);
+        let workflow = WorkflowDefinition::new("worker_registration", "test DP retry race")
+            .add_step(
+                StepDefinition::new("dp_step", "DP registration race step", Arc::new(step))
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow),
+            );
+        engines
+            .worker_registration
+            .register_workflow(workflow)
+            .unwrap();
+        if claim_while_removal_in_flight {
+            let removal_context = Arc::clone(&context);
+            let removal_ranks_removed = Arc::clone(&ranks_removed);
+            let removal_allow_finish = Arc::clone(&allow_removal_finish);
+            let removal_done = Arc::clone(&removal_finished);
+            let removal_step =
+                FunctionStep::new(move |_: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+                    let context = Arc::clone(&removal_context);
+                    let ranks_removed = Arc::clone(&removal_ranks_removed);
+                    let allow_finish = Arc::clone(&removal_allow_finish);
+                    let done = Arc::clone(&removal_done);
+                    Box::pin(async move {
+                        for rank in find_workers_by_url(&context.worker_registry, url) {
+                            context.worker_registry.remove_by_url(rank.url());
+                        }
+                        ranks_removed.notify_one();
+                        tokio::time::timeout(Duration::from_secs(5), allow_finish.notified())
+                            .await
+                            .expect("test releases removal");
+                        done.notify_one();
+                        Ok(StepResult::Success)
+                    })
+                });
+            let removal_workflow =
+                WorkflowDefinition::new("worker_removal", "test paused DP removal").add_step(
+                    StepDefinition::new(
+                        "remove_ranks",
+                        "Remove DP ranks and hold RemoveWorker status",
+                        Arc::new(removal_step),
+                    )
+                    .with_retry(single_attempt()),
+                );
+            engines
+                .worker_removal
+                .register_workflow(removal_workflow)
+                .unwrap();
+        }
+        context.workflow_engines.set(engines).unwrap();
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+        context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+        let old_id = context.worker_registry.reserve_id_for_url(url);
+        let outcome = queue
+            .submit_and_wait(
+                Job::AddWorker {
+                    config: Box::new(WorkerSpec::new(url)),
+                    registration_mode: WorkerRegistrationMode::CreateOnly,
+                    asker: WorkerJobAsker::Api,
+                    expected_pool_tls_digest: None,
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+        match outcome {
+            Err(JobOutcomeError::Failed(message)) => {
+                assert!(
+                    message.contains("dp post-register step failed"),
+                    "unexpected failure message: {message}"
+                );
+            }
+            other => panic!("expected JobOutcomeError::Failed, got {other:?}"),
+        }
+        if claim_while_removal_in_flight {
+            tokio::time::timeout(Duration::from_secs(5), removal_finished.notified())
+                .await
+                .expect("in-flight removal finishes");
+        }
+
+        let retry = retry_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("retry POST succeeded before old create failure hook ran");
+        assert_eq!(
+            retry.worker_id, old_id,
+            "retry must adopt the same base-URL id left behind by DP cleanup"
+        );
+        assert_eq!(retry.location, format!("/workers/{}", old_id.as_str()));
+        assert_eq!(
+            context.worker_registry.get_id_by_url_or_reservation(url),
+            Some(retry.worker_id.clone()),
+            "late failed DP create must not erase retry's adopted base-URL reservation (in_flight={claim_while_removal_in_flight})"
+        );
+        assert_eq!(
+            context
+                .worker_registry
+                .get_url_by_id(&retry.worker_id)
+                .as_deref(),
+            Some(url),
+            "reverse lookup for retry's 202 Location must remain intact"
+        );
+
+        let GetWorkerResponse(in_flight) = context
+            .worker_service
+            .get_worker(retry.worker_id.as_str())
+            .expect("GET /workers/<id> must resolve retry while in flight");
+        assert_eq!(
+            in_flight
+                .job_status
+                .as_ref()
+                .map(|status| status.status.as_str()),
+            Some("processing"),
+            "GET /workers/<id> must report retry's processing status, not the old create's failure"
+        );
+
+        allow_retry_finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), retry_finished.notified())
+            .await
+            .expect("retry workflow finishes");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.get_status(url).is_some() && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+
+        let GetWorkerResponse(group) = context
+            .worker_service
+            .get_worker(retry.worker_id.as_str())
+            .expect("GET /workers/<id> must resolve to the live DP group after retry succeeds");
+        assert_eq!(group.id, retry.worker_id.as_str());
+        assert!(group.is_healthy, "completed DP group must report healthy");
+        assert!(
+            group.job_status.is_none(),
+            "old failed create must not leave a failed status shadowing the live DP group"
+        );
+    }
+}

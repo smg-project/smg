@@ -16,7 +16,7 @@ use smg_worker::{
         queue::{self, JobHost, JobRun, QueueJob},
         WorkerJob, WorkerJobAsker,
     },
-    registry::WorkerId,
+    registry::{ReleaseReservationOutcome, Reservation, WorkerId},
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -514,6 +514,17 @@ impl JobHost for AppContext {
         own_mark_id(job, &self.worker_registry)
     }
 
+    fn mark_reservation(&self, job: &Job) -> Option<Reservation> {
+        match job {
+            Job::AddWorker {
+                config,
+                registration_mode: WorkerRegistrationMode::CreateOnly,
+                ..
+            } => self.worker_registry.get_reservation_by_url(&config.url),
+            _ => None,
+        }
+    }
+
     fn accepted(&self, job: &Job) {
         if let Job::AddTokenizer { config } = job {
             self.tokenizer_load_failures.load_started(&config.name);
@@ -532,6 +543,35 @@ impl JobHost for AppContext {
                 self.worker_registry
                     .release_reservation_if_id(&config.url, id);
             }
+        }
+    }
+
+    fn failed_with_reservation(
+        &self,
+        job: &Job,
+        reservation: &Reservation,
+        keep_failure: &mut dyn FnMut(),
+    ) -> bool {
+        let Job::AddWorker {
+            config,
+            registration_mode: WorkerRegistrationMode::CreateOnly,
+            ..
+        } = job
+        else {
+            keep_failure();
+            return true;
+        };
+        match self.worker_registry.release_reservation_if_generation(
+            &config.url,
+            reservation,
+            &mut *keep_failure,
+        ) {
+            ReleaseReservationOutcome::Released => true,
+            ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                keep_failure();
+                true
+            }
+            ReleaseReservationOutcome::Superseded => false,
         }
     }
 

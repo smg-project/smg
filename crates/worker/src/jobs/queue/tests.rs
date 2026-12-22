@@ -304,6 +304,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     held.send(Queued {
         job: Work::Other("last"),
         waiter: None,
+        reservation: None,
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -879,5 +880,184 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         *host.seen.lock().unwrap(),
         vec![Some(old_id), Some(retry_id)],
         "both process_job and run_kept must forward the start mark_id to failed_with_id"
+    );
+}
+
+#[tokio::test]
+async fn failed_with_reservation_preserves_adopted_same_id_status_and_cancel_mark() {
+    use std::sync::Mutex;
+
+    use crate::{
+        registry::{ReleaseReservationOutcome, Reservation},
+        test_support::WorkerRegistry,
+    };
+
+    struct GenerationHost {
+        registry: Arc<WorkerRegistry>,
+        status_map: Mutex<Option<Arc<DashMap<String, JobStatus>>>>,
+        marks: Mutex<Option<Arc<DashSet<WorkerId>>>>,
+        adopt_on_execute: AtomicBool,
+        adopted: Mutex<Option<Reservation>>,
+    }
+
+    #[async_trait]
+    impl JobHost for GenerationHost {
+        type Job = Work;
+        const NAME: &'static str = "GenerationHost";
+
+        fn mark_reservation(&self, job: &Work) -> Option<Reservation> {
+            self.registry.get_reservation_by_url(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            if self.adopt_on_execute.load(Ordering::SeqCst) {
+                let retry = self.registry.reserve_for_url(job.key());
+                if let Some(status_map) = self.status_map.lock().unwrap().as_ref() {
+                    status_map.insert(
+                        job.key().to_string(),
+                        JobStatus::processing(job.job_type(), job.key()),
+                    );
+                }
+                if let Some(marks) = self.marks.lock().unwrap().as_ref() {
+                    marks.insert(retry.id().clone());
+                }
+                *self.adopted.lock().unwrap() = Some(retry);
+            }
+            Err("dp create failed".to_string())
+        }
+
+        fn failed_with_reservation(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            keep_failure: &mut dyn FnMut(),
+        ) -> bool {
+            match self.registry.release_reservation_if_generation(
+                job.key(),
+                reservation,
+                &mut *keep_failure,
+            ) {
+                ReleaseReservationOutcome::Released => true,
+                ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                    keep_failure();
+                    true
+                }
+                ReleaseReservationOutcome::Superseded => false,
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(GenerationHost {
+        registry: Arc::clone(&registry),
+        status_map: Mutex::new(None),
+        marks: Mutex::new(None),
+        adopt_on_execute: AtomicBool::new(true),
+        adopted: Mutex::new(None),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    *host.status_map.lock().unwrap() = Some(Arc::clone(&queue.status_map));
+    *host.marks.lock().unwrap() = Some(Arc::clone(&queue.cancelled_before_start));
+
+    let url = Work::Other("dp-first").key();
+    let first = registry.reserve_for_url(url);
+
+    let outcome = queue
+        .submit_and_wait(Work::Other("dp-first"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed("dp create failed".to_string()))
+    );
+
+    let retry = host
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("execute adopted same base id");
+    assert_eq!(retry.id(), first.id());
+    assert!(retry.generation() > first.generation());
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        Some(retry.clone()),
+        "superseded failed create must preserve retry's adopted same-id reservation"
+    );
+    assert!(
+        queue.get_status(retry.id().as_str()).is_none(),
+        "superseded failed create must not record failure under the adopted id"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("processing".to_string()),
+        "superseded failed create must not overwrite retry's processing status"
+    );
+    assert!(
+        queue.cancelled_before_start.contains(retry.id()),
+        "superseded failed create must not consume retry's cancel mark"
+    );
+
+    queue.cancelled_before_start.remove(retry.id());
+    queue.status_map.remove(url);
+    let kept = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("dp-kept"), true);
+    kept.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept,
+        &queue.cancelled_before_start,
+    )
+    .await;
+    let kept_retry = host
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("run_kept adopted same base id");
+    assert_eq!(kept_retry.id(), retry.id());
+    assert!(kept_retry.generation() > retry.generation());
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        Some(kept_retry.clone()),
+        "run_kept must also preserve an adopted same-id reservation"
+    );
+    assert!(queue.get_status(kept_retry.id().as_str()).is_none());
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("processing".to_string())
+    );
+    assert!(queue.cancelled_before_start.contains(kept_retry.id()));
+
+    queue.cancelled_before_start.remove(kept_retry.id());
+    host.adopt_on_execute.store(false, Ordering::SeqCst);
+    let final_outcome = queue
+        .submit_and_wait(Work::Other("dp-final"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        final_outcome,
+        Err(JobOutcomeError::Failed("dp create failed".to_string()))
+    );
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        None,
+        "non-superseded failure must release its own reservation"
+    );
+    assert_eq!(
+        queue
+            .get_status(kept_retry.id().as_str())
+            .map(|status| status.status),
+        Some("failed".to_string()),
+        "non-superseded failure must record failure under its released id"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("failed".to_string())
     );
 }

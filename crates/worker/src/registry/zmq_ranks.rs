@@ -120,6 +120,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 bound == id && !self.workers.contains_key(bound)
             });
             if released.is_some() {
+                self.reservation_generations.remove(base);
                 self.worker_mutation_locks
                     .remove_if(id, |_, lock| Arc::strong_count(lock) == 1);
             }

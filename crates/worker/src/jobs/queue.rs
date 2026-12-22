@@ -18,7 +18,10 @@ use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::WorkerJobAsker;
-use crate::{registry::WorkerId, worker::JobStatus};
+use crate::{
+    registry::{Reservation, WorkerId},
+    worker::JobStatus,
+};
 
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -60,6 +63,10 @@ pub trait JobHost: Send + Sync + 'static {
     fn mark_id(&self, _job: &Self::Job) -> Option<WorkerId> {
         None
     }
+    /// The reservation (id and claim generation) the job owns, if any.
+    fn mark_reservation(&self, _job: &Self::Job) -> Option<Reservation> {
+        None
+    }
     /// Called after a dispatcher slot is held, just before the job is sent.
     fn accepted(&self, _job: &Self::Job) {}
     /// Called on failure before the job's status turns terminal.
@@ -67,6 +74,18 @@ pub trait JobHost: Send + Sync + 'static {
     /// Called on failure before the job's status turns terminal, with [`Self::mark_id`]'s id.
     fn failed_with_id(&self, job: &Self::Job, _own_id: Option<&WorkerId>) {
         self.failed(job);
+    }
+    /// Called on failure with [`Self::mark_reservation`]'s reservation; returns `false` if a newer
+    /// claim superseded it so late completion leaves the newer claim's status and mark untouched.
+    fn failed_with_reservation(
+        &self,
+        job: &Self::Job,
+        reservation: &Reservation,
+        keep_failure: &mut dyn FnMut(),
+    ) -> bool {
+        keep_failure();
+        self.failed_with_id(job, Some(reservation.id()));
+        true
     }
 }
 
@@ -109,6 +128,7 @@ pub struct JobQueue<H: JobHost> {
 struct Queued<J> {
     job: J,
     waiter: Option<u64>,
+    reservation: Option<Reservation>,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -519,7 +539,7 @@ impl<H: JobHost> JobQueue<H> {
                 Some(JobStatus::processing(job_type, worker_url)),
             );
             let start = std::time::Instant::now();
-            let own_id = host.mark_id(&job);
+            let (own_reservation, own_id) = Self::own_mark(host, &job, None);
             let ended_by_delete = AtomicBool::new(false);
             let run = JobRun {
                 cancelled_before_start,
@@ -527,19 +547,15 @@ impl<H: JobHost> JobQueue<H> {
                 ended_by_delete: &ended_by_delete,
             };
             let result = host.execute(&job, &run).await;
-            if let (Some(id), Err(error)) = (&own_id, &result) {
-                Self::keep_own_failure(
-                    status_map,
-                    cancelled_before_start,
-                    id,
-                    ended_by_delete.load(Ordering::Relaxed),
-                    job_type,
-                    worker_url,
-                    error,
-                );
-            }
-            if result.is_err() {
-                host.failed_with_id(&job, own_id.as_ref());
+            if !Self::handle_failure(
+                host,
+                &job,
+                own_reservation.as_ref(),
+                &run,
+                &result,
+                status_map,
+            ) {
+                continue;
             }
             Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
             if let Some(id) = own_id {
@@ -592,6 +608,7 @@ impl<H: JobHost> JobQueue<H> {
             }
             return Err(format!("Job queue shutting down: {} dropped", H::NAME));
         };
+        let reservation = host.mark_reservation(&job);
 
         // Nothing is recorded before a slot is held: the wait for one can be cancelled with the
         // caller; from the slot on, the hand-over is synchronous and cannot fail.
@@ -608,7 +625,11 @@ impl<H: JobHost> JobQueue<H> {
         }
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
-        permit.send(Queued { job, waiter });
+        permit.send(Queued {
+            job,
+            waiter,
+            reservation,
+        });
 
         let (queue_depth, available_permits) = self.get_load_info();
         debug!(
@@ -715,7 +736,11 @@ impl<H: JobHost> JobQueue<H> {
         cancelled_before_start: Arc<DashSet<WorkerId>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        let Queued { job, waiter } = queued;
+        let Queued {
+            job,
+            waiter,
+            reservation,
+        } = queued;
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
         let start = std::time::Instant::now();
@@ -741,7 +766,7 @@ impl<H: JobHost> JobQueue<H> {
         match host.upgrade() {
             Some(host) => {
                 // Read the id first. The host can release it when the job fails.
-                let own_id = host.mark_id(&job);
+                let (own_reservation, own_id) = Self::own_mark(&host, &job, reservation);
                 let ended_by_delete = AtomicBool::new(false);
                 let run = JobRun {
                     cancelled_before_start: &cancelled_before_start,
@@ -750,23 +775,24 @@ impl<H: JobHost> JobQueue<H> {
                 };
                 let result = host.execute(&job, &run).await;
                 let duration = start.elapsed();
-                if let (Some(id), Err(error)) = (&own_id, &result) {
-                    Self::keep_own_failure(
-                        &status_map,
-                        &cancelled_before_start,
-                        id,
-                        ended_by_delete.load(Ordering::Relaxed),
+                if Self::handle_failure(
+                    &host,
+                    &job,
+                    own_reservation.as_ref(),
+                    &run,
+                    &result,
+                    &status_map,
+                ) {
+                    Self::record_job_completion(
                         job_type,
                         &worker_url,
-                        error,
+                        duration,
+                        &result,
+                        &status_map,
                     );
-                }
-                if result.is_err() {
-                    host.failed_with_id(&job, own_id.as_ref());
-                }
-                Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
-                if let Some(id) = own_id {
-                    Self::end_mark(&status_map, &cancelled_before_start, &id);
+                    if let Some(id) = own_id {
+                        Self::end_mark(&status_map, &cancelled_before_start, &id);
+                    }
                 }
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, result);
                 Self::run_kept(
@@ -793,6 +819,61 @@ impl<H: JobHost> JobQueue<H> {
                 );
             }
         }
+    }
+
+    fn own_mark(
+        host: &H,
+        job: &H::Job,
+        queued: Option<Reservation>,
+    ) -> (Option<Reservation>, Option<WorkerId>) {
+        let reservation = queued.or_else(|| host.mark_reservation(job));
+        let id = reservation
+            .as_ref()
+            .map(|r| r.id().clone())
+            .or_else(|| host.mark_id(job));
+        (reservation, id)
+    }
+
+    fn handle_failure(
+        host: &H,
+        job: &H::Job,
+        own_reservation: Option<&Reservation>,
+        run: &JobRun<'_>,
+        result: &Result<String, String>,
+        status_map: &DashMap<String, JobStatus>,
+    ) -> bool {
+        let Err(error) = result else {
+            return true;
+        };
+        let (job_type, worker_url) = (job.job_type(), job.key());
+        let mut keep_id = run.own_id;
+        let ended_by_delete = run.ended_by_delete.load(Ordering::Relaxed);
+        let mut keep_failure = || {
+            if let Some(id) = keep_id.take() {
+                Self::keep_own_failure(
+                    status_map,
+                    run.cancelled_before_start,
+                    id,
+                    ended_by_delete,
+                    job_type,
+                    worker_url,
+                    error,
+                );
+            }
+        };
+        let Some(reservation) = own_reservation else {
+            keep_failure();
+            host.failed_with_id(job, run.own_id);
+            return true;
+        };
+        let still_owned = host.failed_with_reservation(job, reservation, &mut keep_failure);
+        if !still_owned {
+            warn!(
+                "Failed job superseded: type={job_type}, worker={}, error={error}",
+                H::Job::shown_key(job_type, worker_url)
+            );
+        }
+        still_owned
     }
 
     /// Keeps the failure under the id before the host releases it, so a reader of the id meets no

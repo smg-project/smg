@@ -6277,6 +6277,83 @@ fn release_reservation_if_id_drops_only_matching_unused_id() {
     assert!(registry.is_current_handle(&live));
 }
 
+#[test]
+fn release_reservation_if_generation_preserves_adopted_same_id_and_orders_before_release() {
+    use super::ReleaseReservationOutcome;
+
+    let registry = WorkerRegistry::new();
+    let url = "http://dp-generation-release:8080";
+    let first = registry.reserve_for_url(url);
+    assert_eq!(registry.get_reservation_by_url(url), Some(first.clone()));
+
+    let adopted = registry.reserve_for_url(url);
+    assert_eq!(adopted.id(), first.id());
+    assert!(adopted.generation() > first.generation());
+
+    let mut stale_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &first, || {
+            stale_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::Superseded
+    );
+    assert!(!stale_hook_ran);
+    assert_eq!(
+        registry.get_reservation_by_url(url),
+        Some(adopted.clone()),
+        "a stale generation release must preserve a retry's adopted same-id reservation"
+    );
+
+    let mut bound_during_hook = None;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &adopted, || {
+            bound_during_hook = registry.get_id_by_url_or_reservation(url);
+        }),
+        ReleaseReservationOutcome::Released
+    );
+    assert_eq!(
+        bound_during_hook,
+        Some(adopted.id().clone()),
+        "before_release must run while the reservation is still bound"
+    );
+    assert_eq!(registry.get_reservation_by_url(url), None);
+    assert_eq!(registry.get_id_by_url_or_reservation(url), None);
+
+    let mut empty_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &adopted, || {
+            empty_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::NotReserved
+    );
+    assert!(!empty_hook_ran);
+
+    let live_res = registry.reserve_for_url(url);
+    let live: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&live))
+        .expect("live worker registers under reserved id");
+    assert_eq!(live_id, *live_res.id());
+
+    let mut live_hook_ran = false;
+    assert_eq!(
+        registry.release_reservation_if_generation(url, &live_res, || {
+            live_hook_ran = true;
+        }),
+        ReleaseReservationOutcome::WorkerLive
+    );
+    assert!(!live_hook_ran);
+    assert_eq!(registry.get_id_by_url(url), Some(live_id.clone()));
+
+    assert!(registry.remove(&live_id).is_some());
+    assert_eq!(registry.get_reservation_by_url(url), None);
+}
+
 impl<G: Generation> super::WorkerRegistry<G> {
     pub(crate) fn arm_after_model_index_write_pause(
         &self,
