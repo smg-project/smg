@@ -432,17 +432,27 @@ impl Phi3VisionProcessor {
             for index in 0..tiles {
                 let (grid_y, grid_x) = (index / columns, index % columns);
                 let x0 = grid_x * tile;
-                let tile_rows = grid_y * tile..(grid_y + 1) * tile;
                 for plane in planes.chunks_exact(h * w) {
                     let Some(block) = blocks.next() else {
                         break;
                     };
                     if dtype == EncoderDtype::BFloat16 {
-                        write_bf16_strided_rows(block, plane, w, x0, tile, tile_rows.clone());
+                        write_bf16_strided_rows(
+                            block,
+                            plane,
+                            w,
+                            x0,
+                            tile,
+                            grid_y * tile..(grid_y + 1) * tile,
+                        );
                     } else {
-                        for (y, run) in tile_rows.clone().zip(block.chunks_exact_mut(run_bytes)) {
-                            let start = y * w + x0;
-                            write_floats(run, &plane[start..start + tile], dtype);
+                        for (row, run) in plane
+                            .chunks_exact(w)
+                            .skip(grid_y * tile)
+                            .take(tile)
+                            .zip(block.chunks_exact_mut(run_bytes))
+                        {
+                            write_floats(run, &row[x0..x0 + tile], dtype);
                         }
                     }
                 }
@@ -2467,6 +2477,37 @@ mod tests {
             ref_wide,
             "white-banded bfloat16 wire mismatch"
         );
+    }
+
+    #[test]
+    fn unpadded_float32_and_float16_multi_tile_rows_match_two_pass_tensor() {
+        use crate::test_support::lcg_rgb_image;
+
+        let p4 = Phi3VisionProcessor::with_config(4);
+        let grid = lcg_rgb_image(TILE_SIZE * 2, TILE_SIZE * 2, 19);
+        assert!(
+            p4.hd_transform(&grid).white.is_none(),
+            "2x2 grid fixture must take the unpadded tile walk"
+        );
+        for dtype in [EncoderDtype::Float32, EncoderDtype::Float16] {
+            let wire = p4
+                .preprocess_wire(&[&grid], dtype)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let reference = p4
+                .preprocess(&[&grid])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert_eq!(
+                wire, reference,
+                "unpadded 2x2 tile walk mismatch on {dtype:?}"
+            );
+        }
     }
 
     #[test]
