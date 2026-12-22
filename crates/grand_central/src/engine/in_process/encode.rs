@@ -385,7 +385,7 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts, laid);
-            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts
@@ -399,14 +399,12 @@ impl EncodeLists<'_> {
             stamp(p, d, pair.classes, pair.admission);
             // Rows skip the worker objects only without a spread (several items, a prepared-input
             // encoder): the spread reads each encoder's count, which such rows lack.
-            let live = live.rested_where(stands, |word| {
+            let live = live.rested_where(stands, || {
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
-                    && prefill_records.stands(workers, word)
-                    && decode_records.stands(decode_workers, word)
-                    && records.stands(encode_workers, word)
+                    && prefill_records.all_three_stand(decode_records, records)
             });
             let named;
             let [decode_live, encode_live] =
@@ -420,14 +418,10 @@ impl EncodeLists<'_> {
                     [&live; 2]
                 };
             let (prefills, prefill_reported) =
-                prefill_records.finish_kept((workers, &live), prefills, prefill_prep, false);
+                prefill_records.finish_kept((workers, &live), prefills, prefill_prep);
             let pool = prefill_records.facts(&live, prefill_reported);
-            let (decodes, _) = decode_records.finish_kept(
-                (decode_workers, decode_live),
-                decodes,
-                decode_prep,
-                false,
-            );
+            let (decodes, _) =
+                decode_records.finish_kept((decode_workers, decode_live), decodes, decode_prep);
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             let limit = |at: usize| {
                 let stated = encode_workers

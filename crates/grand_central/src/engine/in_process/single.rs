@@ -752,7 +752,7 @@ pub(super) fn decide_lent(
         .first_alone(first_alone);
     let turned = || {
         let engine = spec.engine();
-        engine.every_retry_turns() && records.turns_a_retry(engine, members.workers(), cx)
+        engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
     let decision = if facts.tried.is_empty()
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))

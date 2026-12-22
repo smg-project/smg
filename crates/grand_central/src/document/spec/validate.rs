@@ -11,6 +11,7 @@ use self::{
     },
     canary::{canary_by, canary_lacks, canary_sides, check_canary, check_shadow},
     profile::{accounting_of, check_own_rings, check_profile},
+    refusal::{capacity_written_at, BLOCK_WITH_NO_ANSWER},
     sessions::{check_issued_id, check_session_rules, check_sessions, session_rule},
 };
 use super::{
@@ -1577,6 +1578,13 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
+    /// Predicate for whether any binding can reach a profile name, directly, as a shadow or
+    /// canary, or through `override: allowed`; an empty bindings list reaches every profile.
+    pub fn reached_profiles(&self) -> impl Fn(&str) -> bool + '_ {
+        let reached = (!self.bindings.is_empty()).then(|| Reached::by(&self.bindings));
+        move |name| reached.as_ref().is_none_or(|r| r.takes(name))
+    }
+
     /// Validate the document and build the engine; the needs summary comes with it.
     pub fn validate(&self) -> Result<Engine, SpecError> {
         self.validate_with(&[])
@@ -1666,7 +1674,7 @@ impl PolicySpec {
         let mut holders = Vec::new();
         let mut rings = Vec::new();
         let mut plain = Vec::new();
-        let reached = matches_requests.then(|| Reached::by(&self.bindings));
+        let mut reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         // Override variants displace a binding's profile after the base document checked its
         // sent timing.
@@ -1720,6 +1728,16 @@ impl PolicySpec {
             counts_worker_load: catalog.counts_worker_load(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
+        if !host.answers_refusal_blocks {
+            let b = &self.bindings;
+            for (name, profile) in &self.profiles {
+                if let Some(path) = capacity_written_at(profile, name) {
+                    if b.is_empty() || reached.get_or_insert_with(|| Reached::by(b)).takes(name) {
+                        deferred.note(path, BLOCK_WITH_NO_ANSWER);
+                    }
+                }
+            }
+        }
         check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings that name them.

@@ -214,12 +214,13 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
     }
 }
 
-/// A gRPC server answers the HTTP/2 prior-knowledge probe with success, so an address with no
-/// scheme is probed over HTTP/1.1 alone.
+/// A gRPC server answers HTTP/2 prior knowledge, so bare addresses probe HTTP/1.1 alone; disable
+/// idle reuse so negotiation dials fresh connections instead of winning on a pooled HTTP/2 stream.
 fn probed(mut spec: WorkerSpec) -> WorkerSpec {
     if spec.http_pool.http2.is_none() && ConnectionMode::from_url(&spec.url).is_none() {
         spec.http_pool.http2 = Some(false);
     }
+    spec.http_pool.pool_max_idle_per_host = Some(0);
     spec
 }
 
