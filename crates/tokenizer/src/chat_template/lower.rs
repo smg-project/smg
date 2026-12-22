@@ -6,8 +6,8 @@ use std::{borrow::Cow, collections::HashSet};
 use minijinja::{
     machinery::{
         ast::{
-            CallArg, Compare, CompareOp, EmitExpr, Expr, Filter, ForLoop, IfCond, IfExpr, Macro,
-            Set, SetBlock, Slice, Stmt, Template,
+            Call, CallArg, Compare, CompareOp, EmitExpr, Expr, Filter, ForLoop, GetItem, IfCond,
+            IfExpr, List, Macro, Map, Set, SetBlock, Slice, Stmt, Template, Test,
         },
         parse, WhitespaceConfig,
     },
@@ -191,14 +191,18 @@ impl<'a> TemplateFacts<'a> {
             }
             Expr::Const(_) => {}
             Expr::GetAttr(g) => self.visit_expr(&g.expr, in_loop, false),
-            Expr::GetItem(g) => {
-                if in_loop && !matches!(g.subscript_expr, Expr::Const(_)) {
-                    if let Expr::Var(var) = &g.expr {
+            Expr::GetItem(n) => {
+                let GetItem {
+                    expr,
+                    subscript_expr,
+                } = &**n;
+                if in_loop && !matches!(subscript_expr, Expr::Const(_)) {
+                    if let Expr::Var(var) = expr {
                         self.loop_indexed_vars.insert(var.id);
                     }
                 }
-                self.visit_expr(&g.expr, in_loop, true);
-                self.visit_expr(&g.subscript_expr, in_loop, false);
+                self.visit_expr(expr, in_loop, true);
+                self.visit_expr(subscript_expr, in_loop, false);
             }
             Expr::Filter(n) => {
                 let Filter { name, expr, args } = &**n;
@@ -250,23 +254,32 @@ impl<'a> TemplateFacts<'a> {
                     self.visit_expr(false_expr, in_loop, false);
                 }
             }
-            Expr::Test(test) => {
-                self.visit_expr(&test.expr, in_loop, false);
-                self.visit_call_args(&test.args, in_loop);
+            Expr::Test(n) => {
+                let Test {
+                    name: _,
+                    expr,
+                    args,
+                } = &**n;
+                self.visit_expr(expr, in_loop, false);
+                self.visit_call_args(args, in_loop);
             }
-            Expr::Call(call) => {
-                self.visit_expr(&call.expr, in_loop, false);
-                self.visit_call_args(&call.args, in_loop);
+            Expr::Call(n) => {
+                let Call { expr, args } = &**n;
+                self.visit_expr(expr, in_loop, false);
+                self.visit_call_args(args, in_loop);
             }
-            Expr::List(l) => l
-                .items
-                .iter()
-                .for_each(|e| self.visit_expr(e, in_loop, false)),
-            Expr::Map(m) => m
-                .keys
-                .iter()
-                .chain(&m.values)
-                .for_each(|e| self.visit_expr(e, in_loop, false)),
+            Expr::List(n) => {
+                let List { items } = &**n;
+                items
+                    .iter()
+                    .for_each(|e| self.visit_expr(e, in_loop, false));
+            }
+            Expr::Map(n) => {
+                let Map { keys, values } = &**n;
+                keys.iter()
+                    .chain(values)
+                    .for_each(|e| self.visit_expr(e, in_loop, false));
+            }
         }
     }
 }
@@ -302,13 +315,12 @@ fn may_slice_messages(template: &str) -> bool {
         tests::count_scan(ws + 1);
         if bytes.get(after + ws) == Some(&b'[') {
             let inside = &bytes[after + ws + 1..];
-            let Some(at) = memchr::memchr2(b':', b']', inside) else {
-                #[cfg(test)]
-                tests::count_scan(inside.len());
+            let found = memchr::memchr2(b':', b']', inside);
+            #[cfg(test)]
+            tests::count_scan(found.map_or(inside.len(), |at| at + 1));
+            let Some(at) = found else {
                 return false;
             };
-            #[cfg(test)]
-            tests::count_scan(at + 1);
             if inside[at] == b':' {
                 return true;
             }
@@ -366,15 +378,11 @@ pub(super) fn materialize_indexed_slices_from_ast(
     }
     let mut splices = Vec::new();
     for &(target, start, end) in &facts.slice_candidates {
-        if facts.slice_assigned_vars.contains(target)
-            && !facts.disqualified_slice_vars.contains(target)
+        if !facts.disqualified_slice_vars.contains(target)
             && facts.loop_indexed_vars.contains(target)
         {
-            splices.push((
-                start,
-                end,
-                format!("({} | list)", template.get(start..end)?),
-            ));
+            let slice = template.get(start..end)?;
+            splices.push((start, end, format!("({slice} | list)")));
         }
     }
     apply_splices(template, splices)
