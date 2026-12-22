@@ -58,21 +58,75 @@ async fn while_pending<S: Future, R: std::fmt::Debug>(
     }
 }
 
+struct LiveVllmEngines {
+    stops: Vec<oneshot::Sender<()>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl LiveVllmEngines {
+    // Live vLLM gRPC endpoints keep the controller's load/KV dials from vetoing model-a
+    // Unreachable while waiting for the restarted controller's worker list to prove.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test helper spawns mock gRPC servers stopped and joined before test exit"
+    )]
+    async fn start(count: usize) -> (Vec<u16>, Self) {
+        let mut ports = Vec::with_capacity(count);
+        let mut stops = Vec::with_capacity(count);
+        let mut tasks = Vec::with_capacity(count);
+        for _ in 0..count {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock vllm gRPC listener");
+            let port = listener.local_addr().expect("mock listener addr").port();
+            let config = Arc::new(mock_worker::config::Config {
+                http_count: 0,
+                grpc_base_port: port,
+                grpc_count: 1,
+                grpc_wire: mock_worker::config::SchedulerWire::Vllm,
+                ..mock_worker::config::Config::default()
+            });
+            mock_worker::overrides::fresh_for_port(port);
+            let (stop, stopped) = oneshot::channel::<()>();
+            let task = tokio::spawn(mock_worker::grpc::serve_with_listener_until(
+                config,
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            ports.push(port);
+            stops.push(stop);
+            tasks.push(task);
+        }
+        (ports, Self { stops, tasks })
+    }
+
+    async fn stop(self) {
+        for stop in self.stops {
+            let _ = stop.send(());
+        }
+        for task in self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
 fn tell_model(
     store: &MemoryStore,
     holder: &Objects<Members>,
     mode: WorkerSelectionMode,
     model: &str,
-    base_port: u16,
+    ports: &[u16],
 ) {
     match mode {
         WorkerSelectionMode::Regular => {
-            let url = format!("grpc://127.0.0.1:{base_port}");
+            let url = format!("grpc://127.0.0.1:{}", ports[0]);
             tell_over(store, holder, &url, Role::Single, model, WireModes::GRPC);
         }
         WorkerSelectionMode::PrefillDecode => {
-            let prefill = format!("grpc://127.0.0.1:{base_port}");
-            let decode = format!("grpc://127.0.0.1:{}", base_port + 1);
+            let prefill = format!("grpc://127.0.0.1:{}", ports[0]);
+            let decode = format!("grpc://127.0.0.1:{}", ports[1]);
             tell_over(
                 store,
                 holder,
@@ -87,9 +141,9 @@ fn tell_model(
             let fleet = ec_registry(
                 model,
                 &[
-                    (base_port, WorkerType::Encode, "ECCPUConnector"),
-                    (base_port + 1, WorkerType::Prefill, "ECCPUConnector"),
-                    (base_port + 2, WorkerType::Decode, "ECCPUConnector"),
+                    (ports[0], WorkerType::Encode, "ECCPUConnector"),
+                    (ports[1], WorkerType::Prefill, "ECCPUConnector"),
+                    (ports[2], WorkerType::Decode, "ECCPUConnector"),
                 ],
             );
             for worker in fleet.get_all() {
@@ -147,8 +201,25 @@ fn assert_404_not_found(refusal: &Response, label: &str) {
     assert!(!refusal.headers().contains_key(RETRY_AFTER), "{label}");
 }
 
-async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, base_ports: [u16; 2]) {
+async fn held_grpc_missing_model_after_restart(
+    mode: WorkerSelectionMode,
+    base_ports: Option<[u16; 2]>,
+) {
     let epd = matches!(mode, WorkerSelectionMode::EncodePrefillDecode);
+    let (ports_a, ports_b, engines) = match mode {
+        WorkerSelectionMode::Regular => {
+            let [a, b] = base_ports.expect("regular ports");
+            (vec![a], vec![b], None)
+        }
+        WorkerSelectionMode::PrefillDecode => {
+            let [a, b] = base_ports.expect("pair ports");
+            (vec![a, a + 1], vec![b, b + 1], None)
+        }
+        WorkerSelectionMode::EncodePrefillDecode => {
+            let (live, engines) = LiveVllmEngines::start(6).await;
+            (live[0..3].to_vec(), live[3..6].to_vec(), Some(engines))
+        }
+    };
     let spec_doc = holding_spec_wide(mode);
     let pushed = spec_doc.digest().expect("the spec's digest");
     let dir = lease_dir();
@@ -173,8 +244,8 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, base_p
             first_ready.wait_for(State::Leader).await,
             Some(State::Leader)
         );
-        tell_model(&store1, &holder1, mode, MODEL_A, base_ports[0]);
-        tell_model(&store1, &holder1, mode, MODEL_B, base_ports[1]);
+        tell_model(&store1, &holder1, mode, MODEL_A, &ports_a);
+        tell_model(&store1, &holder1, mode, MODEL_B, &ports_b);
         let (front, behind) = front_address(first_addr).await;
         let expected_workers = match mode {
             WorkerSelectionMode::Regular => 2,
@@ -223,7 +294,7 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, base_p
                         .is_some_and(|under| under.link.term_floor() > led)
             };
             until("the session with the restarted controller", reconnected).await;
-            tell_model(&store2, &holder2, mode, MODEL_A, base_ports[0]);
+            tell_model(&store2, &holder2, mode, MODEL_A, &ports_a);
 
             let mut ctx_b = ctx_for(&app, MODEL_B, epd);
             let mut held_b = Box::pin(stage.execute(&mut ctx_b));
@@ -270,13 +341,16 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, base_p
     };
     let (served1, ()) = tokio::join!(served1, body);
     served1.expect("the first run stops clean");
+    if let Some(engines) = engines {
+        engines.stop().await;
+    }
 }
 
 #[tokio::test]
 async fn a_held_grpc_single_request_whose_model_is_absent_once_proven_answers_503() {
     Box::pin(held_grpc_missing_model_after_restart(
         WorkerSelectionMode::Regular,
-        [8501, 8503],
+        Some([8501, 8503]),
     ))
     .await;
 }
@@ -285,7 +359,7 @@ async fn a_held_grpc_single_request_whose_model_is_absent_once_proven_answers_50
 async fn a_held_grpc_pair_request_whose_model_is_absent_once_proven_answers_503() {
     Box::pin(held_grpc_missing_model_after_restart(
         WorkerSelectionMode::PrefillDecode,
-        [8511, 8513],
+        Some([8511, 8513]),
     ))
     .await;
 }
@@ -294,7 +368,7 @@ async fn a_held_grpc_pair_request_whose_model_is_absent_once_proven_answers_503(
 async fn a_held_grpc_epd_request_whose_model_is_absent_once_proven_answers_503() {
     Box::pin(held_grpc_missing_model_after_restart(
         WorkerSelectionMode::EncodePrefillDecode,
-        [8521, 8524],
+        None,
     ))
     .await;
 }
