@@ -1915,3 +1915,116 @@ fn breaker_ownership_change_invalidates_retained_summaries() {
     assert_eq!(snap.selection_overloaded(false), Some(false));
     assert_eq!(snap.has_available(), Some(true));
 }
+
+#[test]
+fn breaker_ownership_change_blocks_new_summary_before_retirement() {
+    let make = |url: &str, failure_threshold: u32| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let overloaded = make("http://brk-pre-a:8000", 1);
+    assert!(overloaded.set_overloaded(true));
+    let old_peer = make("http://brk-pre-b:8000", 1);
+    old_peer.record_circuit_breaker_outcome(false);
+    assert!(!old_peer.circuit_breaker_can_execute());
+
+    let diff_cfg = make("http://brk-pre-b:8000", 2);
+    assert!(diff_cfg.inherit_shared_state_from(old_peer.as_ref()));
+
+    // Before `old_peer.abort_background_tasks()` runs, attaching a summary to `old_peer` must be
+    // refused so it cannot observe `diff_cfg`'s closed breaker as available.
+    let stale = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&old_peer) as Arc<dyn Worker>,
+    ]);
+    assert!(
+        stale.is_none(),
+        "summary attached to old worker after breaker ownership change and before retirement must be refused"
+    );
+
+    let fresh = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+        Arc::clone(&diff_cfg) as Arc<dyn Worker>,
+    ])
+    .expect("fresh summary");
+    let snap = fresh.try_snapshot().expect("quiescent fresh summary");
+    assert_eq!(snap.selection_overloaded(false), Some(false));
+    assert_eq!(snap.has_available(), Some(true));
+}
+
+#[test]
+fn from_workers_racing_breaker_ownership_change_does_not_return_valid_summary() {
+    let make = |url: &str, failure_threshold: u32| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let overloaded = make("http://brk-race-a:8000", 1);
+    assert!(overloaded.set_overloaded(true));
+    let old_peer = make("http://brk-race-b:8000", 1);
+    old_peer.record_circuit_breaker_outcome(false);
+    let diff_cfg = make("http://brk-race-b:8000", 2);
+
+    let lock_held = Arc::new(Signal::default());
+    let entered_deferred = Arc::new(Signal::default());
+    let replacement_done = Arc::new(Signal::default());
+
+    let lock_held_bg = Arc::clone(&lock_held);
+    let entered_bg = Arc::clone(&entered_deferred);
+    let done_bg = Arc::clone(&replacement_done);
+    let old_bg = Arc::clone(&old_peer);
+    let diff_bg = Arc::clone(&diff_cfg);
+    let handle = thread::spawn(move || {
+        let rt = old_bg.runtime_state().expect("runtime");
+        let guard = rt.lock_routing_summaries_for_test();
+        lock_held_bg.fire();
+        entered_bg.wait();
+        drop(guard);
+        assert!(diff_bg.inherit_shared_state_from(old_bg.as_ref()));
+        done_bg.fire();
+    });
+
+    lock_held.wait();
+    let entered_hook = Arc::clone(&entered_deferred);
+    let done_hook = Arc::clone(&replacement_done);
+    let fired = AtomicBool::new(false);
+    let _hook = set_hook(move |point| {
+        if point == 14 && !fired.swap(true, Ordering::AcqRel) {
+            entered_hook.fire();
+            done_hook.wait();
+        }
+    });
+
+    let raced = PoolRoutingSummary::from_workers(&[
+        Arc::clone(&old_peer) as Arc<dyn Worker>,
+        Arc::clone(&overloaded) as Arc<dyn Worker>,
+    ]);
+    drop(_hook);
+    handle.join().expect("replacement thread finished");
+
+    assert!(
+        raced.as_ref().and_then(|s| s.try_snapshot()).is_none(),
+        "from_workers racing breaker ownership change must not yield a valid summary over the replacement's breaker"
+    );
+}

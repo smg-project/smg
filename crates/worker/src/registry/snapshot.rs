@@ -568,15 +568,15 @@ impl RoutingSnapshot {
             .map_or(&self.empty, |(workers, _)| workers)
     }
 
-    /// O(1) routing-state summary for `pool` on `(rt, conn)`, built once for this generation.
+    /// O(1) routing-state summary for `pool` on `(runtime, connection)`, built once for this generation.
     pub fn pool_on_summary(
         &self,
         pool: RoutingPool,
-        rt: RuntimeType,
-        conn: ConnectionMode,
+        runtime: RuntimeType,
+        connection: ConnectionMode,
     ) -> Option<&Arc<PoolRoutingSummary>> {
         self.on_wire
-            .get(&(pool, (rt, conn)))
+            .get(&(pool, (runtime, connection)))
             .and_then(|(_, s)| s.as_ref())
     }
 

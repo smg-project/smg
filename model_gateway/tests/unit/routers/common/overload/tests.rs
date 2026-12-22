@@ -743,7 +743,7 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
     // Availability fallback and partner fallback walks are counted by the scan counter.
     assert!(!any_available_with(&pairs.prefill, None));
     assert!(take_selection_overloaded_scan_steps() > 0);
-    // Turning shedding off with all prefills overloaded forces `pairs_over_vetoes` partner scan on fallback.
+    // An open-breaker prefill leaves the summaries undecided, so the availability and partner walks run.
     let no_shed_reg = WorkerRegistry::new();
     let p_open: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:19650")
@@ -1024,6 +1024,121 @@ fn retained_candidates_do_not_use_replacement_workers_circuit_breaker() {
             PlacementFailure::AllOverloaded(_)
         ),
         "retained candidates must still exclude the old peer's open circuit breaker"
+    );
+
+    let current_snap = registry.get_routing_snapshot("m");
+    let current = Candidates::of(&current_snap, RoutingPool::HttpRegular, None);
+    let _ = take_selection_overloaded_scan_steps();
+    assert!(matches!(
+        miss_failure(
+            SingleMiss::UNSAID,
+            current.as_slice(),
+            current.summary(),
+            "m",
+            true,
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert_eq!(take_selection_overloaded_scan_steps(), 0);
+}
+
+#[test]
+fn concurrent_registration_during_breaker_replacement_does_not_suppress_overload() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig, registry::RoutingPool,
+        runtime::PoolRoutingSummary,
+    };
+
+    use crate::routers::common::{
+        placement::{miss_failure, Candidates, PlacementFailure, SingleMiss},
+        snapshot::{WorkerRegistry, WorkerRegistryExt},
+    };
+
+    let make = |url: &str, model: &str, failure_threshold: u32| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.set_overload_shed(true);
+    let overloaded = make("http://127.0.0.1:19820", "m", 1);
+    assert!(overloaded.set_overloaded(true));
+    let peer = make("http://127.0.0.1:19821", "m", 1);
+    peer.record_circuit_breaker_outcome(false);
+    registry.register(Arc::clone(&overloaded)).expect("reg 1");
+    registry.register(Arc::clone(&peer)).expect("reg 2");
+
+    let before_snap = registry.get_routing_snapshot("m");
+    let before = Candidates::of(&before_snap, RoutingPool::HttpRegular, None);
+    let before_summary = before.summary().expect("initial summary");
+    assert!(before_summary.try_snapshot().is_some());
+
+    // Pause replacement after `invalidate_routing_summaries` and before `publish_state`/retirement.
+    let rt = peer.runtime_state().expect("basic worker runtime");
+    let publish_guard = rt.publish_lock();
+    let replacement = make("http://127.0.0.1:19821", "m", 2);
+    let reg_bg = Arc::clone(&registry);
+    let rep_bg = Arc::clone(&replacement);
+    let handle = thread::spawn(move || {
+        reg_bg.register_or_replace(rep_bg);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while before_summary.try_snapshot().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for replacement to invalidate existing summaries"
+        );
+        thread::yield_now();
+    }
+
+    // Concurrent registration on the same model rebuilds its snapshot while `peer` is still indexed.
+    let extra = make("http://127.0.0.1:19822", "m", 1);
+    extra.set_status(WorkerStatus::NotReady);
+    registry
+        .register(extra)
+        .expect("concurrent same-model registration");
+    let mid_snap = registry.get_routing_snapshot("m");
+    let mid = Candidates::of(&mid_snap, RoutingPool::HttpRegular, None);
+    assert_eq!(mid.as_slice().len(), 3);
+
+    drop(publish_guard);
+    handle.join().expect("replacement finished");
+
+    assert!(
+        mid.summary()
+            .and_then(PoolRoutingSummary::try_snapshot)
+            .is_none(),
+        "concurrent registration must not attach a valid summary to the replaced peer"
+    );
+    assert!(
+        matches!(
+            miss_failure(SingleMiss::UNSAID, mid.as_slice(), mid.summary(), "m", true),
+            PlacementFailure::AllOverloaded(_)
+        ),
+        "retained candidates from concurrent registration must still report AllOverloaded"
     );
 
     let current_snap = registry.get_routing_snapshot("m");

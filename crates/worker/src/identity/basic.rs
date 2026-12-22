@@ -1319,6 +1319,7 @@ impl BasicWorker {
         if other_cb.config() == existing_cb.config() {
             self.circuit_breaker.store(other_cb);
         } else {
+            other.superseded.store(true, Ordering::Release);
             self.runtime.load().invalidate_routing_summaries();
         }
         self.publish_state();

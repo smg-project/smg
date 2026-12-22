@@ -190,12 +190,15 @@ impl Candidates {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> Self {
-        let rt = snapshot.routing();
-        let sum = match wire {
-            None => rt.pool_summary(pool),
-            Some(w) => rt.pool_on_summary(pool, w.runtime, w.connection),
+        let routing = snapshot.routing();
+        let summary = match wire {
+            None => routing.pool_summary(pool),
+            Some(w) => routing.pool_on_summary(pool, w.runtime, w.connection),
         };
-        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)), sum.cloned())
+        Self::Shared(
+            Arc::clone(drawn_list(snapshot, pool, wire)),
+            summary.cloned(),
+        )
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {

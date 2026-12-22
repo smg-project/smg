@@ -385,7 +385,8 @@ impl PoolRoutingSnapshot {
     }
 }
 
-/// Low 20 bits of `seq` count in-flight writers; high 44 bits hold the epoch.
+/// Low 19 bits of `seq` count in-flight writers, bit 19 is `INVALIDATED_BIT`, and the high 44 bits
+/// hold the epoch.
 const IN_FLIGHT_BITS: u32 = 20;
 const INVALIDATED_BIT: u64 = 1u64 << (IN_FLIGHT_BITS - 1);
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
@@ -394,6 +395,8 @@ const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
+/// `RoutingMutationGuard` adds `EPOCH_STEP + 1` before storing any fact and subtracts `1` after
+/// publication (`mark_pending` applies active guards to summaries attaching mid-mutation).
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
@@ -461,6 +464,9 @@ impl PoolRoutingSummary {
             if let Some(state) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
             }
+        }
+        if !workers.iter().all(|w| basic_of(w).is_some()) {
+            return None;
         }
         summary.finish_initial(initial);
         Some(summary)
@@ -2512,12 +2518,16 @@ impl WorkerRuntime {
         self.unlock_and_drain(s);
     }
 
+    /// Every writer of a fact the published code reads (status, overload flag, stall, breaker)
+    /// holds this from before its store until its publish returns, or a summary can read settled
+    /// while a stored fact is still unpublished.
     pub(crate) fn begin_routing_mutation(self: &Arc<Self>) -> RoutingMutationGuard {
         self.touch_summaries(1, false);
         RoutingMutationGuard(Arc::clone(self))
     }
 
     pub(crate) fn invalidate_routing_summaries(&self) {
+        fence(Ordering::SeqCst);
         self.touch_summaries(0, true);
     }
 }

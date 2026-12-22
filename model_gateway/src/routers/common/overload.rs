@@ -82,11 +82,20 @@ pub(crate) fn selection_overloaded(
     ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
 }
 
-pub(crate) fn any_available_with(w: &[Arc<dyn Worker>], s: Option<&PoolRoutingSummary>) -> bool {
-    debug_assert!(s.is_none_or(|s| s.len() == w.len()));
-    s.and_then(PoolRoutingSummary::try_snapshot)
+pub(crate) fn any_available_with(
+    candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
+) -> bool {
+    debug_assert!(summary.is_none_or(|s| s.len() == candidates.len()));
+    summary
+        .and_then(PoolRoutingSummary::try_snapshot)
         .and_then(PoolRoutingSnapshot::has_available)
-        .unwrap_or_else(|| w.iter().inspect(|_| scan_step()).any(|w| w.is_available()))
+        .unwrap_or_else(|| {
+            candidates
+                .iter()
+                .inspect(|_| scan_step())
+                .any(|w| w.is_available())
+        })
 }
 
 /// `None` when not all-overloaded or shedding is off; the caller then steers through
