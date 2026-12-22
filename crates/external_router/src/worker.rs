@@ -78,6 +78,21 @@ fn redact_parsed_url(url: &str) -> Option<Cow<'_, str>> {
         .ok()
         .filter(|p| p.host_str().is_some_and(|h| !h.is_empty()))
     {
+        let raw_authority = url
+            .split_once(':')
+            .map_or(url, |(_, rest)| rest)
+            .trim_start_matches(|c: char| {
+                matches!(c, '/' | '\\') || c.is_ascii_whitespace() || c.is_ascii_control()
+            })
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        if raw_authority
+            .split_once('\\')
+            .is_some_and(|(_, tail)| tail.contains('@'))
+        {
+            return Some(Cow::Owned("<redacted-url>".to_string()));
+        }
         let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
         if !has_userinfo && parsed.query().is_none() && parsed.fragment().is_none() {
             return Some(Cow::Borrowed(url));

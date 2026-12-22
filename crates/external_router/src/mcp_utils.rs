@@ -153,47 +153,60 @@ pub async fn connect_mcp_servers(
 }
 
 fn format_connect_error(err: &McpError) -> String {
+    const HTTP_STATUS: &str = "unexpected server response: ";
+    const JSON_RPC: &str = "JSON-RPC error: ";
+    const MARKERS: [&str; 11] = [
+        HTTP_STATUS,
+        JSON_RPC,
+        "Unexpected content type",
+        "expect initialized response",
+        "expect initialized result",
+        "conflict initialized response id",
+        "uncorrelated error response",
+        "no compatible protocol version",
+        "Deserialize error",
+        "SSE error",
+        "Session re-initialization failed",
+    ];
     if let McpError::ConnectionFailed(detail) = err {
-        if let Some((prefix, rest)) = detail.split_once("unexpected server response: ") {
-            let status = rest.strip_prefix("HTTP ").and_then(|s| {
-                let d = s.get(..3)?;
-                let exact = d.bytes().all(|b| b.is_ascii_digit())
-                    && !s.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
-                exact.then(|| d.parse().ok().and_then(|c| StatusCode::from_u16(c).ok()))?
-            });
-            let prefix = redact_urls_in_text(prefix);
-            return match status {
-                Some(s) => {
-                    format!("Connection failed: {prefix}unexpected server response: HTTP {s}")
+        if let Some((at, marker)) = MARKERS
+            .into_iter()
+            .filter_map(|marker| detail.find(marker).map(|at| (at, marker)))
+            .min_by_key(|&(at, _)| at)
+        {
+            return match marker {
+                HTTP_STATUS => {
+                    let rest = &detail[at + marker.len()..];
+                    let status = rest.strip_prefix("HTTP ").and_then(|s| {
+                        let d = s.get(..3)?;
+                        let exact = d.bytes().all(|b| b.is_ascii_digit())
+                            && !s.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
+                        exact.then(|| d.parse().ok().and_then(|c| StatusCode::from_u16(c).ok()))?
+                    });
+                    let prefix = redact_urls_in_text(&detail[..at]);
+                    match status {
+                        Some(s) => format!(
+                            "Connection failed: {prefix}unexpected server response: HTTP {s}"
+                        ),
+                        None => format!("Connection failed: {prefix}unexpected server response"),
+                    }
                 }
-                None => format!("Connection failed: {prefix}unexpected server response"),
+                JSON_RPC => {
+                    let rest = &detail[at + marker.len()..];
+                    let prefix = redact_urls_in_text(&detail[..at]);
+                    match rest
+                        .split_once(':')
+                        .and_then(|(c, _)| c.trim().parse::<i64>().ok())
+                    {
+                        Some(code) => format!("Connection failed: {prefix}JSON-RPC error {code}"),
+                        None => format!("Connection failed: {prefix}JSON-RPC error"),
+                    }
+                }
+                _ => {
+                    let kept = redact_urls_in_text(&detail[..at + marker.len()]);
+                    format!("Connection failed: {kept}")
+                }
             };
-        }
-        if let Some((prefix, rest)) = detail.split_once("JSON-RPC error: ") {
-            let prefix = redact_urls_in_text(prefix);
-            return match rest
-                .split_once(':')
-                .and_then(|(c, _)| c.trim().parse::<i64>().ok())
-            {
-                Some(code) => format!("Connection failed: {prefix}JSON-RPC error {code}"),
-                None => format!("Connection failed: {prefix}JSON-RPC error"),
-            };
-        }
-        for marker in [
-            "Unexpected content type",
-            "expect initialized response",
-            "expect initialized result",
-            "conflict initialized response id",
-            "uncorrelated error response",
-            "no compatible protocol version",
-            "Deserialize error",
-            "SSE error",
-            "Session re-initialization failed",
-        ] {
-            if let Some(at) = detail.find(marker) {
-                let kept = redact_urls_in_text(&detail[..at + marker.len()]);
-                return format!("Connection failed: {kept}");
-            }
         }
     }
     redact_urls_in_text(&err.to_string()).into_owned()

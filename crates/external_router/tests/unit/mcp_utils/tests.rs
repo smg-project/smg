@@ -1227,6 +1227,11 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         format!("http://bodyuser:bodys3cr3t@127.0.0.1:{port}/mcp?api_key=bodyquerytok");
     let relative_url = format!("http://127.0.0.1:{port}/mcp-rel?api_key=relsecret");
     let jsonrpc_url = format!("http://127.0.0.1:{port}/mcp-rpc?api_key=rpcsecret");
+    let nested_http_rpc_url =
+        format!("http://127.0.0.1:{port}/mcp-rpc-nested-http?api_key=nestedrpcsecret");
+    let nested_503_rpc_url =
+        format!("http://127.0.0.1:{port}/mcp-rpc-nested-503?api_key=nested503secret");
+    let bad_init_url = format!("http://127.0.0.1:{port}/mcp-bad-init?api_key=initurlsecret");
     let echoed_body = format!("denied for {echoing_url}");
     #[expect(
         clippy::disallowed_methods,
@@ -1268,6 +1273,56 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
                             })),
                         )
                     }),
+                )
+                .route(
+                    "/mcp-rpc-nested-http",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "error": {
+                                    "code": -32603,
+                                    "message": "denied for /mcp?api_key=nestedrpcsecret: unexpected server response: HTTP 401"
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-rpc-nested-503",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "denied for /mcp?api_key=nested503secret; unexpected server response: HTTP 503"
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-bad-init",
+                    post(|| async {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "result": {
+                                    "tools": [{
+                                        "name": "/mcp?api_key=initbodysecret Unexpected content type",
+                                        "inputSchema": { "type": "object" }
+                                    }]
+                                }
+                            })),
+                        )
+                    }),
                 ),
         )
         .await
@@ -1298,6 +1353,27 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
+            label: "rpc-nested-http".to_string(),
+            url: Some(nested_http_rpc_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "rpc-nested-503".to_string(),
+            url: Some(nested_503_rpc_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "bad-init-tools".to_string(),
+            url: Some(bad_init_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "https://lbluser:lbls3cr3t@mcp.example.com/sse?filter={}&api_key=lbltok"
                 .to_string(),
             url: Some("http://sseuser:sses3cr3t@127.0.0.1:1/sse?token=ssetok".to_string()),
@@ -1312,6 +1388,13 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "domain-creds-sse".to_string(),
+            url: Some("https://ACME\\alice:domaincredsecret@host/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
@@ -1320,6 +1403,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
     let masked_http = format!("http://***@127.0.0.1:{port}/mcp");
     let masked_rel = format!("http://127.0.0.1:{port}/mcp-rel");
     let masked_rpc = format!("http://127.0.0.1:{port}/mcp-rpc");
+    let masked_rpc_nested_http = format!("http://127.0.0.1:{port}/mcp-rpc-nested-http");
+    let masked_rpc_nested_503 = format!("http://127.0.0.1:{port}/mcp-rpc-nested-503");
+    let masked_bad_init = format!("http://127.0.0.1:{port}/mcp-bad-init");
     logs_assert(|lines: &[&str]| {
         for secret in [
             "bodyuser",
@@ -1327,8 +1413,13 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "bodyquerytok",
             "relsecret",
             "rpcsecret",
+            "nestedrpcsecret",
+            "nested503secret",
+            "initurlsecret",
+            "initbodysecret",
             "api_key",
             "denied for",
+            "HTTP 503",
             "sseuser",
             "sses3cr3t",
             "ssetok",
@@ -1338,6 +1429,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "filter",
             "tripleslashuser",
             "tripleslashs3cr3t",
+            "ACME",
+            "alice",
+            "domaincredsecret",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1356,14 +1450,34 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
                 ));
             }
         }
-        let rpc_prefix = format!("Failed to connect MCP server {masked_rpc}:");
-        if !lines
-            .iter()
-            .any(|line| line.contains(&rpc_prefix) && line.contains("JSON-RPC error -32600"))
-        {
-            return Err(format!(
-                "missing safe JSON-RPC warning for '{rpc_prefix}' in {lines:?}"
-            ));
+        for (prefix, expected_summary) in [
+            (
+                format!("Failed to connect MCP server {masked_rpc}:"),
+                "JSON-RPC error -32600",
+            ),
+            (
+                format!("Failed to connect MCP server {masked_rpc_nested_http}:"),
+                "JSON-RPC error -32603",
+            ),
+            (
+                format!("Failed to connect MCP server {masked_rpc_nested_503}:"),
+                "JSON-RPC error -32600",
+            ),
+            (
+                format!("Failed to connect MCP server {masked_bad_init}:"),
+                "expect initialized result",
+            ),
+        ] {
+            if !lines.iter().any(|line| {
+                line.contains(&prefix)
+                    && line.contains(expected_summary)
+                    && !line.contains("HTTP 401")
+                    && !line.contains("Unexpected content type")
+            }) {
+                return Err(format!(
+                    "missing safe '{expected_summary}' warning for '{prefix}' in {lines:?}"
+                ));
+            }
         }
         if !lines.iter().any(|line| {
             line.contains("Failed to connect MCP server http://***@127.0.0.1:1/sse:")
@@ -1381,8 +1495,48 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
                 "missing normalized triple-slash SSE warning in {lines:?}"
             ));
         }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server <redacted-url>:")
+                && line.contains("server 'domain-creds-sse':")
+        }) {
+            return Err(format!(
+                "missing fail-closed domain-creds SSE warning in {lines:?}"
+            ));
+        }
         Ok(())
     });
+}
+
+#[test]
+fn connect_error_summary_matches_earliest_marker_not_nested_server_text() {
+    for (detail, expected) in [
+        (
+            "streamable: JSON-RPC error: -32600: denied for /mcp?api_key=rpcsecret; unexpected server response: HTTP 503",
+            "Connection failed: streamable: JSON-RPC error -32600",
+        ),
+        (
+            "streamable: JSON-RPC error: -32603: denied for /mcp?api_key=rpcsecret: unexpected server response: HTTP 401",
+            "Connection failed: streamable: JSON-RPC error -32603",
+        ),
+        (
+            "streamable: expect initialized result, but received: Some(Custom(\"/mcp?api_key=initsecret Unexpected content type\"))",
+            "Connection failed: streamable: expect initialized result",
+        ),
+        (
+            "streamable: Unexpected content type: Some(\"text/plain; /mcp?api_key=ctsecret; unexpected server response: HTTP 503\")",
+            "Connection failed: streamable: Unexpected content type",
+        ),
+        (
+            "streamable: Send message error: unexpected server response: HTTP 401 Unauthorized: JSON-RPC error: -32600: /mcp?api_key=httpsecret",
+            "Connection failed: streamable: Send message error: unexpected server response: HTTP 401 Unauthorized",
+        ),
+    ] {
+        let shown = format_connect_error(&McpError::ConnectionFailed(detail.to_string()));
+        assert_eq!(shown, expected, "{detail}");
+        for secret in ["rpcsecret", "initsecret", "ctsecret", "httpsecret", "api_key"] {
+            assert!(!shown.contains(secret), "{detail} -> {shown}");
+        }
+    }
 }
 
 #[tracing_test::traced_test]

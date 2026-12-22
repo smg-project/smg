@@ -48,10 +48,28 @@ fn a_userinfo_is_masked_whole_and_a_query_is_cut() {
         ("custom:///user:secret@host/sse", "<redacted-url>"),
         ("https:/user:secret@host/sse", "https://***@host/sse"),
         ("https:/user:secret@host:99999/sse", "<redacted-url>"),
+        ("https://ACME\\alice:secret@host/sse", "<redacted-url>"),
+        (
+            "https://ACME\\alice:secret@host/sse?api_key=secret",
+            "<redacted-url>",
+        ),
+        ("https://user:p@ss\\word@host/sse", "<redacted-url>"),
+        ("https://user:1234\\secret@host/sse", "<redacted-url>"),
+        ("https://\\ACME\\alice:secret@host/sse", "<redacted-url>"),
+        ("https:ACME\\alice:secret@host/sse", "<redacted-url>"),
     ] {
         let shown = redacted_url(url);
         assert_eq!(shown, masked, "{url}");
-        for credential in ["secret", "user", "api-token", "tok-123", "x-oauth-basic"] {
+        for credential in [
+            "secret",
+            "user",
+            "alice",
+            "ACME",
+            "word",
+            "api-token",
+            "tok-123",
+            "x-oauth-basic",
+        ] {
             assert!(!shown.contains(credential), "{url} -> {shown}");
         }
     }
@@ -92,6 +110,10 @@ fn embedded_urls_in_error_text_are_redacted_while_delimiters_stay() {
         (
             "server 'https:///user:secret@host/sse': unsupported",
             "server 'https://***@host/sse': unsupported",
+        ),
+        (
+            "server 'https://ACME\\alice:secret@host/sse': unsupported",
+            "server '<redacted-url>': unsupported",
         ),
         (
             "for url (http://user:secret@[::1]:8080/mcp?api_key=topsecret), next [http://user:secret@[::1]]",
