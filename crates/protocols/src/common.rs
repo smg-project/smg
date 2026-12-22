@@ -2421,11 +2421,7 @@ const _: fn(&Tool) = |Tool {
 
 #[cold]
 #[inline(never)]
-fn decode_bytes_str<E: de::Error>(
-    v: &[u8],
-    allow: bool,
-    exp: &dyn de::Expected,
-) -> Result<String, E> {
+fn bytes_str<E: de::Error>(v: &[u8], allow: bool, exp: &dyn de::Expected) -> Result<String, E> {
     if !allow {
         return Err(de::Error::invalid_type(de::Unexpected::Bytes(v), exp));
     }
@@ -2464,14 +2460,10 @@ impl<'de, const BYTES: bool, const SLOT: u8> Visitor<'de> for StrSeed<BYTES, SLO
         Ok(v)
     }
     fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<String, E> {
-        decode_bytes_str(v, BYTES, &self)
+        bytes_str(v, BYTES, &self)
     }
     fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<String, E> {
-        if !BYTES {
-            return Err(de::Error::invalid_type(de::Unexpected::Bytes(&v), &self));
-        }
-        String::from_utf8(v)
-            .map_err(|e| de::Error::invalid_value(de::Unexpected::Bytes(&e.into_bytes()), &self))
+        bytes_str(&v, BYTES, &self)
     }
 }
 
@@ -2633,19 +2625,13 @@ impl<'de> Deserialize<'de> for Tool {
                 while let Some(field) = map.next_key_seed(FieldSeed)? {
                     match field {
                         Field::Type => {
-                            set_unique_slot!(
-                                seed seen,
-                                1,
-                                "type",
-                                map,
-                                WriteStringSlot::<1>(&mut tool_type)
-                            );
+                            set_unique_slot!(seed seen, 1, "type", map, WriteStringSlot::<1>(&mut tool_type));
                         }
                         Field::Function => {
                             set_unique_slot!(seed seen, 2, "function", map, WriteFunction(&mut function));
                         }
                         Field::Ignore => {
-                            map.next_value::<de::IgnoredAny>()?;
+                            let _: de::IgnoredAny = map.next_value()?;
                         }
                     }
                 }
@@ -2702,6 +2688,40 @@ fn finish_parameters_seq<'de, A: SeqAccess<'de>>(
         out.push(v);
     }
     Ok(Value::Array(out))
+}
+
+#[cold]
+#[inline(never)]
+fn reserved_param_map<'de, A: de::MapAccess<'de>>(
+    first: String,
+    map: A,
+) -> Result<Value, A::Error> {
+    use de::value::{MapAccessDeserializer, StringDeserializer};
+    struct ReplayFirst<A>(Option<String>, A);
+    impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ReplayFirst<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            s: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            match self.0.take() {
+                Some(k) => s.deserialize(StringDeserializer::new(k)).map(Some),
+                None => self.1.next_key_seed(s),
+            }
+        }
+        fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
+            self.1.next_value_seed(s)
+        }
+    }
+    Value::deserialize(MapAccessDeserializer::new(ReplayFirst(Some(first), map)))
+}
+
+macro_rules! map_of {
+    ($n:expr; $($k:expr => $v:expr),+ $(,)?) => {{
+        let mut out = Map::with_capacity($n);
+        $(out.insert($k, $v);)+
+        out
+    }};
 }
 
 #[inline(never)]
@@ -2761,42 +2781,22 @@ impl<'de> Visitor<'de> for ParametersValue {
         let Some(k0) = map.next_key_seed(StrSeed::<false, 0>)? else {
             return Ok(Value::Object(Map::new()));
         };
+        if k0.starts_with("$serde_json::private::") {
+            return reserved_param_map(k0, map);
+        }
         let v0 = map.next_value_seed(ParamValSlot::<0>)?;
         let Some(k1) = map.next_key_seed(StrSeed::<false, 1>)? else {
-            let mut out = Map::with_capacity(1);
-            out.insert(k0, v0);
-            return Ok(Value::Object(out));
+            return Ok(Value::Object(map_of!(1; k0 => v0)));
         };
-        if k1 == k0 {
-            let mut out = Map::with_capacity(param_cap(map.size_hint(), 4, 4));
-            out.insert(k0, v0);
-            return finish_parameters_map(out, k1, map);
-        }
         let v1 = map.next_value_seed(ParamValSlot::<1>)?;
         let Some(k2) = map.next_key_seed(StrSeed::<false, 2>)? else {
-            let mut out = Map::with_capacity(2);
-            out.insert(k0, v0);
-            out.insert(k1, v1);
-            return Ok(Value::Object(out));
+            return Ok(Value::Object(map_of!(2; k0 => v0, k1 => v1)));
         };
-        if k2 == k0 || k2 == k1 {
-            let mut out = Map::with_capacity(param_cap(map.size_hint(), 4, 4));
-            out.insert(k0, v0);
-            out.insert(k1, v1);
-            return finish_parameters_map(out, k2, map);
-        }
         let v2 = map.next_value_seed(ParamValSlot::<2>)?;
         let Some(k3) = map.next_key_seed(StrSeed::<false, 3>)? else {
-            let mut out = Map::with_capacity(3);
-            out.insert(k0, v0);
-            out.insert(k1, v1);
-            out.insert(k2, v2);
-            return Ok(Value::Object(out));
+            return Ok(Value::Object(map_of!(3; k0 => v0, k1 => v1, k2 => v2)));
         };
-        let mut out = Map::with_capacity(param_cap(map.size_hint(), 4, 4));
-        out.insert(k0, v0);
-        out.insert(k1, v1);
-        out.insert(k2, v2);
+        let out = map_of!(param_cap(map.size_hint(), 4, 4); k0 => v0, k1 => v1, k2 => v2);
         finish_parameters_map(out, k3, map)
     }
 }

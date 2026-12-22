@@ -1402,6 +1402,7 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
         r#"{"type":"function","function":{"name":"dup_k1","parameters":{"a":1,"a":2}}}"#,
         r#"{"type":"function","function":{"name":"dup_k1_many","parameters":{"a":1,"a":2,"b":3,"a":4,"c":5,"b":6,"d":7}}}"#,
         r#"{"type":"function","function":{"name":"dup_k2","parameters":{"a":1,"b":2,"a":3}}}"#,
+        r#"{"type":"function","function":{"name":"dup_k2_k1","parameters":{"a":1,"b":2,"b":3}}}"#,
         r#"{"type":"function","function":{"name":"dup_k3","parameters":{"a":1,"b":2,"c":3,"b":4,"d":5}}}"#,
         r#"{"type":"function","function":{"name":"scalars","parameters":{"n":null,"t":true,"f":false,"neg":-9223372036854775808,"big":18446744073709551615,"fl":0.25,"esc":"line\n\"q\"\u002d\ud83d\ude80","utf8":"你好 café","arr0":[],"arr1":["x"],"arr2":["x","y"],"arr3":["x","y","z"]}}}"#,
         r#"{"type":"function","ignored_tool_key":[1,{"k":"v"}],"function":{"strict":false,"extra_z":{"k":1},"parameters":{"type":"object"},"description":"reordered","name":"f_ext","extra_a":"hi"}}"#,
@@ -1466,5 +1467,78 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
             .unwrap_err()
             .to_string();
         assert_eq!(got_err, want_err, "error parity mismatch on {raw}");
+    }
+
+    let sentinel_tools = [
+        r#"{"type":"function","function":{"name":"raw_arr","parameters":{"$serde_json::private::RawValue":"[]"}}}"#,
+        r#"{"type":"function","function":{"name":"raw_null","parameters":{"$serde_json::private::RawValue":"null"}}}"#,
+        r#"{"type":"function","function":{"name":"raw_obj","parameters":{"$serde_json::private::RawValue":"{\"type\":\"object\"}"}}}"#,
+        r#"{"type":"function","function":{"name":"raw_nested_map","parameters":{"type":"object","properties":{"x":{"$serde_json::private::RawValue":"[]"}}}}}"#,
+        r#"{"type":"function","function":{"name":"raw_nested_arr","parameters":{"items":[{"$serde_json::private::RawValue":"{}"}]}}}"#,
+        r#"{"type":"function","function":{"name":"raw_second_key","parameters":{"a":1,"$serde_json::private::RawValue":"[]"}}}"#,
+        r#"{"type":"function","function":{"name":"raw_bad_json","parameters":{"$serde_json::private::RawValue":"not_json"}}}"#,
+        r#"{"type":"function","function":{"name":"raw_bad_type","parameters":{"$serde_json::private::RawValue":123}}}"#,
+        r#"{"type":"function","function":{"name":"raw_extra_key","parameters":{"$serde_json::private::RawValue":"[]","extra":1}}}"#,
+        r#"{"type":"function","function":{"name":"num_sentinel","parameters":{"$serde_json::private::Number":"123"}}}"#,
+        r#"{"type":"function","function":{"name":"other_private","parameters":{"$serde_json::private::Other":1,"b":2}}}"#,
+    ];
+    for raw in sentinel_tools {
+        match (
+            serde_json::from_str::<Tool>(raw),
+            serde_json::from_str::<RefTool>(raw),
+        ) {
+            (Ok(got), Ok(want)) => assert_eq!(
+                serde_json::to_string(&got).unwrap(),
+                serde_json::to_string(&want).unwrap(),
+                "sentinel wire parity mismatch on {raw}"
+            ),
+            (Err(ge), Err(we)) => assert_eq!(
+                ge.to_string(),
+                we.to_string(),
+                "sentinel error parity mismatch on {raw}"
+            ),
+            (g, w) => panic!(
+                "sentinel ok/err mismatch on {raw}: got={:?} want={:?}",
+                g.is_ok(),
+                w.is_ok()
+            ),
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(raw) {
+            match (
+                serde_json::from_value::<Tool>(val.clone()),
+                serde_json::from_value::<RefTool>(val),
+            ) {
+                (Ok(got), Ok(want)) => assert_eq!(
+                    serde_json::to_string(&got).unwrap(),
+                    serde_json::to_string(&want).unwrap(),
+                    "sentinel from_value parity mismatch on {raw}"
+                ),
+                (Err(ge), Err(we)) => assert_eq!(
+                    ge.to_string(),
+                    we.to_string(),
+                    "sentinel from_value error parity mismatch on {raw}"
+                ),
+                (g, w) => panic!(
+                    "sentinel from_value ok/err mismatch on {raw}: got={:?} want={:?}",
+                    g.is_ok(),
+                    w.is_ok()
+                ),
+            }
+        }
+    }
+
+    let raw_value_enabled =
+        serde_json::from_str::<Value>(r#"{"$serde_json::private::RawValue":"[]"}"#)
+            .is_ok_and(|v| v.is_array());
+    let chat_raw = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"$serde_json::private::RawValue":"[]"}}}]}"#;
+    let chat_req: openai_protocol::chat::ChatCompletionRequest =
+        serde_json::from_str(chat_raw).unwrap();
+    if raw_value_enabled {
+        assert!(
+            validator::Validate::validate(&chat_req).is_err(),
+            "with serde_json/raw_value enabled, RawValue array schema must fail ChatCompletionRequest::validate"
+        );
+    } else {
+        assert!(validator::Validate::validate(&chat_req).is_ok());
     }
 }
