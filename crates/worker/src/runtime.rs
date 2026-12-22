@@ -654,11 +654,16 @@ std::thread_local! {
     static CURRENT_LOAD_STREAM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) struct LoadStreamScope(u64);
+/// Names the stream whose records [`WorkerRuntime::note_load_record`] marks on this thread until
+/// dropped. `!Send`, so a spawned task cannot hold it across an `.await`.
+pub(crate) struct LoadStreamScope(u64, PhantomData<*const ()>);
 
 impl LoadStreamScope {
     pub(crate) fn enter(stream_id: u64) -> Self {
-        Self(CURRENT_LOAD_STREAM.with(|cell| cell.replace(stream_id)))
+        Self(
+            CURRENT_LOAD_STREAM.with(|cell| cell.replace(stream_id)),
+            PhantomData,
+        )
     }
 }
 
@@ -815,6 +820,8 @@ pub struct WorkerRuntime {
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     transport_failed: AtomicBool,
+    /// `0` when cleared, `u64::MAX` when marked outside a [`LoadStreamScope`] (scope `0`) or
+    /// demoted on roster leave, otherwise the delivering stream's non-zero ID.
     pushed_loads: AtomicU64,
     engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
@@ -1614,25 +1621,38 @@ impl WorkerRuntime {
     pub fn note_load_record(&self) {
         let source = CURRENT_LOAD_STREAM.with(std::cell::Cell::get);
         let mark = if source == 0 { u64::MAX } else { source };
-        self.pushed_loads.store(mark, Ordering::Relaxed);
+        self.pushed_loads.store(mark, Ordering::Release);
+    }
+
+    /// Re-tag a mark from `stream_id` as unscoped (`u64::MAX`) when its member leaves the roster:
+    /// `pushes_load_records()` stays true across a completed switch, while stream-scoped resets
+    /// clear this pre-leave mark and preserve any fresh in-flight delivery that marks `stream_id`
+    /// afterward.
+    pub(crate) fn demote_load_record_stream(&self, stream_id: u64) {
+        let _ = self.pushed_loads.compare_exchange(
+            stream_id,
+            u64::MAX,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// The monitor that took this worker's load records stopped: the worker
     /// reads as one whose stream never pushed, until that stream's next
     /// record ([`Self::note_load_record`]).
     pub(crate) fn forget_load_records(&self) {
-        self.pushed_loads.store(0, Ordering::Relaxed);
+        self.pushed_loads.store(0, Ordering::Release);
     }
 
     pub(crate) fn forget_load_records_unless_stream(&self, stream_id: u64) {
         loop {
-            let cur = self.pushed_loads.load(Ordering::Relaxed);
+            let cur = self.pushed_loads.load(Ordering::Acquire);
             if cur == 0 || cur == stream_id {
                 return;
             }
             if self
                 .pushed_loads
-                .compare_exchange_weak(cur, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return;

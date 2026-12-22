@@ -49,6 +49,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         role: Role::Loads,
         model_id: "m",
         load_sink: None,
+        registry: None,
         wake: None,
         avail: &parking_lot::Mutex::new(()),
     };
@@ -92,6 +93,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         role: Role::Loads,
         model_id: "m",
         load_sink: None,
+        registry: None,
         wake: None,
         avail: &parking_lot::Mutex::new(()),
     };

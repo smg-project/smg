@@ -87,6 +87,8 @@
 //! the pushed records, the overload verdict, the cache of rank loads and
 //! the trim of what the routing side booked.
 
+#[cfg(test)]
+use std::sync::mpsc as test_mpsc;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -104,6 +106,8 @@ use futures::{future::BoxFuture, stream::FuturesUnordered};
 use parking_lot::{Condvar, Mutex, RwLock};
 use reqwest::StatusCode;
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(test)]
+use tokio::sync::oneshot as test_oneshot;
 use tokio::{
     sync::{broadcast, Notify},
     task::JoinHandle,
@@ -1077,6 +1081,9 @@ fn age_at(stated: &mut Option<Instant>, kept: bool, at: Instant) -> Option<u32> 
     Some(u32::try_from(since.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX))
 }
 
+#[cfg(test)]
+type LoadMarkGate = (usize, test_oneshot::Sender<()>, test_mpsc::Receiver<()>);
+
 /// Load monitoring service that subscribes to `WorkerRegistry` events.
 pub struct WorkerMonitor<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
@@ -1102,6 +1109,8 @@ pub struct WorkerMonitor<G> {
     pushed_flush_task: Mutex<Option<JoinHandle<()>>>,
     poll_counts: Arc<PollCounts>,
     classic: Option<Arc<ClassicLoadSink<G>>>,
+    #[cfg(test)]
+    pub(crate) before_load_mark: Mutex<Option<LoadMarkGate>>,
 }
 
 type MemberAnswer = (Arc<dyn Worker>, Option<WorkerLoadResponse>);
@@ -1218,6 +1227,25 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed_flush_task: Mutex::new(None),
             poll_counts: Arc::new(PollCounts::default()),
             classic: None,
+            #[cfg(test)]
+            before_load_mark: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_before_load_mark(&self, worker: &Arc<dyn Worker>) {
+        let target = Arc::as_ptr(worker).addr();
+        let gate = {
+            let mut slot = self.before_load_mark.lock();
+            if slot.as_ref().is_some_and(|(addr, _, _)| *addr == target) {
+                slot.take().map(|(_, tx, rx)| (tx, rx))
+            } else {
+                None
+            }
+        };
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.recv();
         }
     }
 
@@ -1281,12 +1309,17 @@ impl<G: Generation> WorkerMonitor<G> {
             .and_then(|age| received_at.checked_sub(age))
             .unwrap_or(received_at);
         let url = worker.url();
-        if self.worker_registry.is_superseded_handle(worker) {
+        let runtime = worker.runtime_state();
+        if !self.worker_registry.if_not_superseded(worker, || {
+            #[cfg(test)]
+            self.pause_before_load_mark(worker);
+            if let Some(state) = &runtime {
+                state.note_load_record();
+            }
+        }) {
             return;
         }
-        let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
-            state.note_load_record();
             state.enable_load_timeline();
         } else {
             worker.enable_load_timeline();

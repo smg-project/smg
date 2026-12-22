@@ -866,21 +866,42 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
-        let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
+        let Some(worker_id) = self.url_to_id.get(worker.url()) else {
             return false;
         };
         self.workers
-            .get(&worker_id)
+            .get(worker_id.value())
             .is_some_and(|current| Arc::ptr_eq(current.value(), worker))
     }
 
     pub(crate) fn is_superseded_handle(&self, worker: &Arc<dyn Worker>) -> bool {
-        let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
+        let Some(worker_id) = self.url_to_id.get(worker.url()) else {
             return false;
         };
         self.workers
-            .get(&worker_id)
+            .get(worker_id.value())
             .is_some_and(|current| !Arc::ptr_eq(current.value(), worker))
+    }
+
+    /// Run `f` while `worker` is not superseded at its URL, holding the `workers` shard read lock
+    /// so a concurrent replacement cannot install a successor before `f` completes.
+    pub(crate) fn if_not_superseded(&self, worker: &Arc<dyn Worker>, f: impl FnOnce()) -> bool {
+        if liveness::is_superseded(worker) {
+            return false;
+        }
+        let Some(worker_id) = self.url_to_id.get(worker.url()) else {
+            f();
+            return true;
+        };
+        let current = self.workers.get(worker_id.value());
+        if current
+            .as_ref()
+            .is_some_and(|c| !Arc::ptr_eq(c.value(), worker))
+        {
+            return false;
+        }
+        f();
+        true
     }
 
     /// Lower the overload flag on every registered worker, returning how many were lowered.

@@ -198,16 +198,36 @@ pub struct KvEventCollector<H: KvEventHost> {
 const FREED_PLACES_KEPT: usize = 64;
 type FreedRx = broadcast::Receiver<(Arc<str>, Arc<AtomicBool>)>;
 
-/// The registry as the collector holds it: it asks one thing of it, the
-/// worker registered under a URL. Such a holder reads no generation, so it
-/// names no value of the registry's host.
-trait WorkerLookup: Send + Sync {
+/// The registry as the collector holds it: it asks for the worker registered
+/// under a URL and handle-superseded checks serialized against replacement.
+pub(super) trait WorkerLookup: Send + Sync {
     fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>>;
+
+    fn is_superseded_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.get_by_url(worker.url())
+            .is_some_and(|current| !Arc::ptr_eq(&current, worker))
+    }
+
+    fn if_not_superseded(&self, worker: &Arc<dyn Worker>, f: &mut dyn FnMut()) -> bool {
+        if liveness::is_superseded(worker) || self.is_superseded_handle(worker) {
+            return false;
+        }
+        f();
+        true
+    }
 }
 
 impl<G: Generation> WorkerLookup for WorkerRegistry<G> {
     fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
         Self::get_by_url(self, url)
+    }
+
+    fn is_superseded_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+        Self::is_superseded_handle(self, worker)
+    }
+
+    fn if_not_superseded(&self, worker: &Arc<dyn Worker>, f: &mut dyn FnMut()) -> bool {
+        Self::if_not_superseded(self, worker, f)
     }
 }
 
@@ -354,7 +374,14 @@ struct ExitAdd {
 #[derive(Clone, Copy)]
 enum RetireMode {
     Full { clear_pushed: bool },
-    PushOnly,
+    PushOnly { clear_pushed: bool },
+}
+
+#[derive(Clone, Copy)]
+enum RetireAction {
+    Full,
+    PushOnlyAll,
+    PushOnlyInFlight,
 }
 
 #[derive(Clone, Copy)]
@@ -458,26 +485,29 @@ impl WorkerGenerations {
         w: &Arc<dyn Worker>,
         exp: Option<u64>,
         mode: RetireMode,
-    ) -> Option<bool> {
+    ) -> Option<RetireAction> {
         let addr = Self::addr(Arc::as_ptr(w));
-        let full_when_idle = matches!(mode, RetireMode::Full { .. });
-        let mut action = exp.is_none_or(|g| g == 0).then_some(full_when_idle);
+        let when_idle = match mode {
+            RetireMode::Full { .. } => RetireAction::Full,
+            RetireMode::PushOnly { .. } => RetireAction::PushOnlyAll,
+        };
+        let mut action = exp.is_none_or(|g| g == 0).then_some(when_idle);
         self.retain_url(w.url(), |e| {
             if e.addr == addr {
                 let ok = exp.is_none_or(|g| g == e.generation);
                 if !ok {
                     action = None;
                 } else if e.adds_in_flight == 0 {
-                    action = Some(full_when_idle);
+                    action = Some(when_idle);
                 } else {
                     match mode {
                         RetireMode::Full { clear_pushed } => {
                             e.retire_pending = true;
-                            action = clear_pushed.then_some(false);
+                            action = clear_pushed.then_some(RetireAction::PushOnlyInFlight);
                         }
-                        RetireMode::PushOnly => {
+                        RetireMode::PushOnly { clear_pushed } => {
                             e.forget_pushed_pending.at_exit = true;
-                            action = None;
+                            action = clear_pushed.then_some(RetireAction::PushOnlyInFlight);
                         }
                     }
                 }
@@ -623,6 +653,37 @@ fn take_leaving(handles: &mut Slots<Slot>, url: &str, id: u64) -> Vec<(Weak<dyn 
     forgets
 }
 
+fn slot_key(worker: &Arc<dyn Worker>) -> &str {
+    match worker.connection_mode() {
+        ConnectionMode::Grpc => worker.base_url(),
+        _ => worker.url(),
+    }
+}
+
+fn leaving_defer_state(handles: &Slots<Slot>, key: &str, url: &str) -> LeavingState {
+    let Some(list) = handles.leaving.get(url) else {
+        return LeavingState::None;
+    };
+    let mut live = list
+        .iter()
+        .filter(|e| e.done.has_changed().is_ok())
+        .peekable();
+    if live.peek().is_none() {
+        return LeavingState::None;
+    }
+    let Some(Slot::Active(sub)) = handles.get(key) else {
+        return LeavingState::Unrelated;
+    };
+    if sub.ended || sub.streamless || sub.roster.strong_count() == 0 || !sub.served.contains(url) {
+        return LeavingState::Unrelated;
+    }
+    if live.all(|e| e.slot_key == key && e.stream_id == sub.id) {
+        LeavingState::ActiveStream(sub.id)
+    } else {
+        LeavingState::Unrelated
+    }
+}
+
 fn retire_if_unjoined(
     handles: &mut Slots<Slot>,
     registry: &OnceLock<Weak<dyn WorkerLookup>>,
@@ -638,12 +699,29 @@ fn retire_if_unjoined(
         let filed = handles.key_of(worker.url());
         let joined = filed.is_some_and(|key| handles.holds(key, worker));
         if held && !joined {
-            if let Some(full) = gens.map_or(Some(true), |(gs, e, mode)| {
+            if let Some(action) = gens.map_or(Some(RetireAction::Full), |(gs, e, mode)| {
                 gs.lock()
                     .plan_retire(worker, e.and_then(|s| s.get(idx).copied()), mode)
             }) {
+                let full = matches!(action, RetireAction::Full);
                 if !roster_covers(handles, worker.url()) {
-                    let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
+                    let keep_stream = matches!(action, RetireAction::PushOnlyInFlight)
+                        .then(|| {
+                            match leaving_defer_state(handles, slot_key(worker), worker.url()) {
+                                LeavingState::ActiveStream(stream_id) => Some(stream_id),
+                                LeavingState::None | LeavingState::Unrelated => None,
+                            }
+                        })
+                        .flatten();
+                    if let (Some(stream_id), Some((gs, _, _))) = (keep_stream, gens) {
+                        let _ = gs
+                            .lock()
+                            .defer_forget_pushed(worker, PendingForget::while_stream(stream_id));
+                    }
+                    let _ = worker.runtime_state().inspect(|s| match keep_stream {
+                        Some(stream_id) => s.forget_load_records_unless_stream(stream_id),
+                        None => s.forget_load_records(),
+                    });
                     let _ = queue_forget(handles, worker, full);
                 }
                 if full {
@@ -812,7 +890,12 @@ impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
                 self.generation = generation;
             }
             let (generation, mode) = match exit.forget_pushed {
-                Some(gen) if gen != self.generation => (gen, RetireMode::PushOnly),
+                Some(gen) if gen != self.generation => (
+                    gen,
+                    RetireMode::PushOnly {
+                        clear_pushed: false,
+                    },
+                ),
                 _ => (
                     self.generation,
                     RetireMode::Full {
@@ -823,14 +906,20 @@ impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
             self.collector
                 .retire_if_unjoined_or_defer(rt, w, Some(&[generation]), mode);
         } else if let Some(worker) = tracked {
-            if exit.remaining == 0 && (self.left_slot || exit.forget_pushed.is_some()) {
-                let generation = exit.forget_pushed.unwrap_or(self.generation);
+            if self.left_slot || (exit.remaining == 0 && exit.forget_pushed.is_some()) {
+                let generation = if exit.remaining == 0 {
+                    exit.forget_pushed.unwrap_or(self.generation)
+                } else {
+                    self.generation
+                };
                 let (rt, w) = (self.runtime.as_ref(), std::slice::from_ref(worker));
                 self.collector.retire_if_unjoined_or_defer(
                     rt,
                     w,
                     Some(&[generation]),
-                    RetireMode::PushOnly,
+                    RetireMode::PushOnly {
+                        clear_pushed: self.left_slot,
+                    },
                 );
             }
         }
@@ -937,13 +1026,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    /// The slot a worker's stream is filed under: its engine's address for
-    /// gRPC workers (sharing one stream across ranks), or its own URL for ZMQ.
+    #[cfg(test)]
     fn slot_key(worker: &Arc<dyn Worker>) -> &str {
-        match worker.connection_mode() {
-            ConnectionMode::Grpc => worker.base_url(),
-            _ => worker.url(),
-        }
+        slot_key(worker)
     }
 
     /// Route the load records on every worker's event stream to `sink`
@@ -1066,7 +1151,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let again = filed
                 .as_deref()
                 .is_some_and(|k| handles.holds_kind(k, worker, kind));
-            let (slot_key, rank) = (Self::slot_key(worker), worker.dp_rank());
+            let (slot_key, rank) = (slot_key(worker), worker.dp_rank());
             let swap = !again
                 && kind == SubscriptionKind::Events
                 && filed.as_deref() == Some(slot_key)
@@ -1087,7 +1172,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         .is_some_and(|k| matches!(handles.get(k), Some(Slot::Active(_)))));
             if let Some(mut done) = Self::claim_leaving(&mut handles, worker, skip_delivery_only) {
                 retire_on_drop.sync(worker);
-                let keep_stream = match Self::leaving_defer_state(&handles, slot_key, &url) {
+                let keep_stream = match leaving_defer_state(&handles, slot_key, &url) {
                     LeavingState::ActiveStream(stream_id) => Some(stream_id),
                     LeavingState::None | LeavingState::Unrelated => None,
                 };
@@ -1389,6 +1474,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     if keep {
                         let writer = m.worker.upgrade();
                         let drained = m.delivery.close();
+                        if let Some(rt) = writer.as_ref().and_then(|w| w.runtime_state()) {
+                            rt.demote_load_record_stream(sub_id);
+                        }
                         let updated = Self::roster(handles, start, key);
                         let prev = {
                             let _g = start.avail_lock.lock();
@@ -1539,6 +1627,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 continue;
             }
             if let Some(drained) = gate.close() {
+                if !cur.contains_url(url) {
+                    if let Some(rt) = w.runtime_state() {
+                        rt.demote_load_record_stream(slot.1);
+                    }
+                }
                 Self::leave_one(
                     handles,
                     start,
@@ -1825,6 +1918,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         loop_model_id.clone(),
                         &mut shutdown_rx,
                         load_sink.clone(),
+                        Some(task_reg.as_ref()),
                         &mut backoff,
                         say_freed,
                         task_avail.as_ref(),
@@ -2557,34 +2651,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Self::wait_all(pending).await;
     }
 
-    fn leaving_defer_state(handles: &Slots<Slot>, slot_key: &str, url: &str) -> LeavingState {
-        let Some(list) = handles.leaving.get(url) else {
-            return LeavingState::None;
-        };
-        let mut live = list
-            .iter()
-            .filter(|e| e.done.has_changed().is_ok())
-            .peekable();
-        if live.peek().is_none() {
-            return LeavingState::None;
-        }
-        let Some(Slot::Active(sub)) = handles.get(slot_key) else {
-            return LeavingState::Unrelated;
-        };
-        if sub.ended
-            || sub.streamless
-            || sub.roster.strong_count() == 0
-            || !sub.served.contains(url)
-        {
-            return LeavingState::Unrelated;
-        }
-        if live.all(|e| e.slot_key == slot_key && e.stream_id == sub.id) {
-            LeavingState::ActiveStream(sub.id)
-        } else {
-            LeavingState::Unrelated
-        }
-    }
-
     fn forget_loads_if_unfiled(
         handles: &mut Slots<Slot>,
         registry: &OnceLock<Weak<dyn WorkerLookup>>,
@@ -2621,11 +2687,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     )
                     .then_some(PendingForget::while_stream(stream_id)),
                     Some(DeferPushed::AfterLift) => {
-                        let slot_key = Self::slot_key(&w);
+                        let slot_key = slot_key(&w);
                         if matches!(handles.get(slot_key), Some(Slot::Removing(_))) {
                             None
                         } else {
-                            match Self::leaving_defer_state(handles, slot_key, url) {
+                            match leaving_defer_state(handles, slot_key, url) {
                                 LeavingState::None => Some(PendingForget::AT_EXIT),
                                 LeavingState::ActiveStream(stream_id) => {
                                     Some(PendingForget::while_stream(stream_id))

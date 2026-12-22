@@ -1,8 +1,10 @@
 //! The subscription task of one worker: connect, read the stream, reconnect with backoff, hand on
 //! pushed load records, and tell the sink what the stream brought and that the worker left.
 
+#[cfg(test)]
+use std::sync::mpsc as test_mpsc;
 use std::{
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -15,6 +17,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use super::{
+    collector::WorkerLookup,
     port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
     roster::EngineRoster,
     stats::{kv_stream_error_slot, KvBatchDisposition, KvGapOutcome, KV_STREAM_ERRORS},
@@ -229,8 +232,41 @@ struct WorkerSubscription<'a, S: KvEventSink> {
     role: Role<'a, S>,
     model_id: &'a str,
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
+    registry: Option<&'a OnceLock<Weak<dyn WorkerLookup>>>,
     wake: Option<&'a Arc<tokio::sync::Notify>>,
     avail: &'a parking_lot::Mutex<()>,
+}
+
+impl<S: KvEventSink> WorkerSubscription<'_, S> {
+    fn note_contact_if_not_superseded(&self, worker: &Arc<dyn Worker>) -> bool {
+        let state = worker.runtime_state();
+        let mut note = || {
+            if let Some(state) = &state {
+                state.note_contact();
+            }
+        };
+        let registry = self
+            .registry
+            .and_then(OnceLock::get)
+            .and_then(Weak::upgrade);
+        let accepted = match &registry {
+            Some(reg) => reg.if_not_superseded(worker, &mut note),
+            None if liveness::is_superseded(worker) => false,
+            None => {
+                note();
+                true
+            }
+        };
+        if !accepted {
+            return false;
+        }
+        liveness::clear_unreachable_on_contact_if(worker, state.as_deref(), || {
+            registry
+                .as_ref()
+                .is_none_or(|reg| !reg.is_superseded_handle(worker))
+        });
+        true
+    }
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -284,6 +320,29 @@ async fn subscribe_with_deadline(
             tokio::time::sleep(SUBSCRIBE_RETRY_GRACE).await;
         } => Subscribed::Contacted,
         _ = &mut *shutdown_rx => Subscribed::Shutdown,
+    }
+}
+
+#[cfg(test)]
+type GateEnterHook = (usize, oneshot::Sender<()>, test_mpsc::Receiver<()>);
+
+#[cfg(test)]
+pub(super) static AFTER_GATE_ENTER: parking_lot::Mutex<Vec<GateEnterHook>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn pause_after_gate_enter(worker: &Arc<dyn Worker>) {
+    let target = Arc::as_ptr(worker).addr();
+    let gate = {
+        let mut list = AFTER_GATE_ENTER.lock();
+        list.iter()
+            .position(|(addr, _, _)| *addr == target)
+            .map(|pos| list.swap_remove(pos))
+            .map(|(_, tx, rx)| (tx, rx))
+    };
+    if let Some((entered, release)) = gate {
+        let _ = entered.send(());
+        let _ = release.recv();
     }
 }
 
@@ -343,6 +402,7 @@ impl Rounds {
         model_id: String,
         shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
+        registry: Option<&OnceLock<Weak<dyn WorkerLookup>>>,
         backoff: &mut Backoff,
         freed: impl FnOnce(usize),
         avail: &parking_lot::Mutex<()>,
@@ -366,6 +426,7 @@ impl Rounds {
             role,
             model_id: &model_id,
             load_sink: load_sink.as_ref(),
+            registry,
             wake: wake.as_ref(),
             avail,
         };
@@ -417,6 +478,7 @@ impl Rounds {
                 role: Role::Loads,
                 model_id: &model_id,
                 load_sink: load_sink.as_ref(),
+                registry,
                 wake: wake.as_ref(),
                 avail,
             };
@@ -787,7 +849,11 @@ impl Rounds {
             let Some(_delivering) = gate.enter() else {
                 return;
             };
-            liveness::on_contact(worker);
+            #[cfg(test)]
+            pause_after_gate_enter(worker);
+            if !sub.note_contact_if_not_superseded(worker) {
+                return;
+            }
             let sink_and_at = resolved.get_or_insert_with(|| {
                 sub.load_sink
                     .and_then(Weak::upgrade)
@@ -815,8 +881,10 @@ impl Rounds {
                 let on_batch = |rank: u16| {
                     applied = true;
                     let roster = sub.roster.load();
-                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
-                        liveness::on_contact(sub.worker);
+                    if !roster.for_rank(i32::from(rank), |worker| {
+                        sub.note_contact_if_not_superseded(worker);
+                    }) {
+                        sub.note_contact_if_not_superseded(sub.worker);
                     }
                 };
                 tokio::select! {
@@ -1119,6 +1187,7 @@ mod tests {
                 "m".to_string(),
                 &mut leaving,
                 None,
+                None,
                 &mut backoff,
                 |_| {},
                 &parking_lot::Mutex::new(()),
@@ -1359,6 +1428,7 @@ mod tests {
                 role: Role::Index { sink: &sink, id: 7 },
                 model_id: "m",
                 load_sink: None,
+                registry: None,
                 wake: wake.as_ref(),
                 avail: &parking_lot::Mutex::new(()),
             };
@@ -1472,6 +1542,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&sink),
+            registry: None,
             wake: wake.as_ref(),
             avail: &parking_lot::Mutex::new(()),
         };
@@ -1563,6 +1634,7 @@ mod tests {
                 role: Role::Index { sink: &sink, id: 7 },
                 model_id: "m",
                 load_sink: None,
+                registry: None,
                 wake: None,
                 avail: &parking_lot::Mutex::new(()),
             };
@@ -1745,6 +1817,7 @@ mod tests {
             role: Role::Index { sink, id: 7 },
             model_id: "m",
             load_sink: None,
+            registry: None,
             wake: None,
             avail,
         }
@@ -1811,6 +1884,7 @@ mod tests {
                 Some((task_sink, 7)),
                 "m".to_string(),
                 &mut leaving,
+                None,
                 None,
                 &mut backoff,
                 |_| {},
@@ -2639,6 +2713,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&sink),
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };
@@ -2683,6 +2758,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&sink),
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };
@@ -2764,6 +2840,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&weak_sink),
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };
@@ -2794,6 +2871,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: None,
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };
@@ -2847,6 +2925,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&sink),
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };
@@ -2921,6 +3000,7 @@ mod tests {
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&shared_weak),
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };
@@ -2975,6 +3055,7 @@ mod tests {
             role: Role::Index { sink: &sink, id: 7 },
             model_id: "m",
             load_sink: None,
+            registry: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
         };

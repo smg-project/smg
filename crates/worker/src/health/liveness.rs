@@ -557,7 +557,7 @@ fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> O
     state.map_or_else(|| worker.stall_reason(), WorkerRuntime::stall_reason)
 }
 
-fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
+pub(crate) fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
     worker
         .as_any()
         .downcast_ref::<BasicWorker>()
@@ -567,16 +567,30 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
+    if is_superseded(worker) {
+        return;
+    }
     let state = worker.runtime_state();
     let state = state.as_deref();
     if let Some(state) = state {
         state.note_contact();
     }
+    clear_unreachable_on_contact_if(worker, state, || true);
+}
+
+pub(crate) fn clear_unreachable_on_contact_if(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    still_active: impl FnOnce() -> bool,
+) {
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
         return;
     }
     let liveness = state.map(WorkerRuntime::liveness_lock);
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+    if is_superseded(worker)
+        || !still_active()
+        || stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+    {
         return;
     }
     set(worker, state, None, "contact");
