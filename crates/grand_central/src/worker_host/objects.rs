@@ -14,15 +14,20 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
 use smg_worker::{
-    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    connection::{
+        engine::EngineConnector,
+        http_client::{LazyHttpClient, WorkerHttpClientCache},
+    },
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker, CONTEXT_WINDOW_LABELS},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
@@ -77,7 +82,10 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{GatewayId, MemoryStore, Overload, Reachability, Registrant, WorkerFacts, WorkerRow},
+    store::{
+        GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
+        WorkerRow,
+    },
     tracking::HostCount,
 };
 
@@ -143,6 +151,8 @@ struct Held {
     rows: HashMap<ObjectId, Laid>,
     by_object: FxHashMap<usize, WorkerId>,
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
+    #[cfg(feature = "discovery")]
+    by_endpoint: HashMap<EndpointKey, Vec<WorkerId>>,
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
@@ -224,21 +234,57 @@ impl Held {
         }
     }
 
+    #[cfg(feature = "discovery")]
+    fn unindex_discovery(&mut self, row: WorkerId, key: &EndpointKey) {
+        if let Some(rows) = self.by_endpoint.get_mut(key) {
+            rows.retain(|&id| id != row);
+            if rows.is_empty() {
+                self.by_endpoint.remove(key);
+            }
+        }
+    }
+
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
     /// writes one object twice keeps its entry.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "discovery")]
+            if let Some(key) = discovery_key(&stood) {
+                self.unindex_discovery(row, &key);
+            }
             return self.rows.remove(&id);
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
         if let Some((_, stood)) = &stood {
             self.by_object.remove(&place_of(&stood.object));
         }
+        #[cfg(feature = "discovery")]
+        {
+            let old_key = stood.as_ref().and_then(|(_, s)| discovery_key(s));
+            let new_key = discovery_key(&laid);
+            if old_key != new_key {
+                if let Some(key) = old_key {
+                    self.unindex_discovery(row, &key);
+                }
+                if let Some(key) = new_key {
+                    self.by_endpoint.entry(key).or_default().push(row);
+                }
+            }
+        }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
         self.rows.insert(id, laid)
+    }
+}
+
+#[cfg(feature = "discovery")]
+fn discovery_key(laid: &Laid) -> Option<EndpointKey> {
+    if matches!(&laid.remainder.maker, Registrant::Provider(b) if b.provider() == DISCOVERY) {
+        endpoint_key(laid.object.url()).ok()
+    } else {
+        None
     }
 }
 
@@ -280,6 +326,7 @@ pub struct Objects<G> {
     found: Option<String>,
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     http_clients: Option<Arc<WorkerHttpClientCache>>,
+    http2_probe_slot: OnceLock<Arc<LazyHttpClient>>,
     breaker: Option<CircuitBreakerConfig>,
     host_local_unchecked: bool,
     /// Zero, which names no controller's gateway, until a watcher tells one.
@@ -356,6 +403,7 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             http_clients: None,
+            http2_probe_slot: OnceLock::new(),
             breaker: None,
             host_local_unchecked: false,
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
@@ -648,6 +696,45 @@ impl<G: Generation> Objects<G> {
         held.rows
             .get(object)
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
+    }
+
+    pub(crate) fn http2_probe_client(&self, object: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        let row_id = {
+            let held = self.held.read();
+            held.rows.get(object).and_then(|laid| {
+                (laid.remainder.http_version == HttpVersion::Http2
+                    && !laid.object.http2()
+                    && matches!(
+                        &laid.remainder.maker,
+                        Registrant::Provider(by) if by.provider() == DISCOVERY
+                    )
+                    && answers_http2(&laid.remainder.row(laid.object.as_ref())))
+                .then_some(laid.remainder.standing.row)
+            })
+        };
+        let row_id = row_id?;
+        if let Some(slot) = self.http2_probe_slot.get() {
+            return Some(Arc::clone(slot));
+        }
+        let clients = self.found_clients.as_ref().or(self.http_clients.as_ref())?;
+        let probe_pool = HttpPoolConfig {
+            pool_max_idle_per_host: Some(0),
+            ..HttpPoolConfig::default()
+        };
+        match clients.slot(&probe_pool, true) {
+            Ok(slot) => Some(Arc::clone(
+                self.http2_probe_slot.get_or_init(|| Arc::new(slot)),
+            )),
+            Err(reason) => {
+                warn!(
+                    worker = ?row_id,
+                    object_id = %object.as_str(),
+                    reason,
+                    "the HTTP/2 probe client was not built; skipping HTTP/2 revalidation for this probe"
+                );
+                None
+            }
+        }
     }
 
     fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {

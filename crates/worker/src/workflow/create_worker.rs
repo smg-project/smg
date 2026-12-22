@@ -16,8 +16,8 @@ use crate::{
     health::resilience::resolve_resilience,
     identity::{
         basic::{
-            merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker, ZmqRankDiscovery,
-            CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
+            merge_labels, BasicWorker, ConnectionMode, ExplicitCardFields, RuntimeType, Worker,
+            ZmqRankDiscovery, CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
@@ -97,7 +97,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         };
 
         let model_card = build_model_card(model_id, config, &labels, &settings.model_aliases);
-        let operator_card = config.models.find(model_id).cloned().map(Arc::new);
+        let explicit_card_fields = config.models.find(model_id).map_or(
+            ExplicitCardFields::empty(),
+            ExplicitCardFields::from_operator_card,
+        );
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
             None => config.runtime_type,
@@ -269,7 +272,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
                 }
-                builder.operator_card.clone_from(&operator_card);
+                builder.explicit_card_fields = explicit_card_fields;
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
@@ -546,94 +549,131 @@ pub fn model_card_for_labels(
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    refresh_model_card(card, None, labels_before, labels_now)
+    card_for_labels(card, labels_before, labels_now, ExplicitCardFields::empty())
 }
 
-fn refresh_model_card(
+fn card_for_labels(
     card: &ModelCard,
-    operator_card: Option<&ModelCard>,
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
+    explicit: ExplicitCardFields,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = non_class_card_from_labels(None, &card.id, labels_before, None);
-    let now = non_class_card_from_labels(None, &card.id, labels_now, None);
+    use ExplicitCardFields as F;
+    let before = card_from_labels(None, &card.id, labels_before, None);
+    let now = card_from_labels(None, &card.id, labels_now, None);
     let mut next = card.clone();
     let mut changed = Vec::new();
+    if explicit.contains(F::MODEL_TYPE) {
+        let vision_before = has_vision_label(labels_before);
+        let vision_now = has_vision_label(labels_now);
+        if !explicit.contains(F::MODEL_VISION)
+            && next.model_type.supports_vision() == vision_before
+            && vision_before != vision_now
+        {
+            next.model_type.set(ModelType::VISION, vision_now);
+            changed.push("model_type");
+        }
+    } else if next.model_type == before.model_type && next.model_type != now.model_type {
+        next.model_type = now.model_type;
+        changed.push("model_type");
+    }
     macro_rules! follow {
-        ($($field:ident),+ $(,)?) => {$(
-            if next.$field == before.$field && next.$field != now.$field {
+        ($($field:ident => $flag:ident),+ $(,)?) => {$(
+            if !explicit.contains(F::$flag) && next.$field == before.$field && next.$field != now.$field {
                 next.$field = now.$field;
                 changed.push(stringify!($field));
             }
         )+};
     }
-    follow!(model_type, hf_model_type, architectures);
-    let (before_id2label, before_num_labels) = class_labels_for(operator_card, labels_before, None);
-    let (now_id2label, now_num_labels) = class_labels_for(operator_card, labels_now, None);
-    let class_follows = (next.id2label == before_id2label && next.num_labels == before_num_labels)
-        || (next.id2label.is_empty() && before_id2label.is_empty() && !now_id2label.is_empty());
-    if class_follows {
-        if next.id2label != now_id2label {
-            next.id2label = now_id2label;
-            changed.push("id2label");
+    follow!(
+        hf_model_type => HF_MODEL_TYPE,
+        architectures => ARCHITECTURES,
+    );
+    if explicit.contains(F::NUM_LABELS) {
+        if !explicit.contains(F::ID2LABEL) {
+            let before_id2label =
+                compatible_id2label(labels_before, next.num_labels).unwrap_or_default();
+            let now_id2label = compatible_id2label(labels_now, next.num_labels).unwrap_or_default();
+            if next.id2label == before_id2label && next.id2label != now_id2label {
+                next.id2label = now_id2label;
+                changed.push("id2label");
+            }
         }
-        if next.num_labels != now_num_labels {
-            next.num_labels = now_num_labels;
-            changed.push("num_labels");
+    } else if !explicit.contains(F::ID2LABEL) {
+        let class_follows = (next.id2label == before.id2label
+            && next.num_labels == before.num_labels)
+            || (next.id2label.is_empty() && before.id2label.is_empty() && !now.id2label.is_empty());
+        if class_follows {
+            if next.id2label != now.id2label {
+                next.id2label = now.id2label;
+                changed.push("id2label");
+            }
+            if next.num_labels != now.num_labels {
+                next.num_labels = now.num_labels;
+                changed.push("num_labels");
+            }
         }
+    } else {
+        follow!(num_labels => NUM_LABELS);
     }
     follow!(
-        context_length,
-        tokenizer_path,
-        tool_parser,
-        reasoning_parser,
+        context_length => CONTEXT_LENGTH,
+        tokenizer_path => TOKENIZER_PATH,
+        tool_parser => TOOL_PARSER,
+        reasoning_parser => REASONING_PARSER,
     );
     (next, changed)
 }
 
-/// As [`model_card_for_labels`], keeping fields registration took from the
-/// operator's card and re-deriving `id2label`/`num_labels` from it with
-/// registration precedence.
+/// As [`model_card_for_labels`], keeping fields registration took from the operator's card.
 pub fn card_for_worker_labels(
     worker: &dyn Worker,
     card: &ModelCard,
     before: &HashMap<String, String>,
     now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let own = worker
+    let explicit = worker
         .as_any()
         .downcast_ref::<BasicWorker>()
-        .and_then(|w| w.operator_card.as_deref())
-        .filter(|own| own.id == card.id);
-    let (mut next, mut changed) = refresh_model_card(card, own, before, now);
-    if let Some(own) = own {
-        macro_rules! keep {
-            ($($f:ident),+) => {$(
-                if own.$f.is_some() {
-                    next.$f.clone_from(&card.$f);
-                    changed.retain(|&n| n != stringify!($f));
-                }
-            )+};
-        }
-        keep!(context_length, tokenizer_path);
-        keep!(tool_parser, reasoning_parser);
-    }
-    (next, changed)
+        .filter(|w| {
+            w.metadata
+                .spec
+                .models
+                .primary()
+                .is_some_and(|own| own.id == card.id)
+        })
+        .map_or(ExplicitCardFields::empty(), |w| w.explicit_card_fields);
+    card_for_labels(card, before, now, explicit)
+}
+
+fn has_vision_label(labels: &HashMap<String, String>) -> bool {
+    labels
+        .get(SUPPORTS_VISION_LABEL)
+        .or_else(|| labels.get("has_image_understanding"))
+        .is_some_and(|s| s == "true")
+}
+
+fn parse_id2label_json(json: &str) -> Option<HashMap<u32, String>> {
+    let map = serde_json::from_str::<HashMap<String, String>>(json).ok()?;
+    let id2label: HashMap<u32, String> = map
+        .into_iter()
+        .filter_map(|(k, v)| k.parse::<u32>().ok().map(|i| (i, v)))
+        .collect();
+    (!id2label.is_empty()).then_some(id2label)
+}
+
+fn compatible_id2label(
+    labels: &HashMap<String, String>,
+    num_labels: u32,
+) -> Option<HashMap<u32, String>> {
+    let json = labels.get("id2label_json").filter(|s| !s.is_empty())?;
+    let id2label = parse_id2label_json(json)?;
+    (u32::try_from(id2label.len()) == Ok(num_labels) && id2label.keys().all(|&i| i < num_labels))
+        .then_some(id2label)
 }
 
 /// `operator_card` completed from the labels, or a card from the labels alone.
 fn card_from_labels(
-    operator_card: Option<&ModelCard>,
-    model_id: &str,
-    labels: &HashMap<String, String>,
-    worker: Option<&str>,
-) -> ModelCard {
-    let mut card = non_class_card_from_labels(operator_card, model_id, labels, worker);
-    (card.id2label, card.num_labels) = class_labels_for(operator_card, labels, worker);
-    card
-}
-
-fn non_class_card_from_labels(
     operator_card: Option<&ModelCard>,
     model_id: &str,
     labels: &HashMap<String, String>,
@@ -644,13 +684,35 @@ fn non_class_card_from_labels(
         .cloned()
         .unwrap_or_else(|| ModelCard::new(model_id));
 
-    if let Some(mt) = labels.get("model_type") {
-        card = card.with_hf_model_type(mt.clone());
+    if card.hf_model_type.is_none() {
+        card.hf_model_type = labels.get("model_type").cloned();
     }
     if let Some(archs_json) = labels.get("architectures") {
-        if let Ok(archs) = serde_json::from_str::<Vec<String>>(archs_json) {
-            card = card.with_architectures(archs);
+        if card.architectures.is_empty() {
+            if let Ok(archs) = serde_json::from_str::<Vec<String>>(archs_json) {
+                card = card.with_architectures(archs);
+            }
         }
+    }
+
+    if !card.id2label.is_empty() {
+        if card.num_labels == 0 {
+            card.num_labels = u32::try_from(card.id2label.len()).unwrap_or(u32::MAX);
+        }
+    } else if card.num_labels > 0 {
+        if let Some(id2label) = compatible_id2label(labels, card.num_labels) {
+            card.id2label = id2label;
+        } else if let Some(worker) =
+            worker.filter(|_| labels.get("id2label_json").is_some_and(|s| !s.is_empty()))
+        {
+            warn!(
+                %worker,
+                num_labels = card.num_labels,
+                "skipped an id2label_json label that does not name classes 0..num_labels"
+            );
+        }
+    } else if let Some(id2label) = class_labels(labels, worker) {
+        card = card.with_id2label(id2label);
     }
 
     if card.context_length.is_none() {
@@ -674,11 +736,7 @@ fn non_class_card_from_labels(
             .cloned();
     }
 
-    let has_vision = labels
-        .get(SUPPORTS_VISION_LABEL)
-        .or_else(|| labels.get("has_image_understanding"))
-        .map(|s| s == "true")
-        .unwrap_or(false);
+    let has_vision = has_vision_label(labels);
 
     let non_generation = !user_provided
         && (labels.get("is_embedding").is_some_and(|s| s == "true")
@@ -692,55 +750,15 @@ fn non_class_card_from_labels(
     card
 }
 
-fn resolved_num_labels(id2label: &HashMap<u32, String>, num_labels: u32) -> u32 {
-    if num_labels == 0 && !id2label.is_empty() {
-        u32::try_from(id2label.len()).unwrap_or(u32::MAX)
-    } else {
-        num_labels
-    }
-}
-
-fn class_labels_for(
-    operator_card: Option<&ModelCard>,
-    labels: &HashMap<String, String>,
-    worker: Option<&str>,
-) -> (HashMap<u32, String>, u32) {
-    let allow_synthetic = operator_card.is_none_or(|card| card.id2label.is_empty());
-    if let Some(id2label) = class_labels(labels, allow_synthetic, worker) {
-        let num_labels = u32::try_from(id2label.len()).unwrap_or(u32::MAX);
-        return (id2label, num_labels);
-    }
-    match operator_card {
-        Some(card) => (
-            card.id2label.clone(),
-            resolved_num_labels(&card.id2label, card.num_labels),
-        ),
-        None => (HashMap::new(), 0),
-    }
-}
-
-fn parse_id2label(json: &str) -> Option<HashMap<u32, String>> {
-    let map = serde_json::from_str::<HashMap<String, String>>(json).ok()?;
-    let id2label: HashMap<u32, String> = map
-        .into_iter()
-        .filter_map(|(k, v)| k.parse::<u32>().ok().map(|i| (i, v)))
-        .collect();
-    (!id2label.is_empty()).then_some(id2label)
-}
-
 fn class_labels(
     labels: &HashMap<String, String>,
-    allow_synthetic: bool,
     worker: Option<&str>,
 ) -> Option<HashMap<u32, String>> {
     if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
-        if let Some(id2label) = parse_id2label(json) {
+        if let Some(id2label) = parse_id2label_json(json) {
             return Some(id2label);
         }
         warn_skipped_class_label(worker, "id2label_json", json);
-    }
-    if !allow_synthetic {
-        return None;
     }
     let raw = labels.get("num_labels").filter(|s| !s.is_empty())?;
     if let Some(n) = raw

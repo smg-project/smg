@@ -18,7 +18,7 @@ use smg_worker::{
 
 use super::{
     membership_writer::Over,
-    object::{role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
+    object::{is_https_url, role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
 };
 #[cfg(feature = "controller")]
 use crate::engine::view::Role;
@@ -291,7 +291,7 @@ pub(crate) fn stated(
 fn answered(built: &dyn Worker) -> HttpVersion {
     let metadata = built.metadata();
     let spec = &metadata.spec;
-    if spec.connection_mode != ConnectionMode::Http || spec.url.starts_with("https://") {
+    if spec.connection_mode != ConnectionMode::Http || is_https_url(&spec.url) {
         HttpVersion::Unknown
     } else if metadata.http2() {
         HttpVersion::Http2
