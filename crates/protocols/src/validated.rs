@@ -1994,6 +1994,7 @@ fn typed_poll_messages(
                     };
                 }
                 Some(false) => {
+                    drop(out);
                     let mut de = serde_json::Deserializer::from_str(text);
                     let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
                     let mut parsed =
@@ -7783,6 +7784,44 @@ mod pool_tests {
                 .await
                 .unwrap_or_default(),
             axum::body::to_bytes(bad_stock.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default()
+        );
+
+        for raw in [
+            br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#
+                .as_slice(),
+            deferred_ok.as_bytes(),
+        ] {
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let ValidatedJson(fast_typed) =
+                typed::<CreateMessageRequest>(Bytes::copy_from_slice(raw))
+                    .expect("typed offload valid messages body must succeed");
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+            let ValidatedJson(stock_typed) =
+                stock::<CreateMessageRequest>(Bytes::copy_from_slice(raw))
+                    .expect("stock valid messages body must succeed");
+            assert_eq!(
+                serde_json::to_value(&fast_typed).unwrap_or_default(),
+                serde_json::to_value(&stock_typed).unwrap_or_default()
+            );
+        }
+
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+        let Err(bad_typed) = typed::<CreateMessageRequest>(Bytes::from_static(BAD_SPLIT)) else {
+            panic!("typed offload malformed messages body must fail");
+        };
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+        let Err(bad_typed_stock) = stock::<CreateMessageRequest>(Bytes::from_static(BAD_SPLIT))
+        else {
+            panic!("stock malformed messages body must fail");
+        };
+        assert_eq!(bad_typed.status(), bad_typed_stock.status());
+        assert_eq!(
+            axum::body::to_bytes(bad_typed.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default(),
+            axum::body::to_bytes(bad_typed_stock.into_body(), usize::MAX)
                 .await
                 .unwrap_or_default()
         );

@@ -719,6 +719,28 @@ pub(crate) mod fast_json {
         })();
         parsed.map(|()| true).or_else(|| cur.2.then_some(false))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cursor_resume_rejects_oversized_over_depth_before_calling_reader() {
+            let tail = format!(
+                "{}\"{}\"{}}}",
+                "[".repeat(ROOT_VALUE_DEPTH),
+                "x".repeat(MAX_RESUME_BYTES + 256),
+                "]".repeat(ROOT_VALUE_DEPTH),
+            );
+            assert!(tail.len() > MAX_RESUME_BYTES);
+            let mut cur = Cursor(&tail, tail.len() + 1, false);
+            let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
+                panic!("reader must not run when oversized container exceeds depth");
+            });
+            assert!(res.is_none());
+            assert!(!cur.2);
+        }
+    }
 }
 
 struct InlineU32Seed<const SLOT: u8>;
