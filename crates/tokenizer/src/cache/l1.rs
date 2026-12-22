@@ -1169,6 +1169,8 @@ mod tests {
     fn test_concurrent_access() {
         use std::{sync::Arc, thread};
 
+        const START: &str = "<|im_start|>";
+
         let cache = Arc::new(L1Cache::new(1024 * 1024));
         // Admission uses try_lock, so a racing writer can skip every insert.
         // Seed the shared start token so even those readers have a known hit.
@@ -1195,15 +1197,18 @@ mod tests {
                 let (tokens, offset) = cache_clone
                     .longest_prefix_match(&input, &SPECIALS, false)
                     .expect("the shared start token should always be cached");
-                assert!(offset >= "<|im_start|>".len());
+                assert!(offset >= START.len());
                 let expected = tokenizer.encode(&input[..offset], false).unwrap();
                 assert_eq!(tokens.as_ref(), expected.token_ids());
+                offset
             }));
         }
 
+        let mut longest = 0;
         for handle in handles {
-            handle.join().unwrap();
+            longest = longest.max(handle.join().unwrap());
         }
+        assert!(longest > START.len(), "no reader saw a newly cached prefix");
 
         let stats = cache.stats();
         assert!(stats.entries > before.entries);

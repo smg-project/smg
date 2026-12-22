@@ -4,8 +4,8 @@
 filter = 'binary(=serial_tests) | binary(=sigterm) | binary(=signal_cleanup)'
 threads-required = 'num-test-threads'
 
-# Keep cache writers and the DeepSeek vocabulary reader together. The
-# renderer tests publish tokenizer.json before its sibling config.json.
+# Run renderer tests and the DeepSeek vocabulary reader one at a time.
+# Writers share .part filenames and publish tokenizer.json before config.json.
 [test-groups.tokenizer-cache]
 max-threads = 1
 
