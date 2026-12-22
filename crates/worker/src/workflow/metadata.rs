@@ -18,7 +18,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::Endpoint,
-        metadata::{check_worker_key, http_route_url},
+        metadata::{check_worker_key_with_tls, http_route_url},
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
@@ -199,7 +199,12 @@ pub async fn discover_engine_labels_guarded(
     strict: bool,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(HashMap<String, String>, Option<String>), String> {
-    check_worker_key(url, Some(connection_mode), api_key.is_some())?;
+    check_worker_key_with_tls(
+        url,
+        Some(connection_mode),
+        api_key.is_some(),
+        connector.supports_tls(),
+    )?;
     match connection_mode {
         ConnectionMode::Http => {
             let labels = match http_runtime(runtime_type) {

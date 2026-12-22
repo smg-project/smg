@@ -365,6 +365,8 @@ struct TransitionTestHooks {
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(all(test, feature = "workflow"))]
+    after_removal_publish: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
@@ -407,6 +409,8 @@ pub struct WorkerRegistry<G> {
     connection_workers: Arc<DashMap<ConnectionMode, WorkerIdIndex>>,
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
+
+    ranked_dp_bases: DashMap<String, usize, FxBuildHasher>,
 
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
 
@@ -486,6 +490,7 @@ impl<G: Generation> WorkerRegistry<G> {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            ranked_dp_bases: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
             worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
             model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
@@ -635,6 +640,30 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `grpc://` form.
     pub fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
         self.resolve_url_to_id(url).and_then(|id| self.get(&id))
+    }
+
+    /// Whether any live ranked DP worker uses `base` as its `dp_base_url`.
+    pub(crate) fn has_ranked_dp_base(&self, base: &str) -> bool {
+        self.ranked_dp_bases.contains_key(base)
+    }
+
+    fn ranked_dp_base(worker: &dyn Worker) -> Option<&str> {
+        let spec = &worker.metadata().spec;
+        spec.url_is_ranked().then(|| spec.dp_base_url.as_deref())?
+    }
+
+    fn increment_ranked_dp_base(&self, base: &str) {
+        match self.ranked_dp_bases.get_mut(base) {
+            Some(mut count) => *count += 1,
+            None => *self.ranked_dp_bases.entry(base.to_string()).or_insert(0) += 1,
+        }
+    }
+
+    fn decrement_ranked_dp_base(&self, base: &str) {
+        self.ranked_dp_bases.remove_if_mut(base, |_, count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
     }
 
     /// Look up a live worker's id by its URL; a URL without a scheme also matches its `http://` or
@@ -2267,10 +2296,18 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Drop `url`'s reservation only while it still maps to `worker_id` and no worker is live.
     pub fn release_reservation_if_id(&self, url: &str, worker_id: &WorkerId) {
-        let _update = self.lock_global_for_reservation();
-        self.url_to_id.remove_if(url, |_, id| {
+        let update = self.lock_global_for_reservation();
+        self.drop_unused_reservation(url, worker_id, &update);
+    }
+
+    fn drop_unused_reservation(&self, url: &str, worker_id: &WorkerId, _update: &FleetUpdate) {
+        let released = self.url_to_id.remove_if(url, |_, id| {
             id == worker_id && !self.workers.contains_key(id)
         });
+        if released.is_some() {
+            self.worker_mutation_locks
+                .remove_if(worker_id, |_, lock| Arc::strong_count(lock) == 1);
+        }
     }
 
     #[cfg(not(test))]
@@ -2365,7 +2402,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.worker_mutation_locks.remove(worker_id);
             }
             #[cfg(feature = "workflow")]
-            self.release_empty_zmq_group(&worker);
+            self.release_empty_zmq_group(&worker, &update);
             self.worker_origins.remove(worker_id);
             self.import_records.remove(worker_id);
 
@@ -2378,6 +2415,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
             }
             self.membership_changed(update, false);
+            #[cfg(all(test, feature = "workflow"))]
+            self.pause_at_hook(|h| &mut h.after_removal_publish);
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.remove(worker_id);
             }
@@ -2399,6 +2438,21 @@ impl<G: Generation> WorkerRegistry<G> {
                 },
                 indexed_models,
             );
+
+            if keep_reservation {
+                drop(_guard);
+                drop(lock);
+                // Reap the lock if the kept reservation was dropped after `update` released.
+                // `lock` goes first, so a release after this read finds the map's reference alone.
+                let still_reserved = self
+                    .url_to_id
+                    .get(worker.url())
+                    .is_some_and(|bound| *bound == *worker_id);
+                if !still_reserved && !self.workers.contains_key(worker_id) {
+                    self.worker_mutation_locks
+                        .remove_if(worker_id, |_, current| Arc::strong_count(current) == 1);
+                }
+            }
 
             Some(worker)
         } else {
@@ -2609,6 +2663,9 @@ impl<G: Generation> WorkerRegistry<G> {
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());
+        if let Some(base) = Self::ranked_dp_base(worker.as_ref()) {
+            self.increment_ranked_dp_base(base);
+        }
 
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
@@ -3757,10 +3814,25 @@ mod overload_edge {
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
             let update = self.global_routing_update.lock();
+            let current = self.workers.get(worker_id).map(|e| Arc::clone(e.value()));
+            let old_base = current.as_deref().and_then(Self::ranked_dp_base);
+            let new_base = entering.as_deref().and_then(Self::ranked_dp_base);
+            // Retire the old base before the entry changes and count the new one after it, so the
+            // index never names a base no live rank carries; while it lags, a 404 only masks more.
+            if old_base != new_base {
+                if let Some(base) = old_base {
+                    self.decrement_ranked_dp_base(base);
+                }
+            }
             let left = match &entering {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if old_base != new_base {
+                if let Some(base) = new_base {
+                    self.increment_ranked_dp_base(base);
+                }
+            }
             if let Some(old) = &left {
                 if !entering.as_ref().is_some_and(|w| Arc::ptr_eq(old, w)) {
                     self.forget_registered_models(old);

@@ -670,6 +670,9 @@ impl Gateways {
         let readiness = self
             .store
             .with_snapshot(|world| world.applied().readiness_wake());
+        let wake_orders = self
+            .store
+            .with_snapshot(|world| world.applied().ticket_wake());
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -689,6 +692,12 @@ impl Gateways {
                 () = readiness.notified() => {
                     let now = Instant::now();
                     self.store.deciding(|world| world.applied().wake_readiness(now));
+                }
+                () = wake_orders.notified() => {
+                    let now = tokio::time::Instant::now().into_std();
+                    self.store.deciding(|world| {
+                        world.applied().wake_tickets(now);
+                    });
                 }
                 _ = stop.wait_for(|stop| *stop) => break,
             }
