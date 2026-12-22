@@ -81,7 +81,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type, None).is_some()
+        let m = super::ClaimMeta::default();
+        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type, m, None).is_some()
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -135,7 +136,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         own_only: bool,
     ) {
-        JobQueue::<H>::write_pending(status_map, None, url, job_type, own_only.then_some(0), None);
+        let id = own_only.then_some(0);
+        JobQueue::<H>::write_pending(status_map, None, url, job_type, id, false, None);
     }
 
     pub fn record_own_status(
