@@ -4288,9 +4288,9 @@ impl HuggingFaceTokenizer {
         // The native encoders read neither flag, as the engines' own encoders
         // do, and the flags report what the renderer wrote: a continuation by
         // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`wo_eos`; V4 closes it with EOS); the header read from
-        // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing).
+        // request asks (`suppress_eos`; V4 closes it with EOS); the header read
+        // from the marked render for V4 and V4.1 (their encoders' final
+        // transition, after their own preprocessing).
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let (mut marked, continued_final_message) =
@@ -5070,8 +5070,8 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
 /// `apply_deepseek_v41_spans`; image and `content_blocks` requests fall back
 /// to `apply_deepseek_v41`.
 ///
-/// `continue_final_message` with a trailing assistant message is the
-/// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
+/// `continue_final_message` on a trailing mark-stripped assistant omits EOS
+/// (`suppress_eos`, the reference's `wo_eos` route). The gateway sends
 /// it for a trailing assistant turn because
 /// `renderer_capabilities().native_assistant_continuation` is declared, and
 /// does not arm the reasoning parser for that shape: the message is rendered

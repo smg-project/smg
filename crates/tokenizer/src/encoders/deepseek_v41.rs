@@ -779,7 +779,7 @@ fn tool_result_text(content: Option<&Value>) -> String {
 /// An assistant turn: its reasoning closed by the think-end token (in
 /// thinking mode, kept after the last user turn or everywhere when thinking
 /// is not dropped, never for a task output), its content, its tool calls
-/// block, and the end token unless `wo_eos`.
+/// block, and the end token unless `wo_eos` or `suppress_eos`.
 fn render_assistant<S: PromptSink>(
     turn: &Turn<'_>,
     messages: &[Value],
@@ -924,9 +924,8 @@ pub fn encode_messages(
         .map(|(marked, _)| marks::strip(&marked).into_owned())
 }
 
-/// Shared V4.1 renderer for both marked-string and direct-span sinks.
-/// Carrier lookup and `response_format` insertion inspect raw `messages` as sent;
-/// all request strings lose client marks before rendering.
+/// Shared V4.1 renderer for both marked-string and direct-span sinks; request
+/// strings lose client marks before rendering.
 fn render_into<S: PromptSink>(
     mut messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
@@ -939,10 +938,15 @@ fn render_into<S: PromptSink>(
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
-    // Carrier lookup and `response_format` attachment inspect the raw messages
-    // before mark stripping, so a turn whose stripped keys overwrite `"role"`
-    // or `"response_format"` forfeits the carried block; otherwise the carrier
-    // keeps its rank among system turns.
+    // The carrier keeps its rank among the system turns: no step below drops
+    // or moves a system turn while tools are defined, and a turn that reads
+    // as a system turn only once its marks (in a key or a value) are stripped
+    // stands ahead of it. The request's response format goes on the same
+    // message, as the message's own `response_format`, which the turn writes
+    // after the tools (DeepSeek's API writes it there); without tools it goes
+    // on a system message at the very start, an empty one put first when the
+    // conversation does not open with one (DeepSeek's API's rule). System
+    // turns survive the thinking drop, so it stays with them.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
