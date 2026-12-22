@@ -374,11 +374,7 @@ impl Shared {
         }
     }
 
-    /// Add the cached prompt tokens by source the engine reported since the
-    /// last call to their counters: a scrape takes them before it renders,
-    /// so the series are as fresh as the scrape. Nothing before the engine
-    /// connects, nor from a client that sums none (one never asked to, or a
-    /// wire that carries no split).
+    /// Moves the cached prompt tokens by source into their counters; a scrape calls it first.
     pub(crate) fn take_cache_hits(&self) {
         if let Some(client) = self.engine.client.get() {
             for (engine_index, hits) in client.take_cache_hits() {

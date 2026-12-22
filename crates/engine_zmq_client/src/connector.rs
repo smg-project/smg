@@ -805,10 +805,7 @@ struct RoutingState {
     /// asked for them ([`Client::keep_kv_transfer`]): the engine reports
     /// them with its steps, the servicer logs them per interval.
     kv_transfer: HashMap<u32, KvTransferStats>,
-    /// The prompt tokens each rank's admissions found cached, by source, summed
-    /// since the last [`Client::take_cache_hits`] once a taker asked for them
-    /// ([`Client::keep_cache_hits`]). A fixed array per engine index, so a
-    /// taker that stops taking grows nothing.
+    /// Cached prompt tokens by source per rank since the last [`Client::take_cache_hits`].
     cache_hits: HashMap<u32, CacheHits>,
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
@@ -991,9 +988,7 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
-    /// A taker wants the cached prompt tokens by source the engines report
-    /// ([`Client::keep_cache_hits`]). Until one does, the dispatcher sums
-    /// none. Read by the dispatcher on every batch.
+    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits.
     cache_hits_wanted: AtomicBool,
     /// Told at every write that may move the figures a load reader reads
     /// ([`Client::signal_loads`]); unset until a reader hands one over.
@@ -2098,9 +2093,7 @@ impl<P: EngineProtocol> Client<P> {
         reports
     }
 
-    /// The prompt tokens every rank's admissions found cached, by source, since
-    /// the last call, by engine index in order, nothing for a rank that
-    /// reported none: the servicer takes them at each metrics scrape.
+    /// The cached prompt tokens by source each rank reported since the last call, by engine index.
     pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
         let taken = std::mem::take(&mut self.inner.routing.lock().cache_hits);
         let mut reports: Vec<(u32, CacheHits)> = taken.into_iter().collect();
@@ -2164,10 +2157,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
     }
 
-    /// Sum the cached prompt tokens by source the engines report from now on,
-    /// for [`Self::take_cache_hits`]: the taker (the servicer, with its
-    /// metrics endpoint on) announces itself once. A client without a taker
-    /// sums nothing.
+    /// Sum the cached prompt tokens by source from now on: a client nobody drains sums none.
     pub fn keep_cache_hits(&self) {
         self.inner.cache_hits_wanted.store(true, Ordering::Relaxed);
     }
@@ -2663,9 +2653,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .cache_hits
             .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
         let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
-        // Only connected engines own entries in `routing.load`, `kv_transfer`,
-        // `cache_hits` and `ranks`, keeping every per-rank map bounded by
-        // connected ranks.
+        // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
+        // `ranks`, keeping every per-rank map bounded by connected ranks.
         let held = inner
             .engines
             .iter()

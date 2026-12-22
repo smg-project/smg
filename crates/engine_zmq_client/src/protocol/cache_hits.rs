@@ -1,8 +1,5 @@
-//! The prompt tokens an engine served from a cache, by the cache tier that
-//! served them, as vLLM's scheduler reports them with every step's stats:
-//! its frontend counts them as `vllm:prompt_tokens_cached_by_source`. Read
-//! off the step's two cache records and summed per rank until a taker
-//! collects them.
+//! Prompt tokens found cached, by the cache tier that supplied them, as vLLM's step stats carry
+//! them and its frontend counts them (`vllm:prompt_tokens_cached_by_source`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,28 +13,17 @@ use serde::{
 };
 use tracing::warn;
 
-/// The cache tier that served cached prompt tokens: vLLM's `CacheHitSource`
-/// (`vllm/v1/metrics/cache_hit_source.py`), in its order. The set is closed:
-/// a name this client does not know, such as a tier a newer engine adds,
-/// counts as [`Self::ExternalUnspecified`], the engine's own name for a tier
-/// it cannot tell.
+/// vLLM's `CacheHitSource`, in its order. A name this client does not know counts as the last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheHitSource {
-    /// The engine's own prefix cache in accelerator memory.
     Device = 0,
-    /// A KV connector's host-memory tier.
     Host = 1,
-    /// Another engine instance, over a KV connector (the decode side of a
-    /// disaggregated prefill).
     P2p = 2,
-    /// A KV connector's disk tier.
     Disk = 3,
-    /// A KV connector that does not name the tier.
     ExternalUnspecified = 4,
 }
 
 impl CacheHitSource {
-    /// Every source, in the engine's order.
     pub const ALL: [Self; 5] = [
         Self::Device,
         Self::Host,
@@ -46,7 +32,6 @@ impl CacheHitSource {
         Self::ExternalUnspecified,
     ];
 
-    /// The engine's name for the source: the `source` label of its metric.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Device => "device",
@@ -57,8 +42,6 @@ impl CacheHitSource {
         }
     }
 
-    /// The source an engine's name stands for. A name this client does not
-    /// know counts as [`Self::ExternalUnspecified`], logged ([`unplaced`]).
     fn from_label(label: &str) -> Self {
         Self::ALL
             .into_iter()
@@ -70,12 +53,7 @@ impl CacheHitSource {
     }
 }
 
-/// Logs cached prompt tokens an engine reported in a form this client cannot
-/// place, which count as `external_unspecified`: a tier name it does not
-/// know, a split key that is no name, or a split that is neither a map nor
-/// nil. (The local record's split is not counted at all; vLLM sends it
-/// empty.) Only the first such report is logged, once per process, so a
-/// newer engine's change is seen, not just folded, without a line per step.
+/// Logs the first cached tokens this client cannot place, once per process rather than per step.
 fn unplaced(what: std::fmt::Arguments<'_>) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
@@ -86,8 +64,7 @@ fn unplaced(what: std::fmt::Arguments<'_>) {
     }
 }
 
-// `CacheHits` and the servicer's counters index by discriminant and walk
-// `ALL`: the two orders must agree.
+// `CacheHits` and the servicer's counters index by discriminant: the orders must agree.
 const _: () = {
     let mut index = 0;
     while index < CacheHitSource::ALL.len() {
@@ -96,65 +73,49 @@ const _: () = {
     }
 };
 
-/// Cached prompt tokens by [`CacheHitSource`]: one step's report, or a rank's
-/// reports summed since the last take. Fixed in size, so a sum never grows.
+/// Cached prompt tokens by [`CacheHitSource`]. Fixed in size, so a sum never grows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheHits([u64; CacheHitSource::ALL.len()]);
 
 impl CacheHits {
-    /// The tokens counted under `source`.
     pub fn get(&self, source: CacheHitSource) -> u64 {
         self.0[source as usize]
     }
 
-    /// Count `tokens` more under `source`.
     pub fn add(&mut self, source: CacheHitSource, tokens: u64) {
         let count = &mut self.0[source as usize];
         *count = count.saturating_add(tokens);
     }
 
-    /// The same counts with `tokens` more under `source`.
     #[must_use]
     pub fn with(mut self, source: CacheHitSource, tokens: u64) -> Self {
         self.add(source, tokens);
         self
     }
 
-    /// Add another report's counts to these.
     pub fn merge(&mut self, other: &Self) {
         for (source, tokens) in other.iter() {
             self.add(source, tokens);
         }
     }
 
-    /// Whether no source counts a token.
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|tokens| *tokens == 0)
     }
 
-    /// Every source with its count, zeros included, in the engine's order.
     pub fn iter(&self) -> impl Iterator<Item = (CacheHitSource, u64)> + '_ {
         CacheHitSource::ALL
             .into_iter()
             .map(|source| (source, self.get(source)))
     }
 
-    /// A step's counts from its scheduler stats' two cache records, as vLLM's
-    /// frontend counts them (`PrometheusStatLogger.record`): the hits of the
-    /// local prefix cache ([`local_hits`]) as `device`, added to the
-    /// connector's hits by tier ([`connector_hits`]). The engine records both
-    /// at admission and leaves out a preempted request's re-admission. Boxed,
-    /// and none when nothing was cached.
+    /// Local hits as `device` plus the connector's by tier, as `PrometheusStatLogger.record` adds.
     pub(crate) fn of_step(local: u64, connector: Option<Box<Self>>) -> Option<Box<Self>> {
         let mut hits = connector.or_else(|| (local > 0).then(Box::default))?;
         hits.add(CacheHitSource::Device, local);
         Some(hits)
     }
 
-    /// The two records in the engine's wire shape, which a mock engine sends
-    /// and [`local_hits`], [`connector_hits`] and [`Self::of_step`] read
-    /// back: the local record with the `device` count, and the connector's
-    /// with the other sources, or none when they count nothing.
     pub(crate) fn to_wire(self) -> (WireCacheStats, Option<WireCacheStats>) {
         let local = WireCacheStats {
             hits: self.get(CacheHitSource::Device),
@@ -172,14 +133,8 @@ impl CacheHits {
     }
 }
 
-/// One of the two cache records of vLLM's `SchedulerStats`
-/// (`PrefixCacheStats`, a dataclass, so a map), as far as the count by source
-/// reads it: the hits of the step's admissions and, on the connector's record
-/// from 0.32 on, those hits by tier. The rest of the map is skipped. The two
-/// fields, and the record itself, read whatever shape they arrive in
-/// ([`Field`]): they are metrics, so a newer engine that changes them costs
-/// these counts, never the step's outputs and load, which a decode error
-/// would fail with them. A record that is no map counts as none.
+/// vLLM's `PrefixCacheStats`, as far as read. The record and these fields read whatever shape they
+/// arrive in ([`Field`]): a newer engine that changes them costs these counts, never the step.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireCacheStats {
     #[serde(default, deserialize_with = "Field::count")]
@@ -193,8 +148,7 @@ pub(crate) struct WireCacheStats {
 }
 
 impl WireCacheStats {
-    /// The record's hits by tier. Without the split, from an engine before
-    /// 0.32, its hits count as `external_unspecified`.
+    /// Without the split (vLLM before 0.32), the hits count as `external_unspecified`.
     fn by_source(self) -> CacheHits {
         self.hits_by_source.unwrap_or_else(|| {
             CacheHits::default().with(CacheHitSource::ExternalUnspecified, self.hits)
@@ -202,15 +156,11 @@ impl WireCacheStats {
     }
 }
 
-/// `prefix_cache_stats`, the local record, as its hits: the step's `device`
-/// tokens. The decoded scheduler stats, which every engine message carries
-/// and moves, keep the count alone.
+/// The local record as its hits alone: every engine message carries the decoded stats.
 pub(crate) fn local_hits<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     Ok(Field::record(deserializer)?.map_or(0, |record| record.hits))
 }
 
-/// `connector_prefix_cache_stats` as its hits by tier, boxed, and none when
-/// it counts none, as on most steps.
 pub(crate) fn connector_hits<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Box<CacheHits>>, D::Error> {
@@ -220,7 +170,6 @@ pub(crate) fn connector_hits<'de, D: Deserializer<'de>>(
         .map(Box::new))
 }
 
-/// The written form of `hits_by_source`: the sources that count a token.
 impl Serialize for CacheHits {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let counted = self.0.iter().filter(|tokens| **tokens > 0).count();
@@ -232,11 +181,7 @@ impl Serialize for CacheHits {
     }
 }
 
-/// A cache record or one of its values, whatever its shape, read for its
-/// place ([`Place`]): the record (a map), a count, a tier's name (a key of the
-/// split), the split (`hits_by_source`, a map from tier names to counts, read
-/// straight into the counts: no key is kept), nil, or anything else, skipped
-/// whole.
+/// A cache record or one of its values, read for its [`Place`]; any other shape is skipped whole.
 enum Field {
     Record(WireCacheStats),
     Count(u64),
@@ -247,7 +192,6 @@ enum Field {
 }
 
 impl Field {
-    /// One of the two cache records: a map, or none.
     fn record<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<WireCacheStats>, D::Error> {
@@ -257,7 +201,6 @@ impl Field {
         })
     }
 
-    /// `hits`: a count, or nothing.
     fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         Ok(match Place::Value.deserialize(deserializer)? {
             Self::Count(tokens) => tokens,
@@ -265,10 +208,6 @@ impl Field {
         })
     }
 
-    /// `hits_by_source`: the split, or none, so the record's hits count as
-    /// `external_unspecified`, as an engine's before the split do. A split
-    /// that is neither a map nor nil is logged ([`unplaced`]): an engine from
-    /// 0.32 on always sends a map, and one before leaves the key out.
     fn split<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<CacheHits>, D::Error> {
         Ok(match Place::Split.deserialize(deserializer)? {
             Self::Split(hits) => Some(hits),
@@ -281,18 +220,11 @@ impl Field {
     }
 }
 
-/// Where a [`Field`] stands, which decides what its shape may mean: only a
-/// key of the split names a tier, and only a record or `hits_by_source` is
-/// read as a map. A string or a map anywhere else is skipped.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
-    /// `prefix_cache_stats` or `connector_prefix_cache_stats`.
     Record,
-    /// `hits_by_source`.
     Split,
-    /// A key of the split.
     Key,
-    /// `hits`, or a value of the split.
     Value,
 }
 
@@ -327,9 +259,6 @@ impl<'de> Visitor<'de> for Place {
         })
     }
 
-    /// A record, or the split: each tier's tokens under its name. A key that
-    /// is no name counts as an unknown tier's, and a value that is no count is
-    /// skipped.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Field, A::Error> {
         match self {
             Self::Record => {
@@ -396,16 +325,9 @@ mod tests {
         },
     };
 
-    // Stats-only messages from vLLM's own encoder
-    // (`vllm.v1.serial_utils.MsgpackEncoder`, vLLM 0.35.0 unless named),
-    // `EngineCoreOutputs(engine_index, scheduler_stats, timestamp=1.5)` with
-    // the stats built through `PrefixCacheStats.record` as the scheduler
-    // builds them. The counts each test expects are what vLLM's frontend adds
-    // to `vllm:prompt_tokens_cached_by_source` for that step
-    // (`PrometheusStatLogger.record`). Both are regenerated by
-    // `scripts/generate_cache_hits_golden.py`.
-    /// Local hits only, no connector: two admissions (128 and 64 hits) and a
-    /// preempted request's re-admission (96, not counted).
+    // Stats-only messages from vLLM 0.35.0's encoder unless named, and what vLLM's frontend counts
+    // for each: `scripts/generate_cache_hits_golden.py` regenerates both.
+    /// Local hits of 128 and 64; a preempted re-admission's 96 is not counted.
     const LOCAL_ONLY: &str = "
         990090de0014b06e756d5f72756e6e696e675f7265717302b06e756d5f77616974696e675f7265717301b86e
         756d5f736b69707065645f77616974696e675f7265717300b26e756d5f707265656d707465645f7265717300
@@ -422,9 +344,7 @@ mod tests {
         000000c0c0c0c0c0
     ";
 
-    /// A connector with host and disk tiers and a P2P hit; one admission whose
-    /// split does not sum to its hits (vLLM records it as
-    /// `external_unspecified`) and a preempted re-admission (not counted).
+    /// A connector's host, disk and P2P hits, and a split short of its hits: the rest unspecified.
     const CONNECTOR_TIERS: &str = "
         990090de0014b06e756d5f72756e6e696e675f7265717303b06e756d5f77616974696e675f7265717300b86e
         756d5f736b69707065645f77616974696e675f7265717300b26e756d5f707265656d707465645f7265717300
@@ -444,8 +364,6 @@ mod tests {
         72665f7374617473c0cb3ff8000000000000c0c0c0c0c0
     ";
 
-    /// A tier this client does not know (`cxl`), as a newer engine would send
-    /// it.
     const UNKNOWN_TIER: &str = "
         990090de0014b06e756d5f72756e6e696e675f7265717301b06e756d5f77616974696e675f7265717300b86e
         756d5f736b69707065645f77616974696e675f7265717300b26e756d5f707265656d707465645f7265717300
@@ -464,7 +382,6 @@ mod tests {
         7374617473c0aa706572665f7374617473c0cb3ff8000000000000c0c0c0c0c0
     ";
 
-    /// A decode step with a connector: nothing admitted, nothing cached.
     const NO_HITS: &str = "
         990090de0014b06e756d5f72756e6e696e675f7265717304b06e756d5f77616974696e675f7265717300b86e
         756d5f736b69707065645f77616974696e675f7265717300b26e756d5f707265656d707465645f7265717300
@@ -483,9 +400,7 @@ mod tests {
         7374617473c0cb3ff8000000000000c0c0c0c0c0
     ";
 
-    /// vLLM 0.31.0, before the split by tier: local hits (64) and connector
-    /// hits (96) without `hits_by_source`, and a preempted re-admission (64,
-    /// not counted).
+    /// vLLM 0.31.0, before `hits_by_source`: local hits of 64 and connector hits of 96.
     const BEFORE_SPLIT: &str = "
         980090de0011b06e756d5f72756e6e696e675f7265717302b06e756d5f77616974696e675f7265717300b86e
         756d5f736b69707065645f77616974696e675f7265717300ac737465705f636f756e74657200ac6375727265
@@ -509,8 +424,6 @@ mod tests {
             .expect("a stats-only message is a request batch")
     }
 
-    /// Counts in [`CacheHitSource::ALL`] order: device, host, p2p, disk,
-    /// external_unspecified.
     fn counts(tokens: [u64; 5]) -> CacheHits {
         CacheHitSource::ALL
             .into_iter()
@@ -520,9 +433,6 @@ mod tests {
             })
     }
 
-    /// A step's cached prompt tokens by source are the ones vLLM's frontend
-    /// counts for it: the local hits as `device`, the connector's by the
-    /// tier it names, a preempted request's re-admission in neither.
     #[test]
     fn a_step_counts_what_the_engines_frontend_counts() {
         for (message, engine_index, expected) in [
@@ -535,9 +445,7 @@ mod tests {
         }
     }
 
-    /// A tier this client does not know counts as `external_unspecified`.
-    /// vLLM's own frontend refuses such a message as it decodes it; the
-    /// tokens were cached all the same, and the batch carries outputs.
+    /// vLLM's frontend refuses such a message; the tokens were cached all the same.
     #[test]
     fn a_tier_this_client_does_not_know_counts_as_external_unspecified() {
         assert_eq!(
@@ -546,10 +454,6 @@ mod tests {
         );
     }
 
-    /// A split of a shape this client does not expect costs only the counts
-    /// it cannot read, never the step: CONNECTOR_TIERS with `host` sent as a
-    /// float and `disk` under an integer key. The float is skipped, the
-    /// integer key counts as an unknown tier's, and the load still decodes.
     #[test]
     fn a_split_of_an_unexpected_shape_still_decodes_its_step() {
         // "host": 128, "disk": 32 becomes "host": 1.5, 7: 32.
@@ -567,10 +471,6 @@ mod tests {
         );
     }
 
-    /// A cache record of a shape this client does not expect costs only its
-    /// own counts, never the step: with either record sent as any shape but a
-    /// map, the batch's generated tokens and load decode as sent, and the
-    /// other record still counts.
     #[test]
     fn a_record_of_an_unexpected_shape_still_decodes_its_step() {
         use rmpv::Value;
@@ -643,11 +543,6 @@ mod tests {
         }
     }
 
-    /// Every shape msgpack carries reads as no count wherever a record holds
-    /// it, and leaves the rest of the record readable: as a split's value
-    /// (that tier's tokens are skipped), as `hits`, and as `hits_by_source`
-    /// (anything but a map is no split, so the hits count as
-    /// `external_unspecified`).
     #[test]
     fn every_shape_in_a_cache_record_reads_as_no_count() {
         use rmpv::Value;
@@ -692,8 +587,6 @@ mod tests {
         }
     }
 
-    /// A step that admitted nothing from a cache carries no counts: the box
-    /// exists only on steps with hits.
     #[test]
     fn a_step_without_hits_carries_none() {
         let batch = decoded(NO_HITS);
@@ -701,9 +594,6 @@ mod tests {
         assert!(batch.scheduler_stats.is_some());
     }
 
-    /// An engine before 0.32 sends the connector's hits without the split;
-    /// they count as `external_unspecified`, this client's choice, since that
-    /// engine's frontend serves no split at all.
     #[test]
     fn an_engine_before_the_split_counts_its_connector_hits_as_external_unspecified() {
         assert_eq!(
@@ -712,8 +602,6 @@ mod tests {
         );
     }
 
-    /// The send side writes what the decode side reads, so a mock engine can
-    /// report cached tokens: every source, and the local record alone.
     #[test]
     fn the_send_side_writes_what_the_decode_side_reads() {
         for hits in [counts([7, 6, 5, 4, 3]), counts([9, 0, 0, 0, 0])] {

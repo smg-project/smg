@@ -2238,9 +2238,7 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Sum the cached prompt tokens by source the engines report from now on,
-    /// for [`Self::take_cache_hits`] ([`Client::keep_cache_hits`]): the taker
-    /// asks once; a client nobody drains sums none.
+    /// [`Client::keep_cache_hits`].
     pub fn keep_cache_hits(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.keep_cache_hits(),
@@ -2250,9 +2248,7 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The cached prompt tokens by source every rank reported since the last
-    /// call ([`Client::take_cache_hits`]), by engine index; empty for an
-    /// engine family whose wire carries none or a client that never asked.
+    /// [`Client::take_cache_hits`]; empty on a wire that carries none.
     pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.take_cache_hits(),

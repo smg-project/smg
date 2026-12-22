@@ -272,8 +272,7 @@ impl VllmServicerServer {
                 max_model_len: config.model.max_context_length,
                 matches_string_stops: true,
                 processes_media: true,
-                // From the scheduler's statistics: none under
-                // `--disable-log-stats`, so no family that would read zero.
+                // `--disable-log-stats` sends no scheduler stats: no family that would read zero.
                 reports_cache_hits: config.model.log_stats != Some(false),
             },
             config.servicer.metrics_bind_address.is_some(),

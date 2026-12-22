@@ -57,8 +57,7 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // (`info::log_engine_stats`): keep the samples from the first
             // batch on.
             client.keep_kv_transfer();
-            // Each metrics scrape takes the cached prompt tokens by source
-            // (`Shared::take_cache_hits`): sum them only when there is one.
+            // Only a metrics scrape takes them (`Shared::take_cache_hits`).
             if state.shared.metrics.enabled() {
                 client.keep_cache_hits();
             }

@@ -5986,8 +5986,6 @@ async fn kv_transfer_samples_fold_for_a_taker_until_taken() {
     assert!(client.take_kv_transfer().is_empty(), "taken once");
 }
 
-/// The prompt tokens found cached, by source, are kept for a taker only,
-/// sum per engine until taken, and a take leaves nothing behind.
 #[tokio::test]
 async fn cache_hits_sum_for_a_taker_until_taken() {
     let (client, mut engine, _ns) = connect().await;
@@ -6027,8 +6025,7 @@ async fn cache_hits_sum_for_a_taker_until_taken() {
         client.take_cache_hits().is_empty(),
         "without a taker nothing is kept"
     );
-    // A taker asked: the hits sum until taken, once; a step without
-    // hits adds nothing.
+    // A taker asked: the hits sum until taken, once.
     client.keep_cache_hits();
     let disk = CacheHits::default().with(CacheHitSource::Disk, 16);
     for outputs in [step(6, Some(admitted)), step(7, None), step(8, Some(disk))] {

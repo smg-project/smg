@@ -103,9 +103,7 @@ pub struct EngineBatch<O> {
     /// when the protocol carries them and the connector recorded any (`None`
     /// on every other tick, which is most of them: hence boxed).
     pub kv_transfer: Option<Box<KvTransferStats>>,
-    /// The prompt tokens the tick's admissions found cached, by the cache
-    /// tier that served them, when the protocol carries them and any were
-    /// (`None` on every other tick, which is most of them: hence boxed).
+    /// The tick's cached prompt tokens by source, if any (`None` on most ticks: hence boxed).
     pub cache_hits: Option<Box<CacheHits>>,
     /// Wave-control notification from a lockstep engine group (`None` on every
     /// ordinary tick).

@@ -1,8 +1,6 @@
 //! Prometheus metrics of a servicer, whichever engine it serves: the
 //! `smg_servicer_*` families, observed at the points the request path
-//! already passes (the cached prompt tokens by source excepted: taken from
-//! the engine client at each scrape), and the `GET /metrics` listener that
-//! renders them.
+//! already passes, and the `GET /metrics` listener that renders them.
 //!
 //! The recorder is this module's own instance, never the process-global one:
 //! a process that hosts a servicer beside another metrics user (the Python
@@ -224,9 +222,7 @@ pub(crate) struct Identity {
     /// path): the three media families are registered only then, so a wire
     /// that measures no media exports no media series.
     pub(crate) processes_media: bool,
-    /// Whether the engine reports its cached prompt tokens by the cache tier
-    /// that served them (vLLM): the by-source family is registered only
-    /// then.
+    /// Whether the engine reports cached prompt tokens by source, which registers that family.
     pub(crate) reports_cache_hits: bool,
 }
 
@@ -235,8 +231,7 @@ struct RankHandles {
     requests_total: [Counter; FinishReason::ALL.len()],
     prompt_tokens: Counter,
     prompt_tokens_cached: Counter,
-    /// One counter per [`CacheHitSource`], in its order; `None` on a wire
-    /// whose engine reports no split.
+    /// Indexed by [`CacheHitSource`] discriminant.
     prompt_tokens_cached_by_source: Option<[Counter; CacheHitSource::ALL.len()]>,
     generation_tokens: Counter,
     string_stops: Option<Counter>,
@@ -601,10 +596,7 @@ impl ServicerMetrics {
         }
     }
 
-    /// The prompt tokens a rank's engine reported cached, by source, since the
-    /// last scrape: added to the rank's counters as the scrape takes them,
-    /// off the request path. Nothing without a listener or on a wire whose
-    /// engine reports no split.
+    /// Adds a rank's cached prompt tokens by source; a scrape calls it, off the request path.
     pub(crate) fn cache_hits(&self, engine_index: u32, hits: &CacheHits) {
         let Some(counters) = self
             .rank_handles(self.slot(Some(engine_index)))

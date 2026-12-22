@@ -23,12 +23,6 @@
 //! the wire: the same closed loop over that wire's servicer, proto and mock
 //! engine, so a change to what the four share is read on each of them.
 //!
-//! `GENERATE_PATH_VLLM_STATS=none|local|connector` (none by default) has the
-//! vLLM mock report vLLM's whole scheduler-stats map with every step, as the
-//! engine does with stats logging on: its prefix-cache record (`local`), or
-//! that and a KV connector's record split by tier (`connector`), with hits on
-//! the steps that admit a request.
-//!
 //! Run: `cargo bench -p engine-servicer --bench generate_path`.
 #![allow(
     clippy::expect_used,
@@ -156,21 +150,16 @@ impl Wire {
     }
 }
 
-/// The scheduler stats the vLLM mock reports with every step
-/// (`GENERATE_PATH_VLLM_STATS`).
+/// `GENERATE_PATH_VLLM_STATS=none|local|connector`: the vLLM mock sends vLLM's whole stats map
+/// with every step, with its local cache record or a KV connector's too (none by default).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VllmStats {
-    /// No stats map, the bed's shape before this knob.
     None,
-    /// The map with the engine's own prefix-cache record.
     Local,
-    /// The map with a KV connector's record too, its hits split by tier.
     Connector,
 }
 
 impl VllmStats {
-    /// `GENERATE_PATH_VLLM_STATS`, none by default; an unknown name fails the
-    /// run by name.
     fn from_env() -> Self {
         match std::env::var("GENERATE_PATH_VLLM_STATS").as_deref() {
             Err(_) | Ok("none") => Self::None,
@@ -190,13 +179,8 @@ impl VllmStats {
         }
     }
 
-    /// The encoded map for a step that admits a request and for one that does
-    /// not, key for key as vLLM 0.35's `MsgpackEncoder` writes
-    /// `SchedulerStats(num_running_reqs=1, kv_cache_usage=0.25,
-    /// prefix_cache_stats=..., connector_prefix_cache_stats=...)` with the
-    /// records filled through `PrefixCacheStats.record`: 16 of 48 prompt
-    /// tokens found locally, and 24 of 32 by the connector (16 from host, 8
-    /// from disk).
+    /// The maps for a step that admits a request and for one that does not, key for key as vLLM
+    /// 0.35's `MsgpackEncoder` writes them: 16 hits local, and 16 from host and 8 from disk.
     fn maps(self) -> Option<StatsMaps> {
         use rmpv::Value;
         let record = |requests: u64, queries: u64, hits: u64, by_source: &[(&str, u64)]| {
@@ -263,18 +247,13 @@ impl VllmStats {
     }
 }
 
-/// The encoded stats maps the vLLM mock splices into its steps.
 struct StatsMaps {
-    /// For a step that admits a request.
     admits: Vec<u8>,
-    /// For every other step.
     steps: Vec<u8>,
 }
 
-/// `encoded`, a vLLM output envelope this crate wrote without scheduler
-/// stats, with `stats` in their slot: the nil before the envelope's fixed
-/// tail (the timestamp, an f64; the utility output; the finished requests,
-/// `finished` bytes as written; the two wave fields).
+/// `encoded` with `stats` in its nil stats slot, found from the end: the timestamp (an f64), the
+/// utility output, the finished requests (`finished` bytes as written) and the two wave fields.
 fn with_stats(encoded: &[u8], stats: &[u8], finished: usize) -> Vec<u8> {
     let slot = encoded.len() - (9 + 1 + finished + 1 + 1) - 1;
     assert_eq!(encoded[slot], 0xc0, "the envelope's stats slot is nil");
@@ -318,7 +297,7 @@ fn streams_per_loop() -> Vec<u64> {
 /// wire's output shape with the next token of every running request
 /// (`tokens` tokens each, a `length` finish on the last). A reader task takes
 /// the adds off the socket, so the stepper never waits for one while requests
-/// run. On the vLLM wire, `stats` rides every step.
+/// run.
 async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32, stats: Option<StatsMaps>) {
     let (mut input, mut output) = engine.split();
     let (adds, mut added) = mpsc::unbounded_channel::<String>();
@@ -412,8 +391,7 @@ async fn next_add_rid(wire: Wire, input: &mut MockEngineInput) -> Option<Option<
 
 /// One step's message in the wire's output shape: the token every running
 /// request got this step (its `sent`th), a `length` finish where it was the
-/// last of the `tokens`; on the vLLM wire, `stats` beside them, the
-/// admitting map on a step that carries a request's first token.
+/// last of the `tokens`.
 fn step_frames(
     wire: Wire,
     running: &[(String, u32)],
@@ -441,8 +419,7 @@ fn step_frames(
                 .filter(|(_, sent)| *sent == tokens)
                 .map(|(rid, _)| rid.clone())
                 .collect();
-            // Only a stats map needs the set's written length; the default
-            // run writes the set once, as on `main`.
+            // Only a stats map needs the set's written length.
             let finished_len = if stats.is_none() || finished.is_empty() {
                 1
             } else {

@@ -362,10 +362,7 @@ fn ranks_have_their_own_series_and_an_unannounced_one_lands_under_other() {
     assert_eq!(metrics.generation_tokens_total(), 5);
 }
 
-/// On a wire whose engine reports the split, each rank counts what it is
-/// given, its other sources at zero; an unannounced engine index lands under
-/// `other`. Without the split there is no such family, and counts given to
-/// it are dropped.
+/// Without the split there is no such family, and counts given to it are dropped.
 #[test]
 fn cached_prompt_tokens_count_by_source_on_a_wire_that_reports_them() {
     let metrics = ServicerMetrics::new(&identity(2), true).unwrap();

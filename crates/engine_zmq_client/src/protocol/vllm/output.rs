@@ -329,9 +329,7 @@ struct WireEngineCoreOutputs {
 }
 
 /// The scheduler stats map as far as it is read; its KV-transfer samples are absent or nil when
-/// the engine runs no KV connector. The samples and the two cache records' hits ride boxed beside
-/// the load, on the steps that carry any. Every message carries this struct, so each cache record
-/// adds one word to it: the local hits, and the connector's boxed.
+/// the engine runs no KV connector. Every message moves it, so the cache hits add a word each.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct WireSchedulerStats {
     num_running_reqs: u64,
@@ -355,13 +353,10 @@ struct WireSchedulerStats {
     connector_hits: Option<Box<CacheHits>>,
 }
 
-/// What a scheduler stats map carries beside the load, each boxed and only
-/// when it holds anything.
 type StatsBeside = (Option<Box<KvTransferStats>>, Option<Box<CacheHits>>);
 
 impl WireSchedulerStats {
-    /// The load and, when the step recorded any, the connector's samples and
-    /// the cached prompt tokens by source.
+    /// The load and, when the step recorded any, the connector's samples and cache hits.
     fn split(self) -> (SchedulerStats, StatsBeside) {
         let Self {
             num_running_reqs,
@@ -440,8 +435,7 @@ pub struct RequestBatchOutputs {
     /// The KV-transfer samples the engine's connector reported with this
     /// batch, when it runs one and recorded any.
     pub kv_transfer: Option<Box<KvTransferStats>>,
-    /// The prompt tokens this step's admissions found cached, by source,
-    /// when any were.
+    /// The step's cached prompt tokens by source, when any.
     pub cache_hits: Option<Box<CacheHits>>,
     pub timestamp: f64,
     pub finished_requests: Option<BTreeSet<String>>,
@@ -1213,8 +1207,7 @@ mod tests {
     /// The engine's scheduler stats map carries more than the load (eviction
     /// samples, speculative-decoding, graph and performance stats, and
     /// whatever a newer engine adds): the decoder reads the load fields (and
-    /// the connector's samples and the cache records' hits, below) and skips
-    /// the rest.
+    /// the connector's samples and cache hits, below) and skips the rest.
     #[test]
     fn scheduler_stats_decode_the_load_and_skip_the_rest() {
         use rmpv::Value;
