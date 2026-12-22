@@ -53,7 +53,9 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+            prefill_admission::{
+                PrefillAdmission, PrefillAdmissionAttempt, PrefillAdmissionRejection,
+            },
             retry::is_retryable_response,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -3815,6 +3817,12 @@ pub(crate) fn overload_fallbacks(rendered: &str) -> u64 {
     count.map_or(0, |value| value.parse().expect("a counter"))
 }
 
+fn liveness_fallbacks(rendered: &str) -> u64 {
+    let series = r#"smg_worker_liveness_fallback_total{stage="selection"} "#;
+    let count = rendered.lines().find_map(|line| line.strip_prefix(series));
+    count.map_or(0, |value| value.parse().expect("a counter"))
+}
+
 #[test]
 fn a_keyed_request_takes_a_worker_only_over_the_thresholds() {
     let headers = keyed_headers();
@@ -7194,7 +7202,7 @@ async fn a_traced_pair_of_the_engine_records_both_picks_each_under_its_sides_pol
     }
 }
 
-fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
+pub(crate) fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
     let mut counted = BTreeMap::new();
     for line in rendered.lines() {
         let Some(sample) = line.strip_prefix("smg_worker_selection_total{") else {

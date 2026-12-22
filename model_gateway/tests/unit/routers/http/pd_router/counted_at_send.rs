@@ -14,7 +14,10 @@ use super::{
     },
     *,
 };
-use crate::{routers::common::placement::tests::engine_on, tenant::TenantKey};
+use crate::{
+    routers::common::placement::tests::{engine_on, overload_fallbacks, selections_by_side},
+    tenant::TenantKey,
+};
 
 #[tokio::test]
 async fn a_pair_counts_once_at_its_first_legs_send() {
@@ -95,38 +98,6 @@ fn counted(router: &PDRouter) -> u64 {
     count.map_or(0, |count| count.parse().expect("a count"))
 }
 
-fn selection_counts(rendered: &str) -> std::collections::BTreeMap<(String, String), u64> {
-    let mut counts = std::collections::BTreeMap::new();
-    for line in rendered.lines() {
-        let Some(rest) = line.strip_prefix("smg_worker_selection_total{") else {
-            continue;
-        };
-        let (labels, value) = rest.rsplit_once("} ").expect("metric value");
-        let label = |key: &str| {
-            labels
-                .split(',')
-                .find_map(|pair| {
-                    let (k, v) = pair.split_once('=')?;
-                    (k == key).then(|| v.trim_matches('"').to_owned())
-                })
-                .expect("expected label")
-        };
-        let entry = (label("worker_type"), label("policy"));
-        *counts.entry(entry).or_insert(0) += value.parse::<u64>().expect("counter value");
-    }
-    counts
-}
-
-fn overload_fallback_count(rendered: &str) -> u64 {
-    rendered
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix(r#"smg_worker_overload_fallback_total{stage="selection"} "#)
-        })
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
-}
-
 #[test]
 fn classic_http_pd_router_counts_decode_selections_under_overload() {
     use std::collections::BTreeMap;
@@ -179,14 +150,14 @@ fn classic_http_pd_router_counts_decode_selections_under_overload() {
             }
             let after_healthy = handle.render();
             assert_eq!(
-                selection_counts(&after_healthy),
+                selections_by_side(&after_healthy),
                 BTreeMap::from([
                     (("prefill".to_owned(), "cache_aware".to_owned()), 2),
                     (("decode".to_owned(), "least_load".to_owned()), 2),
                 ]),
                 "healthy requests:\n{after_healthy}"
             );
-            assert_eq!(overload_fallback_count(&after_healthy), 0);
+            assert_eq!(overload_fallbacks(&after_healthy), 0);
 
             router.worker_registry.set_worker_overloaded(&decode, true);
             for _ in 0..3 {
@@ -197,14 +168,14 @@ fn classic_http_pd_router_counts_decode_selections_under_overload() {
             }
             let after_decode_overload = handle.render();
             assert_eq!(
-                selection_counts(&after_decode_overload),
+                selections_by_side(&after_decode_overload),
                 BTreeMap::from([
                     (("prefill".to_owned(), "cache_aware".to_owned()), 5),
                     (("decode".to_owned(), "least_load".to_owned()), 5),
                 ]),
                 "decode overload lift:\n{after_decode_overload}"
             );
-            assert_eq!(overload_fallback_count(&after_decode_overload), 3);
+            assert_eq!(overload_fallbacks(&after_decode_overload), 3);
 
             router.worker_registry.set_worker_overloaded(&prefill, true);
             for _ in 0..2 {
@@ -215,14 +186,14 @@ fn classic_http_pd_router_counts_decode_selections_under_overload() {
             }
             let after_both_overload = handle.render();
             assert_eq!(
-                selection_counts(&after_both_overload),
+                selections_by_side(&after_both_overload),
                 BTreeMap::from([
                     (("prefill".to_owned(), "cache_aware".to_owned()), 7),
                     (("decode".to_owned(), "least_load".to_owned()), 7),
                 ]),
                 "prefill + decode overload lift:\n{after_both_overload}"
             );
-            assert_eq!(overload_fallback_count(&after_both_overload), 5);
+            assert_eq!(overload_fallbacks(&after_both_overload), 5);
         });
     });
 }

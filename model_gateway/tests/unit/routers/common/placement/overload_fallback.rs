@@ -2264,15 +2264,6 @@ fn classic_genuine_policy_declines_remain_declined_without_retry() {
     }
 }
 
-fn liveness_fallbacks(rendered: &str) -> u64 {
-    let series = r#"smg_worker_liveness_fallback_total{stage="selection"} "#;
-    rendered
-        .lines()
-        .find_map(|line| line.strip_prefix(series))
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
-}
-
 #[test]
 fn classic_pd_records_prefill_and_decode_selections_across_veto_fallbacks() {
     struct PairCase {
@@ -2444,7 +2435,7 @@ fn classic_pd_records_no_selection_when_overload_shed_or_prefill_capacity_refuse
         .expect("a runtime");
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
-    let admitted = metrics::with_local_recorder(&recorder, || {
+    let admit = || {
         let pairs = pairs_of(&registry, &policies);
         let asked = admission.admit(
             None,
@@ -2460,13 +2451,33 @@ fn classic_pd_records_no_selection_when_overload_shed_or_prefill_capacity_refuse
                 None,
             ) {
                 Ok(pair) => limit.select(Arc::clone(pair.prefill.worker()), ()),
+                Err(failure) if matches!(failure.verdict, PlacementFailure::PrefillAtCapacity) => {
+                    PrefillAdmissionAttempt::AtCapacity
+                }
                 Err(_) => PrefillAdmissionAttempt::Unavailable,
             },
         );
-        runtime.block_on(asked).is_ok()
-    });
-    assert!(!admitted, "full prefill must be refused by admission");
+        runtime.block_on(asked)
+    };
+    assert_eq!(
+        metrics::with_local_recorder(&recorder, admit).err(),
+        Some(PrefillAdmissionRejection::QueueFull),
+        "full prefill must be refused with QueueFull"
+    );
     assert_eq!(selections_by_side(&handle.render()), BTreeMap::new());
+
+    prefill.decrement_load();
+    assert!(
+        metrics::with_local_recorder(&recorder, admit).is_ok(),
+        "freeing the prefill slot must admit the pair"
+    );
+    assert_eq!(
+        selections_by_side(&handle.render()),
+        BTreeMap::from([
+            (("prefill".to_owned(), "round_robin".to_owned()), 1),
+            (("decode".to_owned(), "round_robin".to_owned()), 1),
+        ])
+    );
 }
 
 #[test]
