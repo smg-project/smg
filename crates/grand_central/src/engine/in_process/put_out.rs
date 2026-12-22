@@ -914,7 +914,11 @@ impl LoadReleased for InProcess {
         if let Some(admitted) = rooms.spec.engine().admitted() {
             let mut reopened = admitted.restated_of(went, &self.clock, now);
             if admitted.reads_in_flight() {
-                admitted.rejudge_in_flight((went.id, went.dp_rank), Some(counter), skip);
+                admitted.rejudge_in_flight_after_restate(
+                    (went.id, went.dp_rank),
+                    Some(counter),
+                    skip,
+                );
                 reopened |= admitted.takes_owed();
             }
             if reopened {

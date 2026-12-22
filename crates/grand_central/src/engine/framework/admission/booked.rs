@@ -101,19 +101,11 @@ impl LoadLimits {
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
-        let was = if any {
-            self.latch.fetch_or(WAITS, SeqCst)
+        if any {
+            self.latch.fetch_or(WAITS, SeqCst);
         } else {
-            self.latch.fetch_and(!WAITS, SeqCst)
-        };
-        if !any {
+            self.latch.fetch_and(!WAITS, SeqCst);
             self.released.store(false, SeqCst);
-        }
-        if self.takes_ends
-            && ((was & WAITS != 0) != any)
-            && self.pools.iter().any(|p| p.sizing.is_some())
-        {
-            self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
 
@@ -418,10 +410,10 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
+        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
         let mut whole = f64::INFINITY;
         let mut best = None;
-        for member in members.values().filter_map(Weak::upgrade) {
+        for member in members.iter() {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
@@ -432,7 +424,7 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let ((used, _), added) = rule.live(&member, turn, held, stated);
+            let ((used, _), added) = rule.live(member, turn, held, stated);
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
@@ -484,9 +476,10 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        let members = sizing.lock();
-        let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, asked, rejudge))
+        sizing
+            .members()
+            .iter()
+            .any(|member| self.takes(member, pool, asked, rejudge))
     }
 }
 
@@ -1512,6 +1505,26 @@ impl Admitted {
         counter: Option<&super::LoadCounter>,
         skip: Option<&super::AheadState>,
     ) {
+        self.rejudge_in_flight_with(worker, counter, skip, false);
+    }
+
+    /// [`Self::rejudge_in_flight`] right after a restate: refreshes each touched sizing slot.
+    pub(crate) fn rejudge_in_flight_after_restate(
+        &self,
+        worker: (WorkerId, u16),
+        counter: Option<&super::LoadCounter>,
+        skip: Option<&super::AheadState>,
+    ) {
+        self.rejudge_in_flight_with(worker, counter, skip, true);
+    }
+
+    fn rejudge_in_flight_with(
+        &self,
+        worker: (WorkerId, u16),
+        counter: Option<&super::LoadCounter>,
+        skip: Option<&super::AheadState>,
+        refresh_sizing: bool,
+    ) {
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
                 if skip.is_some_and(|skip| skip.is_member(since)) {
@@ -1522,6 +1535,9 @@ impl Admitted {
                         .is_none_or(|c| c.matches_member(live, since.load.live_runtime.as_ref()))
                     {
                         since.rejudged();
+                        if refresh_sizing {
+                            since.refresh_sizing();
+                        }
                     }
                 }
             }

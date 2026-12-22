@@ -46,6 +46,8 @@ use crate::{
     tracking::{Placed, Placement, RequestEnd},
 };
 
+mod sizing;
+
 pub(super) struct RecordingWake(pub(super) AtomicBool);
 
 impl Wake for RecordingWake {
