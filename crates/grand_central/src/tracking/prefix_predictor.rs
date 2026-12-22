@@ -142,6 +142,7 @@ pub(crate) struct SweepSim {
     push_waiting: Vec<u32>,
     push_oldest: Vec<u32>,
     cleared: FxHashSet<u32>,
+    partially_cleared: FxHashMap<u32, usize>,
     dropped: FxHashSet<u32>,
     unlinked: FxHashSet<u32>,
     dec_after: FxHashMap<u32, u32>,
@@ -533,6 +534,7 @@ impl PrefixPredictor {
             push_waiting: Vec::new(),
             push_oldest: Vec::new(),
             cleared: FxHashSet::default(),
+            partially_cleared: FxHashMap::default(),
             dropped: FxHashSet::default(),
             unlinked: FxHashSet::default(),
             dec_after: FxHashMap::default(),
@@ -667,7 +669,8 @@ impl PrefixPredictor {
             }
             sim.dropped.insert(at);
             if !b.unheld() && !sim.cleared.contains(&at) {
-                freed += self.holders(b).len();
+                let credited = sim.partially_cleared.remove(&at).unwrap_or(0);
+                freed += self.holders(b).len().saturating_sub(credited);
             }
             self.sim_drop_parent(sim, at, keep, &touched[touched_idx..]);
         }
@@ -765,6 +768,8 @@ impl PrefixPredictor {
                     sim.dropped.insert(at);
                     self.sim_drop_parent(sim, at, NONE, &[]);
                 }
+            } else if dead > 0 {
+                sim.partially_cleared.insert(at, dead);
             }
         }
         let done = (self.to_visit == 0 || sim.offset >= total)

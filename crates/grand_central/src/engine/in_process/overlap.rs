@@ -3121,7 +3121,7 @@ impl CappedCursor {
                 if pos >= pred_held {
                     self.segs[idx].new_holders |= bit;
                 }
-                if stop == placed && self.segs[idx].children == 0 {
+                if stop == placed {
                     self.next_lru += 1;
                     self.segs[idx].lru = self.next_lru;
                 }
@@ -3138,21 +3138,35 @@ impl CappedCursor {
                 let new_holders = if pos >= pred_held { bit } else { 0 };
                 let in_pred = stop <= pred_have;
                 if let Some(p) = parent {
-                    let ps = &mut self.segs[usize::from(p)];
+                    let idx = usize::from(p);
+                    let ps = &self.segs[idx];
                     if ps.children == 0
                         && ps.src == src as u8
                         && ps.hi == pos
                         && ps.in_pred == in_pred
                         && ps.new_holders == new_holders
                     {
-                        ps.hi = stop;
-                        if stop == placed {
+                        let lru = if stop == placed {
                             self.next_lru += 1;
-                            ps.lru = self.next_lru;
-                        }
+                            self.next_lru
+                        } else {
+                            0
+                        };
+                        self.segs[idx].hi = stop;
+                        self.segs[idx].lru = lru;
                         pos = stop;
                         continue;
                     }
+                }
+                if let Some(p) = parent {
+                    let idx = usize::from(p);
+                    if self.segs[idx].children == 0 {
+                        self.segs[idx].lru = 0;
+                    } else if !self.segs[idx].in_pred {
+                        self.next_lru += 1;
+                        self.segs[idx].lru = self.next_lru;
+                    }
+                    self.segs[idx].children += 1;
                 }
                 let lru = if stop == placed {
                     self.next_lru += 1;
@@ -3172,10 +3186,6 @@ impl CappedCursor {
                     new_holders,
                     lru,
                 });
-                if let Some(p) = parent {
-                    self.segs[usize::from(p)].children += 1;
-                    self.segs[usize::from(p)].lru = 0;
-                }
                 pos = stop;
                 parent = Some(new_idx);
             }
@@ -3234,10 +3244,9 @@ impl CappedCursor {
                 if let Some(p) = self.segs[idx].parent {
                     let ps = &mut self.segs[usize::from(p)];
                     ps.children = ps.children.saturating_sub(1);
-                    if ps.children == 0 {
-                        ps.lru = 0;
-                    }
                 }
+            } else {
+                self.segs[idx].lru = 0;
             }
         }
     }
@@ -3584,6 +3593,9 @@ impl CappedCursor {
             }
             done = end;
             end = (done + PrefixRecord::SLICE).min(p.keys.len());
+        }
+        if placed == prior_held && placed > eff_held {
+            self.insert_trie(j, target_bit, placed, (eff_have, eff_held), writes);
         }
         self.base_depth[j] = prior_held;
         self.placed_depth[j] = placed;

@@ -2180,3 +2180,101 @@ fn under_an_accounting_time_wide_group_pending_sweep_stays_within_walk_cap() {
             .expect("the writer");
     });
 }
+
+#[test]
+fn under_an_accounting_time_shorter_queued_repeat_preserves_trie_lru_stamp() {
+    for third_worker in [0u32, 3u32] {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let bed = accounting_bed(Some(200));
+                    let k2 = prompt(1_000, 2);
+                    let k3 = prompt(1_000, 3);
+                    let k4 = prompt(1_000, 4);
+                    let k40 = prompt(1_000, 40);
+                    let x40 = prompt(5_000, 40);
+                    let u = prompt(9_000, if third_worker == 0 { 38 } else { 36 });
+                    let expected_k3 = if third_worker == 0 {
+                        vec![(0, 0, 3)]
+                    } else {
+                        vec![(0, 0, 3), (3, 0, 3)]
+                    };
+                    assert!(bed.holders(&k2, NOW).is_empty());
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("the model's record"))
+                    };
+                    record.bound_to(80);
+                    bed.affinity.while_held(|| {
+                        bed.decide(&request(&k40, 7, NOW), Some(0));
+                        bed.decide(&request(&x40, 7, NOW + 10 * MS), Some(1));
+                        bed.decide(&request(&k4, 7, NOW + 20 * MS), Some(third_worker));
+                        bed.decide(&request(&u, 7, NOW + 30 * MS), Some(2));
+                        bed.decide(&request(&k3, 7, NOW + 150 * MS), Some(0));
+                        assert!(
+                            bed.holders(&k2, NOW + 250 * MS).is_empty(),
+                            "third_worker={third_worker}: k0..k3 survive eviction so k2 keeps its expired stamp"
+                        );
+                        assert_eq!(bed.holders(&k3, NOW + 350 * MS), expected_k3);
+                        assert!(bed.holders(&k3, NOW + 351 * MS).is_empty());
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    assert!(
+                        bed.holders(&k2, NOW + 250 * MS).is_empty(),
+                        "third_worker={third_worker}: post-flush k2 must also be expired"
+                    );
+                    assert_eq!(bed.holders(&k3, NOW + 350 * MS), expected_k3);
+                    assert!(bed.holders(&k3, NOW + 351 * MS).is_empty());
+                    assert_eq!(bed.affinity.left_out(), 0);
+                })
+                .join()
+                .expect("the writer");
+        });
+    }
+}
+
+#[test]
+fn under_an_accounting_time_capped_eviction_does_not_double_credit_partially_swept_block() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let b1 = prompt(1_000, 1);
+                let b2 = prompt(2_000, 1);
+                let pad63 = prompt(3_000, 63);
+                let pad64 = prompt(3_000, 64);
+                let pad66 = prompt(3_000, 66);
+                let a39 = prompt(4_000, 39);
+                let a40 = prompt(4_000, 40);
+                let a41 = prompt(4_000, 41);
+                let u3 = prompt(9_000, 3);
+                bed.decide(&request(&b1, 7, NOW), Some(1));
+                bed.decide(&request(&b1, 7, NOW), Some(3));
+                bed.decide(&request(&pad63, 7, NOW), Some(2));
+                bed.decide(&request(&b2, 7, NOW), Some(3));
+                bed.decide(&request(&pad64, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(108);
+                bed.affinity.forget_prefixes(&[bed.ids[3]]);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&a41, 7, NOW + 10 * MS), Some(0));
+                    bed.decide(&request(&u3, 7, NOW + 20 * MS), Some(1));
+                    bed.decide(&request(&pad66, 7, NOW + 30 * MS), Some(2));
+                    bed.decide(&request(&a40, 7, NOW + 150 * MS), Some(0));
+                    assert_eq!(bed.holders(&a39, NOW + 250 * MS), [(0, 0, 39)]);
+                    assert_eq!(bed.holders(&a39, NOW + 350 * MS), [(0, 0, 39)]);
+                    assert!(bed.holders(&a39, NOW + 351 * MS).is_empty());
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                assert_eq!(bed.holders(&a39, NOW + 250 * MS), [(0, 0, 39)]);
+                assert_eq!(bed.holders(&a39, NOW + 350 * MS), [(0, 0, 39)]);
+                assert!(bed.holders(&a39, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}

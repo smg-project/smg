@@ -1584,3 +1584,21 @@ fn sweep_scan_and_replay_window_charge_wide_group_holders_before_scanning() {
     assert_eq!((calls, built), (1, 0));
     assert!(work <= cap);
 }
+
+#[test]
+fn record_eviction_victims_subtracts_partially_swept_dead_holders() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut pred = PrefixPredictor::new(10);
+    let b1 = keys(SEED, &[1]);
+    let b2 = keys(SEED + 1, &[1]);
+    pred.record(&b1, worker(1), 1);
+    pred.record(&b1, worker(2), 1);
+    pred.record(&b2, worker(2), 1);
+    pred.forget(worker(2));
+
+    let mut sim = pred.sweep_sim();
+    let mut budget = cap;
+    assert_eq!(pred.sweep_step(&mut sim, 1, &mut budget), (1, 1, false));
+    assert!(pred.record_eviction_victims(&mut sim, (None, None), &[], (2, 8), &mut budget));
+    assert_eq!(pred.sweep_step(&mut sim, 64, &mut budget), (0, 1, true));
+}
