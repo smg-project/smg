@@ -31,15 +31,16 @@ use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
     expiring_queued_rule, load_limit, load_panics::on_worker_load, look, measure::sizing,
-    queued_and_sent, worker_id, Admitted, DecisionClock, IncrementalSink, LoadLimitRule,
+    queued_and_sent, worker_id, Admitted, DecisionClock, Hold, IncrementalSink, LoadLimitRule,
     LoadLimits, OwnLimit, Part, QueuedSample, Role, Target, WorkerId, WorkerVerdict, COUNT_ONLY,
-    FIRST, MAX_AGE, MODEL, QUEUED,
+    DECODES, FIRST, MAX_AGE, MODEL, QUEUED,
 };
 use crate::{
     engine::{
         decision::Pair,
-        framework::admission::{DeferredDrops, NOT_READY},
+        framework::admission::{booked::Measure, DeferredDrops, RequestTerms, NOT_READY},
     },
+    load::signals::SignalColumn,
     stages::cost_terms::{CostTerm, LoadField},
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -404,8 +405,12 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             admitted.uses(|u| counted.push((u.used, u.workers)));
             assert_eq!(
                 counted,
-                [(10.0, 1)],
-                "bit={panic_bit} panicker={panicker}: other worker's expired report must uncount in restate_expired"
+                [(0.0, 0)],
+                "bit={panic_bit} panicker={panicker}: both expired reports must uncount in restate_expired"
+            );
+            assert!(
+                !load_limits.open(),
+                "bit={panic_bit} panicker={panicker}: expired overloaded panicker must stay closed"
             );
             assert_restating_even(&admitted, &load_limits, 0, &ids);
 
@@ -2708,4 +2713,487 @@ fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
             "{panic_url}: outermost LoadDefer exit must drop payload and re-enter outer once"
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn open_expired_worker_panic_closes_free_capacity_for_pair_book_and_recovers_after_heal() {
+    for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+        let prefill = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&masks[0]));
+        let decode = panicking_reads(ready_worker(&url_of(1), MODEL), Arc::clone(&masks[1]));
+        assert!(registry.register(Arc::clone(&prefill)).is_some());
+        assert!(registry.register(Arc::clone(&decode)).is_some());
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&prefill, 0, &QueuedSample(0), t0);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(10), t0);
+        monitor.flush_pushed_for_test();
+        let initial = monitor.load_snapshot();
+
+        let mut admitted = Admitted::new(1);
+        let rule_p = LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            ..expiring_queued_and_sent(&mut admitted, 5.0)
+        };
+        let rule_d = LoadLimitRule {
+            role: "decode",
+            index: 0,
+            pool: 1,
+            ..queued_and_sent(5.0)
+        };
+        admitted.admit(
+            "pair",
+            (i32::MIN, -1),
+            vec![rule_p, rule_d],
+            Hold {
+                enforce: true,
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let limits = admitted.load_limits(0, MODEL).expect("pair");
+        let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+        let d_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+        let p_ids = [worker_id(&*prefill)];
+        let d_ids = [worker_id(&*decode)];
+        admitted.staffed(
+            &limits,
+            0,
+            (&p_list, &p_ids, None),
+            Some(&initial),
+            &clock,
+            t0,
+        );
+        admitted.staffed(
+            &limits,
+            1,
+            (&d_list, &d_ids, None),
+            Some(&initial),
+            &clock,
+            t0,
+        );
+        assert_eq!(admitted.reported(&initial, &clock, t0), 0);
+        assert!(!limits.open(), "decode starts overloaded");
+        assert!(!limits.book(Part::default(), FIRST | DECODES));
+
+        let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(0), t_exp);
+        monitor.flush_pushed_for_test();
+        let post_exp = monitor.load_snapshot();
+        if panic_bit == PANIC_STATUS {
+            prefill.set_status(WorkerStatus::NotReady);
+        }
+        masks[0].store(panic_bit, SeqCst);
+        assert_eq!(admitted.reported(&post_exp, &clock, t_exp), 1);
+
+        assert!(
+            !limits.open(),
+            "bit={panic_bit}: expired panicking prefill must close pair latch"
+        );
+        assert!(
+            !limits.book(Part::default(), FIRST | DECODES),
+            "bit={panic_bit}: pair book must refuse expired panicking prefill capacity"
+        );
+        let verdicts = admitted.verdicts(&limits, Some(-100));
+        assert_eq!(
+            verdicts.overloaded(Role::Prefill, (p_ids[0], 0)),
+            Some(true)
+        );
+        assert_eq!(
+            verdicts.overloaded(Role::Decode, (d_ids[0], 0)),
+            Some(false)
+        );
+        let mut uses = Vec::new();
+        admitted.uses(|u| uses.push((u.used, u.workers)));
+        assert_eq!(uses, [(0.0, 0), (0.0, 1)]);
+        assert_eq!(
+            admitted.refresh(&clock, t_exp + Duration::from_secs(1)),
+            (false, 0)
+        );
+        assert_restating_even(&admitted, &limits, 0, &p_ids);
+        assert_restating_even(&admitted, &limits, 1, &d_ids);
+
+        // Fresh report arriving while still panicking stays unbookable until upkeep heals it.
+        let t_fresh = t_exp + Duration::from_secs(2);
+        let fresh = queued_snapshot(&[(0, 0), (1, 0)], t_fresh);
+        assert_eq!(admitted.reported(&fresh, &clock, t_fresh), 1);
+        assert!(!limits.book(Part::default(), FIRST | DECODES));
+
+        masks[0].store(0, SeqCst);
+        prefill.set_status(WorkerStatus::Ready);
+        assert_eq!(
+            admitted.swept(&clock, t_fresh + Duration::from_secs(1)).1,
+            0
+        );
+        assert!(
+            limits.open(),
+            "bit={panic_bit}: healed prefill must reopen pair"
+        );
+        assert!(limits.book(Part::default(), FIRST | DECODES));
+        limits.unbook(FIRST | DECODES);
+        let mut healed_uses = Vec::new();
+        admitted.uses(|u| healed_uses.push((u.used, u.workers)));
+        assert_eq!(healed_uses, [(0.0, 1), (0.0, 1)]);
+
+        // Re-armed expiry closes prefill again once the healed report ages out.
+        assert_eq!(
+            admitted.refresh(&clock, t_fresh + MAX_AGE + Duration::from_secs(1)),
+            (false, 0)
+        );
+        assert!(!limits.open());
+        assert!(!limits.book(Part::default(), FIRST | DECODES));
+    }
+}
+
+#[test]
+fn expired_signal_panic_with_mixed_rules_and_staggered_ages_preserves_unexpired_rules() {
+    let fast = SignalColumn::new("fast", "tokens", 0, Some(2_000));
+    let slow = SignalColumn::new("slow", "tokens", 1, Some(60_000));
+    let cols = [fast.clone(), slow.clone()];
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(&cols);
+
+    let rule_fast = LoadLimitRule {
+        signals: Box::from([(fast.clone(), 1.0)]),
+        ..queued_and_sent(50.0)
+    };
+    let rule_slow = LoadLimitRule {
+        index: 1,
+        signals: Box::from([(slow, 1.0)]),
+        ..queued_and_sent(50.0)
+    };
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_non_aged = LoadLimitRule {
+        index: 2,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally))
+    };
+    let rule_cap_fast = LoadLimitRule {
+        index: 3,
+        capacity: Some(OwnLimit::Signal(fast)),
+        rest: 100,
+        ..load_limit(&[(QUEUED, 1.0)], 1.0, None)
+    };
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![rule_fast, rule_slow, rule_non_aged, rule_cap_fast],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "plain",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [1],
+    );
+    let mixed = admitted.load_limits(0, MODEL).expect("mixed");
+    let plain = admitted.load_limits(1, MODEL).expect("plain");
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+    report.sampled_at = Some(t0);
+    report.loads[0].values = vec![
+        NamedValue {
+            name: "fast".into(),
+            unit: "tokens".into(),
+            value: 10.0,
+            age_ms: None,
+        },
+        NamedValue {
+            name: "slow".into(),
+            unit: "tokens".into(),
+            value: 2.0,
+            age_ms: None,
+        },
+    ];
+    let snap = LoadSnapshot::from_loads_for_test(vec![(url_of(0), report)]);
+    admitted.staffed(&mixed, 0, (&list, &ids, None), Some(&snap), &clock, t0);
+    admitted.staffed(&plain, 0, (&list, &ids, None), Some(&snap), &clock, t0);
+    assert!(mixed.open());
+    assert!(plain.open());
+
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.used, u.workers)));
+        out
+    };
+    assert_eq!(
+        uses_of(&admitted),
+        [(11.0, 1), (3.0, 1), (0.0, 1), (1.0, 1), (1.0, 1)]
+    );
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(3)),
+        (false, 1)
+    );
+    assert!(!mixed.open());
+    assert!(!mixed.book(Part::default(), FIRST));
+    assert!(plain.open(), "non-aged admission stays open");
+    assert_eq!(
+        uses_of(&admitted),
+        [(0.0, 0), (3.0, 1), (0.0, 1), (0.0, 0), (1.0, 1)],
+        "only fast aged rules expire at 3s while slow and non-aged rules stay counted"
+    );
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(30)),
+        (false, 0)
+    );
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(61)),
+        (false, 1)
+    );
+    assert_eq!(
+        uses_of(&admitted),
+        [(0.0, 0), (0.0, 0), (0.0, 1), (0.0, 0), (1.0, 1)],
+        "slow aged rule expires on time at 61s while non-aged rules stay counted"
+    );
+    assert!(plain.open());
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(62)),
+        (false, 0)
+    );
+
+    // Unapplied newer report arriving at/after expiry must not preserve expired open capacity.
+    let mut unapplied = Admitted::new(1);
+    let exp_rule = expiring_queued_and_sent(&mut unapplied, 5.0);
+    unapplied.admit("unapplied", (i32::MIN, -1), vec![exp_rule], COUNT_ONLY, [0]);
+    let lim2 = unapplied.load_limits(0, MODEL).expect("unapplied");
+    let mask2 = Arc::new(AtomicU8::new(0));
+    let w2 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask2));
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
+    let ids2 = [worker_id(&*w2)];
+    let open0 = queued_snapshot(&[(0, 0)], t0);
+    unapplied.staffed(&lim2, 0, (&list2, &ids2, None), Some(&open0), &clock, t0);
+    assert!(lim2.open());
+
+    let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
+    let over_fresh = queued_snapshot(&[(0, 10)], t_exp);
+    mask2.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(unapplied.reported(&over_fresh, &clock, t_exp), 1);
+    assert!(!lim2.open());
+    assert!(!lim2.book(Part::default(), FIRST));
+    assert_eq!(uses_of(&unapplied), [(0.0, 0)]);
+
+    mask2.store(0, SeqCst);
+    assert_eq!(unapplied.swept(&clock, t_exp + Duration::from_secs(1)).1, 0);
+    assert!(!lim2.open());
+    assert_eq!(uses_of(&unapplied), [(10.0, 1)]);
+}
+
+#[test]
+fn expired_signal_panic_in_metadata_restated_of_and_sized_queue_closes_capacity() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    // Case A: metadata() panic in running_window while worker stays Ready.
+    let mask_a = Arc::new(AtomicU8::new(0));
+    let wa = panicking_worker(0, Some(4), Arc::clone(&mask_a));
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa)]);
+    let ids_a = [worker_id(&*wa)];
+    let mut adm_a = Admitted::new(2);
+    let tally_a = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let win_rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(
+            &[(RUNNING, 1.0), (CostTerm::SentRequests, 1.0)],
+            1.0,
+            Some(&tally_a),
+        )
+    };
+    let exp_rule = expiring_queued_and_sent(&mut adm_a, 5.0);
+    adm_a.admit("win", (i32::MIN, -1), vec![win_rule], COUNT_ONLY, [0]);
+    adm_a.admit("exp", (i32::MIN, -1), vec![exp_rule], COUNT_ONLY, [1]);
+    let lim_win = adm_a.load_limits(0, MODEL).expect("win");
+    let lim_exp = adm_a.load_limits(1, MODEL).expect("exp");
+    let mut rep_a = one_rank_load_reqs_only(0, 0.0, 0.0);
+    rep_a.sampled_at = Some(t0);
+    rep_a.loads[0].num_running_reqs = 1;
+    rep_a.loads[0].max_running_requests = 0;
+    rep_a.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let snap_a = LoadSnapshot::from_loads_for_test(vec![(url_of(0), rep_a)]);
+    adm_a.staffed(
+        &lim_win,
+        0,
+        (&list_a, &ids_a, None),
+        Some(&snap_a),
+        &clock,
+        t0,
+    );
+    adm_a.staffed(
+        &lim_exp,
+        0,
+        (&list_a, &ids_a, None),
+        Some(&snap_a),
+        &clock,
+        t0,
+    );
+    assert!(lim_win.open());
+    assert!(lim_exp.open());
+
+    let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
+    mask_a.store(PANIC_METADATA, SeqCst);
+    assert_eq!(adm_a.refresh(&clock, t_exp), (false, 1));
+    assert!(!lim_exp.open());
+    assert!(!lim_exp.book(Part::default(), FIRST));
+    assert_eq!(
+        adm_a
+            .verdicts(&lim_exp, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true)
+    );
+    assert_eq!(
+        adm_a.refresh(&clock, t_exp + Duration::from_secs(1)),
+        (false, 0)
+    );
+    assert_restating_even(&adm_a, &lim_exp, 0, &ids_a);
+
+    // Case B: restated_of on a pair when prefill's expired aged signal panics while decode reopens.
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let prefill = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask_b));
+    let decode = ready_worker(&url_of(1), MODEL);
+    let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+    let d_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    let p_ids = [worker_id(&*prefill)];
+    let d_ids = [worker_id(&*decode)];
+    let mut adm_b = Admitted::new(1);
+    let rule_p = LoadLimitRule {
+        role: "prefill",
+        pool: 0,
+        ..expiring_queued_and_sent(&mut adm_b, 5.0)
+    };
+    let rule_d = LoadLimitRule {
+        role: "decode",
+        pool: 1,
+        ..queued_and_sent(5.0)
+    };
+    adm_b.admit(
+        "pair",
+        (i32::MIN, -1),
+        vec![rule_p, rule_d],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim_b = adm_b.load_limits(0, MODEL).expect("pair");
+    let snap_b = queued_snapshot(&[(0, 0), (1, 0)], t0);
+    adm_b.staffed(
+        &lim_b,
+        0,
+        (&p_list, &p_ids, None),
+        Some(&snap_b),
+        &clock,
+        t0,
+    );
+    adm_b.staffed(
+        &lim_b,
+        1,
+        (&d_list, &d_ids, None),
+        Some(&snap_b),
+        &clock,
+        t0,
+    );
+    decode.set_status(WorkerStatus::NotReady);
+    adm_b.swept(&clock, t0 + Duration::from_secs(1));
+    assert!(!lim_b.open());
+
+    decode.set_status(WorkerStatus::Ready);
+    mask_b.store(PANIC_ROUTING_STATE, SeqCst);
+    let target = Target {
+        id: p_ids[0],
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            decode_dp_rank: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert_eq!(adm_b.restated_of(&target, &clock, t_exp).1, 1);
+    assert!(!lim_b.open());
+    assert!(!lim_b.book(Part::default(), FIRST | DECODES));
+    assert_eq!(
+        adm_b.refresh(&clock, t_exp + Duration::from_secs(1)),
+        (false, 0)
+    );
+    assert_restating_even(&adm_b, &lim_b, 0, &p_ids);
+
+    // Case C: sized queue with request terms closes free, fits, measure, and request verdicts.
+    let mask_c = Arc::new(AtomicU8::new(0));
+    let wc = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask_c));
+    let list_c: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wc)]);
+    let ids_c = [worker_id(&*wc)];
+    let mut adm_c = Admitted::new(1);
+    let sized_rule = LoadLimitRule {
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..expiring_queued_and_sent(&mut adm_c, 100.0)
+    };
+    adm_c.admit(
+        "sized",
+        (i32::MIN, -1),
+        vec![sized_rule],
+        sizing(Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        }),
+        [0],
+    );
+    let lim_c = adm_c.load_limits(0, MODEL).expect("sized");
+    let snap_c = queued_snapshot(&[(0, 0)], t0);
+    adm_c.staffed(
+        &lim_c,
+        0,
+        (&list_c, &ids_c, None),
+        Some(&snap_c),
+        &clock,
+        t0,
+    );
+    let asked = Part {
+        tokens: 10,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(lim_c.open());
+    assert!(lim_c.fits(asked, FIRST));
+    assert_ne!(lim_c.measure(0), Measure::FULL);
+
+    mask_c.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(adm_c.refresh(&clock, t_exp), (false, 1));
+    assert!(!lim_c.open());
+    assert!(!lim_c.book(asked, FIRST));
+    assert!(!lim_c.fits(asked, FIRST));
+    assert_eq!(lim_c.measure(0), Measure::FULL);
+    assert_eq!(
+        adm_c
+            .verdicts(&lim_c, Some(-100))
+            .for_request(10, 0)
+            .overloaded(Role::Single, (ids_c[0], 0)),
+        Some(true)
+    );
+    assert_restating_even(&adm_c, &lim_c, 0, &ids_c);
 }

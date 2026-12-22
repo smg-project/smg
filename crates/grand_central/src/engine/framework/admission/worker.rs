@@ -125,6 +125,18 @@ impl Admitted {
 }
 
 impl Held {
+    pub(super) fn next_valid_through(&self, now: u64, columns: &[SignalColumn]) -> u64 {
+        let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
+        let ends = columns.iter().filter_map(|column| {
+            let cell = column.told(signals)?;
+            Some(
+                cell.sampled_at_micros
+                    .saturating_add(column.max_age_micros()?),
+            )
+        });
+        ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX)
+    }
+
     pub(super) fn refresh_until(
         &mut self,
         key: Key,
@@ -137,15 +149,7 @@ impl Held {
             return Some((self.valid_through, false));
         }
         let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
-        let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
-        let ends = columns.iter().filter_map(|column| {
-            let cell = column.told(signals)?;
-            Some(
-                cell.sampled_at_micros
-                    .saturating_add(column.max_age_micros()?),
-            )
-        });
-        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
+        self.valid_through = self.next_valid_through(now, columns);
         Some((self.valid_through, reopened))
     }
 }

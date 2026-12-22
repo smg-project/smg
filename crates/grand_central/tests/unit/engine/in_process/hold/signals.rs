@@ -185,3 +185,138 @@ async fn the_signals_of_a_load_limit_add_up_in_the_order_of_their_names() {
     assert_eq!(held(engine), (vec![0.0, 1.6], 0));
     task.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pair_fifo_ticket_stays_held_when_expired_prefill_panics_and_wakes_after_heal() {
+    use std::{
+        future::Future,
+        pin::{pin, Pin},
+        sync::atomic::{AtomicU8, Ordering::SeqCst},
+        task::{Context, Poll, Waker},
+    };
+
+    use smg_worker::{
+        load::state::LoadSnapshot,
+        test_support::{panicking_reads, PANIC_ROUTING_STATE},
+    };
+
+    let poll_once = |fut: Pin<&mut dyn Future<Output = Turn>>| {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.poll(&mut cx)
+    };
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 5,
+            "metrics": [
+                { "name": "load.queued" },
+                { "name": "sent.requests" },
+                { "name": "signal.held" },
+            ],
+        }],
+        "decode": [{
+            "limit": 5,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 1_000 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    document
+        .admissions
+        .get_mut("batch")
+        .expect("admission")
+        .scheduler
+        .as_mut()
+        .expect("scheduler")
+        .queues[0]
+        .timeout_ms = Some(60_000);
+    let engine = hosted(&document);
+
+    let prefill_mask = Arc::new(AtomicU8::new(0));
+    let prefill_spec = WorkerSpec {
+        worker_type: WorkerType::Prefill,
+        ..WorkerSpec::new("grpc://prefill-0:9000".to_owned())
+    };
+    let prefill_raw = <BasicWorkerBuilder>::from_spec(prefill_spec)
+        .health_config(no_health_check())
+        .build();
+    prefill_raw.set_status(WorkerStatus::Ready);
+    let prefill: Arc<dyn Worker> =
+        panicking_reads(Arc::new(prefill_raw), Arc::clone(&prefill_mask));
+    let decode = side("decode", WorkerType::Decode, 1);
+    let prefill_list = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
+    let decode_list = PublishedList::new(decode);
+    let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
+    let place = |ticket: Option<Ticket>| {
+        let lists = PairLists {
+            prefill: prefill_list.lent(),
+            decode: decode_list.lent(),
+            classes: &classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        engine.place(&request(-100, 0, ticket, WorkerLists::Pair(lists)))
+    };
+
+    let snap = |p_queued: Option<i32>, d_queued: i32, at: Instant| {
+        let mut reports = Vec::new();
+        if let Some(p_queued) = p_queued {
+            let mut p = one_rank_load_reqs_only(p_queued, 0.0, 0.0);
+            p.sampled_at = Some(at);
+            p.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: 0.0,
+                age_ms: None,
+            }];
+            reports.push(("grpc://prefill-0:9000".to_owned(), p));
+        }
+        let mut d = one_rank_load_reqs_only(d_queued, 0.0, 0.0);
+        d.sampled_at = Some(at);
+        reports.push(("grpc://decode-0:9000".to_owned(), d));
+        LoadSnapshot::from_loads_for_test(reports)
+    };
+
+    let t0 = Instant::now();
+    engine.reported(&snap(Some(0), 10, t0), t0);
+    let Err(Unplaced::Held(ticket)) = place(None).map(|_| ()) else {
+        panic!("overloaded decode must hold pair ticket");
+    };
+    let mut wait = pin!(engine.turn(ticket));
+    assert_eq!(poll_once(wait.as_mut()), Poll::Pending);
+
+    let t_exp = t0 + Duration::from_secs(2);
+    let before = engine.upkeep_faults();
+    prefill_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    engine.reported(&snap(None, 0, t_exp), t_exp);
+    assert_eq!(engine.upkeep_faults(), before + 1);
+    assert_eq!(
+        poll_once(wait.as_mut()),
+        Poll::Pending,
+        "decode recovery must not wake FIFO pair ticket against expired panicking prefill"
+    );
+
+    engine.upkeep(t_exp + Duration::from_secs(1));
+    assert_eq!(
+        poll_once(wait.as_mut()),
+        Poll::Pending,
+        "upkeep sweep must keep FIFO pair ticket held while prefill panics"
+    );
+
+    let t_heal = t_exp + Duration::from_secs(2);
+    prefill_mask.store(0, SeqCst);
+    engine.reported(&snap(Some(0), 0, t_heal), t_heal);
+    assert_eq!(
+        poll_once(wait.as_mut()),
+        Poll::Ready(Turn::Now),
+        "healed prefill with fresh signal must wake waiting FIFO pair ticket"
+    );
+    drop(place(Some(ticket)).expect("turned pair places after heal"));
+}

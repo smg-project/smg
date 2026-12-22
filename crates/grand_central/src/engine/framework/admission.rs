@@ -365,6 +365,29 @@ impl LoadLimitRule {
         self.loads || !self.signals.is_empty() || by_signal
     }
 
+    fn reads_aged_signal(&self) -> bool {
+        self.signals
+            .iter()
+            .any(|(signal, _)| signal.max_age_micros().is_some())
+            || matches!(
+                &self.capacity,
+                Some(OwnLimit::Signal(signal)) if signal.max_age_micros().is_some()
+            )
+    }
+
+    fn aged_signal_expired(&self, cells: &[SignalCell], now_micros: u64) -> bool {
+        let facts = RequestFacts {
+            now_micros,
+            ..RequestFacts::default()
+        };
+        let expired = |signal: &SignalColumn| {
+            signal.max_age_micros().is_some()
+                && signal.among(cells, signal.oldest(&facts)).is_none()
+        };
+        self.signals.iter().any(|(signal, _)| expired(signal))
+            || matches!(&self.capacity, Some(OwnLimit::Signal(signal)) if expired(signal))
+    }
+
     /// Restates and sends must use the same marks.
     fn marks(&self, entries: &BandEntries, level: usize, cap: f64) -> (f64, f64) {
         if cap.is_infinite() {
@@ -1743,9 +1766,9 @@ fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<
     )
 }
 
-fn park_due(held: &mut Held, now_micros: u64) -> u64 {
+fn park_due(held: &mut Held, now_micros: u64, columns: &[SignalColumn]) -> u64 {
     if held.valid_through == 0 || now_micros > held.valid_through {
-        held.valid_through = u64::MAX;
+        held.expire_due(now_micros, columns);
     }
     held.valid_through
 }
@@ -1784,6 +1807,8 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
+    /// Set when `cells` changed without a succeeding `restate`, so applied timestamps are unknown.
+    cells_unapplied: bool,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
     of: Vec<Member>,
@@ -1804,6 +1829,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
+            cells_unapplied: false,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -1813,6 +1839,7 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
+        self.cells_unapplied = true;
     }
 
     fn read(
@@ -1866,6 +1893,7 @@ impl Held {
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
+            self.cells_unapplied = true;
         }
         Some(true)
     }
@@ -1888,7 +1916,7 @@ impl Held {
         })();
         let Some((until, woke)) = step else {
             retry.insert(key);
-            return (park_due(self, now), false, false);
+            return (park_due(self, now, columns), false, false);
         };
         if was_pending && read_ok {
             cleared.push(key);
@@ -2135,6 +2163,7 @@ impl Held {
                 }
             }
         }
+        self.cells_unapplied = false;
         Some(reopened_for_waiters)
     }
 
@@ -2147,6 +2176,85 @@ impl Held {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
+    }
+
+    #[cold]
+    fn expire_due(&mut self, now_micros: u64, columns: &[SignalColumn]) {
+        let cells = self.cells.row(0).unwrap_or_default();
+        let unapplied = self.cells_unapplied;
+        let is_expired = |rule: &LoadLimitRule| {
+            if unapplied {
+                rule.reads_aged_signal()
+            } else {
+                rule.aged_signal_expired(cells, now_micros)
+            }
+        };
+        for member in &mut self.of {
+            let (since, pool) = (&*member.since, member.pool);
+            let load_limits = &*member.load_limits;
+            let load = &since.load;
+            let mut any_expired = false;
+            let mut uncount_bits = 0_u64;
+            for (at, (rule, _)) in load_limits.limits().enumerate() {
+                if rule.pool != pool || !is_expired(rule) {
+                    continue;
+                }
+                any_expired = true;
+                if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                    uncount_bits |= uncounted_bit(at);
+                }
+            }
+            if !any_expired {
+                continue;
+            }
+            let turn = worker::Turn::begin(&load.restating);
+            if uncount_bits != 0 {
+                let was = load.over.fetch_or(uncount_bits, SeqCst);
+                let is = was | uncount_bits;
+                if was != is {
+                    load_limits.moved(pool, was, is);
+                    if load_limits.enforced_queue_pools() & (1 << pool) != 0 {
+                        load_limits.close(pool);
+                    }
+                }
+            }
+            for ((rule, stated), part) in load_limits.readings(load).zip(&mut member.parts) {
+                if rule.pool != pool || !is_expired(rule) {
+                    continue;
+                }
+                *part = None;
+                stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+            }
+            if let Some(lock) = load.room_lock.as_deref() {
+                let _guard = lock.lock();
+                for (rule, stated) in load_limits.readings(load) {
+                    if let (true, Some(dst)) = (
+                        rule.pool == pool && is_expired(rule),
+                        stated.room.as_deref(),
+                    ) {
+                        for slot in dst {
+                            slot.store(f64::INFINITY.to_bits(), Release);
+                        }
+                    }
+                }
+            }
+            drop(turn);
+            if load.rejudge.swap(false, SeqCst) {
+                let panicked = load.load_panicked.load(SeqCst);
+                let _ = since.rejudged();
+                if !panicked && load.load_panicked.load(SeqCst) {
+                    let _ = since.rejudged();
+                }
+            }
+            if let Some(sizing) = load_limits.sizing(pool) {
+                sizing.refresh_slot(since.sizing_slot, load);
+            }
+        }
+        self.valid_through = if unapplied {
+            u64::MAX
+        } else {
+            self.next_valid_through(now_micros.max(1), columns)
+        };
     }
 
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
@@ -3553,7 +3661,10 @@ impl Admitted {
                 let Some((until, woke)) =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
-                    park_due(held, now_micros);
+                    let until = park_due(held, now_micros, &self.columns);
+                    if until != u64::MAX {
+                        expiries.insert((until, key));
+                    }
                     retry.insert(key);
                     continue;
                 };
@@ -3620,10 +3731,12 @@ impl Admitted {
         let Kept {
             known,
             workers,
+            expiries,
             retry,
             ..
         } = &mut *kept;
         let mut reopened_for_waiters = false;
+        let mut expiry_moved = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -3636,11 +3749,21 @@ impl Admitted {
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
+                            let old = held.valid_through;
+                            let until = park_due(held, now_micros, &self.columns);
+                            if until != old {
+                                update_expiry(expiries, key, old, until);
+                                expiry_moved = true;
+                            }
                             retry.insert(key);
                         }
                     }
                 }
             }
+        }
+        if expiry_moved {
+            self.valid_through
+                .store(next_live_expiry(workers, expiries), Release);
         }
         self.latched(known);
         let faults = defer.sink().faults;
