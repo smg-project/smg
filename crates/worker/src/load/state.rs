@@ -26,10 +26,12 @@ use crate::identity::basic::BasicWorker;
 use crate::{
     identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
+    runtime::DecodeMembers,
     value_bounds::MAX_RANKS,
     worker::{
         LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
     },
+    UNKNOWN_MODEL_ID,
 };
 
 /// Scored `(publication, published_at, complete_ranks)` for O(1) completion-credit checks.
@@ -111,6 +113,115 @@ enum SampleState {
     AdmissionOnly,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DecodeContribution {
+    active_tokens: u32,
+    reported_requests: u64,
+    effective_requests: u64,
+    clean: bool,
+}
+
+/// One decode worker's active KV tokens and request denominator in [`LoadSnapshot::decode_pages`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeSlot {
+    active_tokens: u32,
+    clean: bool,
+    denom: u64,
+}
+
+impl DecodeSlot {
+    /// Active KV tokens for this decode worker's slot.
+    #[inline]
+    pub const fn active_tokens(self) -> u32 {
+        self.active_tokens
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[inline]
+    pub const fn with_active_tokens(active_tokens: u32) -> Self {
+        Self {
+            active_tokens,
+            clean: false,
+            denom: 0,
+        }
+    }
+
+    const fn pack(active_tokens: u32, contrib: Option<DecodeContribution>) -> Self {
+        match contrib {
+            Some(c) => Self {
+                active_tokens,
+                clean: c.clean,
+                denom: if c.clean {
+                    c.reported_requests
+                } else {
+                    c.effective_requests
+                },
+            },
+            None => Self {
+                active_tokens,
+                clean: false,
+                denom: 0,
+            },
+        }
+    }
+
+    const fn free_next(next: u32) -> Self {
+        Self {
+            active_tokens: next,
+            clean: false,
+            denom: 0,
+        }
+    }
+}
+
+/// 64-bit tag of a worker handle's address, the identity [`LoadSnapshot::scored_for`] checks, so a
+/// same-URL replacement never matches its predecessor. A new handle cannot reuse the address of a
+/// counted tag: the entry that counts it holds a `Weak`, which keeps that allocation alive.
+#[inline]
+pub(crate) fn decode_member_tag(worker: &dyn Worker) -> u64 {
+    let mut h = (worker as *const dyn Worker as *const () as usize) as u64;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Accumulator for mean active KV tokens per decode request across a subset of snapshot slots.
+/// Uses the same clean-sample preference and fallback as [`LoadSnapshot::decode_active_kv_mean`].
+#[derive(Default, Debug, Clone, Copy)]
+pub struct DecodeActiveKvMean(DecodeModelTotals);
+
+impl DecodeActiveKvMean {
+    /// Fold one [`DecodeSlot`] read from [`LoadSnapshot::decode_pages`].
+    #[inline]
+    pub fn record_slot(&mut self, slot: DecodeSlot) {
+        if slot.denom == 0 {
+            return;
+        }
+        self.0.add_contrib(DecodeContribution {
+            active_tokens: slot.active_tokens,
+            reported_requests: if slot.clean { slot.denom } else { 0 },
+            effective_requests: slot.denom,
+            clean: slot.clean,
+        });
+    }
+
+    /// Mean active KV tokens per decode request over recorded slots, or `0` when none is active.
+    #[inline]
+    pub fn mean_active_tokens(&self) -> u32 {
+        self.0.mean_active_tokens()
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+struct DecodeMeanSample {
+    contrib: DecodeContribution,
+    models: Arc<[Arc<str>]>,
+    member_tag: u64,
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 pub(super) struct Reading {
@@ -124,6 +235,7 @@ pub(super) struct Reading {
     busy: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
+    decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
     complete: Option<(usize, Instant)>,
 }
@@ -150,20 +262,83 @@ impl Reading {
             busy: state == SampleState::Live && busy,
             replayed: false,
             decode_slot: None,
+            decode_mean: None,
             unmeasured_decode: false,
             complete,
         }
     }
 
-    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
+    fn decode_sampled_at(&self) -> Instant {
+        match self.load.loads.as_slice() {
+            [rank] => rank.sampled_at.unwrap_or(self.sampled_at),
+            _ => self.sampled_at,
+        }
+    }
+
+    fn measure_decode_with_models(
+        &mut self,
+        worker: &dyn Worker,
+        counts: &mut DecodeCounts,
+        models: Arc<[Arc<str>]>,
+    ) {
         if worker.worker_type() == &WorkerType::Decode {
-            self.decode_slot = self
-                .load
-                .decode_active_kv_tokens(&worker.metadata().spec)
-                .and_then(|tokens| counts.insert(tokens));
+            if let Some(tokens) = self.load.decode_active_kv_tokens(&worker.metadata().spec) {
+                let contrib = if self.scored() {
+                    let reported = u64::try_from(self.load.total_running_reqs().max(0))
+                        .unwrap_or(0)
+                        + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
+                    let (local, known_baseline) = match self.local_at_sample {
+                        Some(local) => (local as u64, true),
+                        None => (worker.load() as u64, false),
+                    };
+                    let effective = reported.max(local);
+                    let clean = known_baseline && reported > 0 && local <= reported;
+                    (effective > 0).then_some(DecodeContribution {
+                        active_tokens: tokens,
+                        reported_requests: reported,
+                        effective_requests: effective,
+                        clean,
+                    })
+                } else {
+                    None
+                };
+                self.decode_slot = counts.insert(DecodeSlot::pack(tokens, contrib));
+                if self.decode_slot.is_some() && self.scored() {
+                    self.decode_mean = Some(counts.add_mean(
+                        contrib.unwrap_or_default(),
+                        models,
+                        decode_member_tag(worker),
+                    ));
+                }
+            } else {
+                self.decode_slot = None;
+            }
             self.unmeasured_decode = self.decode_slot.is_none();
             counts.unmeasured += usize::from(self.unmeasured_decode);
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
+        let mut models: Vec<Arc<str>> = Vec::new();
+        let mut push = |model_id: &str| {
+            if !model_id.is_empty()
+                && model_id != UNKNOWN_MODEL_ID
+                && !models.iter().any(|existing| existing.as_ref() == model_id)
+            {
+                models.push(Arc::from(model_id));
+            }
+        };
+        let mut saw_card = false;
+        worker.any_model(&mut |card| {
+            saw_card = true;
+            push(&card.id);
+            false
+        });
+        if !saw_card {
+            push(worker.model_id());
+        }
+        self.measure_decode_with_models(worker, counts, Arc::from(models));
     }
 
     fn scored(&self) -> bool {
@@ -295,43 +470,199 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
+/// Active-KV totals summed O(1) over scored decode reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DecodeModelTotals {
+    clean_active_tokens: u128,
+    clean_requests: u64,
+    all_active_tokens: u128,
+    all_requests: u64,
+    workers: u32,
+    member_xor: u64,
+    member_sum: u64,
+}
+
+impl DecodeModelTotals {
+    fn from_member(c: DecodeContribution, member_tag: u64) -> Self {
+        let mut totals = Self::default();
+        totals.add_member(c, member_tag);
+        totals
+    }
+
+    fn add_contrib(&mut self, c: DecodeContribution) {
+        if c.clean {
+            self.clean_active_tokens += u128::from(c.active_tokens);
+            self.clean_requests += c.reported_requests;
+        }
+        self.all_active_tokens += u128::from(c.active_tokens);
+        self.all_requests += c.effective_requests;
+    }
+
+    fn add_member(&mut self, c: DecodeContribution, member_tag: u64) {
+        self.add_contrib(c);
+        self.workers += 1;
+        self.member_xor ^= member_tag;
+        self.member_sum = self.member_sum.wrapping_add(member_tag);
+    }
+
+    fn sub_member(&mut self, c: DecodeContribution, member_tag: u64) {
+        if c.clean {
+            self.clean_active_tokens = self
+                .clean_active_tokens
+                .saturating_sub(u128::from(c.active_tokens));
+            self.clean_requests = self.clean_requests.saturating_sub(c.reported_requests);
+        }
+        self.all_active_tokens = self
+            .all_active_tokens
+            .saturating_sub(u128::from(c.active_tokens));
+        self.all_requests = self.all_requests.saturating_sub(c.effective_requests);
+        self.workers = self.workers.saturating_sub(1);
+        self.member_xor ^= member_tag;
+        self.member_sum = self.member_sum.wrapping_sub(member_tag);
+    }
+
+    fn matches_members(&self, count: u32, xor: u64, sum: u64) -> bool {
+        self.workers == count && self.member_xor == xor && self.member_sum == sum
+    }
+
+    /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
+    /// the mean; falls back to `reported.max(local_at_sample)` across all reporting decode workers.
+    fn mean_active_tokens(&self) -> u32 {
+        let (tokens, reqs) = if self.clean_requests > 0 {
+            (self.clean_active_tokens, self.clean_requests)
+        } else if self.all_requests > 0 {
+            (self.all_active_tokens, self.all_requests)
+        } else {
+            return 0;
+        };
+        let reqs = u128::from(reqs);
+        u32::try_from((tokens + reqs / 2) / reqs).unwrap_or(u32::MAX)
+    }
+}
+
+fn add_model_totals(
+    by_model: &mut PersistentMap<DecodeModelTotals>,
+    model: &str,
+    contrib: DecodeContribution,
+    member_tag: u64,
+) {
+    if let Some(totals) = by_model.get_mut(model) {
+        totals.add_member(contrib, member_tag);
+        return;
+    }
+    by_model.upsert(
+        model,
+        DecodeModelTotals::from_member(contrib, member_tag),
+        |_| {},
+    );
+}
+
+fn sub_model_totals(
+    by_model: &mut PersistentMap<DecodeModelTotals>,
+    model: &str,
+    contrib: DecodeContribution,
+    member_tag: u64,
+) {
+    let empty = if let Some(totals) = by_model.get_mut(model) {
+        totals.sub_member(contrib, member_tag);
+        totals.workers == 0
+    } else {
+        false
+    };
+    if empty {
+        by_model.remove(model);
+    }
+}
+
 /// Vacant positions link to the next vacant position (zero ends the list).
 #[derive(Clone, Default)]
 struct DecodeCounts {
-    pages: Arc<Vec<Arc<[u32; 256]>>>,
+    pages: Arc<Vec<Arc<[DecodeSlot; 256]>>>,
     used: u32,
     free: Option<NonZeroU32>,
     unmeasured: usize,
+    fleet: DecodeModelTotals,
+    by_model: PersistentMap<DecodeModelTotals>,
 }
 
 impl DecodeCounts {
-    fn cell(&mut self, slot: NonZeroU32) -> &mut u32 {
+    #[inline]
+    fn get(&self, slot: NonZeroU32) -> Option<DecodeSlot> {
+        let i = (slot.get() - 1) as usize;
+        self.pages.get(i / 256).map(|page| page[i % 256])
+    }
+
+    fn cell(&mut self, slot: NonZeroU32) -> &mut DecodeSlot {
         let i = (slot.get() - 1) as usize;
         let pages = Arc::make_mut(&mut self.pages);
         if i / 256 == pages.len() {
-            pages.push(Arc::new([0; 256]));
+            pages.push(Arc::new([DecodeSlot::default(); 256]));
         }
         &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
     }
 
-    fn insert(&mut self, tokens: u32) -> Option<NonZeroU32> {
+    fn insert(&mut self, value: DecodeSlot) -> Option<NonZeroU32> {
         let slot = if let Some(slot) = self.free {
-            self.free = NonZeroU32::new(*self.cell(slot));
+            self.free = NonZeroU32::new(self.cell(slot).active_tokens);
             slot
         } else {
             self.used = self.used.checked_add(1)?;
             NonZeroU32::new(self.used)?
         };
-        *self.cell(slot) = tokens;
+        *self.cell(slot) = value;
         Some(slot)
+    }
+
+    fn add_mean(
+        &mut self,
+        contrib: DecodeContribution,
+        models: Arc<[Arc<str>]>,
+        member_tag: u64,
+    ) -> DecodeMeanSample {
+        self.fleet.add_member(contrib, member_tag);
+        for model_id in models.iter() {
+            add_model_totals(&mut self.by_model, model_id, contrib, member_tag);
+        }
+        DecodeMeanSample {
+            contrib,
+            models,
+            member_tag,
+        }
+    }
+
+    fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
+        self.fleet.sub_member(sample.contrib, sample.member_tag);
+        for model_id in sample.models.iter() {
+            sub_model_totals(
+                &mut self.by_model,
+                model_id,
+                sample.contrib,
+                sample.member_tag,
+            );
+        }
+    }
+
+    /// Retires a sample's mean contribution when it leaves scored state before eviction.
+    fn retire_mean(&mut self, sample: &mut Reading) {
+        if let Some(mean) = sample.decode_mean.take() {
+            self.subtract_mean(&mean);
+        }
+        if let Some(slot) = sample.decode_slot {
+            let cell = self.cell(slot);
+            cell.denom = 0;
+            cell.clean = false;
+        }
     }
 
     /// Every replacement and eviction retires the old sample's position.
     fn remove(&mut self, entry: &LoadEntry) {
         let Some(sample) = &entry.sample else { return };
         self.unmeasured -= usize::from(sample.unmeasured_decode);
+        if let Some(mean) = &sample.decode_mean {
+            self.subtract_mean(mean);
+        }
         if let Some(slot) = sample.decode_slot {
-            *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
+            *self.cell(slot) = DecodeSlot::free_next(self.free.map_or(0, NonZeroU32::get));
             self.free = Some(slot);
         }
     }
@@ -564,6 +895,21 @@ impl LoadSnapshot {
         ))
     }
 
+    /// Live report of `worker` with its sample instant and decode slot (if measured as a decoder),
+    /// verified against `worker`'s incarnation.
+    #[inline]
+    pub fn live_report_with_decode_slot(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<DecodeSlot>)> {
+        let entry = self.entries.get(worker.url())?;
+        let sample = entry
+            .live()
+            .filter(|_| entry.matches_worker(worker.as_ref()))?;
+        let slot = sample.decode_slot.and_then(|s| self.counts.get(s));
+        Some((sample.load.as_ref(), sample.sampled_at, slot))
+    }
+
     /// After a failed poll, only a report with running or waiting work remains eligible, until an
     /// answer, departure, rebuild or a poll finding it 30 seconds old.
     pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
@@ -574,8 +920,9 @@ impl LoadSnapshot {
     }
 
     /// Borrow the column once. Positions returned by [`Self::decode_report`]
-    /// are one-based offsets into this snapshot's pages.
-    pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
+    /// are one-based offsets into this snapshot's pages; each [`DecodeSlot`] carries both active
+    /// KV tokens and the request denominator for [`DecodeActiveKvMean::record_slot`].
+    pub fn decode_pages(&self) -> &[Arc<[DecodeSlot; 256]>] {
         &self.counts.pages
     }
 
@@ -583,6 +930,52 @@ impl LoadSnapshot {
     /// reports. Retired reports awaiting eviction can only make this conservative.
     pub fn all_decodes_measured(&self) -> bool {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
+    }
+
+    fn decode_bucket(&self, model: &str) -> Option<&DecodeModelTotals> {
+        if model.is_empty() || model == UNKNOWN_MODEL_ID {
+            Some(&self.counts.fleet)
+        } else {
+            self.counts.by_model.get(model)
+        }
+    }
+
+    /// Pool-wide mean active KV tokens per decode request for `model` (or across the whole decode
+    /// fleet for wildcard placement), or `0` when none is active.
+    pub fn decode_active_kv_mean(&self, model: &str) -> u32 {
+        self.decode_bucket(model)
+            .map_or(0, DecodeModelTotals::mean_active_tokens)
+    }
+
+    /// O(1) lookup returning `(mean_active_tokens, exact_membership)` for `model`: `exact_membership`
+    /// is true when the bucket's scored decode members match `members`.
+    pub fn decode_active_kv_mean_for_pool(
+        &self,
+        model: &str,
+        members: DecodeMembers,
+    ) -> (u32, bool) {
+        let (count, xor, sum) = members.parts();
+        match self.decode_bucket(model) {
+            Some(totals) => (
+                totals.mean_active_tokens(),
+                totals.matches_members(count, xor, sum),
+            ),
+            None => (0, count == 0),
+        }
+    }
+
+    /// Mean active KV tokens per decode request across the given one-based `slots` in
+    /// [`Self::decode_pages`], preferring clean samples just like [`Self::decode_active_kv_mean`].
+    #[cfg(test)]
+    fn decode_active_kv_mean_for_slots(&self, slots: impl IntoIterator<Item = NonZeroU32>) -> u32 {
+        let mut mean = DecodeActiveKvMean::default();
+        for slot in slots {
+            let Some(cell) = self.counts.get(slot) else {
+                continue;
+            };
+            mean.record_slot(cell);
+        }
+        mean.mean_active_tokens()
     }
 
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
@@ -768,6 +1161,7 @@ impl LoadSnapshot {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
+                    sample.local_at_sample = Some(worker.load());
                     sample.measure_decode(worker.as_ref(), &mut counts);
                 } else {
                     sample.unmeasured_decode = true;
@@ -877,15 +1271,25 @@ impl TestFeed {
             .collect();
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut counts = DecodeCounts::default();
         let entries = loads
             .iter()
             .map(|(url, load)| {
                 let sampled_at = load.sampled_at.unwrap_or(published_at);
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
-                sample.local_at_sample = by_url
-                    .get(url.as_str())
-                    .and_then(|w| reconcile_local_at_sample(w, load, sampled_at));
+                if let Some(worker) = by_url.get(url.as_str()) {
+                    let baseline_at = if worker.worker_type() == &WorkerType::Decode {
+                        sample.decode_sampled_at()
+                    } else {
+                        sampled_at
+                    };
+                    sample.local_at_sample = reconcile_local_at_sample(worker, load, baseline_at);
+                    sample.measure_decode(worker.as_ref(), &mut counts);
+                } else {
+                    sample.unmeasured_decode = true;
+                    counts.unmeasured += 1;
+                }
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
                     publication,
@@ -897,6 +1301,7 @@ impl TestFeed {
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
+            counts,
             ..LoadSnapshot::default()
         }));
     }
@@ -1015,8 +1420,13 @@ impl<G: Generation> LoadState<G> {
         for (worker, outcome) in outcomes {
             if let LoadOutcome::Report(report) = outcome {
                 worker.enable_load_timeline();
+                let baseline_at = if worker.worker_type() == &WorkerType::Decode {
+                    report.decode_sampled_at()
+                } else {
+                    report.sampled_at
+                };
                 report.local_at_sample =
-                    reconcile_local_at_sample(worker, &report.load, report.sampled_at);
+                    reconcile_local_at_sample(worker, &report.load, baseline_at);
             }
         }
     }
@@ -1039,12 +1449,23 @@ impl<G: Generation> LoadState<G> {
             let sample = match outcome {
                 LoadOutcome::Start => {
                     if snapshot.update_for(&worker).is_some() {
+                        self.reconcile_decode_models(snapshot, &worker, changed);
                         continue;
                     }
                     let idle = Arc::new(idle_load(worker.as_ref()));
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
+                    // Read after `is_current_incarnation`: a replace or removal in between forgets
+                    // the set, and measuring without it would leave the named buckets short.
+                    let registered_models = if worker.worker_type() == &WorkerType::Decode {
+                        let Some(models) = self.registry.registered_models(&worker) else {
+                            continue;
+                        };
+                        Some(models)
+                    } else {
+                        None
+                    };
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -1053,14 +1474,23 @@ impl<G: Generation> LoadState<G> {
                     if report.replayed
                         && earlier.is_some_and(|old| same_published_push(old, &report))
                     {
+                        if let Some(models) = registered_models {
+                            Self::reconcile_decode_models_with(snapshot, &worker, models, changed);
+                        }
                         skipped += report.load.loads.len();
                         continue;
                     }
-                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
                     worker.record_running_window(&report.load);
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
+                    }
+                    if let Some(models) = registered_models {
+                        report.measure_decode_with_models(
+                            worker.as_ref(),
+                            &mut snapshot.counts,
+                            models,
+                        );
                     }
                     Some(report)
                 }
@@ -1084,10 +1514,15 @@ impl<G: Generation> LoadState<G> {
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
-                                    if let Some(key) = key {
-                                        if was_scored && !slot.is_scored() {
-                                            touched.push(Arc::clone(&key));
+                                    if was_scored && !slot.is_scored() {
+                                        if let Some(sample) = slot.sample.as_mut() {
+                                            snapshot.counts.retire_mean(sample);
                                         }
+                                        if let Some(key) = &key {
+                                            touched.push(Arc::clone(key));
+                                        }
+                                    }
+                                    if let Some(key) = key {
                                         changed.record(key);
                                     }
                                 }
@@ -1129,6 +1564,57 @@ impl<G: Generation> LoadState<G> {
         skipped
     }
 
+    fn reconcile_decode_models(
+        &self,
+        snapshot: &mut LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+        changed: &mut ChangedBuilder,
+    ) {
+        if worker.worker_type() != &WorkerType::Decode {
+            return;
+        }
+        let Some(models) = self.registry.registered_models(worker) else {
+            return;
+        };
+        Self::reconcile_decode_models_with(snapshot, worker, models, changed);
+    }
+
+    fn reconcile_decode_models_with(
+        snapshot: &mut LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+        models: Arc<[Arc<str>]>,
+        changed: &mut ChangedBuilder,
+    ) {
+        let url = worker.url();
+        let needs_update = snapshot.entries.get(url).is_some_and(|entry| {
+            entry.came_from(worker)
+                && entry.sample.as_ref().is_some_and(|sample| {
+                    sample.decode_mean.as_ref().is_some_and(|mean| {
+                        !Arc::ptr_eq(&mean.models, &models)
+                            && mean.models.as_ref() != models.as_ref()
+                    })
+                })
+        });
+        if !needs_update {
+            return;
+        }
+        let key = snapshot.entries.key(url);
+        if let Some(entry) = snapshot.entries.get_mut(url) {
+            if let Some(sample) = entry.sample.as_mut() {
+                if let Some(old_mean) = sample.decode_mean.take() {
+                    let contrib = old_mean.contrib;
+                    let member_tag = old_mean.member_tag;
+                    snapshot.counts.subtract_mean(&old_mean);
+                    sample.decode_mean =
+                        Some(snapshot.counts.add_mean(contrib, models, member_tag));
+                    if let Some(key) = key {
+                        changed.record(key);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn is_current_incarnation(&self, worker: &Arc<dyn Worker>) -> bool {
         self.registry.is_current_handle(worker) && worker.status() == WorkerStatus::Ready
     }
@@ -1155,6 +1641,7 @@ impl<G: Generation> LoadState<G> {
         self.rebuild(|snapshot, changed| {
             for worker in &pending {
                 if self.is_current_incarnation(worker) {
+                    self.reconcile_decode_models(snapshot, worker, changed);
                     continue;
                 }
                 let url = worker.url();
@@ -1197,6 +1684,9 @@ impl<G: Generation> LoadState<G> {
                     let was_scored = entry.is_scored();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
                         if was_scored && !entry.is_scored() {
+                            if let Some(sample) = entry.sample.as_mut() {
+                                snapshot.counts.retire_mean(sample);
+                            }
                             touched.push(Arc::clone(key));
                         }
                         changed.record(Arc::clone(key));
@@ -2018,13 +2508,13 @@ mod tests {
         let (new, after) = publish(0.25);
         assert_eq!(before, after);
         assert_eq!(before.get(), 1);
-        assert_eq!(old.decode_pages()[0][0], 96_000);
-        assert_eq!(new.decode_pages()[0][0], 32_000);
+        assert_eq!(old.decode_pages()[0][0].active_tokens(), 96_000);
+        assert_eq!(new.decode_pages()[0][0].active_tokens(), 32_000);
         let other = ready_worker(worker.url(), "m");
         assert!(old.decode_report(other.as_ref()).is_none());
         state.clear();
         assert!(state.snapshot().decode_pages().is_empty());
-        assert_eq!(new.decode_pages()[0][0], 32_000);
+        assert_eq!(new.decode_pages()[0][0].active_tokens(), 32_000);
     }
 
     #[test]
@@ -2077,7 +2567,10 @@ mod tests {
         for (worker, tokens) in workers.iter().zip(expected) {
             let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
             let idx = (slot.expect("pinned decode rank measured").get() - 1) as usize;
-            assert_eq!(snapshot.decode_pages()[idx / 256][idx % 256], tokens);
+            assert_eq!(
+                snapshot.decode_pages()[idx / 256][idx % 256].active_tokens(),
+                tokens
+            );
         }
 
         // A grouped DP decode worker in the same snapshot stays unmeasured.
@@ -2096,6 +2589,442 @@ mod tests {
         assert!(!mixed.all_decodes_measured());
         let (_, _, slot) = mixed.decode_report(grouped.as_ref()).unwrap();
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn decode_active_kv_mean_prefers_clean_workers_isolates_models_and_prunes_on_eviction() {
+        use std::time::Duration;
+
+        use crate::{model_card::ModelCard, test_support::BasicWorkerBuilder};
+
+        let (registry, state) = setup();
+        let make_decode = |url: &str, models: &[&str]| -> Arc<dyn Worker> {
+            let cards: Vec<ModelCard> = models.iter().map(|m| ModelCard::new(*m)).collect();
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(cards)
+                    .worker_type(WorkerType::Decode)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w.enable_load_timeline();
+            registry.register(Arc::clone(&w)).expect("registered");
+            w
+        };
+        let report_at = |running: i32, active: f64, at: Instant| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: false,
+                sampled_at: Some(at),
+                loads: vec![SchedulerLoadSnapshot {
+                    num_running_reqs: running,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: 0.9,
+                    active_token_usage: Some(active),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let d0 = make_decode("grpc://d0:50051", &["long-model"]);
+        let d1 = make_decode("grpc://d1:50051", &["long-model"]);
+        let short_w = make_decode("grpc://s0:50051", &["short-model"]);
+        // d0 holds 1 running + 3 allocated transfers (4 in flight, 600k active); d1 is clean.
+        for _ in 0..4 {
+            d0.increment_load();
+            d1.increment_load();
+        }
+        short_w.increment_load();
+        let now = Instant::now();
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(report_at(1, 0.60, now)),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(report_at(4, 0.60, now)),
+            ),
+            (
+                Arc::clone(&short_w),
+                LoadOutcome::report(report_at(1, 0.002, now)),
+            ),
+        ]);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "clean peer d1 keeps model mean at 150k without distortion from d0's 3 transfers"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean("short-model"),
+            2_000,
+            "other model pool stays isolated from long-model"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean(UNKNOWN_MODEL_ID),
+            120_400,
+            "fleet-wide wildcard mean sums clean decoders once across all models (602k / 5)"
+        );
+
+        // When no worker is clean, fallback divides by reported.max(local_at_sample) = 4 + 3 = 7.
+        d1.decrement_load();
+        let now = Instant::now();
+        state.publish(vec![(
+            Arc::clone(&d1),
+            LoadOutcome::report(report_at(2, 0.45, now)),
+        )]);
+        let unclean_snap = state.snapshot();
+        assert_eq!(
+            unclean_snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "all-unclean fallback uses effective requests (4 + 3) so transfers do not inflate mean"
+        );
+        let slot_of = |w: &Arc<dyn Worker>| {
+            unclean_snap
+                .decode_report(w.as_ref())
+                .and_then(|(_, _, slot)| slot)
+                .expect("scored decode slot")
+        };
+        assert_eq!(
+            unclean_snap.decode_active_kv_mean_for_slots([slot_of(&d0), slot_of(&d1)]),
+            150_000,
+            "unclean slots pack effective requests (4 + 3), not reported requests (1 + 2)"
+        );
+
+        // Withdrawing every worker for a model prunes its bucket back to 0.
+        state.publish(vec![(Arc::clone(&d0), Empty), (Arc::clone(&d1), Empty)]);
+        let after_evict = state.snapshot();
+        assert_eq!(after_evict.decode_active_kv_mean("long-model"), 0);
+        assert!(after_evict.counts.by_model.get("long-model").is_none());
+        assert_eq!(after_evict.decode_active_kv_mean("short-model"), 2_000);
+
+        // Multi-model decoder (A + B) contributes to both A and B alongside a drained B-only peer.
+        let ab = make_decode("grpc://ab:50051", &["model-a", "model-b", "model-a"]);
+        let b_only = make_decode("grpc://b0:50051", &["model-b"]);
+        for _ in 0..4 {
+            ab.increment_load();
+        }
+        state.publish(vec![
+            (
+                Arc::clone(&ab),
+                LoadOutcome::report(report_at(4, 0.60, now)),
+            ),
+            (
+                Arc::clone(&b_only),
+                LoadOutcome::report(report_at(0, 0.0, now)),
+            ),
+        ]);
+        let multi = state.snapshot();
+        assert_eq!(multi.decode_active_kv_mean("model-a"), 150_000);
+        assert_eq!(multi.decode_active_kv_mean("model-b"), 150_000);
+
+        // Pre-retired reports and recover() demotions to AdmissionOnly leave no mean behind.
+        state.recover(vec![]);
+        let recovered = state.snapshot();
+        assert_eq!(recovered.decode_active_kv_mean("model-a"), 0);
+        assert_eq!(recovered.decode_active_kv_mean("model-b"), 0);
+        assert_eq!(recovered.decode_active_kv_mean(UNKNOWN_MODEL_ID), 0);
+        assert!(recovered.counts.by_model.is_empty());
+
+        let stale = make_decode("grpc://stale:50051", &["model-b"]);
+        for _ in 0..100 {
+            stale.increment_load();
+        }
+        state.publish(vec![(
+            Arc::clone(&stale),
+            LoadOutcome::report(report_at(0, 0.10, now)).retired(),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("model-b"),
+            0,
+            "pre-retired AdmissionOnly report does not enter decode mean"
+        );
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean(UNKNOWN_MODEL_ID),
+            0,
+            "pre-retired AdmissionOnly report does not enter fleet mean"
+        );
+
+        // Failed poll on an old busy sample demotes it to AdmissionOnly and retires its mean.
+        state.publish(vec![(
+            Arc::clone(&ab),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        let held_before_fail = state.snapshot();
+        assert_eq!(held_before_fail.decode_active_kv_mean("model-a"), 150_000);
+        state.backdate_sample_for_test(ab.url(), Duration::from_secs(60));
+        state.publish(vec![(Arc::clone(&ab), Failed)]);
+        assert_eq!(state.snapshot().decode_active_kv_mean("model-a"), 0);
+        assert_eq!(state.snapshot().decode_active_kv_mean("model-b"), 0);
+        assert_eq!(
+            held_before_fail.decode_active_kv_mean("model-a"),
+            150_000,
+            "held older snapshot stays isolated across subsequent publishes and retirements"
+        );
+
+        // refresh_models does not reindex membership, so refreshed cards must not leak into other pools.
+        let refreshed = make_decode("grpc://ref:50051", &["only-a"]);
+        for _ in 0..4 {
+            refreshed.increment_load();
+        }
+        assert!(registry.refresh_models(
+            &refreshed,
+            vec![ModelCard::new("only-a"), ModelCard::new("unindexed-b")],
+        ));
+        state.publish(vec![(
+            Arc::clone(&refreshed),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(state.snapshot().decode_active_kv_mean("only-a"), 150_000);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("unindexed-b"),
+            0,
+            "refreshed model card not indexed in registry must not receive decode mean"
+        );
+
+        // Runtime set_models override before registration is indexed under the discovered model.
+        let discovered: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://disc:50051")
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        discovered.set_models(vec![ModelCard::new("discovered-model")]);
+        discovered.set_status(WorkerStatus::Ready);
+        registry
+            .register(Arc::clone(&discovered))
+            .expect("registered");
+        for _ in 0..4 {
+            discovered.increment_load();
+        }
+        state.publish(vec![(
+            Arc::clone(&discovered),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("discovered-model"),
+            150_000,
+            "set_models override before registration is indexed in the decode mean bucket"
+        );
+
+        // Concurrent registration exposes the full registration-time model set atomically.
+        let concurrent: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://conc:50051")
+                .models(vec![ModelCard::new("conc-a"), ModelCard::new("conc-b")])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        concurrent.set_status(WorkerStatus::Ready);
+        for _ in 0..4 {
+            concurrent.increment_load();
+        }
+        let (reached_rx, resume_tx) = registry.arm_after_model_index_write_pause();
+        let reg_bg = Arc::clone(&registry);
+        let conc_bg = Arc::clone(&concurrent);
+        let handle = std::thread::spawn(move || reg_bg.register(conc_bg).expect("registered"));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("registration paused after first model");
+        state.publish(vec![(
+            Arc::clone(&concurrent),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(state.snapshot().decode_active_kv_mean("conc-a"), 150_000);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("conc-b"),
+            150_000,
+            "mid-registration publish still contributes to every model card atomically"
+        );
+        resume_tx.send(()).expect("resume registration");
+        let _ = handle.join().expect("registration completes");
+
+        // Fresh idle zero-KV rank reconciles local_at_sample at rank time, not older envelope time.
+        let idle_rank = make_decode("grpc://idle-rank:50051", &["rank-ts"]);
+        let unclean_peer = make_decode("grpc://peer-rank:50051", &["rank-ts"]);
+        idle_rank.enable_load_timeline();
+        unclean_peer.enable_load_timeline();
+        for _ in 0..4 {
+            idle_rank.increment_load();
+        }
+        let old_env = Instant::now();
+        while Instant::now() == old_env {
+            std::hint::spin_loop();
+        }
+        for _ in 0..4 {
+            idle_rank.decrement_load();
+        }
+        for _ in 0..2 {
+            unclean_peer.increment_load();
+        }
+        let fresh_rank = Instant::now();
+        let mut idle_resp = (*report_at(0, 0.0, old_env)).clone();
+        idle_resp.loads[0].sampled_at = Some(fresh_rank);
+        state.publish(vec![
+            (
+                Arc::clone(&idle_rank),
+                LoadOutcome::report(Arc::new(idle_resp)),
+            ),
+            (
+                Arc::clone(&unclean_peer),
+                LoadOutcome::report(report_at(1, 0.30, fresh_rank)),
+            ),
+        ]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("rank-ts"),
+            150_000,
+            "idle rank reconciled at fresh rank time does not dilute unclean peer fallback mean"
+        );
+
+        // Re-registering the same Arc via register_or_replace preserves and reconciles its model buckets.
+        let same_arc = make_decode("grpc://same-arc:50051", &["same-arc-a"]);
+        for _ in 0..4 {
+            same_arc.increment_load();
+        }
+        registry.register_or_replace(Arc::clone(&same_arc));
+        state.publish(vec![(
+            Arc::clone(&same_arc),
+            LoadOutcome::report(report_at(4, 0.60, now)),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-a"),
+            150_000
+        );
+        assert_eq!(state.snapshot().decode_active_kv_mean("same-arc-b"), 0);
+        same_arc.set_models(vec![
+            ModelCard::new("same-arc-a"),
+            ModelCard::new("same-arc-b"),
+        ]);
+        registry.register_or_replace(Arc::clone(&same_arc));
+        let _held_before_evict = state.snapshot();
+        state.enqueue_eviction(Arc::clone(&same_arc));
+        state.apply_pending_evictions();
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-a"),
+            150_000
+        );
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-b"),
+            150_000,
+            "same-Arc model refresh populates added bucket on eviction reconcile before next report"
+        );
+        same_arc.set_models(vec![ModelCard::new("same-arc-b")]);
+        registry.register_or_replace(Arc::clone(&same_arc));
+        let _held_before_start = state.snapshot();
+        start_idle(&state, &same_arc);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-a"),
+            0,
+            "same-Arc model refresh retires removed bucket on Start before next report"
+        );
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("same-arc-b"),
+            150_000
+        );
+
+        // A sample predating retained timeline history has an unknown baseline and cannot enter the clean pool.
+        let clean_peer = make_decode("grpc://known-clean:50051", &["unknown-base"]);
+        let stale_transfer = make_decode("grpc://unknown-base:50051", &["unknown-base"]);
+        for _ in 0..4 {
+            clean_peer.increment_load();
+        }
+        stale_transfer.increment_load();
+        let predated = Instant::now() - Duration::from_secs(60);
+        clean_peer.enable_load_timeline();
+        stale_transfer.enable_load_timeline();
+        let fresh = Instant::now();
+        state.publish(vec![
+            (
+                Arc::clone(&clean_peer),
+                LoadOutcome::report(report_at(4, 0.60, fresh)),
+            ),
+            (
+                Arc::clone(&stale_transfer),
+                LoadOutcome::report(report_at(1, 0.60, predated)),
+            ),
+        ]);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("unknown-base"),
+            150_000,
+            "unknown sample-time baseline does not pollute clean peer mean"
+        );
+        let (_, _, clean_slot) = snap
+            .decode_report(clean_peer.as_ref())
+            .expect("clean peer scored");
+        let (_, _, stale_slot) = snap
+            .decode_report(stale_transfer.as_ref())
+            .expect("stale transfer scored");
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([clean_slot.unwrap(), stale_slot.unwrap()]),
+            150_000,
+            "slot-scoped mean preserves clean preference"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([stale_slot.unwrap()]),
+            600_000,
+            "unknown baseline still participates in fallback when no clean peer is present"
+        );
+
+        // Grouped multi-rank decoders keep the envelope timestamp for unstamped ranks in both orders.
+        for (url, idle_first) in [("grpc://grp-a:50051", true), ("grpc://grp-b:50051", false)] {
+            let mut spec = crate::worker::WorkerSpec::new(url);
+            spec.dp_size = Some(2);
+            let grouped: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .models(vec![ModelCard::new("grouped-model")])
+                    .worker_type(WorkerType::Decode)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            grouped.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&grouped)).expect("registered");
+            grouped.enable_load_timeline();
+            let t_zero = Instant::now();
+            while Instant::now() == t_zero {
+                std::hint::spin_loop();
+            }
+            for _ in 0..4 {
+                grouped.increment_load();
+            }
+            let t_four = Instant::now();
+            let idle_row = SchedulerLoadSnapshot {
+                dp_rank: if idle_first { 0 } else { 1 },
+                num_running_reqs: 0,
+                sampled_at: Some(t_zero),
+                ..Default::default()
+            };
+            let busy_row = SchedulerLoadSnapshot {
+                dp_rank: if idle_first { 1 } else { 0 },
+                num_running_reqs: 4,
+                sampled_at: None,
+                ..Default::default()
+            };
+            let loads = if idle_first {
+                vec![idle_row, busy_row]
+            } else {
+                vec![busy_row, idle_row]
+            };
+            let resp = Arc::new(WorkerLoadResponse {
+                dp_rank_count: 2,
+                dp_rank_count_unverified: false,
+                sampled_at: Some(t_four),
+                loads,
+                ..Default::default()
+            });
+            state.publish(vec![(Arc::clone(&grouped), LoadOutcome::report(resp))]);
+            assert_eq!(
+                state
+                    .snapshot()
+                    .report_for_worker(&grouped)
+                    .map(|(_, _, local)| local),
+                Some(Some(4)),
+                "grouped decode unstamped busy rank reconciles at envelope time (idle_first={idle_first})"
+            );
+        }
     }
 
     #[test]
@@ -2803,6 +3732,145 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[test]
+    fn decode_pool_membership_tag_rejects_same_count_mismatch_and_same_url_replacement() {
+        use crate::{model_card::ModelCard, runtime::PoolRoutingSummary};
+
+        let (registry, state) = setup();
+        let make_decode = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(vec![ModelCard::new("m")])
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let d0 = make_decode("http://tag-d0:8000");
+        let d1 = make_decode("http://tag-d1:8000");
+        let d2 = make_decode("http://tag-d2:8000");
+        for _ in 0..4 {
+            d0.increment_load();
+        }
+        for _ in 0..2 {
+            d1.increment_load();
+        }
+        registry.register(Arc::clone(&d0)).unwrap();
+        registry.register(Arc::clone(&d1)).unwrap();
+
+        let make_report = |running: i32, waiting: i32, active: f64| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: active,
+                    active_token_usage: Some(active),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(make_report(4, 0, 0.60)),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(make_report(2, 0, 0.20)),
+            ),
+        ]);
+        let snap = state.snapshot();
+
+        // Exact pool [d0, d1] matches.
+        let exact = PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d1)]).unwrap();
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool("m", exact.decode_members()),
+            (133_333, true)
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool(
+                "m",
+                DecodeMembers::from_workers(&[Arc::clone(&d0), Arc::clone(&d1)]),
+            ),
+            (133_333, true)
+        );
+
+        // Same count (2) but different member [d0, d2] must NOT match.
+        let different =
+            PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d2)]).unwrap();
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool("m", different.decode_members()),
+            (133_333, false)
+        );
+
+        // Same-URL replacement creates a new Arc incarnation before snapshot eviction: must NOT match.
+        let d1_replacement = make_decode("http://tag-d1:8000");
+        let replaced =
+            PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d1_replacement)])
+                .unwrap();
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool("m", replaced.decode_members()),
+            (133_333, false)
+        );
+
+        // Denominator above 2^31 - 1: both exact bucket and slot fold preserve full 64-bit counts.
+        let big = make_decode("http://tag-big:8000");
+        let small = make_decode("http://tag-small:8000");
+        registry.register(Arc::clone(&big)).unwrap();
+        registry.register(Arc::clone(&small)).unwrap();
+        let huge_report = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2_000_000_000,
+                num_waiting_reqs: 2_000_000_000,
+                max_total_num_tokens: 2_000_000_000,
+                token_usage: 1.0,
+                active_token_usage: Some(1.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let unit_report = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                max_total_num_tokens: 2_000_000_000,
+                token_usage: 1.0,
+                active_token_usage: Some(1.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let big_state = LoadState::new(Arc::clone(&registry));
+        big_state.publish(vec![
+            (Arc::clone(&big), LoadOutcome::report(huge_report)),
+            (Arc::clone(&small), LoadOutcome::report(unit_report)),
+        ]);
+        let big_snap = big_state.snapshot();
+        let slots = [
+            big_snap.decode_report(big.as_ref()).unwrap().2.unwrap(),
+            big_snap.decode_report(small.as_ref()).unwrap().2.unwrap(),
+        ];
+        assert_eq!(
+            big_snap.decode_active_kv_mean("m"),
+            1,
+            "4B tokens across 4,000,000,001 requests rounds to 1"
+        );
+        assert_eq!(
+            big_snap.decode_active_kv_mean_for_slots(slots),
+            1,
+            "slot fold must preserve full 64-bit denominators and match exact bucket total"
+        );
     }
 
     #[test]

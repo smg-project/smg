@@ -9,7 +9,10 @@ use smg_worker::{
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
-use super::{super::Held, *};
+use super::{
+    super::{DeferredPayloads, Held},
+    *,
+};
 use crate::load::load_report::tests::{poll_steps, ranked_load};
 
 const ADDRESS: &str = "http://worker:8000";
@@ -144,11 +147,12 @@ fn admission_reads_each_change_at_the_last_push_instant_once() {
     let mut held = Held::of(&worker);
     let clock = DecisionClock::new();
     let pushed = Instant::now() + Duration::from_secs(1);
+    let mut payloads = DeferredPayloads::default();
     for (step, (report, expected)) in poll_steps(pushed).enumerate() {
         let reports = report.into_iter().map(|row| (worker.url().to_owned(), row));
         let snapshot = LoadSnapshot::from_loads_for_test(reports.collect());
-        let new = held.read(None, Some(&snapshot), &clock, &[]);
-        assert_eq!(new, expected.is_some(), "publication {step}");
+        let new = held.read(None, Some(&snapshot), &clock, &[], &mut payloads);
+        assert_eq!(new, Some(expected.is_some()), "publication {step}");
     }
 }
 
@@ -168,6 +172,7 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
     ));
     let mut held = Held::of(&worker);
     let clock = DecisionClock::new();
+    let mut payloads = DeferredPayloads::default();
     let burst_start = Instant::now();
     let t1 = burst_start + Duration::from_millis(20);
     let t2 = burst_start + Duration::from_millis(80);
@@ -181,7 +186,10 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
     monitor.apply_pushed_load_sent_by(&worker, 0, &first, t1, burst_start);
     monitor.flush_pushed_for_test();
     let snap1 = monitor.load_snapshot();
-    assert!(held.read(None, Some(&snap1), &clock, &[]));
+    assert_eq!(
+        held.read(None, Some(&snap1), &clock, &[], &mut payloads),
+        Some(true)
+    );
     assert_eq!(held.report.expect("first report").0.running, 1);
 
     let second = EngineLoad {
@@ -198,8 +206,9 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
         snap2.report(worker.url()).expect("second").1,
         "equal-age records in one burst keep the same conservative sampled_at"
     );
-    assert!(
-        held.read(None, Some(&snap2), &clock, &[]),
+    assert_eq!(
+        held.read(None, Some(&snap2), &clock, &[], &mut payloads),
+        Some(true),
         "second equal-age report in a buffered burst must not be deduplicated"
     );
     assert_eq!(held.report.expect("second report").0.running, 5);

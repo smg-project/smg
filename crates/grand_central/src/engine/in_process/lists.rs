@@ -7,12 +7,17 @@ use std::{
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
-    runtime::PoolRoutingSummary,
+    runtime::{DecodeMembers, PoolRoutingSummary},
 };
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
+
+enum ListMeta {
+    Summary(Arc<PoolRoutingSummary>),
+    Members(Box<DecodeMembers>),
+}
 
 /// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
 /// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 maps worker addresses.
@@ -21,7 +26,7 @@ pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
-    Option<Arc<PoolRoutingSummary>>,
+    Option<ListMeta>,
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
@@ -53,9 +58,33 @@ impl ListCell {
     /// `summary` must cover every worker of the list and no other; with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
+        Self::with_members(summary, DecodeMembers::default())
+    }
+
+    /// Lists without a summary publish their membership before the first decision.
+    fn for_published(
+        workers: &[Arc<dyn Worker>],
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        match summary {
+            Some(summary) => Self::with_summary(Some(summary)),
+            None => Self::with_members(None, DecodeMembers::from_workers(workers)),
+        }
+    }
+
+    /// A summary already owns the membership of the whole list.
+    pub(crate) fn with_members(
+        summary: Option<Arc<PoolRoutingSummary>>,
+        decode_members: DecodeMembers,
+    ) -> Self {
+        let meta = match summary {
+            Some(summary) => Some(ListMeta::Summary(summary)),
+            None if decode_members.count() > 0 => Some(ListMeta::Members(Box::new(decode_members))),
+            None => None,
+        };
         Self(
             OnceLock::new(),
-            summary,
+            meta,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         )
@@ -65,7 +94,19 @@ impl ListCell {
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
-        self.1.as_ref()
+        match &self.1 {
+            Some(ListMeta::Summary(summary)) => Some(summary),
+            _ => None,
+        }
+    }
+
+    /// Membership published independently of a routing summary.
+    #[inline]
+    pub(super) fn standalone_members(&self) -> Option<DecodeMembers> {
+        match &self.1 {
+            Some(ListMeta::Members(members)) => Some(**members),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -291,10 +332,11 @@ impl PublishedList {
                 .is_none_or(|summary| summary.len() == workers.len()),
             "a list's summary must match its worker count"
         );
+        let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
             facts: None,
-            cell: ListCell::with_summary(summary),
+            cell,
         }
     }
 
@@ -332,10 +374,11 @@ impl PublishedList {
                 .is_none_or(|summary| summary.len() == workers.len()),
             "a list's summary must match its worker count"
         );
+        let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
             facts: Some(facts),
-            cell: ListCell::with_summary(summary),
+            cell,
         }
     }
 
