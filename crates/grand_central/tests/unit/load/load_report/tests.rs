@@ -564,6 +564,69 @@ fn report_samples_notices_a_verdict_exclusion_change() {
 }
 
 #[test]
+fn max_running_requires_a_complete_report() {
+    let now = Instant::now();
+    let of = |dp_rank, window| SchedulerLoadSnapshot {
+        dp_rank,
+        max_running_requests: window,
+        ..Default::default()
+    };
+
+    let four = report((0..4).map(|r| of(r, 64)).collect());
+    let row = load_row(&four, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.max_running, 256);
+
+    let mut partial = report(vec![of(0, 64)]);
+    partial.dp_rank_count = 4;
+    let row = load_row(&partial, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "one rank of four must not state a worker window"
+    );
+
+    let mut excluded = of(0, 64);
+    excluded.verdict_excluded = true;
+    let with_excluded = report(vec![excluded, of(1, 64)]);
+    let row = load_row(&with_excluded, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "an excluded rank makes the report incomplete"
+    );
+
+    let narrowed = report((0..2).map(|r| of(r, 64)).collect());
+    let row = load_row(&narrowed, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.max_running, 128);
+}
+
+#[test]
+fn mixed_and_negative_rank_windows_state_no_window() {
+    let now = Instant::now();
+    let of = |dp_rank, window| SchedulerLoadSnapshot {
+        dp_rank,
+        max_running_requests: window,
+        ..Default::default()
+    };
+
+    let mixed = report(vec![of(0, 64), of(1, 0)]);
+    let row = load_row(&mixed, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "a zero-window rank leaves the worker window unknown"
+    );
+
+    let negative = report(vec![of(0, 64), of(1, -1)]);
+    let row = load_row(&negative, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "a negative rank window must not subtract from the sum"
+    );
+
+    let all_zero = report(vec![of(0, 0), of(1, 0)]);
+    let row = load_row(&all_zero, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.max_running, 0);
+}
+
+#[test]
 fn a_queue_baseline_requires_a_complete_rank_listing() {
     let now = Instant::now();
     for (ids, accepted) in [
