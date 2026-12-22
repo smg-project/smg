@@ -1,7 +1,7 @@
 //! A JSON value read with every repeated key refused, since [`Value`]'s own reader keeps the last
 //! of a repeated key and so hides the repeat from a later typed read.
 
-use std::{collections::HashSet, fmt};
+use std::{borrow::Cow, collections::HashSet, fmt};
 
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{map::Entry, Map, Number, Value};
@@ -96,12 +96,13 @@ pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
 }
 
 #[inline(never)]
-fn strict_fields_hashed<'de, A: MapAccess<'de>>(
+fn strict_fields_hashed<'de, V, A: MapAccess<'de>>(
     entries: &mut A,
-    mut fields: Vec<(String, Value)>,
-    mut key: String,
-) -> Result<Vec<(String, Value)>, A::Error> {
-    let mut hashed: HashSet<String> = HashSet::with_capacity(fields.len() + 1);
+    mut fields: Vec<(Cow<'de, str>, V)>,
+    mut key: Cow<'de, str>,
+    read_val: &mut impl FnMut(&str, &mut A) -> Result<V, A::Error>,
+) -> Result<Vec<(Cow<'de, str>, V)>, A::Error> {
+    let mut hashed: HashSet<Cow<'de, str>> = HashSet::with_capacity(fields.len() + 1);
     for (known, _) in &fields {
         hashed.insert(known.clone());
     }
@@ -109,36 +110,40 @@ fn strict_fields_hashed<'de, A: MapAccess<'de>>(
         if !hashed.insert(key.clone()) {
             return Err(duplicate_field_error(&key));
         }
-        fields.push((key, entries.next_value_seed(StrictValue)?));
-        let Some(next) = entries.next_key::<String>()? else {
+        let val = read_val(&key, entries)?;
+        fields.push((key, val));
+        let Some(next) = entries.next_key_seed(crate::kind_read::KEY)? else {
             return Ok(fields);
         };
         key = next;
     }
 }
 
-pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
+pub(crate) fn strict_fields_with<'de, V, A: MapAccess<'de>>(
     entries: &mut A,
-) -> Result<Vec<(String, Value)>, A::Error> {
-    let Some(first_key) = entries.next_key::<String>()? else {
+    cap: usize,
+    mut read_val: impl FnMut(&str, &mut A) -> Result<V, A::Error>,
+) -> Result<Vec<(Cow<'de, str>, V)>, A::Error> {
+    let Some(first_key) = entries.next_key_seed(crate::kind_read::KEY)? else {
         return Ok(Vec::new());
     };
-    let first_value = entries.next_value_seed(StrictValue)?;
-    let mut fields: Vec<(String, Value)> = Vec::with_capacity(8);
+    let first_value = read_val(&first_key, entries)?;
+    let mut fields = Vec::with_capacity(cap);
     fields.push((first_key, first_value));
-    while let Some(key) = entries.next_key::<String>()? {
+    while let Some(key) = entries.next_key_seed(crate::kind_read::KEY)? {
         if fields.len() == WALKED_KEYS {
-            return strict_fields_hashed(entries, fields, key);
+            return strict_fields_hashed(entries, fields, key, &mut read_val);
         }
         if fields.iter().any(|(known, _)| *known == key) {
             return Err(duplicate_field_error(&key));
         }
-        fields.push((key, entries.next_value_seed(StrictValue)?));
+        let val = read_val(&key, entries)?;
+        fields.push((key, val));
     }
     Ok(fields)
 }
 
-/// More keys than any object read by [`strict_fields`] has by its shape; past it a hashed set
+/// More keys than any object read by [`strict_fields_with`] has by its shape; past it a hashed set
 /// finds a repeat, so a client's object of many keys cannot make the check quadratic.
 const WALKED_KEYS: usize = 16;
 
@@ -270,7 +275,8 @@ mod tests {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-                strict_fields(&mut entries)
+                strict_fields_with(&mut entries, 8, |_, e| e.next_value_seed(StrictValue))
+                    .map(|v| v.into_iter().map(|(k, v)| (k.into_owned(), v)).collect())
             }
         }
 
@@ -312,7 +318,8 @@ mod tests {
                 formatter.write_str("an object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-                strict_fields(&mut entries)
+                strict_fields_with(&mut entries, 8, |_, e| e.next_value_seed(StrictValue))
+                    .map(|v| v.into_iter().map(|(k, v)| (k.into_owned(), v)).collect())
             }
         }
         let read_fields = |text: &str| {
