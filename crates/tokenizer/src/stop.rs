@@ -3277,7 +3277,7 @@ mod tests {
             dec.process_token_into_tracking(id, &mut out, idx == 0, None)
                 .unwrap();
         }
-        assert_eq!(out, "+nd\u{FFFD}+tail");
+        assert_eq!(out, "+nd\u{FFFD}+tail"); // codespell:ignore nd
         assert_eq!(
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
             vec![0..6]
