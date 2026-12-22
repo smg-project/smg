@@ -12,7 +12,7 @@ use prost::Message;
 use rustc_hash::FxHashMap;
 use smg_grpc_client::common_proto::{self as common, kv_cache_event, KvCacheTier};
 
-use crate::kv_wire::{names_main, MAIN_ATTENTION_KINDS};
+use crate::kv_wire::{names_main, prefer_positive_window, MAIN_ATTENTION_KINDS};
 
 /// The gateway's `COPIES_CAP` in `crates/worker/src/kv_events/apply.rs`, mirrored so a snapshot
 /// rebuilds the counts the gateway would hold.
@@ -559,7 +559,8 @@ impl LiveState {
                 tail.group_idx = Some(*group);
                 if tail.kv_cache_spec_kind.is_none() {
                     tail.kv_cache_spec_kind = Some(kind.clone());
-                    tail.kv_cache_spec_sliding_window = *window;
+                    tail.kv_cache_spec_sliding_window =
+                        prefer_positive_window(*window, tail.kv_cache_spec_sliding_window);
                 }
                 self.order += 1;
                 SlotBlock {
@@ -642,7 +643,10 @@ impl LiveState {
                     match signals.iter_mut().find(|(g, _, _)| *g == group) {
                         Some((_, prev_kind, prev_window)) if prev_kind == kind => {
                             if prev_window.is_none_or(|size| size == 0) {
-                                *prev_window = stored.kv_cache_spec_sliding_window.or(*prev_window);
+                                *prev_window = prefer_positive_window(
+                                    stored.kv_cache_spec_sliding_window,
+                                    *prev_window,
+                                );
                             }
                         }
                         Some(_) => {}
@@ -808,6 +812,14 @@ impl LiveState {
         out
     }
 
+    fn window_signals(&self) -> Vec<(Option<i32>, Vec<SignalGroup>)> {
+        self.rank_signals
+            .iter()
+            .filter(|(_, (main_shown, signals))| !*main_shown && !signals.is_empty())
+            .map(|(&rank, (_, signals))| (rank, signals.clone()))
+            .collect()
+    }
+
     /// The live set as it stands, with token chunks shared copy-on-write.
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
@@ -824,6 +836,7 @@ impl LiveState {
             ranks,
             blocks: self.blocks,
             hybrid_non_main: self.hybrid_non_main(),
+            window_signals: self.window_signals(),
         }
     }
 
@@ -831,6 +844,7 @@ impl LiveState {
         self.copy_id += 1;
         let id = self.copy_id;
         let hybrid_non_main = self.hybrid_non_main();
+        let window_signals = self.window_signals();
         let mut ranks = Vec::new();
         for (rank, blocks) in &mut self.ranks {
             if blocks.is_empty() {
@@ -851,6 +865,7 @@ impl LiveState {
             at: 0,
             blocks: self.blocks,
             hybrid_non_main,
+            window_signals,
         }
     }
 
@@ -970,6 +985,7 @@ pub(crate) struct SnapshotCopy {
     at: usize,
     blocks: u64,
     hybrid_non_main: Vec<u32>,
+    window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
 impl SnapshotCopy {
@@ -982,6 +998,7 @@ impl SnapshotCopy {
                 .collect(),
             blocks: self.blocks,
             hybrid_non_main: self.hybrid_non_main,
+            window_signals: self.window_signals,
         }
     }
 }
@@ -996,6 +1013,7 @@ pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     pub(crate) blocks: u64,
     pub(crate) hybrid_non_main: Vec<u32>,
+    pub(crate) window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
 impl Snapshot {
@@ -1018,6 +1036,7 @@ pub struct SnapshotChunks {
     cuts: Vec<(usize, usize, usize)>,
     stamps: Vec<(Option<i32>, u64, u64)>,
     hybrid_non_main: Vec<u32>,
+    window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
     count: u32,
     next: u32,
     timestamp: f64,
@@ -1030,6 +1049,7 @@ impl SnapshotChunks {
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
         let hybrid_non_main = snapshot.hybrid_non_main;
+        let window_signals = snapshot.window_signals;
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
             .ranks
             .into_iter()
@@ -1110,6 +1130,7 @@ impl SnapshotChunks {
             cuts: chunks,
             stamps,
             hybrid_non_main,
+            window_signals,
             count,
             next: 0,
             timestamp,
@@ -1164,9 +1185,15 @@ impl SnapshotChunks {
             });
         }
         if let Some(&(rank_index, start, end)) = self.cuts.get(index as usize) {
+            let signals = self
+                .window_signals
+                .iter()
+                .find(|(rank, _)| *rank == self.ranks[rank_index].0)
+                .map_or(&[][..], |(_, signals)| signals.as_slice());
             stored_events(
                 &self.ranks[rank_index].1[start..end],
                 &self.hybrid_non_main,
+                signals,
                 &mut events,
             );
         }
@@ -1328,6 +1355,7 @@ fn is_copy(units: &[Arc<LiveBlock>], at: usize) -> bool {
 fn stored_events(
     units: &[Arc<LiveBlock>],
     hybrid_non_main: &[u32],
+    window_signals: &[SignalGroup],
     events: &mut Vec<common::KvCacheEvent>,
 ) {
     let mut start = 0;
@@ -1344,18 +1372,42 @@ fn stored_events(
                 end += 1;
             }
         }
-        events.push(stored_event(&units[start..end], hybrid_non_main));
+        events.push(stored_event(
+            &units[start..end],
+            hybrid_non_main,
+            window_signals,
+        ));
         start = end;
     }
 }
 
-fn stored_event(run: &[Arc<LiveBlock>], hybrid_non_main: &[u32]) -> common::KvCacheEvent {
+fn stored_event(
+    run: &[Arc<LiveBlock>],
+    hybrid_non_main: &[u32],
+    window_signals: &[SignalGroup],
+) -> common::KvCacheEvent {
     let tail = &run[0].tail;
     let strip_group = run[0].lane == MAIN_LANE
         && tail.kv_cache_spec_kind.is_none()
         && tail
             .group_idx
             .is_some_and(|group| hybrid_non_main.contains(&group));
+    let signal = (!strip_group
+        && run[0].lane == MAIN_LANE
+        && tail.kv_cache_spec_kind.is_none()
+        && run.iter().all(|block| !block.tokens.is_empty()))
+    .then(|| {
+        tail.group_idx
+            .and_then(|group| window_signals.iter().find(|(g, _, _)| *g == group))
+    })
+    .flatten();
+    let kv_cache_spec_kind = signal
+        .map(|(_, kind, _)| kind.clone())
+        .or_else(|| tail.kv_cache_spec_kind.clone());
+    let kv_cache_spec_sliding_window = match signal {
+        Some((_, _, window)) => prefer_positive_window(*window, tail.kv_cache_spec_sliding_window),
+        None => tail.kv_cache_spec_sliding_window,
+    };
     common::KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
@@ -1378,8 +1430,8 @@ fn stored_event(run: &[Arc<LiveBlock>], hybrid_non_main: &[u32]) -> common::KvCa
             tier: tail.tier,
             medium: tail.medium.clone(),
             group_idx: if strip_group { None } else { tail.group_idx },
-            kv_cache_spec_kind: tail.kv_cache_spec_kind.clone(),
-            kv_cache_spec_sliding_window: tail.kv_cache_spec_sliding_window,
+            kv_cache_spec_kind,
+            kv_cache_spec_sliding_window,
             locality: tail.locality,
             ownership: tail.ownership.clone(),
             session_id: tail.session_id.clone(),

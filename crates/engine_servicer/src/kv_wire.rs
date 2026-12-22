@@ -940,7 +940,57 @@ impl KindlessEntry {
 struct CachedNamespace {
     lora_name: Option<String>,
     cache_salt: Option<String>,
+    /// `cache_salt` came from extra keys, whose first text key is vLLM's LoRA name when
+    /// `lora_name` is omitted; a later matching LoRA name falls back to `alt_salt`.
     salt_inferred: bool,
+    alt_salt: Option<String>,
+}
+
+fn merge_nameless_namespace(
+    existing: &CachedNamespace,
+    ns: &CachedNamespace,
+) -> Arc<CachedNamespace> {
+    let lora_name = ns.lora_name.clone().or_else(|| existing.lora_name.clone());
+    let (ns_salt, ns_inferred, ns_alt) =
+        if ns.salt_inferred && ns.cache_salt.is_some() && ns.cache_salt == lora_name {
+            (ns.alt_salt.clone(), false, None)
+        } else {
+            let inferred = ns.salt_inferred && lora_name.is_none();
+            (
+                ns.cache_salt.clone(),
+                inferred,
+                inferred.then(|| ns.alt_salt.clone()).flatten(),
+            )
+        };
+    let (cache_salt, salt_inferred, alt_salt) =
+        if ns.salt_inferred && !existing.salt_inferred && existing.cache_salt.is_some() {
+            (existing.cache_salt.clone(), false, None)
+        } else if ns_salt.is_some() {
+            if ns_inferred && existing.salt_inferred && existing.cache_salt == ns_salt {
+                (ns_salt, true, ns_alt.or_else(|| existing.alt_salt.clone()))
+            } else {
+                (ns_salt, ns_inferred, ns_alt)
+            }
+        } else if existing.salt_inferred
+            && existing.cache_salt.is_some()
+            && existing.cache_salt == lora_name
+        {
+            (existing.alt_salt.clone(), false, None)
+        } else {
+            let inferred =
+                existing.salt_inferred && lora_name.is_none() && existing.cache_salt.is_some();
+            (
+                existing.cache_salt.clone(),
+                inferred,
+                inferred.then(|| existing.alt_salt.clone()).flatten(),
+            )
+        };
+    Arc::new(CachedNamespace {
+        lora_name,
+        cache_salt,
+        salt_inferred,
+        alt_salt,
+    })
 }
 
 #[derive(Default)]
@@ -1293,17 +1343,39 @@ fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
     Some(common::KvBlockExtraKey { key: Some(key) })
 }
 
-fn salt_from_extra_keys(
+fn salts_from_extra_keys(
     extra_keys: Option<&[Option<Vec<ExtraKey>>]>,
     lora_name: Option<&str>,
-) -> Option<String> {
-    let first = extra_keys?.first()?.as_ref()?;
-    first.iter().find_map(|key| match key {
-        ExtraKey::Text(text) if Some(text.as_str()) != lora_name && !text.is_empty() => {
-            Some(text.clone())
+) -> (Option<String>, Option<String>) {
+    let Some(first_keys) = extra_keys.and_then(|keys| keys.first()?.as_ref()) else {
+        return (None, None);
+    };
+    let mut first: Option<&str> = None;
+    let mut second: Option<&str> = None;
+    for key in first_keys {
+        if let ExtraKey::Text(text) = key {
+            if text.is_empty() || Some(text.as_str()) == lora_name {
+                continue;
+            }
+            match first {
+                None => first = Some(text.as_str()),
+                Some(prev) if prev != text.as_str() => {
+                    second = Some(text.as_str());
+                    break;
+                }
+                Some(_) => {}
+            }
         }
-        _ => None,
-    })
+    }
+    (first.map(str::to_owned), second.map(str::to_owned))
+}
+
+pub(crate) fn prefer_positive_window(primary: Option<u32>, fallback: Option<u32>) -> Option<u32> {
+    primary
+        .filter(|&size| size > 0)
+        .or_else(|| fallback.filter(|&size| size > 0))
+        .or(primary)
+        .or(fallback)
 }
 
 fn local_tier(tail: &EventTail) -> Option<KvCacheTier> {
@@ -1502,6 +1574,7 @@ impl Normalizer {
             state.groups.insert(group, true);
             state.advertised_specs.remove(&group);
         } else {
+            state.groups.insert(group, false);
             let prev_window = state
                 .advertised_specs
                 .get(&group)
@@ -1511,7 +1584,7 @@ impl Normalizer {
                 group,
                 (
                     kind.clone(),
-                    tail.kv_cache_spec_sliding_window.or(prev_window),
+                    prefer_positive_window(tail.kv_cache_spec_sliding_window, prev_window),
                 ),
             );
         }
@@ -1525,7 +1598,7 @@ impl Normalizer {
             if tail.kv_cache_spec_kind.is_none() {
                 tail.kv_cache_spec_kind = Some(kind.clone());
                 tail.kv_cache_spec_sliding_window =
-                    tail.kv_cache_spec_sliding_window.or(*sliding_window);
+                    prefer_positive_window(*sliding_window, tail.kv_cache_spec_sliding_window);
             } else if tail.kv_cache_spec_kind.as_ref() == Some(kind) {
                 tail.kv_cache_spec_sliding_window =
                     tail.kv_cache_spec_sliding_window.or(*sliding_window);
@@ -1547,7 +1620,10 @@ impl Normalizer {
         for event in &batch.events {
             match event {
                 WireEvent::BlockStored(stored) => {
-                    has_window_size |= stored.tail.kv_cache_spec_sliding_window.is_some();
+                    has_window_size |= stored
+                        .tail
+                        .kv_cache_spec_sliding_window
+                        .is_some_and(|size| size > 0);
                     self.record_group(rank, &stored.tail, Some(stored));
                 }
                 WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, None),
@@ -1580,25 +1656,25 @@ impl Normalizer {
                 };
                 if state.suppressed_groups.contains(&g) {
                     if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
-                        let win = win.or_else(|| {
-                            kinds
-                                .get(&g)
-                                .filter(|(prev_kind, _)| *prev_kind == kind)
-                                .and_then(|(_, prev_win)| *prev_win)
-                        });
+                        let prev = kinds
+                            .get(&g)
+                            .filter(|(prev_kind, _)| *prev_kind == kind)
+                            .and_then(|(_, prev_win)| *prev_win);
                         if s.tail.kv_cache_spec_sliding_window.is_none() {
-                            s.tail.kv_cache_spec_sliding_window = win;
+                            s.tail.kv_cache_spec_sliding_window = win.or(prev);
                         }
-                        kinds.insert(g, (kind, win));
+                        kinds.insert(g, (kind, prefer_positive_window(win, prev)));
                     } else if s.tail.kv_cache_spec_kind.is_none() {
                         if let Some((kind, win)) = kinds.get(&g) {
                             s.tail.kv_cache_spec_kind = Some(kind.clone());
                             s.tail.kv_cache_spec_sliding_window =
-                                s.tail.kv_cache_spec_sliding_window.or(*win);
+                                prefer_positive_window(*win, s.tail.kv_cache_spec_sliding_window);
                         }
                     }
                 } else if state.groups.get(&g) == Some(&false)
-                    && s.tail.kv_cache_spec_sliding_window.is_some()
+                    && s.tail
+                        .kv_cache_spec_sliding_window
+                        .is_some_and(|size| size > 0)
                     && !backfilled.contains(&g)
                 {
                     if let Some((adv_kind, adv_win)) = state.advertised_specs.get_mut(&g) {
@@ -1707,8 +1783,11 @@ impl Normalizer {
             let main = match tail.kv_cache_spec_kind.as_deref() {
                 Some(kind) => {
                     let main = MAIN_ATTENTION_KINDS.contains(&kind);
-                    if learn_group && !main && state.groups.insert(group, false) != Some(false) {
-                        state.suppressed_groups.insert(group);
+                    if learn_group && !main {
+                        if let Entry::Vacant(entry) = state.groups.entry(group) {
+                            entry.insert(false);
+                            state.suppressed_groups.insert(group);
+                        }
                     }
                     main
                 }
@@ -1893,10 +1972,15 @@ impl Normalizer {
 
         let lora_name = stored.lora_name.filter(|name| !name.is_empty());
         let explicit_salt = stored.cache_salt.filter(|salt| !salt.is_empty());
-        let mut salt_inferred = explicit_salt.is_none();
-        let cache_salt = explicit_salt
-            .or_else(|| salt_from_extra_keys(stored.extra_keys.as_deref(), lora_name.as_deref()));
-        salt_inferred &= cache_salt.is_some();
+        let (cache_salt, mut salt_inferred, mut alt_salt) = match explicit_salt {
+            Some(salt) => (Some(salt), false, None),
+            None => {
+                let (first, second) =
+                    salts_from_extra_keys(stored.extra_keys.as_deref(), lora_name.as_deref());
+                let inferred = lora_name.is_none() && first.is_some();
+                (first, inferred, inferred.then_some(second).flatten())
+            }
+        };
         let mut namespace = Namespace {
             lora_name,
             cache_salt,
@@ -1927,20 +2011,37 @@ impl Normalizer {
                 if namespace.lora_name.is_none() {
                     namespace.lora_name.clone_from(&parent.lora_name);
                 }
-                if salt_inferred && namespace.cache_salt == namespace.lora_name {
-                    namespace.cache_salt = salt_from_extra_keys(
-                        stored.extra_keys.as_deref(),
-                        namespace.lora_name.as_deref(),
-                    );
-                    salt_inferred = namespace.cache_salt.is_some();
+                if salt_inferred && namespace.lora_name.is_some() {
+                    if namespace.cache_salt == namespace.lora_name {
+                        namespace.cache_salt = alt_salt.take();
+                    } else {
+                        alt_salt = None;
+                    }
+                    salt_inferred = false;
                 }
-                if namespace.cache_salt.is_none()
-                    && !(parent.salt_inferred
+                if salt_inferred && parent.cache_salt == namespace.cache_salt {
+                    if !parent.salt_inferred {
+                        salt_inferred = false;
+                        alt_salt = None;
+                    } else if alt_salt.is_none() {
+                        alt_salt.clone_from(&parent.alt_salt);
+                    }
+                }
+                if namespace.cache_salt.is_none() {
+                    if parent.salt_inferred
                         && parent.cache_salt.is_some()
-                        && parent.cache_salt == namespace.lora_name)
-                {
-                    namespace.cache_salt.clone_from(&parent.cache_salt);
-                    salt_inferred = parent.salt_inferred && namespace.cache_salt.is_some();
+                        && parent.cache_salt == namespace.lora_name
+                    {
+                        namespace.cache_salt.clone_from(&parent.alt_salt);
+                        salt_inferred = false;
+                        alt_salt = None;
+                    } else {
+                        namespace.cache_salt.clone_from(&parent.cache_salt);
+                        salt_inferred = parent.salt_inferred
+                            && namespace.lora_name.is_none()
+                            && namespace.cache_salt.is_some();
+                        alt_salt = salt_inferred.then(|| parent.alt_salt.clone()).flatten();
+                    }
                 }
             }
         }
@@ -1949,6 +2050,7 @@ impl Normalizer {
                 lora_name: namespace.lora_name.clone(),
                 cache_salt: namespace.cache_salt.clone(),
                 salt_inferred,
+                alt_salt,
             })
         });
         if track_copies {
@@ -1973,7 +2075,24 @@ impl Normalizer {
                     Some(copies) => {
                         *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
                         if let Some(ns) = &stored_namespace {
-                            blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                            let to_store = if ns.salt_inferred
+                                && blocks_state
+                                    .namespaces
+                                    .get(&hash.0)
+                                    .is_some_and(|existing| {
+                                        !existing.salt_inferred
+                                            && existing.cache_salt == ns.cache_salt
+                                    }) {
+                                Arc::new(CachedNamespace {
+                                    lora_name: ns.lora_name.clone(),
+                                    cache_salt: ns.cache_salt.clone(),
+                                    salt_inferred: false,
+                                    alt_salt: None,
+                                })
+                            } else {
+                                Arc::clone(ns)
+                            };
+                            blocks_state.namespaces.insert(hash.0, to_store);
                         } else if !blocks_state.namespaces.is_empty() {
                             blocks_state.namespaces.remove(&hash.0);
                         }
@@ -2013,38 +2132,28 @@ impl Normalizer {
                 match &stored_namespace {
                     Some(ns) => {
                         let merged = if parent_unresolved
-                            && (ns.lora_name.is_none() || ns.cache_salt.is_none())
+                            && (ns.lora_name.is_none()
+                                || ns.cache_salt.is_none()
+                                || ns.salt_inferred)
                         {
                             blocks_state
                                 .nameless_namespaces
                                 .get(hash.0)
-                                .map(|existing| {
-                                    let lora_name =
-                                        ns.lora_name.clone().or_else(|| existing.lora_name.clone());
-                                    let (ns_salt, ns_inferred) =
-                                        if ns.salt_inferred && ns.cache_salt == lora_name {
-                                            let salt = salt_from_extra_keys(
-                                                stored.extra_keys.as_deref(),
-                                                lora_name.as_deref(),
-                                            );
-                                            let inferred = salt.is_some();
-                                            (salt, inferred)
-                                        } else {
-                                            (ns.cache_salt.clone(), ns.salt_inferred)
-                                        };
-                                    let (cache_salt, inferred) = if ns_salt.is_some() {
-                                        (ns_salt, ns_inferred)
-                                    } else if existing.salt_inferred
-                                        && existing.cache_salt == lora_name
-                                    {
-                                        (None, false)
-                                    } else {
-                                        (existing.cache_salt.clone(), existing.salt_inferred)
-                                    };
+                                .map(|existing| merge_nameless_namespace(existing, ns))
+                                .unwrap_or_else(|| Arc::clone(ns))
+                        } else if ns.salt_inferred {
+                            blocks_state
+                                .nameless_namespaces
+                                .get(hash.0)
+                                .filter(|existing| {
+                                    !existing.salt_inferred && existing.cache_salt == ns.cache_salt
+                                })
+                                .map(|_| {
                                     Arc::new(CachedNamespace {
-                                        lora_name,
-                                        cache_salt,
-                                        salt_inferred: inferred,
+                                        lora_name: ns.lora_name.clone(),
+                                        cache_salt: ns.cache_salt.clone(),
+                                        salt_inferred: false,
+                                        alt_salt: None,
                                     })
                                 })
                                 .unwrap_or_else(|| Arc::clone(ns))

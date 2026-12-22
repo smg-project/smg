@@ -4476,3 +4476,473 @@ fn nameless_duplicate_merge_discards_contradicted_inferred_salt() {
     assert_eq!(child_reverse.lora_name.as_deref(), Some("adapter"));
     assert_eq!(child_reverse.cache_salt, None);
 }
+
+#[test]
+fn window_only_pre_advertisement_kindless_store_restarts_snapshot_subscriber() {
+    use crate::kv_state::{LiveState, SnapshotChunks};
+
+    let kindless_g1 = with(
+        with(store(&[1], None, &[5, 6, 7, 8]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let window_g1 = window(&[9], None, &[1, 2, 3, 4]);
+    let real_main = store(&[2], None, &[9, 10, 11, 12]);
+
+    let (batches, _) = normalize_all(vec![
+        one(vec![kindless_g1]),
+        one(vec![window_g1]),
+        one(vec![remove_in(&[9], 1)]),
+        one(vec![real_main]),
+    ]);
+
+    let mut live_state = LiveState::new();
+    for batch in &batches[..3] {
+        live_state.apply(batch);
+    }
+    let cut = batches[2].sequence_number;
+    let direct_snapshot: Vec<_> = SnapshotChunks::at(live_state.snapshot(), cut, 3.0, 0).collect();
+
+    let mut copy = live_state.begin_snapshot();
+    let _ = live_state.copy_snapshot(&mut copy, 1);
+    live_state.apply(&batches[3]);
+    while !live_state.copy_snapshot(&mut copy, 10).0 {}
+    let stepped_snapshot: Vec<_> = SnapshotChunks::at(copy.finish(), cut, 3.0, 0).collect();
+
+    for snapshot in [&direct_snapshot, &stepped_snapshot] {
+        let stamped = snapshot
+            .iter()
+            .flat_map(|batch| &batch.events)
+            .find_map(|ev| match &ev.data {
+                Some(kv_cache_event::Data::Stored(s))
+                    if s.blocks.iter().any(|b| b.block_hash == 1) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .expect("hash 1 replayed in snapshot");
+        assert_eq!(
+            stamped.kv_cache_spec_kind.as_deref(),
+            Some("sliding_window")
+        );
+        assert_eq!(stamped.kv_cache_spec_sliding_window, Some(128));
+    }
+
+    let live_tail: Vec<_> = batches
+        .iter()
+        .filter(|batch| batch.sequence_number > cut)
+        .collect();
+    assert_eq!(live_tail.len(), 1);
+
+    let replay_worker = |stream: &[&common::KvEventBatch]| {
+        let mut main_shown = false;
+        let mut main_signal_groups: Vec<u32> = Vec::new();
+        let mut non_main_groups: FxHashSet<u32> = FxHashSet::default();
+        let mut main_hits: FxHashSet<i64> = FxHashSet::default();
+        let mut restarted = false;
+
+        for batch in stream {
+            for ev in &batch.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    if names_main(s.kv_cache_spec_kind.as_deref(), s.group_idx) && !main_shown {
+                        main_shown = true;
+                        if !main_signal_groups.is_empty() {
+                            for g in std::mem::take(&mut main_signal_groups) {
+                                non_main_groups.insert(g);
+                            }
+                            main_hits.clear();
+                            restarted = true;
+                        }
+                    }
+                }
+            }
+            for ev in &batch.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    if let (Some(kind), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        if !MAIN_ATTENTION_KINDS.contains(&kind) {
+                            let tokenful = !s.blocks.is_empty()
+                                && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                            if main_shown || !tokenful {
+                                non_main_groups.insert(g);
+                            } else if !main_signal_groups.contains(&g) {
+                                main_signal_groups.push(g);
+                            }
+                        }
+                    }
+                }
+            }
+            for ev in &batch.events {
+                match &ev.data {
+                    Some(kv_cache_event::Data::Stored(s)) => {
+                        let tokenful = !s.blocks.is_empty()
+                            && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                        let is_main = match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                            (Some(kind), _) if MAIN_ATTENTION_KINDS.contains(&kind) => true,
+                            (Some(_), Some(_)) => tokenful && !main_shown,
+                            (Some(_), None) => false,
+                            (None, Some(g)) => {
+                                main_signal_groups.contains(&g) || !non_main_groups.contains(&g)
+                            }
+                            (None, None) => true,
+                        };
+                        if is_main && tokenful {
+                            for b in &s.blocks {
+                                main_hits.insert(b.block_hash);
+                            }
+                        }
+                    }
+                    Some(kv_cache_event::Data::Removed(r)) => {
+                        let is_main = match r.group_idx {
+                            Some(g) => {
+                                main_signal_groups.contains(&g) || !non_main_groups.contains(&g)
+                            }
+                            None => true,
+                        };
+                        if is_main {
+                            for h in &r.block_hashes {
+                                main_hits.remove(h);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (restarted, main_hits, non_main_groups)
+    };
+
+    let live_refs: Vec<_> = batches.iter().collect();
+    let (live_restarted, live_hits, live_groups) = replay_worker(&live_refs);
+    assert!(live_restarted);
+    assert!(!live_hits.contains(&1) && live_hits.contains(&2));
+    for snapshot in [&direct_snapshot, &stepped_snapshot] {
+        let fresh_refs: Vec<_> = snapshot.iter().chain(live_tail.iter().copied()).collect();
+        let (fresh_restarted, fresh_hits, fresh_groups) = replay_worker(&fresh_refs);
+        assert!(fresh_restarted);
+        assert_eq!(fresh_hits, live_hits);
+        assert_eq!(fresh_groups, live_groups);
+        assert!(fresh_groups.contains(&1));
+    }
+}
+
+#[test]
+fn rejected_non_main_and_main_stores_do_not_suppress_known_main_eviction() {
+    let main_g2 = with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(2));
+    let bad_window_g2 = with(window(&[6], Some(6), &[1, 2, 3, 4]), "group_idx", json!(2));
+    let bad_main_g2 = with(store(&[7], Some(7), &[1, 2, 3, 4]), "group_idx", json!(2));
+    let remove_g2 = remove_in(&[1], 2);
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![main_g2]),
+        one(vec![bad_window_g2, bad_main_g2]),
+        one(vec![remove_g2]),
+    ]);
+
+    assert_eq!(batches[0].events.len(), 1);
+    assert!(batches[1].events.is_empty());
+    assert_eq!(batches[2].events.len(), 1);
+    let rem = removed(&batches[2].events[0]);
+    assert_eq!(rem.block_hashes, vec![1]);
+    assert_eq!(rem.group_idx, Some(2));
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::SelfReferencingHashes),
+        2
+    );
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        0
+    );
+}
+
+#[test]
+fn kindless_window_store_with_zero_size_prefers_learned_positive_window() {
+    use kv_index::{
+        groups::{GroupKind, WorkerGroups},
+        ContentHash, SequenceHash,
+    };
+
+    use crate::kv_state::{LiveState, SnapshotChunks};
+
+    let window_g1_128 = |hashes: &[i64], tokens: &[u32]| {
+        with(
+            window(hashes, None, tokens),
+            "kv_cache_spec_sliding_window",
+            json!(128),
+        )
+    };
+    let kindless_g1_zero = with(
+        with(
+            with(store(&[2], None, &[5, 6, 7, 8]), "group_idx", json!(1)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        ),
+        "kv_cache_spec_sliding_window",
+        json!(0),
+    );
+    let main_123 = store(&[1, 2, 3], None, &(1..=12).collect::<Vec<u32>>());
+
+    let (batches, _) = normalize_all(vec![
+        one(vec![window_g1_128(&[1], &[1, 2, 3, 4])]),
+        one(vec![kindless_g1_zero]),
+        one(vec![main_123, window_g1_128(&[3], &[9, 10, 11, 12])]),
+        one(vec![remove_in(&[3], 1)]),
+    ]);
+
+    let stamped = stored(&batches[1].events[0]);
+    assert_eq!(
+        stamped.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(stamped.kv_cache_spec_sliding_window, Some(128));
+
+    let mut live_state = LiveState::new();
+    for batch in &batches {
+        live_state.apply(batch);
+    }
+    let cut = batches.last().unwrap().sequence_number;
+    let snapshot: Vec<_> = SnapshotChunks::at(live_state.snapshot(), cut, 4.0, 0).collect();
+
+    let groups = WorkerGroups::new();
+    for batch in &snapshot {
+        for ev in &batch.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                if names_main(s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                    let blocks: Vec<_> = s
+                        .blocks
+                        .iter()
+                        .map(|b| {
+                            (
+                                SequenceHash::from(b.block_hash),
+                                ContentHash(b.block_hash as u64),
+                            )
+                        })
+                        .collect();
+                    groups.main_stored(s.parent_block_hash.map(SequenceHash::from), &blocks);
+                } else if let (Some("sliding_window"), Some(g)) =
+                    (s.kv_cache_spec_kind.as_deref(), s.group_idx)
+                {
+                    let width = s.blocks.first().map_or(0, |b| b.block_size.max(0) as u32);
+                    groups.learn(
+                        g,
+                        Some(GroupKind::SlidingWindow {
+                            window: s.kv_cache_spec_sliding_window.unwrap_or(0),
+                        }),
+                        width,
+                    );
+                    let hashes: Vec<_> = s
+                        .blocks
+                        .iter()
+                        .map(|b| SequenceHash::from(b.block_hash))
+                        .collect();
+                    groups.stored(1u16 << g, &hashes);
+                }
+            }
+        }
+    }
+    let g1 = groups
+        .groups()
+        .into_iter()
+        .find(|g| g.index == 1)
+        .expect("group 1 replayed from snapshot");
+    assert_eq!(g1.kind, GroupKind::SlidingWindow { window: 128 });
+    assert_eq!(g1.placed, 2);
+
+    let kindless_g3_zero = with(
+        with(
+            with(store(&[11], None, &[5, 6, 7, 8]), "group_idx", json!(3)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        ),
+        "kv_cache_spec_sliding_window",
+        json!(0),
+    );
+    let window_g3_64 = with(
+        with(window(&[12], None, &[9, 10, 11, 12]), "group_idx", json!(3)),
+        "kv_cache_spec_sliding_window",
+        json!(64),
+    );
+    let (suppressed_batches, _) = normalize_all(vec![
+        one(vec![store(&[11, 12], None, &(1..=8).collect::<Vec<u32>>())]),
+        one(vec![kindless_g3_zero, window_g3_64]),
+    ]);
+    assert_eq!(suppressed_batches[1].events.len(), 2);
+    assert_eq!(
+        stored(&suppressed_batches[1].events[0]).kv_cache_spec_sliding_window,
+        Some(64)
+    );
+}
+
+#[test]
+fn nameless_duplicate_preserves_explicit_salt_provenance() {
+    let explicit_nameless = with(
+        with(
+            with(
+                window(&[2], Some(1), &[5, 6, 7, 8]),
+                "group_idx",
+                Value::Null,
+            ),
+            "cache_salt",
+            json!("adapter"),
+        ),
+        "extra_keys",
+        json!([["adapter"]]),
+    );
+    let inferred_repeat = with(
+        with(
+            window(&[2], Some(1), &[5, 6, 7, 8]),
+            "group_idx",
+            Value::Null,
+        ),
+        "extra_keys",
+        json!([["adapter"]]),
+    );
+    let child_naming_lora = |hash: i64, parent: i64| {
+        with(
+            with(
+                with(
+                    store(&[hash], Some(parent), &[9, 10, 11, 12]),
+                    "group_idx",
+                    Value::Null,
+                ),
+                "kv_cache_spec_kind",
+                Value::Null,
+            ),
+            "lora_name",
+            json!("adapter"),
+        )
+    };
+    let explicit_root = with(
+        with(
+            with(window(&[12], None, &[5, 6, 7, 8]), "group_idx", Value::Null),
+            "cache_salt",
+            json!("adapter"),
+        ),
+        "extra_keys",
+        json!([["adapter"]]),
+    );
+    let inferred_root_repeat = with(
+        with(window(&[12], None, &[5, 6, 7, 8]), "group_idx", Value::Null),
+        "extra_keys",
+        json!([["adapter"]]),
+    );
+    let explicit_main = with(
+        with(
+            store(&[22], None, &[5, 6, 7, 8]),
+            "cache_salt",
+            json!("adapter"),
+        ),
+        "extra_keys",
+        json!([["adapter"]]),
+    );
+    let inferred_main_repeat = with(
+        store(&[22], None, &[5, 6, 7, 8]),
+        "extra_keys",
+        json!([["adapter"]]),
+    );
+
+    let (batches, _) = normalize_all(vec![
+        one(vec![explicit_nameless]),
+        one(vec![inferred_repeat]),
+        one(vec![child_naming_lora(3, 2)]),
+        one(vec![explicit_root]),
+        one(vec![inferred_root_repeat]),
+        one(vec![child_naming_lora(13, 12)]),
+        one(vec![explicit_main]),
+        one(vec![inferred_main_repeat]),
+        one(vec![child_naming_lora(23, 22)]),
+    ]);
+
+    for idx in [2, 5, 8] {
+        let child = stored(&batches[idx].events[0]);
+        assert_eq!(child.lora_name.as_deref(), Some("adapter"));
+        assert_eq!(child.cache_salt.as_deref(), Some("adapter"));
+    }
+}
+
+#[test]
+fn late_lora_name_promotes_next_distinct_extra_key_as_salt() {
+    let nameless_root = with(
+        with(
+            with(window(&[1], None, &[1, 2, 3, 4]), "group_idx", Value::Null),
+            "lora_id",
+            json!(7),
+        ),
+        "extra_keys",
+        json!([["adapter", "tenant-a"]]),
+    );
+    let kindless_child = |hash: i64, parent: i64, lora: Option<&str>| {
+        let base = with(
+            with(
+                store(&[hash], Some(parent), &[5, 6, 7, 8]),
+                "group_idx",
+                Value::Null,
+            ),
+            "kv_cache_spec_kind",
+            Value::Null,
+        );
+        match lora {
+            Some(name) => with(base, "lora_name", json!(name)),
+            None => base,
+        }
+    };
+    let multihop_root = with(
+        with(
+            with(window(&[11], None, &[1, 2, 3, 4]), "group_idx", Value::Null),
+            "lora_id",
+            json!(7),
+        ),
+        "extra_keys",
+        json!([["adapter", "adapter", "tenant-a"]]),
+    );
+    let dup_first = with(
+        with(
+            with(
+                window(&[22], Some(21), &[1, 2, 3, 4]),
+                "group_idx",
+                Value::Null,
+            ),
+            "lora_id",
+            json!(7),
+        ),
+        "extra_keys",
+        json!([["adapter", "tenant-a"]]),
+    );
+    let dup_late_lora = with(
+        with(
+            window(&[22], Some(21), &[1, 2, 3, 4]),
+            "group_idx",
+            Value::Null,
+        ),
+        "lora_name",
+        json!("adapter"),
+    );
+    let main_root = with(
+        with(store(&[31], None, &[1, 2, 3, 4]), "lora_id", json!(7)),
+        "extra_keys",
+        json!([["adapter", "tenant-a"]]),
+    );
+
+    let (batches, _) = normalize_all(vec![
+        one(vec![nameless_root]),
+        one(vec![kindless_child(2, 1, Some("adapter"))]),
+        one(vec![multihop_root]),
+        one(vec![kindless_child(12, 11, None)]),
+        one(vec![kindless_child(13, 12, Some("adapter"))]),
+        one(vec![dup_first]),
+        one(vec![dup_late_lora]),
+        one(vec![kindless_child(23, 22, None)]),
+        one(vec![main_root]),
+        one(vec![kindless_child(32, 31, Some("adapter"))]),
+    ]);
+
+    for idx in [1, 4, 7, 9] {
+        let child = stored(&batches[idx].events[0]);
+        assert_eq!(child.lora_name.as_deref(), Some("adapter"));
+        assert_eq!(child.cache_salt.as_deref(), Some("tenant-a"));
+    }
+}

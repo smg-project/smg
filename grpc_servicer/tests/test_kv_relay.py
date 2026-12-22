@@ -2051,6 +2051,164 @@ def test_nameless_duplicate_merge_discards_contradicted_inferred_salt():
     assert child_reverse.cache_salt == ""
 
 
+def test_rejected_non_main_and_main_stores_do_not_suppress_known_main_eviction():
+    main_g2 = _store([1], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="full_attention")
+    bad_window_g2 = _store(
+        [6],
+        [1, 2, 3, 4],
+        parent_block_hash=6,
+        group_idx=2,
+        kv_cache_spec_kind="sliding_window",
+    )
+    bad_main_g2 = _store(
+        [7],
+        [1, 2, 3, 4],
+        parent_block_hash=7,
+        group_idx=2,
+        kv_cache_spec_kind="full_attention",
+    )
+    kindless_g2_remove = {
+        "type": "BlockRemoved",
+        "block_hashes": [1],
+        "medium": "GPU",
+        "group_idx": 2,
+    }
+
+    batches, counts = _normalize(
+        [
+            _batch([main_g2]),
+            _batch([bad_window_g2, bad_main_g2]),
+            _batch([kindless_g2_remove]),
+        ]
+    )
+
+    assert len(batches[0].events) == 1
+    assert batches[1].events == []
+    assert len(batches[2].events) == 1
+    assert list(batches[2].events[0].removed.block_hashes) == [1]
+    assert counts.dropped["non_main_attention_group"] == 1
+    assert counts.dropped["self_referencing_hashes"] == 1
+
+
+def test_nameless_duplicate_preserves_explicit_salt_provenance():
+    explicit_nameless = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        cache_salt="adapter",
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    inferred_repeat = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_root = _store(
+        [12],
+        [5, 6, 7, 8],
+        cache_salt="adapter",
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    inferred_root_repeat = _store(
+        [12],
+        [5, 6, 7, 8],
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_main = _store(
+        [22],
+        [5, 6, 7, 8],
+        cache_salt="adapter",
+        extra_keys=[["adapter"]],
+    )
+    inferred_main_repeat = _store(
+        [22],
+        [5, 6, 7, 8],
+        extra_keys=[["adapter"]],
+    )
+
+    batches, _ = _normalize(
+        [
+            _batch([explicit_nameless]),
+            _batch([inferred_repeat]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=2, lora_name="adapter")]),
+            _batch([explicit_root]),
+            _batch([inferred_root_repeat]),
+            _batch([_store([13], [9, 10, 11, 12], parent_block_hash=12, lora_name="adapter")]),
+            _batch([explicit_main]),
+            _batch([inferred_main_repeat]),
+            _batch([_store([23], [9, 10, 11, 12], parent_block_hash=22, lora_name="adapter")]),
+        ]
+    )
+
+    for idx in (2, 5, 8):
+        child = batches[idx].events[0].stored
+        assert child.lora_name == "adapter"
+        assert child.cache_salt == "adapter"
+
+
+def test_late_lora_name_promotes_next_distinct_extra_key_as_salt():
+    nameless_root = _store(
+        [1],
+        [1, 2, 3, 4],
+        lora_id=7,
+        extra_keys=[["adapter", "tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    multihop_root = _store(
+        [11],
+        [1, 2, 3, 4],
+        lora_id=7,
+        extra_keys=[["adapter", "adapter", "tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    dup_first = _store(
+        [22],
+        [1, 2, 3, 4],
+        parent_block_hash=21,
+        lora_id=7,
+        extra_keys=[["adapter", "tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    dup_late_lora = _store(
+        [22],
+        [1, 2, 3, 4],
+        parent_block_hash=21,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    main_root = _store(
+        [31],
+        [1, 2, 3, 4],
+        lora_id=7,
+        extra_keys=[["adapter", "tenant-a"]],
+    )
+
+    batches, _ = _normalize(
+        [
+            _batch([nameless_root]),
+            _batch([_store([2], [5, 6, 7, 8], parent_block_hash=1, lora_name="adapter")]),
+            _batch([multihop_root]),
+            _batch([_store([12], [5, 6, 7, 8], parent_block_hash=11)]),
+            _batch([_store([13], [9, 10, 11, 12], parent_block_hash=12, lora_name="adapter")]),
+            _batch([dup_first]),
+            _batch([dup_late_lora]),
+            _batch([_store([23], [5, 6, 7, 8], parent_block_hash=22)]),
+            _batch([main_root]),
+            _batch([_store([32], [5, 6, 7, 8], parent_block_hash=31, lora_name="adapter")]),
+        ]
+    )
+
+    for idx in (1, 4, 7, 9):
+        child = batches[idx].events[0].stored
+        assert child.lora_name == "adapter"
+        assert child.cache_salt == "tenant-a"
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

@@ -466,14 +466,18 @@ def _is_residency_agent(ownership: str | None) -> bool:
     return ownership is not None and ownership.lower() == _RESIDENCY_AGENT
 
 
-def _salt_from_extra_keys(extra_keys, lora_name: str | None) -> str | None:
-    """vLLM's cache salt: the first text key of block 0 that is not the LoRA name."""
+def _salts_from_extra_keys(extra_keys, lora_name: str | None) -> tuple[str | None, str | None]:
+    """vLLM's cache salt and next distinct text candidate from block 0, skipping ``lora_name``."""
     if not extra_keys or not extra_keys[0]:
-        return None
+        return None, None
+    first: str | None = None
     for key in extra_keys[0]:
         if key[0] == "text" and key[1] and key[1] != lora_name:
-            return key[1]
-    return None
+            if first is None:
+                first = key[1]
+            elif key[1] != first:
+                return first, key[1]
+    return first, None
 
 
 def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
@@ -500,20 +504,25 @@ class _RankState:
     )
 
     def __init__(self) -> None:
-        # tier -> engine hash -> ((lora_name, cache_salt, salt_inferred),
+        # tier -> engine hash -> ((lora_name, cache_salt, salt_inferred, alt_salt),
         # recomputed digest or None, physical copies stored and not yet
-        # removed). A record lives until its last copy is removed, so a child
-        # stored after one copy went still finds its parent's namespace and
-        # digest.
+        # removed). `salt_inferred` marks a salt read from extra keys without
+        # `lora_name` (vLLM's first text key is the adapter name), so a later
+        # matching LoRA name falls back to `alt_salt`. A record lives until its
+        # last copy is removed, so a child stored after one copy went still
+        # finds its parent's namespace and digest.
         self.tiers: dict[
-            int, dict[int, tuple[tuple[str | None, str | None, bool], bytes | None, int]]
+            int,
+            dict[int, tuple[tuple[str | None, str | None, bool, str | None], bytes | None, int]],
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
         # (tier, hash) -> [[prefix_budget, sealed, {group: [kindless, explicit]}], ...]
         self.kindless_copies: dict[tuple[int, int], list[list]] = {}
-        # tier -> hash -> (lora_name, cache_salt, salt_inferred) / digest (independent FIFO caps)
-        self.nameless_namespaces: dict[int, dict[int, tuple[str | None, str | None, bool]]] = {}
+        # tier -> hash -> (lora_name, cache_salt, salt_inferred, alt_salt) / digest (independent FIFO caps)
+        self.nameless_namespaces: dict[
+            int, dict[int, tuple[str | None, str | None, bool, str | None]]
+        ] = {}
         self.nameless_digests: dict[int, dict[int, bytes]] = {}
 
     def set_nameless_namespace(
@@ -522,30 +531,44 @@ class _RankState:
         block_hash: int,
         namespace: tuple[str | None, str | None] | None,
         salt_inferred: bool = False,
+        alt_salt: str | None = None,
         preserve_existing: bool = False,
-        extra_keys=None,
     ) -> None:
         tier_map = self.nameless_namespaces.get(tier)
-        entry: tuple[str | None, str | None, bool] | None = (
-            None if namespace is None else (namespace[0], namespace[1], salt_inferred)
+        entry: tuple[str | None, str | None, bool, str | None] | None = (
+            None
+            if namespace is None
+            else (namespace[0], namespace[1], salt_inferred, alt_salt if salt_inferred else None)
         )
-        if preserve_existing and tier_map is not None:
+        if tier_map is not None:
             existing = tier_map.get(block_hash)
             if existing is not None:
-                if entry is None:
-                    return
-                lora = entry[0] if entry[0] is not None else existing[0]
-                ns_salt, ns_inferred = entry[1], entry[2]
-                if ns_inferred and ns_salt == lora:
-                    ns_salt = _salt_from_extra_keys(extra_keys, lora)
-                    ns_inferred = ns_salt is not None
-                if ns_salt is not None:
-                    salt, inferred = ns_salt, ns_inferred
-                elif existing[2] and existing[1] == lora:
-                    salt, inferred = None, False
-                else:
-                    salt, inferred = existing[1], existing[2]
-                entry = (lora, salt, inferred)
+                if preserve_existing:
+                    if entry is None:
+                        return
+                    lora = entry[0] if entry[0] is not None else existing[0]
+                    if entry[2] and entry[1] is not None and entry[1] == lora:
+                        ns_salt, ns_inferred, ns_alt = entry[3], False, None
+                    else:
+                        ns_inferred = entry[2] and lora is None
+                        ns_salt = entry[1]
+                        ns_alt = entry[3] if ns_inferred else None
+                    if entry[2] and not existing[2] and existing[1] is not None:
+                        salt, inferred, alt = existing[1], False, None
+                    elif ns_salt is not None:
+                        if ns_inferred and existing[2] and existing[1] == ns_salt:
+                            salt, inferred, alt = ns_salt, True, ns_alt or existing[3]
+                        else:
+                            salt, inferred, alt = ns_salt, ns_inferred, ns_alt
+                    elif existing[2] and existing[1] is not None and existing[1] == lora:
+                        salt, inferred, alt = existing[3], False, None
+                    else:
+                        inferred = existing[2] and lora is None and existing[1] is not None
+                        salt = existing[1]
+                        alt = existing[3] if inferred else None
+                    entry = (lora, salt, inferred, alt)
+                elif entry is not None and entry[2] and not existing[2] and existing[1] == entry[1]:
+                    entry = (entry[0], entry[1], False, None)
         if entry is None:
             if tier_map is not None:
                 tier_map.pop(block_hash, None)
@@ -779,7 +802,7 @@ class Normalizer:
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
                 if learn_group and not main:
-                    state.groups[event.group_idx] = False
+                    state.groups.setdefault(event.group_idx, False)
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
@@ -818,9 +841,13 @@ class Normalizer:
 
         lora_name = event.lora_name or None
         explicit_salt = event.cache_salt or None
-        salt_inferred = explicit_salt is None
-        cache_salt = explicit_salt or _salt_from_extra_keys(event.extra_keys, lora_name)
-        salt_inferred = salt_inferred and cache_salt is not None
+        if explicit_salt is not None:
+            cache_salt, salt_inferred, alt_salt = explicit_salt, False, None
+        else:
+            first_salt, second_salt = _salts_from_extra_keys(event.extra_keys, lora_name)
+            salt_inferred = lora_name is None and first_salt is not None
+            cache_salt = first_salt
+            alt_salt = second_salt if salt_inferred else None
         if event.bigrams:
             self.counts.bigram_stores += 1
         # Match worker Admission::GroupNameless (apply.rs): nameless non-main stores hold no physical copies.
@@ -844,15 +871,30 @@ class Normalizer:
                     parent_unresolved = True
             if parent_ns is not None:
                 lora_name = lora_name if lora_name is not None else parent_ns[0]
-                if salt_inferred and cache_salt == lora_name:
-                    cache_salt = _salt_from_extra_keys(event.extra_keys, lora_name)
-                    salt_inferred = cache_salt is not None
-                if cache_salt is None and not (
-                    parent_ns[2] and parent_ns[1] is not None and parent_ns[1] == lora_name
-                ):
-                    cache_salt = parent_ns[1]
-                    salt_inferred = parent_ns[2] and cache_salt is not None
-        namespace = (lora_name, cache_salt, salt_inferred)
+                if salt_inferred and lora_name is not None:
+                    if cache_salt == lora_name:
+                        cache_salt, alt_salt = alt_salt, None
+                    else:
+                        alt_salt = None
+                    salt_inferred = False
+                if salt_inferred and parent_ns[1] == cache_salt:
+                    if not parent_ns[2]:
+                        salt_inferred = False
+                        alt_salt = None
+                    elif alt_salt is None:
+                        alt_salt = parent_ns[3]
+                if cache_salt is None:
+                    if parent_ns[2] and parent_ns[1] is not None and parent_ns[1] == lora_name:
+                        cache_salt = parent_ns[3]
+                        salt_inferred = False
+                        alt_salt = None
+                    else:
+                        cache_salt = parent_ns[1]
+                        salt_inferred = (
+                            parent_ns[2] and lora_name is None and cache_salt is not None
+                        )
+                        alt_salt = parent_ns[3] if salt_inferred else None
+        namespace = (lora_name, cache_salt, salt_inferred, alt_salt)
         if track_copies:
             if nameless_ns_tier:
                 for block_hash in event.block_hashes:
@@ -868,9 +910,15 @@ class Normalizer:
                     all_seen = False
                     blocks_state[block_hash] = (namespace, None, 1)
                 else:
+                    existing_ns = record[0]
+                    ns_to_store = (
+                        (namespace[0], namespace[1], False, None)
+                        if (namespace[2] and not existing_ns[2] and existing_ns[1] == namespace[1])
+                        else namespace
+                    )
                     # A second physical copy: the digest stays, one more copy counted.
                     blocks_state[block_hash] = (
-                        namespace,
+                        ns_to_store,
                         record[1],
                         min(record[2] + 1, COPIES_CAP),
                     )
@@ -896,8 +944,8 @@ class Normalizer:
                         block_hash,
                         stored_ns,
                         salt_inferred=salt_inferred,
+                        alt_salt=alt_salt,
                         preserve_existing=parent_unresolved,
-                        extra_keys=event.extra_keys,
                     )
         if self.hash_check is not None:
             self._verify_hashes(
