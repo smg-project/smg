@@ -668,14 +668,15 @@ impl Since {
         self.rejudged();
     }
 
-    /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
-    /// capacity stale.
+    /// Unwind-safe for non-`load()` rollback: uses only atomics and records this member stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
-        self.load_limits.mark_unobservable_stale();
+        if self.load.over.load(SeqCst) & RETIRED == 0 {
+            self.load_limits.mark_stale_member(self.stale_slot);
+        }
         self.mark_sizing_dirty();
     }
 
@@ -709,7 +710,7 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false).0;
             }
         }
         if publish && self.load.room_lock.is_some() {
@@ -851,6 +852,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
+        self.stabilize(true).0
+    }
+
+    /// Returns `(reopened, deferred_to_restate)` so stale reconciliation retains deferred slots.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudged_checked(&self) -> (bool, bool) {
         self.stabilize(true)
     }
 
@@ -862,11 +870,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false).0;
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false).0;
         }
         if cleared {
             return true;
@@ -882,16 +890,18 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    fn stabilize(&self, notify_resized: bool) -> (bool, bool) {
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
+        let mut deferred_restate = false;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
             let step = self.rejudged_step(notify, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
+                deferred_restate = true;
                 break;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
@@ -910,9 +920,9 @@ impl Since {
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
-            return true;
+            return (true, deferred_restate);
         }
-        false
+        (false, deferred_restate)
     }
 
     fn rejudged_step(
@@ -1085,6 +1095,7 @@ impl Since {
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        self.load_limits.stale.unregister(self.stale_slot, self);
     }
 }
 

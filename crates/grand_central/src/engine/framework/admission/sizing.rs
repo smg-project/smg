@@ -37,8 +37,9 @@ impl DirtyPage {
             self.summary.fetch_or(word_bit, SeqCst);
         }
     }
-    fn clear(&self, offset: usize) {
-        self.words[offset >> 6].fetch_and(!(1_u64 << (offset & 63)), SeqCst);
+    fn clear(&self, offset: usize) -> bool {
+        let bit = 1_u64 << (offset & 63);
+        self.words[offset >> 6].fetch_and(!bit, SeqCst) & bit != 0
     }
     fn drain(&self, base: usize, visit: &mut impl FnMut(usize)) {
         if self.summary.load(SeqCst) != 0 {
@@ -64,21 +65,21 @@ struct Overflow {
 }
 
 #[derive(Debug)]
-struct Dirty {
+pub(super) struct Dirty {
     inline: DirtyPage,
     overflowed: AtomicBool,
     overflow: ArcSwapOption<Overflow>,
 }
 
 impl Dirty {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inline: DirtyPage::new(),
             overflowed: AtomicBool::new(false),
             overflow: ArcSwapOption::empty(),
         }
     }
-    fn ensure_slot(&self, slot: u32) {
+    pub(super) fn ensure_slot(&self, slot: u32) {
         let idx = slot as usize;
         if idx < PAGE_SLOTS || slot == NO_SLOT {
             return;
@@ -107,7 +108,7 @@ impl Dirty {
         })));
     }
     #[inline(always)]
-    fn mark(&self, slot: u32) {
+    pub(super) fn mark(&self, slot: u32) {
         let idx = slot as usize;
         if idx < PAGE_SLOTS {
             self.inline.mark(idx);
@@ -141,19 +142,22 @@ impl Dirty {
             }
         }
     }
-    fn clear(&self, slot: u32) {
+    pub(super) fn clear(&self, slot: u32) -> bool {
         let idx = slot as usize;
         if idx < PAGE_SLOTS {
-            self.inline.clear(idx);
+            self.inline.clear(idx)
         } else if slot != NO_SLOT {
             let page_idx = (idx / PAGE_SLOTS) - 1;
             let overflow = self.overflow.load();
-            if let Some(page) = overflow.as_deref().and_then(|o| o.pages.get(page_idx)) {
-                page.clear(idx % PAGE_SLOTS);
-            }
+            overflow
+                .as_deref()
+                .and_then(|o| o.pages.get(page_idx))
+                .is_some_and(|page| page.clear(idx % PAGE_SLOTS))
+        } else {
+            false
         }
     }
-    fn drain(&self, mut visit: impl FnMut(usize)) {
+    pub(super) fn drain(&self, mut visit: impl FnMut(usize)) {
         self.inline.drain(0, &mut visit);
         if self.overflowed.load(SeqCst) && self.overflowed.swap(false, SeqCst) {
             let overflow = self.overflow.load();
@@ -221,7 +225,7 @@ impl Sizing {
         let eq = |(cur, _): &(Arc<WorkerLoad>, bool)| Arc::ptr_eq(cur, load);
         if g.members.get(idx).and_then(Option::as_ref).is_some_and(eq) {
             g.members[idx] = None;
-            self.dirty.clear(slot);
+            let _ = self.dirty.clear(slot);
             g.free.push(slot);
         }
     }
@@ -232,7 +236,7 @@ impl Sizing {
     }
     pub(super) fn refresh_slot(&self, slot: u32, load: &WorkerLoad) {
         if slot != NO_SLOT {
-            self.dirty.clear(slot);
+            let _ = self.dirty.clear(slot);
             self.refresh_load(slot, load);
         }
     }

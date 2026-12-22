@@ -54,6 +54,7 @@ mod ranks;
 mod restate_panics;
 mod shared;
 mod signals;
+mod stale_rollback;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
