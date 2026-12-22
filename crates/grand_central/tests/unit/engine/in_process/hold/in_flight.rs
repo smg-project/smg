@@ -105,7 +105,7 @@ pub(super) fn zero_load_snapshot(workers: &[Arc<dyn Worker>]) -> Arc<LoadSnapsho
     LoadSnapshot::from_loads_for_test(entries)
 }
 
-fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
+pub(super) fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
     let worker = Arc::clone(&placement.worker);
     let side = Box::new(placement.kept().sides().0);
     Placed::by_engine(worker, Some(side), None).guard(None)

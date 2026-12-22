@@ -4,7 +4,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{btree_map, hash_map, BTreeMap, VecDeque},
+    collections::{btree_map, hash_map, BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
 };
 
@@ -98,6 +98,7 @@ pub(super) struct Rings {
     lines: BTreeMap<(i32, u64), Line>,
     places: FxHashMap<(i32, u64), u64>,
     tenants: FxHashMap<u64, u64>,
+    ids: BTreeSet<(i32, u64)>,
     joined: u64,
     oversized: bool,
 }
@@ -112,7 +113,15 @@ impl Rings {
         self.tenants.is_empty()
     }
 
-    pub(super) fn holds(&self, id: u64) -> bool {
+    pub(super) fn ahead_of(&self, band: i32, id: u64) -> Option<u64> {
+        self.ids
+            .range((band, u64::MIN)..(band, id))
+            .next_back()
+            .map(|&(_, ahead)| ahead)
+    }
+
+    #[inline(always)]
+    pub(super) fn lined(&self, id: u64) -> bool {
         self.tenants.contains_key(&id)
     }
 
@@ -121,6 +130,7 @@ impl Rings {
             && self.tenants.is_empty()
             && self.lines.is_empty()
             && self.places.is_empty()
+            && self.ids.is_empty()
             && self.places.capacity() <= SPARE_RINGS_CAP
             && self.tenants.capacity() <= SPARE_RINGS_CAP;
         if ok {
@@ -134,6 +144,7 @@ impl Rings {
             return;
         };
         unfiled.insert(tenant);
+        self.ids.insert((band, id));
         let place = *self.places.entry((band, tenant)).or_insert_with(|| {
             self.joined += 1;
             self.joined
@@ -161,6 +172,7 @@ impl Rings {
     /// the ring ([`Self::back`]).
     pub(super) fn leave(&mut self, band: i32, id: u64) {
         if let Some(tenant) = self.tenants.remove(&id) {
+            self.ids.remove(&(band, id));
             self.take_out(band, tenant, |line| line.leave(id));
         }
     }
@@ -169,6 +181,7 @@ impl Rings {
         let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
         for &(band, id) in gone {
             if let Some(tenant) = self.tenants.remove(&id) {
+                self.ids.remove(&(band, id));
                 leaving.entry((band, tenant)).or_default().push(id);
             }
         }
@@ -205,6 +218,8 @@ impl Rings {
             let Some(&stood) = self.places.get(&(from, tenant)) else {
                 continue;
             };
+            self.ids.remove(&(from, id));
+            self.ids.insert((to, id));
             leaving.entry((from, tenant)).or_default().push(id);
             let (place, ids) = joining.entry((to, tenant)).or_insert((stood, Vec::new()));
             *place = stood.min(*place);
@@ -289,20 +304,21 @@ pub(super) struct TenantFair {
 impl Chooses for TenantFair {
     const EVERY_TURN: bool = true;
 
-    /// While the band's earliest ticket stands in no line, the ring gives no turn and the band goes
-    /// by arrival: that ticket may have waited less than the one behind it.
     #[inline(always)]
-    fn start(order: &Order, _: i32) -> Self {
-        let rings = order.tenants.as_deref();
-        let lined = |at: &Key| rings.is_some_and(|rings| rings.tenants.contains_key(&at.1));
+    fn start(_: &Order, _: i32) -> Self {
         Self {
             ahead: [(0, 0); REACH],
             held: 0,
             at: 0,
             after: 0,
             passed: 0,
-            more: order.first().is_some_and(lined),
+            more: true,
         }
+    }
+
+    #[inline(always)]
+    fn held_back(o: &Order, _: &FxHashMap<u64, Ticket>, b: i32, k: Option<&Key>) -> bool {
+        o.first_behind(b, k).is_some_and(|at| !o.in_line(at))
     }
 
     #[inline(always)]

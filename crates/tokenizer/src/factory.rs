@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -55,9 +55,19 @@ pub(crate) fn create_tokenizer_reading(
     chat_template_path: Option<&str>,
     readings: Readings,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
+    create_tokenizer_reading_selected(file_path, chat_template_path, readings)
+        .map(|(tokenizer, _)| tokenizer)
+}
+
+/// [`create_tokenizer_reading`], also returning the exact Tekken file opened, if any.
+fn create_tokenizer_reading_selected(
+    file_path: &str,
+    chat_template_path: Option<&str>,
+    readings: Readings,
+) -> Result<(Arc<dyn traits::Tokenizer>, Option<PathBuf>)> {
     // Special case for testing
     if file_path == "mock" || file_path == "test" {
-        return Ok(Arc::new(super::mock::MockTokenizer::new()));
+        return Ok((Arc::new(super::mock::MockTokenizer::new()), None));
     }
 
     let path = Path::new(file_path);
@@ -74,13 +84,15 @@ pub(crate) fn create_tokenizer_reading(
         // beside the file; the chat template resolves as it does for the
         // conversion (the caller's path, else the directory's).
         if tekken::has_tekken_file(path) {
+            let tekken_path = path.join(tekken::FILE_NAME);
             let final_chat_template =
                 resolve_and_log_chat_template(chat_template_path, path, file_path);
-            return Ok(Arc::new(
-                TiktokenTokenizer::from_tekken_file_with_chat_template(
-                    &path.join(tekken::FILE_NAME),
+            return Ok((
+                Arc::new(TiktokenTokenizer::from_tekken_file_with_chat_template(
+                    &tekken_path,
                     final_chat_template.as_deref(),
-                )?,
+                )?),
+                Some(tekken_path),
             ));
         }
 
@@ -93,7 +105,7 @@ pub(crate) fn create_tokenizer_reading(
                     "Tokenizer path is not valid UTF-8: {tokenizer_json:?}"
                 ))
             })?;
-            return create_tokenizer_reading(
+            return create_tokenizer_reading_selected(
                 tokenizer_path_str,
                 final_chat_template.as_deref(),
                 readings,
@@ -108,11 +120,14 @@ pub(crate) fn create_tokenizer_reading(
         if has_vocab_and_merges && has_qwen2_tokenizer_class(path) {
             let final_chat_template =
                 resolve_and_log_chat_template(chat_template_path, path, file_path);
-            return Ok(Arc::new(
-                HuggingFaceTokenizer::from_vocab_and_merges_dir_with_chat_template(
-                    path,
-                    final_chat_template.as_deref(),
-                )?,
+            return Ok((
+                Arc::new(
+                    HuggingFaceTokenizer::from_vocab_and_merges_dir_with_chat_template(
+                        path,
+                        final_chat_template.as_deref(),
+                    )?,
+                ),
+                None,
             ));
         }
 
@@ -120,11 +135,14 @@ pub(crate) fn create_tokenizer_reading(
         // Only forward the user's explicit chat_template_path — tiktoken handles
         // its own config/discovery (tokenizer_config.json → directory discovery).
         if has_tiktoken_file(path) {
-            return Ok(Arc::new(TiktokenTokenizer::from_dir_reading(
-                path,
-                chat_template_path,
-                readings,
-            )?));
+            return Ok((
+                Arc::new(TiktokenTokenizer::from_dir_reading(
+                    path,
+                    chat_template_path,
+                    readings,
+                )?),
+                None,
+            ));
         }
 
         // Preserve the specific validation error for vocab + merges layouts
@@ -132,11 +150,14 @@ pub(crate) fn create_tokenizer_reading(
         if has_vocab_and_merges {
             let final_chat_template =
                 resolve_and_log_chat_template(chat_template_path, path, file_path);
-            return Ok(Arc::new(
-                HuggingFaceTokenizer::from_vocab_and_merges_dir_with_chat_template(
-                    path,
-                    final_chat_template.as_deref(),
-                )?,
+            return Ok((
+                Arc::new(
+                    HuggingFaceTokenizer::from_vocab_and_merges_dir_with_chat_template(
+                        path,
+                        final_chat_template.as_deref(),
+                    )?,
+                ),
+                None,
             ));
         }
 
@@ -151,22 +172,35 @@ pub(crate) fn create_tokenizer_reading(
         .map(|s| s.to_lowercase());
 
     let result = match extension.as_deref() {
-        Some("json") if tekken::is_tekken_file(path) => Ok(Arc::new(
-            TiktokenTokenizer::from_tekken_file_reading(path, chat_template_path, readings)?,
-        ) as Arc<dyn traits::Tokenizer>),
-        Some("json") if readings == Readings::Released => Ok(Arc::new(
-            HuggingFaceTokenizer::from_file_with_chat_template(file_path, chat_template_path)?,
-        )
-            as Arc<dyn traits::Tokenizer>),
-        Some("json") => create_huggingface_tokenizer(file_path, chat_template_path),
+        Some("json") if tekken::is_tekken_file(path) => Ok((
+            Arc::new(TiktokenTokenizer::from_tekken_file_reading(
+                path,
+                chat_template_path,
+                readings,
+            )?) as Arc<dyn traits::Tokenizer>,
+            Some(path.to_path_buf()),
+        )),
+        Some("json") if readings == Readings::Released => Ok((
+            Arc::new(HuggingFaceTokenizer::from_file_with_chat_template(
+                file_path,
+                chat_template_path,
+            )?) as Arc<dyn traits::Tokenizer>,
+            None,
+        )),
+        Some("json") => {
+            create_huggingface_tokenizer(file_path, chat_template_path).map(|t| (t, None))
+        }
         Some("model") | Some("tiktoken") => {
             // Check if it's a tiktoken file (tiktoken.model / *.tiktoken) before assuming SentencePiece
             if is_tiktoken_file(path) {
-                Ok(Arc::new(TiktokenTokenizer::load_from_path(
-                    path,
-                    chat_template_path,
-                    readings,
-                )?) as Arc<dyn traits::Tokenizer>)
+                Ok((
+                    Arc::new(TiktokenTokenizer::load_from_path(
+                        path,
+                        chat_template_path,
+                        readings,
+                    )?) as Arc<dyn traits::Tokenizer>,
+                    None,
+                ))
             } else {
                 Err(Error::msg("SentencePiece models not yet supported"))
             }
@@ -177,7 +211,7 @@ pub(crate) fn create_tokenizer_reading(
         }
         _ => {
             // Try to auto-detect by reading file content
-            auto_detect_tokenizer(file_path, chat_template_path)
+            auto_detect_tokenizer(file_path, chat_template_path).map(|t| (t, None))
         }
     };
 
@@ -409,6 +443,54 @@ pub fn is_likely_openai_model(name: &str) -> bool {
         || bare.starts_with("code-cushman")
 }
 
+/// Where a loaded checkpoint's multimodal configuration comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelConfigSource {
+    /// Hub `config.json` at `subdir` (`""` for root) and `revision`. A nested `subdir` is reported
+    /// regardless of `revision` format; callers needing a commit SHA reject non-commits.
+    PinnedHubConfig { revision: String, subdir: String },
+    /// Local `config.json` (or Hub root `config.json` at a non-commit revision); wins over Tekken.
+    ConfigJson,
+    /// Exact Tekken file opened when no `config.json` applies; derive media settings from it.
+    TekkenFile(PathBuf),
+    /// Neither `config.json` nor a Tekken file applies.
+    None,
+}
+
+/// A loaded tokenizer paired with its [`ModelConfigSource`].
+pub struct LoadedTokenizer {
+    pub tokenizer: Arc<dyn traits::Tokenizer>,
+    pub config_source: ModelConfigSource,
+}
+
+/// [`ModelConfigSource`] for a local directory or file using the factory's selection rules.
+pub fn local_model_config_source(source: &str) -> ModelConfigSource {
+    let path = Path::new(source);
+    if path.is_dir() {
+        if path.join("config.json").exists() {
+            ModelConfigSource::ConfigJson
+        } else if tekken::has_tekken_file(path) {
+            ModelConfigSource::TekkenFile(path.join(tekken::FILE_NAME))
+        } else {
+            ModelConfigSource::None
+        }
+    } else if path.is_file() {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if dir.join("config.json").exists() {
+            ModelConfigSource::ConfigJson
+        } else if tekken::is_tekken_file(path) {
+            ModelConfigSource::TekkenFile(path.to_path_buf())
+        } else {
+            ModelConfigSource::None
+        }
+    } else {
+        ModelConfigSource::None
+    }
+}
+
 /// Factory function to create tokenizer with optional chat template (async
 /// version). It loads as the release before the Python chat renderer did (see
 /// `Readings::Released`): its callers run no remote code.
@@ -416,6 +498,19 @@ pub async fn create_tokenizer_async_with_chat_template(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
+    create_tokenizer_async_with_chat_template_and_config_source(
+        model_name_or_path,
+        chat_template_path,
+    )
+    .await
+    .map(|loaded| loaded.tokenizer)
+}
+
+/// [`create_tokenizer_async_with_chat_template`], also returning [`ModelConfigSource`].
+pub async fn create_tokenizer_async_with_chat_template_and_config_source(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+) -> Result<LoadedTokenizer> {
     load_tokenizer(
         model_name_or_path,
         chat_template_path,
@@ -432,6 +527,21 @@ pub async fn create_registered_tokenizer(
     chat_template_path: Option<&str>,
     trust_remote_code: bool,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
+    create_registered_tokenizer_with_config_source(
+        model_name_or_path,
+        chat_template_path,
+        trust_remote_code,
+    )
+    .await
+    .map(|loaded| loaded.tokenizer)
+}
+
+/// [`create_registered_tokenizer`], also returning [`ModelConfigSource`].
+pub async fn create_registered_tokenizer_with_config_source(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+    trust_remote_code: bool,
+) -> Result<LoadedTokenizer> {
     load_tokenizer(
         model_name_or_path,
         chat_template_path,
@@ -446,7 +556,7 @@ async fn load_tokenizer(
     chat_template_path: Option<&str>,
     registration_trust_remote_code: Option<bool>,
     readings: Readings,
-) -> Result<Arc<dyn traits::Tokenizer>> {
+) -> Result<LoadedTokenizer> {
     // Parse off the runtime. Await the download here so it stops when this future is dropped.
     let path = Path::new(model_name_or_path);
     if is_local_tokenizer(model_name_or_path)? {
@@ -454,21 +564,31 @@ async fn load_tokenizer(
             model_name_or_path.to_owned(),
             chat_template_path.map(str::to_owned),
         );
-        let tokenizer = off_the_runtime(move || {
-            create_tokenizer_reading(&source, chat_template.as_deref(), readings)
+        let (tokenizer, tekken_file) = off_the_runtime(move || {
+            create_tokenizer_reading_selected(&source, chat_template.as_deref(), readings)
         })
         .await?;
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        };
         if let Some(trust_remote_code) = registration_trust_remote_code {
-            let dir = if path.is_dir() {
-                path
-            } else {
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-            };
             load_python_fallback(&*tokenizer, dir, None, trust_remote_code).await;
         }
-        return Ok(tokenizer);
+        let config_source = if dir.join("config.json").exists() {
+            ModelConfigSource::ConfigJson
+        } else if let Some(tekken_path) = tekken_file {
+            ModelConfigSource::TekkenFile(tekken_path)
+        } else {
+            ModelConfigSource::None
+        };
+        return Ok(LoadedTokenizer {
+            tokenizer,
+            config_source,
+        });
     }
 
     // Check if it's a GPT model name that should use Tiktoken
@@ -476,7 +596,12 @@ async fn load_tokenizer(
         // Try tiktoken first, but fall back to HuggingFace if it fails
         let name = model_name_or_path.to_owned();
         match off_the_runtime(move || TiktokenTokenizer::from_model_name(&name)).await {
-            Ok(tokenizer) => return Ok(Arc::new(tokenizer)),
+            Ok(tokenizer) => {
+                return Ok(LoadedTokenizer {
+                    tokenizer: Arc::new(tokenizer),
+                    config_source: ModelConfigSource::None,
+                });
+            }
             Err(e) => {
                 debug!(
                     "Tiktoken failed for '{}': {}, falling back to HuggingFace",
@@ -493,7 +618,7 @@ async fn load_tokenizer(
                 model_name_or_path.to_owned(),
                 chat_template_path.map(str::to_owned),
             );
-            let tokenizer = off_the_runtime(move || {
+            let (tokenizer, tekken_file) = off_the_runtime(move || {
                 create_tokenizer_from_downloaded_dir(
                     &cache_dir,
                     &name,
@@ -511,7 +636,29 @@ async fn load_tokenizer(
                 )
                 .await;
             }
-            Ok(tokenizer)
+            let valid_sha = !snapshot.revision.is_empty()
+                && snapshot
+                    .revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit());
+            // Report nested subdirs regardless of revision; the gateway rejects non-commits.
+            let config_source = match snapshot.config_subdir {
+                Some(subdir) if valid_sha || !subdir.is_empty() => {
+                    ModelConfigSource::PinnedHubConfig {
+                        revision: snapshot.revision,
+                        subdir,
+                    }
+                }
+                Some(_) => ModelConfigSource::ConfigJson,
+                None => match tekken_file {
+                    Some(path) => ModelConfigSource::TekkenFile(path),
+                    None => ModelConfigSource::None,
+                },
+            };
+            Ok(LoadedTokenizer {
+                tokenizer,
+                config_source,
+            })
         }
         Err(e) => Err(Error::msg(format!(
             "Failed to download tokenizer from HuggingFace: {e}"
@@ -686,22 +833,25 @@ fn starts_as_a_path(name: &str) -> bool {
 /// The tokenizer of a checkpoint downloaded from the Hub, from the files in
 /// its cache directory: `tekken.json`, else `tokenizer.json`, else a tiktoken
 /// vocabulary, else the layouts the directory loader knows (`vocab.json` +
-/// `merges.txt`).
+/// `merges.txt`), together with the exact Tekken file opened when loaded via
+/// `tekken.json`.
 fn create_tokenizer_from_downloaded_dir(
     cache_dir: &Path,
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
     readings: Readings,
-) -> Result<Arc<dyn traits::Tokenizer>> {
+) -> Result<(Arc<dyn traits::Tokenizer>, Option<PathBuf>)> {
     if tekken::has_tekken_file(cache_dir) {
+        let tekken_path = cache_dir.join(tekken::FILE_NAME);
         // The chat template resolves as it does for the conversion below.
         let final_chat_template =
             resolve_and_log_chat_template(chat_template_path, cache_dir, model_name_or_path);
-        return Ok(Arc::new(
-            TiktokenTokenizer::from_tekken_file_with_chat_template(
-                &cache_dir.join(tekken::FILE_NAME),
+        return Ok((
+            Arc::new(TiktokenTokenizer::from_tekken_file_with_chat_template(
+                &tekken_path,
                 final_chat_template.as_deref(),
-            )?,
+            )?),
+            Some(tekken_path),
         ));
     }
     let tokenizer_path = cache_dir.join("tokenizer.json");
@@ -714,13 +864,20 @@ fn create_tokenizer_from_downloaded_dir(
                 "Tokenizer path is not valid UTF-8: {tokenizer_path:?}"
             ))
         })?;
-        create_tokenizer_reading(tokenizer_path_str, final_chat_template.as_deref(), readings)
-    } else if has_tiktoken_file(cache_dir) {
-        Ok(Arc::new(TiktokenTokenizer::from_dir_reading(
-            cache_dir,
-            chat_template_path,
+        create_tokenizer_reading_selected(
+            tokenizer_path_str,
+            final_chat_template.as_deref(),
             readings,
-        )?))
+        )
+    } else if has_tiktoken_file(cache_dir) {
+        Ok((
+            Arc::new(TiktokenTokenizer::from_dir_reading(
+                cache_dir,
+                chat_template_path,
+                readings,
+            )?),
+            None,
+        ))
     } else {
         // A checkpoint that ships neither, such as the vocab.json + merges.txt
         // pair of the Qwen2 family, is the directory loader's: it gets the
@@ -729,7 +886,7 @@ fn create_tokenizer_from_downloaded_dir(
         let cache_dir_str = cache_dir
             .to_str()
             .ok_or_else(|| Error::msg(format!("Cache path is not valid UTF-8: {cache_dir:?}")))?;
-        create_tokenizer_reading(cache_dir_str, chat_template_path, readings)
+        create_tokenizer_reading_selected(cache_dir_str, chat_template_path, readings)
     }
 }
 
@@ -853,7 +1010,8 @@ mod tests {
         for loaded in [
             create_tokenizer(path.to_str().unwrap()).unwrap(),
             create_tokenizer_from_downloaded_dir(path, "org/model", None, Readings::Current)
-                .unwrap(),
+                .unwrap()
+                .0,
             create_tokenizer_from_file(path.join("tekken.json").to_str().unwrap()).unwrap(),
         ] {
             assert!(loaded
@@ -922,7 +1080,8 @@ mod tests {
         for loaded in [
             create_tokenizer(path.to_str().unwrap()).unwrap(),
             create_tokenizer_from_downloaded_dir(path, "org/model", None, Readings::Current)
-                .unwrap(),
+                .unwrap()
+                .0,
         ] {
             assert_eq!(render(loaded), "[user]hello");
         }
@@ -935,7 +1094,8 @@ mod tests {
                 other.to_str(),
                 Readings::Current,
             )
-            .unwrap(),
+            .unwrap()
+            .0,
         ] {
             assert_eq!(render(loaded), "hello!");
         }
@@ -1068,7 +1228,7 @@ mod tests {
         )
         .unwrap();
 
-        let pair = create_tokenizer_from_downloaded_dir(
+        let (pair, _) = create_tokenizer_from_downloaded_dir(
             downloaded.path(),
             "org/model",
             None,
