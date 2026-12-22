@@ -600,6 +600,27 @@ fn fleet_wire() -> WireConstraint {
 }
 
 #[tokio::test]
+async fn a_request_the_stage_does_not_ask_waits_for_nobody() {
+    let served = served().await;
+    let [encoder, prefill, decode] = fleet(8985);
+    served.tell(encoder.as_ref());
+    served.tell_numbered(prefill.as_ref(), 7);
+    served.tell(decode.as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    following(&app, 3).await;
+    let asked = the_controller_places(&stage).await;
+    assert!(asked.polls > 1, "an ask waits for its answer");
+    let pair = (prefill.url().to_owned(), decode.url().to_owned());
+
+    let selected = select_one(&stage, one_image(Some(fleet_wire())), None).await;
+    let selected = selected.map(|one| (one.placed, one.pair == pair, one.polls));
+    assert_eq!(selected, Ok(((0, 1), true, 1)), "held under two numbers");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
 async fn a_gateway_under_a_controller_asks_it_for_a_named_encode_request() {
     let served = served().await;
     let told = [

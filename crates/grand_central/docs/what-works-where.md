@@ -95,7 +95,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 | Request or worker | Gateway alone | Gateway under a controller | Controller | Library |
 |---|---|---|---|---|
-| An [encode request](policy-spec.md#encode-with-a-pair) with an item, where the request names its worker by a number | Yes | Yes | Yes | Yes |
+| An [encode request](policy-spec.md#encode-with-a-pair) with an item, where the request names its worker by a number | Yes | Yes: a controller's `target-worker` shed is the answer, without classic's re-count | Yes | Yes |
 | A pair's decode picked after its prefill, `decode: after-prefill` | Yes, over HTTP and over gRPC | Yes, over HTTP and over gRPC | Yes | Yes, by `constraints.decode_later` |
 | A gRPC worker over TLS | No: the channel is clear text | No: the channel is clear text | No: the channel is clear text | The program connects to its own workers |
 | A gRPC worker requiring an API key | Yes, with a worker key and an explicit `grpc://` address | No | Discovery can probe it but cannot share its key with gateways | The program connects to its own workers |

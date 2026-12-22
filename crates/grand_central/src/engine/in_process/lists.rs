@@ -29,7 +29,7 @@ pub struct ListCell(
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
     Option<ListMeta>,
-    #[cfg(feature = "follower")] OnceLock<Arc<Places>>,
+    #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
 impl fmt::Debug for ListCell {
@@ -174,10 +174,6 @@ fn warn_chain_growth(older: usize) {
 
 #[cfg(feature = "follower")]
 impl ListCell {
-    pub(crate) fn seed_places(&self, places: Arc<Places>) {
-        let _ = self.2.set(places);
-    }
-
     #[inline]
     pub(super) fn place_of(
         &self,
@@ -212,7 +208,7 @@ impl ListCell {
     }
 
     fn places(&self, workers: &Arc<[Arc<dyn Worker>]>) -> &Places {
-        let places = self.2.get_or_init(|| Arc::new(Places::of(workers)));
+        let places = self.2.get_or_init(|| Box::new(Places::of(workers)));
         debug_assert!(
             places.are_of(workers),
             "a cell is lent with the list it stands beside"
@@ -232,26 +228,19 @@ struct Made {
 pub(super) const WALKED: usize = 21;
 
 #[cfg(feature = "follower")]
-#[derive(Debug)]
-pub(crate) struct Places {
+struct Places {
     list: Arc<[Arc<dyn Worker>]>,
-    by_address: FxHashMap<usize, usize>,
-    by_id: FxHashMap<WorkerId, usize>,
+    by_address: OnceLock<FxHashMap<usize, usize>>,
+    by_id: OnceLock<FxHashMap<WorkerId, usize>>,
 }
 
 #[cfg(feature = "follower")]
 impl Places {
-    pub(crate) fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
-        let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
-        let mut by_id = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
-        for (place, worker) in workers.iter().enumerate() {
-            by_address.entry(address(worker)).or_insert(place);
-            by_id.entry(worker_id(worker.as_ref())).or_insert(place);
-        }
+    fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
         Self {
             list: Arc::clone(workers),
-            by_address,
-            by_id,
+            by_address: OnceLock::new(),
+            by_id: OnceLock::new(),
         }
     }
 
@@ -259,8 +248,29 @@ impl Places {
         Arc::ptr_eq(&self.list, workers)
     }
 
+    fn by_address(&self) -> &FxHashMap<usize, usize> {
+        self.by_address.get_or_init(|| {
+            let mut by_address =
+                FxHashMap::with_capacity_and_hasher(self.list.len(), FxBuildHasher);
+            for (place, worker) in self.list.iter().enumerate() {
+                by_address.entry(address(worker)).or_insert(place);
+            }
+            by_address
+        })
+    }
+
+    fn by_id(&self) -> &FxHashMap<WorkerId, usize> {
+        self.by_id.get_or_init(|| {
+            let mut by_id = FxHashMap::with_capacity_and_hasher(self.list.len(), FxBuildHasher);
+            for (place, worker) in self.list.iter().enumerate() {
+                by_id.entry(worker_id(worker.as_ref())).or_insert(place);
+            }
+            by_id
+        })
+    }
+
     fn place_of(&self, workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
-        let &place = self.by_address.get(&address(worker))?;
+        let &place = self.by_address().get(&address(worker))?;
         Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
     }
 
@@ -272,7 +282,7 @@ impl Places {
         if !self.are_of(workers) {
             return None;
         }
-        let &place = self.by_id.get(&id)?;
+        let &place = self.by_id().get(&id)?;
         workers.get(place)
     }
 }
@@ -414,10 +424,6 @@ impl PublishedList {
             "a list's summary must match its worker count"
         );
         let cell = ListCell::for_published(&workers, summary);
-        #[cfg(feature = "follower")]
-        if !workers.is_empty() {
-            cell.seed_places(Arc::new(Places::of(&workers)));
-        }
         Self {
             workers,
             facts: Some(facts),

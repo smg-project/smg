@@ -623,13 +623,15 @@ fn places_made_of_another_list_answer_no_wrong_place() {
 #[cfg(feature = "follower")]
 #[test]
 fn a_cell_resolves_workers_by_id_without_matching_another_list() {
+    use smg_worker::test_support::counting_url_reads;
+
     let list: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
     let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
     let outsider = worker_id(regular(99).as_ref());
     let stated = PublishedList::with_facts(Arc::clone(&list), |_| FixedFacts::default());
     assert!(
-        stated.lent().cell.2.get().is_some(),
-        "stating list pre-seeds its follower index"
+        stated.lent().cell.2.get().is_none(),
+        "stating list builds its follower index lazily"
     );
     for worker in list.iter() {
         let found = stated
@@ -639,7 +641,28 @@ fn a_cell_resolves_workers_by_id_without_matching_another_list() {
             .expect("listed worker resolved by id");
         assert!(Arc::ptr_eq(found, worker));
     }
+    let places = stated.lent().cell.2.get().expect("by_id populated");
+    assert!(places.by_id.get().is_some());
+    assert!(
+        places.by_address.get().is_none(),
+        "worker_by_id does not build by_address"
+    );
     assert!(stated.lent().cell.worker_by_id(&list, outsider).is_none());
+
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let large: Arc<[Arc<dyn Worker>]> = (0..WALKED + 1)
+        .map(|i| counting_url_reads(regular(i), Arc::clone(&url_reads)))
+        .collect();
+    let large_cell = ListCell::default();
+    assert_eq!(large_cell.place_of(&large, &large[0]), Some(0));
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "place_of does not hash worker URLs into by_id"
+    );
+    let large_places = large_cell.2.get().expect("by_address populated");
+    assert!(large_places.by_address.get().is_some());
+    assert!(large_places.by_id.get().is_none());
 
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
     let empty_cell = ListCell::default();

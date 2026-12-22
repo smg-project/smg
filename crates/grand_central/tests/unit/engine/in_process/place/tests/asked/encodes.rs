@@ -525,7 +525,7 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
     use smg_worker::test_support::counting_url_reads;
 
     const COUNT: usize = 32;
-    let mut peer = Peer::new(4);
+    let mut peer = Peer::new(8);
     peer.read_hello().await;
     let ring = "consistent_hashing";
     let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
@@ -543,6 +543,11 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
     let decodes = counted(pair.decodes.workers());
     let encoders = counted(pair.encoders.workers());
     let narrowed_prefills = counted(&pair.prefills.workers()[..17]);
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "publishing lists reads no worker URLs"
+    );
     let facts = [HANDS; COUNT];
     let classes = [1u32; COUNT];
     let headers = [(target::TARGET, "1")];
@@ -558,7 +563,35 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
         &facts,
         &classes,
     );
+    let first = PlaceRequest {
+        request_id: Some("\u{0}"),
+        headers: &headers,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &first);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "first attempt with empty tried reads no worker URLs"
+    );
+
     let tried = [worker_id(pair.workers(17).0.as_ref())];
+    let warm = PlaceRequest {
+        request_id: Some("\u{4}"),
+        headers: &headers,
+        attempt: 1,
+        tried: &tried,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &warm);
+    assert_eq!(
+        sent.facts.expect("the request's facts").tried,
+        [pair.rows(17).0 .0]
+    );
+
     url_reads.store(0, Ordering::Relaxed);
     let retry = PlaceRequest {
         request_id: Some("\u{1}"),
@@ -607,6 +640,20 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
         &facts,
         &classes[..17],
     );
+    let warm_narrowed = PlaceRequest {
+        request_id: Some("\u{5}"),
+        headers: &headers,
+        attempt: 1,
+        tried: &tried,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(narrowed))
+    };
+    assert!(host
+        .frame(&mut peer, &warm_narrowed)
+        .facts
+        .expect("the request's facts")
+        .tried
+        .is_empty());
     url_reads.store(0, Ordering::Relaxed);
     let outside = PlaceRequest {
         request_id: Some("\u{3}"),

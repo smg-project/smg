@@ -634,6 +634,7 @@ After a local decision finds no worker, the stage may ask the local engine again
 
 The gateway pins requests for LoRA adapters or selected-token scores to the runtime that serves them.
 A request with items that names its worker states that number in its frame.
+A controller's `target-worker` shed is the answer: the number is not counted again as classic counts it.
 A retry selects just the pair, as a pair's retry does.
 With no items, the stage asks for the pair alone, even when the request names a worker.
 The gateway checks the pair against the route's rules.

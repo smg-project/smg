@@ -438,7 +438,11 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A pair or an encode request held to one runtime and transport where no one number names its held workers at the controller.
   The gateway itself decides such a request.
-  Otherwise its HTTP and gRPC routes ask the controller for single requests, pairs, encode requests, retries and later decodes.
+  Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
+  Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
+  Its gRPC routes ask for a single request's first attempt and retry.
+  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of an encode request.
+  Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
 - These things of a followed worker's dial, on an SMG gateway under a controller.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.

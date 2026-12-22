@@ -20,8 +20,6 @@ use smg_worker::{
 
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
-#[cfg(feature = "follower")]
-use crate::engine::in_process::lists::Places;
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
@@ -292,8 +290,6 @@ pub(super) struct Cut {
     workers: [Arc<[Arc<dyn Worker>]>; 4],
     facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
-    #[cfg(feature = "follower")]
-    places: [Option<Arc<Places>>; 4],
     decode_members: DecodeMembers,
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     ring: OnceLock<Arc<MembersRing>>,
@@ -336,12 +332,7 @@ impl Members {
             } else {
                 DecodeMembers::default()
             };
-            let cell = ListCell::with_members(summary, decode_members);
-            #[cfg(feature = "follower")]
-            if let Some(places) = &cut.places[at] {
-                cell.seed_places(Arc::clone(places));
-            }
-            cell
+            ListCell::with_members(summary, decode_members)
         });
         ByRole { cut, cells }
     }
@@ -455,17 +446,10 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
-        let workers: [Arc<[Arc<dyn Worker>]>; 4] = workers.map(Into::into);
-        #[cfg(feature = "follower")]
-        let places = std::array::from_fn(|at| {
-            (!workers[at].is_empty()).then(|| Arc::new(Places::of(&workers[at])))
-        });
         Arc::new(Cut {
-            workers,
+            workers: workers.map(Into::into),
             facts: facts.map(Into::into),
             reach: reach.map(ListReach::new),
-            #[cfg(feature = "follower")]
-            places,
             decode_members,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
