@@ -40,7 +40,7 @@ use crate::{
     metrics_labels,
     model_card::ModelCard,
     registry::event::{WorkerEvent, WorkerSignal},
-    runtime::WorkerRuntime,
+    runtime::{ReadinessNotifyDefer, WorkerRuntime},
     settings::RetryConfig,
     worker::{ProviderType, WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
@@ -346,6 +346,54 @@ impl<G: Generation> Drop for MembershipBatch<'_, G> {
     }
 }
 
+struct MutationLock<'a, G: Generation> {
+    // Field drop order: release `lock`, reap an orphaned map entry, then drain `_defer`.
+    lock: Arc<parking_lot::Mutex<()>>,
+    reap: MutationLockReap<'a, G>,
+    _defer: ReadinessNotifyDefer,
+}
+
+impl<G: Generation> MutationLock<'_, G> {
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock()
+    }
+
+    fn release_if_unreserved(self, url: &str) {
+        let Self {
+            lock,
+            mut reap,
+            _defer,
+        } = self;
+        drop(lock);
+        // Reap if the kept reservation was dropped after `update` released;
+        // `lock` goes first so a release after this read sees the map's ref alone.
+        let still_reserved = reap
+            .registry
+            .url_to_id
+            .get(url)
+            .is_some_and(|bound| *bound == *reap.worker_id);
+        if still_reserved {
+            reap.reap = false;
+        }
+        drop(reap);
+        drop(_defer);
+    }
+}
+
+struct MutationLockReap<'a, G: Generation> {
+    registry: &'a WorkerRegistry<G>,
+    worker_id: &'a WorkerId,
+    reap: bool,
+}
+
+impl<G: Generation> Drop for MutationLockReap<'_, G> {
+    fn drop(&mut self) {
+        if self.reap {
+            self.registry.reap_lock_of_missing(self.worker_id);
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct TransitionTestHooks {
@@ -360,13 +408,13 @@ struct TransitionTestHooks {
     #[cfg(test)]
     before_model_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
+    before_secondary_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
     after_worker_leave: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
-    #[cfg(all(test, feature = "workflow"))]
-    after_removal_publish: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
@@ -613,18 +661,10 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Under the worker's mutation lock, which a replacement holds to change revision and status,
     /// so the fields read describe one instance.
     pub(crate) fn snapshot_for_probe(&self, worker_id: &WorkerId) -> Option<ProbeSnapshot> {
-        let lock = self
-            .worker_mutation_locks
-            .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
-            .clone();
+        let lock = self.mutation_lock_for(worker_id);
         let _guard = lock.lock();
 
-        let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
-            drop(_guard);
-            self.forget_lock_of_missing(worker_id, lock);
-            return None;
-        };
+        let worker = self.workers.get(worker_id).map(|entry| entry.clone())?;
         let status = worker.status();
         let revision = worker.revision();
         let origin = self.worker_origins.get(worker_id).map(|entry| *entry);
@@ -900,7 +940,12 @@ impl<G: Generation> WorkerRegistry<G> {
         worker.set_status(new_status);
     }
 
-    pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+    /// Whether `worker` is still the live registered instance at its URL (`Arc::ptr_eq`).
+    ///
+    /// Identity is pointer-based: in-place status updates (such as draining) preserve the handle,
+    /// whereas any registry rebuild (`PATCH /workers`, relabel, or mesh re-import) installs a new
+    /// `Arc` and counts as a replacement.
+    pub fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
         let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
             return false;
         };
@@ -1654,29 +1699,17 @@ impl<G: Generation> WorkerRegistry<G> {
         import: Option<ImportRecord>,
         status_policy: ReplacementStatus,
     ) -> bool {
-        let _defer = WorkerRuntime::defer_readiness_notifications();
-        let lock = self
-            .worker_mutation_locks
-            .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
-            .clone();
+        let lock = self.mutation_lock_for(worker_id);
         let _guard = lock.lock();
 
         if let Some(record) = import {
             if !self.import_rebuild_wanted(worker_id, record) {
-                drop(_guard);
-                self.forget_lock_of_missing(worker_id, lock);
                 return false;
             }
         }
 
-        let old_worker = match self.workers.get(worker_id) {
-            Some(entry) => entry.clone(),
-            None => {
-                drop(_guard);
-                self.forget_lock_of_missing(worker_id, lock);
-                return false;
-            }
+        let Some(old_worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
+            return false;
         };
 
         if let Some(Expected {
@@ -1953,24 +1986,14 @@ impl<G: Generation> WorkerRegistry<G> {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
-        let _defer = WorkerRuntime::defer_readiness_notifications();
-        let lock = self
-            .worker_mutation_locks
-            .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
-            .clone();
+        let lock = self.mutation_lock_for(&worker_id);
         let _guard = lock.lock();
         match self.workers.get(&worker_id) {
             Some(standing) if Arc::ptr_eq(standing.value(), worker) => {
                 drop(standing);
                 Some(f())
             }
-            Some(_) => None,
-            None => {
-                drop(_guard);
-                self.forget_lock_of_missing(&worker_id, lock);
-                None
-            }
+            Some(_) | None => None,
         }
     }
 
@@ -1985,11 +2008,7 @@ impl<G: Generation> WorkerRegistry<G> {
     where
         F: FnOnce(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
     {
-        let lock = self
-            .worker_mutation_locks
-            .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
-            .clone();
+        let lock = self.mutation_lock_for(worker_id);
 
         #[cfg(any(test, feature = "test-util"))]
         #[expect(
@@ -2006,14 +2025,9 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
-        let _defer = WorkerRuntime::defer_readiness_notifications();
         let _guard = lock.lock();
 
-        let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
-            drop(_guard);
-            self.forget_lock_of_missing(worker_id, lock);
-            return None;
-        };
+        let worker = self.workers.get(worker_id).map(|entry| entry.clone())?;
         if expected_revision.is_some_and(|revision| worker.revision() != revision) {
             return None;
         }
@@ -2338,20 +2352,13 @@ impl<G: Generation> WorkerRegistry<G> {
         condition: Option<RemovalCondition<'_>>,
         keep_reservation: bool,
     ) -> Option<Arc<dyn Worker>> {
-        let _defer = WorkerRuntime::defer_readiness_notifications();
-        let lock = self
-            .worker_mutation_locks
-            .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
-            .clone();
+        let lock = self.mutation_lock_for(worker_id);
         let _guard = lock.lock();
 
         if let Some(condition) = condition {
             let held = self.get(worker_id);
             let holds = held.as_ref().map(condition);
             if holds != Some(true) {
-                drop(_guard);
-                self.forget_lock_of_missing(worker_id, lock);
                 return None;
             }
         }
@@ -2362,8 +2369,6 @@ impl<G: Generation> WorkerRegistry<G> {
                     worker_id = %worker_id.as_str(),
                     "Aborting removal: worker origin changed before the lock was acquired"
                 );
-                drop(_guard);
-                self.forget_lock_of_missing(worker_id, lock);
                 return None;
             }
         }
@@ -2399,7 +2404,6 @@ impl<G: Generation> WorkerRegistry<G> {
             if !keep_reservation {
                 self.url_to_id
                     .remove_if(worker.url(), |_, id| id == worker_id);
-                self.worker_mutation_locks.remove(worker_id);
             }
             #[cfg(feature = "workflow")]
             self.release_empty_zmq_group(&worker, &update);
@@ -2415,8 +2419,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
             }
             self.membership_changed(update, false);
-            #[cfg(all(test, feature = "workflow"))]
-            self.pause_at_hook(|h| &mut h.after_removal_publish);
+            #[cfg(test)]
+            self.pause_at_hook(|h| &mut h.before_secondary_deindex);
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.remove(worker_id);
             }
@@ -2439,41 +2443,47 @@ impl<G: Generation> WorkerRegistry<G> {
                 indexed_models,
             );
 
+            // Keep the lock mapped through secondary index cleanup and event publication so a
+            // same-id mesh re-import serializes behind teardown before reaping.
+            drop(_guard);
             if keep_reservation {
-                drop(_guard);
-                drop(lock);
-                // Reap the lock if the kept reservation was dropped after `update` released.
-                // `lock` goes first, so a release after this read finds the map's reference alone.
-                let still_reserved = self
-                    .url_to_id
-                    .get(worker.url())
-                    .is_some_and(|bound| *bound == *worker_id);
-                if !still_reserved && !self.workers.contains_key(worker_id) {
-                    self.worker_mutation_locks
-                        .remove_if(worker_id, |_, current| Arc::strong_count(current) == 1);
-                }
+                lock.release_if_unreserved(worker.url());
             }
 
             Some(worker)
         } else {
-            drop(update);
-            drop(_guard);
-            self.forget_lock_of_missing(worker_id, lock);
             None
         }
     }
 
-    fn forget_lock_of_missing(&self, worker_id: &WorkerId, lock: Arc<parking_lot::Mutex<()>>) {
-        // Dropped first: of several late calls the last one out then finds
-        // the map's reference alone.
-        drop(lock);
+    fn mutation_lock_for<'a>(&'a self, worker_id: &'a WorkerId) -> MutationLock<'a, G> {
+        let defer = WorkerRuntime::defer_readiness_notifications();
+        let lock = self
+            .worker_mutation_locks
+            .entry(worker_id.clone())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone();
+        MutationLock {
+            lock,
+            reap: MutationLockReap {
+                registry: self,
+                worker_id,
+                reap: true,
+            },
+            _defer: defer,
+        }
+    }
+
+    fn reap_lock_of_missing(&self, worker_id: &WorkerId) {
         if self.workers.contains_key(worker_id) {
             return;
         }
         // References are made under the map's entry lock only, so the map's
         // alone means no call holds this lock or waits on it.
         self.worker_mutation_locks
-            .remove_if(worker_id, |_, current| Arc::strong_count(current) == 1);
+            .remove_if(worker_id, |_, current| {
+                Arc::strong_count(current) == 1 && !self.workers.contains_key(worker_id)
+            });
     }
 
     /// Only reads `url_to_id`: pre-removing the mapping would let a concurrent `register()` reclaim
@@ -2596,12 +2606,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Acquire the per-worker mutation lock BEFORE making the worker visible in `workers`;
         // concurrent registrations for the same URL serialize here.
-        let _defer = WorkerRuntime::defer_readiness_notifications();
-        let lock = self
-            .worker_mutation_locks
-            .entry(worker_id.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
-            .clone();
+        let lock = self.mutation_lock_for(&worker_id);
         let _guard = lock.lock();
 
         // Read before the worker is current, so no refresh of its cards
@@ -2624,8 +2629,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(update);
             drop(edge);
             drop(_guard);
-            drop(_defer);
-            self.forget_lock_of_missing(&worker_id, lock);
+            drop(lock);
             return self.register_inner(worker, origin, use_reservation);
         }
 
@@ -2702,6 +2706,8 @@ impl<G: Generation> WorkerRegistry<G> {
             worker: worker.clone(),
         });
 
+        drop(_guard);
+        drop(lock);
         Some(worker_id)
     }
 
