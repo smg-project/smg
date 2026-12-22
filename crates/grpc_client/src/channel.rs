@@ -746,10 +746,26 @@ impl Shared {
                 }
             };
             let mut rx = slot.rx.clone();
-            let timed_out = timeout_at(slot.evict_at, rx.wait_for(Option::is_some))
+            let waited = {
+                let mut wait = pin!(timeout_at(slot.evict_at, rx.wait_for(Option::is_some)));
+                poll_fn(|cx| {
+                    if tokio::runtime::Handle::current().id() != runtime {
+                        return Poll::Ready(None);
+                    }
+                    wait.as_mut().poll(cx).map(|res| Some(res.is_err()))
+                })
                 .await
-                .is_err()
-                || Instant::now() >= slot.evict_at;
+            };
+            let Some(elapsed) = waited else {
+                if let Some(live) = self.live_ready() {
+                    return Ok(live);
+                }
+                if !std::mem::replace(&mut retried, true) {
+                    continue;
+                }
+                return Err(self.foreign_runtime_error());
+            };
+            let timed_out = elapsed || Instant::now() >= slot.evict_at;
             let mut outcome = rx.borrow().clone();
             if outcome.is_none() {
                 let mut current = unpoison(&self.dial);
@@ -777,9 +793,7 @@ impl Shared {
                         if !std::mem::replace(&mut retried, true) {
                             continue;
                         }
-                        let peer = peer_of(&self.origin);
-                        warn!("dial to {peer} produced a connection on another runtime");
-                        return Err(ConnectError(DialFailure::foreign_runtime(&peer).into()).into());
+                        return Err(self.foreign_runtime_error());
                     }
                     Err(failure) => return Err(ConnectError(Box::new(failure)).into()),
                 }
@@ -839,13 +853,11 @@ impl Shared {
             let mut current = unpoison(&shared.dial);
             if let Some(pos) = current.iter().position(|entry| entry.id == id) {
                 current.swap_remove(pos);
-                if let Ok(connection) = &outcome {
-                    let replaced = unpoison(&shared.live).replace(connection.clone()).is_some();
-                    if replaced {
-                        info!("re-dialled {} after its connection ended", peer_of(&origin));
-                    }
-                }
-                let _ = tx.send(Some(outcome.map_err(SharedDialError::from_box)));
+                let outcome = match outcome {
+                    Ok(connection) => Ok(shared.publish_live(connection)),
+                    Err(error) => Err(SharedDialError::from_box(error)),
+                };
+                let _ = tx.send(Some(outcome));
             }
         });
         DialSlot {
@@ -880,11 +892,35 @@ impl Shared {
         Ok(connection)
     }
 
+    fn publish_live(&self, connection: Connection) -> Connection {
+        let mut live = unpoison(&self.live);
+        if let Some(existing) = Self::ready_if_usable(live.as_ref()) {
+            return existing;
+        }
+        if live.replace(connection.clone()).is_some() {
+            info!(
+                "re-dialled {} after its connection ended",
+                peer_of(&self.origin)
+            );
+        }
+        connection
+    }
+
     fn live_ready(&self) -> Option<Connection> {
+        Self::ready_if_usable(unpoison(&self.live).as_ref())
+    }
+
+    fn ready_if_usable(live: Option<&Connection>) -> Option<Connection> {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut connection = self.live().filter(|c| c.end.usable_on_current())?;
+        let mut connection = live.filter(|c| c.end.usable_on_current())?.clone();
         (!matches!(connection.requests.poll_ready(&mut cx), Poll::Ready(Err(_))))
             .then_some(connection)
+    }
+
+    fn foreign_runtime_error(&self) -> BoxError {
+        let peer = peer_of(&self.origin);
+        warn!("dial to {peer} produced a connection on another runtime");
+        ConnectError(DialFailure::foreign_runtime(&peer).into()).into()
     }
 }
 
