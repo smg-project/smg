@@ -188,6 +188,10 @@ impl EngineConnector for TlsGrpcConnector {
     fn supports_tls(&self) -> bool {
         true
     }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        crate::channel::is_key_independent_connect_failure(reason)
+    }
 }
 
 #[async_trait]
@@ -218,6 +222,10 @@ impl EngineConnector for GrpcConnector {
             .await
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        crate::channel::is_key_independent_connect_failure(reason)
     }
 }
 
