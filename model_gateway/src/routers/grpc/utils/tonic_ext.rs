@@ -48,8 +48,8 @@ pub(crate) trait TonicStatusExt {
 
     fn media_message(&self, fault: WorkerMediaFault) -> String;
 
-    /// `None` for local policy refusals, failed or refused constraints, media faults and responses
-    /// above the receive bound, which say nothing about worker health.
+    /// `None` for local policy refusals, local dial aborts, failed or refused constraints, media
+    /// faults and responses above the receive bound, which say nothing about worker health.
     fn breaker_status(&self) -> Option<u16>;
 
     fn end_status(&self) -> Option<(u16, bool)>;
@@ -89,6 +89,19 @@ fn is_message_size_refusal(status: &tonic::Status) -> bool {
         Code::OutOfRange => names_the_encoding_limit(status.message()),
         _ => false,
     }
+}
+
+fn is_local_dial_abort(status: &tonic::Status) -> bool {
+    let mut interrupted = false;
+    for e in std::iter::successors(std::error::Error::source(status), |e| e.source()) {
+        if e.is::<tonic::ConnectError>() {
+            return false;
+        }
+        interrupted |= e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|i| i.kind() == std::io::ErrorKind::Interrupted);
+    }
+    interrupted && status.code() == Code::Unavailable && dial_failure_without_peer(status).is_some()
 }
 
 /// Another worker's answer would be as large, so do not retry; recheck tonic 0.14's private
@@ -231,6 +244,7 @@ impl TonicStatusExt for tonic::Status {
 
     fn breaker_status(&self) -> Option<u16> {
         if policy_refusal(self).is_some()
+            || is_local_dial_abort(self)
             || is_constraint_failure(self)
             || is_constraint_refusal(self)
             || self.media_fault().is_some()

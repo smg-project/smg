@@ -694,6 +694,7 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     let part = Part {
         tokens: PROMPT,
         uncached: 0,
+        output: 0,
     };
     let held_tokens = overlap.share().held_of(PROMPT);
     assert!(admitted.sent_booked(

@@ -12,8 +12,8 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{fence, AtomicBool, Ordering},
+        Arc, Weak,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -24,6 +24,7 @@ use h2::{
     Ping, PingPong,
 };
 use rustls::pki_types::ServerName;
+use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -33,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::{keep_alive_timeout_status, BoxError};
+use super::{keep_alive_timeout_status, BoxError, Shared};
 use crate::RequestDeadline;
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
@@ -79,50 +80,48 @@ pub(super) const HEADER_TABLE_SIZE: u32 = 1024;
 /// right after a dial could exceed the peer's limit and have streams refused.
 pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 
+/// An open HTTP/2 connection. A connection dialled on a current-thread runtime records
+/// `current_thread_runtime` and serves only that runtime (other runtimes dial their own), while
+/// production multi-thread runtimes keep `None`.
 #[derive(Clone, Debug)]
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
     pub(super) end: Arc<End>,
-}
-
-/// How a connection ended, as calls on it read their failures: h2 reports a gone connection as an
-/// I/O error with no frame reason whether the socket failed or this side dropped it at keep-alive
-/// timeout, so the difference is recorded here. A connection dialled on a current-thread runtime
-/// also records `current_thread_runtime` and serves only that runtime (other runtimes dial their
-/// own), while production multi-thread runtimes keep `None`.
-#[derive(Debug, Default)]
-pub(super) struct End {
-    keep_alive_timed_out: AtomicBool,
     current_thread_runtime: Option<tokio::runtime::Id>,
 }
 
+pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
+    let h = tokio::runtime::Handle::current();
+    (h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread).then(|| h.id())
+}
+
+pub(super) fn current_connection(requests: SendRequest<Bytes>, end: Arc<End>) -> Connection {
+    Connection {
+        requests,
+        end,
+        current_thread_runtime: current_thread_runtime_id(),
+    }
+}
+
+pub(super) fn usable_on_current(c: &Connection) -> bool {
+    c.current_thread_runtime
+        .is_none_or(|id| tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == id))
+}
+
+/// How a connection ended, as the calls on it read their failures. h2
+/// reports a connection that went away as an I/O error with no frame
+/// reason, the same whether the socket failed under the call or this side
+/// dropped the connection at the keep-alive timeout; the difference is
+/// recorded here.
+#[derive(Debug, Default)]
+pub(super) struct End {
+    keep_alive_timed_out: AtomicBool,
+    pub(super) confirmed: AtomicBool,
+    pub(super) closed: AtomicBool,
+    pub(super) failed_reported: AtomicBool,
+}
+
 impl End {
-    pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
-        let handle = tokio::runtime::Handle::current();
-        (handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
-            .then(|| handle.id())
-    }
-
-    pub(super) fn on_current_runtime() -> Self {
-        Self {
-            keep_alive_timed_out: AtomicBool::new(false),
-            current_thread_runtime: Self::current_thread_runtime_id(),
-        }
-    }
-
-    pub(super) fn usable_on_current(&self) -> bool {
-        self.current_thread_runtime
-            .is_none_or(|id| tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == id))
-    }
-
-    fn mark_keep_alive_timed_out(&self) {
-        self.keep_alive_timed_out.store(true, Ordering::Release);
-    }
-
-    fn is_keep_alive_timed_out(&self) -> bool {
-        self.keep_alive_timed_out.load(Ordering::Acquire)
-    }
-
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -206,14 +205,15 @@ impl DialFailure {
         )
     }
 
-    pub(super) fn aborted(peer: &dyn fmt::Display, reason: &str) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            Self {
-                with_peer: format!("{peer}: {reason}"),
-                without_peer: reason.to_owned(),
-            },
-        )
+    pub(super) fn aborted(peer: &dyn fmt::Display, reason: &str) -> tonic::Status {
+        warn!("{peer}: {reason}");
+        let err = Self {
+            with_peer: format!("{peer}: {reason}"),
+            without_peer: reason.into(),
+        };
+        let mut status = tonic::Status::unavailable(err.with_peer.as_str());
+        status.set_source(Arc::new(io::Error::new(io::ErrorKind::Interrupted, err)));
+        status
     }
 
     fn no_address(host: &str) -> io::Error {
@@ -250,9 +250,7 @@ impl std::error::Error for DialFailure {}
 
 async fn before<T>(d: RequestDeadline, peer: &str, fut: impl Future<Output = T>) -> io::Result<T> {
     let err = || DialFailure::timed_out(&peer, d.timeout());
-    if Instant::now() >= d.at() {
-        return Err(err());
-    }
+    (Instant::now() < d.at()).then_some(()).ok_or_else(err)?;
     timeout_at(d.at(), fut).await.map_err(|_| err())
 }
 
@@ -262,6 +260,7 @@ pub(super) async fn connect(
     origin: &Uri,
     dial_deadline: RequestDeadline,
     tls: Option<&TlsDial>,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -273,23 +272,22 @@ pub(super) async fn connect(
         .trim_end_matches(']');
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
     let socket = before(dial_deadline, &peer, connect_tcp(host, port, dial_deadline)).await??;
     if let Some(TlsDial(connector, server_name)) = tls {
         return Box::pin(async {
-            let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
-                .await
-                .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
+            let hand = connector.connect(server_name.clone(), socket);
+            let stream = before(dial_deadline, &peer, hand)
+                .await?
                 .map_err(|e| DialFailure::tls(&peer, e.kind(), e, "TLS handshake failed"))?;
             if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, dial_deadline, true).await
+            connect_io(stream, peer, dial_deadline, true, owner).await
         })
         .await;
     }
-    connect_io(socket, peer, dial_deadline, false).await
+    connect_io(socket, peer, dial_deadline, false, owner).await
 }
 
 async fn connect_tcp(host: &str, port: u16, deadline: RequestDeadline) -> io::Result<TcpStream> {
@@ -309,8 +307,8 @@ async fn connect_tcp(host: &str, port: u16, deadline: RequestDeadline) -> io::Re
         .await
         .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
         .collect();
-    connect_addrs(host, addresses, deadline, |address| async move {
-        socket_for(address)?.connect(address).await
+    connect_addrs(host, addresses, deadline, |a| async move {
+        socket_for(a)?.connect(a).await
     })
     .await
 }
@@ -321,15 +319,17 @@ pub(super) async fn connect_addrs<Fut: Future<Output = io::Result<T>>, T>(
     dial_deadline: RequestDeadline,
     mut dial: impl FnMut(std::net::SocketAddr) -> Fut,
 ) -> io::Result<T> {
-    let total = addresses.len();
-    let mut last = DialFailure::no_address(host);
+    let (total, mut last) = (addresses.len(), DialFailure::no_address(host));
     for (idx, address) in addresses.into_iter().enumerate() {
-        let remaining = dial_deadline.at().saturating_duration_since(Instant::now());
-        let each = remaining / u32::try_from(total - idx).unwrap_or(u32::MAX).max(1);
+        let rem = dial_deadline.at().saturating_duration_since(Instant::now());
+        let err = || DialFailure::timed_out(&address, dial_deadline.timeout());
+        (!rem.is_zero()).then_some(()).ok_or_else(err)?;
+        let left = u32::try_from(total - idx).unwrap_or(u32::MAX).max(1);
+        let each = (rem / left).max(Duration::from_nanos(1));
         match tokio::time::timeout(each, dial(address)).await {
             Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(e)) => last = DialFailure::at(&address, &e),
-            Err(_) => last = DialFailure::timed_out(&address, dial_deadline.timeout()),
+            Err(_) => last = err(),
         }
     }
     Err(last)
@@ -343,6 +343,7 @@ pub(super) async fn connect_io<IO>(
     peer: String,
     dial_deadline: RequestDeadline,
     verify_peer: bool,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -370,7 +371,7 @@ where
             return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
         }
     }
-    let end = Arc::new(End::on_current_runtime());
+    let end = Arc::new(End::default());
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
@@ -379,13 +380,18 @@ where
     tokio::spawn(async move {
         match drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await {
             Ok(()) => debug!("the connection to {peer} closed"),
-            Err(e) if ended.is_keep_alive_timed_out() => {
+            Err(e) if ended.keep_alive_timed_out.load(Ordering::Acquire) => {
                 warn!("the connection to {peer} was dropped: {e}");
             }
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
+        ended.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if let Some(shared) = owner.and_then(|w| w.upgrade()) {
+            shared.notify(Some(&ended), TransportState::Failed);
+        }
     });
-    Ok(Connection { requests, end })
+    Ok(current_connection(requests, end))
 }
 
 #[cfg(feature = "test-util")]
@@ -393,16 +399,17 @@ pub(super) async fn connect_with<F, Fut, IO>(
     connector: &F,
     peer: &str,
     dial_deadline: RequestDeadline,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError>
 where
     F: Fn() -> Fut + Sync,
     Fut: Future<Output = io::Result<IO>> + Send,
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let io = before(dial_deadline, peer, connector())
+    let io = before(dial_deadline, peer, async { connector().await })
         .await?
         .map_err(|e| DialFailure::at(&peer, &e))?;
-    connect_io(io, peer.to_owned(), dial_deadline, false).await
+    connect_io(io, peer.to_owned(), dial_deadline, false, owner).await
 }
 
 /// The HTTP/2 handshake over `io` with the given receive windows and the
@@ -513,7 +520,7 @@ where
             ended = &mut connection => return ended.map_err(Into::into),
             pong = poll_fn(|cx| pings.poll_pong(cx)) => { pong?; }
             () = &mut clock => {
-                end.mark_keep_alive_timed_out();
+                end.keep_alive_timed_out.store(true, Ordering::Release);
                 return Err(format!("no pong within {timeout:?}").into());
             }
         }
