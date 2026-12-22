@@ -592,7 +592,7 @@ impl ProviderProfile {
     /// Version checks read an opaque model through its vendor names and a cross-vendor
     /// alias through its target. A same-vendor alias keeps its own name at ingress unless
     /// both names are in the K3 family, in which case the target sets the version. A K2
-    /// alias does not become K3 until the gRPC route confirms a live K3 target.
+    /// alias does not become K3 until the self-hosted route confirms a live K3 target.
     pub fn register_model_aliases<'a>(aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
         Self::register_aliases_in(&REGISTRY, aliases);
     }

@@ -49,7 +49,7 @@ use super::{
     stream_failure::{cause, head_success_recorded, RelaySource},
     stream_relay::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay},
     tenant_rate_limit::{self, TenantCharge},
-    usage,
+    usage, ResolvedModel,
 };
 use crate::{
     app_context::AppContext,
@@ -699,7 +699,7 @@ impl PDRouter {
         tenant_meta: Option<&TenantRequestMeta>,
         caller: &TenantRequestMeta,
         body: R,
-        model_id: &str,
+        model: &ResolvedModel<'_>,
     ) -> Response {
         // InferencePool discovery yields Regular workers only, so PD cannot form a pool-scoped pair (TLS is moot).
         if let Some(scope) = scope_of_meta(Some(caller)) {
@@ -726,7 +726,7 @@ impl PDRouter {
             batch_size: body.batch_size(),
             is_stream: body.is_stream(),
             return_logprob: body.returns_logprob(),
-            model_id,
+            model_id: model.id(),
             headers: headers.cloned(),
             caller: Some(caller),
             samples: body.samples_per_prompt(),
@@ -747,18 +747,13 @@ impl PDRouter {
         tenant_meta: Option<&TenantRequestMeta>,
         original_request: T,
         routing: RoutingDerivatives,
-        mut context: PDRequestContext<'_>,
+        context: PDRequestContext<'_>,
     ) -> Response {
         let start_time = Instant::now();
 
         let route = context.route;
         let is_stream = context.is_stream;
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not.
-        let canonical_model = self.worker_registry.resolve_model_alias(context.model_id);
-        let model = canonical_model.as_deref().unwrap_or(context.model_id);
-        context.model_id = model;
+        let model = context.model_id;
         let model_label = self.worker_registry.metric_model_label(model);
         let endpoint = route_to_endpoint(route);
 
@@ -3479,7 +3474,8 @@ impl RouterTrait for PDRouter {
         body: GenerateRequest,
         model_id: &str,
     ) -> Response {
-        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await
     }
 
@@ -3490,14 +3486,13 @@ impl RouterTrait for PDRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_pd(
-            headers,
-            Some(tenant_meta),
-            tenant_meta,
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
-            model_id,
-        )
-        .await
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(refusal) = model.prepare_chat(&mut body) {
+            return refusal;
+        }
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
+            .await
     }
 
     async fn route_messages(
@@ -3520,7 +3515,7 @@ impl RouterTrait for PDRouter {
             Some(tenant_meta),
             tenant_meta,
             Arc::unwrap_or_clone(body),
-            model_id,
+            &ResolvedModel::new(&self.worker_registry, model_id),
         )
         .await
     }
@@ -3742,7 +3737,8 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await
     }
 
@@ -3753,7 +3749,8 @@ impl RouterTrait for PDRouter {
         body: CompletionRequest,
         model_id: &str,
     ) -> Response {
-        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await
     }
 
@@ -3764,15 +3761,15 @@ impl RouterTrait for PDRouter {
         body: RerankRequest,
         model_id: &str,
     ) -> Response {
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
         let response_spec = RerankResponseSpec::from(&body);
         // A rerank charges no tenant, but still states its caller.
-        let pair = self.route_pd(headers, None, tenant_meta, body, model_id);
+        let pair = self.route_pd(headers, None, tenant_meta, body, &model);
         let response = pair.await;
         if response.status().is_success() {
             Router::build_rerank_response(
                 response_spec,
-                canonical_model.as_deref(),
+                model.canonical.as_deref(),
                 response,
                 self.max_payload_size,
             )
@@ -12564,3 +12561,7 @@ mod holds;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/usage_frame.rs"]
 mod usage_frame;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/resolved_profile.rs"]
+mod resolved_profile;
