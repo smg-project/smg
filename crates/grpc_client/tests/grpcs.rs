@@ -938,6 +938,10 @@ async fn wait_for_h2_ping<R: AsyncRead + Unpin>(reader: &mut R) -> bool {
     }
 }
 
+#[expect(
+    clippy::panic,
+    reason = "integration test helper fails fast on unexpected dial or peer exit"
+)]
 async fn advance_once_ping_seen<F>(
     dial: &mut F,
     ping_seen: oneshot::Receiver<()>,
