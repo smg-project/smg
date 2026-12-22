@@ -695,14 +695,10 @@ pub(crate) fn resolve_window_marks(
             let start = owners
                 .byte_owners
                 .partition_point(|&(_, end)| (end as usize) <= ds);
-            let end = if ds == de {
-                start
-            } else {
-                owners
-                    .byte_owners
-                    .partition_point(|&(start_tok, _)| (start_tok as usize) < de)
-                    .max(start)
-            };
+            let end = owners
+                .byte_owners
+                .partition_point(|&(start_tok, _)| (start_tok as usize) < de)
+                .max(start);
             resolved.push(start..end);
         }
         return prior;

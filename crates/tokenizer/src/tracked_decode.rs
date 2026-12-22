@@ -335,15 +335,19 @@ fn apply_replace(
             return Some(pieces);
         }
         let regex = SysRegex::new("").ok()?;
+        let start_anchored = SysRegex::new("\\A(?:)").ok()?;
+        let matches_empty = start_anchored.find_iter("").next() == Some((0, 0));
         for piece in &mut pieces {
-            replace_regex(piece, &regex, &rule.content)?;
+            replace_regex(piece, &regex, &start_anchored, matches_empty, &rule.content)?;
         }
         return Some(pieces);
     }
     let expr = pattern["Regex"].as_str()?;
     let regex = SysRegex::new(expr).ok()?;
+    let start_anchored = SysRegex::new(&format!("\\A(?:{expr})")).ok()?;
+    let matches_empty = start_anchored.find_iter("").next() == Some((0, 0));
     for piece in &mut pieces {
-        replace_regex(piece, &regex, &rule.content)?;
+        replace_regex(piece, &regex, &start_anchored, matches_empty, &rule.content)?;
     }
     Some(pieces)
 }
@@ -430,7 +434,13 @@ fn replace_literal(piece: &mut TrackedPiece, pattern: &str, content: &str) {
     piece.owners = new_owners;
 }
 
-fn replace_regex(piece: &mut TrackedPiece, regex: &SysRegex, content: &str) -> Option<()> {
+fn replace_regex(
+    piece: &mut TrackedPiece,
+    regex: &SysRegex,
+    start_anchored: &SysRegex,
+    matches_empty: bool,
+    content: &str,
+) -> Option<()> {
     let matches = regex.find_matches(&piece.text).ok()?;
     let mut new_text = String::with_capacity(piece.text.len());
     let mut new_owners = Vec::with_capacity(piece.owners.len());
@@ -451,14 +461,15 @@ fn replace_regex(piece: &mut TrackedPiece, regex: &SysRegex, content: &str) -> O
                 piece.owners.first().copied().unwrap_or(piece.source)
             } else if start == piece.text.len() {
                 piece.owners.last().copied().unwrap_or(piece.source)
+            } else if piece.owners[start - 1] == piece.owners[start] {
+                piece.owners[start]
             } else {
-                let left_matches = regex
-                    .find_iter(&piece.text[..start])
-                    .any(|(s, e)| s == start && e == start);
-                if left_matches {
-                    piece.owners[start - 1]
-                } else {
+                let right_only = !matches_empty
+                    && start_anchored.find_iter(&piece.text[start..]).next() == Some((0, 0));
+                if right_only {
                     piece.owners[start]
+                } else {
+                    piece.owners[start - 1]
                 }
             };
             new_text.push_str(content);
@@ -543,10 +554,6 @@ fn apply_ctc(
     let mut deduped: Vec<TrackedPiece> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         if let Some(prev) = deduped.last_mut().filter(|p| p.text == piece.text) {
-            for (a, &b) in prev.owners.iter_mut().zip(&piece.owners) {
-                a.0 = a.0.min(b.0);
-                a.1 = a.1.max(b.1);
-            }
             prev.source = (
                 prev.source.0.min(piece.source.0),
                 prev.source.1.max(piece.source.1),

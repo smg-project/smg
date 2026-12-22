@@ -2245,7 +2245,8 @@ mod tests {
         );
 
         // 5. Many repeated skipped EOS marks in an invalid run resolve linearly without rescanning.
-        let mut dec = StopSequenceDecoder::new(cut_tok, StopSequenceConfig::default(), true);
+        let mut dec =
+            StopSequenceDecoder::new(cut_tok.clone(), StopSequenceConfig::default(), true);
         let mut out = String::new();
         dec.process_token_into_tracking(1, &mut out, false, None)
             .unwrap();
@@ -2586,6 +2587,12 @@ mod tests {
             Arc::new(crate::TiktokenTokenizer::from_dir(sparse_dir.path()).unwrap());
         assert!(dense_tok.incremental_decoder(false).is_some());
         assert!(sparse_tok.incremental_decoder(false).is_none());
+        assert!(
+            sparse_tok
+                .decode_window_owners(&[7], 0, "", "", false, None)
+                .is_none(),
+            "sparse Tiktoken decode_window_owners must return None on unknown IDs instead of panicking"
+        );
         for tok in [dense_tok, sparse_tok] {
             let mut dec = StopSequenceDecoder::new(tok, StopSequenceConfig::default(), false);
             let mut out = String::new();
@@ -2599,5 +2606,117 @@ mod tests {
                 vec![0..3]
             );
         }
+
+        // 16. Finish truncation populates pending_dense for all original pending boundaries (0..=4).
+        let cut_owners = cut_tok
+            .decode_window_owners(&[241, 193, 191, 197], 0, "", "\u{FFFD}", true, Some(true))
+            .expect("cut owners");
+        assert_eq!(cut_owners.pending_dense, vec![0, 1, 2, 3, 3]);
+
+        // 17. Skipped EOS inside multibyte char matches between ByteLevel and Sequence([ByteLevel, Fuse]).
+        for decoder_json in [
+            serde_json::json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}),
+            serde_json::json!({
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                    {"type": "Fuse"}
+                ]
+            }),
+        ] {
+            let def = serde_json::json!({
+                "version": "1.0",
+                "added_tokens": [{"id": 2, "content": "<eos>", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"\u{00C3}": 0, "<eos>": 2, "\u{00A9}h": 3},
+                    "merges": []
+                },
+                "decoder": decoder_json
+            });
+            let f = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(f.path(), serde_json::to_vec(&def).unwrap()).unwrap();
+            let tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+                crate::HuggingFaceTokenizer::from_file(f.path().to_str().unwrap()).unwrap(),
+            );
+            let mut dec = StopSequenceDecoder::new(tok, StopSequenceConfig::default(), true);
+            let mut out = String::new();
+            for (idx, &id) in [0u32, 2, 3].iter().enumerate() {
+                dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                    .unwrap();
+            }
+            assert_eq!(out, "éh");
+            assert_eq!(
+                dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+                vec![0..2]
+            );
+        }
+
+        // 18. CTC duplicate elimination keeps first occurrence's ownership: [4, 2 (EOS), 4, 6] -> 6..6.
+        let ctc_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "mid": 1, "[S]": 2, "end\u{FFFD}": 4, "tail": 6}
+            },
+            "decoder": {"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": true}
+        });
+        let ctc_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ctc_file.path(), serde_json::to_vec(&ctc_def).unwrap()).unwrap();
+        let ctc_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(ctc_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(ctc_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [4u32, 2, 4, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "end\u{FFFD}tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![6..6]
+        );
+
+        // 19. Zero-width regex lookahead on repeated "ad" inside one token stays linear.
+        let mut zw_long_vocab = serde_json::Map::new();
+        zw_long_vocab.insert("[UNK]".into(), serde_json::json!(0));
+        zw_long_vocab.insert("\u{FFFD}".into(), serde_json::json!(257));
+        zw_long_vocab.insert("ad".repeat(2000), serde_json::json!(260));
+        let zw_long_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": zw_long_vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=d)"}, "content": "+"}
+                ]
+            }
+        });
+        let zw_long_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            zw_long_file.path(),
+            serde_json::to_vec(&zw_long_def).unwrap(),
+        )
+        .unwrap();
+        let zw_long_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(zw_long_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(zw_long_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        dec.process_token_into_tracking(257, &mut out, true, None)
+            .unwrap();
+        dec.process_token_into_tracking(260, &mut out, false, None)
+            .unwrap();
+        assert_eq!(out.len(), 3 + 2000 * 3);
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..3]
+        );
     }
 }

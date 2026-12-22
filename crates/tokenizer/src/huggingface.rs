@@ -4139,50 +4139,53 @@ impl Decoder for HuggingFaceTokenizer {
         } else {
             prefix
         };
-        let (full_text, full_owners, pending_dense, base_dense) = if let Some(table) = &self.pieces
-        {
-            table.render_tracked(active_ids, held, skip_special_tokens)
-        } else {
-            let added = self.core.tokenizer.get_added_vocabulary();
-            let mut pieces = Vec::with_capacity(active_ids.len());
-            let mut pending_dense = Vec::with_capacity(active_ids.len().saturating_sub(held) + 1);
-            let mut dense = 0u32;
-            let mut base_dense = 0u32;
-            for (tok_idx, &id) in active_ids.iter().enumerate() {
-                if tok_idx == held {
+        let full_pending_boundaries = ids.len().saturating_sub(held) + 1;
+        let (full_text, full_owners, mut pending_dense, base_dense) =
+            if let Some(table) = &self.pieces {
+                table.render_tracked(active_ids, held, skip_special_tokens)
+            } else {
+                let added = self.core.tokenizer.get_added_vocabulary();
+                let mut pieces = Vec::with_capacity(active_ids.len());
+                let mut pending_dense = Vec::with_capacity(full_pending_boundaries);
+                let mut dense = 0u32;
+                let mut base_dense = 0u32;
+                for (tok_idx, &id) in active_ids.iter().enumerate() {
+                    if tok_idx == held {
+                        base_dense = dense;
+                        pending_dense.push(0);
+                    }
+                    let Some(token) = self.core.pipeline().id_to_token(id) else {
+                        if tok_idx >= held {
+                            pending_dense.push(dense - base_dense);
+                        }
+                        continue;
+                    };
+                    if skip_special_tokens && added.is_special_token(&token) {
+                        if tok_idx >= held {
+                            pending_dense.push(dense - base_dense);
+                        }
+                        continue;
+                    }
+                    let own = (dense, dense + 1);
+                    dense += 1;
+                    if tok_idx >= held {
+                        pending_dense.push(dense - base_dense);
+                    }
+                    pieces.push(crate::tracked_decode::TrackedPiece::new(token, own));
+                }
+                if pending_dense.is_empty() {
                     base_dense = dense;
                     pending_dense.push(0);
                 }
-                let Some(token) = self.core.pipeline().id_to_token(id) else {
-                    if tok_idx >= held {
-                        pending_dense.push(dense - base_dense);
-                    }
-                    continue;
-                };
-                if skip_special_tokens && added.is_special_token(&token) {
-                    if tok_idx >= held {
-                        pending_dense.push(dense - base_dense);
-                    }
-                    continue;
-                }
-                let own = (dense, dense + 1);
-                dense += 1;
-                if tok_idx >= held {
-                    pending_dense.push(dense - base_dense);
-                }
-                pieces.push(crate::tracked_decode::TrackedPiece::new(token, own));
-            }
-            if pending_dense.is_empty() {
-                base_dense = dense;
-                pending_dense.push(0);
-            }
-            let (text, owners) = crate::tracked_decode::decode_chain_tracked(
-                self.core.tokenizer.get_decoder(),
-                pieces,
-                finish.is_some(),
-            )?;
-            (text, owners, pending_dense, base_dense)
-        };
+                let (text, owners) = crate::tracked_decode::decode_chain_tracked(
+                    self.core.tokenizer.get_decoder(),
+                    pieces,
+                    finish.is_some(),
+                )?;
+                (text, owners, pending_dense, base_dense)
+            };
+        let tail_dense = pending_dense.last().copied().unwrap_or(0);
+        pending_dense.resize(full_pending_boundaries, tail_dense);
         let skip_bytes = if full_text.starts_with(prefix) {
             prefix.len()
         } else {
@@ -4208,7 +4211,7 @@ impl Decoder for HuggingFaceTokenizer {
             let (chunks, _) = emitted.as_bytes().as_chunks::<3>();
             if chunks.iter().all(|c| *c == [0xEF, 0xBF, 0xBD]) {
                 let mut byte_owners = Vec::with_capacity(emitted.len());
-                let mut lost_dense = Vec::with_capacity(active_ids.len().saturating_sub(held) + 1);
+                let mut lost_dense = Vec::with_capacity(full_pending_boundaries);
                 let mut dense = 0u32;
                 lost_dense.push(0);
                 for &id in &active_ids[held..] {
@@ -4220,6 +4223,7 @@ impl Decoder for HuggingFaceTokenizer {
                     }
                     lost_dense.push(dense);
                 }
+                lost_dense.resize(full_pending_boundaries, dense);
                 if byte_owners.len() == emitted.len() {
                     #[cfg(test)]
                     count_tracked_owner_bytes(byte_owners.len());

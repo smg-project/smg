@@ -2168,11 +2168,8 @@ impl Decoder for TiktokenTokenizer {
             }
         } else {
             let core = self.tokenizer.get().ok()?;
-            let kept_ids: Vec<TokenIdType> = kept.iter().map(|&(_, id)| id).collect();
-            for ((d, _), chunk) in kept
-                .into_iter()
-                .zip(core._decode_native_and_split(kept_ids))
-            {
+            for (d, id) in kept {
+                let chunk = core.decode_bytes(&[id]).ok()?;
                 raw_bytes.extend_from_slice(&chunk);
                 raw_owners.extend(std::iter::repeat_n((d, d + 1), chunk.len()));
             }
