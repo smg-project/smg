@@ -107,20 +107,18 @@ impl DenseSharded {
         parent: Option<SequenceHash>,
         map: &mut ChainBlockMap,
     ) -> Result<(), ApplyError> {
-        let id = to_sharded(w).ok_or(ApplyError::WorkerNotTracked)?;
+        let id = to_sharded(w)
+            .filter(|_| blocks.is_empty() || parent.is_none() || !map.is_empty())
+            .ok_or(ApplyError::WorkerNotTracked)?;
         if blocks.is_empty() {
             return Ok(());
-        }
-        if parent.is_some() && map.is_empty() {
-            return Err(ApplyError::WorkerNotTracked);
         }
         self.bump_gen(id, || self.index.apply_stored(id, blocks, parent, map))
     }
 
     pub(super) fn apply_removed(&self, w: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        if let Some(id) = to_sharded(w)
-            .filter(|&id| !map.is_empty() && hashes.iter().any(|&h| self.index.is_held(id, map, h)))
-        {
+        let hit = |id| !map.is_empty() && hashes.iter().any(|&h| self.index.is_held(id, map, h));
+        if let Some(id) = to_sharded(w).filter(|&id| hit(id)) {
             self.bump_gen(id, || self.index.apply_removed(id, hashes, map));
         }
     }

@@ -1219,8 +1219,6 @@ fn first_store_publishes_holds_only_after_worker_credit() {
 
 #[test]
 fn deepest_sharded_validates_partial_full_and_appearing_groups() {
-    use std::sync::atomic::{fence, AtomicU64};
-
     // Thread 3: second partial hit must validate generations instead of returning a torn depth.
     let (index, w0, w1, mut m0, mut m1) = two_shard_index();
     put(&index, w0, &[11, 22], None, &mut m0);
@@ -1281,34 +1279,25 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
     });
     assert_eq!(kept, [(0, 1)]);
 
-    // Thread 5b: view created concurrently between pruning decision and group recheck reruns unpruned.
-    const ACTIVE_MASK: u64 = (1 << 20) - 1;
+    // Mid-pass view insertion after shard 0 probe forces a group-aware rescan without gen changes.
     for within in [&[1u64, 0][..], &both[..]] {
         let (index, w0, w1, mut m0, mut m1) = two_shard_index();
+        put(&index, w0, &[11, 22], None, &mut m0);
         put(&index, w1, &[99], None, &mut m1);
-        let (groups, gens) = (GroupViews::new(), [AtomicU64::new(0), AtomicU64::new(0)]);
-        let (ir, gr, gsr) = (&index, &groups, &gens);
+        let groups = GroupViews::new();
+        let (ir, gr) = (&index, &groups);
         run_gated_rounds(
             40,
-            false,
-            &mut m0,
-            |m0, _| {
-                add_state_cap(&groups, 0, &[11, 22], &[11]);
-                gens[0].fetch_add(1, Ordering::AcqRel);
-                fence(Ordering::Release);
-                put(&index, w0, &[11, 22], None, m0);
-                gens[0].fetch_add(ACTIVE_MASK, Ordering::Release);
-            },
-            |m0, _| {
-                index.apply_cleared(w0, m0);
+            true,
+            &mut (),
+            |(), _| add_state_cap(&groups, 0, &[11, 22], &[11]),
+            |(), _| {
                 groups.remove(0);
+                assert!(groups.is_empty());
             },
             move || {
-                let k = sharded_deepest(ir, gr, &[11, 22], within, 2, |s| {
-                    let raw = gsr[s].load(Ordering::Acquire);
-                    (raw >> 20, raw & ACTIVE_MASK != 0)
-                });
-                assert_eq!(k, [(0, 1)]);
+                let k = sharded_deepest(ir, gr, &[11, 22], within, 2, |_| (0, false));
+                assert_eq!((k, overlap::take_sharded_scans()), (vec![(0, 1)], 2));
             },
         );
     }
@@ -1399,15 +1388,21 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
         });
         (k, a.len())
     };
+    let cap01 = |g: &GroupViews| {
+        add_state_cap(g, 0, &[11, 22], &[11]);
+        add_state_cap(g, 1, &[11, 22], &[11]);
+    };
+    let clear_g = || [0, 1, 9].into_iter().for_each(|w| groups.remove(w));
     for mode in 0..3u8 {
-        for (first, exp) in [(0u32, (0, 2)), (1u32, (1, 2))] {
-            groups.remove(9);
+        for first in [0u32, 1] {
+            clear_g();
             if mode == 1 {
                 let _ = groups.get_or_create(9);
             } else if mode == 2 {
                 let g = Arc::clone(&groups);
-                overlap::on_sharded_scan(move || {
-                    let _ = g.get_or_create(9);
+                overlap::on_after_shard_probe(move |s| {
+                    assert_eq!(s, 0);
+                    cap01(&g);
                 });
             }
             let mut gen_calls = 0usize;
@@ -1415,25 +1410,28 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
                 gen_calls += 1;
                 (0, false)
             });
+            let (wd, ws) = if mode == 2 { (1, 2) } else { (2, 1) };
+            let scans = overlap::take_sharded_scans();
             assert_eq!(
-                (gen_calls, d, k, groups.is_empty()),
-                (0, 1, vec![exp], mode == 0)
+                (gen_calls, d, k, scans, groups.is_empty()),
+                (0, 1, vec![(first, wd)], ws, mode == 0)
             );
         }
     }
-    groups.remove(9);
+    clear_g();
     run_gated_rounds(
         40,
-        false,
+        true,
         &mut (),
+        |(), _| cap01(&groups),
         |(), _| {
-            let _ = groups.get_or_create(9);
-        },
-        |(), _| {
-            groups.remove(9);
+            clear_g();
             assert!(groups.is_empty());
         },
-        || assert_eq!(draw1(&single, 0, &mut |_| (0, false)), (vec![(0, 2)], 1)),
+        || {
+            assert_eq!(draw1(&single, 0, &mut |_| (0, false)), (vec![(0, 1)], 1));
+            assert_eq!(overlap::take_sharded_scans(), 2);
+        },
     );
     let (both, mut g_calls) = ([1u64, 0, 1u64, 0], 0usize);
     let (k, d) = draw1(&both, 0, &mut |s| {
@@ -1494,21 +1492,39 @@ fn appearing_group_view_respects_16_pass_bound_on_early_and_final_passes() {
     let (index, w0, w128, mut m0, mut m1) = two_shard_index();
     put(&index, w0, &[11, 22, 33], None, &mut m0);
     put(&index, w128, &[11, 22], None, &mut m1);
-    for trig in [0usize, 30, 32] {
+    let cases = [
+        (false, 0usize, 1usize, 0u32, vec![(128, 2)]),
+        (false, 30, 1, 0, vec![(128, 2)]),
+        (false, 32, 1, 0, vec![(128, 2)]),
+        (true, 0, 1, 0, vec![(128, 2)]),
+        (true, 30, 1, 0, vec![(128, 2)]),
+        (true, 32, 1, 0, vec![(0, 3)]),
+        // Pass 16 is group-aware from the outset: mid-pass 16 view caps shard 1 without scan 17.
+        (true, 32, 2, 128, vec![(0, 3), (128, 1)]),
+    ];
+    for (after_probe, trig, cap, target, want) in cases {
         let (groups, mut calls) = (Arc::new(GroupViews::new()), 0usize);
+        let cap_hs = &[11, 22, 33][..if target == 0 { 3 } else { 2 }];
         let arm = |g: &Arc<GroupViews>| {
             let g = Arc::clone(g);
-            overlap::on_sharded_scan(move || add_state_cap(&g, 0, &[11, 22, 33], &[11]));
+            if after_probe {
+                overlap::on_after_shard_probe(move |s| {
+                    assert_eq!(s, 0);
+                    add_state_cap(&g, target, cap_hs, &[11]);
+                });
+            } else {
+                overlap::on_sharded_scan(move || add_state_cap(&g, target, cap_hs, &[11]));
+            }
         };
         if trig == 0 {
             arm(&groups);
         }
-        let (a, k) = sharded_asked(
+        let (a, mut k) = sharded_asked(
             &index,
             &groups,
             &[11, 22, 33],
             &[1, 0, 1, 0],
-            1,
+            cap,
             |_| {
                 calls += 1;
                 if trig != 0 && calls == trig {
@@ -1518,7 +1534,12 @@ fn appearing_group_view_respects_16_pass_bound_on_early_and_final_passes() {
             },
             |_| 0,
         );
-        assert_eq!((calls, a.len(), k), (32, 0, vec![(128, 2)]), "trig={trig}");
+        k.sort_unstable();
+        assert_eq!(
+            (calls, overlap::take_sharded_scans(), a.len(), k),
+            (32, 16, 0, want),
+            "after_probe={after_probe} trig={trig} target={target}"
+        );
     }
 }
 
@@ -1910,6 +1931,9 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
         while !done.load(Ordering::Acquire) && index.worker_block_count(w_wait) == 0 {
             std::hint::spin_loop();
         }
+        if done.load(Ordering::Acquire) {
+            return;
+        }
         if r % 4 < 2 {
             index.apply_cleared(w_drop, m);
         } else {
@@ -1917,6 +1941,7 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
         }
     };
     put(&index, w0, &[11], None, &mut m0);
+    assert!(index.worker_block_count(w0) > 0);
     std::thread::scope(|scope| {
         let _stop = Stop(&done);
         let (idx, reads_r, phase_r, done_r, start_r, m1_ref) =
@@ -1930,6 +1955,7 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
                 }
                 if r.is_multiple_of(2) {
                     put(idx, w1, &[22 + r as u64], None, m1_ref);
+                    assert!(idx.worker_block_count(w1) > 0);
                 } else {
                     clear_after(w0, w1, r, m1_ref);
                 }
@@ -1954,6 +1980,7 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
                 clear_after(w1, w0, r, &mut m0);
             } else {
                 put(&index, w0, &[22 + r as u64], None, &mut m0);
+                assert!(index.worker_block_count(w0) > 0);
             }
             if !wait_val(&phase, &done, r * 2 + 2) {
                 break;

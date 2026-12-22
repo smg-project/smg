@@ -1182,3 +1182,131 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
         ((g1 + 3, false), (g0, false))
     );
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn deepest_sharded_heap_avoids_rescan_on_ascending_depths() {
+    use kv_index::{ChainBlockMap, GroupKind, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let hashes: Vec<u64> = (1..=1_024u64).collect();
+    let blks: Vec<StoredBlock> = hashes
+        .iter()
+        .map(|&h| StoredBlock {
+            seq_hash: SequenceHash(h),
+            content_hash: ContentHash(h),
+        })
+        .collect();
+    let (idx, groups, all) = (
+        ShardedChainIndex::new(8, 128),
+        GroupViews::new(),
+        [u64::MAX; 16],
+    );
+    let mut maps = Vec::with_capacity(1_024);
+    for s in 0..8usize {
+        for l in 0..128usize {
+            let dense = s * 128 + l;
+            let id = idx
+                .intern_worker_in(s, &format!("a-{dense}"))
+                .expect("intern");
+            let mut m = ChainBlockMap::new();
+            idx.apply_stored(id, &blks[..=dense], None, &mut m)
+                .expect("store");
+            maps.push(m);
+        }
+    }
+    let _ = overlap::take_sharded_peak_candidates();
+    let (mut asked, mut kept) = (Vec::new(), Vec::new());
+    overlap::deepest_sharded_within_groups(
+        &idx,
+        2,
+        &groups,
+        |_| (0, false),
+        &hashes,
+        4,
+        &all,
+        64,
+        &mut |n| {
+            asked.push(n);
+            0
+        },
+        &mut kept,
+    );
+    let (peak, steps) = (
+        overlap::take_sharded_peak_candidates(),
+        overlap::take_sharded_heap_steps(),
+    );
+    kept.sort_unstable();
+    let want: Vec<(u32, u32)> = (960..1_024u32).map(|w| (w, w + 1)).collect();
+    assert_eq!((asked, kept), (vec![], want));
+    assert!(peak <= 64 && steps < 10_000, "peak={peak} steps={steps}");
+
+    // State-capped ascending depths and cutoff ties across 8 shards.
+    let (cap_idx, cap_groups) = (ShardedChainIndex::new(8, 128), GroupViews::new());
+    let main_pairs: Vec<_> = hashes[..128]
+        .iter()
+        .map(|&h| (SequenceHash(h), ContentHash(h)))
+        .collect();
+    let mut cap_maps = Vec::with_capacity(128);
+    for s in 0..8usize {
+        for l in 0..16usize {
+            let dense = (s * 128 + l) as u32;
+            let id = cap_idx
+                .intern_worker_in(s, &format!("c-{dense}"))
+                .expect("intern");
+            let mut m = ChainBlockMap::new();
+            cap_idx
+                .apply_stored(id, &blks[..128], None, &mut m)
+                .expect("store");
+            cap_maps.push(m);
+            let rank = s * 16 + l;
+            let cap_len = if rank < 100 {
+                rank / 2 + 1
+            } else if rank < 120 {
+                55
+            } else {
+                60 + (rank - 120)
+            };
+            let view = cap_groups.get_or_create(dense);
+            view.learn(1, Some(GroupKind::State), 4);
+            view.main_stored(None, &main_pairs);
+            let kept_seqs: Vec<_> = hashes[..cap_len].iter().map(|&h| SequenceHash(h)).collect();
+            view.group_stored(1, &kept_seqs);
+        }
+    }
+    let mask16 = [
+        0xffffu64, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0,
+    ];
+    let (mut asked, mut kept) = (Vec::new(), Vec::new());
+    overlap::deepest_sharded_within_groups(
+        &cap_idx,
+        2,
+        &cap_groups,
+        |_| (0, false),
+        &hashes[..128],
+        4,
+        &mask16,
+        12,
+        &mut |n| {
+            asked.push(n);
+            n - 1
+        },
+        &mut kept,
+    );
+    let steps = overlap::take_sharded_heap_steps();
+    assert_eq!(asked, vec![20, 19, 18, 17]);
+    assert!(steps < 1_000, "steps={steps}");
+    kept.sort_unstable();
+    let mut want_cap: Vec<(u32, u32)> = (0..8u32)
+        .map(|i| {
+            let rank = 120 + i as usize;
+            ((rank / 16 * 128 + rank % 16) as u32, 60 + i)
+        })
+        .collect();
+    for rank in 116..120usize {
+        want_cap.push(((rank / 16 * 128 + rank % 16) as u32, 55));
+    }
+    want_cap.sort_unstable();
+    assert_eq!(kept, want_cap);
+}

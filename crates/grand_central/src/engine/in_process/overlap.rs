@@ -180,6 +180,8 @@ thread_local! {
     static SHARDED_SCAN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static SHARD_PROBE_HOOK: RefCell<Option<ProbeHook>> = const { RefCell::new(None) };
     static SHARDED_PEAK_CANDIDATES: Cell<usize> = const { Cell::new(0) };
+    static SHARDED_SCANS: Cell<usize> = const { Cell::new(0) };
+    static SHARDED_HEAP_STEPS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -195,6 +197,16 @@ pub(crate) fn on_after_shard_probe(hook: impl FnOnce(usize) + 'static) {
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_sharded_peak_candidates() -> usize {
     SHARDED_PEAK_CANDIDATES.with(|peak| peak.replace(0))
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_sharded_scans() -> usize {
+    SHARDED_SCANS.with(|scans| scans.replace(0))
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_sharded_heap_steps() -> usize {
+    SHARDED_HEAP_STEPS.with(|steps| steps.replace(0))
 }
 
 #[cfg(feature = "controller")]
@@ -232,9 +244,8 @@ fn draw_bitset(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
-    let mut left = count as u32;
-    for _ in 0..room.min(count) {
-        let mut r = 0;
+    for step in 0..room.min(count) {
+        let (left, mut r) = ((count - step) as u32, 0);
         if count > room {
             r = below(left).min(left - 1);
         }
@@ -248,37 +259,59 @@ fn draw_bitset(
             }
             r -= ones;
         }
-        left -= 1;
     }
+}
+
+#[cfg(feature = "controller")]
+fn heap_pop(h: &mut Vec<(u32, u32)>) -> u32 {
+    let w = h.swap_remove(0).0;
+    let (mut i, len) = (0, h.len());
+    while 2 * i + 1 < len {
+        #[cfg(test)]
+        SHARDED_HEAP_STEPS.with(|n| n.set(n.get() + 1));
+        let mut c = 2 * i + 1;
+        c += usize::from(c + 1 < len && h[c + 1].1 < h[c].1);
+        if h[i].1 <= h[c].1 {
+            break;
+        }
+        h.swap(i, c);
+        i = c;
+    }
+    w
 }
 
 #[cfg(feature = "controller")]
 fn push_bounded(
     above: &mut Vec<(u32, u32)>,
-    ties: &mut [u64],
-    cap: usize,
+    (ties, cap): (&mut [u64], usize),
     (cut, used, count): &mut (u32, usize, usize),
     (w, d): (u32, u32),
 ) {
+    #[cfg(test)]
+    SHARDED_HEAP_STEPS.with(|n| n.set(n.get() + 1));
     if d == 0 || d < *cut {
         return;
     }
     if d == *cut {
         return set_tie(ties, used, count, w);
     }
+    let mut i = above.len();
     above.push((w, d));
+    while i > 0 && above[(i - 1) / 2].1 > above[i].1 {
+        #[cfg(test)]
+        SHARDED_HEAP_STEPS.with(|n| n.set(n.get() + 1));
+        above.swap(i, (i - 1) / 2);
+        i = (i - 1) / 2;
+    }
     #[cfg(test)]
     SHARDED_PEAK_CANDIDATES.with(|p| p.set(p.get().max(above.len())));
     if above.len() == cap {
-        *cut = above.iter().fold(d, |m, &(_, depth)| m.min(depth));
+        *cut = above[0].1;
         ties[..*used].fill(0);
         (*used, *count) = (0, 0);
-        above.retain(|&(w, depth)| {
-            depth != *cut || {
-                set_tie(ties, used, count, w);
-                false
-            }
-        });
+        while above.first().is_some_and(|&(_, depth)| depth == *cut) {
+            set_tie(ties, used, count, heap_pop(above));
+        }
     }
 }
 
@@ -300,13 +333,16 @@ pub(crate) fn deepest_sharded_within_groups(
     kept: &mut Vec<(u32, u32)>,
 ) {
     debug_assert!(words_per_shard > 0 && index.shards() <= 64);
+    #[cfg(test)]
+    SHARDED_SCANS.with(|n| n.set(0));
+    #[cfg(test)]
+    SHARDED_HEAP_STEPS.with(|n| n.set(0));
     let (mut within_mask, limit) = (0u64, index.shards().min(64));
     for (s, c) in within.chunks(words_per_shard).take(limit).enumerate() {
         within_mask |= u64::from(c.iter().any(|&w| w != 0)) << s;
     }
     if within_mask == 0 || cap == 0 || hashes.is_empty() {
-        kept.clear();
-        return;
+        return kept.clear();
     }
     let (multi, mut gens, mut attempt) = (!within_mask.is_power_of_two(), [0u64; 64], 0usize);
     if multi {
@@ -320,10 +356,12 @@ pub(crate) fn deepest_sharded_within_groups(
     p.clear();
     loop {
         #[cfg(test)]
+        SHARDED_SCANS.with(|n| n.set(n.get() + 1));
+        #[cfg(test)]
         if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
             hook();
         }
-        use_groups |= !groups.is_empty();
+        use_groups |= attempt == 15 || !groups.is_empty();
         kept.clear();
         ties[..state.1].fill(0);
         state = (0, 0, 0);
@@ -343,15 +381,12 @@ pub(crate) fn deepest_sharded_within_groups(
                     let d = table.as_ref().and_then(|t| t.view(w)).map_or(d, |v| {
                         let end = (d as usize).min(hashes.len());
                         for &h in hashes.get(p.len()..end).unwrap_or_default() {
-                            let c = ContentHash(h);
-                            p.push(
-                                p.last()
-                                    .map_or(SequenceHash(h), |&l| chain_prefix_hash(l, c)),
-                            );
+                            let h = (SequenceHash(h), ContentHash(h));
+                            p.push(p.last().map_or(h.0, |&l| chain_prefix_hash(l, h.1)));
                         }
                         d.min(v.cap(&p, d, block_size as usize).depth)
                     });
-                    push_bounded(kept, ties, cap, &mut state, (w, d));
+                    push_bounded(kept, (ties, cap), &mut state, (w, d));
                 };
                 shard.score_into(hashes, |h| *h, false, &mut hit);
             }
@@ -360,12 +395,10 @@ pub(crate) fn deepest_sharded_within_groups(
                 hook(s);
             }
         }
-        if !use_groups && !groups.is_empty() {
-            use_groups = true;
-            continue;
-        }
         attempt += 1;
-        if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
+        let rg = !use_groups && !groups.is_empty();
+        use_groups |= rg;
+        if attempt >= 16 || (!(multi && load_gens(&mut gens, within_mask, &mut shard_gen)) && !rg) {
             break;
         }
     }
@@ -450,8 +483,7 @@ fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u3
     let until = kept.partition_point(|&(_, depth)| depth >= cut);
     let room = cap.saturating_sub(from);
     if room == 0 {
-        kept.truncate(cap);
-        return;
+        return kept.truncate(cap);
     }
     let max_w = kept[from..until].iter().fold(0, |m, &(w, _)| m.max(w));
     let (mut stack, mut heap, mut used, mut count) = ([0u64; 16], Vec::new(), 0, 0);
