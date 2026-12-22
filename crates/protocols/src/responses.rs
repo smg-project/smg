@@ -6937,6 +6937,47 @@ mod response_ser {
         v.serialize(s)
     }
 
+    struct FSlot<const S: u8, T>(T);
+    impl<const S: u8, T: Serialize> Serialize for FSlot<S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            self.0.serialize(s)
+        }
+    }
+
+    struct FOptRef<'a, const S: u8, T>(&'a Option<T>);
+    impl<const S: u8, T: Serialize> Serialize for FOptRef<'_, S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                Some(v) => s.serialize_some(v),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
+    struct FOptVal<const S: u8, T>(Option<T>);
+    impl<const S: u8, T: Serialize> Serialize for FOptVal<S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match &self.0 {
+                Some(v) => s.serialize_some(v),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
+    struct FOptCold<'a, const S: u8, T>(&'a Option<T>);
+    impl<const S: u8, T: Serialize> Serialize for FOptCold<'_, S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                Some(v) => ser_cold_some(v, s),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
     struct Slot<const S: u8, const COLD: bool, T>(T);
     impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Slot<S, COLD, T> {
         #[inline(always)]
@@ -6945,18 +6986,6 @@ mod response_ser {
                 ser_cold(&self.0, s)
             } else {
                 self.0.serialize(s)
-            }
-        }
-    }
-
-    struct Opt<const S: u8, const COLD: bool, T>(Option<T>);
-    impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Opt<S, COLD, T> {
-        #[inline(always)]
-        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
-            match &self.0 {
-                Some(v) if COLD => ser_cold_some(v, s),
-                Some(v) => s.serialize_some(v),
-                None => s.serialize_none(),
             }
         }
     }
@@ -7067,7 +7096,20 @@ mod response_ser {
         }};
     }
 
+    macro_rules! emit_fields {
+        ($st:ident, { $( $kind:ident $k:literal => $e:expr );* $(;)? }) => {{
+            $( ser_struct!(@emit $st, $kind $k, $e); )*
+        }};
+    }
+
     macro_rules! impl_ser_structs {
+        (@fn #[$attr:meta] $fn_name:ident($ty:ident) { $( $kind:ident $f:ident => $e:expr );* $(;)? }) => {
+            #[$attr]
+            fn $fn_name<Ser: Serializer>(val: &$ty, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                let $ty { $( $f, )* } = val;
+                ser_struct! { s, stringify!($ty), { $( $kind stringify!($f) => $e );* } }
+            }
+        };
         ($( #[$attr:meta] $ty:ident { $( $kind:ident $f:ident => $e:expr );* $(;)? } )*) => {
             $(
                 impl Serialize for $ty {
@@ -7139,11 +7181,11 @@ mod response_ser {
                                 + extra.len(),
                         ))?;
                         m.serialize_entry("type", &Slot::<111, false, _>("function"))?;
-                        m.serialize_entry("name", &Slot::<112, false, _>(name.as_str()))?;
+                        m.serialize_entry("name", &Slot::<112, false, _>(name))?;
                         if let Some(d) = description {
-                            m.serialize_entry("description", &Slot::<113, false, _>(d.as_str()))?;
+                            m.serialize_entry("description", &Slot::<113, false, _>(d))?;
                         }
-                        m.serialize_entry("parameters", &Opt::<114, false, _>(parameters.as_ref()))?;
+                        m.serialize_entry("parameters", &FOptRef::<114, _>(parameters))?;
                         if let Some(v) = strict {
                             m.serialize_entry("strict", &Slot::<115, false, _>(*v))?;
                         }
@@ -7186,10 +7228,10 @@ mod response_ser {
         } = f;
         ser_struct! { map s, {
             req "type" => Slot::<64, false, _>("function");
-            req "name" => Slot::<65, false, _>(name.as_str());
-            optbare "description" => description.as_deref().map(Slot::<66, false, _>);
-            req "parameters" => Opt::<67, false, _>(parameters.as_ref());
-            optbare "strict" => strict.map(Slot::<68, false, _>);
+            req "name" => Slot::<65, false, _>(name);
+            optbare "description" => description.as_ref().map(Slot::<66, false, _>);
+            req "parameters" => FOptRef::<67, _>(parameters);
+            optbare "strict" => strict.as_ref().map(Slot::<68, false, _>);
         }}
     }
 
@@ -7205,7 +7247,7 @@ mod response_ser {
 
     impl_tagged_enum! {
         #[inline(always)] SummaryTextContent {
-            hot { SummaryText { text } => "summary_text" slot 46 [req text => Slot::<47, false, _>(text.as_str())]; }
+            hot { SummaryText { text } => "summary_text" slot 46 [req text => Slot::<47, false, _>(text)]; }
             cold {}
         }
     }
@@ -7224,7 +7266,7 @@ mod response_ser {
         #[inline(always)] ResponseContentPart {
             hot {
                 OutputText { text, annotations, logprobs } => "output_text" slot 43 [
-                    req text => Slot::<44, false, _>(text.as_str());
+                    req text => Slot::<44, false, _>(text);
                     req annotations => Slice::<45, false, _>(annotations.as_slice());
                     opt logprobs => logprobs.as_ref().map(Slot::<75, false, _>);
                 ];
@@ -7257,7 +7299,7 @@ mod response_ser {
             let SummaryTextContent::SummaryText { text } = self.0;
             ser_struct! { s, "SummaryTextContent", {
                 req "type" => Slot::<82, false, _>("summary_text");
-                req "text" => Slot::<83, false, _>(text.as_str());
+                req "text" => Slot::<83, false, _>(text);
             }}
         }
     }
@@ -7266,20 +7308,19 @@ mod response_ser {
     impl Serialize for FastPart<'_> {
         #[inline(always)]
         fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
-            let text = match self.0 {
-                ResponseContentPart::OutputText { text, .. } => text.as_str(),
-                _ => "",
-            };
             ser_struct! { s, "ResponseContentPart", {
                 req "type" => Slot::<84, false, _>("output_text");
-                req "text" => Slot::<85, false, _>(text);
+                req "text" => Slot::<85, false, _>(match self.0 {
+                    ResponseContentPart::OutputText { text, .. } => text.as_str(),
+                    _ => "",
+                });
                 req "annotations" => EmptySeq::<80>;
                 opt "logprobs" => Option::<()>::None;
             }}
         }
     }
 
-    struct FastSinglePart<'a>(&'a str);
+    struct FastSinglePart<'a>(&'a String);
     impl Serialize for FastSinglePart<'_> {
         #[inline(always)]
         fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
@@ -7292,7 +7333,7 @@ mod response_ser {
         }
     }
 
-    struct FastSingleSummary<'a>(&'a str);
+    struct FastSingleSummary<'a>(&'a String);
     impl Serialize for FastSingleSummary<'_> {
         #[inline(always)]
         fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
@@ -7306,7 +7347,7 @@ mod response_ser {
     #[inline(never)]
     fn ser_fast_message_1<Ser: Serializer>(
         item: &ResponseOutputItem,
-        text: &str,
+        part: FastSinglePart<'_>,
         s: Ser,
     ) -> Result<Ser::Ok, Ser::Error> {
         let ResponseOutputItem::Message {
@@ -7321,10 +7362,10 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<91, false, _>("message");
-            req "id" => Slot::<92, false, _>(id.as_str());
-            req "role" => Slot::<93, false, _>(role.as_str());
-            req "content" => SingleSeq::<94, _>(FastSinglePart(text));
-            req "status" => Slot::<95, false, _>(status.as_str());
+            req "id" => Slot::<92, false, _>(id);
+            req "role" => Slot::<93, false, _>(role);
+            req "content" => SingleSeq::<94, _>(part);
+            req "status" => Slot::<95, false, _>(status);
             opt "phase" => phase.as_ref().map(Slot::<96, false, _>);
         }}
     }
@@ -7346,10 +7387,10 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<48, false, _>("message");
-            req "id" => Slot::<49, false, _>(id.as_str());
-            req "role" => Slot::<50, false, _>(role.as_str());
+            req "id" => Slot::<49, false, _>(id);
+            req "role" => Slot::<50, false, _>(role);
             req "content" => MapSlice::<51, _, _>(content.as_slice(), FastPart);
-            req "status" => Slot::<52, false, _>(status.as_str());
+            req "status" => Slot::<52, false, _>(status);
             opt "phase" => phase.as_ref().map(Slot::<74, false, _>);
         }}
     }
@@ -7357,7 +7398,7 @@ mod response_ser {
     #[inline(never)]
     fn ser_fast_reasoning_1<Ser: Serializer>(
         item: &ResponseOutputItem,
-        summary_text: &str,
+        summary: FastSingleSummary<'_>,
         s: Ser,
     ) -> Result<Ser::Ok, Ser::Error> {
         let ResponseOutputItem::Reasoning {
@@ -7371,11 +7412,11 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<99, false, _>("reasoning");
-            req "id" => Slot::<100, false, _>(id.as_str());
-            req "summary" => SingleSeq::<101, _>(FastSingleSummary(summary_text));
+            req "id" => Slot::<100, false, _>(id);
+            req "summary" => SingleSeq::<101, _>(summary);
             req "content" => EmptySeq::<102>;
-            opt "encrypted_content" => encrypted_content.as_deref().map(Slot::<103, false, _>);
-            opt "status" => status.as_deref().map(Slot::<104, false, _>);
+            opt "encrypted_content" => encrypted_content.as_ref().map(Slot::<103, false, _>);
+            opt "status" => status.as_ref().map(Slot::<104, false, _>);
         }}
     }
 
@@ -7396,11 +7437,11 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<53, false, _>("reasoning");
-            req "id" => Slot::<54, false, _>(id.as_str());
+            req "id" => Slot::<54, false, _>(id);
             req "summary" => MapSlice::<55, _, _>(summary.as_slice(), FastSummary);
             req "content" => EmptySeq::<81>;
-            opt "encrypted_content" => encrypted_content.as_deref().map(Slot::<73, false, _>);
-            opt "status" => status.as_deref().map(Slot::<57, false, _>);
+            opt "encrypted_content" => encrypted_content.as_ref().map(Slot::<73, false, _>);
+            opt "status" => status.as_ref().map(Slot::<57, false, _>);
         }}
     }
 
@@ -7423,13 +7464,13 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<58, false, _>("function_call");
-            opt "id" => id.as_deref().map(Slot::<59, false, _>);
-            req "call_id" => Slot::<60, false, _>(call_id.as_str());
-            req "name" => Slot::<61, false, _>(name.as_str());
-            opt "namespace" => namespace.as_deref().map(Slot::<71, false, _>);
-            req "arguments" => Slot::<62, false, _>(arguments.as_str());
-            opt "output" => output.as_deref().map(Slot::<72, false, _>);
-            req "status" => Slot::<63, false, _>(status.as_str());
+            opt "id" => id.as_ref().map(Slot::<59, false, _>);
+            req "call_id" => Slot::<60, false, _>(call_id);
+            req "name" => Slot::<61, false, _>(name);
+            opt "namespace" => namespace.as_ref().map(Slot::<71, false, _>);
+            req "arguments" => Slot::<62, false, _>(arguments);
+            opt "output" => output.as_ref().map(Slot::<72, false, _>);
+            req "status" => Slot::<63, false, _>(status);
         }}
     }
 
@@ -7451,10 +7492,10 @@ mod response_ser {
         };
         ser_struct! { s, "ResponseOutputItem", {
             req "type" => Slot::<105, false, _>("message");
-            req "id" => Slot::<106, false, _>(id.as_str());
-            req "role" => Slot::<107, false, _>(role.as_str());
+            req "id" => Slot::<106, false, _>(id);
+            req "role" => Slot::<107, false, _>(role);
             req "content" => Slice::<86, false, _>(content.as_slice());
-            req "status" => Slot::<108, false, _>(status.as_str());
+            req "status" => Slot::<108, false, _>(status);
             opt "phase" => phase.as_ref().map(Slot::<109, false, _>);
         }}
     }
@@ -7491,11 +7532,11 @@ mod response_ser {
         slow_items! {
             hot {
                 Reasoning { id, summary, content, encrypted_content, status } => "reasoning" [
-                    req id => id.as_str();
+                    req id => id;
                     req summary => Slice::<87, false, _>(summary.as_slice());
                     req content => Slice::<56, true, _>(content.as_slice());
-                    opt encrypted_content => encrypted_content.as_deref();
-                    opt status => status.as_deref();
+                    opt encrypted_content => encrypted_content.as_ref();
+                    opt status => status.as_ref();
                 ];
             }
             cold {
@@ -7529,7 +7570,9 @@ mod response_ser {
                         text,
                         annotations,
                         logprobs: None,
-                    }] if annotations.is_empty() => ser_fast_message_1(self, text, s),
+                    }] if annotations.is_empty() => {
+                        ser_fast_message_1(self, FastSinglePart(text), s)
+                    }
                     [_] => ser_slow_message(self, s),
                     slice if slice.iter().all(is_fast_part) => ser_fast_message(self, s),
                     _ => ser_slow_message(self, s),
@@ -7538,7 +7581,7 @@ mod response_ser {
                     summary, content, ..
                 } if content.is_empty() => match summary.as_slice() {
                     [SummaryTextContent::SummaryText { text }] => {
-                        ser_fast_reasoning_1(self, text, s)
+                        ser_fast_reasoning_1(self, FastSingleSummary(text), s)
                     }
                     _ => ser_fast_reasoning(self, s),
                 },
@@ -7553,11 +7596,11 @@ mod response_ser {
         IncompleteDetails { req reason => Slot::<110, false, _>(reason); }
         #[inline(always)]
         ReasoningInfo {
-            req effort => Opt::<32, false, _>(effort.as_deref());
-            req summary => Opt::<33, false, _>(summary.as_deref());
-            opt mode => mode.as_deref().map(Slot::<76, false, _>);
-            opt context => context.as_deref().map(Slot::<77, false, _>);
-            opt generate_summary => generate_summary.as_deref().map(Slot::<78, false, _>);
+            req effort => FOptRef::<32, _>(effort);
+            req summary => FOptRef::<33, _>(summary);
+            opt mode => mode.as_ref().map(Slot::<76, false, _>);
+            opt context => context.as_ref().map(Slot::<77, false, _>);
+            opt generate_summary => generate_summary.as_ref().map(Slot::<78, false, _>);
         }
         #[inline(always)]
         TextConfig {
@@ -7576,42 +7619,128 @@ mod response_ser {
             req input_tokens_details => Slot::<39, false, _>(input_tokens_details);
             req output_tokens_details => Slot::<40, false, _>(output_tokens_details);
         }
-        #[inline]
-        ResponsesResponse {
-            req id => Slot::<0, false, _>(id.as_str());
-            req object => Slot::<1, false, _>(object.as_str());
-            req created_at => Slot::<2, false, _>(*created_at);
-            req completed_at => Opt::<3, false, _>(*completed_at);
-            req background => Opt::<4, false, _>(*background);
+    }
+
+    impl_ser_structs! {
+        @fn #[inline] ser_zst_response(ResponsesResponse) {
+            req id => FSlot::<0, _>(id);
+            req object => FSlot::<1, _>(object);
+            req created_at => FSlot::<2, _>(*created_at);
+            req completed_at => FOptRef::<3, _>(completed_at);
+            req background => FOptRef::<4, _>(background);
             optbare conversation => conversation.as_deref().map(|id| Slot::<79, false, _>(response_conversation::ResponseConversation { id }));
-            req status => Slot::<5, false, _>(status);
-            req error => Opt::<6, true, _>(error.as_ref());
-            req incomplete_details => Opt::<7, true, _>(incomplete_details.as_ref());
-            req instructions => Opt::<8, false, _>(instructions.as_deref());
-            req max_output_tokens => Opt::<9, false, _>(*max_output_tokens);
-            req max_tool_calls => Opt::<10, false, _>(*max_tool_calls);
-            req model => Slot::<11, false, _>(model.as_str());
+            req status => FSlot::<5, _>(status);
+            req error => FOptCold::<6, _>(error);
+            req incomplete_details => FOptCold::<7, _>(incomplete_details);
+            req instructions => FOptRef::<8, _>(instructions);
+            req max_output_tokens => FOptRef::<9, _>(max_output_tokens);
+            req max_tool_calls => FOptRef::<10, _>(max_tool_calls);
+            req model => FSlot::<11, _>(model);
             req output => Slice::<12, false, _>(output.as_slice());
-            req parallel_tool_calls => Slot::<13, false, _>(*parallel_tool_calls);
-            req previous_response_id => Opt::<14, false, _>(previous_response_id.as_deref());
-            req prompt_cache_key => Opt::<15, false, _>(prompt_cache_key.as_deref());
-            req prompt_cache_retention => Opt::<16, true, _>(prompt_cache_retention.as_ref());
-            req reasoning => Opt::<17, false, _>(reasoning.as_ref());
-            req service_tier => Opt::<18, false, _>(service_tier.as_ref());
-            req store => Slot::<19, false, _>(*store);
-            req temperature => Opt::<20, false, _>(*temperature);
-            req text => Opt::<21, false, _>(text.as_ref());
+            req parallel_tool_calls => FSlot::<13, _>(*parallel_tool_calls);
+            req previous_response_id => FOptRef::<14, _>(previous_response_id);
+            req prompt_cache_key => FOptRef::<15, _>(prompt_cache_key);
+            req prompt_cache_retention => FOptCold::<16, _>(prompt_cache_retention);
+            req reasoning => FOptRef::<17, _>(reasoning);
+            req service_tier => FOptRef::<18, _>(service_tier);
+            req store => FSlot::<19, _>(*store);
+            req temperature => FOptRef::<20, _>(temperature);
+            req text => FOptRef::<21, _>(text);
             req tool_choice => SerToolChoice(tool_choice);
             req tools => Slice::<23, false, _>(tools.as_slice());
-            req top_logprobs => Opt::<24, false, _>(*top_logprobs);
-            req top_p => Opt::<25, false, _>(*top_p);
-            req truncation => Opt::<26, false, _>(truncation.as_deref());
-            req usage => Opt::<27, false, _>(usage.as_ref());
-            req user => Opt::<28, false, _>(user.as_deref());
-            req safety_identifier => Opt::<29, false, _>(safety_identifier.as_deref());
-            req frequency_penalty => Opt::<30, false, _>(*frequency_penalty);
-            req presence_penalty => Opt::<31, false, _>(*presence_penalty);
+            req top_logprobs => FOptRef::<24, _>(top_logprobs);
+            req top_p => FOptRef::<25, _>(top_p);
+            req truncation => FOptRef::<26, _>(truncation);
+            req usage => FOptRef::<27, _>(usage);
+            req user => FOptRef::<28, _>(user);
+            req safety_identifier => FOptRef::<29, _>(safety_identifier);
+            req frequency_penalty => FOptRef::<30, _>(frequency_penalty);
+            req presence_penalty => FOptRef::<31, _>(presence_penalty);
             req metadata => Meta(metadata);
+        }
+    }
+
+    // Split `top_logprobs..metadata` into a nocapture by-value `SerializeStruct` tail
+    // stage so it stays below LLVM's CaptureTracking cutoff and keeps `&mut Vec<u8>` in
+    // a register across the tail fields without an O(N) pre-scan over `output`/`tools`.
+    struct FastClassicUsage<'a>(&'a UsageInfo);
+    impl Serialize for FastClassicUsage<'_> {
+        #[inline(never)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            crate::common::UsageInfoSlot::<15>(self.0).serialize(s)
+        }
+    }
+
+    struct FastUsage<'a>(&'a ResponsesUsage);
+    impl Serialize for FastUsage<'_> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                ResponsesUsage::Classic(u) => FastClassicUsage(u).serialize(s),
+                ResponsesUsage::Modern(u) => u.serialize(s),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn ser_tail<S: SerializeStruct>(
+        resp: &ResponsesResponse,
+        mut st: S,
+    ) -> Result<S::Ok, S::Error> {
+        emit_fields!(st, {
+            req "top_logprobs" => FOptRef::<24, _>(&resp.top_logprobs);
+            req "top_p" => FOptRef::<25, _>(&resp.top_p);
+            req "truncation" => FOptRef::<26, _>(&resp.truncation);
+            req "usage" => FOptVal::<27, _>(resp.usage.as_ref().map(FastUsage));
+            req "user" => FOptRef::<28, _>(&resp.user);
+            req "safety_identifier" => FOptRef::<29, _>(&resp.safety_identifier);
+            req "frequency_penalty" => FOptRef::<30, _>(&resp.frequency_penalty);
+            req "presence_penalty" => FOptRef::<31, _>(&resp.presence_penalty);
+            req "metadata" => Meta(&resp.metadata);
+        });
+        st.end()
+    }
+
+    impl Serialize for ResponsesResponse {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            // Zero-sized value-tree serializers (e.g. `serde_json::to_value`) keep the
+            // stock single-function encoder so `to_value` stays compact and unregressed.
+            if size_of::<Ser>() == 0 {
+                return ser_zst_response(self, s);
+            }
+            let mut st = s.serialize_struct(
+                "ResponsesResponse",
+                33 + usize::from(self.conversation.is_some()),
+            )?;
+            emit_fields!(st, {
+                req "id" => FSlot::<0, _>(&self.id);
+                req "object" => FSlot::<1, _>(&self.object);
+                req "created_at" => FSlot::<2, _>(self.created_at);
+                req "completed_at" => FOptRef::<3, _>(&self.completed_at);
+                req "background" => FOptRef::<4, _>(&self.background);
+                optbare "conversation" => self.conversation.as_deref().map(|id| Slot::<79, false, _>(response_conversation::ResponseConversation { id }));
+                req "status" => FSlot::<5, _>(&self.status);
+                req "error" => FOptCold::<6, _>(&self.error);
+                req "incomplete_details" => FOptCold::<7, _>(&self.incomplete_details);
+                req "instructions" => FOptRef::<8, _>(&self.instructions);
+                req "max_output_tokens" => FOptRef::<9, _>(&self.max_output_tokens);
+                req "max_tool_calls" => FOptRef::<10, _>(&self.max_tool_calls);
+                req "model" => FSlot::<11, _>(&self.model);
+                req "output" => Slice::<12, false, _>(self.output.as_slice());
+                req "parallel_tool_calls" => FSlot::<13, _>(self.parallel_tool_calls);
+                req "previous_response_id" => FOptRef::<14, _>(&self.previous_response_id);
+                req "prompt_cache_key" => FOptRef::<15, _>(&self.prompt_cache_key);
+                req "prompt_cache_retention" => FOptCold::<16, _>(&self.prompt_cache_retention);
+                req "reasoning" => FOptRef::<17, _>(&self.reasoning);
+                req "service_tier" => FOptRef::<18, _>(&self.service_tier);
+                req "store" => FSlot::<19, _>(self.store);
+                req "temperature" => FOptRef::<20, _>(&self.temperature);
+                req "text" => FOptRef::<21, _>(&self.text);
+                req "tool_choice" => SerToolChoice(&self.tool_choice);
+                req "tools" => Slice::<23, true, _>(self.tools.as_slice());
+            });
+            ser_tail(self, st)
         }
     }
 }
