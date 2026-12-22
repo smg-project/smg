@@ -3987,6 +3987,251 @@ async fn test_flush_cache_all_redacts_credentialed_urls() {
     assert_eq!(raw_keys, vec![ok_url]);
 }
 
+#[tokio::test]
+async fn test_flush_cache_all_masks_unranked_digit_host_errors() {
+    let registry = WorkerRegistry::new();
+
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new("grpc://user@2130706433")
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://rpcuser@2130706434")
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(FlushedEngine::failing(tonic::Status::unavailable(
+                    "backend down",
+                )))
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://authuser@2130706435")
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(FlushedEngine::failing(tonic::Status::unauthenticated(
+                    "bad token",
+                )))
+                .build(),
+        ))
+        .unwrap();
+    let mut policy_status = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+    policy_status.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://policyuser@2130706436")
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(FlushedEngine::failing(policy_status))
+                .build(),
+        ))
+        .unwrap();
+
+    let tls_pool_reg = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "digit-http-pool").unwrap();
+    let stale_guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&tls_pool_reg), pool);
+    tls_pool_reg.replace_snapshot(HashMap::new(), HashSet::new());
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://tlsuser@2130706437")
+                .connection_mode(ConnectionMode::Http)
+                .http_client_policy_guard(stale_guard)
+                .build(),
+        ))
+        .unwrap();
+
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new("tcp://zmqconn@2130706438")
+                .connection_mode(ConnectionMode::Zmq)
+                .build(),
+        ))
+        .unwrap();
+    let zmq_fail = FlushedEngine::failing(tonic::Status::unavailable("zmq down"));
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://zmqrpc@2130706439")
+                .connection_mode(ConnectionMode::Zmq)
+                .shared_engine_connection(shared_zmq_slot(&zmq_fail))
+                .build(),
+        ))
+        .unwrap();
+
+    registry
+        .register(Arc::new(
+            <builder::BasicWorkerBuilder>::new("grpc://dpuser:dpsecret@ranked-fail:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+
+    let result = WorkerManager::flush_cache_all(&registry).await;
+    assert_eq!(result.total_workers, 8);
+    assert!(result.successful.is_empty());
+
+    let mut expected_workers = vec![
+        "grpc://***@2130706433".to_string(),
+        "grpc://***@2130706434".to_string(),
+        "grpc://***@2130706435".to_string(),
+        "grpc://***@2130706436".to_string(),
+        "http://***@2130706437".to_string(),
+        "tcp://***@2130706438".to_string(),
+        "tcp://***@2130706439".to_string(),
+        "grpc://***@ranked-fail:8000@1".to_string(),
+    ];
+    expected_workers.sort();
+    let mut failed_workers: Vec<String> = result.failed.iter().map(|(w, _)| w.clone()).collect();
+    failed_workers.sort();
+    assert_eq!(failed_workers, expected_workers);
+
+    let secrets = [
+        "user",
+        "rpcuser",
+        "authuser",
+        "policyuser",
+        "tlsuser",
+        "zmqconn",
+        "zmqrpc",
+        "dpuser",
+        "dpsecret",
+    ];
+    for (worker, err) in &result.failed {
+        assert!(
+            err.contains(worker.as_str()),
+            "error for {worker} must include redacted worker URL: {err}"
+        );
+        for secret in secrets {
+            assert!(
+                !worker.contains(secret) && !err.contains(secret),
+                "leaked `{secret}` in ({worker}, {err})"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::response::IntoResponse;
+
+        let response = result.into_response();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+        for secret in secrets {
+            assert!(
+                !raw_text.contains(secret),
+                "206 body leaked `{secret}`: {raw_text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_flush_cache_all_strips_http_query_rank_suffix_from_errors() {
+    let fail_base = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let unauth_base = spawn_admin_stub(StatusCode::UNAUTHORIZED).await;
+    let fail_addr = fail_base.strip_prefix("http://").unwrap();
+    let unauth_addr = unauth_base.strip_prefix("http://").unwrap();
+
+    let single_500 = format!("http://{fail_addr}?token=@1234#local");
+    let single_401 = format!("http://{unauth_addr}?token=@5678#local");
+    let dp_500_base = format!("http://dpadmin:dpsecret@{fail_addr}?token=@2345#local");
+    let dp_401_base = format!("http://dpauth:dpauthsecret@{unauth_addr}?token=@6789#local");
+
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&single_500, 1, 1)).unwrap();
+    registry.register(make_worker(&single_401, 1, 1)).unwrap();
+    let shared_http = Arc::new(LazyHttpClient::deferred());
+    for rank in 0..2 {
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(&dp_500_base)
+                    .connection_mode(ConnectionMode::Http)
+                    .dp_config(rank, 2)
+                    .build(),
+            ))
+            .unwrap();
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(&dp_401_base)
+                    .connection_mode(ConnectionMode::Http)
+                    .dp_config(rank, 2)
+                    .api_key("wrong")
+                    .http_client_slot(Arc::clone(&shared_http))
+                    .build(),
+            ))
+            .unwrap();
+    }
+
+    let result = WorkerManager::flush_cache_all(&registry).await;
+    assert_eq!(result.total_workers, 6);
+    assert!(result.successful.is_empty());
+
+    let mut expected_workers = vec![
+        format!("http://{fail_addr}"),
+        format!("http://{unauth_addr}"),
+        format!("http://***@{fail_addr}@0"),
+        format!("http://***@{fail_addr}@1"),
+        format!("http://***@{unauth_addr}@0"),
+        format!("http://***@{unauth_addr}@1"),
+    ];
+    expected_workers.sort();
+    let mut failed_workers: Vec<String> = result.failed.iter().map(|(w, _)| w.clone()).collect();
+    failed_workers.sort();
+    assert_eq!(failed_workers, expected_workers);
+
+    let forbidden = [
+        "@1234",
+        "@5678",
+        "@2345",
+        "@6789",
+        "token",
+        "local",
+        "dpadmin",
+        "dpsecret",
+        "dpauth",
+        "dpauthsecret",
+    ];
+    for (worker, err) in &result.failed {
+        let host = worker
+            .strip_suffix("@0")
+            .or_else(|| worker.strip_suffix("@1"))
+            .unwrap_or(worker.as_str());
+        assert!(
+            err.contains(&format!("{host}/flush_cache: HTTP ")),
+            "{worker}: {err}"
+        );
+        for bad in forbidden {
+            assert!(
+                !worker.contains(bad) && !err.contains(bad),
+                "leaked `{bad}` in ({worker}, {err})"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::response::IntoResponse;
+
+        let response = result.into_response();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+        for bad in forbidden {
+            assert!(
+                !raw_text.contains(bad),
+                "206 body leaked `{bad}`: {raw_text}"
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FlushGate {
     in_flight: AtomicUsize,
