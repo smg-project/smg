@@ -2028,6 +2028,49 @@ fn in_place_take_resync_records_member_joined_metric_once() {
 }
 
 #[test]
+fn fresh_subscription_publishes_member_joined_resync_at_zero() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::test_support::{Script, ScriptedEngine};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let block_sizes = Arc::new(DashMap::new());
+            let host = Arc::new(IndexHost {
+                indexers: Arc::new(DashMap::new()),
+                sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+                block_sizes,
+                shared_engines: true,
+            });
+            let collector = KvEventCollector::new(Arc::clone(&host));
+            let engine = ScriptedEngine::new(Script::Open);
+            let worker = engine.rank_worker("grpc://fresh-sub-member-joined:9000", 0, 2);
+            let worker_label = format!("worker=\"{}\"", worker.url());
+
+            collector
+                .on_worker_added(&worker, SubscriptionKind::Events)
+                .await;
+            assert_eq!(
+                series_value(
+                    &handle,
+                    "smg_kv_event_resyncs_total",
+                    &[&worker_label, "reason=\"member_joined\""],
+                ),
+                Some(0.0)
+            );
+
+            collector.stop().await;
+        });
+    });
+}
+
+#[test]
 fn enroll_member_checked_unavailable_and_refused_member_cleanups() {
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     assert_eq!(

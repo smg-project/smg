@@ -417,7 +417,7 @@ async fn in_place_resync_cancels_in_flight_subscribe_and_coalesces_concurrent_jo
     collector.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn late_join_during_reconnect_backoff_resyncs_cleanly_without_stalling() {
     let index = Arc::new(KvIndex::chain());
     let indexers = Arc::new(DashMap::new());
@@ -464,28 +464,42 @@ async fn late_join_during_reconnect_backoff_resyncs_cleanly_without_stalling() {
     collector
         .on_worker_added(&r0, SubscriptionKind::Events)
         .await;
-    timeout(Duration::from_secs(5), engine.wait_calls(1))
-        .await
-        .expect("initial stream subscribes");
+    engine.wait_calls(1).await;
     let row_id = open_row_id(&sink, engine_url).expect("engine row open");
     let r0_id = index.worker_id(r0.url()).expect("r0 interned");
 
-    wait_until("initial stream delivers rank 0 and rank 1 batches", || {
-        index.worker_block_count(r0_id) == 1
+    let mut in_backoff = false;
+    for _ in 0..1_000 {
+        if index.worker_block_count(r0_id) == 1
             && sink.cursor(row_id, 1).is_some_and(|c| c.applied == 1)
-    })
-    .await;
-    wait_until("round enters backoff sleep with no resync receiver", || {
-        sink.row(row_id)
-            .is_some_and(|row| row.resync_tx.receiver_count() == 0)
-    })
-    .await;
+            && sink
+                .row(row_id)
+                .is_some_and(|row| row.resync_tx.receiver_count() == 0)
+        {
+            in_backoff = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        in_backoff,
+        "initial stream must deliver batches and enter backoff with no resync receiver"
+    );
     assert_eq!(engine.calls().len(), 1);
 
     collector
         .on_worker_added(&r1, SubscriptionKind::Events)
         .await;
     let r1_id = index.worker_id(r1.url()).expect("r1 interned");
+    assert_eq!(
+        engine.calls().len(),
+        1,
+        "paused clock keeps reconnect backoff held until advanced"
+    );
+
+    tokio::time::advance(Duration::from_millis(105)).await;
+    // Resume real time so spawn_blocking take_resync cannot race auto-advance and a livelock fails fast.
+    tokio::time::resume();
 
     let calls_result = timeout(Duration::from_secs(1), engine.wait_calls(2)).await;
     if calls_result.is_err() {

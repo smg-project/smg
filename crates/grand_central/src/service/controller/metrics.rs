@@ -314,7 +314,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_RESYNCS_TOTAL,
-                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot)",
+                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot, member_joined)",
             ),
             (
                 KV_EVENT_GAPS_TOTAL,
@@ -406,6 +406,16 @@ impl HeldKv {
                         count,
                     );
                 }
+            }
+            if seeded {
+                set_counter(
+                    KV_EVENT_RESYNCS_TOTAL,
+                    vec![
+                        address.clone(),
+                        Label::from_static_parts("reason", "member_joined"),
+                    ],
+                    0,
+                );
             }
             for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {
                 if count > 0 || seeded {
