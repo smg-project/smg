@@ -139,7 +139,11 @@ impl WorkerVerdict for Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(true);
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        let word = member.load.over.load(SeqCst);
+        if word & RETIRED != 0 {
+            return Some(true);
+        }
+        let mut word = word & !NOT_READY;
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
@@ -890,7 +894,18 @@ impl Since {
 
     /// A booking can outlive the worker. A retired member never counts again.
     pub(super) fn gone(&self) {
-        self.memberships.store(0, SeqCst);
+        self.retire(false);
+    }
+
+    /// Retires a surviving membership before a fallible rebind while keeping its placement veto.
+    pub(super) fn retire_for_rebind(&self) {
+        self.retire(true);
+    }
+
+    fn retire(&self, keep_veto: bool) {
+        if !keep_veto {
+            self.memberships.store(0, SeqCst);
+        }
         if let Some(sizing) = self.load_limits.sizing(self.pool) {
             sizing.unregister(self.sizing_slot, &self.load);
         }
