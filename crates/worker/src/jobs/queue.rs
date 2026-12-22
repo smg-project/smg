@@ -125,6 +125,7 @@ struct Claims {
     live_removals: DashMap<String, LiveRemoval>,
     live_regs: DashMap<String, Vec<(u64, Option<JobStatus>)>>,
     live_others: DashMap<String, Vec<(u64, &'static str)>>,
+    completed_regs: DashSet<WorkerId>,
     next: AtomicU64,
 }
 
@@ -967,6 +968,7 @@ impl<H: JobHost> JobQueue<H> {
                 job_type, worker_url, &result, status_map, claim, live_guard,
             );
             if let Some(id) = own_id {
+                status_claims.completed_regs.remove(&id);
                 Self::end_mark(status_map, cancelled_before_start, &id);
             }
         }
@@ -1190,6 +1192,17 @@ impl<H: JobHost> JobQueue<H> {
         ) || self.status_claims.has_live_reg(url)
     }
 
+    /// Marks `id`'s registration workflow as completed before its state is cleaned up, so a
+    /// concurrent cancellation check sees completion until the job records its end.
+    pub fn mark_registration_completed(&self, id: &WorkerId) {
+        self.status_claims.completed_regs.insert(id.clone());
+    }
+
+    /// Returns whether `id`'s registration workflow has already confirmed completion.
+    pub fn is_registration_completed(&self, id: &WorkerId) -> bool {
+        self.status_claims.completed_regs.contains(id)
+    }
+
     /// Gets the host if it is still alive.
     pub fn host(&self) -> Option<Arc<H>> {
         self.host.upgrade()
@@ -1289,6 +1302,7 @@ impl<H: JobHost> JobQueue<H> {
                     live,
                 );
                 if let Some(id) = own_id {
+                    status_claims.completed_regs.remove(&id);
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, result);
@@ -1417,13 +1431,28 @@ impl<H: JobHost> JobQueue<H> {
                 drop(entry);
                 return Some((id, live));
             }
-            if id != 0
-                && job_type == H::Job::REGISTRATION_TYPE
-                && claims.is_some_and(|c| c.has_newer_live_reg(url, id))
-            {
-                let live = pair.map(|p| LiveGuard::acquire_reg_locked(p, url, id, None));
-                drop(entry);
-                return Some((id, live));
+            if id != 0 && claims.is_some_and(|c| c.has_newer_live_reg(url, id)) {
+                if job_type == H::Job::REGISTRATION_TYPE {
+                    let live = pair.map(|p| LiveGuard::acquire_reg_locked(p, url, id, None));
+                    drop(entry);
+                    return Some((id, live));
+                }
+                if is_removal {
+                    if let Some(c) = claims {
+                        c.retire_regs_through(url, id);
+                        if let Some(mut s) = c.slots.get_mut(url) {
+                            s.displaced.retain(|(p, _)| *p != id);
+                        }
+                    }
+                    let live = if let Some(mut live) = held_live.take() {
+                        live.mark_dispatched_locked(id);
+                        Some(live)
+                    } else {
+                        pair.map(|p| LiveGuard::insert_removal_locked(p, url, Some(id)))
+                    };
+                    drop(entry);
+                    return Some((id, live));
+                }
             }
         }
         let (id, _guard) = match (claim_id, entry) {
@@ -1537,6 +1566,14 @@ impl<H: JobHost> JobQueue<H> {
                     || claim.is_some_and(|(c, id)| c.slots.get(url).is_none_or(|s| s.id != id)) =>
             {
                 if let Some((c, id)) = claim {
+                    let superseded_rem = superseded
+                        .then(|| {
+                            c.live_removals
+                                .get(url)
+                                .filter(|r| !r.current)
+                                .and_then(|r| r.id)
+                        })
+                        .flatten();
                     if let Some(mut s) = c.slots.get_mut(url) {
                         match status {
                             Some(st) if is_in_flight(&st) => {
@@ -1551,6 +1588,7 @@ impl<H: JobHost> JobQueue<H> {
                             _ if superseded => {
                                 s.displaced.retain(|(p, st)| {
                                     *p != id
+                                        && Some(*p) != superseded_rem
                                         && (*p > id || st.job_type != H::Job::REGISTRATION_TYPE)
                                 });
                             }

@@ -33,7 +33,7 @@ use crate::{
     health::circuit_breaker::CircuitState,
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
-        endpoint::Endpoint,
+        endpoint::{Endpoint, EndpointKey, Scheme},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     metrics::writers::Metrics,
@@ -131,9 +131,76 @@ impl WorkerIdIndex {
         self.ids.len()
     }
 
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     fn iter(&self) -> std::slice::Iter<'_, WorkerId> {
         self.ids.iter()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum UrlGroupKey {
+    Endpoint(EndpointKey),
+    Ipc(String),
+}
+
+fn ipc_socket_path(address: &str) -> Option<&str> {
+    match Scheme::split_from(address.trim()) {
+        Some((Scheme::Ipc, path)) if !path.is_empty() => Some(path),
+        _ => None,
+    }
+}
+
+fn url_group_keys(worker: &dyn Worker) -> Vec<UrlGroupKey> {
+    let mut keys = Vec::with_capacity(2);
+    if let Ok((endpoint, _)) = Endpoint::parse_with_rank(worker.url()) {
+        keys.push(UrlGroupKey::Endpoint(endpoint.key()));
+    }
+    let url_ipc = ipc_socket_path(worker.url());
+    if let Some(path) = url_ipc {
+        keys.push(UrlGroupKey::Ipc(path.to_owned()));
+    }
+    let spec = &worker.metadata().spec;
+    if spec.dp_rank.is_some() && spec.url_is_ranked() {
+        if let Some(base_path) = spec.dp_base_url.as_deref().and_then(ipc_socket_path) {
+            if Some(base_path) != url_ipc {
+                keys.push(UrlGroupKey::Ipc(base_path.to_owned()));
+            }
+        }
+    }
+    keys
+}
+
+/// A rank reads `@0` and `@00` alike, a socket path does not.
+fn suffix_as_written(url: &str) -> Option<&str> {
+    url.trim().rsplit_once('@').map(|(_, suffix)| suffix)
+}
+
+fn matches_endpoint_query(
+    worker: &dyn Worker,
+    url: &str,
+    query: &Endpoint,
+    query_key: &EndpointKey,
+    query_rank: Option<usize>,
+) -> bool {
+    let Ok((registered, registered_rank)) = Endpoint::parse_with_rank(worker.url()) else {
+        return false;
+    };
+    if registered.key() != *query_key {
+        return false;
+    }
+    if query.scheme().is_some() && query.scheme() != registered.scheme() {
+        return false;
+    }
+    if registered.is_ipc() {
+        return match query_rank {
+            Some(_) => suffix_as_written(url) == suffix_as_written(worker.url()),
+            None => registered_rank.is_none() || registered_rank == worker.dp_rank(),
+        };
+    }
+    query_rank.is_none() || query_rank == registered_rank
 }
 
 /// Where a worker's registration came from. `Local` workers are owned by
@@ -385,6 +452,8 @@ pub struct WorkerRegistry<G> {
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
 
+    url_group_workers: DashMap<UrlGroupKey, WorkerIdIndex, FxBuildHasher>,
+
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
 
     model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
@@ -459,6 +528,7 @@ impl<G: Generation> WorkerRegistry<G> {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            url_group_workers: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
             worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
             model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
@@ -620,6 +690,138 @@ impl<G: Generation> WorkerRegistry<G> {
     /// [`Self::get_id_by_url`] answers for live workers alone.
     pub fn get_id_by_url_or_reservation(&self, url: &str) -> Option<WorkerId> {
         self.url_to_id.get(url).map(|id| id.clone())
+    }
+
+    fn url_group_ids(&self, key: &UrlGroupKey) -> Vec<WorkerId> {
+        let Some(ids) = self.url_group_workers.get(key) else {
+            return Vec::new();
+        };
+        ids.iter().cloned().collect()
+    }
+
+    /// Look up registered workers matching `url` (plain worker or data-parallel group) using the
+    /// keyed URL-group index rather than scanning the fleet.
+    pub fn find_workers_by_url(&self, url: &str) -> Vec<Arc<dyn Worker>> {
+        if let Some((Scheme::Ipc, path)) = Scheme::split_from(url.trim()) {
+            if path.is_empty() {
+                return Vec::new();
+            }
+            let same_path = |address: &str| ipc_socket_path(address) == Some(path);
+            let mut group = Vec::new();
+            let mut exact_ranks = Vec::new();
+            for worker_id in self.url_group_ids(&UrlGroupKey::Ipc(path.to_owned())) {
+                let Some(worker) = self.get(&worker_id) else {
+                    continue;
+                };
+                let spec = &worker.metadata().spec;
+                let ranked = spec.dp_rank.is_some() && spec.url_is_ranked();
+                let exact = same_path(worker.url());
+                if exact && ranked {
+                    exact_ranks.push(worker);
+                } else if exact || ranked && spec.dp_base_url.as_deref().is_some_and(same_path) {
+                    group.push(worker);
+                }
+            }
+            return if exact_ranks.is_empty() {
+                group
+            } else {
+                exact_ranks
+            };
+        }
+
+        let Ok((query, query_rank)) = Endpoint::parse_with_rank(url) else {
+            return Vec::new();
+        };
+        let query_key = query.key();
+        self.url_group_ids(&UrlGroupKey::Endpoint(query_key.clone()))
+            .into_iter()
+            .filter_map(|id| self.get(&id))
+            .filter(|worker| {
+                matches_endpoint_query(worker.as_ref(), url, &query, &query_key, query_rank)
+            })
+            .collect()
+    }
+
+    /// Returns whether any registered worker matches `url` (plain worker or data-parallel group).
+    pub fn has_workers_for_url(&self, url: &str) -> bool {
+        if let Some((Scheme::Ipc, path)) = Scheme::split_from(url.trim()) {
+            if path.is_empty() {
+                return false;
+            }
+            let same_path = |address: &str| ipc_socket_path(address) == Some(path);
+            return self
+                .url_group_ids(&UrlGroupKey::Ipc(path.to_owned()))
+                .into_iter()
+                .filter_map(|id| self.get(&id))
+                .any(|worker| {
+                    let spec = &worker.metadata().spec;
+                    let ranked = spec.dp_rank.is_some() && spec.url_is_ranked();
+                    same_path(worker.url())
+                        || (ranked && spec.dp_base_url.as_deref().is_some_and(same_path))
+                });
+        }
+
+        let Ok((query, query_rank)) = Endpoint::parse_with_rank(url) else {
+            return false;
+        };
+        let query_key = query.key();
+        self.url_group_ids(&UrlGroupKey::Endpoint(query_key.clone()))
+            .into_iter()
+            .filter_map(|id| self.get(&id))
+            .any(|worker| {
+                matches_endpoint_query(worker.as_ref(), url, &query, &query_key, query_rank)
+            })
+    }
+
+    fn sync_url_group_index(
+        &self,
+        worker_id: &WorkerId,
+        left: Option<&dyn Worker>,
+        entering: Option<&dyn Worker>,
+    ) {
+        let old_keys = left.map(url_group_keys).unwrap_or_default();
+        let new_keys = entering.map(url_group_keys).unwrap_or_default();
+        if old_keys == new_keys {
+            return;
+        }
+        for key in &old_keys {
+            if !new_keys.contains(key) {
+                let mut empty = false;
+                if let Some(mut bucket) = self.url_group_workers.get_mut(key) {
+                    bucket.remove(worker_id);
+                    empty = bucket.is_empty();
+                }
+                if empty {
+                    self.url_group_workers
+                        .remove_if(key, |_, bucket| bucket.is_empty());
+                }
+            }
+        }
+        for key in new_keys {
+            if !old_keys.contains(&key) {
+                self.url_group_workers
+                    .entry(key)
+                    .or_default()
+                    .insert(worker_id.clone());
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "workflow"))]
+    pub(crate) fn url_group_index_len(&self) -> usize {
+        self.url_group_workers.len()
+    }
+
+    #[cfg(all(test, feature = "workflow"))]
+    pub(crate) fn url_group_bucket_len(&self, url: &str) -> usize {
+        let key = if let Some(path) = ipc_socket_path(url) {
+            UrlGroupKey::Ipc(path.to_owned())
+        } else if let Ok((query, _)) = Endpoint::parse_with_rank(url) {
+            UrlGroupKey::Endpoint(query.key())
+        } else {
+            return 0;
+        };
+        self.url_group_workers.get(&key).map_or(0, |ids| ids.len())
     }
 
     /// Skips ids present in `url_to_id` but missing from `workers`: a reservation for a bare URL
@@ -2502,6 +2704,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // treated as mesh-imported.
         self.worker_origins.insert(worker_id.clone(), origin);
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        self.sync_url_group_index(&worker_id, left.as_deref(), Some(worker.as_ref()));
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
         Metrics::worker_registered(worker.url());
@@ -3641,6 +3844,7 @@ mod overload_edge {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            self.sync_url_group_index(worker_id, left.as_deref(), entering.as_deref());
             (left, update)
         }
     }

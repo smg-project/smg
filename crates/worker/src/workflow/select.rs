@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    identity::{
-        basic::Worker,
-        endpoint::{Endpoint, Scheme},
-    },
+    identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
 };
 
@@ -14,62 +11,7 @@ pub fn find_workers_by_url<G: Generation>(
     registry: &WorkerRegistry<G>,
     url: &str,
 ) -> Vec<Arc<dyn Worker>> {
-    if let Some((Scheme::Ipc, path)) = Scheme::split_from(url.trim()) {
-        if path.is_empty() {
-            return Vec::new();
-        }
-        let same_path =
-            |address: &str| Scheme::split_from(address.trim()) == Some((Scheme::Ipc, path));
-        let mut group = Vec::new();
-        let mut exact_ranks = Vec::new();
-        for worker in registry.get_all() {
-            let spec = &worker.metadata().spec;
-            let ranked = spec.dp_rank.is_some() && spec.url_is_ranked();
-            let exact = same_path(worker.url());
-            if exact && ranked {
-                exact_ranks.push(worker);
-            } else if exact || ranked && spec.dp_base_url.as_deref().is_some_and(same_path) {
-                group.push(worker);
-            }
-        }
-        return if exact_ranks.is_empty() {
-            group
-        } else {
-            exact_ranks
-        };
-    }
-
-    /// A rank reads `@0` and `@00` alike, a socket path does not.
-    fn suffix_as_written(url: &str) -> Option<&str> {
-        url.trim().rsplit_once('@').map(|(_, suffix)| suffix)
-    }
-
-    let Ok((query, query_rank)) = Endpoint::parse_with_rank(url) else {
-        return Vec::new();
-    };
-    let query_key = query.key();
-    registry
-        .get_all()
-        .into_iter()
-        .filter(|worker| {
-            let Ok((registered, registered_rank)) = Endpoint::parse_with_rank(worker.url()) else {
-                return false;
-            };
-            if registered.key() != query_key {
-                return false;
-            }
-            if query.scheme().is_some() && query.scheme() != registered.scheme() {
-                return false;
-            }
-            if registered.is_ipc() {
-                return match query_rank {
-                    Some(_) => suffix_as_written(url) == suffix_as_written(worker.url()),
-                    None => registered_rank.is_none() || registered_rank == worker.dp_rank(),
-                };
-            }
-            query_rank.is_none() || query_rank == registered_rank
-        })
-        .collect()
+    registry.find_workers_by_url(url)
 }
 
 #[cfg(test)]
@@ -256,5 +198,49 @@ mod tests {
             urls(&registry, "ipc:///tmp/worker@socket"),
             vec!["ipc:///tmp/worker@socket"]
         );
+    }
+
+    #[test]
+    fn keyed_group_lookup_tracks_replacements_removals_and_keeps_buckets_o1() {
+        let registry = WorkerRegistry::new();
+        for i in 0..200 {
+            register(&registry, &format!("http://fleet-{i}:8000"), None);
+        }
+        let target = "http://dp-target:8000";
+        register(&registry, target, Some(0));
+        register(&registry, target, Some(1));
+        register(&registry, "ipc:///tmp/dp-sock", Some(0));
+
+        assert_eq!(registry.url_group_bucket_len(target), 2);
+        assert_eq!(registry.url_group_bucket_len("http://pending-post:8000"), 0);
+        assert!(registry.has_workers_for_url(target));
+        assert!(!registry.has_workers_for_url("http://pending-post:8000"));
+        assert!(registry.has_workers_for_url("ipc:///tmp/dp-sock"));
+        assert!(registry.has_workers_for_url("ipc:///tmp/dp-sock@0"));
+        assert!(!registry.has_workers_for_url("ipc:///tmp/other-sock"));
+
+        // Replace rank 0 in place and verify membership stays intact.
+        let r0_id = registry
+            .get_id_by_url("http://dp-target:8000@0")
+            .expect("rank 0 id");
+        let replacement = Arc::new(BasicWorkerBuilder::new(target).dp_config(0, 2).build());
+        assert!(registry.replace(&r0_id, replacement));
+        assert_eq!(
+            urls(&registry, target),
+            vec!["http://dp-target:8000@0", "http://dp-target:8000@1"]
+        );
+
+        // Remove every worker and confirm no stale url_group_workers buckets leak.
+        for id in registry
+            .get_all_with_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+        {
+            registry.remove(&id);
+        }
+        assert!(!registry.has_workers_for_url(target));
+        assert!(!registry.has_workers_for_url("ipc:///tmp/dp-sock"));
+        assert_eq!(registry.url_group_index_len(), 0);
     }
 }

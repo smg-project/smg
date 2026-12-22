@@ -3996,7 +3996,8 @@ async fn delete_removes_completed_data_parallel_post_ranks_hidden_by_failed_star
     allow_tx.send(()).unwrap();
 
     let reg_engine = &context.workflow_engines.get().unwrap().worker_registration;
-    for _ in 0..100 {
+    let mut observed_completed_with_ranks = false;
+    for _ in 0..1000 {
         let completed = reg_engine
             .state_store()
             .list_all()
@@ -4005,14 +4006,14 @@ async fn delete_removes_completed_data_parallel_post_ranks_hidden_by_failed_star
             .iter()
             .any(|s| s.context.data.config.url == url && s.status == WorkflowStatus::Completed);
         if completed && find_workers_by_url(&context.worker_registry, url).len() == 2 {
+            observed_completed_with_ranks = true;
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert_eq!(
-        find_workers_by_url(&context.worker_registry, url).len(),
-        2,
-        "DP ranks must exist while workflow state is Completed between completion polls"
+    assert!(
+        observed_completed_with_ranks,
+        "workflow state must reach Completed with both DP ranks registered before DELETE"
     );
 
     // Hide the still-live POST behind a failed startup upsert status.
@@ -4049,5 +4050,294 @@ async fn delete_removes_completed_data_parallel_post_ranks_hidden_by_failed_star
     assert!(
         find_workers_by_url(&context.worker_registry, url).is_empty(),
         "DELETE must enqueue pinned removal and remove completed data-parallel POST ranks instead of relying on an unread cancel mark"
+    );
+}
+
+struct CancelHold {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+static CANCEL_HOLDS: std::sync::LazyLock<DashMap<String, Arc<CancelHold>>> =
+    std::sync::LazyLock::new(DashMap::new);
+
+fn place_cancel_hold(url: &str) -> Arc<CancelHold> {
+    let hold = Arc::new(CancelHold {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    CANCEL_HOLDS.insert(url.to_string(), Arc::clone(&hold));
+    hold
+}
+
+pub(super) async fn honour_cancel_hold(url: &str) {
+    let Some((_, hold)) = CANCEL_HOLDS.remove(url) else {
+        return;
+    };
+    hold.reached.notify_one();
+    hold.release.notified().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_of_duplicate_probing_post_does_not_remove_existing_startup_data_parallel_group() {
+    use std::sync::Mutex;
+
+    use openai_protocol::worker::HealthCheckConfig;
+    use smg_worker::workflow::{find_workers_by_url, single_attempt};
+    use tokio::sync::oneshot;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerWorkflowData,
+    };
+
+    let context = create_test_app_context();
+    let url = "http://dp-startup-dup:8000";
+
+    // Startup registers U@0 and U@1 directly without reserving base URL U.
+    let mut startup_ids = Vec::new();
+    let mut startup_workers = Vec::new();
+    for rank in 0..2 {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .dp_config(rank, 2)
+                .health_config(HealthCheckConfig {
+                    drain_settle_secs: 0,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        let id = context
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .expect("startup rank registers");
+        startup_ids.push(id);
+        startup_workers.push(worker);
+    }
+    assert!(
+        context
+            .worker_registry
+            .get_id_by_url_or_reservation(url)
+            .is_none(),
+        "startup registers ranks without reserving the base URL"
+    );
+
+    let (probing_tx, probing_rx) = oneshot::channel();
+    let (allow_tx, allow_rx) = oneshot::channel();
+    let probing_tx = Arc::new(Mutex::new(Some(probing_tx)));
+    let allow_rx = Arc::new(Mutex::new(Some(allow_rx)));
+    let probe_step = FunctionStep::new(move |_: &mut WorkflowContext<WorkerWorkflowData>| {
+        let entered = probing_tx.lock().unwrap().take();
+        let allow = allow_rx.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = allow {
+                let _ = rx.await;
+            }
+            Ok(StepResult::Success)
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test duplicate probing post").add_step(
+                StepDefinition::new("probe", "Probe duplicate POST", Arc::new(probe_step))
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let post = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("duplicate POST is admitted when base URL has no reservation");
+    probing_rx.await.expect("duplicate POST is probing");
+
+    context
+        .worker_service
+        .delete_worker(post.worker_id.as_str())
+        .await
+        .expect("DELETE of duplicate POST succeeds");
+    allow_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.job_in_flight(url) || QueueTest::kept_for(&queue, url) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled duplicate POST drains");
+
+    let remaining = find_workers_by_url(&context.worker_registry, url);
+    assert_eq!(
+        remaining.len(),
+        2,
+        "cancelling duplicate POST must not delete existing startup data-parallel ranks"
+    );
+    for (id, expected) in startup_ids.iter().zip(&startup_workers) {
+        let live = context
+            .worker_registry
+            .get(id)
+            .expect("startup rank must remain registered under its id");
+        assert!(
+            Arc::ptr_eq(&live, expected),
+            "startup rank instance must stay untouched"
+        );
+    }
+    assert!(
+        context
+            .worker_registry
+            .get_id_by_url_or_reservation(url)
+            .is_none(),
+        "cancelled duplicate POST must release its reserved base id"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_during_partial_dp_rank_registration_removes_both_ranks() {
+    use std::sync::Mutex;
+
+    use openai_protocol::worker::HealthCheckConfig;
+    use smg_worker::workflow::{find_workers_by_url, single_attempt};
+    use tokio::sync::oneshot;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerWorkflowData,
+    };
+
+    let context = create_test_app_context();
+    let url = "http://dp-partial-ranks:8000";
+
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .dp_config(0, 2)
+            .health_config(HealthCheckConfig {
+                drain_settle_secs: 0,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let rank1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .dp_config(1, 2)
+            .health_config(HealthCheckConfig {
+                drain_settle_secs: 0,
+                ..Default::default()
+            })
+            .build(),
+    );
+
+    let (rank0_tx, rank0_rx) = oneshot::channel();
+    let (allow_rank1_tx, allow_rank1_rx) = oneshot::channel();
+    let rank0_tx = Arc::new(Mutex::new(Some(rank0_tx)));
+    let allow_rank1_rx = Arc::new(Mutex::new(Some(allow_rank1_rx)));
+    let reg_registry = Arc::clone(&context.worker_registry);
+    let w0 = Arc::clone(&rank0);
+    let w1 = Arc::clone(&rank1);
+    let register_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerWorkflowData>| {
+        ctx.data.actual_workers = Some(vec![Arc::clone(&w0), Arc::clone(&w1)]);
+        let registry = Arc::clone(&reg_registry);
+        let r0 = Arc::clone(&w0);
+        let r1 = Arc::clone(&w1);
+        let entered = rank0_tx.lock().unwrap().take();
+        let allow = allow_rank1_rx.lock().unwrap().take();
+        Box::pin(async move {
+            registry.register(r0).expect("rank 0 registers");
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = allow {
+                let _ = rx.await;
+            }
+            registry.register(r1).expect("rank 1 registers");
+            Ok(StepResult::Success)
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test partial dp rank registration")
+                .add_step(
+                    StepDefinition::new("register", "Register DP ranks", Arc::new(register_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    // Start with zero permits so DELETE's first workflow listing misses the queued POST.
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 0,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let post = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("DP POST accepted");
+
+    let hold = place_cancel_hold(url);
+    let delete_id = post.worker_id.as_str().to_string();
+    let (delete_result, ()) =
+        tokio::join!(context.worker_service.delete_worker(&delete_id), async {
+            // Pause DELETE right after its first workflow listing misses the POST.
+            hold.reached.notified().await;
+
+            // Now start the POST and pause it after rank 0 registers but before rank 1 registers.
+            QueueTest::state(&queue).concurrency_limit.add_permits(4);
+            rank0_rx.await.expect("rank 0 registered");
+            assert_eq!(find_workers_by_url(&context.worker_registry, url).len(), 1);
+
+            // Resume DELETE while only rank 0 is visible and the workflow is still Running.
+            hold.release.notify_one();
+        });
+    delete_result.expect("DELETE succeeds");
+
+    // Let the registration step write rank 1 and finish.
+    allow_rank1_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.job_in_flight(url) || QueueTest::kept_for(&queue, url) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("registration and cleanup removal finish");
+
+    assert!(
+        find_workers_by_url(&context.worker_registry, url).is_empty(),
+        "DELETE during partial DP rank registration must not leave rank 1 serving"
+    );
+    assert!(
+        context
+            .worker_registry
+            .get_id_by_url_or_reservation(url)
+            .is_none(),
+        "cancelled DP POST must release its base id reservation"
     );
 }

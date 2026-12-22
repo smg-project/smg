@@ -4610,3 +4610,193 @@ async fn failing_removal_preserves_failure_after_successful_patch_clears_slot() 
         "removal superseded by a newer registration must not publish failure over registration success"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn superseded_removal_handed_off_after_failed_patch_stays_guarded_without_publishing_failure()
+{
+    let key = Work::Removal("fail_r").key();
+
+    for clear_patch_after_b in [false, true] {
+        let (r_tx, r_rx) = oneshot::channel();
+        let (a_tx, a_rx) = oneshot::channel();
+        let (b_tx, b_rx) = oneshot::channel();
+        let (host, mut started, mut failed) =
+            RaceHost::new(vec![("fail_r", r_rx), ("a_ok", a_rx), ("b_ok", b_rx)]);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+        let claim_r = queue
+            .claim_status_if_idle(&Work::Removal("fail_r"))
+            .expect("R claims");
+        let id_r = claim_r.claim_id;
+        let claim_a = queue
+            .claim_status_if_idle(&Work::Other("a_ok"))
+            .expect("A claims");
+
+        assert_eq!(queue.submit(Work::Other("b_ok")).await, Ok(()));
+        assert_eq!(next(&mut started).await, "b_ok");
+
+        assert_eq!(queue.submit(Work::Update("fail_patch")).await, Ok(()));
+        assert_eq!(next(&mut started).await, "fail_patch");
+        assert_eq!(next(&mut failed).await, "fail_patch");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue
+                .get_status(key)
+                .is_none_or(|st| st.job_type != "Update" || st.status != "failed")
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("failing PATCH records terminal failure");
+
+        assert_eq!(
+            queue.submit_with_claim(Work::Other("a_ok"), claim_a).await,
+            Ok(true)
+        );
+        assert_eq!(next(&mut started).await, "a_ok");
+
+        assert_eq!(
+            queue
+                .submit_with_claim(Work::Removal("fail_r"), claim_r)
+                .await,
+            Ok(true)
+        );
+        assert_eq!(next(&mut started).await, "fail_r");
+        assert_ne!(
+            queue.status_claims.slots.get(key).map(|s| s.id),
+            Some(id_r),
+            "clear={clear_patch_after_b}: superseded removal R must not install itself as slot owner over newer PATCH failure"
+        );
+
+        b_tx.send(()).unwrap();
+        a_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue.has_registration_in_flight(key) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("B and A finish and release live_regs");
+
+        assert!(
+            queue.has_job_in_flight(key),
+            "clear={clear_patch_after_b}: superseded removal R must stay guarded while running"
+        );
+        assert!(
+            queue
+                .claim_status_if_idle(&Work::Removal("blocked_r2"))
+                .is_none(),
+            "clear={clear_patch_after_b}: guarded superseded removal R must block concurrent removal claims"
+        );
+
+        if clear_patch_after_b {
+            assert_eq!(queue.submit(Work::Update("patch_ok")).await, Ok(()));
+            assert_eq!(next(&mut started).await, "patch_ok");
+            wait_status_cleared(&queue, key).await;
+            assert!(
+                queue.has_job_in_flight(key),
+                "guarded superseded removal R must remain in flight after PATCH clears slot"
+            );
+        }
+
+        r_tx.send(()).unwrap();
+        assert_eq!(next(&mut failed).await, "fail_r");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue.has_job_in_flight(key) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("superseded removal R finishes and releases live guard");
+
+        if clear_patch_after_b {
+            assert!(
+                queue.get_status(key).is_none(),
+                "superseded removal R's late failure must not appear after newer PATCH cleared slot"
+            );
+        } else {
+            let status = queue
+                .get_status(key)
+                .expect("newer PATCH failure must remain visible");
+            assert_eq!(
+                (
+                    status.job_type.as_str(),
+                    status.status.as_str(),
+                    status.message.as_deref(),
+                ),
+                ("Update", "failed", Some("fail_patch create failed")),
+                "superseded removal R's late failure must not overwrite newer PATCH failure"
+            );
+        }
+    }
+
+    // Verify a deferred removal stays queued behind guarded superseded removal R until R exits.
+    let (r_tx, r_rx) = oneshot::channel();
+    let (a_tx, a_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (host, mut started, mut failed) =
+        RaceHost::new(vec![("fail_r", r_rx), ("a_ok", a_rx), ("b_ok", b_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_r = queue
+        .claim_status_if_idle(&Work::Removal("fail_r"))
+        .expect("R claims");
+    let claim_a = queue
+        .claim_status_if_idle(&Work::Other("a_ok"))
+        .expect("A claims");
+    assert_eq!(queue.submit(Work::Other("b_ok")).await, Ok(()));
+    assert_eq!(next(&mut started).await, "b_ok");
+    assert_eq!(queue.submit(Work::Update("fail_patch")).await, Ok(()));
+    assert_eq!(next(&mut started).await, "fail_patch");
+    assert_eq!(next(&mut failed).await, "fail_patch");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(key)
+            .is_none_or(|st| st.job_type != "Update" || st.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("failing PATCH records terminal failure");
+
+    assert_eq!(
+        queue.submit_with_claim(Work::Other("a_ok"), claim_a).await,
+        Ok(true)
+    );
+    assert_eq!(next(&mut started).await, "a_ok");
+    assert_eq!(
+        queue
+            .submit_with_claim(Work::Removal("fail_r"), claim_r)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(next(&mut started).await, "fail_r");
+    b_tx.send(()).unwrap();
+    a_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue.has_registration_in_flight(key) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("B and A finish");
+
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("r2_ok")).await,
+        Ok(false),
+        "second removal must defer while guarded superseded removal R is still running"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        started.try_recv().is_err(),
+        "deferred removal must not start while superseded removal R runs"
+    );
+    r_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "fail_r");
+    assert_eq!(
+        next(&mut started).await,
+        "r2_ok",
+        "deferred removal runs once guarded superseded removal R exits"
+    );
+}
