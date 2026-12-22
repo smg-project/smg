@@ -653,7 +653,7 @@ impl Buffers {
     fn band(self, bound: impl FnOnce() -> usize) -> Vec<u8> {
         match self {
             Self::Fresh => Vec::new(),
-            Self::Pooled => buffer_pool::take_empty(bound()).unwrap_or_default(),
+            Self::Pooled => buffer_pool::try_take_kept_at_least(bound()).unwrap_or_default(),
         }
     }
 
@@ -4710,7 +4710,8 @@ impl<const C: usize> BandedPasses<'_, C> {
     fn rows(&self, y0: usize, mut out: &mut [u8], shared_mid: Option<&mut Vec<u8>>) {
         let row_len = self.out_w * C;
         let mut owned = if shared_mid.is_none() {
-            self.buffers.band(|| self.band_rows() * row_len)
+            self.buffers
+                .band(|| self.band_rows().saturating_mul(row_len))
         } else {
             Vec::new()
         };
@@ -11361,6 +11362,201 @@ mod tests {
                         quantization,
                         &what,
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pooled_banded_passes_overwrite_poisoned_bands_across_all_roads() {
+        use crate::{
+            buffer_pool::{self, BufferPool},
+            vision::execution,
+        };
+
+        static BAND_POOL: BufferPool = BufferPool::new();
+        let shapes: [(usize, usize, usize, usize, usize, usize); 26] = [
+            // 1-row bands, tight budgets, oversized bands, upscales, downscales, >7x long kernel, C = 1, 3, 4.
+            (1, 31, 29, 17, 13, 17),
+            (1, 31, 29, 17, 13, 0),
+            (1, 13, 11, 29, 25, usize::MAX),
+            (1, 64, 48, 32, 24, 32),
+            (1, 37, 41, 23, 19, 3 * 23),
+            (1, 19, 23, 37, 41, PIL_BAND_BYTES),
+            (1, 53, 39, 53, 21, PIL_BAND_BYTES),
+            (1, 53, 39, 21, 39, PIL_BAND_BYTES),
+            (3, 31, 29, 17, 13, 17 * 3),
+            (3, 31, 29, 17, 13, 0),
+            (3, 13, 11, 29, 25, usize::MAX),
+            (3, 64, 48, 32, 24, 32 * 3),
+            (3, 80, 60, 48, 36, 3 * 48 * 3),
+            (3, 19, 23, 37, 41, PIL_BAND_BYTES),
+            (3, 256, 256, 252, 252, PIL_BAND_BYTES),
+            (3, 53, 39, 53, 21, PIL_BAND_BYTES),
+            (3, 53, 39, 21, 39, PIL_BAND_BYTES),
+            (3, 600, 171, 512, 100, usize::MAX),
+            (3, 200, 37, 24, 19, PIL_BAND_BYTES),
+            (4, 31, 29, 17, 13, 17 * 4),
+            (4, 31, 29, 17, 13, 0),
+            (4, 13, 11, 29, 25, usize::MAX),
+            (4, 64, 48, 32, 24, 32 * 4),
+            (4, 19, 23, 37, 41, PIL_BAND_BYTES),
+            (4, 53, 39, 53, 21, PIL_BAND_BYTES),
+            (4, 53, 39, 21, 39, PIL_BAND_BYTES),
+        ];
+        let roads = [
+            (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+            (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+            (PilResizeFilter::Lanczos, KernelQuantization::TorchUint8),
+        ];
+
+        fn run_shape<const C: usize>(
+            pool: &'static BufferPool,
+            (in_w, in_h, out_w, out_h, band_bytes, idx): (usize, usize, usize, usize, usize, usize),
+            (filter, quant): (PilResizeFilter, KernelQuantization),
+        ) {
+            let label = format!(
+                "case #{idx} {filter:?}/{quant:?} C={C} {in_w}x{in_h}->{out_w}x{out_h} band_bytes={band_bytes}"
+            );
+            let src: Vec<u8> = (0..in_w * in_h * C)
+                .map(|i| ((i.wrapping_mul(37) + idx * 13 + 7) % 251) as u8)
+                .collect();
+            let prev: Vec<u8> = (0..in_w * in_h * C)
+                .map(|i| ((i.wrapping_mul(53) + idx * 29 + 19) % 251) as u8)
+                .collect();
+            let expected =
+                per_sample_reference_channels::<C>(&src, in_w, in_h, out_w, out_h, filter, quant);
+            let expected_prev =
+                per_sample_reference_channels::<C>(&prev, in_w, in_h, out_w, out_h, filter, quant);
+
+            buffer_pool::with_pool(pool, || {
+                execution::on_caller(|| {
+                    let _ = pool.trim_if_quiet();
+                    let _ = pool.trim_if_quiet();
+                    if in_w == out_w || in_h == out_h {
+                        let mut out = vec![0xA5u8; out_w * out_h * C];
+                        resize_pil_bytes_into::<C>(
+                            &src,
+                            (in_w as u32, in_h as u32),
+                            (out_w as u32, out_h as u32),
+                            (filter, quant),
+                            Buffers::Pooled,
+                            &mut out,
+                        );
+                        assert_same_bytes(&out, &expected, &format!("kept axis {label}"));
+                        assert_eq!(pool.held(), 0, "{label}: kept-axis must not take a band");
+                        return;
+                    }
+
+                    let width = FixedKernel::new(in_w, out_w, filter, quant);
+                    let height = FixedKernel::new(in_h, out_h, filter, quant);
+                    let row_len = out_w * C;
+                    let window = height.bounds.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                    let band_rows = window
+                        .max(band_bytes / row_len)
+                        .saturating_add(PIL_WIDTH_ROWS - 1)
+                        .min(in_h);
+                    let expected_cap = buffer_pool::allocation_capacity(
+                        (band_rows * row_len).max(buffer_pool::SMALLEST),
+                    );
+
+                    // Stage sentinel-poisoned buffer in `aside` so trim_if_quiet() == 0 after a
+                    // call proves that the passes actually popped and returned it.
+                    let poisoned = vec![0xA5u8; expected_cap];
+                    let ptr = poisoned.as_ptr();
+                    pool.recycle(poisoned);
+                    assert_eq!(pool.held(), expected_cap, "{label}: seeded held");
+                    assert_eq!(pool.trim_if_quiet(), 0, "{label}: stage poisoned in aside");
+
+                    let mut out_a = vec![0x5Au8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &prev,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Pooled, None),
+                        &mut out_a,
+                    );
+                    assert_same_bytes(&out_a, &expected_prev, &format!("out_a {label}"));
+                    assert_eq!(pool.held(), expected_cap, "{label}: out_a band must return");
+                    assert_eq!(
+                        pool.trim_if_quiet(),
+                        0,
+                        "{label}: out_a must have taken the poisoned buffer from aside"
+                    );
+
+                    let mut out_b = vec![0xA5u8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &src,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Pooled, None),
+                        &mut out_b,
+                    );
+                    assert_same_bytes(&out_b, &expected, &format!("out_b {label}"));
+                    assert_eq!(pool.held(), expected_cap, "{label}: out_b band must return");
+                    assert_eq!(
+                        pool.trim_if_quiet(),
+                        0,
+                        "{label}: out_b must have taken the buffer from aside"
+                    );
+                    let reused = pool.try_take_kept_at_least(band_rows * row_len).unwrap();
+                    assert_eq!(
+                        reused.as_ptr(),
+                        ptr,
+                        "{label}: band must reuse poisoned buffer without growing"
+                    );
+                    assert_eq!(
+                        reused.len(),
+                        expected_cap,
+                        "{label}: warm band must keep its seeded high-water length without clearing"
+                    );
+                    drop(reused);
+                    let _ = pool.trim_if_quiet();
+                    let _ = pool.trim_if_quiet();
+                    assert_eq!(pool.held(), 0, "{label}: drained pool");
+
+                    // Third pass over real prior-picture band bytes without debug sentinel refill.
+                    let mut prior_band = Vec::new();
+                    let mut out_prev_band = vec![0x5Au8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &prev,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Fresh, Some(&mut prior_band)),
+                        &mut out_prev_band,
+                    );
+                    let mut out_c = vec![0xA5u8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &src,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Fresh, Some(&mut prior_band)),
+                        &mut out_c,
+                    );
+                    assert_same_bytes(&out_c, &expected, &format!("out_c prior-picture {label}"));
+                });
+            });
+        }
+
+        for road in roads {
+            for (idx, &(c, in_w, in_h, out_w, out_h, band_bytes)) in shapes.iter().enumerate() {
+                match c {
+                    1 => run_shape::<1>(
+                        &BAND_POOL,
+                        (in_w, in_h, out_w, out_h, band_bytes, idx),
+                        road,
+                    ),
+                    3 => run_shape::<3>(
+                        &BAND_POOL,
+                        (in_w, in_h, out_w, out_h, band_bytes, idx),
+                        road,
+                    ),
+                    4 => run_shape::<4>(
+                        &BAND_POOL,
+                        (in_w, in_h, out_w, out_h, band_bytes, idx),
+                        road,
+                    ),
+                    _ => panic!("unexpected channel count {c}"),
                 }
             }
         }
