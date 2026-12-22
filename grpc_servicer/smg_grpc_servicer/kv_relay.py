@@ -122,6 +122,7 @@ __all__ = [
 
 _U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
 _I64_SIGN = 0x8000_0000_0000_0000
+_INVALID_GROUP_IDX = 2**32 - 1
 _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are the same bytes
 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
@@ -193,6 +194,13 @@ def _unsigned32(value: object) -> int | None:
     )
 
 
+def _parse_group_idx(value: object) -> int | None:
+    if value is None:
+        return None
+    parsed = _unsigned32(value)
+    return _INVALID_GROUP_IDX if parsed is None else parsed
+
+
 def _signed32(value: object) -> int | None:
     return (
         value
@@ -261,6 +269,7 @@ def _extra_key(value: object) -> tuple | None:
         and isinstance(value[0], str)
         and isinstance(value[1], int)
         and not isinstance(value[1], bool)
+        and -(2**63) <= value[1] < 2**63
     ):
         return ("multimodal", value[0], value[1])
     return None
@@ -272,9 +281,7 @@ def _extra_keys(value: object) -> list[list[tuple] | None] | None:
     per_block: list[list[tuple] | None] = []
     for keys in value:
         if isinstance(keys, (list, tuple)):
-            per_block.append(
-                [key for key in (_extra_key(item) for item in keys) if key is not None]
-            )
+            per_block.append([_extra_key(item) or ("opaque",) for item in keys])
         else:
             per_block.append(None)
     return per_block
@@ -350,7 +357,7 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     tail = {key: raw.get(key) for key in _TAIL_KEYS}
     tail_parsed = {
         "medium": _text(tail["medium"]),
-        "group_idx": _unsigned32(tail["group_idx"]),
+        "group_idx": _parse_group_idx(tail["group_idx"]),
         "kv_cache_spec_kind": _text(tail["kv_cache_spec_kind"]),
         "kv_cache_spec_sliding_window": _unsigned32(tail["kv_cache_spec_sliding_window"]),
         "locality": _text(tail["locality"]),
@@ -484,18 +491,18 @@ def _salt_from_extra_keys(extra_keys, lora_name: str | None) -> str | None:
     return None
 
 
-def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
+def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey | None:
     if key[0] == "text":
         return common_pb2.KvBlockExtraKey(text=key[1])
     if key[0] == "number":
         return common_pb2.KvBlockExtraKey(number=key[1])
     if key[0] == "blob":
         return common_pb2.KvBlockExtraKey(blob=key[1])
-    return common_pb2.KvBlockExtraKey(
-        multimodal=common_pb2.KvMultimodalKey(
-            identifier=key[1], offset=max(-(2**63), min(key[2], 2**63 - 1))
+    if key[0] == "multimodal":
+        return common_pb2.KvBlockExtraKey(
+            multimodal=common_pb2.KvMultimodalKey(identifier=key[1], offset=key[2])
         )
-    )
+    return None
 
 
 @dataclass(slots=True)
@@ -792,6 +799,13 @@ class Normalizer:
             self._drop("unknown_medium", event_id)
             return None
         if event.group_idx is not None:
+            if (
+                not isinstance(event.group_idx, int)
+                or isinstance(event.group_idx, bool)
+                or not (0 <= event.group_idx < _INVALID_GROUP_IDX)
+            ):
+                self._drop("malformed", event_id)
+                return None
             state = self.ranks.setdefault(rank, _RankState())
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
@@ -879,7 +893,9 @@ class Normalizer:
                 block.cache_level = cache_level
             keys = extra_keys[index] if index < len(extra_keys) else None
             if keys:
-                block.extra_keys.extend(_extra_key_proto(key) for key in keys)
+                block.extra_keys.extend(
+                    proto for key in keys if (proto := _extra_key_proto(key)) is not None
+                )
             blocks.append(block)
         stored = common_pb2.KvBlocksStored(blocks=blocks, tier=tier, locality=locality)
         if event.parent_block_hash is not None:

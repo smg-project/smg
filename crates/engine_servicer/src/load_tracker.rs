@@ -4,10 +4,11 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use engine_zmq_client::LoadSignal;
+use tokio::time::Instant;
 
 use crate::servicer::WireState;
 
