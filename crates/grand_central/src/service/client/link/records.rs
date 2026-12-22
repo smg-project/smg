@@ -578,9 +578,8 @@ impl Unanswered {
             }
         }
         self.next_seq += 1;
-        let seq = self.next_seq;
-        self.ids.insert(id.clone(), seq);
-        self.oldest_first.push_back((seq, id.clone()));
+        self.ids.insert(id.clone(), self.next_seq);
+        self.oldest_first.push_back((self.next_seq, id.clone()));
         if self.oldest_first.len() > 2 * UNANSWERED {
             self.oldest_first
                 .retain(|(seq, id)| self.ids.get(id) == Some(seq));

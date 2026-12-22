@@ -109,14 +109,11 @@ fn lane_of(print: u64, count: usize) -> usize {
         .unwrap_or(0)
 }
 
-async fn open_decides<T, Fut>(
+async fn open_decides<T, Fut: Future<Output = Result<T, Error>>>(
     count: usize,
     wait: Duration,
     mut open: impl FnMut() -> Fut,
-) -> Result<Vec<T>, Error>
-where
-    Fut: Future<Output = Result<T, Error>>,
-{
+) -> Result<Vec<T>, Error> {
     let mut pending: Vec<_> = (0..count).map(|_| Some(Box::pin(open()))).collect();
     let mut opened: Vec<Option<T>> = (0..count).map(|_| None).collect();
     let mut remaining = count;
@@ -177,10 +174,9 @@ async fn open_extra_decides(
             return Ok(Err(Error::NotLeader(leader.address)));
         }
         if leader.term != term {
-            let floor = term;
             return Err(Error::BelowFloor {
                 term: leader.term,
-                floor,
+                floor: term,
             });
         }
         if !welcome.controller_id.is_empty()
@@ -192,10 +188,7 @@ async fn open_extra_decides(
             let mut stub = stub.clone();
             let (request, queued) = mpsc::unbounded_channel();
             let requests = shared.decide_requests(session, queued);
-            async move {
-                let stream = stub.decide(requests).await?.into_inner();
-                Ok((request, stream))
-            }
+            async move { Ok((request, stub.decide(requests).await?.into_inner())) }
         })
         .await?;
         Ok::<_, Error>(Ok((stub, decides)))
@@ -303,7 +296,7 @@ impl Link {
         if mtls {
             super::require_mtls(&welcome, gateway_id)?;
         }
-        // Kept now: a decide stream that fails to open starts no session.
+        // Kept now: a first decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
         let (request, queued) = mpsc::unbounded_channel();
         let requests = shared.decide_requests(session, queued);
@@ -842,7 +835,13 @@ impl State {
             .is_some_and(|gateways| mem::replace(&mut self.gateways, gateways) != gateways)
     }
 
-    /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
+    fn turn_limit(&self) -> usize {
+        let lanes = self.open.as_ref().map_or(1, |open| open.lanes.len()).max(1);
+        let window = usize::try_from(self.welcome.decide_window).unwrap_or(usize::MAX);
+        lanes.saturating_mul(window.max(TURNS)).min(UNANSWERED)
+    }
+
+    /// Returns `false` once the early-turn cap is full: the reader then ends the session.
     fn turn(&mut self, id: u64, now: Instant, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
             filed.turned |= !wakes.mark(&filed.waiter);
@@ -854,7 +853,7 @@ impl State {
         let fresh =
             |(_, came): &(u64, Instant)| now.saturating_duration_since(*came) < DISPATCH_TTL;
         self.turned.retain(fresh);
-        let room = self.turned.len() < TURNS;
+        let room = self.turned.len() < self.turn_limit();
         if room {
             self.turned.push((id, now));
         }

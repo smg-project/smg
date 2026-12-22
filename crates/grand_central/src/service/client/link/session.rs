@@ -393,11 +393,10 @@ impl Shared {
         self.keys.lock().rows(listed);
     }
 
-    #[inline]
     fn sync_current(&self, state: &State) {
-        let active = state.open.is_some() || state.seated.is_some();
-        let current = if active { state.session } else { 0 };
-        self.current_session.store(current, Ordering::Release);
+        let on = state.open.is_some() || state.seated.is_some();
+        self.current_session
+            .store(if on { state.session } else { 0 }, Ordering::Release);
     }
 
     pub(super) fn raise_floor(&self, floor: u64) {
@@ -405,7 +404,6 @@ impl Shared {
         state.floor = state.floor.max(floor);
     }
 
-    #[inline]
     pub(super) fn is_current_session(&self, session: u64) -> bool {
         session != 0 && self.current_session.load(Ordering::Acquire) == session
     }
@@ -446,13 +444,7 @@ impl Shared {
             shared: self,
             session,
         };
-        let mut first = None;
-        for open in before.0.into_iter().chain(before.1) {
-            catching(&mut first, move || open.drop_contained());
-        }
-        if let Some(panic) = first {
-            resume_unwind(panic);
-        }
+        drop_opens([before.0, before.1], None);
         (seat, floor)
     }
 
@@ -1074,7 +1066,7 @@ impl Shared {
         clippy::disallowed_methods,
         reason = "a dropped link wakes all readers, and the one that waits on holds no link"
     )]
-    fn reader<T, F>(
+    fn reader<T: Send + 'static, F: Fn(&Self, u64, T) + Send + 'static>(
         self: &Arc<Self>,
         session: u64,
         mut stopped: watch::Receiver<()>,
@@ -1082,11 +1074,7 @@ impl Shared {
         read: F,
         clean_end: &'static str,
         welcome: Option<Arc<Welcome>>,
-    ) -> JoinHandle<()>
-    where
-        T: Send + 'static,
-        F: Fn(&Self, u64, T) + Send + 'static,
-    {
+    ) -> JoinHandle<()> {
         let shared = Arc::downgrade(self);
         tokio::spawn(async move {
             // The stream lives as long as its reading: the wait behind it
@@ -1343,9 +1331,9 @@ impl Shared {
             if provisional.is_for(lease.id) {
                 let mut retired = Marks::default();
                 let mut state = self.state.lock();
-                // Undo `read_decide`'s provisional entry; a new lease leaves the Hello even while
-                // its release waits in `line`, as it was never dispatched. A decode call's release
-                // is skipped once session close, `again`, a dispatch, or decode end retired it.
+                // Undo `read_decide_lane`'s provisional entry; a new lease leaves Hello even while
+                // its release waits in `line` (never dispatched). A decode call's release is
+                // skipped once session close, `again`, a dispatch, or decode end retired it.
                 if state.rollback(mem::take(&mut provisional), ended(&frame), &mut retired) {
                     self.report_locked(state, frame, side == Side::Single, &mut retired);
                 }
@@ -1382,8 +1370,7 @@ impl Shared {
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         let mut turned = state.files(id, waiter);
-        let has_credit = state.open.as_ref().is_some_and(|o| o.total_credit() > 0);
-        if has_credit {
+        if state.open.as_ref().is_some_and(|o| o.total_credit() > 0) {
             state.roomless.remove(&id);
             turned = turned || waiter.mark_turned();
         } else {

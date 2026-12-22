@@ -682,6 +682,176 @@ async fn read_session_turns_records_early_turns_and_closes_when_full() {
     Peer::readers_end(peer.readers).await;
 }
 
+#[tokio::test]
+async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let _reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(1_024, Duration::ZERO);
+    told.protocol = 3;
+    told.max_decide_streams = 256;
+    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
+
+    let mut req_streams = Vec::new();
+    let mut answer_txs = Vec::new();
+    let mut decides = Vec::new();
+    for _ in 0..4 {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    let readers = shared
+        .start(
+            number,
+            told,
+            WELCOME_TERM,
+            UnboundedReceiverStream::new(session),
+            decides,
+            None,
+        )
+        .expect("striped session starts");
+    drop(seat);
+
+    {
+        let mut state = shared.state();
+        assert_eq!(state.turn_limit(), 4 * TURNS);
+        let saved = Arc::clone(&state.welcome);
+        state.welcome = Arc::new(Welcome {
+            decide_window: 2_048,
+            ..(*saved).clone()
+        });
+        assert_eq!(state.turn_limit(), 8_192);
+        state.welcome = Arc::new(Welcome {
+            decide_window: u32::MAX,
+            ..(*saved).clone()
+        });
+        assert_eq!(state.turn_limit(), UNANSWERED);
+        state.welcome = saved;
+    }
+
+    let engine = holding_engine();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let list = PublishedList::new(Arc::from([]));
+    let pool: Vec<String> = (0..64).map(|n| format!("extra-{n}")).collect();
+    let extra_reqs: Vec<(usize, PlaceRequest<'_>)> = (1..4)
+        .map(|lane| {
+            let id = pool
+                .iter()
+                .find(|id| lane_of(fingerprint(id.as_bytes()), 4) == lane)
+                .expect("id hashes onto extra lane")
+                .as_str();
+            let req = PlaceRequest {
+                request_id: Some(id),
+                ..PlaceRequest::of("m", WorkerLists::Single(list.lent()))
+            };
+            (lane, req)
+        })
+        .collect();
+
+    let mut pending_asks = Vec::new();
+    for (lane, req) in &extra_reqs {
+        let mut fut = Box::pin(engine.place_asked(&link, &objects, req, WAIT));
+        assert!(poll(fut.as_mut()).is_pending());
+        let sent = within(req_streams[*lane].next())
+            .await
+            .expect("extra lane received request");
+        assert_eq!(sent.request_id, req.request_id.expect("id").as_bytes());
+        pending_asks.push((*lane, sent.request_id, fut));
+    }
+
+    let send_turns = |term: u64, tickets: Vec<u64>| {
+        controller
+            .send(Ok(ControllerFrame {
+                term,
+                frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+                ..ControllerFrame::default()
+            }))
+            .expect("turns frame sent");
+    };
+    let wait_term = |target: u64| {
+        let link = link.clone();
+        async move {
+            within(async {
+                while link.term_floor() < target {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+    };
+
+    send_turns(WELCOME_TERM + 1, (1..=1_024).collect());
+    wait_term(WELCOME_TERM + 1).await;
+    send_turns(WELCOME_TERM + 2, (1_025..=2_048).collect());
+    wait_term(WELCOME_TERM + 2).await;
+
+    assert!(link.stands());
+    assert!(link.ended().is_none());
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    let extra_tickets = [1_025u64, 1_500, 2_048];
+    for ((lane, request_id, _), ticket) in pending_asks.iter().zip(extra_tickets) {
+        let queue = Queue {
+            ticket,
+            max_wait_micros: 5_000_000,
+        };
+        let answer = decide_answer::Answer::Decision(Decision {
+            outcome: Some(decision::Outcome::Queue(queue)),
+            ..Decision::default()
+        });
+        answer_txs[*lane]
+            .send(Ok(DecideAnswer {
+                request_id: request_id.clone(),
+                term: WELCOME_TERM + 2,
+                answer: Some(answer),
+                encode: None,
+            }))
+            .expect("extra lane queue reply sent");
+    }
+
+    for (((_, _, fut), (_, req)), expected) in
+        pending_asks.into_iter().zip(&extra_reqs).zip(extra_tickets)
+    {
+        let asked = within(fut).await;
+        assert!(asked.unavailable().is_none());
+        let Err(Unplaced::Held(ticket)) = asked.place(req) else {
+            panic!("expected held ticket {expected}");
+        };
+        assert_eq!(ticket.id, expected);
+        assert_eq!(poll(pin!(engine.turn(ticket))), Poll::Ready(Turn::Now));
+    }
+    assert_eq!(shared.state().turned.len(), 2_045);
+
+    send_turns(WELCOME_TERM + 3, (2_049..=3_072).collect());
+    wait_term(WELCOME_TERM + 3).await;
+    send_turns(WELCOME_TERM + 4, (3_073..=4_099).collect());
+    wait_term(WELCOME_TERM + 4).await;
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 4 * TURNS);
+
+    send_turns(WELCOME_TERM + 5, vec![5_000]);
+    within(link.closed()).await;
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    assert!(shared.state().turned.is_empty());
+    assert!(!shared.is_current_session(number));
+
+    drop(controller);
+    drop(answer_txs);
+    Peer::readers_end(readers).await;
+    drop(req_streams);
+}
+
 #[derive(Clone)]
 struct FixedLeader(LeaderInfo);
 
