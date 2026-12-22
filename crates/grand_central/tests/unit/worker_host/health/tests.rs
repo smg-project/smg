@@ -660,3 +660,42 @@ fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
     };
     assert_eq!(written.facts.bounded(&Registrant::Control), Err(past));
 }
+
+#[test]
+fn http2_probe_client_returns_none_when_adapter_no_longer_leads() {
+    use smg_worker::connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings};
+
+    use crate::{store::HttpVersion, worker_host::DISCOVERY};
+
+    let store = Arc::new(MemoryStore::new());
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 30,
+        pool_idle_timeout_secs: 0,
+    }));
+    let objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::<Members>::new()))
+            .with_http_clients(Arc::clone(&clients)),
+    );
+    let facts = WorkerFacts {
+        key: URL.to_string(),
+        models: vec![MODEL.to_string()],
+        http_version: HttpVersion::Http2,
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider(DISCOVERY, URL).expect("discovery maker");
+    let row = objects
+        .upsert(&store, facts, maker)
+        .expect("discovered row written")
+        .id();
+    let id = objects.object(row).expect("object id");
+
+    let lead = Arc::new(TestLead(Mutex::new(Some(1))));
+    let adapter = HealthAdapter::new(Arc::clone(&objects), Arc::clone(&store), lead.clone(), 1);
+    assert!(adapter.http2_probe_client(&id).is_some());
+
+    *lead.0.lock() = Some(2);
+    assert!(adapter.http2_probe_client(&id).is_none());
+}
