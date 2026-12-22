@@ -339,13 +339,7 @@ impl LoadLimits {
     }
 
     fn add_free(&self, pool: usize, unobservable: bool, level: usize, by: i32) {
-        if pool == 0 && unobservable && by > 0 {
-            self.unobservable_free[level].fetch_add(by, SeqCst);
-        }
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
-        if pool == 0 && unobservable && by < 0 {
-            self.unobservable_free[level].fetch_add(by, SeqCst);
-        }
+        self.pools[pool].free[level].add(pool == 0 && unobservable, by);
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -716,8 +710,20 @@ impl Since {
     /// value, avoiding per-request wake passes under a steady backlog.
     #[cold]
     #[inline(never)]
-    pub(super) fn recheck_unobservable(&self, owe: bool) -> bool {
+    pub(super) fn recheck_unobservable(&self, owe: bool, reduce_only: bool) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
+        if reduce_only {
+            self.crossed();
+            let after = self.load.in_flight();
+            if after > prev {
+                self.last_unobservable_in_flight.store(after, SeqCst);
+                self.mark_sizing_dirty();
+                self.crossed();
+            } else if after == i64::MAX {
+                self.crossed();
+            }
+            return false;
+        }
         let cleared = self.stabilize(false, owe);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);

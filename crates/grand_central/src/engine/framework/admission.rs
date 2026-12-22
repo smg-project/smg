@@ -482,11 +482,52 @@ impl LoadLimitRule {
     }
 }
 
+/// Packed `(observable_free, unobservable_free)` counts per level, biased so transient `-1` dips
+/// never carry across the 32-bit boundary and readers observe both counts as one atomic snapshot.
+#[derive(Debug)]
+struct FreeSlot(AtomicU64);
+
+impl FreeSlot {
+    const BIAS: u32 = 1 << 30;
+    const ZERO: u64 = ((Self::BIAS as u64) << 32) | (Self::BIAS as u64);
+
+    #[inline(always)]
+    fn add(&self, unobservable: bool, by: i32) {
+        let shift = if unobservable { 32 } else { 0 };
+        if by > 0 {
+            self.0
+                .fetch_add(u64::from(by.unsigned_abs()) << shift, SeqCst);
+        } else if by < 0 {
+            self.0
+                .fetch_sub(u64::from(by.unsigned_abs()) << shift, SeqCst);
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self) -> (i64, i64) {
+        let word = self.0.load(SeqCst);
+        let obs = i64::from(word as u32) - i64::from(Self::BIAS);
+        let unobs = i64::from((word >> 32) as u32) - i64::from(Self::BIAS);
+        (obs, unobs)
+    }
+
+    #[inline(always)]
+    fn total(&self) -> i64 {
+        let (obs, unobs) = self.read();
+        obs + unobs
+    }
+}
+
+impl Default for FreeSlot {
+    fn default() -> Self {
+        Self(AtomicU64::new(Self::ZERO))
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolRoom {
-    /// Workers with room per level. Signed because a mark may land before the preceding
-    /// clear, briefly giving -1 instead of wrapping to a large positive count.
-    free: [AtomicI32; BandEntries::LEVELS],
+    /// Workers with room per level, split into observable and unobservable lanes.
+    free: [FreeSlot; BandEntries::LEVELS],
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
@@ -632,7 +673,6 @@ pub(crate) struct LoadLimits {
     outs: Option<Box<put_out::List>>,
     listing: Weak<Self>,
     unobservable_in_flight: AtomicU32,
-    unobservable_free: [AtomicI32; BandEntries::LEVELS],
     unobservable_partial: AtomicU64,
     unobservable_withheld: AtomicBool,
     unbooking: AtomicU32,
@@ -711,7 +751,6 @@ impl LoadLimits {
             outs: put_out::List::of(&hold.entries, of.0),
             listing: Weak::clone(of.1),
             unobservable_in_flight: AtomicU32::new(0),
-            unobservable_free: [const { AtomicI32::new(0) }; BandEntries::LEVELS],
             unobservable_partial: AtomicU64::new(0),
             unobservable_withheld: AtomicBool::new(false),
             unbooking: AtomicU32::new(0),
@@ -952,8 +991,8 @@ impl LoadLimits {
             return self.hold.entries.every_level();
         }
         let free = room.free.iter().take(self.hold.entries.levels());
-        let closed = |(level, free): (usize, &AtomicI32)| {
-            if i64::from(free.load(SeqCst)) <= out {
+        let closed = |(level, free): (usize, &FreeSlot)| {
+            if free.total() <= out {
                 crossed_for(level)
             } else {
                 0
@@ -966,8 +1005,8 @@ impl LoadLimits {
         let out = i64::from(room.turns_out.load(SeqCst));
         let unbooking = self.unbooking_closed();
         let free = room.free.iter().take(self.hold.entries.levels());
-        let closed = |(level, free): (usize, &AtomicI32)| {
-            if i64::from(free.load(SeqCst)) <= out {
+        let closed = |(level, free): (usize, &FreeSlot)| {
+            if free.total() <= out {
                 crossed_for(level)
             } else {
                 0
@@ -1792,6 +1831,7 @@ struct Held {
     valid_through: u64,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
+    restate_failed: bool,
     of: Vec<Member>,
 }
 
@@ -1811,6 +1851,7 @@ impl Held {
             cells: SignalCells::default(),
             valid_through: u64::MAX,
             usage_panic_state: AtomicU8::new(0),
+            restate_failed: false,
             of: Vec::new(),
         }
     }
@@ -1882,6 +1923,7 @@ impl Held {
             self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
         })();
         let Some((until, woke)) = step else {
+            self.restate_failed = true;
             retry.insert(key);
             return (park_due(self, now), false, false);
         };
@@ -2124,6 +2166,7 @@ impl Held {
                 }
             }
         }
+        self.restate_failed = false;
         Some(reopened_for_waiters)
     }
 
@@ -3120,6 +3163,7 @@ impl Admitted {
 
     fn confirm_unobservable(
         members: Option<&FxHashMap<Key, Arc<Since>>>,
+        workers: &FxHashMap<Key, Held>,
         load_limits: &LoadLimits,
         was_partial: bool,
     ) -> (bool, bool) {
@@ -3127,23 +3171,24 @@ impl Admitted {
             return (false, true);
         };
         let multi_open = (0..load_limits.hold.entries.levels())
-            .any(|level| load_limits.unobservable_free[level].load(SeqCst) > 1);
+            .any(|level| load_limits.pools[0].free[level].read().1 > 1);
         if !multi_open {
             return (false, true);
         }
         let mut reopened = false;
         let mut consistent = true;
-        for since in members.values() {
+        for (key, since) in members {
             let prev_over = since.load.over.load(SeqCst);
             let prev_in_flight = since.last_unobservable_in_flight.load(SeqCst);
-            reopened |= since.recheck_unobservable(true);
+            let failed = workers.get(key).is_some_and(|h| h.restate_failed);
+            reopened |= since.recheck_unobservable(true, failed);
             let now_over = since.load.over.load(SeqCst);
             let now_in_flight = since.last_unobservable_in_flight.load(SeqCst);
             if now_over != prev_over || now_in_flight != prev_in_flight {
                 consistent = false;
             }
         }
-        (reopened, consistent)
+        (reopened && load_limits.has_waiters(), consistent)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -3157,10 +3202,13 @@ impl Admitted {
         let was_partial = load_limits.unobservable_partial();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
+        let mut any_failed = false;
         let members = kept.unobservable.get(&load_limits.number());
         if let Some(members) = members {
-            for since in members.values() {
-                reopened |= since.recheck_unobservable(true);
+            for (key, since) in members {
+                let failed = kept.workers.get(key).is_some_and(|h| h.restate_failed);
+                any_failed |= failed;
+                reopened |= since.recheck_unobservable(true, failed);
             }
         }
         if stale_gen != 0 {
@@ -3172,9 +3220,9 @@ impl Admitted {
             }
         }
         let (confirmed_reopened, consistent) =
-            Self::confirm_unobservable(members, load_limits, was_partial);
+            Self::confirm_unobservable(members, &kept.workers, load_limits, was_partial);
         reopened |= confirmed_reopened;
-        if consistent {
+        if consistent && !any_failed {
             load_limits.set_unobservable_partial(false);
         }
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
@@ -3206,22 +3254,26 @@ impl Admitted {
             load_limits.set_unobservable_partial(false);
             return booked::Verified::default();
         };
-        let Some(since) = reopened.first().and_then(|(id, rank)| {
-            room.get(&(id, rank)).or_else(|| {
+        let Some((&key, since)) = reopened.first().and_then(|(id, rank)| {
+            room.get_key_value(&(id, rank)).or_else(|| {
                 (rank != 0)
-                    .then(|| room.get(&(id, 0)).filter(|s| rank < s.worker.2))
+                    .then(|| {
+                        room.get_key_value(&(id, 0))
+                            .filter(|(_, s)| rank < s.worker.2)
+                    })
                     .flatten()
             })
         }) else {
             load_limits.set_unobservable_partial(true);
             return booked::Verified::default();
         };
+        let failed = kept.workers.get(&key).is_some_and(|h| h.restate_failed);
         let others = room.len() > 1;
-        if others {
+        if others || failed {
             load_limits.set_unobservable_partial(true);
         }
-        let _ = since.recheck_unobservable(false);
-        if !others {
+        let _ = since.recheck_unobservable(false, failed);
+        if !others && !failed {
             load_limits.set_unobservable_partial(false);
         }
         let checked = since.load.over.load(SeqCst);
@@ -3598,6 +3650,7 @@ impl Admitted {
                 let was_partial = known.load_limits.unobservable_partial();
                 let (confirmed_reopened, consistent) = Self::confirm_unobservable(
                     unobservable.get(&known.load_limits.number()),
+                    workers,
                     &known.load_limits,
                     was_partial,
                 );
@@ -3643,6 +3696,7 @@ impl Admitted {
                 let Some((until, woke)) =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
+                    held.restate_failed = true;
                     park_due(held, now_micros);
                     retry.insert(key);
                     continue;
@@ -3754,6 +3808,7 @@ impl Admitted {
                     ) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
+                            held.restate_failed = true;
                             retry.insert(key);
                         }
                     }

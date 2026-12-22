@@ -1349,7 +1349,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[0], 0))
         .expect("the worker is a member of its pool");
-    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    let free = || room.load_limits.pools[0].free[0].total();
     assert_eq!(
         (member.load.over.load(Relaxed), free()),
         (0, 1),
@@ -1393,7 +1393,7 @@ fn a_request_that_finds_its_pool_emptied_has_no_room() {
     room.admitted.swept(&room.clock, start);
     assert_eq!(member.load.over.load(Relaxed), super::NOT_READY);
     assert!(!room.overloaded(0));
-    assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 0);
+    assert_eq!(room.load_limits.pools[0].free[0].total(), 0);
     assert_eq!(room.first(), (0.0, 0.0, 0), "nobody is counted");
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
@@ -1475,7 +1475,7 @@ fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 5), (1, 10)], start), start);
     assert_eq!(room.first(), (15.0, 20.0, 2));
-    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    let free = || room.load_limits.pools[0].free[0].total();
     let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
     assert_eq!((free(), out()), (1, 0), "one worker has room");
     assert!(room.load_limits.open());

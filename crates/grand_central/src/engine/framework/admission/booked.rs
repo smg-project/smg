@@ -25,7 +25,7 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
+    Admitted, Engine, FreeSlot, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
     BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
 };
 use crate::{
@@ -273,9 +273,10 @@ impl LoadLimits {
     #[inline(always)]
     fn available_free(&self, pool: usize, level: usize, v: Option<&Verified>) -> (i64, i64) {
         let slot = self.pools[pool].free.get(level);
-        let read = || i64::from(slot.map_or(0, |f| f.load(SeqCst)));
+        let read = || slot.map_or((0, 0), FreeSlot::read);
         if pool != 0 {
-            let free = read();
+            let (obs, unobs) = read();
+            let free = obs + unobs;
             return (free, free);
         }
         if v.is_none() {
@@ -283,17 +284,16 @@ impl LoadLimits {
             #[cfg(test)]
             tests::run_the_partial_read_step();
             if g0 & 1 == 0 {
-                let free = read();
+                let (obs, unobs) = read();
+                let free = obs + unobs;
                 if self.unobservable_partial.load(SeqCst) == g0 {
                     return (free, free);
                 }
             }
         }
-        let u_slot = self.unobservable_free.get(level);
-        let read_u = || i64::from(u_slot.map_or(0, |f| f.load(SeqCst)));
-        let (before, free) = (read_u(), read());
-        let unobs = before.max(read_u()).max(0);
-        if unobs == 0 {
+        let (obs, unobs) = read();
+        let free = obs + unobs;
+        if unobs <= 0 {
             return (free, free);
         }
         let v_free = v.and_then(|v| v.member.as_ref()).map_or(0, |(s, checked)| {
@@ -301,7 +301,8 @@ impl LoadLimits {
             let open = w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
             i64::from(open && s.unobservable)
         });
-        ((free - (unobs - v_free).max(0)).max(v_free).min(free), free)
+        let obs = if v_free != 0 { obs.min(read().0) } else { obs };
+        ((obs + v_free).max(v_free).min(free), free)
     }
 
     /// Ends a turn on the pools of `pools`: the request's placing call
@@ -654,7 +655,7 @@ impl LoadLimits {
                 v.withheld.set(true);
                 return Measure::FULL;
             }
-            if self.pools[0].free.get(level).map_or(0, |f| f.load(SeqCst)) > 1 {
+            if self.pools[0].free.get(level).map_or(0, FreeSlot::total) > 1 {
                 v.withheld.set(true);
             }
         }

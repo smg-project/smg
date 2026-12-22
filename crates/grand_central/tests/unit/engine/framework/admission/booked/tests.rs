@@ -46,6 +46,12 @@ pub(crate) fn reopened_for_test(id: WorkerId, rank: u16) -> Reopened {
     }
 }
 
+pub(crate) fn pulse_unobservable_free(room: &super::LoadLimits) {
+    let over = super::super::over_bit(0, 0);
+    room.moved(0, true, over, 0);
+    room.moved(0, true, 0, over);
+}
+
 pub(super) fn looked_up() {
     LOOKUPS.with(|count| count.set(count.get() + 1));
 }
