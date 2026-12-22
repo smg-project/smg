@@ -299,28 +299,30 @@ fn render_developer<S: PromptSink>(
     turn: &Turn<'_>,
     opens_thinking: bool,
 ) -> Result<(), DsEncodingError> {
+    let content = turn.developer_content()?;
     let owned_schemas = turn.tools.as_deref().map(tool_schemas);
-    render_developer_with_schemas(
+    render_developer_validated(
         prompt,
-        turn,
+        content,
         owned_schemas.as_deref().unwrap_or(""),
+        turn.response_format,
         opens_thinking,
-    )
+    );
+    Ok(())
 }
 
-fn render_developer_with_schemas<S: PromptSink>(
+fn render_developer_validated<S: PromptSink>(
     prompt: &mut S,
-    turn: &Turn<'_>,
+    content: &str,
     schemas: &str,
+    response_format: Option<&Value>,
     opens_thinking: bool,
-) -> Result<(), DsEncodingError> {
-    let content = turn.developer_content()?;
+) {
     prompt.push_control(USER);
-    push_tools_and_response_format(prompt, schemas, turn.response_format);
+    push_tools_and_response_format(prompt, schemas, response_format);
     let _ = write!(prompt, "\n\n# The user's message is: {content}");
     prompt.push_control(ASSISTANT);
     prompt.push_control(thinking_token(opens_thinking));
-    Ok(())
 }
 
 /// A user message: its content between the user and assistant tokens, then
@@ -696,10 +698,17 @@ fn render_into<S: PromptSink>(
                 }
                 "developer" => {
                     let turn = Turn::read(0, full_messages)?;
+                    let content = turn.developer_content()?;
                     let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
                     let opens_thinking =
                         equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
-                    render_developer_with_schemas(prompt, &turn, &schemas, opens_thinking)?;
+                    render_developer_validated(
+                        prompt,
+                        content,
+                        &schemas,
+                        turn.response_format,
+                        opens_thinking,
+                    );
                     idx = 1;
                 }
                 _ => {}
@@ -2239,7 +2248,12 @@ pub(crate) mod tests {
             panic!("expected InvalidMessage on empty colliding developer turn with prepared_tools");
         };
         assert_eq!(got_err.to_string(), want_err.to_string());
-        let _ = &prep_empty_dev;
+        assert_eq!(
+            prep_empty_dev.native_builds(),
+            0,
+            "empty developer turn must reject before serializing request tools"
+        );
+        assert!(!prep_empty_dev.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
         let DsEncodingError::InvalidMessage { msg, .. } = got_err else {
             panic!("expected InvalidMessage, got {got_err:?}");
         };
