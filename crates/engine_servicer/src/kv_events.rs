@@ -2763,7 +2763,7 @@ struct Replay<'a> {
     until: Option<u64>,
     timeout: Duration,
     idle: Duration,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     next: u64,
     overlap: bool,
     pages: usize,
@@ -2809,7 +2809,7 @@ impl<'a> Replay<'a> {
             until,
             timeout,
             idle,
-            deadline: Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
+            deadline: tokio::time::Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
             next: from,
             overlap,
             pages: 0,
@@ -2827,7 +2827,7 @@ impl<'a> Replay<'a> {
             self.stop("page bound");
             return Ok(None);
         }
-        if Instant::now() >= self.deadline {
+        if tokio::time::Instant::now() >= self.deadline {
             self.stop("time budget");
             return Ok(None);
         }
@@ -2934,11 +2934,11 @@ async fn replay_page(
     endpoint: &str,
     from: u64,
     until: Option<u64>,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     timeout: Duration,
     idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
-    let left = || deadline.saturating_duration_since(Instant::now());
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut dealer = DealerSocket::new();
     match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
         Ok(Ok(())) => {}
