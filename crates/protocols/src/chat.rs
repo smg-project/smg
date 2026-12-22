@@ -2054,15 +2054,10 @@ mod fast_json {
 
     use de::{DeserializeSeed as DS, MapAccess as MA};
 
-    use super::*;
-    use crate::{
-        common::deserialize_optional_arc_slice as de_tools,
-        kind_read::{enter_direct, list, push_fast_rest, push_late_tag, Sink},
-        validated::ValidatedJson,
-    };
+    use super::{ChatRequestField as F, *};
+    use crate::{common::deserialize_optional_arc_slice as de_tools, kind_read::*, validated::*};
 
     type Req = ChatCompletionRequest;
-    use ChatRequestField as F;
 
     macro_rules! de_wrap {
         ($n:ident, $t:ty, $f:path) => {
@@ -2079,20 +2074,14 @@ mod fast_json {
     de_wrap!(ChatMessages, Vec<ChatMessage>, list);
     de_wrap!(Rv, ChatMessageKind, ChatMessageKind::deserialize);
 
-    struct Cold<T>(T);
-    impl<'de, S: DS<'de>> DS<'de> for Cold<S> {
-        type Value = S::Value;
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
-            self.0.deserialize(d)
-        }
-    }
+    struct Cold<A>(A);
     impl<'de, A: MA<'de>> MA<'de> for Cold<A> {
         type Error = A::Error;
         fn next_key_seed<K: DS<'de>>(&mut self, s: K) -> Result<Option<K::Value>, A::Error> {
-            self.0.next_key_seed(Cold(s))
+            self.0.next_key_seed(s)
         }
         fn next_value_seed<V: DS<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
-            self.0.next_value_seed(Cold(s))
+            self.0.next_value_seed(s)
         }
     }
 
@@ -2114,9 +2103,9 @@ mod fast_json {
         #[cold]
         fn visit_map<A: MA<'de>>(mut self, m: A) -> Result<ChatMessage, A::Error> {
             let mut m = Cold(m);
-            match m.next_key::<&'de str>()? {
-                Some("role") => push_fast_rest(m.next_value::<Rv>()?.0, m, &mut self)?,
-                Some(k) => push_late_tag(k.into(), &mut None, &mut self, m)?,
+            match m.next_key::<Cow<'de, str>>()? {
+                Some(k) if k == "role" => push_fast_rest(m.next_value::<Rv>()?.0, m, &mut self)?,
+                Some(k) => push_late_tag(k, &mut None, &mut self, m)?,
                 None => return Err(de::Error::missing_field("role")),
             }
             self.0.ok_or_else(|| de::Error::missing_field("role"))
@@ -2126,11 +2115,6 @@ mod fast_json {
         fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
             de.deserialize_map(Self(None)).map(|m| Self(Some(m)))
         }
-    }
-
-    fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
-        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
-        Some((stream.next()?.ok()?, stream.byte_offset()))
     }
 
     fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
@@ -2144,24 +2128,42 @@ mod fast_json {
         }
     }
 
-    fn is_ws(b: u8) -> bool {
-        matches!(b, b' ' | b'\t' | b'\n' | b'\r')
-    }
-
     #[cold]
     fn spill_cold(slot: &mut ChatPollSlot) -> Option<&mut Req> {
         if matches!(slot.cold, Poll::Pending) {
-            let (m, s, o) = (take(&mut slot.messages), take(&mut slot.model), Map::new());
-            let w = wire_default_chat_request_with;
-            slot.cold = Poll::Ready(Ok(ValidatedJson(w(m, s, o))));
+            let (m, s) = (take(&mut slot.messages), take(&mut slot.model));
+            let r = wire_default_chat_request_with(m, s, Map::new());
+            slot.cold = Poll::Ready(Ok(ValidatedJson(r)));
         }
-        match &mut slot.cold {
-            Poll::Ready(Ok(ValidatedJson(r))) => Some(r),
-            _ => None,
-        }
+        let Poll::Ready(Ok(ValidatedJson(r))) = &mut slot.cold else {
+            return None;
+        };
+        Some(r)
     }
 
-    struct Cursor<'a, B>(&'a str, PD<B>);
+    #[cold]
+    fn reset_slot(slot: &mut ChatPollSlot) {
+        (slot.messages, slot.model, slot.cold) = (Vec::new(), String::new(), Poll::Pending);
+    }
+
+    fn swar_skip<const CTRL: bool>(bytes: &[u8]) -> usize {
+        let (mut off, hi) = (0, 0x8080_8080_8080_8080u64);
+        #[cfg(target_endian = "little")]
+        for &c in bytes.as_chunks::<8>().0 {
+            let w = u64::from_le_bytes(c);
+            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & hi;
+            let b =
+                u64::from(CTRL).wrapping_neg() & w.wrapping_sub(0x2020_2020_2020_2020) & !w & hi;
+            let m = b | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+            if m != 0 {
+                return off + (m.trailing_zeros() >> 3) as usize;
+            }
+            off += 8;
+        }
+        off
+    }
+
+    struct Cursor<'a, B>(&'a str, usize, bool, PD<B>);
 
     impl<'a, B> Cursor<'a, B> {
         fn skip_ws(&mut self) {
@@ -2172,29 +2174,28 @@ mod fast_json {
 
         #[cold]
         fn skip_ws_slow(&mut self) {
-            let n = self.0.bytes().take_while(|&b| is_ws(b)).count();
-            self.0 = self.0.get(n..).unwrap_or("");
-        }
-
-        fn eat(&mut self, expected: u8) -> Option<()> {
-            self.0 = self.0.strip_prefix(expected as char)?;
-            Some(())
+            while let Some(r) = " \n\r\t".chars().find_map(|c| self.0.strip_prefix(c)) {
+                self.0 = r;
+            }
         }
 
         fn sep(&mut self, byte: u8) -> Option<()> {
             self.skip_ws();
-            self.eat(byte)?;
+            self.0 = self.0.strip_prefix(byte as char)?;
             self.skip_ws();
             Some(())
         }
 
+        #[inline(always)]
         fn next_or_end(&mut self, close: u8) -> Option<bool> {
             self.skip_ws();
-            if self.eat(b',').is_some() {
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
                 self.skip_ws();
                 return Some(true);
             }
-            self.eat(close).map(|()| false)
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
         }
 
         #[inline(always)]
@@ -2212,18 +2213,7 @@ mod fast_json {
         #[inline(never)]
         fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
             let bytes = rest.as_bytes();
-            #[cfg(target_endian = "little")]
-            for &c in bytes.get(off..)?.as_chunks::<8>().0 {
-                let w = u64::from_le_bytes(c);
-                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
-                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
-                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
-                if mask != 0 {
-                    off += (mask.trailing_zeros() >> 3) as usize;
-                    break;
-                }
-                off += 8;
-            }
+            off += swar_skip::<true>(bytes.get(off..)?);
             for &b in bytes.get(off..)? {
                 if b == b'"' {
                     self.0 = rest.get(off + 1..)?;
@@ -2245,13 +2235,15 @@ mod fast_json {
                 b'd' => (3u8, a.strip_prefix("developer")?),
                 _ => return None,
             };
-            self.0 = rest.strip_prefix(r#"","content":"#)?;
-            let s = if let Some(s) = self.read_str_body(self.0.strip_prefix('"')?) {
-                self.eat(b'}')?;
+            let body = rest.strip_prefix(r#"","content":"#)?;
+            let inner = body.strip_prefix('"')?;
+            self.0 = body;
+            let s = if let Some(s) = self.read_str_body(inner) {
+                self.0 = self.0.strip_prefix('}')?;
                 s.to_owned()
             } else {
-                self.resume::<0, _>(stream_one)
-                    .filter(|_| self.eat(b'}').is_some())?
+                self.resume::<0, String>()
+                    .filter(|_| self.0.strip_prefix('}').inspect(|&r| self.0 = r).is_some())?
             };
             let content = MessageContent::Text(s);
             macro_rules! plain_msg {
@@ -2281,50 +2273,55 @@ mod fast_json {
             Some(())
         }
 
+        fn is_large(&self) -> bool {
+            self.0.len() >= 2048 && (self.1 - self.0.len()) * 4 < self.0.len()
+        }
+
         #[inline(never)]
-        fn resume<const L: usize, R>(&mut self, f: fn(&'a str) -> Option<(R, usize)>) -> Option<R> {
+        fn resume<const L: usize, R: Deserialize<'a>>(&mut self) -> Option<R> {
             let s = self.0;
-            let _g = (L > 0).then(enter_direct::<ChatCompletionRequest>);
-            let (val, n) = f(s)?;
+            self.2 = L > 0 && self.is_large();
+            let _g = (!self.2).then(|| (L > 0).then(enter_direct::<Req>))?;
+            let mut stream = serde_json::Deserializer::from_str(s).into_iter::<R>();
+            let val = stream.next()?.ok()?;
+            let n = stream.byte_offset();
             (L == 0 || n < L * 2 || !exceeds_depth(s.as_bytes().get(..n)?, L)).then_some(())?;
             self.0 = s.get(n..)?;
             Some(val)
         }
 
         fn opt_bool(&mut self) -> Option<Option<bool>> {
-            let (n, val) = match self.0.as_bytes() {
-                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
-                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
-                [b'n', b'u', b'l', b'l', ..] => (4, None),
-                _ => return None,
-            };
-            self.0 = self.0.get(n..)?;
-            Some(val)
+            for (lit, v) in [("true", Some(true)), ("false", Some(false)), ("null", None)] {
+                if let Some(r) = self.0.strip_prefix(lit) {
+                    self.0 = r;
+                    return Some(v);
+                }
+            }
+            None
         }
 
         #[expect(deprecated, reason = "deprecated ChatCompletionRequest wire fields")]
         #[inline(never)]
-        fn read_opt(&mut self, key: &str, req: &mut Req, seen: &mut u64) -> Option<()> {
-            let Some(field) = F::from_str(key) else {
-                let v = self.resume::<127, _>(stream_one)?;
-                req.other.insert(key.to_owned(), v);
+        fn read_opt(&mut self, key: Cow<'a, str>, req: &mut Req, seen: &mut u64) -> Option<()> {
+            let Some(field) = F::from_str(&key) else {
+                req.other.insert(key.into_owned(), self.resume::<127, _>()?);
                 return Some(());
             };
             mark(seen, field)?;
             macro_rules! opt_fields {
                 (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => {
                     match field {
-                        F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, _>(stream_one::<ArcTools>)?.0),
-                        F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, _>(stream_one::<ReasoningOpt>)?.0),
+                        F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, ArcTools>()?.0),
+                        F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
                         F::ToolChoice => write_fresh_field(&mut req.tool_choice, match self.0.as_bytes() {
                             [b'"', b'a', b'u', b't', b'o', b'"', ..] => { self.0 = self.0.get(6..)?; Some(ToolChoice::Value(ToolChoiceValue::Auto)) }
                             [b'"', b'n', b'o', b'n', b'e', b'"', ..] => { self.0 = self.0.get(6..)?; Some(ToolChoice::Value(ToolChoiceValue::None)) }
                             [b'"', b'r', b'e', b'q', b'u', b'i', b'r', b'e', b'd', b'"', ..] => { self.0 = self.0.get(10..)?; Some(ToolChoice::Value(ToolChoiceValue::Required)) }
-                            _ => self.resume::<127, _>(stream_one)?,
+                            _ => self.resume::<127, _>()?,
                         }),
                         $(F::$b => req.$fb = self.opt_bool()?.unwrap_or($d),)*
-                        $(F::$u => write_fresh_field(&mut req.$fu, self.resume::<0, _>(stream_one)?),)*
-                        $(F::$s => write_fresh_field(&mut req.$fs, self.resume::<127, _>(stream_one)?),)*
+                        $(F::$u => write_fresh_field(&mut req.$fu, self.resume::<0, _>()?),)*
+                        $(F::$s => write_fresh_field(&mut req.$fs, self.resume::<127, _>()?),)*
                         _ => return None,
                     }
                 };
@@ -2336,34 +2333,16 @@ mod fast_json {
             }
             Some(())
         }
-        fn read_messages(&mut self, start: &'a str) -> Option<Vec<ChatMessage>> {
-            let fast = start.strip_suffix('}').filter(|a| a.ends_with(']'));
-            if let Some(a) = fast.or_else(|| trim_tail(start)) {
-                let (mut de, _g) = (serde_json::Deserializer::from_str(a), enter_direct::<Req>());
-                if let Some(m) = list(&mut de).ok().filter(|_| de.end().is_ok()) {
-                    self.0 = "}";
-                    return (a.len() < 254 || !exceeds_depth(a.as_bytes(), 127)).then_some(m);
-                }
-            }
-            self.0 = start;
-            Some(self.resume::<127, _>(stream_one::<ChatMessages>)?.0)
-        }
 
-        #[cold]
+        #[inline(never)]
         fn serde_fallback(t: &str, slot: &mut ChatPollSlot) -> Option<bool> {
-            slot.messages.clear();
-            slot.model.clear();
-            slot.cold = Poll::Pending;
+            if (slot.messages.capacity() | slot.model.capacity()) != 0 || slot.cold.is_ready() {
+                reset_slot(slot);
+            }
             let (mut de, _g) = (serde_json::Deserializer::from_str(t), enter_direct::<Req>());
             let r = de.deserialize_map(ChatPollVisitor(slot)).ok();
             r.filter(|_| de.end().is_ok())
         }
-    }
-
-    fn trim_tail(s: &str) -> Option<&str> {
-        let i = s.as_bytes().iter().rposition(|&c| !is_ws(c))?;
-        let a = s.get(..i)?;
-        (s.as_bytes().get(i) == Some(&b'}') && a.ends_with('\n')).then_some(a)
     }
 
     #[inline(never)]
@@ -2374,71 +2353,80 @@ mod fast_json {
         if n + r.len() < limit || n + opens(r) < limit {
             return false;
         }
-        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
-        for &b in slice {
-            match (in_str, esc, b) {
-                (true, true, _) => esc = false,
-                (true, false, b'\\') => esc = true,
-                (true, false, b'"') => in_str = false,
-                (false, _, b'"') => in_str = true,
-                (false, _, b'{' | b'[') if depth + 1 >= limit => return true,
-                (false, _, b'{' | b'[') => depth += 1,
-                (false, _, b'}' | b']') => depth = depth.saturating_sub(1),
+        let (mut i, mut depth, mut in_str) = (0usize, 0usize, false);
+        while let Some(&b) = slice.get(i) {
+            if in_str {
+                i += swar_skip::<false>(slice.get(i..).unwrap_or(&[]));
+                let Some(&b) = slice.get(i) else { break };
+                (i, in_str) = (i + 1 + usize::from(b == b'\\'), b != b'"');
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' if depth + 1 >= limit => return true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
                 _ => {}
             }
+            i += 1;
         }
         false
     }
 
     pub(super) fn has_object_bounds(text: &str) -> bool {
-        let (b, p) = (text.as_bytes(), |&&c: &&u8| !is_ws(c));
+        let b = text.as_bytes();
+        let p = |&&c: &&u8| !matches!(c, b' ' | b'\t' | b'\n' | b'\r');
         (b.first() == Some(&b'{') && b.last() == Some(&b'}'))
             || (b.iter().find(p) == Some(&b'{') && b.iter().rev().find(p) == Some(&b'}'))
     }
 
     #[inline(never)]
-    pub(super) fn parse<B>(t: &str, slot: &mut ChatPollSlot, tag: PD<B>) -> Option<bool> {
-        let (mut cur, mut seen, mut model_slice) = (Cursor(t, tag), 0u64, None);
+    fn parse_inner<B>(cur: &mut Cursor<'_, B>, slot: &mut ChatPollSlot) -> Option<bool> {
+        let (mut seen, mut model_slice) = (0u64, None);
         cur.sep(b'{')?;
         loop {
             let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
                 cur.0 = a;
-                "model"
+                Cow::Borrowed("model")
             } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
                 cur.0 = a;
-                "messages"
+                Cow::Borrowed("messages")
             } else {
                 let b = cur.0.strip_prefix('"')?;
-                let Some(k) = cur.read_str_body(b) else {
-                    let esc = b.bytes().take_while(|&c| c != b'"').any(|c| c == b'\\');
-                    return esc.then(|| Cursor::<B>::serde_fallback(t, slot))?;
-                };
+                let k = cur
+                    .read_str_body(b)
+                    .map(Cow::Borrowed)
+                    .or_else(|| cur.resume::<0, String>().map(Cow::Owned))?;
                 cur.sep(b':')?;
                 k
             };
             cur.skip_ws();
-            match key {
+            match &*key {
                 "model" => {
                     mark(&mut seen, F::Model)?;
                     match cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b)) {
                         Some(s) => model_slice = Some(s),
-                        None => write_fresh_field(parts(slot).1, cur.resume::<0, _>(stream_one)?),
+                        None => write_fresh_field(parts(slot).1, cur.resume::<0, String>()?),
                     }
                 }
                 "messages" => {
                     mark(&mut seen, F::Messages)?;
                     let (msgs, start) = (parts(slot).0, cur.0);
                     cur.sep(b'[')?;
-                    if cur.eat(b']').is_none() {
+                    if let Some(r) = cur.0.strip_prefix(']') {
+                        cur.0 = r;
+                    } else {
                         loop {
                             let item = cur.0;
                             if cur.try_plain_message(msgs).is_none() {
                                 if msgs.is_empty() {
-                                    write_fresh_field(msgs, cur.read_messages(start)?);
+                                    cur.0 = start;
+                                    let m = cur.resume::<127, ChatMessages>()?.0;
+                                    write_fresh_field(msgs, m);
                                     break;
                                 }
                                 cur.0 = item;
-                                msgs.push(cur.resume::<126, _>(stream_one::<OneMsg>)?.0?);
+                                msgs.push(cur.resume::<126, OneMsg>()?.0?);
                             }
                             if !cur.next_or_end(b']')? {
                                 break;
@@ -2446,7 +2434,10 @@ mod fast_json {
                         }
                     }
                 }
-                other => cur.read_opt(other, spill_cold(slot)?, &mut seen)?,
+                _ => {
+                    cur.2 = cur.is_large() && cur.0.starts_with(['[', '{']);
+                    cur.read_opt(key, (!cur.2).then(|| spill_cold(slot))??, &mut seen)?;
+                }
             }
             if !cur.next_or_end(b'}')? {
                 break;
@@ -2459,6 +2450,12 @@ mod fast_json {
             write_fresh_field(parts(slot).1, m.to_owned());
         }
         Some(matches!(slot.cold, Poll::Pending))
+    }
+
+    pub(super) fn parse<B>(t: &str, slot: &mut ChatPollSlot, tag: PD<B>) -> Option<bool> {
+        let mut cur = Cursor(t, t.len(), t.len() >= 256 && !t.starts_with("{\""), tag);
+        let r = (!cur.2).then(|| parse_inner(&mut cur, slot)).flatten();
+        r.or_else(|| cur.2.then(|| Cursor::<B>::serde_fallback(t, slot))?)
     }
 }
 

@@ -6318,6 +6318,20 @@ mod pool_tests {
         };
         let mid_d127 = mid_depth(127);
         let mid_d128 = mid_depth(128);
+        let dup_depth_128 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"ext":{{"a":{}{},"a":0}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let large_fallback = format!(
+            r#"{{"model":"gpt\u002d4","messages":[{{"role":"user","content":"hi"}}],"ext":"{}"}}"#,
+            "x".repeat(2400)
+        );
+        let multi_opt = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"},"stop":["\n","END"],"stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"medium","thinking":{"type":"enabled"},"metadata":{"k":"v"},"modalities":["text"],"logit_bias":{"1":0.5},"stop_token_ids":[1,2]}"#;
+        let esc_opt =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"\u0074op_p":0.5}"#;
+        let esc_unknown =
+            br#"{"model":"gpt\u002d4","messages":[{"role":"user","content":"hi"}],"\u0061":1}"#;
         let cases: &[&[u8]] = &[
             br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"developer","content":"Be brief."},{"role":"user","content":"Hello!"},{"role":"assistant","content":"Hi there!"}]}"#,
             "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"你好世界 🚀 café\"}]}".as_bytes(),
@@ -6326,7 +6340,10 @@ mod pool_tests {
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"none","stream":null}"#,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"required","stream":false}"#,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"f"}}}"#,
-            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"},"stop":["\n","END"],"stream_options":{"include_usage":true},"reasoning_effort":"medium","thinking":{"type":"enabled"},"metadata":{"k":"v"},"modalities":["text"],"logit_bias":{"1":0.5},"stop_token_ids":[1,2]}"#,
+            multi_opt,
+            esc_opt,
+            esc_unknown,
+            large_fallback.as_bytes(),
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":1024,"tool_choice":null}"#,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":"a","stop":"b"}"#,
             "{\n  \"model\": \"m\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"s\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}".as_bytes(),
@@ -6335,6 +6352,7 @@ mod pool_tests {
             br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"},{"role":"user","content":"thanks"}]}"#,
             depth_ok.as_bytes(),
             depth_err.as_bytes(),
+            dup_depth_128.as_bytes(),
             mid_d127.as_bytes(),
             mid_d128.as_bytes(),
             br#"{"model":"m","messages":[]}"#,
@@ -6359,16 +6377,34 @@ mod pool_tests {
             b"\x0c{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
         ];
 
+        let must_accept: &[&[u8]] = &[multi_opt, esc_opt, esc_unknown, large_fallback.as_bytes()];
+        let mut accepted_count = 0usize;
         for &raw in cases {
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
             let req = Request::builder()
                 .method("POST")
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(Bytes::copy_from_slice(raw)))
                 .unwrap_or_default();
             let fast = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            let fallback_calls = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
             let base = stock::<ChatCompletionRequest>(Bytes::copy_from_slice(raw));
+            if must_accept.contains(&raw) {
+                assert!(
+                    fast.is_ok() && base.is_ok(),
+                    "expected acceptance for {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
             match (fast, base) {
                 (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    accepted_count += 1;
+                    assert_eq!(
+                        fallback_calls,
+                        0,
+                        "accepted case fell back to stock for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
                     assert_eq!(
                         serde_json::to_value(&a).ok(),
                         serde_json::to_value(&b).ok(),
@@ -6404,5 +6440,6 @@ mod pool_tests {
                 ),
             }
         }
+        assert!(accepted_count >= 18);
     }
 }
