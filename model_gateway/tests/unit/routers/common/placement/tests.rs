@@ -7172,6 +7172,65 @@ async fn a_traced_single_of_the_engine_records_its_pick_under_its_profiles_label
     }
 }
 
+#[tokio::test]
+async fn a_traced_single_pick_observes_worker_state_before_selection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let url = "http://before-selection:8000";
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    preset_on(&policies, "round_robin");
+    let pool = RoutingPool::HttpRegular;
+
+    for counted in [true, false] {
+        let registry = http_registry(&[url]);
+        let worker = registry.get_by_url(url).expect("registered");
+        let mutated_during_pick = AtomicBool::new(false);
+        let mutates = |candidate: &dyn Worker| {
+            if !mutated_during_pick.swap(true, Ordering::Relaxed) {
+                candidate.increment_load();
+            }
+            true
+        };
+        let inputs = PlacementInputs {
+            candidate_filter: Some(&mutates),
+            ..Default::default()
+        };
+        let rows = cache_trace::scope(true, async {
+            let picked = if counted {
+                select_single(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    pool,
+                    None,
+                    inputs,
+                    Stated::nothing,
+                )
+            } else {
+                OwnPlacer(policies.engine())
+                    .select_single_uncounted(
+                        &registry,
+                        &policies,
+                        MODEL,
+                        pool,
+                        inputs,
+                        Stated::nothing,
+                        None,
+                    )
+                    .expect("engine places uncounted request")
+            };
+            assert!(picked.is_ok(), "worker passes candidate filter");
+            cache_trace::captured_selections()
+        })
+        .await;
+        assert!(mutated_during_pick.load(Ordering::Relaxed));
+        assert_eq!(worker.load(), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["load_observation_phase"], "before_selection");
+        assert_eq!(rows[0]["candidates"][0]["load"], 0);
+    }
+}
+
 fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
     let mut renamed = stock.clone();
     for (side, name) in [("prefill", "first"), ("decode", "second")] {

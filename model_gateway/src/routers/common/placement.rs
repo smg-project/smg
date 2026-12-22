@@ -648,6 +648,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
+            let seen = cache_trace::observe(snapshot.pool(pool));
             let place = move || {
                 consenting(engine, move || match held {
                     Some(_) => engine.place_by(request, held).0,
@@ -662,7 +663,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             placed_of::<COUNTED>(
                 policies,
                 model_id,
-                cache_trace::observe(snapshot.pool(pool)),
+                seen,
                 answer,
                 |miss| {
                     let empty = drawn_list(snapshot, pool, wire).is_empty();

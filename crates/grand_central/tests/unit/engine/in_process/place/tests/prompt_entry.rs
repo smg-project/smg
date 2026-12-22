@@ -1331,29 +1331,41 @@ fn with_selection_reports_miss_hit_and_none_for_non_affinity_alternate_or_shed()
     let _ = p2.expect("power_of_two placement");
     assert_eq!(p2_selection, None);
 
-    // An unwind inside a scope restores thread state and a nested scope stays isolated.
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        let _ = InProcess::with_selection(|| -> Result<Placement<'_>, Unplaced> {
-            let entry = Entry::of(&tokens);
-            let req = stating(&members, &entry, None);
-            let _ = engine.place(&req).expect("placed before panic");
-            panic!("simulated rule unwind");
-        });
-    }));
-    assert!(panicked.is_err());
-    let (_, after_panic_p2) = InProcess::with_selection(|| p2_engine.place(&p2_req));
-    assert_eq!(after_panic_p2, None);
-    let (outer, outer_selection) = InProcess::with_selection(|| {
-        let inner_entry = Entry::of(&tokens);
+    // Nested scopes leave an already-classified outer pick its own class on both return and unwind.
+    let miss_return_tokens: Vec<u32> = (1_000..1_256).collect();
+    let outer_return_entry = Entry::of(&tokens);
+    let outer_return_req = stating(&members, &outer_return_entry, None);
+    let (outer_return, outer_return_selection) = InProcess::with_selection(|| {
+        let outer = engine.place(&outer_return_req);
+        let inner_entry = Entry::of(&miss_return_tokens);
         let inner_req = stating(&members, &inner_entry, None);
         let (inner, inner_selection) = InProcess::with_selection(|| engine.place(&inner_req));
         assert!(inner.is_ok());
         assert_eq!(
             inner_selection,
-            Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+            Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
         );
-        p2_engine.place(&p2_req)
+        outer
     });
-    assert!(outer.is_ok());
-    assert_eq!(outer_selection, None);
+    assert!(outer_return.is_ok());
+    assert_eq!(outer_return_selection, Some(HIT));
+
+    let miss_panic_tokens: Vec<u32> = (2_000..2_256).collect();
+    let outer_panic_entry = Entry::of(&tokens);
+    let outer_panic_req = stating(&members, &outer_panic_entry, None);
+    let (outer_panic, outer_panic_selection) = InProcess::with_selection(|| {
+        let outer = engine.place(&outer_panic_req);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = InProcess::with_selection(|| -> Result<Placement<'_>, Unplaced> {
+                let inner_entry = Entry::of(&miss_panic_tokens);
+                let inner_req = stating(&members, &inner_entry, None);
+                let _ = engine.place(&inner_req).expect("placed before panic");
+                panic!("simulated rule unwind");
+            });
+        }));
+        assert!(panicked.is_err());
+        outer
+    });
+    assert!(outer_panic.is_ok());
+    assert_eq!(outer_panic_selection, Some(HIT));
 }

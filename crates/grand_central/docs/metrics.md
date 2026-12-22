@@ -501,7 +501,7 @@ Under the engine single named-holder cache-aware picks emit `smg_cache_aware_pol
 
 - All three series carry `selection="engine"`, keeping cardinality bounded across presets and custom profile names.
 
-- In process the gateway records branch, outcome, and streamed time to first token from the placement's class (`PlaceRequest::selection`).
+- In process the gateway records branch, outcome, and streamed time to first token from the placement's class (`InProcess::with_selection`).
 
 - Under a remote controller the controller exports `smg_cache_aware_policy_branch_total` and `smg_selection_decisions_total` on its `/metrics`.
   The gateway records only the requests it places itself.
