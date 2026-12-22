@@ -13,7 +13,7 @@ use arc_swap::Guard;
 use parking_lot::Mutex;
 
 #[cfg(feature = "in-process")]
-use crate::engine::view::WorkerId;
+use crate::engine::{framework::admission::Since, view::WorkerId};
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
@@ -501,12 +501,16 @@ impl DispatchCredit {
         &self,
         (id, first, ranks): (WorkerId, u16, u16),
         at: Option<u64>,
+        watch: Option<&Weak<Since>>,
     ) -> Option<(f64, f64, bool)> {
         let max = at.map_or(u64::MAX, |at| at.saturating_sub(self.report_delay_micros));
         let tally = self.credits().tally.load();
         let (mut reqs, mut toks, mut saw) = (0.0, 0.0, false);
         for rank in first..first.saturating_add(ranks) {
             if let Some(row) = tally.get(&(id, rank)) {
+                if let Some(s) = watch {
+                    row.watch(s);
+                }
                 let (r, t) = row.flying_live(max)?;
                 (reqs, toks, saw) = (reqs + f64::from(r), toks + t as f64, true);
             }

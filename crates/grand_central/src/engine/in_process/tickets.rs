@@ -92,6 +92,9 @@ pub(crate) trait Room {
     }
     fn end_unbook_hold(&self) {}
     fn mark_unobservable_stale(&self) {}
+    fn reconcile_unobservable(&self) -> bool {
+        false
+    }
     fn unbooking_closed(&self) -> bool {
         false
     }
@@ -158,6 +161,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn mark_unobservable_stale(&self) {
         (**self).mark_unobservable_stale();
+    }
+
+    fn reconcile_unobservable(&self) -> bool {
+        (**self).reconcile_unobservable()
     }
 
     fn unbooking_closed(&self) -> bool {
@@ -2033,6 +2040,14 @@ impl File {
                 });
                 let ages = room.entries().ages();
                 Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
+                if !refresh
+                    && order.first().is_some_and(|&(Reverse(band), _)| {
+                        room.entries().sizes(band) && !room.measure(band).full()
+                    })
+                    && room.reconcile_unobservable()
+                {
+                    Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
+                }
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }

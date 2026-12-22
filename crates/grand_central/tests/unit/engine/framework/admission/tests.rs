@@ -1168,6 +1168,17 @@ pub(crate) fn clear_set_step() {
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_DIRTY_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_dirty_step() {
+    if let Some(step) = AT_THE_DIRTY_STEP.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+pub(super) fn at_the_dirty_step(step: impl FnOnce() + 'static) {
+    AT_THE_DIRTY_STEP.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn run_the_rejudge_step() {

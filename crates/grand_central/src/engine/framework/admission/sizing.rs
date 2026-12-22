@@ -18,8 +18,8 @@ const PAGE_SLOTS: usize = 4096;
 const INF: f64 = f64::INFINITY;
 type Query = (usize, usize, Part, bool);
 type Pair = (f64, f64);
-type Leaf = ((Pair, f64), f64, f64);
-type Snap = (u64, [Leaf; RULES]);
+type Leaf = (Pair, f64, f64);
+type Snap = (u64, bool, [Leaf; RULES]);
 type Read<'a> = (&'a WorkerLoad, u32, &'a Weak<Since>, bool);
 type Guard<'a> = MutexGuard<'a, Inner>;
 type Slot = (u32, u32, Weak<Since>, Option<Snap>);
@@ -222,7 +222,6 @@ pub(super) fn publish_share(lim: &LoadLimits, among: u64) {
                 if let Some(snap) = &m.seq[i].3 {
                     s.put(lim, &mut m.trees, w, i, snap);
                 }
-                m.seq[i].0 = m.seq[i].0.wrapping_add(1);
             }
         }
     }
@@ -297,26 +296,32 @@ impl Sizing {
             }
         }
     }
-    fn read(&self, l: &LoadLimits, (w, t, sw, u): Read<'_>) -> [Leaf; RULES] {
-        let (mut vals, (id, first, ranks)) = ([(((0.0, 0.0), 0.0), 0.0, 0.0); RULES], w.worker);
+    pub(super) fn refresh_open_unobservable(&self, lim: &LoadLimits) -> bool {
+        let mut g = self.inner.lock();
+        let slots: Vec<usize> = (0..g.members.len())
+            .filter(|&i| {
+                g.members[i].as_ref().is_some_and(|(_, u)| *u)
+                    && g.seq[i].3.as_ref().is_some_and(|s| s.1)
+            })
+            .collect();
+        let mut changed = false;
+        for s in slots {
+            let before = g.seq[s].3;
+            let _ = self.refresh(lim, &mut g, s);
+            changed |= g.seq[s].3 != before;
+        }
+        changed
+    }
+    fn read(&self, l: &LoadLimits, (w, t, sw, u): Read<'_>) -> ([Leaf; RULES], bool) {
+        let (mut vals, mut guards) = ([((0.0, 0.0), 0.0, 0.0); RULES], false);
         for (i, &at) in self.rule_at.iter().enumerate() {
             let ((r, st), (h, c)) = ((&l.rules[at], &w.stated[at]), w.stated[at].read());
-            vals[i].1 = c;
+            vals[i].2 = c;
             if !r.reads_sends() {
                 continue;
             }
-            if l.takes_ends && (h.1 != 0.0 || w.sent.read() != (0, 0, 0)) {
-                let cs = [&r.sent, &r.left, &r.untold];
-                for cc in cs.into_iter().flatten().filter(|c| c.takes_ends()) {
-                    let tally = cc.credits().tally.load();
-                    for row in
-                        (first..first.saturating_add(ranks)).filter_map(|k| tally.get(&(id, k)))
-                    {
-                        row.watch(sw);
-                    }
-                }
-            }
-            let (held, [r0, t0, l0]) = match r.live_units(w, t, h.1) {
+            let watch = l.takes_ends.then_some(sw);
+            let (held, [r0, t0, l0]) = match r.live_units(w, t, h.1, watch) {
                 Some(v) => ((st.reported(), 0.0), v),
                 None => {
                     let (a, b, d) = w.on.read();
@@ -326,17 +331,15 @@ impl Sizing {
             let (wi, mut inf) = (r.terms.in_flight, 0.0);
             if wi != 0.0 {
                 inf = live_count(w.in_flight());
+                if u && inf > w.unsent_in_flight.load(SeqCst).max(0) as f64 {
+                    guards = true;
+                }
             }
-            let add = r.weighed_units([r0, t0, l0, inf]);
-            let mut fit = add;
-            if u && wi > 0.0 && add.is_finite() {
-                fit -= (inf - w.unsent_in_flight.load(SeqCst).max(0) as f64).max(0.0) * wi;
-            }
-            vals[i] = ((held, add), c, fit);
+            vals[i] = (held, r.weighed_units([r0, t0, l0, inf]), c);
         }
-        vals
+        (vals, guards)
     }
-    fn put(&self, l: &LoadLimits, ts: &mut [SegTree], w: &WorkerLoad, s: usize, (ov, v): &Snap) {
+    fn put(&self, l: &LoadLimits, ts: &mut [SegTree], w: &WorkerLoad, s: usize, (ov, _, v): &Snap) {
         let n = self.rule_at.len();
         for lv in 0..l.hold.entries.levels() {
             let ok = has_room(ov & l.queue_rules, lv);
@@ -373,7 +376,7 @@ impl Sizing {
                 continue;
             }
             let (gen, sw, unobs) = (m.seq[slot].0, m.seq[slot].2.clone(), *unobs);
-            let (vals, p) = if self.reads_if {
+            let ((vals, guards), p) = if self.reads_if {
                 let (l, was) = (Arc::clone(w), w.load_panicked.load(SeqCst));
                 m.busy.push((slot, gen));
                 let f = || {
@@ -399,7 +402,7 @@ impl Sizing {
             if !ok || w.over.load(SeqCst) != over {
                 continue;
             }
-            let snap = (over, vals);
+            let snap = (over, guards, vals);
             self.put(lim, &mut m.trees, w, slot, &snap);
             m.seq[slot] = (gen.wrapping_add(1), turn, sw, Some(snap));
             return cl;
@@ -520,7 +523,7 @@ impl Node {
         load: INF,
     };
     fn leaf(lim: &LoadLimits, w: &WorkerLoad, (at, lv, s): (usize, usize, usize), v: Leaf) -> Self {
-        let (rule, st, ((held, add), cap, fit)) = (&lim.rules[at], &w.stated[at], v);
+        let (rule, st, (held, add, cap)) = (&lim.rules[at], &w.stated[at], v);
         let (rr, cf, ci) = (rule.reads_request(), cap.is_finite(), cap.is_infinite());
         let (req, mut n) = (if rr { st.room(lv) } else { INF }, Self::EMPTY);
         (n.best, n.request_room, n.fit_req) = (s as u32, req, req);
@@ -533,13 +536,12 @@ impl Node {
             return n;
         }
         let (mk, x) = (rule.marks(&lim.hold.entries, lv, cap), held.0 + add);
-        let xf = held.0 + fit;
-        let (m, mf, bk) = (mk.0, mk.0.is_finite(), lim.is_back(mk, held, fit, 0.0));
+        let (m, mf, bk) = (mk.0, mk.0.is_finite(), lim.is_back(mk, held, add, 0.0));
         (n.mark, n.back_cap) = (if mf { m } else { 0.0 }, if bk { n.min_cap } else { INF });
-        n.fit_req = req.min(if rr { lim.room_of(m, held, fit) } else { INF });
+        n.fit_req = req.min(if rr { lim.room_of(m, held, add) } else { INF });
         if x.is_finite() && cf && mf {
             let rm = (m - x).min(if reaches(x, m, 0.0) { 0.0 } else { INF });
-            (n.room, n.most, n.max_fit, n.load) = (rm, rm.min(req), (m * SLACK).next_up() - xf, xf);
+            (n.room, n.most, n.max_fit, n.load) = (rm, rm.min(req), (m * SLACK).next_up() - x, x);
         }
         n
     }

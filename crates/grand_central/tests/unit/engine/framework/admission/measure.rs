@@ -2105,3 +2105,296 @@ fn sizing_unrelated_credit_release_causes_zero_worker_reads() {
         "credit release on worker 0 must refresh only worker 0 (got {own_reads} reads)"
     );
 }
+
+#[test]
+fn sizing_share_change_does_not_hide_busy_refresh() {
+    use std::sync::{mpsc, Barrier};
+
+    use crate::tracking::rank_credit::tests as rank_credit_tests;
+
+    let hold = Hold {
+        enforce: true,
+        share: Hold::FOLLOWS,
+        ..sizing(COUNT_ONLY)
+    };
+    let tally1 = Arc::new(DispatchCredit::new(SentSettings::default()));
+    tally1.count_ended();
+    let mut r0 = load_limit(
+        &[(CostTerm::SentTokens, 1.0), (CostTerm::InFlight, 10.0)],
+        100.0,
+        None,
+    );
+    r0.pool = 0;
+    let mut r1 = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally1));
+    r1.pool = 1;
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![r0, r1], hold, [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("admission on");
+    lim.waits(true);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    admitted.turn(|| 1, &clock, now);
+
+    let p0 = list(0, 1);
+    let p1 = list(10, 1);
+    let ids0 = [worker_id(&*p0[0])];
+    let ids1 = [worker_id(&*p1[0])];
+    let loads = LoadSnapshot::from_loads_for_test(
+        [&p0[0], &p1[0]]
+            .into_iter()
+            .map(|w| {
+                let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+                report.sampled_at = Some(now);
+                (w.url().to_owned(), report)
+            })
+            .collect(),
+    );
+    admitted.staffed(&lim, 0, (&p0, &ids0, None), Some(&loads), &clock, now);
+    admitted.staffed(&lim, 1, (&p1, &ids1, None), Some(&loads), &clock, now);
+    for _ in 0..8 {
+        p0[0].increment_load();
+    }
+    assert_eq!(lim.measure(0).room, 20.0);
+    assert!(!lim.fits(of(60), FIRST));
+
+    // Dirty pool 1 (sent.tokens with takes_ends) so `publish_share` drains pool 0 first and
+    // releases pool 0's lock, then pauses inside pool 1's drain before reacquiring both locks.
+    let lease = Lease {
+        issued_micros: clock.micros(now),
+        tokens: 10,
+        ..Lease::default()
+    };
+    let target1 = Target {
+        id: ids1[0],
+        ..Target::default()
+    };
+    tally1.dispatched(&lease, &target1, Side::Single, 0, || true);
+    admitted.sent(ids1[0], 0, of(10));
+
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let release_reader = Arc::new(Barrier::new(2));
+    let rel_hook = Arc::clone(&release_reader);
+    let p0_w = Arc::clone(&p0[0]);
+    let lim_reader = Arc::clone(&lim);
+    let reader_handle: Arc<parking_lot::Mutex<Option<thread::JoinHandle<bool>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let handle_slot = Arc::clone(&reader_handle);
+
+    rank_credit_tests::at_the_watch_step(move || {
+        for _ in 0..6 {
+            p0_w.decrement_load();
+        }
+        let rel_b = Arc::clone(&rel_hook);
+        let lim_b = Arc::clone(&lim_reader);
+        let h = thread::spawn(move || {
+            at_the_in_flight_read(move || {
+                let _ = parked_tx.send(());
+                rel_b.wait();
+            });
+            lim_b.fits(of(60), FIRST)
+        });
+        *handle_slot.lock() = Some(h);
+        parked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader parked inside pool 0 live read");
+    });
+
+    admitted.turn(|| 2, &clock, now);
+
+    // Pool 0's busy reader is still parked mid-read; a concurrent lookup must still see the
+    // newly freed 80 room rather than the replayed stale 20-room snapshot.
+    let concurrent_fit = lim.fits(of(60), FIRST);
+    release_reader.wait();
+    let reader_fit = reader_handle
+        .lock()
+        .take()
+        .expect("reader spawned")
+        .join()
+        .expect("reader joined");
+    assert!(reader_fit, "busy reader must see room 80");
+    assert!(
+        concurrent_fit,
+        "share publication must not hide an unfinished busy refresh and expose stale 20 room"
+    );
+}
+
+#[test]
+fn sizing_watch_registration_covers_rows_read_by_flying_live() {
+    use crate::{
+        engine::view::{Candidate, LoadRow, RequestFacts},
+        tracking::rank_credit::tests as rank_credit_tests,
+    };
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    tally.count_ended();
+    let tally_rule = Arc::clone(&tally);
+    let mut room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&tally_rule),
+            )]
+        },
+        0,
+    );
+    room.workers = [ranked("http://wide-watch:8000", None, Some(2))].into();
+    room.ids = vec![worker_id(&*room.workers[0])];
+    room.load_limits.waits(true);
+    restated(&room);
+
+    let send_at = Instant::now();
+    let sent_micros = room.clock.micros(send_at);
+    let lease10 = Lease {
+        issued_micros: sent_micros,
+        tokens: 10,
+        ..Lease::default()
+    };
+    let rank0 = Target {
+        id: room.ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    tally.dispatched(&lease10, &rank0, Side::Single, 0, || true);
+    room.admitted.sent(room.ids[0], 0, of(10));
+
+    // Simulate an older generation sharing `tally` inserting an 80-token rank 1 right after
+    // rank 0's watch registration.
+    let tally_hook = Arc::clone(&tally);
+    let wid = room.ids[0];
+    rank_credit_tests::at_the_watch_step(move || {
+        let lease80 = Lease {
+            issued_micros: sent_micros,
+            tokens: 80,
+            ..Lease::default()
+        };
+        let rank1 = Target {
+            id: wid,
+            dp_rank: 1,
+            ..Target::default()
+        };
+        tally_hook.dispatched(&lease80, &rank1, Side::Single, 0, || true);
+    });
+
+    let _ = room.load_limits.measure(0);
+
+    // Release rank 1's 80 tokens through a scorer reading a newer report.
+    let cand_rank1 = Candidate {
+        id: room.ids[0],
+        dp_rank: 1,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sent_micros + 1_000,
+        ..Candidate::default()
+    };
+    let _ = tally.pass(&RequestFacts::default()).counts(&cand_rank1);
+
+    assert!(
+        room.load_limits.fits(of(50), FIRST),
+        "releasing rank 1's 80 tokens must leave >= 50 room (not stale 10 from an unwatched row)"
+    );
+    assert_eq!(room.load_limits.measure(0).room, 90.0);
+
+    // Also verify when rank 1 already exists in the tally snapshot read by `flying_live`:
+    // watching it invalidates the cached 10-room bound when rank 1 releases.
+    let lease80 = Lease {
+        issued_micros: sent_micros + 2_000,
+        tokens: 80,
+        ..Lease::default()
+    };
+    let rank1 = Target {
+        id: room.ids[0],
+        dp_rank: 1,
+        ..Target::default()
+    };
+    tally.dispatched(&lease80, &rank1, Side::Single, 0, || true);
+    room.admitted.sent(room.ids[0], 1, of(80));
+    assert_eq!(room.load_limits.measure(0).room, 10.0);
+    assert!(!room.load_limits.fits(of(50), FIRST));
+
+    let cand_rank1_later = Candidate {
+        id: room.ids[0],
+        dp_rank: 1,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sent_micros + 3_000,
+        ..Candidate::default()
+    };
+    let _ = tally
+        .pass(&RequestFacts::default())
+        .counts(&cand_rank1_later);
+    assert!(
+        room.load_limits.fits(of(50), FIRST),
+        "releasing watched rank 1 must invalidate cached 10 room"
+    );
+    assert_eq!(room.load_limits.measure(0).room, 90.0);
+}
+
+#[test]
+fn notify_watchers_drops_last_since_outside_locks_during_reload() {
+    use std::sync::mpsc;
+
+    use crate::engine::view::{Candidate, LoadRow, RequestFacts};
+
+    let tally_shared = Arc::new(DispatchCredit::new(SentSettings::default()));
+    tally_shared.count_ended();
+    let tally_old = Arc::new(DispatchCredit::new(SentSettings::default()));
+    tally_old.count_ended();
+
+    let s_rule = Arc::clone(&tally_shared);
+    let o_rule = Arc::clone(&tally_old);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![
+                load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&s_rule)),
+                load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&o_rule)),
+            ]
+        },
+        1,
+    );
+    room.load_limits.waits(true);
+    restated(&room);
+
+    let send_at = Instant::now();
+    let sent_micros = room.clock.micros(send_at);
+    let wid = room.ids[0];
+    let lease = Lease {
+        issued_micros: sent_micros,
+        tokens: 40,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: wid,
+        ..Target::default()
+    };
+    tally_shared.dispatched(&lease, &target, Side::Single, 0, || true);
+    tally_old.dispatched(&lease, &target, Side::Single, 0, || true);
+    room.admitted.sent(wid, 0, of(40));
+    assert_eq!(room.load_limits.measure(0).room, 60.0);
+
+    // Drop the external reference to `tally_old` so `room`'s retired `LoadLimits` owns its last
+    // reference, matching a document reload that drops an unshared credit.
+    drop(tally_old);
+
+    let room_slot = Arc::new(parking_lot::Mutex::new(Some(room)));
+    let (done_tx, done_rx) = mpsc::channel();
+    let tally_t = Arc::clone(&tally_shared);
+    thread::spawn(move || {
+        let drop_slot = Arc::clone(&room_slot);
+        at_the_dirty_step(move || {
+            drop(drop_slot.lock().take());
+        });
+        let cand = Candidate {
+            id: wid,
+            load: Some(LoadRow::default()),
+            load_sampled_at_micros: sent_micros + 1_000,
+            ..Candidate::default()
+        };
+        let _ = tally_t.pass(&RequestFacts::default()).counts(&cand);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("notify_watchers must not deadlock when dropping last Arc<Since> during reload");
+}

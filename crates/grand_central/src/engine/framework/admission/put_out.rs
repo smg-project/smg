@@ -849,7 +849,7 @@ impl LoadLimits {
                 rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, on_if as f64])
             };
             if let Some(live) = counts_free
-                .then(|| rule.live_units(load, turn, whole.1))
+                .then(|| rule.live_units(load, turn, whole.1, None))
                 .flatten()
             {
                 let rep = stated.reported();

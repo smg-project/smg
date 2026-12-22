@@ -1127,3 +1127,228 @@ async fn sized_queue_unobservable_inline_wake_reads_bounded() {
     );
     drop((_hook2, guards));
 }
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_unobservable_live_guards_rejected_fit_causes_zero_reads() {
+    use std::sync::atomic::AtomicUsize;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let workers = 64_usize;
+    let raw = pool(workers);
+    let list: Arc<[Arc<dyn Worker>]> = raw
+        .iter()
+        .map(|w| smg_worker::test_support::without_runtime_state(Arc::clone(w)))
+        .collect();
+    let members = PublishedList::new(Arc::clone(&list));
+
+    // Part A: uniform external guard per worker (10/100 -> room 90); cost-95 rejected fit must
+    // prune at the root with 0 live worker reads on every call.
+    let engine = counting_hosted(&spec);
+    let seed = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+        .map(Placement::kept)
+        .expect("staffs 64 unobservable workers");
+    drop(seed);
+    let ext: Vec<_> = list
+        .iter()
+        .map(|w| Placed::from(Arc::clone(w)).guard(None))
+        .collect();
+    engine.sweep(tokio::time::Instant::now().into_std());
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 90.0);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        reads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    assert_eq!(room.measure(0).room, 90.0);
+    assert_eq!(
+        reads.swap(0, Ordering::SeqCst),
+        0,
+        "clean measure on 64 unobservable workers with external guards must read 0 loads"
+    );
+    let ask95 = Part {
+        tokens: 85,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(!room.fits(ask95, FIRST));
+    let first_ext_reads = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        first_ext_reads, 0,
+        "cost-95 rejected fit on 64 unobservable workers with 1 external guard each scanned {first_ext_reads} loads (expected 0)"
+    );
+    assert!(!room.fits(ask95, FIRST));
+    let second_ext_reads = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        second_ext_reads, 0,
+        "repeated cost-95 rejected fit scanned {second_ext_reads} loads (expected 0)"
+    );
+    drop((_hook, ext));
+
+    // Part B: uniform placed_guard per worker (50 tokens + 1 guard = 60/100 -> room 40);
+    // cost-45 rejected fit must prune at the root with 0 live worker reads.
+    let engine2 = counting_hosted(&spec);
+    let tokens50 = [7_u32; 50];
+    let mut guards = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let p = engine2
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&tokens50),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+            .expect("base 60/100 fits");
+        guards.push(placed_guard(p));
+    }
+    let room2 = engine2
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room2.measure(0).room, 40.0);
+
+    let reads2 = Arc::new(AtomicUsize::new(0));
+    let reads2_cb = Arc::clone(&reads2);
+    let _hook2 = on_worker_load(move |_| {
+        reads2_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(!room2.fits(
+        Part {
+            tokens: 35,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST
+    ));
+    let guard_reads = reads2.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        guard_reads, 0,
+        "cost-45 rejected fit on 64 unobservable workers with placed guards scanned {guard_reads} loads (expected 0)"
+    );
+    drop((_hook2, guards));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_unobservable_inline_wake_wakes_first_fit_follower_with_unsent_pick() {
+    let raw = pool(2);
+    let unobs = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&raw[0]), Arc::clone(&unobs)]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let tokens70 = [7_u32; 70];
+    let tokens10 = [7_u32; 10];
+    let tokens75 = [7_u32; 75];
+    let tokens50 = [7_u32; 50];
+
+    // Fill worker 1 with 10 external guards while staffing worker 0 to 100/100, then replace 2
+    // external guards on worker 1 with an unsent cost-20 pick so both workers sit at 100/100.
+    let mut ext: Vec<_> = (0..10)
+        .map(|_| Placed::from(Arc::clone(&unobs)).guard(None))
+        .collect();
+    let p0a = place(&tokens70, None).expect("worker 0 at 80/100");
+    let p0b = place(&tokens10, None).expect("worker 0 at 100/100");
+    ext.truncate(8);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    let p1 = place(&tokens10, None).expect("unsent cost-20 pick fills worker 1 to 100/100");
+    assert_eq!(p1.worker.url(), unobs.url());
+
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+
+    let Err(Unplaced::Held(t1)) = place(&tokens75, None) else {
+        panic!("t1 (cost 85) must queue while both workers are full");
+    };
+    let Err(Unplaced::Held(t2)) = place(&tokens50, None) else {
+        panic!("t2 (cost 60) must queue behind t1");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn2 = pin!(engine.turn(t2));
+    let (woke1, waker1) = recording_waker();
+    let (woke2, waker2) = recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+    // Drop 2 external guards on worker 1 and sweep so worker 1 sits at 80/100 (unsent cost-20
+    // pick + 6 external guards, room 20).
+    ext.truncate(6);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    assert_eq!(room.measure(0).room, 20.0);
+
+    // Drop the remaining 6 external guards on worker 1 (room rises from 20 to 80), then drop
+    // p0b on worker 0 (room rises from 0 to 20) to trigger an inline wake.
+    ext.clear();
+    drop(p0b);
+    assert!(
+        !woke1.0.load(Ordering::SeqCst) && turn1.as_mut().poll(&mut cx1).is_pending(),
+        "t1 (cost 85) still exceeds 80 room"
+    );
+    assert!(
+        woke2.0.load(Ordering::SeqCst) && turn2.as_mut().poll(&mut cx2) == Poll::Ready(Turn::Now),
+        "inline wake must wake cost-60 first-fit follower on unobservable worker 1's 80 room"
+    );
+    drop((
+        place(&tokens50, Some(t2)).expect("t2 places on worker 1"),
+        p0a,
+        p1,
+    ));
+}

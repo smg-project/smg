@@ -416,7 +416,13 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
-    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+    fn live_units(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+        watch: Option<&Weak<Since>>,
+    ) -> Option<[f64; 3]> {
         if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
             return None;
         }
@@ -427,7 +433,9 @@ impl LoadLimitRule {
         let at = self.loads.then(|| load.report_at.load(SeqCst));
         let read = |c: &Option<Arc<DispatchCredit>>| match c {
             None => Some((0.0, 0.0, false)),
-            Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
+            Some(c) => c
+                .takes_ends()
+                .then(|| c.flying_live(load.worker, at, watch))?,
         };
         let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
         if (!(s.2 || l.2 || u.2) && sent != (0, 0, 0)) || load.restating.load(SeqCst) != turn {
@@ -459,7 +467,7 @@ impl LoadLimitRule {
         stated: &Stated,
         deferred: Option<&mut worker::DeferredPanics>,
     ) -> ((f64, f64), f64) {
-        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+        let Some([r, t, l]) = self.live_units(load, turn, held.1, None) else {
             let added = match deferred {
                 Some(deferred) => self.added_live(load, ReadMode::AdmitDeferred(deferred)),
                 None => self.added_on(load),

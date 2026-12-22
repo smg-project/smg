@@ -11,6 +11,20 @@ thread_local! {
     static BETWEEN_OLDEST: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_INSERT_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static BEFORE_LOCK_LANES: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    #[cfg(feature = "in-process")]
+    static AT_THE_WATCH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+#[cfg(feature = "in-process")]
+pub(super) fn run_the_watch_step() {
+    if let Some(hook) = AT_THE_WATCH.with(Cell::take) {
+        hook();
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn at_the_watch_step(hook: impl FnOnce() + 'static) {
+    AT_THE_WATCH.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
 pub(super) fn pause_between_oldest_updates() {
@@ -83,7 +97,7 @@ impl RankCredit {
     }
 
     pub(crate) fn lanes_held_for_test(&self) -> bool {
-        self.lanes.iter().all(|lane| lane.dispatches.is_locked())
+        (0..DISPATCH_LANES).all(|i| self.lane(i).is_locked())
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
     sync::{
         atomic::{
             AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, SeqCst},
         },
         Arc, OnceLock, Weak,
     },
@@ -481,6 +481,16 @@ impl LoadLimits {
             return true;
         };
         sizing.any_member(self, (pool, asked.0, asked.1, rejudge))
+    }
+
+    pub(crate) fn reconcile_unobservable(&self) -> bool {
+        self.unobservable_in_flight.load(Acquire) != 0
+            && self.pools.iter().fold(false, |changed, p| {
+                changed
+                    | p.sizing
+                        .as_deref()
+                        .is_some_and(|s| s.refresh_open_unobservable(self))
+            })
     }
 }
 
