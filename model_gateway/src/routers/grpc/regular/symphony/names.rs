@@ -258,8 +258,8 @@ impl PromptThought {
         !self.closed && !self.answer_opened && (self.open || (!self.alone && switch()))
     }
 
-    /// Whether the request's thinking switch alone opened the thought, given `reasoning_open`,
-    /// [`Self::or_switch`]'s answer: the prompt opened none, so the model writes the opener.
+    /// Whether the thought is open (`reasoning_open`, [`Self::or_switch`]'s answer) though the
+    /// prompt wrote no opener, so the model writes it.
     pub fn opened_by_the_switch(self, reasoning_open: bool) -> bool {
         reasoning_open && !self.open
     }

@@ -76,9 +76,7 @@ pub(crate) fn prepare(
     // answer, with the switch only where the replay does not decide alone; the
     // switch itself where no table replays the prompt.
     let reasoning = prompt_thought.map_or(switch, |thought| thought.or_switch(|| switch));
-    // The switch alone opened the thought where the prompt opened none: the
-    // model writes the opener, and a tag that leads with the thought from the
-    // first token writes it too, as the table reads it.
+    // The prompt wrote no opener, so the model writes it and so must a first-token tag.
     let model_opens_thought =
         prompt_thought.is_some_and(|thought| thought.opened_by_the_switch(reasoning));
     let from_the_table = reading.as_ref().map_err(Clone::clone).and_then(|read| {
@@ -291,8 +289,7 @@ pub(crate) fn reasoning_decision(
     }
 }
 
-/// Preparation's replay of the rendered prompt, or the prompt replayed here
-/// where preparation kept none.
+/// Preparation's replay of the rendered prompt, else a replay made here.
 fn prompt_replay(ctx: &RequestContext, model: &str, processed_text: &str) -> PromptReplay {
     ctx.state.prompt_thought.unwrap_or_else(|| {
         symphony::reasoning_open(
@@ -358,8 +355,6 @@ pub(crate) fn decide(
                 reasoning_open,
                 thought_closed,
             } = auto(ctx);
-            // The switch alone opened the thought where the prompt opened none,
-            // over the replay `reasoning_open` was decided on.
             let model_opens_thought = prompt_replay(ctx, model, processed_text)
                 .is_some_and(|thought| thought.opened_by_the_switch(reasoning_open));
             symphony::AutoTag {
@@ -1436,15 +1431,8 @@ mod tests {
         assert!(turned.is_empty(), "{}", turned.join("\n"));
     }
 
-    /// A model whose thinking switch is on by default and whose generation prompt writes no
-    /// opener for the thought (Qwen3's hybrid checkpoints, GLM-4.5's) writes the opener itself.
-    /// The reader starts where the prompt ends, outside the thought, and reads the thought from
-    /// its opener on. On a worker that starts the grammar at the first token, the tag that leads
-    /// a JSON answer, a forced call and the `auto` calls with the thought writes that opener, so
-    /// the thought it holds reads as reasoning. Before, the tag led with the thought's text
-    /// alone, which the reader took as the answer's text, its close a marker out of place. A
-    /// prompt that opened the thought itself starts the reader inside it, and the tag's thought
-    /// reads as reasoning there too.
+    /// Qwen3 hybrid and GLM-4.5 think by default but their prompt writes no opener, so the
+    /// reader starts outside the thought: a first-token tag must write the opener itself.
     #[test]
     fn the_thought_a_first_token_tag_leads_with_reads_as_reasoning_whoever_opens_it() {
         let tools = json!([{"type": "function", "function": {"name": "lookup",
@@ -1527,8 +1515,6 @@ mod tests {
                     )
                     .map_err(|response| response.status())
                     .expect("nothing refused");
-                    // The thought that leads the tag, as the tag writes it around the model's
-                    // text.
                     let tag: serde_json::Value = decided
                         .tool_constraints
                         .as_ref()

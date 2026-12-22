@@ -100,7 +100,6 @@ pub(super) fn tagged(
 /// ([`opens_with_free_text`]), comes marked ([`Prepared::OpensWithFreeText`]): text that owes
 /// nothing at its end does not hold the model to the call, so preparation gives the call's
 /// JSON schema in the tag's place where that schema can be built ([`Prepared::held_by`]).
-/// `model_opens_thought` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model, \
@@ -261,7 +260,6 @@ fn references_in(schema: &Value) -> Vec<Option<(&str, &Value)>> {
 /// ([`tagged`]). `vocabulary` is the one the worker's grammar compiler takes. With
 /// `answer_opened`, the prompt opened the answer itself and the tag is the schema and the
 /// answer's end alone, whatever `start` ([`Format::opened_answer_grammar`]).
-/// `model_opens_thought` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model, \
@@ -686,10 +684,7 @@ pub(crate) fn constraint(
 /// ([`Format::answer_opened`]): a JSON answer then owes the schema and the answer's end alone,
 /// from the first token on every worker, and a forced call's tag starts inside that answer
 /// ([`Format::opened_call_grammar`]), from the first token on every worker as well; a table with
-/// no tag from inside its answer keeps the tag of the turn. `model_opens_thought` says the
-/// thought is open by the request's thinking switch alone: the prompt left it for the model to
-/// open, and a tag that leads with the thought from the first token writes its opener
-/// ([`Format::grammar_opening_the_thought`]).
+/// no tag from inside its answer keeps the tag of the turn.
 #[expect(
     clippy::too_many_arguments,
     reason = "the ask, the tools and their kept set, where prompt and engines leave the model"
@@ -808,8 +803,7 @@ pub(crate) fn constraint_for(
 /// nothing, so nothing is refused: `Ok(None)` when no table reads the response ([`reading`]), the
 /// request takes no tag for its calls ([`Asks::auto_calls`]), the table has none for them, or
 /// the worker's grammar backend has no spelling of it ([`auto_tag`]). A thought and an answer
-/// alone are not constrained today. `model_opens_thought` and `thought_closed` as for
-/// [`constraint_for`].
+/// alone are not constrained today. `thought_closed` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model"
@@ -844,7 +838,6 @@ pub(crate) fn auto_constraint(
 /// when `one_call`, in the `vocabulary` the worker's grammar compiler takes; `None` when the
 /// table has no tag for them or the worker's grammar backend has no spelling of it
 /// ([`Unspelled`]): the request asked for no constraint, so none is refused.
-/// `model_opens_thought` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the tools, where the prompt and the engine leave the model, the \
@@ -998,7 +991,7 @@ pub(crate) struct AnswerTag {
     schema: Arc<Value>,
     /// The prompt leaves the model inside its thought.
     reasoning_open: bool,
-    /// The thought is open by the request's thinking switch alone, and the model opens it.
+    /// The thought is open but the prompt wrote no opener: the model writes it.
     model_opens_thought: bool,
     /// The prompt closed the thought in the model's place and its template writes nothing after
     /// the close: the thought is over where the prompt ends.
@@ -1099,7 +1092,7 @@ pub(crate) struct AutoTag {
     pub request: AutoRequest,
     /// The prompt leaves the model inside its thought.
     pub reasoning_open: bool,
-    /// The thought is open by the request's thinking switch alone, and the model opens it.
+    /// The thought is open but the prompt wrote no opener: the model writes it.
     pub model_opens_thought: bool,
     /// The prompt closed the thought itself and wrote the template's text after it, which the tag
     /// owes nothing of ([`Format::thought_closed`]).

@@ -2795,11 +2795,10 @@ fn forced_anew(
 /// The constraint of a forced call kept with its tools' prepared set
 /// (`utils::prepared_tools`) is, byte for byte, the one built anew, and a request that differs
 /// in one part of the key reads its own, never an earlier request's: one call or several, the
-/// open thought, the thought the model opens, the closed thought, where the model's workers
-/// start the grammar and the vocabulary they take (both move when the model's worker set moves
-/// between two requests of one tool set), and the table that reads the response (two models
-/// that declare the same tools and read by two tables). A tool list no template prepared keeps
-/// nothing.
+/// open thought, the thought the model opens, the closed thought, the workers' grammar start and
+/// vocabulary (both move when the model's worker set moves between two requests of one tool
+/// set), and the table that reads the response (two models that declare the same tools and read
+/// by two tables). A tool list no template prepared keeps nothing.
 #[test]
 fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_key() {
     use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};

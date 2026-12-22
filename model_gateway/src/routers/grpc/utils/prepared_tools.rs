@@ -71,7 +71,7 @@ pub(crate) struct ForcedCallKey {
     pub(crate) one_call: bool,
     /// The prompt leaves the model inside its thought.
     pub(crate) reasoning_open: bool,
-    /// The thought is open by the request's thinking switch alone, and the model opens it.
+    /// The thought is open but the prompt wrote no opener: the model writes it.
     pub(crate) model_opens_thought: bool,
     /// The prompt closed the thought itself.
     pub(crate) thought_closed: bool,

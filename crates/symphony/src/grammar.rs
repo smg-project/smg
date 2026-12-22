@@ -710,11 +710,9 @@ impl Format {
         self.calls_from(tools, options, None, false)
     }
 
-    /// [`Self::grammar_for`]'s tag where the prompt wrote no opener and the thinking switch alone
-    /// opened the thought, so the model writes the opener first. From the first token, the
-    /// thought that leads the tag starts with that opener, since the table reads the output from
-    /// the turn's own state. On every other start, and for a table whose thought does not open
-    /// from there, the tag is [`Self::grammar_for`]'s with [`Options::reasoning_open`].
+    /// [`Self::grammar_for`]'s tag where the thinking switch opened the thought but the prompt
+    /// wrote no opener: from the first token the tag writes the opener, since the reader starts
+    /// outside the thought. Elsewhere it is [`Self::grammar_for`]'s with the thought open.
     pub fn grammar_opening_the_thought(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
         let options = Options {
             reasoning_open: true,
@@ -741,7 +739,6 @@ impl Format {
 
     /// [`Self::grammar_for`]'s tag from where the prompt left the model: the turn's own state or
     /// its thought, or, with `opened`, inside the answer the prompt opened (the answer's state).
-    /// `model_opens` as for [`Self::grammar_opening_the_thought`].
     fn calls_from(
         &self,
         tools: &[Tool],
@@ -935,8 +932,7 @@ impl Format {
         self.answer_grammar_from(schema, reasoning_open, start, false)
     }
 
-    /// [`Self::answer_grammar_for`]'s tag with the thought open, as
-    /// [`Self::grammar_opening_the_thought`] is for a call.
+    /// [`Self::grammar_opening_the_thought`] for an answer's tag.
     pub fn answer_grammar_opening_the_thought(
         &self,
         schema: &Arc<Value>,
@@ -945,8 +941,6 @@ impl Format {
         self.answer_grammar_from(schema, true, start, true)
     }
 
-    /// [`Self::answer_grammar_for`]'s tag; `model_opens` as for
-    /// [`Self::grammar_opening_the_thought`].
     fn answer_grammar_from(
         &self,
         schema: &Arc<Value>,
@@ -1138,7 +1132,6 @@ impl Format {
     /// the tag writes wherever it writes the close or starts right after it, so it begins as the
     /// template does there. Empty where the table has no layout or the caller writes it itself (an
     /// answer's tag); owed on no start where the prompt closed the thought and wrote it.
-    /// `model_opens` as for [`Self::grammar_opening_the_thought`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the body, whether the request owes it, and where the prompt and the engine \
@@ -1240,8 +1233,7 @@ impl Format {
 
     /// For an engine that starts the grammar at the first token: the thought ends at one of its
     /// closes and `after` and `body` follow at once, so the engine neither forces `body` into the
-    /// thought nor lets free text run on after the close. With `model_opens`, the thought starts
-    /// with its opener where the turn's own state opens it ([`Self::grammar_opening_the_thought`]).
+    /// thought nor lets free text run on after the close; with `model_opens` it writes the opener.
     fn after_the_closed_thought(
         &self,
         body: Grammar,
