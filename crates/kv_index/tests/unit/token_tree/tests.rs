@@ -3685,7 +3685,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
     assert!(!tree.root_tenants.contains(t0.slot()));
 
     tree.insert_from(
-        (0, None, Vec::new()),
+        (0, None, LfuSeen::default()),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3719,7 +3719,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
     tree.drop_count_at_zero(&tenant("t0"));
     assert!(!tree.tenant_token_count.contains_key(&t0));
     tree.insert_from(
-        (0, None, Vec::new()),
+        (0, None, LfuSeen::default()),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3874,7 +3874,7 @@ fn remove_tenant_all_clears_root_row_restored_by_delayed_credit() {
 
     let t0 = intern_tenant("t0");
     tree.insert_from(
-        (0, None, Vec::new()),
+        (0, None, LfuSeen::default()),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -5210,6 +5210,49 @@ fn partial_hit_revalidates_parent_after_sampling_tenant_and_holders() {
 }
 
 #[test]
+fn full_mru_hit_stamps_split_prefix_before_eviction() {
+    let p = make_tokens(76_000, 1);
+    let q = make_tokens(76_100, 1);
+    let r = make_tokens(76_200, 1);
+    let mut pq = p.clone();
+    pq.extend_from_slice(&q);
+
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Mru));
+        tree.insert_tokens(&pq, "a");
+        tree.insert_tokens(&r, "a");
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_fired = Arc::clone(&fired);
+        let p_hook = p.clone();
+        let res = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.insert_tokens(&p_hook, "b");
+                    hook_tree.remove_tenant_all(&tenant("b"));
+                }
+            },
+            || {
+                if fused {
+                    tree.match_and_insert_with(&pq, |_| None)
+                } else {
+                    tree.match_prefix_with_counts(&pq)
+                }
+            },
+        );
+        assert!(fired.load(Ordering::Acquire) >= 3);
+        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
+        tree.evict_tenant(&tenant("a"), PAGE_SIZE);
+        assert_eq!(tree.tenant_token_size(&tenant("a")), PAGE_SIZE);
+        assert_eq!(tree.match_prefix_with_counts(&p).matched_token_count, 0);
+        assert_eq!(
+            tree.match_prefix_with_counts(&r).matched_token_count,
+            PAGE_SIZE
+        );
+    }
+}
+
+#[test]
 fn attach_and_credit_serializes_with_concurrent_purge() {
     struct MarkDone<'a>(&'a AtomicBool);
     impl Drop for MarkDone<'_> {
@@ -5258,9 +5301,9 @@ fn attach_and_credit_serializes_with_concurrent_purge() {
             let purger = scope.spawn(|| {
                 let _done = MarkDone(&purger_done);
                 let _ = entered_tx.send(());
-                let taken_q = tree.remove_tenant_tokens(&q_node, a_id.as_ref(), (0, false));
+                let taken_q = tree.remove_tenant_tokens(&q_node, a_id.as_ref(), Budget::Tenant(0));
                 tree.detach_empty_ancestors(&q_node);
-                let taken_p = tree.remove_tenant_tokens(&p_node, a_id.as_ref(), (0, false));
+                let taken_p = tree.remove_tenant_tokens(&p_node, a_id.as_ref(), Budget::Tenant(0));
                 tree.detach_empty_ancestors(&p_node);
                 taken_p + taken_q
             });
@@ -5998,7 +6041,10 @@ fn insert_and_replay_reattach_prefix_when_evicted_mid_walk() {
                 .matched_token_count,
             2 * PAGE_SIZE
         );
-        assert_eq!(tree.remove_tenant_tokens(&p_node, "rep-b", (0, false)), 0);
+        assert_eq!(
+            tree.remove_tenant_tokens(&p_node, "rep-b", Budget::Tenant(0)),
+            0
+        );
         assert!(p_node.tenant_last_access_time.contains_key("rep-b"));
     }
 
@@ -6313,7 +6359,8 @@ fn evict_tenant_retries_stale_candidates_and_forgets_hash() {
         with_after_collect_leaves_hook(
             move || {
                 if hook_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-                    let removed = hook_tree.remove_tenant_tokens(&p2_node, "ev-eq", (0, false));
+                    let removed =
+                        hook_tree.remove_tenant_tokens(&p2_node, "ev-eq", Budget::Tenant(0));
                     assert_eq!(removed, 2 * PAGE_SIZE);
                     hook_tree.detach_empty_ancestors(&p2_node);
                     hook_tree.insert_tokens(&r1_hook, "ev-eq");
@@ -6905,6 +6952,37 @@ fn lfu_restart_dedups_expired_split_ancestor_and_same_lineage_siblings() {
         assert_eq!(tree.tenant_token_size(&tenant("deep-b")), chain.len());
         assert_eq!(tree.tenant_token_size(&tenant("deep-c")), full.len());
     }
+
+    {
+        let depth = 256usize;
+        let full = make_tokens(225_000, depth + 1);
+        let chain = &full[..depth * PAGE_SIZE];
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        for pages in 1..=depth {
+            tree.insert_tokens(&chain[..pages * PAGE_SIZE], "deep-r-a");
+        }
+        let before = hit_counts(&path_nodes(&tree, chain));
+        let step = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_step = Arc::clone(&step);
+        with_before_insert_step_hook(
+            move || {
+                if hook_step.fetch_add(1, Ordering::AcqRel) == depth {
+                    hook_tree.evict_tenant(&tenant("deep-r-b"), 0);
+                }
+            },
+            || tree.insert_tokens(&full, "deep-r-b"),
+        );
+        assert!(step.load(Ordering::Acquire) > 2 * depth);
+        let after = hit_counts(&path_nodes(&tree, &full));
+        assert_eq!(after.len(), depth + 1);
+        for i in 0..depth {
+            assert_eq!(after[i], before[i] + 1);
+        }
+        assert_eq!(after[depth], 1);
+        assert_eq!(tree.tenant_token_size(&tenant("deep-r-b")), full.len());
+        assert_eq!(reachable_tokens(&tree, "deep-r-b"), full.len());
+    }
 }
 
 #[test]
@@ -6988,7 +7066,7 @@ fn evict_tenant_atomic_budget_and_empty_scan_retry() {
         assert!(p_node.tenant_last_access_time.contains_key(name));
         assert!(p_node.children.is_empty());
         assert_eq!(
-            tree.remove_tenant_tokens(&p_node, name, (PAGE_SIZE, true)),
+            tree.remove_tenant_tokens(&p_node, name, Budget::Tree(PAGE_SIZE)),
             0
         );
         assert_eq!(tree.tenant_token_size(&id), PAGE_SIZE);

@@ -933,6 +933,7 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
         (URL, http, false, HttpVersion::Http11),
         (URL, grpc, true, HttpVersion::Unknown),
         ("https://worker:8000", http, true, HttpVersion::Unknown),
+        ("HTTPS://worker:8000", http, true, HttpVersion::Unknown),
     ];
     for (url, mode, http2, answered) in cases {
         let worker = built(url, mode, http2);
