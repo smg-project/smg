@@ -61,6 +61,7 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// h2 charges every buffered DATA frame under 256 bytes against one per-connection budget; once it
 /// is gone the client sends GOAWAY ENHANCE_YOUR_CALM, failing every RPC on the connection.
+/// Also bounds `smg_worker::kv_events::FLOW_CONTROL_LAG` (with the default 16 KiB DATA frame).
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
@@ -69,6 +70,9 @@ pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
+
+// `open` leaves HTTP/2 max frame size at the 16 KiB protocol default.
+const _: () = assert!(STREAM_WINDOW as u64 + 16 * 1024 <= smg_worker::kv_events::FLOW_CONTROL_LAG);
 
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
