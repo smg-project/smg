@@ -231,7 +231,9 @@ impl Reading {
 
     fn decode_sampled_at(&self) -> Instant {
         match self.load.loads.as_slice() {
-            [rank] => rank.sampled_at.unwrap_or(self.sampled_at),
+            [rank] if rank.worker.is_none() && !rank.is_placeholder && !rank.verdict_excluded => {
+                rank.sampled_at.unwrap_or(self.sampled_at)
+            }
             _ => self.sampled_at,
         }
     }
@@ -1194,13 +1196,23 @@ impl LoadSnapshot {
                     } else {
                         at
                     };
+                    let has_explicit_timestamp = sample.load.sampled_at.is_some()
+                        || sample.load.loads.iter().any(|r| r.sampled_at.is_some());
                     let baseline =
-                        reconcile_local_at_sample(worker.as_ref(), &sample.load, baseline_at);
+                        reconcile_local_at_sample(worker.as_ref(), &sample.load, baseline_at)
+                            .or_else(|| {
+                                (!has_explicit_timestamp).then(|| LocalBaseline {
+                                    local_at_sample: u32::try_from(worker.load())
+                                        .unwrap_or(u32::MAX),
+                                    sampled_at: baseline_at,
+                                })
+                            });
                     sample.baseline_slot = baseline.and_then(|b| baselines.update(None, b));
-                    let decode_local = baseline
-                        .map(|b| b.local_at_sample as usize)
-                        .or_else(|| Some(worker.load()));
-                    sample.measure_decode(worker.as_ref(), &mut counts, decode_local);
+                    sample.measure_decode(
+                        worker.as_ref(),
+                        &mut counts,
+                        baseline.map(|b| b.local_at_sample as usize),
+                    );
                 } else {
                     sample.unmeasured_decode = true;
                     counts.unmeasured += 1;
@@ -1528,7 +1540,13 @@ impl<G: Generation> LoadState<G> {
                     worker.record_running_window(&report.load);
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(fresh, |old| {
-                        resolve_local_at_sample(old, &snapshot.baselines, &report, fresh)
+                        resolve_local_at_sample(
+                            worker.as_ref(),
+                            old,
+                            &snapshot.baselines,
+                            &report,
+                            fresh,
+                        )
                     });
                     report.baseline_slot = resolved
                         .and_then(|baseline| snapshot.baselines.update(prev_slot, baseline));
@@ -1917,6 +1935,7 @@ fn reconcile_local_at_sample(
 }
 
 fn resolve_local_at_sample(
+    worker: &dyn Worker,
     old: &Reading,
     baselines: &LocalBaselines,
     new: &Reading,
@@ -1937,7 +1956,11 @@ fn resolve_local_at_sample(
         return fresh;
     }
     let mut kept_older = false;
-    let same_report_at = new.sampled_at == old.sampled_at;
+    let same_baseline_at = if worker.worker_type() == &WorkerType::Decode {
+        new.decode_sampled_at() == old.decode_sampled_at()
+    } else {
+        new.sampled_at == old.sampled_at
+    };
     for nr in new_loads {
         match old_loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
             Some(or)
@@ -1945,7 +1968,7 @@ fn resolve_local_at_sample(
                     && nr.sampled_at == or.sampled_at
                     && row_is_busy(nr) == row_is_busy(or) =>
             {
-                if row_is_busy(nr) || same_report_at {
+                if row_is_busy(nr) || same_baseline_at {
                     kept_older = true;
                 }
             }
@@ -4576,39 +4599,83 @@ mod tests {
             "idle sibling push after timeline enable must replace initial None baseline"
         );
 
-        let (_reg3, state3, w3) = setup_timeline_worker("http://w-ph-flip:8080");
-        adjust_load(&w3, 2);
-        let tp0 = tick();
-        let _ = tick();
-        assert_eq!(
-            publish_scored_baseline(&state3, &w3, dp_report(Some(tp0), &[(0, 5, Some(tp0))])),
-            Some(LocalBaseline {
-                local_at_sample: 2,
-                sampled_at: tp0,
-            })
-        );
-        adjust_load(&w3, 5);
-        let tp1 = tick();
-        let became_placeholder = Arc::new(WorkerLoadResponse {
-            sampled_at: Some(tp1),
-            dp_rank_count: 1,
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 5,
-                is_placeholder: true,
-                sampled_at: Some(tp0),
+        for (url, role) in [
+            ("http://w-ph-flip-reg:8080", WorkerType::Regular),
+            ("http://w-ph-flip-dec:8080", WorkerType::Decode),
+        ] {
+            let (reg3, state3) = setup();
+            let w3: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(role)
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w3.set_status(WorkerStatus::Ready);
+            w3.enable_load_timeline();
+            reg3.register(Arc::clone(&w3)).unwrap();
+            adjust_load(&w3, 2);
+            let tp0 = tick();
+            let _ = tick();
+            assert_eq!(
+                publish_scored_baseline(&state3, &w3, dp_report(Some(tp0), &[(0, 5, Some(tp0))])),
+                Some(LocalBaseline {
+                    local_at_sample: 2,
+                    sampled_at: tp0,
+                }),
+                "{role:?}"
+            );
+            adjust_load(&w3, 5);
+            let tp1 = tick();
+            let became_placeholder = Arc::new(WorkerLoadResponse {
+                sampled_at: Some(tp1),
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    is_placeholder: true,
+                    sampled_at: Some(tp0),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        });
-        assert_eq!(
-            publish_scored_baseline(&state3, &w3, became_placeholder),
-            Some(LocalBaseline {
-                local_at_sample: 7,
-                sampled_at: tp1,
-            }),
-            "busy rank turning into a placeholder at the same instant must refresh baseline"
-        );
+            });
+            assert_eq!(
+                publish_scored_baseline(&state3, &w3, became_placeholder),
+                Some(LocalBaseline {
+                    local_at_sample: 7,
+                    sampled_at: tp1,
+                }),
+                "{role:?}: busy rank turning into a placeholder at the same instant must refresh baseline"
+            );
+            let genuine_idle = Arc::new(WorkerLoadResponse {
+                sampled_at: Some(tp1),
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    is_placeholder: false,
+                    sampled_at: Some(tp0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let expected_idle = if role == WorkerType::Decode {
+                LocalBaseline {
+                    local_at_sample: 2,
+                    sampled_at: tp0,
+                }
+            } else {
+                LocalBaseline {
+                    local_at_sample: 7,
+                    sampled_at: tp1,
+                }
+            };
+            assert_eq!(
+                publish_scored_baseline(&state3, &w3, genuine_idle),
+                Some(expected_idle),
+                "{role:?}: genuine idle single-rank report uses rank time only for decoders"
+            );
+        }
     }
 
     #[test]
@@ -4868,5 +4935,245 @@ mod tests {
             })
         );
         assert_eq!(feed_wrapped.load_at_window(tf, tf), Some(2));
+    }
+
+    #[test]
+    fn idle_single_rank_decoder_preserves_baseline_across_timeline_rollover_when_poll_time_advances(
+    ) {
+        let (registry, state) = setup();
+        let make_decode = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .model(ModelCard::new("rollover-idle"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w.enable_load_timeline();
+            registry.register(Arc::clone(&w)).unwrap();
+            w
+        };
+        let idle_decoder = make_decode("grpc://idle-rollover:50051");
+        let unclean_peer = make_decode("grpc://peer-rollover:50051");
+
+        let t0 = tick();
+        let _ = tick();
+        let t_env_1 = tick();
+        let idle_report = |env_at: Instant| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: false,
+                sampled_at: Some(env_at),
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: 0.0,
+                    active_token_usage: Some(0.0),
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            publish_scored_baseline(&state, &idle_decoder, idle_report(t_env_1)),
+            Some(LocalBaseline {
+                local_at_sample: 0,
+                sampled_at: t0,
+            })
+        );
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while idle_decoder.load_at_window(t0, t0).is_some() && Instant::now() < deadline {
+            idle_decoder.increment_load();
+            idle_decoder.decrement_load();
+        }
+        assert_eq!(idle_decoder.load_at_window(t0, t0), None);
+        adjust_load(&idle_decoder, 4);
+        adjust_load(&unclean_peer, 2);
+        let t_env_2 = tick();
+        let _ = tick();
+        let peer_report = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            sampled_at: Some(t_env_2),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                max_total_num_tokens: 1_000_000,
+                token_usage: 0.30,
+                active_token_usage: Some(0.30),
+                sampled_at: Some(t_env_2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.publish(vec![
+            (
+                Arc::clone(&idle_decoder),
+                LoadOutcome::report(idle_report(t_env_2)),
+            ),
+            (Arc::clone(&unclean_peer), LoadOutcome::report(peer_report)),
+        ]);
+        let snap = state.snapshot();
+        let slot = snap
+            .scored_with_baseline_for(idle_decoder.as_ref())
+            .and_then(|s| s.baseline_slot);
+        assert_eq!(
+            slot.and_then(|s| snap.local_baseline(s)),
+            Some(LocalBaseline {
+                local_at_sample: 0,
+                sampled_at: t0,
+            }),
+            "idle single-rank decoder must keep saved baseline across timeline rollover when only poll time advances"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean("rollover-idle"),
+            150_000,
+            "retained idle baseline must not substitute current load and dilute unclean peer fallback mean"
+        );
+    }
+
+    #[test]
+    fn from_loads_with_sources_preserves_none_for_unretained_timestamped_samples() {
+        let make_decode = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .model(ModelCard::new("fixture-stale"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let report_at = |running: i32, active: f64, at: Instant| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            sampled_at: Some(at),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: running,
+                max_total_num_tokens: 1_000_000,
+                token_usage: active,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let clean_peer = make_decode("grpc://fixture-clean:50051");
+        let stale_transfer = make_decode("grpc://fixture-stale:50051");
+        let disabled_stamped = make_decode("grpc://fixture-disabled:50051");
+        adjust_load(&clean_peer, 4);
+        adjust_load(&stale_transfer, 1);
+        adjust_load(&disabled_stamped, 1);
+        let predated = Instant::now() - std::time::Duration::from_secs(60);
+        clean_peer.enable_load_timeline();
+        stale_transfer.enable_load_timeline();
+        let fresh = tick();
+
+        let workers = [
+            Arc::clone(&clean_peer),
+            Arc::clone(&stale_transfer),
+            Arc::clone(&disabled_stamped),
+        ];
+        let snap = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (clean_peer.url().to_owned(), report_at(4, 0.60, fresh)),
+                (
+                    stale_transfer.url().to_owned(),
+                    report_at(1, 0.60, predated),
+                ),
+                (disabled_stamped.url().to_owned(), report_at(1, 0.60, fresh)),
+            ],
+            |url| workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean("fixture-stale"),
+            150_000,
+            "unretained timestamped samples must not enter the clean decode mean"
+        );
+        assert_eq!(
+            snap.report_for_worker(&clean_peer).map(|(_, _, l)| l),
+            Some(Some(4))
+        );
+        assert_eq!(
+            snap.report_for_worker(&stale_transfer).map(|(_, _, l)| l),
+            Some(None)
+        );
+        assert!(snap
+            .scored_with_baseline_for(stale_transfer.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .is_none());
+        assert_eq!(
+            snap.report_for_worker(&disabled_stamped).map(|(_, _, l)| l),
+            Some(None)
+        );
+        assert!(snap
+            .scored_with_baseline_for(disabled_stamped.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .is_none());
+    }
+
+    #[test]
+    fn from_loads_with_sources_exposes_fallback_baseline_for_unstamped_timeline_off_fixtures() {
+        let make_decode = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .model(ModelCard::new("fixture-unstamped"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let unstamped = |running: i32, active: f64| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: running,
+                max_total_num_tokens: 1_000_000,
+                token_usage: active,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let clean_worker = make_decode("grpc://fixture-synth-clean:50051");
+        let unclean_peer = make_decode("grpc://fixture-synth-unclean:50051");
+        adjust_load(&clean_worker, 3);
+        adjust_load(&unclean_peer, 5);
+        let workers = [Arc::clone(&clean_worker), Arc::clone(&unclean_peer)];
+        let snap = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (clean_worker.url().to_owned(), unstamped(4, 0.60)),
+                (unclean_peer.url().to_owned(), unstamped(0, 0.0)),
+            ],
+            |url| workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        assert_eq!(
+            snap.report_for_worker(&clean_worker).map(|(_, _, l)| l),
+            Some(Some(3)),
+            "unstamped timeline-off fixture must expose its fallback baseline in report_for_worker"
+        );
+        let slot = snap
+            .scored_with_baseline_for(clean_worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("unstamped timeline-off fixture must allocate a baseline slot");
+        assert_eq!(
+            snap.local_baseline(slot).map(|b| b.local_at_sample),
+            Some(3)
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean("fixture-unstamped"),
+            150_000,
+            "decode slot and baseline column must agree on the synthetic fallback baseline"
+        );
     }
 }
