@@ -38,8 +38,8 @@ use crate::{
         proto,
         protocol::{PRINCIPAL_ENTRY, WATCH_LEAD_LOST},
         worker_follower::{
-            part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings, FIRST_RETRY,
-            MAX_RETRY, QUICK_FOR, QUICK_RETRY,
+            part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings,
+            FAILED_COOLDOWN, FIRST_RETRY, MAX_RETRY, QUICK_FOR, QUICK_RETRY,
         },
     },
     store::MemoryStore,
@@ -50,12 +50,19 @@ const LONG: Duration = Duration::from_secs(600);
 const LET_GO: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
-struct Said(Arc<AtomicU64>);
+struct Said {
+    delay: Arc<AtomicU64>,
+    skipped: Arc<Mutex<Vec<String>>>,
+}
 
 impl Said {
     fn take(&self) -> Option<Duration> {
-        let nanos = self.0.swap(0, Relaxed).checked_sub(1)?;
+        let nanos = self.delay.swap(0, Relaxed).checked_sub(1)?;
         Some(Duration::from_nanos(nanos))
+    }
+
+    fn skipped(&self) -> Vec<String> {
+        self.skipped.lock().clone()
     }
 }
 
@@ -69,17 +76,29 @@ impl tracing::Subscriber for Said {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        struct Delay<'a>(&'a AtomicU64);
+        struct Fields<'a> {
+            delay: &'a AtomicU64,
+            skipped: &'a Mutex<Vec<String>>,
+        }
 
-        impl tracing::field::Visit for Delay<'_> {
+        impl tracing::field::Visit for Fields<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "skipped" {
+                    self.skipped.lock().push(value.to_owned());
+                }
+            }
+
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
                 if field.name() == "delay" {
-                    self.0.store(spoken(&format!("{value:?}")) + 1, Relaxed);
+                    self.delay.store(spoken(&format!("{value:?}")) + 1, Relaxed);
                 }
             }
         }
 
-        event.record(&mut Delay(&self.0));
+        event.record(&mut Fields {
+            delay: &self.delay,
+            skipped: &self.skipped,
+        });
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -187,6 +206,10 @@ impl Hearing {
             reader: None,
             cells: Cells::default(),
         }
+    }
+
+    fn skipped(&self) -> Vec<String> {
+        self.said.skipped()
     }
 }
 
@@ -817,11 +840,117 @@ async fn a_stale_redirect_to_a_recently_failed_leader_is_skipped_until_standby_l
         expected,
         "retries stay on standby without burning dials on the failed leader"
     );
+    assert_eq!(
+        leader.dial().await.duration_since(lost),
+        FIRST_RETRY,
+        "at most one redirect probe dial to the dead leader starts the cooldown"
+    );
     assert!(
         leader.dials.try_recv().is_err(),
         "failed leader is not redialed while in cooldown"
     );
+    assert!(
+        hearing
+            .skipped()
+            .iter()
+            .any(|addr| addr == &leader_addr.to_string()),
+        "cooldown-filtered redirect logs skipped target: {:?}",
+        hearing.skipped()
+    );
     let _standby_session = standby.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_leader_reconnects_through_redirect_after_a_session_drop() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|_| Dial::Welcomes).await;
+    let leader_addr = leader.address;
+    let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
+    let addresses = format!("{},{}", leader.address, standby.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = leader.session().await;
+    leader.watch().await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
+    let lost = Instant::now();
+    session.send(Ok(ending("14"))).unwrap();
+
+    let resumed = leader.watch().await;
+    assert_eq!(
+        resumed.duration_since(lost),
+        FIRST_RETRY,
+        "healthy leader reconnects via standby redirect instead of waiting out cooldown"
+    );
+    let _next = leader.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_ending_before_watch_progress_keeps_unrelated_failed_peers_in_cooldown() {
+    let hearing = Hearing::start();
+    let mut dead = Replica::start(|_| Dial::Dead).await;
+    let mut leader = Replica::watched(
+        |_| Dial::Welcomes,
+        |turn| {
+            if turn == 0 {
+                quiet()
+            } else {
+                grpc([snapshot(7, true)], "")
+            }
+        },
+    )
+    .await;
+    let addresses = format!("{},{}", dead.address, leader.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let t0 = dead.dial().await;
+    let first = leader.session().await;
+    leader.watch().await;
+    first.send(Ok(ending("14"))).unwrap();
+
+    assert_eq!(
+        leader.watch().await - t0,
+        FIRST_RETRY * 3,
+        "retry stays on leader and skips dead peer until watch makes progress"
+    );
+    settled(&keeper).await;
+    assert!(
+        dead.dials.try_recv().is_err(),
+        "dead peer is not redialed after a session ends before watch progress"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_welcomed_session_not_leader_follows_a_recently_failed_peer_that_took_over() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let mut handed_over = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let addresses = format!("{},{}", leader.address, handed_over.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = handed_over.session().await;
+    let opened = handed_over.watch().await;
+    let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
+    session.send(Ok(frame)).unwrap();
+
+    assert_eq!(
+        leader.watch().await,
+        opened,
+        "a welcomed session's NotLeader names a newer-term leader and is followed at once"
+    );
+    settled(&keeper).await;
     keeper.stop().await;
 }
 
@@ -864,15 +993,13 @@ async fn a_failed_redirect_is_followed_again_after_the_cooldown_expires() {
     .await;
     let leader_addr = leader.address;
     let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
-    let addresses = format!("{},{}", standby.address, leader.address);
-    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
-    let keeper = hearing.keeping(settings);
+    let keeper = hearing.keeping(settings(standby.address));
 
     let first_dead = leader.dial().await;
-    let recovered = leader.watch().await;
+    let recovered = leader.watch().await.duration_since(first_dead);
     assert!(
-        recovered.duration_since(first_dead) >= MAX_RETRY,
-        "failed leader stays skipped across the cooldown window before recovering"
+        (FAILED_COOLDOWN..FAILED_COOLDOWN + QUICK_RETRY).contains(&recovered),
+        "the redirect is followed again within one quick retry of the cooldown's end: {recovered:?}"
     );
     settled(&keeper).await;
     keeper.stop().await;
