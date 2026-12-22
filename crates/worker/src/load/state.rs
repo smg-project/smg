@@ -548,8 +548,9 @@ impl DecodeModelTotals {
         self.workers == count && self.member_xor == xor && self.member_sum == sum
     }
 
-    /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
-    /// the mean; falls back to `reported.max(local_at_sample)` across all reporting decode workers.
+    /// Prefers clean workers (local load constant over the sample window and `<= reported`, see
+    /// `Reading::decode_local_at_sample`); otherwise divides by `reported.max(local)`, where an
+    /// unknown window reads the current load.
     fn mean_active_tokens(&self) -> u32 {
         let (tokens, reqs) = if self.clean_requests > 0 {
             (self.clean_active_tokens, self.clean_requests)
@@ -4059,6 +4060,51 @@ mod tests {
         );
         assert_eq!(fresh, Some([Some(t_fresh)].as_slice()));
 
+        // A 1 -> 4 -> 1 window returns to endpoint 1 on d0 while d1 stays clean at 4.
+        adjust_load(&d0, -3);
+        let t_roundtrip_anchor = tick();
+        let _ = tick();
+        adjust_load(&d0, 3);
+        let _ = tick();
+        adjust_load(&d0, -3);
+        let t_roundtrip_fresh = tick();
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(report_at(1, 0.60, t_roundtrip_anchor))
+                    .with_push(3, Some(Arc::from([Some(t_roundtrip_fresh)]))),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(report_at(4, 0.60, t_roundtrip_anchor))
+                    .with_push(4, Some(Arc::from([Some(t_roundtrip_fresh)]))),
+            ),
+        ]);
+        let roundtrip_snap = state.snapshot();
+        assert_eq!(
+            roundtrip_snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "1 -> 4 -> 1 window on d0 must keep clean buffered peer d1 at 150k instead of 240k"
+        );
+        let d0_roundtrip_slot = roundtrip_snap
+            .decode_report(d0.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d0 roundtrip decode slot");
+        let d1_roundtrip_slot = roundtrip_snap
+            .decode_report(d1.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d1 roundtrip decode slot");
+        assert_eq!(
+            roundtrip_snap.decode_active_kv_mean_for_slots([d0_roundtrip_slot, d1_roundtrip_slot]),
+            150_000,
+            "slot-scoped mean must prefer clean buffered peer d1 over 1 -> 4 -> 1 d0"
+        );
+        assert_eq!(
+            roundtrip_snap.decode_active_kv_mean_for_slots([d0_roundtrip_slot]),
+            600_000,
+            "unclean fallback for d0 after 1 -> 4 -> 1 uses current load 1"
+        );
+
         // A second push in the same burst keeps the same sampled_at anchor as an earlier clean push.
         let d2 = make_decode("grpc://buf-d2:50051", "burst-model");
         let d3 = make_decode("grpc://buf-d3:50051", "burst-model");
@@ -4070,13 +4116,18 @@ mod tests {
         state.publish(vec![
             (
                 Arc::clone(&d2),
-                LoadOutcome::report(report_at(1, 0.15, t_burst)),
+                LoadOutcome::report(report_at(1, 0.30, t_burst)),
             ),
             (
                 Arc::clone(&d3),
                 LoadOutcome::report(report_at(4, 0.60, t_burst)),
             ),
         ]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("burst-model"),
+            180_000,
+            "initial clean burst must average d2 (300k/1) and d3 (600k/4) to 180k"
+        );
         let _ = tick();
         for _ in 0..3 {
             d2.increment_load();
@@ -4085,21 +4136,27 @@ mod tests {
         state.publish(vec![(
             Arc::clone(&d2),
             LoadOutcome::report(report_at(1, 0.60, t_burst))
-                .with_push(3, Some(Arc::from([Some(t_burst_fresh)]))),
+                .with_push(5, Some(Arc::from([Some(t_burst_fresh)]))),
         )]);
         let burst_snap = state.snapshot();
         assert_eq!(
             burst_snap.decode_active_kv_mean("burst-model"),
             150_000,
-            "same-burst follow-up must not inherit earlier clean decode baseline"
+            "same-burst follow-up must shift mean from 180k to 150k without inheriting clean baseline"
         );
+        let (_, burst_sampled_at, burst_local_at_sample, burst_fresh) = burst_snap
+            .report_fresh_for_worker(&d2)
+            .expect("d2 live report");
+        assert_eq!(burst_sampled_at, t_burst);
         assert_eq!(
-            burst_snap
-                .report_fresh_for_worker(&d2)
-                .expect("d2 live report")
-                .2,
+            burst_local_at_sample,
             Some(1),
             "same-burst follow-up still preserves anchor dispatch baseline"
+        );
+        assert_eq!(
+            burst_fresh,
+            Some([Some(t_burst_fresh)].as_slice()),
+            "same-burst follow-up must publish the second report's freshness"
         );
     }
 }
