@@ -220,13 +220,20 @@ macro_rules! realtime_session_optional_fields {
 
         #[cfg(feature = "axum")]
         #[inline(always)]
-        fn read_realtime_optional<'a>(f: RealtimeSessionField, req: &mut RealtimeSessionCreateRequest, v: &'a str, g: bool) -> Result<&'a str, bool> {
+        fn read_realtime_optional<'a>(
+            f: RealtimeSessionField, r: &mut RealtimeSessionCreateRequest, v: &'a str,
+        ) -> Result<&'a str, bool> {
             use RealtimeSessionField as F;
-            if matches!(f, F::Instructions) { return dj::opt_str(v, &mut req.instructions); }
+            if matches!(f, F::Instructions) {
+                return dj::opt_str(v, &mut r.instructions);
+            }
             match f {
-                F::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) }
-                F::Model => dj::opt_str(v, &mut req.model),
-                $( F::$variant => dj::into(v, &mut req.$field, g), )*
+                F::Type => {
+                    let mut s = String::new();
+                    dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false)
+                }
+                F::Model => dj::opt_str(v, &mut r.model),
+                $( F::$variant => dj::opt(v, &mut r.$field, v.starts_with(['{', '['])), )*
             }
         }
     };
@@ -250,31 +257,32 @@ realtime_session_optional_fields! {
 
 #[cfg(feature = "axum")]
 #[inline(always)]
-pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(
-    bytes: B,
+pub(crate) fn typed_poll_realtime_session(
+    bytes: bytes::Bytes,
 ) -> dj::DirectPoll<RealtimeSessionCreateRequest> {
     use wire_default_realtime_session as wd;
     use RealtimeSessionField as F;
     type R = RealtimeSessionCreateRequest;
-
     #[inline(never)]
-    fn cold(rest: &str, seen: u16, seed: impl FnOnce(&mut R)) -> Result<dj::DirectPoll<R>, bool> {
+    fn cold(rest: &str, t: Option<&str>, m: Option<&str>) -> Result<dj::DirectPoll<R>, bool> {
+        let seen =
+            (u16::from(t.is_some()) * F::Type.bit()) | (u16::from(m.is_some()) * F::Model.bit());
         dj::cold_obj(
             rest,
             seen,
             wd,
-            seed,
+            |r| r.model = m.map(str::to_owned).or_else(|| r.model.take()),
             |req, seen, key, v| {
                 let Some(f) = F::from_str(key) else {
-                    let s = dj::fj::skip_unknown(v);
-                    return s
-                        .or_else(|| dj::serde_val::<de::IgnoredAny>(v).map(|(_, n)| n))
-                        .ok_or(false);
+                    if let Some(n) = dj::fj::skip_unknown(v) {
+                        return Ok(n);
+                    }
+                    return dj::serde_val::<de::IgnoredAny>(v, false).map(|(_, n)| n);
                 };
                 let bit = f.bit();
                 (*seen & bit == 0).then_some(()).ok_or(false)?;
                 *seen |= bit;
-                read_realtime_optional(f, req, v, v.starts_with(['{', '[']))
+                read_realtime_optional(f, req, v)
             },
             |req, seen| {
                 if seen & F::OutputModalities.bit() == 0 {
@@ -284,44 +292,24 @@ pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(
             },
         )
     }
-
-    let bytes = bytes.into();
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return dj::poll_stock_ready(bytes);
-    };
-    let model = match dj::pair(text, "\"type\"", "\"model\"", Some("\"realtime\"")) {
-        Some(Ok((_, m))) if has_non_whitespace(m) => m.to_owned(),
-        None => return dj::poll_stock_ready(bytes),
-        Some(res) => {
-            if let Err(((t, m), rest)) = res {
-                let c = dj::starts_compound(rest);
-                if rest.len() < 254
-                    || !c.is_some_and(|(k, v)| v == b'{' && F::from_str(k).is_some())
-                {
-                    let s = u16::from(t.is_some()) | (u16::from(m.is_some()) << 1);
-                    let f = |r: &mut R| r.model = m.map(str::to_owned).or_else(|| r.model.take());
-                    match cold(rest, s, f) {
-                        Ok(p) => return p,
-                        Err(false) => return dj::poll_stock_ready(bytes),
-                        Err(true) => {}
-                    }
-                }
-            }
-            let out = dj::poll_in_place(text, wd, |r, d| r.deserialize_into(d));
-            if out.is_ready() {
-                return out;
-            }
-            drop(out);
-            return dj::poll_stock_ready(bytes);
-        }
-    };
-    drop(bytes);
-    let mut out = dj::Poll::Ready(Ok(dj::ValidatedJson(wd())));
-    if let dj::Poll::Ready(Ok(dj::ValidatedJson(req))) = &mut out {
-        (req.model, req.output_modalities) = (Some(model), audio());
-        debug_assert!(req.validate().is_ok());
-    }
-    out
+    dj::poll_pair(
+        bytes,
+        ("\"type\"", "\"model\"", Some("\"realtime\"")),
+        wd,
+        |r, d| R::deserialize(d).map(|v| *r = v),
+        cold,
+        |_, r| {
+            r.len() < 254
+                || !matches!(r.as_bytes().get(1), Some(b't' | b'p'))
+                || dj::starts_compound(r) != Some(b'{')
+        },
+        (
+            |_, m| has_non_whitespace(m),
+            |req, _, m| {
+                (req.model, req.output_modalities) = (Some(m), audio());
+            },
+        ),
+    )
 }
 
 struct RealtimeKeySeed<const FAST: bool>;
@@ -373,8 +361,8 @@ impl<'de, const FAST: bool> Visitor<'de> for RealtimeKeySeed<FAST> {
     }
 }
 
-impl RealtimeSessionCreateRequest {
-    fn deserialize_into<'de, D: Deserializer<'de>>(&mut self, de: D) -> Result<(), D::Error> {
+impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct RealtimeSessionCreateRequestVisitor<'a>(&'a mut RealtimeSessionCreateRequest);
 
         impl<'de> Visitor<'de> for RealtimeSessionCreateRequestVisitor<'_> {
@@ -454,19 +442,13 @@ impl RealtimeSessionCreateRequest {
             }
         }
 
-        de.deserialize_struct(
-            "RealtimeSessionCreateRequest",
-            RealtimeSessionField::FIELDS,
-            RealtimeSessionCreateRequestVisitor(self),
-        )
-    }
-}
-
-impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut out: Result<Self, D::Error> = Ok(wire_default_realtime_session());
         if let Ok(req) = &mut out {
-            if let Err(err) = req.deserialize_into(deserializer) {
+            if let Err(err) = deserializer.deserialize_struct(
+                "RealtimeSessionCreateRequest",
+                RealtimeSessionField::FIELDS,
+                RealtimeSessionCreateRequestVisitor(req),
+            ) {
                 out = Err(err);
             }
         }

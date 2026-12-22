@@ -114,7 +114,7 @@ impl InteractionsField {
         "previous_interaction_id",
     ];
 
-    #[inline(always)]
+    #[inline]
     fn from_str(key: &str) -> Option<Self> {
         match key {
             "model" => Some(Self::Model),
@@ -334,16 +334,13 @@ impl Normalizable for InteractionsRequest {
 
 #[cfg(feature = "axum")]
 pub(crate) mod direct_json {
-    use std::borrow::Cow;
-    pub(crate) use std::task::Poll;
+    use std::{borrow::Cow, task::Poll};
 
     use serde::de::DeserializeOwned as De;
     use validator::Validate;
 
-    pub(crate) use crate::{
-        rerank::fast_json::{self as fj, read_str},
-        validated::{check, poll_stock_ready, Normalizable, ValidatedJson},
-    };
+    pub(crate) use crate::rerank::fast_json::{self as fj, read_str};
+    use crate::validated::{check, poll_stock_ready, Normalizable, ValidatedJson};
 
     pub(crate) type DirectPoll<T> = Poll<Result<ValidatedJson<T>, axum::response::Response>>;
     type StrDe<'a> = serde_json::Deserializer<serde_json::de::StrRead<'a>>;
@@ -351,24 +348,49 @@ pub(crate) mod direct_json {
         Option<Result<(&'a str, &'a str), ((Option<&'a str>, Option<&'a str>), &'a str)>>;
 
     #[inline(always)]
-    pub(crate) fn starts_compound(s: &str) -> Option<(&str, u8)> {
-        let r = s.strip_prefix('"')?;
-        let b = r.as_bytes();
-        let i = b
-            .iter()
-            .position(|&c| c < 0x20 || c == b'"' || c == b'\\')?;
-        (b[i] == b'"').then_some(())?;
-        let v = fj::skip_ws(fj::skip_ws(&r[i + 1..]).strip_prefix(':')?).as_bytes();
-        matches!(*v.first()?, b'[' | b'{').then_some((&r[..i], v[0]))
+    pub(crate) fn starts_compound(s: &str) -> Option<u8> {
+        let (_, a) = s.strip_prefix('"').and_then(fj::read_str_body)?;
+        let v = fj::skip_ws(fj::skip_ws(a).strip_prefix(':')?);
+        v.as_bytes()
+            .first()
+            .copied()
+            .filter(|&b| b == b'[' || b == b'{')
+    }
+
+    #[inline(never)]
+    fn str_body_long(s: &str) -> Option<(&str, &str)> {
+        fj::read_str_body(s)
     }
 
     #[inline(always)]
-    pub(crate) fn opt_str<'a>(s: &'a str, slot: &mut Option<String>) -> Result<&'a str, bool> {
+    fn str_body(s: &str) -> Option<(&str, &str)> {
+        if s.len() >= 128 {
+            return str_body_long(s);
+        }
+        fj::read_str_body(s)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_str_val<'a>(s: &'a str, slot: &mut String) -> Result<&'a str, bool> {
+        if let Some((v, r)) = s.strip_prefix('"').and_then(str_body) {
+            v.clone_into(slot);
+            return Ok(r);
+        }
+        if s.len() >= 128 {
+            let (v, r) = serde_val::<String>(s, false)?;
+            *slot = v;
+            return Ok(r);
+        }
+        read_str(s, slot).ok_or(false)
+    }
+
+    #[inline(always)]
+    pub(crate) fn opt_str<'a>(s: &'a str, o: &mut Option<String>) -> Result<&'a str, bool> {
         if let Some(n) = s.strip_prefix("null") {
-            *slot = None;
+            *o = None;
             return Ok(n);
         }
-        read_str(s, slot.insert(String::new())).ok_or(false)
+        read_str_val(s, o.insert(String::new()))
     }
 
     #[inline(always)]
@@ -379,18 +401,36 @@ pub(crate) mod direct_json {
             .ok_or(false)
     }
 
-    pub(crate) fn serde_val<T: De>(s: &str) -> Option<(T, &str)> {
+    #[cold]
+    #[inline(never)]
+    fn too_many_opens(b: &[u8]) -> bool {
+        const M7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+        let ((chunks, rem), mut n) = (b.as_chunks::<8>(), 0u32);
+        for &c in chunks {
+            let v = (u64::from_ne_bytes(c) | 0x2020_2020_2020_2020) ^ 0x7B7B_7B7B_7B7B_7B7B;
+            n += (!(((v & M7) + M7) | v | M7)).count_ones();
+        }
+        rem.iter().filter(|&&c| (c | 0x20) == b'{').count() + n as usize > 126
+    }
+
+    pub(crate) fn serde_val<T: De>(s: &str, g: bool) -> Result<(T, &str), bool> {
         let mut st = serde_json::Deserializer::from_str(s).into_iter();
-        Some((st.next()?.ok()?, &s[st.byte_offset()..]))
+        let v = st.next().and_then(Result::ok).ok_or(false)?;
+        let u = st.byte_offset();
+        if g && u >= 254 && too_many_opens(&s.as_bytes()[..u]) {
+            return Err(true);
+        }
+        Ok((v, &s[u..]))
     }
 
     #[inline(always)]
-    pub(crate) fn into<'a, T: De>(s: &'a str, o: &mut T, g: bool) -> Result<&'a str, bool> {
-        let big = g && s.len() >= 254;
-        (!big || !s.starts_with('{')).then_some(()).ok_or(true)?;
-        let (v, n) = serde_val(s).ok_or(false)?;
-        let n = (!big || s.len() - n.len() < 254).then_some(n).ok_or(true)?;
-        *o = v;
+    pub(crate) fn opt<'a, T: De>(s: &'a str, o: &mut Option<T>, g: bool) -> Result<&'a str, bool> {
+        if let Some(n) = s.strip_prefix("null") {
+            *o = None;
+            return Ok(n);
+        }
+        let (v, n) = serde_val(s, g)?;
+        *o = Some(v);
         Ok(n)
     }
 
@@ -398,7 +438,7 @@ pub(crate) mod direct_json {
     fn pair_val<'a>(s: &'a str, k: &str, q: Option<&'static str>) -> Option<(&'a str, &'a str)> {
         let v = fj::skip_ws(fj::skip_ws(s.strip_prefix(k)?).strip_prefix(':')?);
         q.map_or_else(
-            || fj::read_str_body(v.strip_prefix('"')?),
+            || v.strip_prefix('"').and_then(str_body),
             |l| Some(("", v.strip_prefix(l)?)),
         )
     }
@@ -417,10 +457,9 @@ pub(crate) mod direct_json {
         if let Some(r) = d1.strip_prefix(',') {
             return Some(Err(((Some(v0), Some(v1)), fj::skip_ws(r))));
         }
-        let ok = d1
-            .strip_prefix('}')
-            .is_some_and(|x| fj::skip_ws(x).is_empty());
-        ok.then_some(Ok((v0, v1)))
+        d1.strip_prefix('}')
+            .is_some_and(|x| fj::skip_ws(x).is_empty())
+            .then_some(Ok((v0, v1)))
     }
 
     #[inline(always)]
@@ -449,9 +488,6 @@ pub(crate) mod direct_json {
                 s = r;
             }
             seed(req);
-            if let Err(err) = check(req) {
-                out = Poll::Ready(Err(err));
-            }
         }
         Ok(out)
     }
@@ -459,47 +495,92 @@ pub(crate) mod direct_json {
     /// Returns `Poll::Pending` when in-place parsing fails; callers must map `Pending` to
     /// `poll_stock_ready` rather than returning it from `Future::poll`.
     #[inline(never)]
-    pub(crate) fn poll_in_place<T: De + Validate + Normalizable + 'static>(
+    fn poll_in_place<T: De + Validate + Normalizable + 'static>(
         text: &str,
-        make: fn() -> T,
-        fill: fn(&mut T, &mut StrDe<'_>) -> serde_json::Result<()>,
+        make: impl FnOnce() -> T,
+        fill: impl FnOnce(&mut T, &mut StrDe<'_>) -> serde_json::Result<()>,
     ) -> DirectPoll<T> {
         let mut out = Poll::Ready(Ok(ValidatedJson(make())));
         if let Poll::Ready(Ok(ValidatedJson(req))) = &mut out {
             let mut de = serde_json::Deserializer::from_str(text);
             if fill(req, &mut de).is_ok() && de.end().is_ok() {
-                drop(de);
-                if let Err(err) = check(req) {
-                    out = Poll::Ready(Err(err));
-                }
                 return out;
             }
         }
-        drop(out);
         Poll::Pending
+    }
+
+    #[inline(always)]
+    pub(crate) fn poll_pair<T: De + Validate + Normalizable + 'static>(
+        bytes: bytes::Bytes,
+        keys: (&str, &str, Option<&'static str>),
+        make: impl Copy + FnOnce() -> T,
+        fill: impl FnOnce(&mut T, &mut StrDe<'_>) -> serde_json::Result<()>,
+        cold: impl FnOnce(&str, Option<&str>, Option<&str>) -> Result<DirectPoll<T>, bool>,
+        can_cold: impl FnOnce(&str, &str) -> bool,
+        fast: (fn(&str, &str) -> bool, impl FnOnce(&mut T, String, String)),
+    ) -> DirectPoll<T> {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return poll_stock_ready(bytes);
+        };
+        let (a, b) = match pair(text, keys.0, keys.1, keys.2) {
+            Some(Ok((a, b))) if fast.0(a, b) => (a.to_owned(), b.to_owned()),
+            None => return poll_stock_ready(bytes),
+            Some(res) => {
+                let mut out = match res {
+                    Err(((a, b), r)) if can_cold(text, r) => match cold(r, a, b) {
+                        Ok(p) => p,
+                        Err(false) => return poll_stock_ready(bytes),
+                        Err(true) => poll_in_place(text, make, fill),
+                    },
+                    _ => poll_in_place(text, make, fill),
+                };
+                let Poll::Ready(Ok(ValidatedJson(req))) = &mut out else {
+                    return poll_stock_ready(bytes);
+                };
+                drop(bytes);
+                return match check(req) {
+                    Ok(()) => out,
+                    Err(err) => Poll::Ready(Err(err)),
+                };
+            }
+        };
+        drop(bytes);
+        let mut out = Poll::Ready(Ok(ValidatedJson(make())));
+        if let Poll::Ready(Ok(ValidatedJson(req))) = &mut out {
+            fast.1(req, a, b);
+            debug_assert!(req.validate().is_ok());
+        }
+        out
     }
 }
 
 #[cfg(feature = "axum")]
 #[inline(always)]
-pub(crate) fn typed_poll_interactions<B: Into<bytes::Bytes>>(
-    bytes: B,
+pub(crate) fn typed_poll_interactions(
+    bytes: bytes::Bytes,
 ) -> direct_json::DirectPoll<InteractionsRequest> {
     use direct_json as dj;
     use InteractionsField as F;
     type R = InteractionsRequest;
     #[inline(never)]
-    fn cold(rest: &str, seen: u16, seed: impl FnOnce(&mut R)) -> Result<dj::DirectPoll<R>, bool> {
+    fn cold(rest: &str, m: Option<&str>, inp: Option<&str>) -> Result<dj::DirectPoll<R>, bool> {
+        let seen = (u16::from(m.is_some()) << (F::Model as u8))
+            | (u16::from(inp.is_some()) << (F::Input as u8));
         dj::cold_obj(
             rest,
             seen,
             R::default,
-            seed,
+            |req| {
+                req.model = m.map(str::to_owned).or_else(|| req.model.take());
+                if let (Some(t), InteractionsInput::Text(slot)) = (inp, &mut req.input) {
+                    t.clone_into(slot);
+                }
+            },
             |req, seen, key, v| {
                 let comp = matches!(v.as_bytes().first(), Some(b'[' | b'{'));
                 let Some(field) = F::from_str(key) else {
-                    (!comp).then_some(()).ok_or(true)?;
-                    let (val, n) = dj::serde_val::<Value>(v).ok_or(false)?;
+                    let (val, n) = dj::serde_val::<Value>(v, comp)?;
                     req.other.insert(key.to_owned(), val);
                     return Ok(n);
                 };
@@ -513,65 +594,43 @@ pub(crate) fn typed_poll_interactions<B: Into<bytes::Bytes>>(
                     F::ResponseMimeType => dj::opt_str(v, &mut req.response_mime_type),
                     F::PreviousInteractionId => dj::opt_str(v, &mut req.previous_interaction_id),
                     F::Input if v.starts_with('"') => match &mut req.input {
-                        InteractionsInput::Text(slot) => dj::read_str(v, slot).ok_or(false),
+                        InteractionsInput::Text(s) => dj::read_str_val(v, s),
                         _ => Err(false),
                     },
-                    F::Input => Err(comp),
+                    F::Input => dj::serde_val(v, comp).map(|(x, n)| {
+                        req.input = x;
+                        n
+                    }),
                     F::Stream => dj::bool_val(v, &mut req.stream, true),
                     F::Store => dj::bool_val(v, &mut req.store, false),
                     F::Background => dj::bool_val(v, &mut req.background, false),
-                    F::Tools
-                    | F::ResponseFormat
-                    | F::GenerationConfig
-                    | F::AgentConfig
-                    | F::ResponseModalities => v.strip_prefix("null").ok_or(comp),
+                    F::Tools => dj::opt(v, &mut req.tools, comp),
+                    F::ResponseFormat => dj::opt(v, &mut req.response_format, comp),
+                    F::GenerationConfig => dj::opt(v, &mut req.generation_config, comp),
+                    F::AgentConfig => dj::opt(v, &mut req.agent_config, comp),
+                    F::ResponseModalities => dj::opt(v, &mut req.response_modalities, comp),
                 }
             },
             |_, seen| seen & (1u16 << (F::Input as u8)) != 0,
         )
     }
-    let bytes = bytes.into();
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return dj::poll_stock_ready(bytes);
-    };
-    let (m, x) = match dj::pair(text, "\"model\"", "\"input\"", None) {
-        Some(Ok((m, x))) if !is_blank(m) && !is_blank(x) => (m.to_owned(), x.to_owned()),
-        None => return dj::poll_stock_ready(bytes),
-        Some(res) => {
-            if let Err(((m, inp), rest)) = res {
-                if dj::starts_compound(rest).is_none() {
-                    let seen = (u16::from(m.is_some()) << (F::Model as u8))
-                        | (u16::from(inp.is_some()) << (F::Input as u8));
-                    match cold(rest, seen, |req| {
-                        req.model = m.map(str::to_owned).or_else(|| req.model.take());
-                        if let (Some(t), InteractionsInput::Text(slot)) = (inp, &mut req.input) {
-                            t.clone_into(slot);
-                        }
-                    }) {
-                        Ok(poll) => return poll,
-                        Err(false) => return dj::poll_stock_ready(bytes),
-                        Err(true) => {}
-                    }
+    dj::poll_pair(
+        bytes,
+        ("\"model\"", "\"input\"", None),
+        R::default,
+        |r, d| r.deserialize_into(d),
+        cold,
+        |t, r| r.len() < 512 || t.len() - r.len() >= 96 || dj::starts_compound(r).is_none(),
+        (
+            |m, x| !is_blank(m) && !is_blank(x),
+            |req, m, x| {
+                req.model = Some(m);
+                if let InteractionsInput::Text(slot) = &mut req.input {
+                    *slot = x;
                 }
-            }
-            let out = dj::poll_in_place(text, R::default, |r, d| r.deserialize_into(d));
-            if out.is_ready() {
-                return out;
-            }
-            drop(out);
-            return dj::poll_stock_ready(bytes);
-        }
-    };
-    drop(bytes);
-    let mut out = dj::Poll::Ready(Ok(dj::ValidatedJson(R::default())));
-    if let dj::Poll::Ready(Ok(dj::ValidatedJson(req))) = &mut out {
-        req.model = Some(m);
-        if let InteractionsInput::Text(slot) = &mut req.input {
-            *slot = x;
-        }
-        debug_assert!(req.validate().is_ok());
-    }
-    out
+            },
+        ),
+    )
 }
 
 impl GenerationRequest for InteractionsRequest {
@@ -1961,7 +2020,7 @@ fn collect_interactions_schema_error(req: &InteractionsRequest) -> ValidationErr
 }
 
 impl Validate for InteractionsRequest {
-    #[inline(always)]
+    #[inline]
     fn validate(&self) -> Result<(), ValidationErrors> {
         let needs_slow = match &self.input {
             InteractionsInput::Text(s) => {
@@ -2035,18 +2094,18 @@ fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), Valida
 }
 
 fn validate_tools(tools: &[InteractionsTool]) -> Result<(), ValidationError> {
-    let mut empty = None;
+    if tools
+        .iter()
+        .any(|t| matches!(t, InteractionsTool::FileSearch { .. }))
+    {
+        return Err(ValidationError::new("file_search_tool_not_supported"));
+    }
     for (index, tool) in tools.iter().enumerate() {
-        if matches!(tool, InteractionsTool::FileSearch { .. }) {
-            return Err(ValidationError::new("file_search_tool_not_supported"));
-        }
         if matches!(tool, InteractionsTool::Function(function) if function.name.is_empty()) {
-            empty.get_or_insert(index);
+            return Err(empty_tool_name(&format!("tools[{index}].name")));
         }
     }
-    empty.map_or(Ok(()), |i| {
-        Err(empty_tool_name(&format!("tools[{i}].name")))
-    })
+    Ok(())
 }
 
 fn validate_input(input: &InteractionsInput) -> Result<(), ValidationError> {

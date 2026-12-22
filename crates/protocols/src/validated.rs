@@ -70,10 +70,23 @@ impl<'de> serde::Deserialize<'de> for ValueBody {
 struct BodyVisitor;
 
 #[cfg(feature = "axum")]
-struct BodyKeySeed;
+struct BodyFirstKeySeed;
 
 #[cfg(feature = "axum")]
-impl<'de> serde::de::DeserializeSeed<'de> for BodyKeySeed {
+impl<'de> serde::de::DeserializeSeed<'de> for BodyFirstKeySeed {
+    type Value = String;
+
+    #[inline]
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)
+    }
+}
+
+#[cfg(feature = "axum")]
+struct BodyNextKeySeed;
+
+#[cfg(feature = "axum")]
+impl<'de> serde::de::DeserializeSeed<'de> for BodyNextKeySeed {
     type Value = String;
 
     #[inline(never)]
@@ -106,22 +119,85 @@ fn read_body_entry<'de, A: MapAccess<'de>>(key: &str, entries: &mut A) -> Result
 }
 
 #[cfg(feature = "axum")]
+#[cold]
 #[inline(never)]
-fn read_nonempty_body_map<'de, A: MapAccess<'de>>(
-    first_key: String,
+fn read_nonempty_body_map_more<'de, A: MapAccess<'de>>(
+    e0: (String, Value),
+    e1: (String, Value),
+    e2: (String, Value),
+    k3: String,
     entries: &mut A,
 ) -> Result<Map<String, Value>, A::Error> {
-    let first_value = read_body_entry(&first_key, entries)?;
-    let mut fields = Map::new();
-    fields.insert(first_key, first_value);
-    while let Some(key) = entries.next_key::<String>()? {
+    if k3 == e0.0 || k3 == e1.0 || k3 == e2.0 {
+        return Err(duplicate_body_field(&k3));
+    }
+    let v3 = read_body_entry(&k3, entries)?;
+    let next = entries.next_key_seed(BodyNextKeySeed)?;
+    let cap = if next.is_some() {
+        entries
+            .size_hint()
+            .unwrap_or(3)
+            .min(128)
+            .saturating_add(5)
+            .max(8)
+    } else {
+        4
+    };
+    let mut fields = Map::with_capacity(cap);
+    fields.insert(e0.0, e0.1);
+    fields.insert(e1.0, e1.1);
+    fields.insert(e2.0, e2.1);
+    fields.insert(k3, v3);
+    let Some(mut key) = next else {
+        return Ok(fields);
+    };
+    loop {
         let slot = match fields.entry(key) {
             Entry::Occupied(slot) => return Err(duplicate_body_field(slot.key())),
             Entry::Vacant(slot) => slot,
         };
         let value = read_body_entry(slot.key().as_str(), entries)?;
         slot.insert(value);
+        match entries.next_key_seed(BodyNextKeySeed)? {
+            Some(k) => key = k,
+            None => return Ok(fields),
+        }
     }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn read_nonempty_body_map<'de, A: MapAccess<'de>>(
+    k0: String,
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let v0 = read_body_entry(&k0, entries)?;
+    let Some(k1) = entries.next_key_seed(BodyNextKeySeed)? else {
+        let mut fields = Map::with_capacity(1);
+        fields.insert(k0, v0);
+        return Ok(fields);
+    };
+    if k1 == k0 {
+        return Err(duplicate_body_field(&k1));
+    }
+    let v1 = read_body_entry(&k1, entries)?;
+    let Some(k2) = entries.next_key_seed(BodyNextKeySeed)? else {
+        let mut fields = Map::with_capacity(2);
+        fields.insert(k0, v0);
+        fields.insert(k1, v1);
+        return Ok(fields);
+    };
+    if k2 == k0 || k2 == k1 {
+        return Err(duplicate_body_field(&k2));
+    }
+    let v2 = read_body_entry(&k2, entries)?;
+    if let Some(k3) = entries.next_key_seed(BodyNextKeySeed)? {
+        return read_nonempty_body_map_more((k0, v0), (k1, v1), (k2, v2), k3, entries);
+    }
+    let mut fields = Map::with_capacity(3);
+    fields.insert(k0, v0);
+    fields.insert(k1, v1);
+    fields.insert(k2, v2);
     Ok(fields)
 }
 
@@ -182,7 +258,7 @@ impl<'de> Visitor<'de> for BodyVisitor {
 
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
-        let Some(first_key) = entries.next_key_seed(BodyKeySeed)? else {
+        let Some(first_key) = entries.next_key_seed(BodyFirstKeySeed)? else {
             return Ok(Value::Object(Map::new()));
         };
         read_nonempty_body_map(first_key, &mut entries).map(Value::Object)
@@ -1148,12 +1224,19 @@ where
     }
     if stock_mode {
         std::task::Poll::Ready(stock(bytes))
-    } else if let Some(poll_fn) = direct_poll_fn::<T>() {
-        poll_fn(bytes)
     } else if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
         poll_fn(bytes)
     } else if std::any::TypeId::of::<T>()
-        == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::completion::CompletionRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::interactions::InteractionsRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::realtime_session::RealtimeSessionCreateRequest>()
         || is_fast_direct::<T>()
     {
         typed_poll_direct(bytes)
@@ -1955,14 +2038,18 @@ fn direct_poll_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
     {
         *slot = Some(crate::completion::typed_poll_completion);
     } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::responses::ResponsesRequest>>>()
+    {
+        *slot = Some(crate::responses::typed_poll_responses::<Bytes>);
+    } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
         .downcast_mut::<Option<DirectPollFn<crate::interactions::InteractionsRequest>>>()
     {
-        *slot = Some(crate::interactions::typed_poll_interactions::<Bytes>);
+        *slot = Some(crate::interactions::typed_poll_interactions);
     } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
         .downcast_mut::<Option<DirectPollFn<crate::realtime_session::RealtimeSessionCreateRequest>>>(
         )
     {
-        *slot = Some(crate::realtime_session::typed_poll_realtime_session::<Bytes>);
+        *slot = Some(crate::realtime_session::typed_poll_realtime_session);
     }
     out
 }
@@ -2052,15 +2139,19 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
     false
 }
 
-/// Direct `Poll::Ready` fill path for `GenerateRequest` (in-place `wire_default` +
-/// `fast_json::try_deserialize`) and `is_fast_direct` types (`RerankRequest`, `TokenizeRequest`,
-/// `EmbeddingRequest`, `ClassifyRequest`, `DecisionsRequest`, `SystemOneRequest`; fallback via
-/// `poll_stock_ready`).
+/// Direct `Poll::Ready` fill path for `ChatCompletionRequest`, `CompletionRequest`,
+/// `ResponsesRequest`, `InteractionsRequest`, `RealtimeSessionCreateRequest` (via
+/// `direct_poll_fn`), `GenerateRequest` (in-place `wire_default` +
+/// `fast_json::try_deserialize`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
+/// `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest` (`&str` fast path).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    if let Some(poll_fn) = direct_poll_fn::<T>() {
+        return poll_fn(bytes);
+    }
     type PollRes<U> = std::task::Poll<Result<ValidatedJson<U>, Response>>;
     if is_fast_direct::<T>() {
         let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -2120,13 +2211,122 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     poll_stock_ready(bytes)
 }
 
+#[cfg(feature = "axum")]
+type EmptyBodyPollFn<T> = fn(bool) -> std::task::Poll<Result<ValidatedJson<T>, Response>>;
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body_ready(
+    empty_array: bool,
+) -> std::task::Poll<Result<ValidatedJson<ValueBody>, Response>> {
+    std::task::Poll::Ready(Ok(ValidatedJson(ValueBody(if empty_array {
+        Value::Array(Vec::new())
+    } else {
+        Value::Object(Map::new())
+    }))))
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body_poll_fn<T: 'static>() -> Option<EmptyBodyPollFn<T>> {
+    let mut out: Option<EmptyBodyPollFn<T>> = None;
+    if let Some(slot) =
+        (&mut out as &mut dyn std::any::Any).downcast_mut::<Option<EmptyBodyPollFn<ValueBody>>>()
+    {
+        *slot = Some(empty_value_body_ready);
+    }
+    out
+}
+
+#[cfg(feature = "axum")]
+type EmptyBodyFn<T> = fn(bool) -> ValidatedJson<T>;
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body(empty_array: bool) -> ValidatedJson<ValueBody> {
+    ValidatedJson(ValueBody(if empty_array {
+        Value::Array(Vec::new())
+    } else {
+        Value::Object(Map::new())
+    }))
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body_fn<T: 'static>() -> Option<EmptyBodyFn<T>> {
+    let mut out: Option<EmptyBodyFn<T>> = None;
+    if let Some(slot) =
+        (&mut out as &mut dyn std::any::Any).downcast_mut::<Option<EmptyBodyFn<ValueBody>>>()
+    {
+        *slot = Some(empty_value_body);
+    }
+    out
+}
+
+#[cfg(feature = "axum")]
+macro_rules! parse_value_body {
+    (@empty $empty_ready:expr, $arr:expr) => {
+        Ok($empty_ready($arr))
+    };
+    (@empty $empty_ready:expr, $arr:expr, $wrap:path) => {
+        $empty_ready($arr)
+    };
+    (@wrap $val:expr) => {
+        $val
+    };
+    (@wrap $val:expr, $wrap:path) => {
+        $wrap($val)
+    };
+    ($T:ty, $bytes:expr, $empty_ready:expr $(, $wrap:path)?) => {{
+        if $bytes.len() == 2 {
+            if $bytes.as_ref() == b"{}" {
+                drop($bytes);
+                return parse_value_body!(@empty $empty_ready, false $(, $wrap)?);
+            }
+            if $bytes.as_ref() == b"[]" {
+                drop($bytes);
+                return parse_value_body!(@empty $empty_ready, true $(, $wrap)?);
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(&$bytes) {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let parsed = <$T>::deserialize(&mut de);
+            if parsed.is_ok() && de.end().is_ok() {
+                drop(de);
+                drop($bytes);
+                return match parsed {
+                    Ok(data) => parse_value_body!(@wrap Ok(ValidatedJson(data)) $(, $wrap)?),
+                    Err(err) => parse_value_body!(@wrap Err(json_parse_rejection(&err)) $(, $wrap)?),
+                };
+            }
+        }
+        #[cfg(test)]
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(calls.get() + 1));
+        parse_value_body!(@wrap stock($bytes) $(, $wrap)?)
+    }};
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn typed_poll_value_body<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+    empty_ready: EmptyBodyPollFn<T>,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    parse_value_body!(T, bytes, empty_ready, std::task::Poll::Ready)
+}
+
 /// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
-/// `&mut parsed`, and `check(&mut T)` copy `T` straight from `parsed` into `Poll::Ready`).
+/// `&mut parsed`, and `check(&mut T)` copy `T` straight from `parsed` into `Poll::Ready`;
+/// `ValueBody` routes through `typed_poll_value_body`, since its `normalize` and `validate` are
+/// no-ops).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    if let Some(empty_ready) = empty_value_body_poll_fn::<T>() {
+        return typed_poll_value_body(bytes, empty_ready);
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
@@ -2171,6 +2371,9 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
         }
         return stock(Bytes::new());
     }
+    if let Some(empty_ready) = empty_value_body_fn::<T>() {
+        return parse_value_body!(T, bytes, empty_ready);
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
@@ -2195,7 +2398,8 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 /// Serves only the unreachable `Err` arm after `if let Ok(data) = &mut parsed` in
-/// `typed`/`typed_poll` (`check` only borrows the payload).
+/// `typed`/`typed_poll`/`typed_poll_messages` (`check` only borrows the payload) and after
+/// `if parsed.is_ok() && de.end().is_ok()` in `typed`/`typed_poll_value_body`.
 #[cfg(feature = "axum")]
 #[cold]
 fn json_parse_rejection(err: &serde_json::Error) -> Response {
@@ -8257,45 +8461,32 @@ mod pool_tests {
     }
 
     #[tokio::test]
-    async fn interactions_and_realtime_fast_json_matches_stock_across_all_shapes_and_depths() {
-        use crate::{
-            interactions::InteractionsRequest, realtime_session::RealtimeSessionCreateRequest,
-        };
-
-        async fn check_parity<T>(raw: &[u8], expect_fallback: usize)
-        where
-            T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
-        {
-            let bytes = Bytes::copy_from_slice(raw);
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(bytes.clone()))
-                .expect("request builds");
-            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-            let direct = ValidatedJson::<T>::from_request(req, &()).await;
-            assert_eq!(
-                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
-                expect_fallback,
-                "single-frame fallback count raw={:?}",
-                String::from_utf8_lossy(raw)
-            );
-            let expected = stock::<T>(bytes.clone());
-            match (direct, expected) {
-                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+    async fn value_body_empty_fast_path_and_presized_map_match_stock_parity() {
+        async fn assert_parity(
+            raw: &[u8],
+            label: &str,
+            actual: Result<ValidatedJson<ValueBody>, Response>,
+            expected: Result<ValidatedJson<ValueBody>, Response>,
+            exact_wire: Option<&str>,
+        ) {
+            match (actual, expected) {
+                (Ok(ValidatedJson(ValueBody(a))), Ok(ValidatedJson(ValueBody(b)))) => {
+                    let actual_str = a.to_string();
                     assert_eq!(
-                        serde_json::to_value(&a).expect("direct ser"),
-                        serde_json::to_value(&b).expect("stock ser"),
-                        "raw={:?}",
+                        actual_str,
+                        b.to_string(),
+                        "{label} wire mismatch raw={:?}",
                         String::from_utf8_lossy(raw)
                     );
+                    if let Some(expected_wire) = exact_wire {
+                        assert_eq!(actual_str, expected_wire, "{label} explicit wire mismatch");
+                    }
                 }
                 (Err(a), Err(b)) => {
+                    assert_eq!(a.status(), b.status());
                     assert_eq!(
-                        a.status(),
-                        b.status(),
-                        "raw={:?}",
-                        String::from_utf8_lossy(raw)
+                        a.extensions().get::<RejectionCode>(),
+                        b.extensions().get::<RejectionCode>()
                     );
                     let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
                         .await
@@ -8303,16 +8494,46 @@ mod pool_tests {
                     let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
                         .await
                         .unwrap_or_default();
-                    assert_eq!(ab, bb, "raw={:?}", String::from_utf8_lossy(raw));
+                    assert_eq!(
+                        ab,
+                        bb,
+                        "{label} err body raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
                 }
                 (d, e) => panic!(
-                    "parity mismatch ok=({},{}) raw={:?}",
+                    "{label} ok/err mismatch ({},{}) raw={:?}",
                     d.is_ok(),
                     e.is_ok(),
                     String::from_utf8_lossy(raw)
                 ),
             }
-            if raw.len() >= 4 {
+        }
+
+        async fn check_vb(raw: &[u8], expect_fb: usize, exact_wire: Option<&str>) {
+            let bytes = Bytes::copy_from_slice(raw);
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes.clone()))
+                .expect("request builds");
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let direct = ValidatedJson::<ValueBody>::from_request(req, &()).await;
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expect_fb,
+                "single-frame fallback mismatch raw={:?}",
+                String::from_utf8_lossy(raw)
+            );
+            assert_parity(
+                raw,
+                "single",
+                direct,
+                stock::<ValueBody>(bytes.clone()),
+                exact_wire,
+            )
+            .await;
+            if raw.len() >= 2 {
                 struct PendingPair(std::collections::VecDeque<Option<Bytes>>);
                 impl http_body::Body for PendingPair {
                     type Data = Bytes;
@@ -8347,156 +8568,138 @@ mod pool_tests {
                     .body(Body::new(PendingPair(steps)))
                     .expect("pending request builds");
                 STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-                let pending = ValidatedJson::<T>::from_request(preq, &()).await;
+                let pending = ValidatedJson::<ValueBody>::from_request(preq, &()).await;
                 assert_eq!(
                     STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
-                    expect_fallback,
-                    "pending-frame fallback count raw={:?}",
+                    expect_fb,
+                    "pending-frame fallback mismatch raw={:?}",
                     String::from_utf8_lossy(raw)
                 );
-                let expected = stock::<T>(bytes);
-                assert_eq!(
-                    pending.is_ok(),
-                    expected.is_ok(),
-                    "pending parity mismatch raw={:?}",
-                    String::from_utf8_lossy(raw)
-                );
+                assert_parity(
+                    raw,
+                    "pending",
+                    pending,
+                    stock::<ValueBody>(bytes),
+                    exact_wire,
+                )
+                .await;
             }
         }
 
-        let flat_130_items = format!(
-            "[{}]",
-            (0..130)
-                .map(|i| format!(r#"{{"k":"v{i}","n":{i}}}"#))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let flat_130_tools = format!(
-            "[{}]",
-            (0..130)
-                .map(|i| format!(
-                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"x":{{"type":"string"}}}}}}}}"#
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let arr = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
-
-        let int_cases: &[(&[u8], usize)] = &[
-            (br#"{"model":"m","input":"Tell me a short joke."}"#, 0),
-            (br#"{"model":"m","input":"Hi","system_instruction":"Be brief.","previous_interaction_id":"i1","response_mime_type":"text/plain","stream":true,"store":false,"background":false}"#, 0),
-            (br#"{"model":"m","input":"Hi","systemInstruction":"Be brief.","previousInteractionId":"i1","responseMimeType":"text/plain"}"#, 0),
-            (br#"{"agent":"research","input":"Deep dive","background":true,"store":false,"stream":null}"#, 0),
-            (br#"{"model":"m\n1","input":"line1\n\"quoted\"\t\\\u00e9\uD83D\uDE00","system_instruction":"a\/b\b\f\r"}"#, 0),
-            ("{\"model\":\"モデル\",\"input\":\"こんにちは世界 🚀 café résumé\"}".as_bytes(), 0),
-            (br#"{"\u006dod\u0065l":"m","input":"Tell me a short joke."}"#, 0),
-            (br#"{"model":"m","input":"Hi","system\u0049nstruction":"Be brief.","\u0073tream":true}"#, 0),
-            (b"{\n  \"model\" : \"m\",\n  \"input\" : \"Hi\",\n  \"stream\" : false\n}\n", 0),
-            (br#"{"model":"m","input":"hi","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
-            (br#"{"model":"m","input":"hi","response_format":{"$serde_json::private::RawValue":"[]"},"response_mime_type":"application/json"}"#, 0),
-            (br#"{"model":"  ","input":"hi"}"#, 0),
-            (br#"{"model":"m","input":"   "}"#, 0),
-            (br#"{"model":"m","input":"hi","background":true}"#, 0),
-            (br#"{"model":"m","input":"hi","extra_key":42}"#, 0),
-            (br#"{"model":"m","input":"a","input":"b"}"#, 1),
-            (br#"{"model":"m","input":"\uD800\u0041"}"#, 1),
-            (br#"{"model":"m","input":"\uD800\u0000"}"#, 1),
-            (br#"{"\uD800\u0041":"m","input":"hi"}"#, 1),
-            (br#"{"model":"m","input":"\u+041"}"#, 1),
-            (br#"{"model":"m","input":"\u-041"}"#, 1),
-            ("{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes(), 1),
-            ("{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes(), 1),
-            (br#"{"model":"a","model":"b","input":"hi"}"#, 1),
-            (br#"{"model":"m"}"#, 1),
-            (b"{}", 1),
-            (br#"{"model":"m","input":"hi"} trailing"#, 1),
-            (b"{\"model\":\"m\",\"input\":\"bad\xffbyte\"}", 1),
+        let cases: &[(&[u8], usize, Option<&str>)] = &[
+            (b"{}", 0, Some("{}")),
+            (b"[]", 0, Some("[]")),
+            (b"  { \t\r\n } \n ", 0, Some("{}")),
+            (b"{  }", 0, Some("{}")),
+            (br#"{"a":1}"#, 0, Some(r#"{"a":1}"#)),
+            (br#"{"a":1,"b":"two"}"#, 0, Some(r#"{"a":1,"b":"two"}"#)),
+            (br#"{"a":1,"b":2,"c":3}"#, 0, Some(r#"{"a":1,"b":2,"c":3}"#)),
+            (
+                br#"{"a":1,"b":2,"c":3,"d":4}"#,
+                0,
+                Some(r#"{"a":1,"b":2,"c":3,"d":4}"#),
+            ),
+            (
+                br#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#,
+                0,
+                Some(r#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#),
+            ),
+            (
+                br#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8}"#,
+                0,
+                Some(r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8}"#),
+            ),
+            (br#"{"metadata":{"a":1,"a":2},"other":{"x":1}}"#, 0, None),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":"[]"}}"#,
+                0,
+                None,
+            ),
+            (
+                br#"{"metadata":{"$serde_json::private::Number":"123"}}"#,
+                0,
+                None,
+            ),
+            (br#"{"$serde_json::private::RawValue":"[]"}"#, 0, None),
+            (
+                br#"{"other":{"$serde_json::private::RawValue":"[]"}}"#,
+                0,
+                None,
+            ),
+            (br#"[1,"two",true,false,null,{"a":1}]"#, 0, None),
+            (b"  [\n  1,\n  2,\n  3\n]", 0, Some("[1,2,3]")),
+            (br#""hello\n\"world\"\tcaf\u00e9""#, 0, None),
+            (b"123456789", 0, Some("123456789")),
+            (b"null", 0, Some("null")),
+            (b"", 1, None),
+            (b"   \t\n ", 1, None),
+            (b"{", 1, None),
+            (b"}", 1, None),
+            (b"{}{}", 1, None),
+            (b"{} trailing", 1, None),
+            (b"{\x0b}", 1, None),
+            (b"{\x0c}", 1, None),
+            ("\u{FEFF}{}".as_bytes(), 1, None),
+            (b"{\xff}", 1, None),
+            (b"{\"a\":\"bad\xff\"}", 1, None),
+            (br#"{"a":1,"a":2}"#, 1, None),
+            (br#"{"a":1,"a":bad}"#, 1, None),
+            (br#"{"a":1,"b":2,"a":3}"#, 1, None),
+            (br#"{"a":1,"b":2,"b":3}"#, 1, None),
+            (br#"{"a":1,"b":2,"c":3,"a":4}"#, 1, None),
+            (br#"{"a":1,"b":2,"c":3,"c":4}"#, 1, None),
+            (br#"{"a":1,"b":2,"c":3,"d":4,"b":5}"#, 1, None),
+            (br#"{"metadata":{},"metadata":{}}"#, 1, None),
+            (br#"{"other":{"x":1,"x":2}}"#, 1, None),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":"not_json"}}"#,
+                1,
+                None,
+            ),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":123}}"#,
+                1,
+                None,
+            ),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":"[]","x":1}}"#,
+                1,
+                None,
+            ),
         ];
-        for &(raw, fb) in int_cases {
-            check_parity::<InteractionsRequest>(raw, fb).await;
+        for &(raw, fb, exact_wire) in cases {
+            check_vb(raw, fb, exact_wire).await;
         }
-        check_parity::<InteractionsRequest>(
-            format!(r#"{{"model":"m","input":"hi","tools":{flat_130_tools}}}"#).as_bytes(),
-            0,
-        )
-        .await;
-        check_parity::<InteractionsRequest>(
-            format!(r#"{{"model":"m","input":"hi","extra":{flat_130_items}}}"#).as_bytes(),
-            0,
-        )
-        .await;
-        check_parity::<InteractionsRequest>(
-            format!(
-                r#"{{"model":"m","input":"hi","x":{{"a":{},"a":0}}}}"#,
-                arr(126)
-            )
-            .as_bytes(),
-            1,
-        )
-        .await;
-        for depth in 125..=129 {
-            let raw = format!(r#"{{"model":"m","input":"hi","x":{}}}"#, arr(depth));
-            check_parity::<InteractionsRequest>(raw.as_bytes(), usize::from(depth >= 127)).await;
+        for depth in 126..=129 {
+            let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            let raw = format!(r#"{{"a":{nested}}}"#);
+            let expect_fb = usize::from(stock::<ValueBody>(Bytes::from(raw.clone())).is_err());
+            check_vb(raw.as_bytes(), expect_fb, None).await;
         }
-
-        let rt_cases: &[(&[u8], usize)] = &[
-            (br#"{"type":"realtime","model":"m"}"#, 0),
-            (br#"{"type":"realtime","model":"gpt-4o-realtime","instructions":"Be concise."}"#, 0),
-            (br#"{"type":"realtime","model":"m","output_modalities":null}"#, 0),
-            (br#"{"extra":1,"model":"gpt-4o-realtime","type":"realtime","extra2":{"a":[1,2]},"extra3":"str"}"#, 0),
-            (br#"{"type":"r\u0065altime","model":"m\n1","instructions":"line1\n\"hi\"\u00e9\uD83D\uDE00"}"#, 0),
-            ("{\"type\":\"realtime\",\"model\":\"モデル\",\"instructions\":\"こんにちは 🚀\"}".as_bytes(), 0),
-            (br#"{"\u0074ype":"realtime","model":"m"}"#, 0),
-            (br#"{"type":"realtime","model":"m","inst\u0072uctions":"Be brief."}"#, 0),
-            (b"{\n  \"type\" : \"realtime\",\n  \"model\" : \"m\",\n  \"instructions\" : \"Hi\"\n}\n", 0),
-            (br#"{"type":"realtime","model":"m","x":"\uD800\u0041"}"#, 0),
-            (br#"{"type":"realtime","model":"m","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
-            (br#"{"type":"realtime","model":"   "}"#, 0),
-            (br#"{"type":"realtime","instructions":"hi"}"#, 0),
-            (br#"{"type":"realtime","model":"\uD800\u0041"}"#, 1),
-            (br#"{"type":"realtime","model":"\u+041"}"#, 1),
-            ("{\"type\":\"realtime\",\"model\":\"\\é\"}".as_bytes(), 1),
-            ("{\"type\":\"realtime\",\"model\":\"\\🚀\"}".as_bytes(), 1),
-            (br#"{"type":"realtime","model":"a","model":"b"}"#, 1),
-            (br#"{"type":"realtime"}"#, 1),
-            (b"{}", 1),
-            (br#"{"type":"realtime","model":"m"} trailing"#, 1),
-            (b"{\"type\":\"realtime\",\"model\":\"bad\xffbyte\"}", 1),
-        ];
-        for &(raw, fb) in rt_cases {
-            check_parity::<RealtimeSessionCreateRequest>(raw, fb).await;
-        }
-        check_parity::<RealtimeSessionCreateRequest>(
-            format!(r#"{{"type":"realtime","model":"m","extra":{flat_130_items}}}"#).as_bytes(),
-            0,
-        )
-        .await;
-        check_parity::<RealtimeSessionCreateRequest>(
-            format!(r#"{{"type":"realtime","model":"m","tools":{flat_130_tools}}}"#).as_bytes(),
-            1,
-        )
-        .await;
-        check_parity::<RealtimeSessionCreateRequest>(
-            format!(
-                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
-            )
-            .as_bytes(),
-            0,
-        )
-        .await;
-        for depth in 125..=129 {
-            let raw = format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, arr(depth));
-            check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), 0).await;
-        }
-        for (depth, fb) in [(125, 0), (126, 1)] {
-            for prefix in ["", r#""instructions":"hi","#] {
-                let raw = format!(
-                    r#"{{"type":"realtime","model":"m",{prefix}"tool_choice":{{"type":"function","name":"f","x":{}}}}}"#,
-                    arr(depth)
-                );
-                check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), fb).await;
-            }
-        }
+        let nine_keys = json!({
+            "z": 0, "a": 1, "m": 2, "b": 3, "k": 4, "c": 5, "d": 6, "e": 7, "f": 8
+        });
+        let expected_nine = nine_keys.to_string();
+        let ValueBody(from_val) =
+            serde_json::from_value(nine_keys.clone()).expect("9-key from_value succeeds");
+        assert_eq!(from_val, nine_keys);
+        assert_eq!(from_val.to_string(), expected_nine);
+        assert!(matches!(
+            typed::<ValueBody>(Bytes::from_static(b"{}")),
+            Ok(ValidatedJson(ValueBody(Value::Object(m)))) if m.is_empty()
+        ));
+        assert!(matches!(
+            typed::<ValueBody>(Bytes::from_static(b"[]")),
+            Ok(ValidatedJson(ValueBody(Value::Array(a)))) if a.is_empty()
+        ));
+        // Large (>= PARSE_OFFLOAD_MIN_BYTES) whitespace-padded empty object exercises `typed`.
+        let mut big_empty = vec![b' '; PARSE_OFFLOAD_MIN_BYTES];
+        big_empty.extend_from_slice(b"{}");
+        let big_res = typed::<ValueBody>(Bytes::from(big_empty));
+        assert!(matches!(
+            big_res,
+            Ok(ValidatedJson(ValueBody(Value::Object(m)))) if m.is_empty()
+        ));
     }
 
     #[tokio::test]
@@ -8838,6 +9041,616 @@ mod pool_tests {
                     .map(f32::to_bits)
             );
             assert_eq!(got, dec.parse::<f32>().ok().map(f32::to_bits));
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_poll_responses_parity_and_pending_frames() {
+        use crate::responses::ResponsesRequest;
+
+        let run_resp = |body: Vec<u8>| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<ResponsesRequest>::from_request(req, &()).await
+        };
+
+        let accepted: &[&[u8]] = &[
+            br#"{"model":"m","input":"Tell me a bedtime story."}"#,
+            br#"{"input":"reversed order","model":"m"}"#,
+            br#"{"stream":true,"model":"m","input":"hi"}"#,
+            b" {\n  \"model\" : \"m\" ,\n  \"input\" : \"pretty json\"\n} \n",
+            br#"{"\u006dodel":"m","input":"escaped key first"}"#,
+            br#"{"model":"m","input":"escaped key late","temp\u0065rature":0.5}"#,
+            br#"{"model":"m","input":"line1\n\"quoted\"\\slash\u0021 \uD83D\uDE00"}"#,
+            "{\"model\":\"m\",\"input\":\"h\u{00e9}llo \u{1f30d}\"}".as_bytes(),
+            br#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+            br#"{"model":"m","input":"hi","instructions":"Be brief.","max_output_tokens":64,"temperature":0.7,"top_p":0.9,"store":false,"stream":true}"#,
+            br#"{"model":"m","input":"hi","temperature":null,"instructions":null,"max_output_tokens":null,"store":null,"stream":null}"#,
+            br#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],"tool_choice":"auto","text":{"format":{"type":"text"}},"reasoning":{"effort":"medium"},"metadata":{"k":"v"}}"#,
+            br#"{"model":"m","input":"Return json.","text":{"format":{"type":"json_object"}}}"#,
+            br#"{"model":"m","input":"hi","background":true,"parallel_tool_calls":false,"top_k":40,"min_p":0.1,"repetition_penalty":1.1}"#,
+        ];
+
+        for body in accepted {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let Ok(ValidatedJson(direct)) = run_resp(body.to_vec()).await else {
+                panic!(
+                    "direct responses read failed for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                0,
+                "valid responses body bailed to fallback: {}",
+                String::from_utf8_lossy(body)
+            );
+            let Ok(ValidatedJson(stock_req)) = stock::<ResponsesRequest>(Bytes::from_static(body))
+            else {
+                panic!(
+                    "stock responses read failed for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock"),
+                "accepted responses mismatch for {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        // Depth parity across serde_json's 128-level limit on both `poll_serde_direct` (brace in
+        // leading/trailing 255 B) and buried `scan_poll` -> `finish_cold` -> `exceeds_depth`.
+        for (lead_pad, tail_pad) in [(0usize, 0usize), (300usize, 300usize)] {
+            for total_depth in 125..=129usize {
+                let inner = total_depth - 1;
+                let mut body = Vec::with_capacity(96 + lead_pad + tail_pad + inner * 2);
+                body.extend_from_slice(br#"{"model":"m","input":"hi"#);
+                body.resize(body.len() + lead_pad, b'x');
+                body.extend_from_slice(br#"","image":"#);
+                body.resize(body.len() + inner, b'[');
+                body.resize(body.len() + inner, b']');
+                if tail_pad > 0 {
+                    body.extend_from_slice(br#","instructions":""#);
+                    body.resize(body.len() + tail_pad, b'y');
+                    body.push(b'"');
+                }
+                body.push(b'}');
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let direct = run_resp(body.clone()).await;
+                let fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+                let stock_res = stock::<ResponsesRequest>(Bytes::from(body));
+                match (direct, stock_res) {
+                    (Ok(ValidatedJson(d)), Ok(ValidatedJson(s))) => {
+                        assert_eq!(
+                            fallbacks, 0,
+                            "depth {total_depth} ({lead_pad},{tail_pad}) unexpected fallback"
+                        );
+                        assert_eq!(
+                            serde_json::to_value(&d).expect("serialize direct"),
+                            serde_json::to_value(&s).expect("serialize stock"),
+                            "depth {total_depth} ({lead_pad},{tail_pad}) accepted mismatch"
+                        );
+                    }
+                    (Err(de), Err(se)) => {
+                        assert_eq!(
+                            fallbacks, 1,
+                            "depth {total_depth} ({lead_pad},{tail_pad}) expected fallback"
+                        );
+                        assert_eq!(de.status(), se.status(), "depth {total_depth} status");
+                        let db = axum::body::to_bytes(de.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let sb = axum::body::to_bytes(se.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        assert_eq!(
+                            db, sb,
+                            "depth {total_depth} ({lead_pad},{tail_pad}) refusal mismatch"
+                        );
+                    }
+                    (d, s) => panic!(
+                        "depth {total_depth} ({lead_pad},{tail_pad}) outcome mismatch: direct={}, stock={}",
+                        d.is_ok(),
+                        s.is_ok()
+                    ),
+                }
+            }
+        }
+
+        // Buried `{` + chunk-boundary escaped-string depth parity after a scalar or container.
+        for prefix in [
+            br#"","temperature":0.5,"image":{"aaaaaaaaaaaaaaa\"]":"#.as_slice(),
+            br#"","metadata":{},"image":{"aaaaaaaaaaaaaaa\"]":"#.as_slice(),
+        ] {
+            for total_depth in [127usize, 128usize, 129usize] {
+                let mut body = br#"{"model":"m","input":"hi"#.to_vec();
+                body.resize(body.len() + 300, b'x');
+                body.extend_from_slice(prefix);
+                for _ in 0..total_depth - 2 {
+                    body.extend_from_slice(br#"{"k\"]}":"#);
+                }
+                body.push(b'0');
+                body.resize(body.len() + total_depth - 1, b'}');
+                body.extend_from_slice(br#","instructions":""#);
+                body.resize(body.len() + 300, b'y');
+                body.extend_from_slice(br#""}"#);
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let direct = run_resp(body.clone()).await;
+                let fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+                let stock_res = stock::<ResponsesRequest>(Bytes::from(body));
+                match (direct, stock_res) {
+                    (Ok(ValidatedJson(d)), Ok(ValidatedJson(s))) => {
+                        assert_eq!(total_depth, 127, "only depth 127 should be accepted");
+                        assert_eq!(fallbacks, 0, "buried obj depth {total_depth} fallback");
+                        assert_eq!(
+                            serde_json::to_value(&d).expect("serialize direct"),
+                            serde_json::to_value(&s).expect("serialize stock"),
+                            "buried obj depth {total_depth} mismatch"
+                        );
+                    }
+                    (Err(de), Err(se)) => {
+                        assert!(
+                            total_depth >= 128,
+                            "depth {total_depth} must not be rejected"
+                        );
+                        assert_eq!(fallbacks, 1, "buried obj depth {total_depth} fallback");
+                        assert_eq!(de.status(), se.status());
+                        let db = axum::body::to_bytes(de.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let sb = axum::body::to_bytes(se.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        assert!(
+                            String::from_utf8_lossy(&db).contains("recursion limit exceeded"),
+                            "depth {total_depth} expected recursion limit error, got {}",
+                            String::from_utf8_lossy(&db)
+                        );
+                        assert_eq!(db, sb, "buried obj depth {total_depth} refusal mismatch");
+                    }
+                    (d, s) => panic!(
+                        "buried obj depth {total_depth} outcome mismatch: direct={}, stock={}",
+                        d.is_ok(),
+                        s.is_ok()
+                    ),
+                }
+            }
+        }
+
+        let rejected: &[&[u8]] = &[
+            b"{}",
+            br#"{"model":"m"}"#,
+            br#"{"input":"hi"}"#,
+            br#"{"input":"hi","stream":true}"#,
+            br#"{"model":"m","temperature":0.5}"#,
+            br#"{"model":"m","input":""}"#,
+            br#"{"model":"m","input":[]}"#,
+            br#"{"model":"m","input":"hi","unknown_param":1}"#,
+            br#"{"model":"m","model":"m2","input":"hi"}"#,
+            br#"{"model":"m","\u006dodel":"m2","input":"hi"}"#,
+            br#"{"model":"m","input":"a","input":"b"}"#,
+            br#"{"model":"m","input":"hi","store":true,"store":false}"#,
+            br#"{"model":"m","input":"hi",}"#,
+            br#"{"model":"m","input":"hi"} trailing"#,
+            br#"{"model":"m","input":"hi","temperature":0.5"store":true}"#,
+            b"{\"model\":\"m\",\"input\":\"raw\x01ctrl\"}",
+            b"{\"model\":\"m\",\"input\":\"line one\nline two is long\"}",
+            br#"{"model":"m","input":"\uD83D"}"#,
+            br#"{"model":"m","input":"\u+041"}"#,
+            "{\"model\":\"m\",\"input\":\"\\\u{00e9}\"}".as_bytes(),
+            "{\"model\":\"m\",\"input\":\"\\\u{1f680}\"}".as_bytes(),
+            "{\"\\\u{00e9}\":\"m\",\"input\":\"hi\"}".as_bytes(),
+            b"{\"model\":\"m\",\"input\":\"\xff\xfe\"}",
+            br#"{"model":"m","input":"hi","temperature":3.0}"#,
+            br#"{"model":"m","input":"hi","max_output_tokens":0}"#,
+            br#"["model":"m","input":"hi"}"#,
+            br#"{"model":"m","input":"hi",xstore":true}"#,
+            br#"{"model":"m","input":"hi","store"=true}"#,
+            br#"{"model":"m","input":"hi"]"#,
+            br#"{"model":'m","input":"hi"}"#,
+            b"{\"model\":\"m\",\x0c\"input\":\"hi\"}",
+        ];
+        let large_bad_val = format!(
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"hi"}}]}}],"temperature":3.0,"instructions":"{}"}}"#,
+            "z".repeat(240)
+        );
+        let large_trailing = format!("{large_bad_val} trailing");
+        for (body, expect_fb, expect_substr) in rejected
+            .iter()
+            .map(|&b| (b.to_vec(), None, None))
+            .chain([
+                (
+                    br#"{"model":"m","input":"hi","conversation":"conv_1","previous_response_id":"r1"}"#
+                        .to_vec(),
+                    Some(0),
+                    Some("mutually_exclusive_parameters"),
+                ),
+                (large_bad_val.into_bytes(), Some(0), None),
+                (large_trailing.into_bytes(), Some(1), None),
+            ])
+        {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let Err(direct_err) = run_resp(body.clone()).await else {
+                panic!(
+                    "direct responses read must fail for {}",
+                    String::from_utf8_lossy(&body)
+                );
+            };
+            if let Some(fb) = expect_fb {
+                assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), fb);
+            }
+            let Err(stock_err) = stock::<ResponsesRequest>(Bytes::from(body.clone())) else {
+                panic!(
+                    "stock responses read must fail for {}",
+                    String::from_utf8_lossy(&body)
+                );
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            if let Some(sub) = expect_substr {
+                assert!(
+                    String::from_utf8_lossy(&db).contains(sub),
+                    "expected `{sub}` in {}",
+                    String::from_utf8_lossy(&db)
+                );
+            }
+            assert_eq!(
+                db,
+                sb,
+                "rejection mismatch for {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // PendingOne and MultiFrame plain-JSON Responses uploads must stay on direct path.
+        struct PendingFrames(std::collections::VecDeque<Option<Bytes>>);
+        impl http_body::Body for PendingFrames {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(Some(data)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                    }
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+        const PLAIN: &[u8] = br#"{"model":"m","input":"Tell me a story."}"#;
+        const OPT: &[u8] =
+            br#"{"model":"m","input":"hi","instructions":"ok","max_output_tokens":16}"#;
+        type FrameCase<'a> = (&'static [u8], &'a [Option<&'static [u8]>]);
+        let frame_cases: &[FrameCase<'_>] = &[
+            (PLAIN, &[Some(&PLAIN[..14]), None, Some(&PLAIN[14..])]),
+            (
+                OPT,
+                &[Some(&OPT[..12]), Some(&OPT[12..26]), None, Some(&OPT[26..])],
+            ),
+        ];
+        for (full, frames) in frame_cases {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let queued = frames.iter().map(|f| f.map(Bytes::from_static)).collect();
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::new(PendingFrames(queued)))
+                .expect("request builds");
+            let Ok(ValidatedJson(direct)) =
+                ValidatedJson::<ResponsesRequest>::from_request(req, &()).await
+            else {
+                panic!("pending/multi-frame responses read must succeed");
+            };
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+            let Ok(ValidatedJson(stock_req)) = stock::<ResponsesRequest>(Bytes::from_static(full))
+            else {
+                panic!("stock responses read must succeed");
+            };
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock")
+            );
+        }
+
+        const BAD_OPT: &[u8] = br#"{"input":"hi","temperature":0.5}"#;
+        let bad_frame_cases: &[FrameCase<'_>] = &[
+            (BAD_OPT, &[Some(&BAD_OPT[..12]), None, Some(&BAD_OPT[12..])]),
+            (
+                BAD_OPT,
+                &[
+                    Some(&BAD_OPT[..10]),
+                    Some(&BAD_OPT[10..20]),
+                    None,
+                    Some(&BAD_OPT[20..]),
+                ],
+            ),
+        ];
+        for (full, frames) in bad_frame_cases {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let queued = frames.iter().map(|f| f.map(Bytes::from_static)).collect();
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::new(PendingFrames(queued)))
+                .expect("request builds");
+            let Err(direct_err) = ValidatedJson::<ResponsesRequest>::from_request(req, &()).await
+            else {
+                panic!("invalid pending/multi-frame responses read must fail");
+            };
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+            let Err(stock_err) = stock::<ResponsesRequest>(Bytes::from_static(full)) else {
+                panic!("stock responses read must fail");
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(db, sb);
+        }
+    }
+
+    #[tokio::test]
+    async fn interactions_and_realtime_fast_json_matches_stock_across_all_shapes_and_depths() {
+        use crate::{
+            interactions::InteractionsRequest, realtime_session::RealtimeSessionCreateRequest,
+        };
+
+        async fn check_parity<T>(raw: &[u8], expect_fallback: usize)
+        where
+            T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
+        {
+            let bytes = Bytes::copy_from_slice(raw);
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes.clone()))
+                .expect("request builds");
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let direct = ValidatedJson::<T>::from_request(req, &()).await;
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expect_fallback,
+                "single-frame fallback count raw={:?}",
+                String::from_utf8_lossy(raw)
+            );
+            let expected = stock::<T>(bytes.clone());
+            match (direct, expected) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    assert_eq!(
+                        serde_json::to_value(&a).expect("direct ser"),
+                        serde_json::to_value(&b).expect("stock ser"),
+                        "raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(
+                        a.status(),
+                        b.status(),
+                        "raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(ab, bb, "raw={:?}", String::from_utf8_lossy(raw));
+                }
+                (d, e) => panic!(
+                    "parity mismatch ok=({},{}) raw={:?}",
+                    d.is_ok(),
+                    e.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+            if raw.len() >= 4 {
+                struct PendingPair(std::collections::VecDeque<Option<Bytes>>);
+                impl http_body::Body for PendingPair {
+                    type Data = Bytes;
+                    type Error = std::convert::Infallible;
+                    fn poll_frame(
+                        mut self: std::pin::Pin<&mut Self>,
+                        cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+                    {
+                        match self.0.pop_front() {
+                            Some(None) => {
+                                cx.waker().wake_by_ref();
+                                std::task::Poll::Pending
+                            }
+                            Some(Some(d)) => {
+                                std::task::Poll::Ready(Some(Ok(http_body::Frame::data(d))))
+                            }
+                            None => std::task::Poll::Ready(None),
+                        }
+                    }
+                }
+                let mid = raw.len() / 2;
+                let steps = [
+                    Some(Bytes::copy_from_slice(&raw[..mid])),
+                    None,
+                    Some(Bytes::copy_from_slice(&raw[mid..])),
+                ]
+                .into();
+                let preq = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::new(PendingPair(steps)))
+                    .expect("pending request builds");
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let pending = ValidatedJson::<T>::from_request(preq, &()).await;
+                assert_eq!(
+                    STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                    expect_fallback,
+                    "pending-frame fallback count raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+                let expected = stock::<T>(bytes);
+                assert_eq!(
+                    pending.is_ok(),
+                    expected.is_ok(),
+                    "pending parity mismatch raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        }
+
+        let flat_130_items = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(r#"{{"k":"v{i}","n":{i}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let flat_130_tools = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(
+                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"x":{{"type":"string"}}}}}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let arr = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+
+        let int_cases: &[(&[u8], usize)] = &[
+            (br#"{"model":"m","input":"Tell me a short joke."}"#, 0),
+            (br#"{"model":"m","input":"Hi","system_instruction":"Be brief.","previous_interaction_id":"i1","response_mime_type":"text/plain","stream":true,"store":false,"background":false}"#, 0),
+            (br#"{"model":"m","input":"Hi","systemInstruction":"Be brief.","previousInteractionId":"i1","responseMimeType":"text/plain"}"#, 0),
+            (br#"{"agent":"research","input":"Deep dive","background":true,"store":false,"stream":null}"#, 0),
+            (br#"{"model":"m\n1","input":"line1\n\"quoted\"\t\\\u00e9\uD83D\uDE00","system_instruction":"a\/b\b\f\r"}"#, 0),
+            ("{\"model\":\"モデル\",\"input\":\"こんにちは世界 🚀 café résumé\"}".as_bytes(), 0),
+            (br#"{"\u006dod\u0065l":"m","input":"Tell me a short joke."}"#, 0),
+            (br#"{"model":"m","input":"Hi","system\u0049nstruction":"Be brief.","\u0073tream":true}"#, 0),
+            (b"{\n  \"model\" : \"m\",\n  \"input\" : \"Hi\",\n  \"stream\" : false\n}\n", 0),
+            (br#"{"model":"m","input":"hi","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"{"model":"m","input":"hi","response_format":{"$serde_json::private::RawValue":"[]"},"response_mime_type":"application/json"}"#, 0),
+            (br#"{"model":"  ","input":"hi"}"#, 0),
+            (br#"{"model":"m","input":"   "}"#, 0),
+            (br#"{"model":"m","input":"hi","background":true}"#, 0),
+            (br#"{"model":"m","input":"hi","extra_key":42}"#, 0),
+            (br#"{"model":"m","input":"a","input":"b"}"#, 1),
+            (br#"{"model":"m","input":"\uD800\u0041"}"#, 1),
+            (br#"{"model":"m","input":"\uD800\u0000"}"#, 1),
+            (br#"{"\uD800\u0041":"m","input":"hi"}"#, 1),
+            (br#"{"model":"m","input":"\u+041"}"#, 1),
+            (br#"{"model":"m","input":"\u-041"}"#, 1),
+            ("{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes(), 1),
+            ("{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes(), 1),
+            (br#"{"model":"a","model":"b","input":"hi"}"#, 1),
+            (br#"{"model":"m"}"#, 1),
+            (br#"{"model":"m","stream":true}"#, 1),
+            (b"{}", 1),
+            (br#"{"model":"m","input":"hi"} trailing"#, 1),
+            (b"{\"model\":\"m\",\"input\":\"bad\xffbyte\"}", 1),
+        ];
+        for &(raw, fb) in int_cases {
+            check_parity::<InteractionsRequest>(raw, fb).await;
+        }
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","tools":{flat_130_tools}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","extra":{flat_130_items}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"hi","x":{{"a":{},"a":0}}}}"#,
+                arr(126)
+            )
+            .as_bytes(),
+            1,
+        )
+        .await;
+        for depth in 125..=129 {
+            let raw = format!(r#"{{"model":"m","input":"hi","x":{}}}"#, arr(depth));
+            check_parity::<InteractionsRequest>(raw.as_bytes(), usize::from(depth >= 127)).await;
+        }
+
+        let rt_cases: &[(&[u8], usize)] = &[
+            (br#"{"type":"realtime","model":"m"}"#, 0),
+            (br#"{"type":"realtime","model":"gpt-4o-realtime","instructions":"Be concise."}"#, 0),
+            (br#"{"type":"realtime","model":"m","output_modalities":null}"#, 0),
+            (br#"{"extra":1,"model":"gpt-4o-realtime","type":"realtime","extra2":{"a":[1,2]},"extra3":"str"}"#, 0),
+            (br#"{"type":"r\u0065altime","model":"m\n1","instructions":"line1\n\"hi\"\u00e9\uD83D\uDE00"}"#, 0),
+            ("{\"type\":\"realtime\",\"model\":\"モデル\",\"instructions\":\"こんにちは 🚀\"}".as_bytes(), 0),
+            (br#"{"\u0074ype":"realtime","model":"m"}"#, 0),
+            (br#"{"type":"realtime","model":"m","inst\u0072uctions":"Be brief."}"#, 0),
+            (b"{\n  \"type\" : \"realtime\",\n  \"model\" : \"m\",\n  \"instructions\" : \"Hi\"\n}\n", 0),
+            (br#"{"type":"realtime","model":"m","x":"\uD800\u0041"}"#, 0),
+            (br#"{"type":"realtime","model":"m","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"{"type":"realtime","model":"   "}"#, 0),
+            (br#"{"type":"realtime","instructions":"hi"}"#, 0),
+            (br#"{"type":"realtime","model":"\uD800\u0041"}"#, 1),
+            (br#"{"type":"realtime","model":"\u+041"}"#, 1),
+            ("{\"type\":\"realtime\",\"model\":\"\\é\"}".as_bytes(), 1),
+            ("{\"type\":\"realtime\",\"model\":\"\\🚀\"}".as_bytes(), 1),
+            (br#"{"type":"realtime","model":"a","model":"b"}"#, 1),
+            (br#"{"type":"realtime"}"#, 1),
+            (br#"{"model":"m"}"#, 1),
+            (b"{}", 1),
+            (br#"{"type":"realtime","model":"m"} trailing"#, 1),
+            (b"{\"type\":\"realtime\",\"model\":\"bad\xffbyte\"}", 1),
+        ];
+        for &(raw, fb) in rt_cases {
+            check_parity::<RealtimeSessionCreateRequest>(raw, fb).await;
+        }
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(r#"{{"type":"realtime","model":"m","extra":{flat_130_items}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(r#"{{"type":"realtime","model":"m","tools":{flat_130_tools}}}"#).as_bytes(),
+            1,
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
+            )
+            .as_bytes(),
+            0,
+        )
+        .await;
+        for depth in 125..=129 {
+            let raw = format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, arr(depth));
+            check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), 0).await;
+        }
+        for (depth, fb) in [(125, 0), (126, 1)] {
+            for prefix in ["", r#""instructions":"hi","#] {
+                let raw = format!(
+                    r#"{{"type":"realtime","model":"m",{prefix}"tool_choice":{{"type":"function","name":"f","x":{}}}}}"#,
+                    arr(depth)
+                );
+                check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), fb).await;
+            }
         }
     }
 }

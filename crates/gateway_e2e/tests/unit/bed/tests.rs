@@ -47,6 +47,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 listed: true,
                 alive: true,
                 prior_received: 0,
+                prior_aborts: 0,
                 prior_received_at_replace: 0,
                 replaced_at: None,
                 prior_receipts: Vec::new(),
@@ -237,7 +238,7 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
 
 pub(crate) fn idle_admin(listener: &str, requests: u64) -> String {
     let body = json!({
-        "workers": [{ "worker": listener, "requests": requests }],
+        "workers": [{ "worker": listener, "requests": requests, "aborts": { "count": 0 } }],
         "records": [],
         "next": 0,
     });
