@@ -84,11 +84,11 @@ pub(super) struct Connection {
     pub(super) end: Arc<End>,
 }
 
-/// How a connection ended, as the calls on it read their failures. h2
-/// reports a connection that went away as an I/O error with no frame
-/// reason, the same whether the socket failed under the call or this side
-/// dropped the connection at the keep-alive timeout; the difference is
-/// recorded here.
+/// How a connection ended, as calls on it read their failures: h2 reports a gone connection as an
+/// I/O error with no frame reason whether the socket failed or this side dropped it at keep-alive
+/// timeout, so the difference is recorded here. A connection dialled on a current-thread runtime
+/// also records `current_thread_runtime` and serves only that runtime (other runtimes dial their
+/// own), while production multi-thread runtimes keep `None`.
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
@@ -96,16 +96,19 @@ pub(super) struct End {
 }
 
 impl End {
-    pub(super) fn on_current_runtime() -> Self {
+    pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
         let handle = tokio::runtime::Handle::current();
-        let current_thread_runtime = matches!(
+        matches!(
             handle.runtime_flavor(),
             tokio::runtime::RuntimeFlavor::CurrentThread
         )
-        .then(|| handle.id());
+        .then(|| handle.id())
+    }
+
+    pub(super) fn on_current_runtime() -> Self {
         Self {
             keep_alive_timed_out: AtomicBool::new(false),
-            current_thread_runtime,
+            current_thread_runtime: Self::current_thread_runtime_id(),
         }
     }
 
@@ -215,6 +218,16 @@ impl DialFailure {
         )
     }
 
+    pub(super) fn foreign_runtime(peer: &dyn fmt::Display) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            Self {
+                with_peer: format!("{peer}: dial produced a connection on another runtime"),
+                without_peer: "dial produced a connection on another runtime".to_owned(),
+            },
+        )
+    }
+
     fn no_address(host: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -281,11 +294,11 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline)).await
+            connect_io(stream, peer, dial_deadline, true).await
         })
         .await;
     }
-    connect_io(socket, peer, None).await
+    connect_io(socket, peer, dial_deadline, false).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -330,16 +343,23 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
-    verify_by: Option<Instant>,
+    dial_deadline: crate::RequestDeadline,
+    verify_peer: bool,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (requests, mut driver) = open(io, STREAM_WINDOW, CONNECTION_WINDOW).await?;
+    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
+    if Instant::now() >= deadline {
+        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
+    }
+    let (requests, mut driver) = timeout_at(deadline, open(io, STREAM_WINDOW, CONNECTION_WINDOW))
+        .await
+        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
     let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
-    if let Some(deadline) = verify_by {
+    if verify_peer {
         let res = match pings.send_ping(Ping::opaque()) {
             Err(e) => Err(e.to_string()),
             Ok(()) => tokio::select! {
@@ -372,6 +392,28 @@ where
         }
     });
     Ok(Connection { requests, end })
+}
+
+#[cfg(feature = "test-util")]
+pub(super) async fn connect_with<F, Fut, IO>(
+    connector: &F,
+    peer: &str,
+    dial_deadline: crate::RequestDeadline,
+) -> Result<Connection, BoxError>
+where
+    F: Fn() -> Fut + Sync,
+    Fut: Future<Output = io::Result<IO>> + Send,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
+    if Instant::now() >= deadline {
+        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
+    }
+    let io = timeout_at(deadline, connector())
+        .await
+        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
+        .map_err(|e| DialFailure::at(&peer, &e))?;
+    connect_io(io, peer.to_owned(), dial_deadline, false).await
 }
 
 /// The HTTP/2 handshake over `io` with the given receive windows and the
