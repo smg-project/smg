@@ -153,6 +153,17 @@ pub trait Encoder: Send + Sync {
     fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>>;
 }
 
+/// Decoded-byte state currently withheld inside an incremental decoder (not yet emitted to the
+/// caller or counted in `StopSequenceDecoder::decoded_bytes`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingDecode {
+    /// Complete decoded UTF-8 bytes currently held back (for example, text ending in U+FFFD).
+    pub settled_bytes: usize,
+    /// Whether an incomplete trailing UTF-8 byte sequence is also withheld and not yet counted in
+    /// `settled_bytes`.
+    pub unresolved_tail: bool,
+}
+
 /// Per-stream state that turns generated token ids into text one at a time.
 pub trait IncrementalDecoder: Send + Sync {
     /// Returns empty text when the token only extends a multi-byte character or is skipped.
@@ -176,10 +187,10 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
-    /// Decoded UTF-8 bytes currently withheld inside the decoder awaiting a later token or
-    /// `finish_into` (for example, output ending in U+FFFD).
-    fn pending_decoded_bytes(&self) -> usize {
-        0
+    /// Decoded-byte state currently withheld inside the decoder awaiting a later token or
+    /// `finish_into` (for example, output ending in U+FFFD or an incomplete UTF-8 lead byte).
+    fn pending_decode_state(&self) -> PendingDecode {
+        PendingDecode::default()
     }
 
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that

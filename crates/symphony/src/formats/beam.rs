@@ -732,15 +732,16 @@ mod tests {
     fn past_the_end_rejecting_malformed_range_retains_later_valid_stop_across_splits() {
         use crate::{
             event::Events,
-            input::{EngineFinish, Input},
+            input::{EngineFinish, Input, TokenSpan},
             parser::Parser,
         };
 
         let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
-        for pieces in [
-            vec!["xé<|return|>tail"],
-            vec!["x", "é<|return|>tail"],
-            vec!["x", "é", "<|return|>", "tail"],
+        for (with_second, pieces, expected) in [
+            (true, vec!["xé<|return|>tail"], Some("tail")),
+            (true, vec!["x", "é<|return|>tail"], Some("tail")),
+            (true, vec!["x", "é", "<|return|>", "tail"], Some("tail")),
+            (false, vec!["x", "é<|return|>tail"], None),
         ] {
             let mut engine = Engine::new(beam(), Declared::default())
                 .past_the_end()
@@ -756,15 +757,25 @@ mod tests {
                 )
                 .expect("prompt");
             engine.note_stop_range(0..2);
-            engine.note_stop_range(3..13);
-            for piece in &pieces {
+            if with_second {
+                engine.note_stop_range(3..13);
+            }
+            for (idx, piece) in pieces.iter().enumerate() {
+                let id = (idx + 1) as u32;
+                let ids = [id];
+                let spans = [TokenSpan {
+                    token_id: id,
+                    start: 0,
+                    end: piece.len(),
+                    continued: false,
+                }];
                 let mut local = Events::new();
                 engine
                     .feed(
                         Input::Delta {
-                            token_ids: &[],
+                            token_ids: &ids,
                             text: piece,
-                            spans: &[],
+                            spans: &spans,
                         },
                         &mut local,
                     )
@@ -789,8 +800,8 @@ mod tests {
             let message = adapt::chat::message(0, &events).message;
             assert_eq!(
                 message.content.as_deref(),
-                Some("tail"),
-                "pieces={pieces:?}"
+                expected,
+                "with_second={with_second} pieces={pieces:?}"
             );
         }
     }

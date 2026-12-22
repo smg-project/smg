@@ -366,11 +366,11 @@ impl Sequence {
     }
 
     #[inline]
-    pub(crate) fn pending_decoded_bytes(&self) -> usize {
+    pub(crate) fn pending_decode_state(&self) -> crate::traits::PendingDecode {
         match &self.incremental {
-            DecoderSlot::Incremental(decoder) => decoder.pending_decoded_bytes(),
-            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_decoded_bytes(),
-            DecoderSlot::Other(ColdByteFallback(None)) => window_pending_decoded_bytes(
+            DecoderSlot::Incremental(decoder) => decoder.pending_decode_state(),
+            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_decode_state(),
+            DecoderSlot::Other(ColdByteFallback(None)) => window_pending_decode_state(
                 self.tokenizer.as_ref(),
                 &self.token_ids,
                 &self.cached_prefix,
@@ -447,24 +447,34 @@ impl Sequence {
 }
 
 #[inline]
-pub(crate) fn window_pending_decoded_bytes(
+pub(crate) fn window_pending_decode_state(
     tokenizer: &dyn TokenizerTrait,
     token_ids: &[TokenIdType],
     cached_prefix: &str,
     prefix_index: usize,
     skip_special_tokens: bool,
-) -> usize {
+) -> crate::traits::PendingDecode {
     if token_ids.len() <= prefix_index {
-        return 0;
+        return crate::traits::PendingDecode::default();
     }
     let Ok(decoded) = tokenizer.decode(token_ids, skip_special_tokens) else {
-        return 0;
+        return crate::traits::PendingDecode::default();
     };
     let mut split_at = cached_prefix.len().min(decoded.len());
     while !decoded.is_char_boundary(split_at) && split_at > 0 {
         split_at -= 1;
     }
-    decoded.len().saturating_sub(split_at)
+    let pending = &decoded[split_at..];
+    if tokenizer.uses_byte_fallback() && pending.ends_with('\u{FFFD}') {
+        return crate::traits::PendingDecode {
+            settled_bytes: pending.trim_end_matches('\u{FFFD}').len(),
+            unresolved_tail: true,
+        };
+    }
+    crate::traits::PendingDecode {
+        settled_bytes: pending.len(),
+        unresolved_tail: false,
+    }
 }
 
 #[cfg(test)]

@@ -1660,18 +1660,25 @@ impl IncrementalDecoder for ByteLevelIncremental {
         self.reported = false;
     }
 
-    fn pending_decoded_bytes(&self) -> usize {
+    fn pending_decode_state(&self) -> crate::traits::PendingDecode {
         if self.fast_limit != 0 || self.fed as u64 == self.pending.seed_fed() {
-            return 0;
+            return crate::traits::PendingDecode::default();
         }
         let deferred_len = usize::from(self.deferred_len);
         if deferred_len != 0 {
             let deferred_start = self.pending.checked;
             let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
-            return deferred_len - trailing_lead_len(first_token);
+            let tail_len = trailing_lead_len(first_token);
+            return crate::traits::PendingDecode {
+                settled_bytes: deferred_len - tail_len,
+                unresolved_tail: tail_len != 0 || self.deferred_extra_len != 0,
+            };
         }
         let end = cut_start(&self.pending.bytes);
-        String::from_utf8_lossy(&self.pending.bytes[..end]).len()
+        crate::traits::PendingDecode {
+            settled_bytes: String::from_utf8_lossy(&self.pending.bytes[..end]).len(),
+            unresolved_tail: end < self.pending.bytes.len(),
+        }
     }
 
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {

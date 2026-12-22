@@ -620,16 +620,18 @@ impl ByteFallbackStream {
     }
 
     #[inline]
-    pub(crate) fn pending_decoded_bytes(&self) -> usize {
-        self.window.as_ref().map_or(0, |w| {
-            crate::sequence::window_pending_decoded_bytes(
-                self.tokenizer.as_ref(),
-                &w.token_ids,
-                &w.cached_prefix,
-                w.prefix_index,
-                self.skip_special_tokens,
-            )
-        })
+    pub(crate) fn pending_decode_state(&self) -> crate::traits::PendingDecode {
+        self.window
+            .as_ref()
+            .map_or_else(crate::traits::PendingDecode::default, |w| {
+                crate::sequence::window_pending_decode_state(
+                    self.tokenizer.as_ref(),
+                    &w.token_ids,
+                    &w.cached_prefix,
+                    w.prefix_index,
+                    self.skip_special_tokens,
+                )
+            })
     }
 
     #[cold]

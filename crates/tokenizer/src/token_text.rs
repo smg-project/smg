@@ -642,6 +642,17 @@ impl IncrementalDecoder for TokenTextStream {
         self.seed_held = false;
     }
 
+    fn pending_decode_state(&self) -> crate::traits::PendingDecode {
+        crate::traits::PendingDecode {
+            settled_bytes: if self.seed_held {
+                0
+            } else {
+                self.pending.len()
+            },
+            unresolved_tail: false,
+        }
+    }
+
     /// A seed ending in U+FFFD is held in `pending` until a generated token settles it (or `finish`
     /// after at least one generated token).
     #[cold]

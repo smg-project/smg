@@ -313,11 +313,16 @@ impl StopSequenceDecoder {
         self.decoded_bytes
     }
 
-    /// Decoded UTF-8 bytes currently held inside the underlying incremental decoder (not yet
+    /// Decoded-byte state currently held inside the underlying incremental decoder (not yet
     /// counted in [`Self::decoded_bytes`]).
     #[inline]
-    pub fn pending_decoded_bytes(&self) -> usize {
-        self.sequence.pending_decoded_bytes()
+    pub fn pending_decode_state(&self) -> traits::PendingDecode {
+        self.sequence.pending_decode_state()
+    }
+
+    /// Standalone decoded text for `token_id` under this decoder's `skip_special_tokens` setting.
+    pub fn decode_token(&self, token_id: TokenIdType) -> Result<String> {
+        self.sequence.decode_token(token_id)
     }
 
     /// Whether `token_id` is one of the request's stop token IDs, hidden or visible.
@@ -1578,6 +1583,82 @@ mod tests {
         assert!(
             automaton_bytes <= 64 * stop_bytes,
             "{automaton_bytes} bytes of automaton for {stop_bytes} stop bytes"
+        );
+    }
+
+    #[test]
+    fn pending_decode_state_tracks_metaspace_and_byte_level_withheld_tokens() {
+        let ms_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {"\u{2581}": 0, "<unk>": 1, "z\u{FFFD}": 4, "last": 6}
+            },
+            "decoder": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}
+        });
+        let ms_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ms_file.path(), serde_json::to_vec(&ms_def).unwrap()).unwrap();
+        let ms_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(ms_file.path().to_str().unwrap()).unwrap(),
+        );
+        assert!(ms_tok.sequence_decoder(false).is_some());
+        let mut ms_dec = StopSequenceDecoder::new(ms_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        ms_dec.process_token_into(4, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            ms_dec.pending_decode_state(),
+            crate::traits::PendingDecode {
+                settled_bytes: "z\u{FFFD}".len(),
+                unresolved_tail: false,
+            }
+        );
+        ms_dec.process_token_into(6, &mut out).unwrap();
+        assert_eq!(out, "z\u{FFFD}last");
+        assert_eq!(
+            ms_dec.pending_decode_state(),
+            crate::traits::PendingDecode::default()
+        );
+
+        let bl_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "vocab": {"\u{00C3}": 0, "\u{00A9}": 1, "h": 2},
+                "merges": []
+            },
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+        });
+        let bl_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bl_file.path(), serde_json::to_vec(&bl_def).unwrap()).unwrap();
+        let bl_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(bl_file.path().to_str().unwrap()).unwrap(),
+        );
+        assert!(bl_tok.sequence_decoder(false).is_some());
+        let mut bl_dec = StopSequenceDecoder::new(bl_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        bl_dec.process_token_into(0, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            bl_dec.pending_decode_state(),
+            crate::traits::PendingDecode {
+                settled_bytes: 0,
+                unresolved_tail: true,
+            }
+        );
+        let tok_h = bl_dec.decode_token(2).unwrap();
+        assert_eq!(tok_h, "h");
+        let (_, origin) = bl_dec
+            .process_token_into_with_origin(2, &mut out, Some(tok_h.as_str()))
+            .unwrap();
+        assert_eq!(out, "\u{FFFD}h");
+        assert_eq!(origin, Some(3..4));
+        assert_eq!(
+            bl_dec.pending_decode_state(),
+            crate::traits::PendingDecode::default()
         );
     }
 }
