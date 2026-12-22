@@ -876,7 +876,8 @@ It builds the protocol and the clients, and no part of the controller.
   A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
   A certificate that does not parse is passed over beside one that does.
 
-- A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- A gRPC worker of the list gets each advertised model's tokenizer from its `tokenizer_path` or `model_path` label, else `--tokenizer-path` or `--model-path`, else its `model_id` label or that model's ID.
+  If loading that source fails, the gateway fetches the worker's bundle via `GetTokenizer`.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.

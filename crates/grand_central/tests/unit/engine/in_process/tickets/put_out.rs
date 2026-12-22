@@ -1160,6 +1160,7 @@ fn non_fifo_lines_up_and_full_queue_starved_exit_promote_deferred_head_once() {
         part: Part {
             tokens,
             uncached: 0,
+            output: 0,
         },
         ..asked(-5, seed)
     };

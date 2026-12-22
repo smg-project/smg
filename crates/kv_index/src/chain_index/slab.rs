@@ -320,11 +320,7 @@ impl RunSlab {
             }
         };
         slot.get_or_init(|| {
-            let base = if self.live_words.load(Ordering::Acquire) <= 1 {
-                1
-            } else {
-                self.words
-            };
+            let base = self.live_words.load(Ordering::Acquire).clamp(1, self.words);
             RunChunk {
                 arrays: Box::new(RunArrays {
                     runs: std::array::from_fn(|_| Run::blank()),

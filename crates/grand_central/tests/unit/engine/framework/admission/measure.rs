@@ -38,6 +38,7 @@ fn of(tokens: u32) -> Part {
     Part {
         tokens,
         uncached: 0,
+        output: 0,
     }
 }
 
@@ -80,6 +81,7 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
         token: 0.0,
         uncached: 0.0,
         pool: FIRST,
+        ..Measure::NONE
     };
     let tokens = Measure {
         room: 600.0,
@@ -88,6 +90,7 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
         token: 1.0,
         uncached: 0.0,
         pool: FIRST,
+        ..Measure::NONE
     };
     assert_eq!(load_limits.measure(0), requests);
 
@@ -242,6 +245,7 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
         token: 1.0,
         uncached: 0.0,
         pool: FIRST,
+        ..Measure::NONE
     };
     assert_eq!(tokens.left_by(of(400), FIRST), Some(200.0));
     assert_eq!(tokens.left_by(of(600), FIRST | DECODES), Some(0.0));
@@ -271,6 +275,7 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     let stated = Part {
         tokens: 800,
         uncached: 300,
+        output: 0,
     };
     assert_eq!(left.left_by(stated, FIRST), Some(700.0));
     assert_eq!(left.left_by(of(800), FIRST), Some(200.0));
