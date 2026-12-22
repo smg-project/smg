@@ -448,7 +448,8 @@ impl ProviderProfile {
         canonical: Option<&str>,
         matches: impl Fn(&str) -> bool,
     ) -> bool {
-        // A K3.1 alias cannot give a K3 renderer a fourth effort level.
+        // Only the route knows which checkpoint is live. A K2 alias gets K3 rules here,
+        // and a K3.1 alias cannot give a K3 renderer a fourth effort level.
         if self == Self::Kimi {
             if let Some(served) = canonical.filter(|name| kimi::is_k3_name(name)) {
                 return matches(served);
