@@ -440,3 +440,625 @@ fn concurrent_lanes_and_readers_end_in_the_reference_state() {
         "distinct block counter"
     );
 }
+
+mod chain_split_races {
+    //! Concurrent run-split and chain-append invariants of `ChainIndex`.
+
+    use std::{
+        collections::BTreeMap,
+        hint::spin_loop,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        thread,
+    };
+
+    use kv_index::{ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, StoredBlock};
+
+    use super::common::{blocks_of, content};
+
+    const SKEWS: &[usize] = &[0, 1, 2, 4, 8, 16, 32, 64, 128, 256];
+    const SINGLE_ROUNDS: usize = 320;
+    const BATCH_ROUNDS: usize = 40;
+    const BATCH_SIZE: usize = 8;
+    const CONTENDED_ROUNDS: usize = 160;
+
+    // Atomic reusable barrier that releases waiters on abort so a failing assertion never hangs.
+    struct SyncGate {
+        parties: usize,
+        arrived: AtomicUsize,
+        phase: AtomicUsize,
+        aborted: AtomicBool,
+    }
+
+    impl SyncGate {
+        fn new(parties: usize) -> Self {
+            Self {
+                parties,
+                arrived: AtomicUsize::new(0),
+                phase: AtomicUsize::new(0),
+                aborted: AtomicBool::new(false),
+            }
+        }
+
+        fn abort(&self) {
+            self.aborted.store(true, Ordering::Release);
+        }
+
+        fn is_aborted(&self) -> bool {
+            self.aborted.load(Ordering::Acquire)
+        }
+
+        fn wait(&self) -> bool {
+            if self.is_aborted() {
+                return false;
+            }
+            let current = self.phase.load(Ordering::Acquire);
+            if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.parties {
+                self.arrived.store(0, Ordering::Relaxed);
+                self.phase.store(current.wrapping_add(1), Ordering::Release);
+                return !self.is_aborted();
+            }
+            let mut spins = 0u32;
+            while self.phase.load(Ordering::Acquire) == current {
+                if self.is_aborted() {
+                    return false;
+                }
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(64) {
+                    thread::yield_now();
+                } else {
+                    spin_loop();
+                }
+            }
+            !self.is_aborted()
+        }
+    }
+
+    struct AbortOnPanic<'a>(&'a SyncGate);
+
+    impl Drop for AbortOnPanic<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.abort();
+            }
+        }
+    }
+
+    fn spin_skew(round: usize, slot: usize, slots: usize) {
+        let iters = if round % slots == slot {
+            SKEWS[(round / slots) % SKEWS.len()]
+        } else {
+            0
+        };
+        for _ in 0..iters {
+            spin_loop();
+        }
+    }
+
+    fn scores_of(
+        index: &ChainIndex,
+        contents: &[ContentHash],
+        early_exit: bool,
+    ) -> BTreeMap<u32, u32> {
+        index
+            .find_matches(contents, early_exit)
+            .scores
+            .into_iter()
+            .collect()
+    }
+
+    struct SplitAppendCase {
+        blocks: Vec<StoredBlock>,
+        full_query: Vec<ContentHash>,
+        truncated_query: Vec<ContentHash>,
+    }
+
+    impl SplitAppendCase {
+        fn new(stream: u64) -> Self {
+            let full_query = vec![
+                content(stream, 0),
+                content(stream, 1),
+                content(stream, 2),
+                content(stream, 3),
+                content(stream + 1_000_000, 4),
+            ];
+            let truncated_query = vec![full_query[0], full_query[1], full_query[4]];
+            let blocks = blocks_of(&full_query);
+            Self {
+                blocks,
+                full_query,
+                truncated_query,
+            }
+        }
+    }
+
+    struct ContendedCase {
+        blocks_c: Vec<StoredBlock>,
+        blocks_d: Vec<StoredBlock>,
+        full_c: Vec<ContentHash>,
+        full_d: Vec<ContentHash>,
+        truncated_c: Vec<ContentHash>,
+        truncated_d: Vec<ContentHash>,
+    }
+
+    impl ContendedCase {
+        fn new(stream: u64) -> Self {
+            let base = [
+                content(stream, 0),
+                content(stream, 1),
+                content(stream, 2),
+                content(stream, 3),
+            ];
+            let tail_c = content(stream + 2_000_000, 4);
+            let tail_d = content(stream + 3_000_000, 4);
+            let full_c = vec![base[0], base[1], base[2], base[3], tail_c];
+            let full_d = vec![base[0], base[1], base[2], base[3], tail_d];
+            let truncated_c = vec![base[0], base[1], tail_c];
+            let truncated_d = vec![base[0], base[1], tail_d];
+            let blocks_c = blocks_of(&full_c);
+            let blocks_d = blocks_of(&full_d);
+            Self {
+                blocks_c,
+                blocks_d,
+                full_c,
+                full_d,
+                truncated_c,
+                truncated_d,
+            }
+        }
+    }
+
+    fn assert_split_append_case(
+        index: &ChainIndex,
+        case: &SplitAppendCase,
+        w0: u32,
+        w1: u32,
+        label: &str,
+    ) {
+        let truncated = scores_of(index, &case.truncated_query, false);
+        assert_ne!(
+            truncated.get(&w1),
+            Some(&3),
+            "{label}: appended block attached at the split offset instead of behind block 3"
+        );
+        assert_eq!(
+            truncated,
+            BTreeMap::from([(w0, 1), (w1, 2)]),
+            "{label}: truncated query scores"
+        );
+        assert_eq!(
+            scores_of(index, &case.full_query, false),
+            BTreeMap::from([(w0, 1), (w1, 5)]),
+            "{label}: full chain scores"
+        );
+    }
+
+    fn assert_valid_truncated(
+        scores: &BTreeMap<u32, u32>,
+        workers: [u32; 6],
+        round: usize,
+        label: &str,
+    ) {
+        let [w0, w1, w2, w3, w4, w5] = workers;
+        assert_eq!(
+            scores.len(),
+            6,
+            "round {round} {label}: all workers present"
+        );
+        assert!(
+            matches!(scores.get(&w0), Some(1 | 2)),
+            "round {round} {label}: unexpected splitter score {:?}",
+            scores.get(&w0)
+        );
+        assert_ne!(
+            scores.get(&w1),
+            Some(&3),
+            "round {round} {label}: worker 1 tail attached at truncated run end"
+        );
+        assert_ne!(
+            scores.get(&w2),
+            Some(&3),
+            "round {round} {label}: worker 2 tail attached at truncated run end"
+        );
+        assert_eq!(scores.get(&w1), Some(&2), "round {round} {label}: w1");
+        assert_eq!(scores.get(&w2), Some(&2), "round {round} {label}: w2");
+        assert_eq!(scores.get(&w3), Some(&1), "round {round} {label}: w3");
+        assert_eq!(scores.get(&w4), Some(&2), "round {round} {label}: w4");
+        assert_eq!(scores.get(&w5), Some(&2), "round {round} {label}: w5");
+    }
+
+    fn assert_valid_full(
+        scores: &BTreeMap<u32, u32>,
+        splitter: u32,
+        tail_owner: u32,
+        other_appender: u32,
+        prefixes: [u32; 3],
+        round: usize,
+        label: &str,
+    ) {
+        let [w3, w4, w5] = prefixes;
+        assert_eq!(
+            scores.len(),
+            6,
+            "round {round} {label}: all workers present"
+        );
+        assert!(
+            matches!(scores.get(&splitter), Some(1 | 4)),
+            "round {round} {label}: unexpected splitter score {:?}",
+            scores.get(&splitter)
+        );
+        assert!(
+            matches!(scores.get(&tail_owner), Some(4 | 5)),
+            "round {round} {label}: unexpected tail owner score {:?}",
+            scores.get(&tail_owner)
+        );
+        assert_eq!(
+            scores.get(&other_appender),
+            Some(&4),
+            "round {round} {label}: other appender"
+        );
+        assert_eq!(scores.get(&w3), Some(&1), "round {round} {label}: w3");
+        assert_eq!(scores.get(&w4), Some(&2), "round {round} {label}: w4");
+        assert_eq!(scores.get(&w5), Some(&3), "round {round} {label}: w5");
+    }
+
+    fn build_contended_reference(workers: [u32; 6], case: &ContendedCase) -> ReferenceIndexer {
+        let [w0, w1, w2, w3, w4, w5] = workers;
+        let mut reference = ReferenceIndexer::new();
+        assert!(reference
+            .apply_stored(w0, &case.blocks_c[..4], None)
+            .is_ok());
+        reference.apply_removed(w0, &[case.blocks_c[1].seq_hash]);
+        assert!(reference
+            .apply_stored(w1, &case.blocks_c[..4], None)
+            .is_ok());
+        assert!(reference
+            .apply_stored(w1, &case.blocks_c[4..5], Some(case.blocks_c[3].seq_hash))
+            .is_ok());
+        assert!(reference
+            .apply_stored(w2, &case.blocks_d[..4], None)
+            .is_ok());
+        assert!(reference
+            .apply_stored(w2, &case.blocks_d[4..5], Some(case.blocks_d[3].seq_hash))
+            .is_ok());
+        assert!(reference
+            .apply_stored(w3, &case.blocks_c[..1], None)
+            .is_ok());
+        assert!(reference
+            .apply_stored(w4, &case.blocks_c[..2], None)
+            .is_ok());
+        assert!(reference
+            .apply_stored(w5, &case.blocks_c[..3], None)
+            .is_ok());
+        reference
+    }
+
+    fn run_contended_appender(
+        index: &ChainIndex,
+        gate: &SyncGate,
+        writers_left: &AtomicUsize,
+        worker: u32,
+        skew_slot: usize,
+        cases: &[ContendedCase],
+        pick_blocks: fn(&ContendedCase) -> &[StoredBlock],
+    ) {
+        let _guard = AbortOnPanic(gate);
+        let mut map = ChainBlockMap::default();
+        for (round, case) in cases.iter().enumerate() {
+            let blocks = pick_blocks(case);
+            if !gate.wait() {
+                return;
+            }
+            assert!(index
+                .apply_stored(worker, &blocks[..4], None, &mut map)
+                .is_ok());
+            if !gate.wait() {
+                return;
+            }
+            spin_skew(round, skew_slot, 3);
+            assert!(index
+                .apply_stored(worker, &blocks[4..5], Some(blocks[3].seq_hash), &mut map)
+                .is_ok());
+            writers_left.fetch_sub(1, Ordering::Release);
+            if !gate.wait() || !gate.wait() {
+                return;
+            }
+            index.apply_cleared(worker, &mut map);
+            if !gate.wait() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_split_and_append_preserves_chain_attachment() {
+        let index = ChainIndex::with_max_workers(8);
+        let w0 = index.intern_worker("w0").expect("worker 0");
+        let w1 = index.intern_worker("w1").expect("worker 1");
+
+        let single_cases: Vec<SplitAppendCase> = (0..SINGLE_ROUNDS)
+            .map(|round| SplitAppendCase::new(1 + round as u64))
+            .collect();
+        let batch_cases: Vec<Vec<SplitAppendCase>> = (0..BATCH_ROUNDS)
+            .map(|batch| {
+                let base = 10_000 + (batch * BATCH_SIZE) as u64;
+                (0..BATCH_SIZE)
+                    .map(|item| SplitAppendCase::new(base + item as u64))
+                    .collect()
+            })
+            .collect();
+
+        let gate = SyncGate::new(2);
+        thread::scope(|scope| {
+            let _scope_guard = AbortOnPanic(&gate);
+            scope.spawn(|| {
+                let _guard = AbortOnPanic(&gate);
+                let mut map0 = ChainBlockMap::default();
+                for (round, case) in single_cases.iter().enumerate() {
+                    assert!(index
+                        .apply_stored(w0, &case.blocks[..4], None, &mut map0)
+                        .is_ok());
+                    if !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                    spin_skew(round, 1, 2);
+                    index.apply_removed(w0, &[case.blocks[1].seq_hash], &mut map0);
+                    if !gate.wait() {
+                        return;
+                    }
+                    let label = format!("single round {round}");
+                    assert_split_append_case(&index, case, w0, w1, &label);
+                    assert_eq!(index.worker_block_count(w0), 3, "{label}: w0 block count");
+                    assert_eq!(index.worker_block_count(w1), 5, "{label}: w1 block count");
+                    if !gate.wait() {
+                        return;
+                    }
+                    index.apply_cleared(w0, &mut map0);
+                    if !gate.wait() {
+                        return;
+                    }
+                }
+
+                for (batch_idx, batch) in batch_cases.iter().enumerate() {
+                    for case in batch {
+                        assert!(index
+                            .apply_stored(w0, &case.blocks[..4], None, &mut map0)
+                            .is_ok());
+                    }
+                    if !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                    spin_skew(batch_idx, 1, 2);
+                    for case in batch {
+                        index.apply_removed(w0, &[case.blocks[1].seq_hash], &mut map0);
+                    }
+                    if !gate.wait() {
+                        return;
+                    }
+                    for (item, case) in batch.iter().enumerate() {
+                        let label = format!("batch {batch_idx} item {item}");
+                        assert_split_append_case(&index, case, w0, w1, &label);
+                    }
+                    assert_eq!(index.worker_block_count(w0), 3 * BATCH_SIZE);
+                    assert_eq!(index.worker_block_count(w1), 5 * BATCH_SIZE);
+                    if !gate.wait() {
+                        return;
+                    }
+                    index.apply_cleared(w0, &mut map0);
+                    if !gate.wait() {
+                        return;
+                    }
+                }
+            });
+
+            scope.spawn(|| {
+                let _guard = AbortOnPanic(&gate);
+                let mut map1 = ChainBlockMap::default();
+                for (round, case) in single_cases.iter().enumerate() {
+                    if !gate.wait() {
+                        return;
+                    }
+                    // Shared leaf run with no child table forces the append onto the locked walk path.
+                    assert!(index
+                        .apply_stored(w1, &case.blocks[..4], None, &mut map1)
+                        .is_ok());
+                    if !gate.wait() {
+                        return;
+                    }
+                    spin_skew(round, 0, 2);
+                    assert!(index
+                        .apply_stored(
+                            w1,
+                            &case.blocks[4..5],
+                            Some(case.blocks[3].seq_hash),
+                            &mut map1
+                        )
+                        .is_ok());
+                    if !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                    index.apply_cleared(w1, &mut map1);
+                    if !gate.wait() {
+                        return;
+                    }
+                }
+
+                for (batch_idx, batch) in batch_cases.iter().enumerate() {
+                    if !gate.wait() {
+                        return;
+                    }
+                    for case in batch {
+                        assert!(index
+                            .apply_stored(w1, &case.blocks[..4], None, &mut map1)
+                            .is_ok());
+                    }
+                    if !gate.wait() {
+                        return;
+                    }
+                    spin_skew(batch_idx, 0, 2);
+                    for case in batch {
+                        assert!(index
+                            .apply_stored(
+                                w1,
+                                &case.blocks[4..5],
+                                Some(case.blocks[3].seq_hash),
+                                &mut map1,
+                            )
+                            .is_ok());
+                    }
+                    if !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                    index.apply_cleared(w1, &mut map1);
+                    if !gate.wait() {
+                        return;
+                    }
+                }
+            });
+        });
+
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn concurrent_split_append_and_lookup_keep_consistent_scores() {
+        let index = ChainIndex::with_max_workers(16);
+        let w0 = index.intern_worker("w0").expect("worker 0");
+        let w1 = index.intern_worker("w1").expect("worker 1");
+        let w2 = index.intern_worker("w2").expect("worker 2");
+        let w3 = index.intern_worker("w3").expect("worker 3");
+        let w4 = index.intern_worker("w4").expect("worker 4");
+        let w5 = index.intern_worker("w5").expect("worker 5");
+        let workers = [w0, w1, w2, w3, w4, w5];
+        let prefixes = [w3, w4, w5];
+        let early_expected: BTreeMap<u32, u32> = workers.into_iter().map(|w| (w, 1)).collect();
+
+        let cases: Vec<ContendedCase> = (0..CONTENDED_ROUNDS)
+            .map(|round| ContendedCase::new(50_000 + round as u64))
+            .collect();
+
+        let gate = SyncGate::new(4);
+        let writers_left = AtomicUsize::new(0);
+        let reader_lookups = AtomicUsize::new(0);
+
+        thread::scope(|scope| {
+            let _scope_guard = AbortOnPanic(&gate);
+            scope.spawn(|| {
+                let _guard = AbortOnPanic(&gate);
+                let mut map0 = ChainBlockMap::default();
+                let mut map3 = ChainBlockMap::default();
+                let mut map4 = ChainBlockMap::default();
+                let mut map5 = ChainBlockMap::default();
+
+                for (round, case) in cases.iter().enumerate() {
+                    assert!(index
+                        .apply_stored(w0, &case.blocks_c[..4], None, &mut map0)
+                        .is_ok());
+                    assert!(index
+                        .apply_stored(w3, &case.blocks_c[..1], None, &mut map3)
+                        .is_ok());
+                    assert!(index
+                        .apply_stored(w4, &case.blocks_c[..2], None, &mut map4)
+                        .is_ok());
+                    assert!(index
+                        .apply_stored(w5, &case.blocks_c[..3], None, &mut map5)
+                        .is_ok());
+                    if round == 0 {
+                        assert_eq!(index.stats().runs_live, 1);
+                    }
+                    writers_left.store(3, Ordering::Relaxed);
+                    if !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                    spin_skew(round, 0, 3);
+                    index.apply_removed(w0, &[case.blocks_c[1].seq_hash], &mut map0);
+                    writers_left.fetch_sub(1, Ordering::Release);
+                    if !gate.wait() {
+                        return;
+                    }
+
+                    let reference = build_contended_reference(workers, case);
+                    assert_eq!(
+                        index.debug_blocks(),
+                        reference.blocks(),
+                        "round {round}: post-round blocks diverge from reference"
+                    );
+                    for query in [
+                        &case.truncated_c,
+                        &case.truncated_d,
+                        &case.full_c,
+                        &case.full_d,
+                    ] {
+                        assert_eq!(
+                            scores_of(&index, query, false),
+                            reference.find_matches(query),
+                            "round {round}: post-round scores diverge from reference"
+                        );
+                    }
+                    for worker in workers {
+                        assert_eq!(
+                            index.worker_block_count(worker),
+                            reference.worker_block_count(worker),
+                            "round {round}: worker {worker} block count"
+                        );
+                    }
+                    if !gate.wait() {
+                        return;
+                    }
+                    index.apply_cleared(w0, &mut map0);
+                    index.apply_cleared(w3, &mut map3);
+                    index.apply_cleared(w4, &mut map4);
+                    index.apply_cleared(w5, &mut map5);
+                    if !gate.wait() {
+                        return;
+                    }
+                }
+            });
+
+            scope.spawn(|| {
+                run_contended_appender(&index, &gate, &writers_left, w1, 1, &cases, |case| {
+                    &case.blocks_c
+                });
+            });
+
+            scope.spawn(|| {
+                run_contended_appender(&index, &gate, &writers_left, w2, 2, &cases, |case| {
+                    &case.blocks_d
+                });
+            });
+
+            scope.spawn(|| {
+                let _guard = AbortOnPanic(&gate);
+                for (round, case) in cases.iter().enumerate() {
+                    if !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                    loop {
+                        let trunc_c = scores_of(&index, &case.truncated_c, false);
+                        assert_valid_truncated(&trunc_c, workers, round, "truncated_c");
+                        let trunc_d = scores_of(&index, &case.truncated_d, false);
+                        assert_valid_truncated(&trunc_d, workers, round, "truncated_d");
+                        let full_c = scores_of(&index, &case.full_c, false);
+                        assert_valid_full(&full_c, w0, w1, w2, prefixes, round, "full_c");
+                        let full_d = scores_of(&index, &case.full_d, false);
+                        assert_valid_full(&full_d, w0, w2, w1, prefixes, round, "full_d");
+                        assert_eq!(
+                            scores_of(&index, &case.full_c, true),
+                            early_expected,
+                            "round {round}: early-exit scores"
+                        );
+                        reader_lookups.fetch_add(5, Ordering::Relaxed);
+                        if writers_left.load(Ordering::Acquire) == 0 || gate.is_aborted() {
+                            break;
+                        }
+                    }
+                    if !gate.wait() || !gate.wait() || !gate.wait() {
+                        return;
+                    }
+                }
+            });
+        });
+
+        assert!(reader_lookups.load(Ordering::Relaxed) >= CONTENDED_ROUNDS * 5);
+        assert!(index.is_empty());
+    }
+}
