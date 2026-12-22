@@ -23,7 +23,9 @@ use crate::{
     config::RouterConfig,
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove, TestSubscriber},
     routers::grpc::{
-        backend_client::BasicWorkerBuilder, multimodal::HubEnv, test_engine::serve_on_loopback,
+        backend_client::BasicWorkerBuilder,
+        multimodal::{HubEnv, RegistryTokenizer},
+        test_engine::serve_on_loopback,
     },
 };
 
@@ -3100,4 +3102,763 @@ fn delivered_ready_handoff_blocks_lag_rearming_for_same_worker() {
         failures.get("m"),
         Some(TokenizerLoadFailure::Failed("fail-2".to_owned()))
     );
+}
+
+fn minimal_tekken_json(image: Option<serde_json::Value>) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let vocab: Vec<serde_json::Value> = (0u8..=255)
+        .map(|byte| {
+            serde_json::json!({
+                "rank": byte,
+                "token_bytes": STANDARD.encode([byte]),
+                "token_str": std::str::from_utf8(&[byte]).ok(),
+            })
+        })
+        .collect();
+    let mut doc = serde_json::json!({
+        "config": {
+            "pattern": PATTERN,
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 270,
+            "default_num_special_tokens": 14,
+            "version": "v15",
+        },
+        "model_settings_builder": {},
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 10, "token_str": "[IMG]", "is_control": true},
+            {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+            {"rank": 13, "token_str": "[IMG_END]", "is_control": true},
+        ],
+    });
+    if let Some(image) = image {
+        doc["image"] = image;
+    }
+    doc.to_string()
+}
+
+#[test]
+fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
+    use llm_multimodal::{ModelMetadata, ModelRegistry};
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let vision_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        vision_dir.path().join("tekken.json"),
+        r#"{
+            "special_tokens": [{"rank": 10, "token_str": "[IMG]", "is_control": true}],
+            "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2}
+        }"#,
+    )
+    .unwrap();
+    let loaded = try_load_multimodal_config(vision_dir.path())
+        .expect("valid tekken bundle must succeed")
+        .expect("tekken bundle should preload");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["spatial_merge_size"], 2);
+    assert_eq!(loaded.config["image_token_index"], 10);
+    assert_eq!(
+        loaded.preprocessor_config.image_processor_type.as_deref(),
+        Some("MistralCommonImageProcessor")
+    );
+
+    let text_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        text_dir.path().join("tekken.json"),
+        r#"{"config": {"version": "v15"}, "vocab": []}"#,
+    )
+    .unwrap();
+    let text_cfg = try_load_multimodal_config(text_dir.path())
+        .expect("text-only tekken bundle must succeed")
+        .expect("text-only tekken bundle caches a no-spec config");
+    let mock = MockTokenizer::new();
+    let adapter = RegistryTokenizer(&mock);
+    assert!(
+        ModelRegistry::default()
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &adapter,
+                config: &text_cfg.config,
+            })
+            .is_none(),
+        "text-only tekken bundle config must match no multimodal spec"
+    );
+
+    let bad_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bad_dir.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 0, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
+    )
+    .unwrap();
+    let err = try_load_multimodal_config(bad_dir.path())
+        .expect_err("malformed tekken image block must propagate error");
+    assert!(
+        err.contains("image_patch_size"),
+        "error should name the invalid image field: {err}"
+    );
+}
+
+/// `TiktokenTokenizer` ignores `image`/`multimodal`, so bundle load must propagate derivation
+/// errors for failover while caching a no-spec config for text-only bundles.
+#[tokio::test]
+async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failover() {
+    use llm_multimodal::{ModelMetadata, ModelRegistry};
+
+    let valid_vision = bundle_of([(
+        "tekken.json",
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )]);
+    let (_, loaded_vision) = load_tokenizer_from_bundle(&valid_vision, None, false)
+        .expect("valid tekken vision bundle loads");
+    let cfg = loaded_vision.expect("vision tekken bundle preloads multimodal config");
+    assert_eq!(cfg.config["model_type"], "mistral3");
+    assert_eq!(cfg.config["vision_config"]["patch_size"], 14);
+
+    let text_only = bundle_of([("tekken.json", minimal_tekken_json(None))]);
+    let app_context = app_context(WorkerRegistry::new());
+    let installed_tok = install_bundle(
+        &app_context,
+        "tok-text-bundle",
+        "mistralai/Mistral-Text-Only",
+        text_only,
+        None,
+    )
+    .await
+    .expect("text-only tekken bundle installs");
+    let cached_text = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-text-bundle", "/nonexistent/worker-local/path")
+        .await
+        .expect("text-only bundle entry must hit cache without resolving source");
+    let adapter = RegistryTokenizer(installed_tok.as_ref());
+    assert!(
+        ModelRegistry::default()
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &adapter,
+                config: &cached_text.config,
+            })
+            .is_none(),
+        "cached text-only tekken bundle config must match no multimodal spec"
+    );
+
+    let malformed_image = bundle_of([(
+        "tekken.json",
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 0,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )]);
+    let err = load_tokenizer_from_bundle(&malformed_image, None, false)
+        .err()
+        .expect("malformed tekken image block must fail bundle load");
+    assert!(
+        err.contains("image_patch_size"),
+        "bundle failure must surface the derivation error: {err}"
+    );
+
+    let mut oversized_doc: serde_json::Value =
+        serde_json::from_str(&minimal_tekken_json(None)).unwrap();
+    oversized_doc["config"]["version"] = serde_json::json!("v11");
+    oversized_doc
+        .as_object_mut()
+        .unwrap()
+        .remove("model_settings_builder");
+    oversized_doc["multimodal"] = serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 111,
+    });
+    let oversized_merge = bundle_of([("tekken.json", oversized_doc.to_string())]);
+    let err = load_tokenizer_from_bundle(&oversized_merge, None, false)
+        .err()
+        .expect("oversized merged patch in legacy multimodal block must fail bundle load");
+    assert!(
+        err.contains("max_image_size"),
+        "bundle failure must report merged-patch bound violation: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_worker_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 0,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let req = request("bad-tekken-image", dir.path());
+    let id = req.id.clone();
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let err = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("malformed tekken image block must fail tokenizer registration");
+    let message = err.to_string();
+    assert!(
+        message.contains("image_patch_size") && message.contains("No ready or pending gRPC worker"),
+        "error should report derivation failure and attempted worker fallback: {message}"
+    );
+    assert!(
+        !app_context.tokenizer_registry.contains("bad-tekken-image"),
+        "tokenizer must not be published when tekken multimodal derivation fails"
+    );
+    assert!(
+        app_context.multimodal_config_registry.get(&id).is_none(),
+        "no multimodal config entry may be cached on failed registration"
+    );
+}
+
+#[tokio::test]
+async fn hub_tekken_tokenizer_registration_preloads_multimodal_config_from_pinned_snapshot() {
+    use std::io::{Read, Write};
+
+    const OLD_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW_COMMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const REPO: &str = "mistralai/tekken-pinned";
+
+    let stale_tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 16,
+        "max_image_size": 1024,
+        "spatial_merge_size": 1,
+    })));
+    let fresh_tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let info_body =
+        format!(r#"{{"sha":"{NEW_COMMIT}","siblings":[{{"rfilename":"tekken.json"}}]}}"#);
+    let pinned_path = format!("/resolve/{NEW_COMMIT}/tekken.json ");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let fresh_bytes = fresh_tekken.into_bytes();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            if head.contains("/api/models/") {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    info_body.len(),
+                    info_body
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            } else if head.contains(&pinned_path) && head.contains("bytes=0-0\r\n") {
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {NEW_COMMIT}\r\netag: \"pinned-tekken\"\r\n\
+                     content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{{",
+                    fresh_bytes.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            } else if head.contains(&pinned_path) {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    fresh_bytes.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(&fresh_bytes);
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let repo_root = home.path().join("hub/models--mistralai--tekken-pinned");
+    let old_snap = repo_root.join("snapshots").join(OLD_COMMIT);
+    std::fs::create_dir_all(&old_snap).unwrap();
+    std::fs::create_dir_all(repo_root.join("refs")).unwrap();
+    std::fs::write(old_snap.join("tekken.json"), stale_tekken).unwrap();
+    std::fs::write(repo_root.join("refs/main"), OLD_COMMIT).unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(
+        &app_context,
+        request("nemochonk-hub", std::path::Path::new(REPO)),
+    )
+    .await;
+
+    let cached = app_context
+        .multimodal_config_registry
+        .get(&entry.id)
+        .expect("tekken-only Hub registration must preload multimodal config from pinned snapshot");
+    assert_eq!(cached.config["model_type"], "mistral3");
+    assert_eq!(cached.config["vision_config"]["patch_size"], 14);
+    assert_eq!(cached.config["vision_config"]["image_size"], 1540);
+    assert_eq!(cached.config["spatial_merge_size"], 2);
+    assert_eq!(cached.config["image_token_index"], 10);
+}
+
+fn start_stub_hub_files(commit: &'static str, files: Vec<(&'static str, Vec<u8>)>) -> String {
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+    };
+
+    let siblings: Vec<_> = files
+        .iter()
+        .map(|(name, _)| serde_json::json!({ "rfilename": name }))
+        .collect();
+    let listing = serde_json::json!({ "sha": commit, "siblings": siblings }).to_string();
+    let mut routes: HashMap<String, (&'static str, Vec<u8>)> = HashMap::new();
+    for (name, body) in files {
+        routes.insert(format!("/resolve/{commit}/{name}"), (name, body.clone()));
+        routes.insert(format!("/resolve/main/{name}"), (name, body));
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            if path.starts_with("/api/models/") {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{listing}",
+                    listing.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                continue;
+            }
+            let matched = routes
+                .iter()
+                .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+                .map(|(_, entry)| entry);
+            let Some((name, body)) = matched else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                continue;
+            };
+            if head
+                .to_ascii_lowercase()
+                .contains("\r\nrange: bytes=0-0\r\n")
+            {
+                let etag = name.replace('/', "-");
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {commit}\r\netag: \"{etag}\"\r\n\
+                     content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(&body[..1]);
+            } else {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        }
+    });
+    endpoint
+}
+
+#[tokio::test]
+async fn nested_hub_tekken_with_adjacent_config_registers_and_resolves_via_get_or_load() {
+    use std::path::Path;
+
+    const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const REPO: &str = "mistralai/nested-adjacent";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let nested_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let nested_pp = br#"{"size":{"longest_edge":1024},"patch_size":16}"#;
+    let endpoint = start_stub_hub_files(
+        COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            ("tokenizer/config.json", nested_config.to_vec()),
+            ("tokenizer/preprocessor_config.json", nested_pp.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("nested-adjacent", Path::new(REPO))).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "nested config.json takes precedence; tekken defaults must not be preloaded"
+    );
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load(&entry.id, &entry.source)
+        .await
+        .expect("get_or_load must resolve the pinned nested tokenizer/ subdirectory");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["vision_config"]["patch_size"], 16);
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1024);
+    assert_eq!(
+        loaded
+            .preprocessor_config
+            .patch_size
+            .as_ref()
+            .and_then(|p| p.height),
+        Some(16)
+    );
+    assert!(
+        loaded.preprocessor_config.image_processor_type.is_none(),
+        "adjacent config.json + preprocessor_config.json keep HF Pixtral precedence"
+    );
+    assert!(
+        !home
+            .path()
+            .join("hub/models--mistralai--nested-adjacent/refs/main")
+            .exists(),
+        "pinned subdir resolution must not write refs/main"
+    );
+}
+
+/// Nested `tokenizer/tekken.json` with root `config.json` pins the root config revision (ignoring
+/// stale `refs/main`) and preserves adjacent `tokenizer/generation_config.json` EOS ids.
+#[tokio::test]
+async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of_tekken() {
+    use std::path::Path;
+
+    const STALE_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PINNED_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const REPO: &str = "mistralai/nested-root-cfg";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 12,
+        "max_image_size": 1008,
+        "spatial_merge_size": 2,
+    })));
+    let stale_root_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let pinned_root_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":14,"image_size":1540}}"#;
+    let pinned_root_pp = br#"{"size":{"longest_edge":1540},"patch_size":14}"#;
+    let adjacent_gen_cfg = br#"{"eos_token_id":[2,13]}"#;
+    let endpoint = start_stub_hub_files(
+        PINNED_COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            (
+                "tokenizer/generation_config.json",
+                adjacent_gen_cfg.to_vec(),
+            ),
+            ("config.json", pinned_root_config.to_vec()),
+            ("preprocessor_config.json", pinned_root_pp.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let repo_root = home.path().join("hub/models--mistralai--nested-root-cfg");
+    let stale_snap = repo_root.join("snapshots").join(STALE_COMMIT);
+    std::fs::create_dir_all(&stale_snap).unwrap();
+    std::fs::create_dir_all(repo_root.join("refs")).unwrap();
+    std::fs::write(stale_snap.join("config.json"), stale_root_config).unwrap();
+    std::fs::write(repo_root.join("refs/main"), STALE_COMMIT).unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("nested-root-cfg", Path::new(REPO))).await;
+    assert!(
+        entry.tokenizer.eos_token_ids().contains(&13),
+        "adjacent tokenizer/generation_config.json EOS id must be loaded: {:?}",
+        entry.tokenizer.eos_token_ids()
+    );
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "root config.json must suppress tekken derivation during registration"
+    );
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load(&entry.id, &entry.source)
+        .await
+        .expect("get_or_load must load root config.json from the pinned revision");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(
+        loaded.config["vision_config"]["patch_size"], 14,
+        "must use pinned revision's root config (14), not stale refs/main (16)"
+    );
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1540);
+    assert_eq!(
+        loaded
+            .preprocessor_config
+            .patch_size
+            .as_ref()
+            .and_then(|p| p.height),
+        Some(14)
+    );
+    assert!(
+        loaded.preprocessor_config.image_processor_type.is_none(),
+        "root config.json keeps HF Pixtral precedence over nested tekken.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_root.join("refs/main")).unwrap(),
+        STALE_COMMIT,
+        "pinned root config resolution must not rewrite refs/main"
+    );
+}
+
+#[tokio::test]
+async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibling() {
+    use crate::routers::grpc::multimodal::DeploymentFault;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 0, "max_image_size": 1540}}"#,
+    )
+    .unwrap();
+    let selected = dir.path().join("tekken_240911.json");
+    std::fs::write(
+        &selected,
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 16,
+            "max_image_size": 1024,
+            "spatial_merge_size": 1,
+        }))),
+    )
+    .unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let first = registered(&app_context, request("explicit-tekken-1", &selected)).await;
+    // Second registration covers the `TokenizerShares` hit path.
+    let second = registered(&app_context, request("explicit-tekken-2", &selected)).await;
+
+    for entry in [&first, &second] {
+        let cached = app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .expect("explicit tekken file must preload from selected file");
+        assert_eq!(cached.config["model_type"], "mistral3");
+        assert_eq!(cached.config["vision_config"]["patch_size"], 16);
+        assert_eq!(cached.config["vision_config"]["image_size"], 1024);
+        assert_eq!(cached.config["spatial_merge_size"], 1);
+    }
+
+    let hf_src = test_support::tokenizer_dir();
+    let hf_file = dir.path().join("tokenizer.json");
+    std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_file).unwrap();
+    let hf_entry = registered(&app_context, request("explicit-hf", &hf_file)).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&hf_entry.id)
+            .is_none(),
+        "explicit tokenizer.json must not derive from sibling tekken.json"
+    );
+    let err = app_context
+        .multimodal_config_registry
+        .get_or_load(&hf_entry.id, &hf_entry.source)
+        .await
+        .expect_err(
+            "explicit tokenizer.json without config.json must not load sibling tekken.json",
+        );
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err),
+        "expected LocalSourceWithoutConfig (400), got: {err:#}"
+    );
+    assert!(
+        !DeploymentFault::is(&err),
+        "malformed unselected sibling tekken.json must not cause DeploymentFault (500): {err:#}"
+    );
+
+    let valid_sibling_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        valid_sibling_dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+    let hf_valid_sibling = valid_sibling_dir.path().join("tokenizer.json");
+    std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_valid_sibling).unwrap();
+    let hf_entry_2 = registered(
+        &app_context,
+        request("explicit-hf-valid-sibling", &hf_valid_sibling),
+    )
+    .await;
+    let err2 = app_context
+        .multimodal_config_registry
+        .get_or_load(&hf_entry_2.id, &hf_entry_2.source)
+        .await
+        .expect_err("explicit tokenizer.json must not derive from a valid sibling tekken.json");
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err2),
+        "expected LocalSourceWithoutConfig (400), got: {err2:#}"
+    );
+    assert!(!DeploymentFault::is(&err2));
+}
+
+#[tokio::test]
+async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_rejected_tekken() {
+    use crate::routers::grpc::multimodal::DeploymentFault;
+
+    let rejected_dir = tempfile::tempdir().unwrap();
+    let mut bad_v15: serde_json::Value = serde_json::from_str(&minimal_tekken_json(None)).unwrap();
+    bad_v15["multimodal"] = serde_json::json!({
+        "image_patch_size": 16,
+        "max_image_size": 1024,
+        "spatial_merge_size": 1,
+    });
+    std::fs::write(rejected_dir.path().join("tekken.json"), bad_v15.to_string()).unwrap();
+
+    let local_err =
+        load_from_source_with_multimodal(rejected_dir.path().to_str().unwrap(), None, None)
+            .await
+            .err()
+            .expect("v15 tekken.json with deprecated multimodal key must fail local load");
+    assert!(
+        local_err.to_string().contains("multimodal"),
+        "expected derivation failure on legacy multimodal key, got: {local_err:#}"
+    );
+
+    let hf_src = test_support::tokenizer_dir();
+    let tokenizer_json = std::fs::read_to_string(hf_src.path().join("tokenizer.json")).unwrap();
+    let worker_bundle = bundle_of([("tokenizer.json", tokenizer_json)]);
+
+    let app_context = app_context(WorkerRegistry::new());
+    install_bundle(
+        &app_context,
+        "tok-failover",
+        "mistralai/rejected-tekken",
+        worker_bundle,
+        None,
+    )
+    .await
+    .expect("non-Tekken worker bundle installs cleanly");
+
+    let err = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-failover", rejected_dir.path().to_str().unwrap())
+        .await
+        .expect_err("lazy load after non-Tekken bundle install must not reopen tekken.json");
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err),
+        "expected LocalSourceWithoutConfig (400), got: {err:#}"
+    );
+    assert!(
+        !DeploymentFault::is(&err),
+        "rejected local tekken.json must not surface as DeploymentFault (500): {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_succeeds() {
+    const NON_HEX_REV: &str = "release-1";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let cfg = br#"{"model_type":"mistral3","spatial_merge_size":2}"#;
+
+    let nested_endpoint = start_stub_hub_files(
+        NON_HEX_REV,
+        vec![
+            ("tokenizer/tekken.json", tekken.clone().into_bytes()),
+            ("tokenizer/config.json", cfg.to_vec()),
+        ],
+    );
+    let home = tempfile::tempdir().unwrap();
+    {
+        let _env = HubEnv::set(home.path(), &nested_endpoint).await;
+        let loaded = factory::create_tokenizer_async_with_chat_template_and_config_source(
+            "mistralai/nested-non-hex",
+            None,
+        )
+        .await
+        .expect("the factory loads a nested layout at any revision");
+        assert_eq!(
+            loaded.config_source,
+            factory::ModelConfigSource::PinnedHubConfig {
+                revision: NON_HEX_REV.to_string(),
+                subdir: "tokenizer".to_string(),
+            }
+        );
+        let err = load_from_source_with_multimodal("mistralai/nested-non-hex", None, None)
+            .await
+            .err()
+            .expect("nested config subdir with non-hex revision must fail registration");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tokenizer") && msg.contains(NON_HEX_REV),
+            "error should name selected subdir and non-hex revision: {msg}"
+        );
+    }
+
+    let flat_endpoint = start_stub_hub_files(
+        NON_HEX_REV,
+        vec![
+            ("tekken.json", tekken.into_bytes()),
+            ("config.json", cfg.to_vec()),
+        ],
+    );
+    {
+        let _env = HubEnv::set(home.path(), &flat_endpoint).await;
+        let loaded = factory::create_tokenizer_async_with_chat_template_and_config_source(
+            "mistralai/flat-non-hex",
+            None,
+        )
+        .await
+        .expect("flat root layout with non-hex revision keeps working");
+        assert_eq!(loaded.config_source, factory::ModelConfigSource::ConfigJson);
+    }
 }
