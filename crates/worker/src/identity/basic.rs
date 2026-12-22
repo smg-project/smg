@@ -1850,17 +1850,15 @@ impl Worker for BasicWorker {
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
-        let breaker = self.circuit_breaker.load();
-        let g = (breaker.peek_state() == CircuitState::Open).then(|| self.begin_routing_mutation());
-        if g.is_some() && breaker.try_half_open() {
-            self.publish_state_with(g);
+        let rt = self.runtime.load();
+        let g = rt.begin_routing_mutation();
+        if self.circuit_breaker.load().readmit() {
+            self.publish_state_under(&rt, false, Some(g));
             return true;
         }
-        breaker.clear_failure_streak();
-        let rt = self.runtime.load();
         if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
         {
-            self.publish_state_under(&rt, false, g);
+            self.publish_state_under(&rt, false, Some(g));
         }
         false
     }

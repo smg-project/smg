@@ -1293,3 +1293,83 @@ fn pair_came_free_uses_summaries_without_scanning() {
         "filtered available pair_came_free must scan live workers"
     );
 }
+
+#[test]
+fn pair_unplaced_uses_captured_shedding_across_pairs_over_vetoes_and_verdict() {
+    use std::sync::atomic::AtomicBool;
+
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    let prefill = registry
+        .get_by_url("grpc://p:1")
+        .expect("registered prefill");
+    assert!(prefill.set_overloaded(true));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let pairs = pairs_of(&registry, &policies);
+    let unplaced = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "binding-label",
+        retry_after_secs: 0,
+        side: Some(PairSide::Decode),
+    };
+
+    registry.set_overload_shed(false);
+    let flipped_on = AtomicBool::new(false);
+    let flip_on = |_: &dyn Worker| {
+        if !flipped_on.swap(true, Ordering::AcqRel) {
+            registry.set_overload_shed(true);
+        }
+        true
+    };
+    let inputs_on = PlacementInputs {
+        candidate_filter: Some(&flip_on),
+        ..PlacementInputs::default()
+    };
+    let PairFailure { role, verdict } = *pair_unplaced(
+        &registry, &policies, MODEL, &pairs, None, &inputs_on, &unplaced, None, None, None,
+    );
+    assert!(flipped_on.load(Ordering::Acquire));
+    assert_eq!(
+        role,
+        WorkerRole::Decode,
+        "shedding false->true flip mid-refusal must keep pairs_over_vetoes on captured false"
+    );
+    assert!(matches!(
+        verdict,
+        PlacementFailure::ShedUnder("binding-label")
+    ));
+
+    registry.set_overload_shed(true);
+    let flipped_off = AtomicBool::new(false);
+    let flip_off = |_: &dyn Worker| {
+        if !flipped_off.swap(true, Ordering::AcqRel) {
+            registry.set_overload_shed(false);
+        }
+        true
+    };
+    let inputs_off = PlacementInputs {
+        candidate_filter: Some(&flip_off),
+        ..PlacementInputs::default()
+    };
+    let PairFailure { role, verdict } = *pair_unplaced(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        &inputs_off,
+        &unplaced,
+        None,
+        None,
+        None,
+    );
+    assert!(flipped_off.load(Ordering::Acquire));
+    assert_eq!(
+        role,
+        WorkerRole::Prefill,
+        "shedding true->false flip mid-refusal must keep pairs_over_vetoes on captured true"
+    );
+    assert!(matches!(verdict, PlacementFailure::AllOverloaded(_)));
+}

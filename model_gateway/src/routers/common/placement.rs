@@ -2617,11 +2617,10 @@ fn relaxed_pair(
 
 /// `admitted` is asked only of a worker whose state stands: a route's rule can take a lock.
 fn pairs_over_vetoes(
-    registry: &WorkerRegistry,
+    shedding: bool,
     pairs: &PdPairIndex,
     admitted: impl Fn(&Arc<dyn Worker>) -> bool,
 ) -> bool {
-    let shedding = registry.overload_shed_enabled();
     let stands = |w: &Arc<dyn Worker>| {
         overload::scan_step();
         overload::routable_but_for_veto(w.as_ref())
@@ -3527,7 +3526,7 @@ fn pair_unplaced(
     let both_open = (prefill_available && available(&pairs.decode_pool, d_sum))
         || (!none_stands(d_sum)
             && !none_stands(p_sum)
-            && pairs_over_vetoes(registry, pairs, admitted));
+            && pairs_over_vetoes(shedding, pairs, admitted));
     let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
     } else if !both_open {

@@ -2176,3 +2176,143 @@ fn from_workers_racing_breaker_ownership_change_does_not_return_valid_summary() 
         "from_workers racing breaker ownership change must not yield a valid summary over the replacement's breaker"
     );
 }
+
+#[test]
+fn readmit_circuit_breaker_does_not_skip_when_threshold_failure_holds_breaker_lock() {
+    use std::sync::mpsc;
+
+    const HOOK_BREAKER_BEFORE_LOCK: u8 = 16;
+    const HOOK_BREAKER_BEFORE_ROUTING_STORE: u8 = 17;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
+
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://readmit-race:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("initial snapshot")
+            .has_available(),
+        Some(true)
+    );
+
+    let (fail_entered_tx, fail_entered_rx) = mpsc::channel::<()>();
+    let (readmit_entered_tx, readmit_entered_rx) = mpsc::channel::<()>();
+    let release_fail = Arc::new(Signal::default());
+
+    let readmitted = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release_fail));
+        let w_fail = Arc::clone(&worker);
+        let rel_fail = Arc::clone(&release_fail);
+        let mut fail_fired = false;
+        let fail_thread = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BREAKER_BEFORE_ROUTING_STORE && !fail_fired {
+                    fail_fired = true;
+                    let _ = fail_entered_tx.send(());
+                    rel_fail.wait();
+                }
+            });
+            w_fail.record_circuit_breaker_outcome(false);
+        });
+
+        fail_entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("threshold failure must pause under circuit lock before routing store");
+        assert_eq!(
+            worker.circuit_breaker.load().peek_state(),
+            CircuitState::Closed,
+            "routing word is not yet published while failure holds circuit lock"
+        );
+
+        let w_readmit = Arc::clone(&worker);
+        let mut readmit_fired = false;
+        let readmit_thread = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BREAKER_BEFORE_LOCK && !readmit_fired {
+                    readmit_fired = true;
+                    let _ = readmit_entered_tx.send(());
+                }
+            });
+            w_readmit.readmit_circuit_breaker()
+        });
+
+        readmit_entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("readmit must reach breaker lock while failure still holds it");
+        release_fail.fire();
+
+        fail_thread.join().expect("failure thread finished");
+        readmit_thread.join().expect("readmit thread finished")
+    });
+
+    assert!(
+        readmitted,
+        "readmit_circuit_breaker must transition Open -> HalfOpen after waiting for in-flight threshold failure"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert!(worker.is_available());
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("quiescent snapshot after readmit")
+            .has_available(),
+        Some(true)
+    );
+
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("quiescent open snapshot")
+            .has_available(),
+        None
+    );
+
+    let (guard_entered_tx, guard_entered_rx) = mpsc::channel::<()>();
+    let release_guard = Arc::new(Signal::default());
+    let readmitted_guarded = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release_guard));
+        let w = Arc::clone(&worker);
+        let rel = Arc::clone(&release_guard);
+        let mut fired = false;
+        let t = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BREAKER_BEFORE_LOCK && !fired {
+                    fired = true;
+                    let _ = guard_entered_tx.send(());
+                    rel.wait();
+                }
+            });
+            w.readmit_circuit_breaker()
+        });
+
+        guard_entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("readmit must reach breaker lock");
+        assert!(
+            summary.try_snapshot().is_none(),
+            "mutation guard must invalidate summary before readmit takes the breaker lock"
+        );
+        release_guard.fire();
+        t.join().expect("guarded readmit thread finished")
+    });
+    assert!(readmitted_guarded);
+    assert_eq!(
+        summary
+            .try_snapshot()
+            .expect("settled snapshot after guarded readmit")
+            .has_available(),
+        Some(true)
+    );
+}

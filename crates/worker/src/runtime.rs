@@ -800,7 +800,7 @@ std::thread_local! {
 }
 
 #[inline(always)]
-fn summary_hook(_point: u8) {
+pub(crate) fn summary_hook(_point: u8) {
     #[cfg(test)]
     if let Some(f) = SUMMARY_HOOK.get() {
         f(_point);
