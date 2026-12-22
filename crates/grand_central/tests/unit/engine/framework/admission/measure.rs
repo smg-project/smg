@@ -1257,3 +1257,180 @@ fn request_arrival_and_measure_read_published_room_without_locking_sizing_member
     );
     assert!((out.4.request_room - 80.0).abs() < 1e-6);
 }
+
+#[test]
+fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_is_bounded() {
+    use std::sync::mpsc;
+
+    use crate::stages::cost_terms::LoadField;
+
+    // Subcase A: mixed sent.requests * 20 + request.prompt_tokens limit; pick, send, and release
+    // must never block on RequestPool's internal mutex.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let room = Arc::new(room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let mut req = load_limit(&[(CostTerm::SentRequests, 20.0)], 1000.0, Some(&tally_r));
+            req.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![req]
+        },
+        2,
+    ));
+    restated(&room);
+    assert!(room.load_limits.open_for_request(of(10), FIRST, 0));
+
+    let bg = Arc::clone(&room);
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _ = tx.send(());
+        let w0 = bg.ids[0];
+        assert!(bg.pick(1, 0, of(10)), "pick must succeed");
+        assert!(
+            bg.admitted
+                .sent_booked((0, Key::Seed(1)), FIRST, (w0, 0), (of(10), None)),
+            "send must convert booking"
+        );
+        assert!(bg.pick(2, 1, of(10)), "second pick must succeed");
+        bg.admitted.unbook(Key::Seed(2), FIRST);
+    });
+    let got = {
+        let _g = room
+            .load_limits
+            .request_pool(0)
+            .expect("request pool")
+            .inner
+            .lock();
+        rx.recv().expect("worker started");
+        let (done_tx, done_rx) = mpsc::channel();
+        let watcher = thread::spawn(move || {
+            let _ = done_tx.send(handle.join());
+        });
+        (done_rx.recv_timeout(Duration::from_millis(200)), watcher)
+    };
+    let (got, watcher) = got;
+    match got {
+        Ok(Ok(())) => {
+            let _ = watcher.join();
+        }
+        Err(_) => {
+            let _ = watcher.join();
+            panic!("pick/send/release blocked on RequestPool internal mutex");
+        }
+        Ok(Err(e)) => std::panic::resume_unwind(e),
+    }
+    assert!(
+        (room.load_limits.measure(0).request_room - 1000.0).abs() < 1e-6,
+        "after release of w1, published room reflects max across workers"
+    );
+
+    // Subcase B: report-only request.* rule leaves request row unchanged on pick/send/release,
+    // so both write and read paths complete without touching RequestPool's internal mutex.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let ro_room = Arc::new(room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut req = load_limit(&[(QUEUED, 15.0)], 100.0, None);
+            req.index = 1;
+            req.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![sends, req]
+        },
+        1,
+    ));
+    restated(&ro_room);
+    assert!(ro_room.load_limits.open_for_request(of(10), FIRST, 0));
+    let bg = Arc::clone(&ro_room);
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _ = tx.send(());
+        let w0 = bg.ids[0];
+        assert!(bg.pick(10, 0, of(10)));
+        assert!(bg
+            .admitted
+            .sent_booked((0, Key::Seed(10)), FIRST, (w0, 0), (of(10), None)));
+        assert!(bg.load_limits.open_for_request(of(10), FIRST, 0));
+        assert!(bg.load_limits.fits_request(of(10), FIRST));
+        assert!((bg.load_limits.measure(0).request_room - 55.0).abs() < 1e-6);
+    });
+    let (got, watcher) = {
+        let _g = ro_room
+            .load_limits
+            .request_pool(0)
+            .expect("request pool")
+            .inner
+            .lock();
+        rx.recv().expect("worker started");
+        let (done_tx, done_rx) = mpsc::channel();
+        let watcher = thread::spawn(move || {
+            let _ = done_tx.send(handle.join());
+        });
+        (done_rx.recv_timeout(Duration::from_millis(200)), watcher)
+    };
+    match got {
+        Ok(Ok(())) => {
+            let _ = watcher.join();
+        }
+        Err(_) => {
+            let _ = watcher.join();
+            panic!("unchanged report-only pick/send/read blocked on RequestPool mutex");
+        }
+        Ok(Err(e)) => std::panic::resume_unwind(e),
+    }
+
+    // Subcase C: rc == 2 with > 64 workers must bound the frontier instead of scanning all workers.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let big = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut prompt_rule = load_limit(&[(QUEUED, 10.0)], 100.0, None);
+            prompt_rule.index = 1;
+            prompt_rule.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut out_rule =
+                load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None);
+            out_rule.index = 2;
+            out_rule.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![sends, prompt_rule, out_rule]
+        },
+        80,
+    );
+    let now = Instant::now();
+    let loads: Vec<_> = big
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let mut r = one_rank_load_reqs_only(if i < 79 { 2 } else { 9 }, 0.0, 0.0);
+            r.loads[0].num_running_reqs = if i < 79 { 9 } else { 2 };
+            r.sampled_at = Some(now);
+            (w.url().to_owned(), r)
+        })
+        .collect();
+    big.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+    let _ = big.load_limits.measure(0);
+    assert_eq!(
+        big.load_limits
+            .request_pool(0)
+            .expect("request pool")
+            .snaps
+            .first()
+            .map(|s| s.flags.load(SeqCst) & 2 != 0),
+        Some(false),
+        "rc == 2 frontier must enforce the 64-worker bound instead of scanning all 80 workers"
+    );
+}

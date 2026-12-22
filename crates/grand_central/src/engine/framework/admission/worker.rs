@@ -685,7 +685,23 @@ impl Since {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
                 sizing.mark_dirty(self.sizing_slot);
             }
-            self.sync_request_as(true);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_request_dirty(&self) {
+        if self.sizing_slot != super::sizing::NO_SLOT {
+            if let Some(p) = self.load_limits.request_pool(self.pool) {
+                p.mark_dirty(self.sizing_slot);
+            }
+        }
+    }
+
+    pub(super) fn unregister_request(&self) {
+        if self.sizing_slot != super::sizing::NO_SLOT {
+            if let Some(p) = self.load_limits.request_pool(self.pool) {
+                p.unregister(self.sizing_slot, self.id, &self.load_limits);
+            }
         }
     }
 
@@ -720,36 +736,27 @@ impl Since {
         false
     }
 
-    pub(super) fn sync_request_as(&self, active: bool) {
-        if let Some(p) = self
-            .load_limits
-            .request_pool(self.pool)
-            .filter(|_| self.sizing_slot != super::sizing::NO_SLOT)
-        {
-            p.sync(
-                self.sizing_slot,
-                self.id,
-                &self.load_limits,
-                active.then_some(&*self.load),
-            );
-        }
-    }
-
-    pub(super) fn store_rooms(&self, rooms: &Rooms) -> bool {
-        let mut up = false;
+    pub(super) fn store_rooms(&self, rooms: &Rooms) -> (bool, bool) {
+        let (mut up, mut changed) = (false, false);
         for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
             if let (true, Some(dst)) = (rule.pool == self.pool, st.room.as_deref()) {
                 dst.iter().zip(src).for_each(|(s, &v)| {
-                    up |= v > f64::from_bits(s.load(Relaxed));
-                    s.store(v.to_bits(), Release);
+                    let old = s.load(Relaxed);
+                    let bits = v.to_bits();
+                    if bits != old {
+                        up |= v > f64::from_bits(old);
+                        changed = true;
+                        s.store(bits, Release);
+                    }
                 });
             }
         }
-        up
+        (up, changed)
     }
 
-    pub(super) fn invalidate_rooms(&self) {
-        self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
+    pub(super) fn invalidate_rooms(&self) -> bool {
+        self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES])
+            .1
     }
 
     #[cold]
@@ -765,8 +772,11 @@ impl Since {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    self.invalidate_rooms();
+                    let changed = self.invalidate_rooms();
                     drop(guard);
+                    if changed {
+                        self.mark_request_dirty();
+                    }
                     self.mark_sizing_dirty();
                     return false;
                 }
@@ -806,8 +816,11 @@ impl Since {
                 drop(guard);
                 return self.stabilize(false);
             }
-            let raised = self.store_rooms(&rooms);
+            let (raised, changed) = self.store_rooms(&rooms);
             drop(guard);
+            if changed {
+                self.mark_request_dirty();
+            }
             self.mark_sizing_dirty();
             return raised
                 && !reads_full
@@ -859,6 +872,7 @@ impl Since {
             return 0;
         }
         load_limits.moved_over(was, was | marks);
+        self.mark_request_dirty();
         self.mark_sizing_dirty();
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
@@ -962,10 +976,11 @@ impl Since {
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    if room_guard.is_some() {
-                        self.invalidate_rooms();
-                    }
+                    let changed = room_guard.is_some() && self.invalidate_rooms();
                     drop(room_guard);
+                    if changed {
+                        self.mark_request_dirty();
+                    }
                     self.mark_sizing_dirty();
                     return RecheckStep {
                         cleared: 0,
@@ -1032,8 +1047,13 @@ impl Since {
                 continue;
             }
             if let Some(_guard) = room_guard {
-                let raised = self.store_rooms(&rooms);
+                let (raised, changed) = self.store_rooms(&rooms);
                 drop(_guard);
+                #[cfg(test)]
+                super::tests::run_the_room_stored_step();
+                if changed {
+                    self.mark_request_dirty();
+                }
                 if raised && was & (NOT_READY | RETIRED) == 0 {
                     self.mark_sizing_dirty();
                     if !reads_full {
@@ -1064,6 +1084,7 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
+                    self.mark_request_dirty();
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1123,7 +1144,7 @@ impl Since {
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.sync_request_as(false);
+        self.unregister_request();
         if let Some(sizing) = self.load_limits.sizing(self.pool) {
             sizing.unregister(self.sizing_slot, &self.load);
         }

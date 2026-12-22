@@ -1698,7 +1698,7 @@ struct Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
-        self.since.sync_request_as(false);
+        self.since.unregister_request();
         if let Some(sizing) = self.load_limits.sizing(self.pool) {
             sizing.unregister(self.since.sizing_slot, &self.since.load);
         }
@@ -2203,7 +2203,7 @@ impl Held {
                 let _guard = lock.lock();
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
-                } else if since.store_rooms(&rooms) && ready && !reads_full {
+                } else if since.store_rooms(&rooms).0 && ready && !reads_full {
                     freed_sized_room = true;
                 }
             }
@@ -2234,7 +2234,7 @@ impl Held {
                 let over = load.over.load(SeqCst) & load_limits.queue_rules;
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
-            since.sync_request_as(true);
+            since.mark_request_dirty();
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
             }
@@ -2266,7 +2266,7 @@ impl Held {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
-                m.since.sync_request_as(true);
+                m.since.mark_request_dirty();
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
@@ -2333,10 +2333,16 @@ impl Held {
             tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
+            let since_id = MADE.fetch_add(1, Relaxed) + 1;
             let sizing = load_limits.sizing(pool);
             let sizing_slot = sizing.map_or(sizing::NO_SLOT, |s| s.register(&load, unobservable));
+            if sizing_slot != sizing::NO_SLOT {
+                if let Some(req) = load_limits.request_pool(pool) {
+                    req.register(sizing_slot, since_id, &load);
+                }
+            }
             let since = Arc::new(Since {
-                id: MADE.fetch_add(1, Relaxed) + 1,
+                id: since_id,
                 load_limits: Arc::clone(load_limits),
                 pool,
                 worker: (id, first, self.ranks),
@@ -3157,7 +3163,7 @@ impl Admitted {
             held.forget_report();
             held.valid_through = 0;
             expiries.insert((0, key));
-            held.of.iter().for_each(|m| m.since.sync_request_as(true));
+            held.of.iter().for_each(|m| m.since.mark_request_dirty());
         }
         *last_cursor = LoadCursor::default();
         self.valid_through.store(0, Release);
@@ -4439,7 +4445,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_room_step, clear_set_step, load_panics::on_worker_load, on_set_step,
+    at_the_room_step, at_the_room_stored, clear_set_step, load_panics::on_worker_load, on_set_step,
 };
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use super::{paired, pool, side};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        framework::admission::at_the_put_out_look,
+        framework::admission::{at_the_put_out_look, at_the_room_stored},
         in_process::{
             lists::PublishedList,
             task::tests::{publish_reports, MODEL},
@@ -924,4 +924,107 @@ async fn non_sized_request_orders_preempt_by_request_charge_without_send_fit() {
         "FIFO pair preemption must check only output=5 < 40 on open decode, not 60 + 50 > 100"
     );
     drop((stays, victim, wait));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fifo_ticket_does_not_strand_when_restated_of_added_overlaps_release_room_publish() {
+    use std::sync::Barrier;
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let t60 = vec![1_u32; 60];
+    let t50 = vec![1_u32; 50];
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 100,
+                        "metrics": [{ "name": "sent.tokens" }, { "name": "request.prompt_tokens" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 16, "timeout_ms": 5000, "order": "fifo" }]
+                }
+            },
+            "other": {
+                "load_limits": {
+                    "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "other-model" }, "profile": "default", "admission": "other" },
+            { "match": { "model": "*" }, "profile": "default", "admission": "batch" }
+        ]
+    }))
+    .expect("valid two-admission spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let members = PublishedList::new(pool(1));
+
+    let blocker = place_req(engine, &members, &t60, 0, None).expect("60 tokens places (room 40)");
+    let worker_id = blocker.id();
+
+    let q = held_ticket(
+        place_req(engine, &members, &t50, 0, None),
+        "50 waits in FIFO when room is 40",
+    );
+    let mut w = pin!(engine.turn(q));
+    assert!(w.as_mut().poll(&mut cx).is_pending());
+
+    let start_restate = Arc::new(Barrier::new(2));
+    let in_look = Arc::new(Barrier::new(2));
+    let go_look = Arc::new(Barrier::new(2));
+    let (start_bg, in_bg, go_bg) = (
+        Arc::clone(&start_restate),
+        Arc::clone(&in_look),
+        Arc::clone(&go_look),
+    );
+    let handle = std::thread::spawn(move || {
+        at_the_put_out_look(move || {
+            in_bg.wait();
+            go_bg.wait();
+        });
+        start_bg.wait();
+        let _guard = InProcess::in_flight_guard_added(engine, worker_id, 0, None);
+    });
+
+    at_the_room_stored(move || {
+        start_restate.wait();
+        in_look.wait();
+    });
+
+    // Release 60 tokens: store_rooms raises room 40 -> 100, then restated_of_added opens an odd
+    // turn before mark_sizing_dirty / resized, so release wake consumes owes during the odd turn.
+    drop(blocker);
+    assert!(
+        w.as_mut().poll(&mut cx).is_pending(),
+        "ticket stays pending while concurrent restated_of_added holds odd turn"
+    );
+
+    go_look.wait();
+    handle.join().expect("restated_of_added thread");
+
+    assert_eq!(
+        w.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "FIFO ticket must wake once restated_of_added finishes instead of stranding until timeout"
+    );
+    let placed = place_req(engine, &members, &t50, 0, Some(q))
+        .expect("woken FIFO ticket must place after room restored");
+    drop(placed);
 }

@@ -2,20 +2,19 @@
 //! part on the picked workers before any turn is given back.
 
 use std::{
-    collections::{
-        hash_map::{Entry, OccupiedEntry},
-        BTreeSet,
-    },
+    collections::hash_map::{Entry, OccupiedEntry},
+    hint::spin_loop,
+    mem::replace,
     sync::{
         atomic::{
-            AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            fence, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, OnceLock, Weak,
     },
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption, Guard};
+use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -28,6 +27,7 @@ use super::{
     member_among,
     put_out::RULES,
     reaches,
+    sizing::{Dirty, NO_SLOT},
     worker::one,
     Admitted, BandEntries, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since,
     WorkerLoad, BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
@@ -349,48 +349,350 @@ pub(crate) trait Booked: Copy {
 
 type Row = [f64; RULES];
 type Best = (f64, usize, f64, f64);
-type Snap = (bool, Row, Option<Best>, Vec<Row>, bool);
-type State = (Vec<Option<(u64, Row, Row)>>, [BTreeSet<(u64, u32)>; RULES]);
+const FRONTIER_CAP: usize = 8;
+const FRONTIER_WORKERS: usize = 64;
 
-/// Lock-free per-pool request-room snapshot updated only on worker capacity changes.
+#[derive(Debug, Default)]
+struct SlotHeap {
+    heap: Vec<(u64, u32)>,
+    pos: Vec<u32>,
+}
+
+impl SlotHeap {
+    fn reserve_slot(&mut self, slot: usize) {
+        if slot >= self.pos.len() {
+            self.pos.resize(slot + 1, NO_SLOT);
+        }
+        if self.heap.capacity() < self.pos.len() {
+            self.heap.reserve(self.pos.len() - self.heap.len());
+        }
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.pos[self.heap[a].1 as usize] = a as u32;
+        self.pos[self.heap[b].1 as usize] = b as u32;
+    }
+
+    fn sift_up(&mut self, mut i: usize) {
+        while i > 0 && self.heap[i] > self.heap[(i - 1) >> 1] {
+            let p = (i - 1) >> 1;
+            self.swap(i, p);
+            i = p;
+        }
+    }
+
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.heap.len();
+        while (i << 1) + 1 < n {
+            let l = (i << 1) + 1;
+            let best = if l + 1 < n && self.heap[l + 1] > self.heap[l] {
+                l + 1
+            } else {
+                l
+            };
+            if self.heap[i] >= self.heap[best] {
+                break;
+            }
+            self.swap(i, best);
+            i = best;
+        }
+    }
+
+    fn set(&mut self, slot: u32, key: u64) {
+        let p = self.pos[slot as usize];
+        if p == NO_SLOT {
+            let at = self.heap.len();
+            self.heap.push((key, slot));
+            self.pos[slot as usize] = at as u32;
+            self.sift_up(at);
+        } else {
+            let (at, old) = (p as usize, self.heap[p as usize].0);
+            self.heap[at].0 = key;
+            if key > old {
+                self.sift_up(at);
+            } else if key < old {
+                self.sift_down(at);
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: u32) {
+        let Some(entry) = self.pos.get_mut(slot as usize) else {
+            return;
+        };
+        let p = replace(entry, NO_SLOT);
+        let Some(last) = (p != NO_SLOT).then(|| self.heap.pop()).flatten() else {
+            return;
+        };
+        let at = p as usize;
+        if at < self.heap.len() {
+            let old = replace(&mut self.heap[at], last);
+            self.pos[last.1 as usize] = p;
+            if last > old {
+                self.sift_up(at);
+            } else if last < old {
+                self.sift_down(at);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct RequestPool(Box<[usize]>, ArcSwap<Box<[Snap]>>, Mutex<Box<[State]>>);
+pub(super) struct LevelSnap {
+    seq: AtomicU64,
+    pub(super) flags: AtomicU64,
+    max_rq: [AtomicU64; RULES],
+    best: [AtomicU64; 3],
+    pts: Option<Box<[[AtomicU64; RULES]; FRONTIER_CAP]>>,
+}
+
+impl LevelSnap {
+    fn new(rc: usize) -> Self {
+        let zeros = || std::array::from_fn(|_| AtomicU64::new(0));
+        Self {
+            seq: AtomicU64::new(0),
+            flags: AtomicU64::new((1 << 1) | (u64::from(u8::MAX) << 16)),
+            max_rq: zeros(),
+            best: std::array::from_fn(|_| AtomicU64::new(0)),
+            pts: (rc >= 2).then(|| Box::new(std::array::from_fn(|_| zeros()))),
+        }
+    }
+
+    fn write(
+        &self,
+        rc: usize,
+        (usable, exact): (bool, bool),
+        max_rq: &Row,
+        best: Option<Best>,
+        (pts, pts_len): (&[Row; FRONTIER_CAP], usize),
+    ) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        let flags = u64::from(usable)
+            | (u64::from(exact) << 1)
+            | ((pts_len as u64) << 8)
+            | (u64::from(best.map_or(u8::MAX, |b| b.1 as u8)) << 16);
+        self.flags.store(flags, Relaxed);
+        for (dst, &val) in self.max_rq.iter().zip(max_rq).take(rc) {
+            dst.store(val.to_bits(), Relaxed);
+        }
+        if let Some((ratio, _, req, whole)) = best {
+            for (dst, val) in self.best.iter().zip([ratio, req, whole]) {
+                dst.store(val.to_bits(), Relaxed);
+            }
+        }
+        if let Some(dst) = self.pts.as_deref() {
+            for (row_dst, row_src) in dst.iter().zip(pts).take(pts_len) {
+                for (cell, &val) in row_dst.iter().zip(row_src).take(rc) {
+                    cell.store(val.to_bits(), Relaxed);
+                }
+            }
+        }
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    fn read<T>(&self, f: impl Fn(&Self) -> T) -> T {
+        loop {
+            let s1 = self.seq.load(Acquire);
+            if s1 & 1 != 0 {
+                spin_loop();
+                continue;
+            }
+            let out = f(self);
+            fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return out;
+            }
+        }
+    }
+
+    fn read_fits(&self, rc: usize, asked: &Row, on: u8) -> bool {
+        let hit = |row: &[AtomicU64; RULES]| {
+            (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < f64::from_bits(row[r].load(Relaxed)))
+        };
+        let multi = on.count_ones() >= 2;
+        self.read(|s| {
+            let flags = s.flags.load(Relaxed);
+            let (usable, exact) = (flags & 1 != 0, flags & 2 != 0);
+            let len = (((flags >> 8) & 0xff) as usize).min(FRONTIER_CAP);
+            usable
+                && hit(&s.max_rq)
+                && (!multi
+                    || !exact
+                    || s.pts
+                        .as_deref()
+                        .is_none_or(|pts| pts.iter().take(len).any(hit)))
+        })
+    }
+
+    fn read_measure(&self) -> (bool, Option<Best>) {
+        self.read(|s| {
+            let flags = s.flags.load(Relaxed);
+            let at = ((flags >> 16) & 0xff) as usize;
+            let best = (at != usize::from(u8::MAX)).then(|| {
+                let [r, q, w] = s.best.each_ref().map(|b| f64::from_bits(b.load(Relaxed)));
+                (r, at, q, w)
+            });
+            (flags & 1 != 0, best)
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct LevelState {
+    rows: Vec<Option<(u64, Row, Row)>>,
+    heaps: [SlotHeap; RULES],
+}
+
+#[derive(Debug)]
+pub(super) struct RequestState {
+    slots: Vec<Option<(u64, Arc<WorkerLoad>)>>,
+    levels: Box<[LevelState]>,
+}
+
+/// Lock-free per-pool request-room snapshot reconciled lazily from dirty worker slots.
+#[derive(Debug)]
+pub(super) struct RequestPool {
+    rule_at: Box<[usize]>,
+    dirty: Dirty,
+    dirty_gen: AtomicU64,
+    clean_gen: AtomicU64,
+    pub(super) snaps: Box<[LevelSnap]>,
+    pub(super) inner: Mutex<RequestState>,
+}
 
 impl RequestPool {
     pub(super) fn new(levels: usize, rule_at: Box<[usize]>) -> Box<Self> {
-        let s = (0..levels)
-            .map(|_| (false, [0.0; RULES], None, Vec::new(), true))
-            .collect();
-        let st = (0..levels).map(|_| Default::default()).collect();
-        Box::new(Self(rule_at, ArcSwap::from_pointee(s), Mutex::new(st)))
+        let rc = rule_at.len();
+        let st = RequestState {
+            slots: Vec::new(),
+            levels: (0..levels).map(|_| LevelState::default()).collect(),
+        };
+        Box::new(Self {
+            rule_at,
+            dirty: Dirty::new(),
+            dirty_gen: AtomicU64::new(0),
+            clean_gen: AtomicU64::new(0),
+            snaps: (0..levels).map(|_| LevelSnap::new(rc)).collect(),
+            inner: Mutex::new(st),
+        })
     }
 
-    pub(super) fn sync(&self, slot: u32, id: u64, lim: &LoadLimits, load: Option<&WorkerLoad>) {
-        let (rc, mut states) = (self.0.len(), self.2.lock());
-        let rows = load.map_or([None; BandEntries::LEVELS], |l| loop {
+    pub(super) fn register(&self, slot: u32, id: u64, load: &Arc<WorkerLoad>) {
+        if slot == NO_SLOT {
+            return;
+        }
+        let (idx, rc) = (slot as usize, self.rule_at.len());
+        {
+            let mut st = self.inner.lock();
+            self.dirty.ensure_slot(slot);
+            if idx >= st.slots.len() {
+                st.slots.resize_with(idx + 1, || None);
+            }
+            st.slots[idx] = Some((id, Arc::clone(load)));
+            for lvl in &mut st.levels {
+                if idx >= lvl.rows.len() {
+                    lvl.rows.resize(idx + 1, None);
+                }
+                for h in lvl.heaps.iter_mut().take(rc) {
+                    h.reserve_slot(idx);
+                }
+            }
+        }
+        self.mark_dirty(slot);
+    }
+
+    pub(super) fn unregister(&self, slot: u32, id: u64, lim: &LoadLimits) {
+        if slot == NO_SLOT {
+            return;
+        }
+        let mut st = self.inner.lock();
+        let idx = slot as usize;
+        if !st
+            .slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|(cur, _)| *cur == id)
+        {
+            return;
+        }
+        st.slots[idx] = None;
+        self.dirty.clear(slot);
+        let changed = self.apply_rows(&mut st, slot, id, [None; BandEntries::LEVELS]);
+        if changed != 0 {
+            self.publish_levels(&st, changed, lim);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_dirty(&self, slot: u32) {
+        self.dirty.mark(slot);
+        self.dirty_gen.fetch_add(1, SeqCst);
+    }
+
+    fn reconcile(&self, lim: &LoadLimits) {
+        let want = self.dirty_gen.load(SeqCst);
+        if self.clean_gen.load(SeqCst) >= want {
+            return;
+        }
+        let mut st = self.inner.lock();
+        if self.clean_gen.load(SeqCst) >= want {
+            return;
+        }
+        let (target, mut changed) = (self.dirty_gen.load(SeqCst), 0_u16);
+        self.dirty.drain(|idx| {
+            let Some((id, load)) = st.slots.get(idx).and_then(Option::as_ref) else {
+                return;
+            };
+            let (id, slot) = (*id, idx as u32);
+            let rows = self.read_rows(load, id, st.levels.len(), lim);
+            changed |= self.apply_rows(&mut st, slot, id, rows);
+        });
+        if changed != 0 {
+            self.publish_levels(&st, changed, lim);
+        }
+        self.clean_gen.store(target, SeqCst);
+    }
+
+    fn read_rows(
+        &self,
+        l: &WorkerLoad,
+        id: u64,
+        levels: usize,
+        lim: &LoadLimits,
+    ) -> [Option<(u64, Row, Row)>; BandEntries::LEVELS] {
+        loop {
             let (turn, over) = (l.restating.load(SeqCst), l.over.load(SeqCst));
-            if over & RETIRED != 0 || turn & 1 != 0 {
+            if over & RETIRED != 0 {
                 break [None; BandEntries::LEVELS];
+            }
+            if turn & 1 != 0 {
+                if l.leave_to_restate(turn) {
+                    break [None; BandEntries::LEVELS];
+                }
+                continue;
             }
             let (uw, mut rows) = (lim.usable_word(over), [None; BandEntries::LEVELS]);
             for (lvl, dst) in rows
                 .iter_mut()
                 .enumerate()
-                .take(states.len())
+                .take(levels)
                 .filter(|(lvl, _)| has_room(uw, *lvl))
             {
                 let [mut rq, mut cp] = [[f64::INFINITY; RULES]; 2];
-                let ok = self.0.iter().enumerate().all(|(r, &at)| {
-                    let (rule, st) = (&lim.rules[at], &l.stated[at]);
+                let ok = self.rule_at.iter().enumerate().all(|(r, &at)| {
+                    let (rule, stated) = (&lim.rules[at], &l.stated[at]);
                     if lim.counts_nothing(rule) {
                         return true;
                     }
-                    let (c, rm) = (f64::from_bits(st.cap.load(SeqCst)), st.room(lvl));
+                    let (c, rm) = (f64::from_bits(stated.cap.load(SeqCst)), stated.room(lvl));
                     if rm != f64::NEG_INFINITY
                         && !c.is_infinite()
                         && (rule.reads_sends() || !rm.is_infinite())
                     {
-                        (rq[r], cp[r]) = (rm.max(0.0), c);
+                        (rq[r], cp[r]) = (if rm > 0.0 { rm } else { 0.0 }, c);
                     }
                     rm != f64::NEG_INFINITY
                 });
@@ -399,79 +701,103 @@ impl RequestPool {
             if l.restating.load(SeqCst) == turn {
                 break rows;
             }
-        });
-        let mut next: Option<Box<[Snap]>> = None;
-        for (lvl, (st, row)) in states.iter_mut().zip(rows).enumerate() {
-            let idx = slot as usize;
-            let old = st.0.get(idx).copied().flatten();
+        }
+    }
+
+    fn apply_rows(
+        &self,
+        st: &mut RequestState,
+        slot: u32,
+        id: u64,
+        rows: [Option<(u64, Row, Row)>; BandEntries::LEVELS],
+    ) -> u16 {
+        let (idx, rc, mut changed) = (slot as usize, self.rule_at.len(), 0_u16);
+        for (lvl_idx, (lvl, row)) in st.levels.iter_mut().zip(rows).enumerate() {
+            let old = lvl.rows.get(idx).copied().flatten();
             if row.is_none() && old.is_none_or(|o| o.0 != id) || old == row {
                 continue;
             }
-            if idx >= st.0.len() {
-                st.0.resize(idx + 1, None);
-            }
             for r in 0..rc {
-                if let Some(o) = old {
-                    st.1[r].remove(&(o.1[r].to_bits(), slot));
-                }
-                if let Some(n) = row {
-                    st.1[r].insert((n.1[r].to_bits(), slot));
+                match row {
+                    Some(n) => lvl.heaps[r].set(slot, n.1[r].to_bits()),
+                    None => lvl.heaps[r].remove(slot),
                 }
             }
-            st.0[idx] = row;
-            let (usable, mut max_rq, mut best): (bool, Row, Option<Best>) =
-                (!st.1[0].is_empty(), [0.0; RULES], None);
-            for (r, &at) in self.0.iter().enumerate() {
-                if let Some((_, rq, cp)) = st.1[r].last().and_then(|&(_, s)| st.0[s as usize]) {
+            lvl.rows[idx] = row;
+            changed |= 1 << lvl_idx;
+        }
+        changed
+    }
+
+    fn publish_levels(&self, st: &RequestState, changed: u16, lim: &LoadLimits) {
+        let rc = self.rule_at.len();
+        let dom = |a: &Row, b: &Row| (0..rc).all(|r| a[r] >= b[r]);
+        for (lvl_idx, lvl) in st.levels.iter().enumerate() {
+            if changed & (1 << lvl_idx) == 0 {
+                continue;
+            }
+            let usable = rc > 0 && !lvl.heaps[0].heap.is_empty();
+            let (mut max_rq, mut best): (Row, Option<Best>) = ([0.0; RULES], None);
+            for (r, &at) in self.rule_at.iter().enumerate() {
+                if let Some((_, rq, cp)) = lvl.heaps[r]
+                    .heap
+                    .first()
+                    .and_then(|&(_, s)| lvl.rows[s as usize])
+                {
                     max_rq[r] = rq[r];
                     if !rq[r].is_infinite() && !cp[r].is_infinite() {
-                        let ratio = rq[r] / lim.hold.entries.ceiling_of(lvl, cp[r]);
+                        let ratio = rq[r] / lim.hold.entries.ceiling_of(lvl_idx, cp[r]);
                         if best.is_none_or(|b| ratio < b.0) {
                             best = Some((ratio, at, rq[r], cp[r]));
                         }
                     }
                 }
             }
-            let (mut pts, mut exact): (Vec<Row>, bool) = (Vec::new(), true);
+            let (mut pts, mut pts_len, mut exact) = ([[0.0; RULES]; FRONTIER_CAP], 0_usize, true);
             if rc >= 2 && usable {
-                let dom = |a: &Row, b: &Row| (0..rc).all(|r| a[r] >= b[r]);
-                for (seen, &(_, s)) in st.1[0].iter().rev().enumerate() {
-                    if seen >= 64 && rc > 2 {
-                        exact = false;
-                        break;
-                    }
-                    let Some((_, rq, _)) = st.0[s as usize] else {
-                        continue;
-                    };
-                    if !pts.iter().any(|p| dom(p, &rq)) {
-                        pts.retain(|p| !dom(&rq, p));
-                        if pts.len() < 8 {
-                            pts.push(rq);
+                let root_dom = lvl.heaps[..rc].iter().find_map(|h| {
+                    let (_, rq, _) = lvl.rows[h.heap.first()?.1 as usize]?;
+                    dom(&rq, &max_rq).then_some(rq)
+                });
+                if let Some(rq) = root_dom {
+                    (pts[0], pts_len) = (rq, 1);
+                } else if lvl.heaps[0].heap.len() <= FRONTIER_WORKERS {
+                    for &(_, s) in &lvl.heaps[0].heap {
+                        let Some((_, rq, _)) = lvl.rows[s as usize] else {
+                            continue;
+                        };
+                        if pts[..pts_len].iter().any(|p| dom(p, &rq)) {
+                            continue;
+                        }
+                        let mut write = 0;
+                        for read in 0..pts_len {
+                            if !dom(&rq, &pts[read]) {
+                                pts[write] = pts[read];
+                                write += 1;
+                            }
+                        }
+                        pts_len = write;
+                        if pts_len < FRONTIER_CAP {
+                            (pts[pts_len], pts_len) = (rq, pts_len + 1);
                         } else {
                             exact = false;
                             break;
                         }
                     }
-                    if rc == 2 && rq[1] >= max_rq[1] {
-                        break;
-                    }
+                } else {
+                    exact = false;
                 }
             }
-            next.get_or_insert_with(|| (**self.1.load()).clone())[lvl] =
-                (usable, max_rq, best, pts, exact);
-        }
-        if let Some(snaps) = next {
-            self.1.store(Arc::new(snaps));
+            self.snaps[lvl_idx].write(rc, (usable, exact), &max_rq, best, (&pts, pts_len));
         }
     }
 
     fn fits(&self, level: usize, part: Part, lim: &LoadLimits) -> bool {
-        let snap = self.1.load();
-        let Some((usable, max_rq, _, pts, exact)) = snap.get(level) else {
+        let Some(snap) = self.snaps.get(level) else {
             return false;
         };
-        let (mut asked, mut on, rc) = ([0.0; RULES], 0_u8, self.0.len());
-        for (r, &at) in self.0.iter().enumerate() {
+        let (mut asked, mut on, rc) = ([0.0; RULES], 0_u8, self.rule_at.len());
+        for (r, &at) in self.rule_at.iter().enumerate() {
             if !lim.counts_nothing(&lim.rules[at]) {
                 asked[r] = lim.rules[at]
                     .request_terms
@@ -479,13 +805,16 @@ impl RequestPool {
                 on |= 1 << r;
             }
         }
-        let hit = |p: &Row| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < p[r]);
-        on == 0
-            || (*usable && hit(max_rq) && (on.count_ones() < 2 || !*exact || pts.iter().any(hit)))
+        on == 0 || {
+            self.reconcile(lim);
+            snap.read_fits(rc, &asked, on)
+        }
     }
 
-    fn measure(&self, level: usize) -> Option<(bool, Option<Best>)> {
-        self.1.load().get(level).map(|s| (s.0, s.2))
+    fn measure(&self, level: usize, lim: &LoadLimits) -> Option<(bool, Option<Best>)> {
+        let snap = self.snaps.get(level)?;
+        self.reconcile(lim);
+        Some(snap.read_measure())
     }
 }
 
@@ -682,7 +1011,7 @@ impl LoadLimits {
                 continue;
             }
             any = true;
-            if let Some((ok, m)) = pr.request.as_deref().and_then(|rp| rp.measure(level)) {
+            if let Some((ok, m)) = pr.request.as_deref().and_then(|rp| rp.measure(level, self)) {
                 bad |= !ok;
                 if let Some(m) = m.filter(|m| ok && best.is_none_or(|b| m.0 < b.0)) {
                     best = Some(m);

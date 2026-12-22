@@ -2113,6 +2113,152 @@ mod in_process {
             }
         }
     }
+
+    #[test]
+    fn request_sized_scheduled_admission_allocates_nothing_on_steady_state_pick_send_release() {
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+        let tokens = [1_u32; 16];
+        let cases: [(&str, serde_json::Value, &[usize]); 2] = [
+            (
+                "single-rule",
+                serde_json::json!([{
+                    "limit": 1000,
+                    "metrics": [
+                        { "name": "sent.requests", "multiplier": 20 },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }]),
+                &[1, 8, 64],
+            ),
+            (
+                "two-rule",
+                serde_json::json!([
+                    {
+                        "limit": 1000,
+                        "metrics": [
+                            { "name": "sent.requests", "multiplier": 20 },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    },
+                    {
+                        "limit": 1000,
+                        "metrics": [
+                            { "name": "sent.requests", "multiplier": 10 },
+                            { "name": "request.max_output_tokens" }
+                        ]
+                    }
+                ]),
+                &[1, 8, 80],
+            ),
+        ];
+
+        for (label, limits, counts) in cases {
+            let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": {
+                    "default": {
+                        "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                        "pick": "round-robin"
+                    }
+                },
+                "admissions": {
+                    "batch": {
+                        "load_limits": { "single": limits },
+                        "scheduler": {
+                            "mode": "enforce",
+                            "retry_after_s": { "min": 1, "max": 2 },
+                            "queues": [{
+                                "priority": -1,
+                                "size": 16,
+                                "timeout_ms": 5000,
+                                "order": "best-fit",
+                                "starvation_threshold_ms": 4000
+                            }]
+                        }
+                    }
+                },
+                "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+            }))
+            .expect("request-sized scheduled spec parses");
+
+            for &n in counts {
+                let stages = StageRegistry::builtin().holding_requests();
+                let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("spec validates");
+                let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+                let list: Arc<[Arc<dyn Worker>]> = (0..n)
+                    .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
+                    .collect();
+                let cell = ListCell::default();
+                let lent = LentList::of(&list, &cell);
+                let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+                req.priority = -100;
+                req.prompt.tokens = Some(&tokens);
+                req.max_output_tokens = 10;
+
+                // Warm every worker's Dispatches VecDeque past a power-of-two growth step and warm
+                // all 16 Booked shards before measuring steady-state pick/send/ended/release.
+                let warm = if n == 1 { 130 } else { 9 * n };
+                for _ in 0..warm {
+                    let mut placed = engine.place(&req).expect("warmup pick succeeds");
+                    placed.sent(Side::Single);
+                    placed.ended(Side::Single, ok());
+                }
+                for _ in 0..warm.max(64) {
+                    let placed = engine.place(&req).expect("warmup unpicked succeeds");
+                    drop(placed);
+                }
+
+                for _ in 0..32 {
+                    let freed = frees();
+                    let (mut placed, place_allocs) =
+                        allocations_during(|| engine.place(&req).expect("steady-state pick"));
+                    let guard_box = usize::from(placed.owes_events());
+                    assert_eq!(
+                        place_allocs, guard_box,
+                        "{label} ({n} workers): steady-state pick allocated beyond DecisionGuard"
+                    );
+                    let ((), sent_allocs) = allocations_during(|| placed.sent(Side::Single));
+                    assert_eq!(
+                        sent_allocs, 0,
+                        "{label} ({n} workers): steady-state send allocated"
+                    );
+                    let ((), ended_allocs) =
+                        allocations_during(|| placed.ended(Side::Single, ok()));
+                    assert_eq!(
+                        ended_allocs, 0,
+                        "{label} ({n} workers): steady-state ended allocated"
+                    );
+                    drop(placed);
+                    assert_eq!(
+                        frees() - freed,
+                        guard_box,
+                        "{label} ({n} workers): steady-state pick/send/ended freed extra objects"
+                    );
+                }
+                for _ in 0..32 {
+                    let freed = frees();
+                    let (placed, place_allocs) =
+                        allocations_during(|| engine.place(&req).expect("steady-state unpicked"));
+                    let guard_box = usize::from(placed.owes_events());
+                    assert_eq!(
+                        place_allocs, guard_box,
+                        "{label} ({n} workers): unpicked pick allocated beyond DecisionGuard"
+                    );
+                    let ((), release_allocs) = allocations_during(|| drop(placed));
+                    assert_eq!(
+                        release_allocs, 0,
+                        "{label} ({n} workers): steady-state release allocated"
+                    );
+                    assert_eq!(
+                        frees() - freed,
+                        guard_box,
+                        "{label} ({n} workers): steady-state pick/release freed extra objects"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "worker-host")]
