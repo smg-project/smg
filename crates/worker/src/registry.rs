@@ -2380,6 +2380,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 drop(_guard);
                 drop(lock);
                 // Reap the lock if the kept reservation was dropped after `update` released.
+                // `lock` goes first, so a release after this read finds the map's reference alone.
                 let still_reserved = self
                     .url_to_id
                     .get(worker.url())

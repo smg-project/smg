@@ -175,6 +175,7 @@ mod tests {
             .unwrap();
         registry.remove(&ranks[1].0).unwrap();
         assert!(registry.get_url_by_id(&id).is_none());
+        assert!(registry.worker_mutation_locks.get(&id).is_none());
         assert!(registry.get(&literal).is_some());
     }
 
@@ -264,30 +265,31 @@ mod tests {
         let (registry, id, source) = pending_group();
         let (reached_rx, resume_tx) = registry.arm_after_removal_publish_pause();
 
-        let ranks =
-            std::thread::scope(|scope| {
-                let expand = scope
-                    .spawn(|| registry.expand_connected_zmq_ranks(&id, source.revision(), &source));
-                reached_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("remove_inner pauses after releasing global_routing_update");
+        let ranks = std::thread::scope(|scope| {
+            let expand = scope
+                .spawn(|| registry.expand_connected_zmq_ranks(&id, source.revision(), &source));
+            reached_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("remove_inner pauses after releasing global_routing_update");
 
-                registry.release_reservation(source.url());
-                assert!(
-                registry.get_id_by_url_or_reservation(source.url()).is_none(),
-                "release_reservation drops the unused base reservation after membership_changed"
+            registry.release_reservation(source.url());
+            assert!(
+                registry
+                    .get_id_by_url_or_reservation(source.url())
+                    .is_none(),
+                "release_reservation drops the unused base reservation mid-teardown"
             );
-                assert!(
-                    registry.worker_mutation_locks.contains_key(&id),
-                    "the lock stays in the map while remove_inner still holds its Arc"
-                );
+            assert!(
+                registry.worker_mutation_locks.contains_key(&id),
+                "the lock stays in the map while remove_inner still holds its Arc"
+            );
 
-                resume_tx.send(()).expect("resume remove_inner");
-                expand
-                    .join()
-                    .expect("expand thread finishes")
-                    .expect("expand succeeds")
-            });
+            resume_tx.send(()).expect("resume remove_inner");
+            expand
+                .join()
+                .expect("expand thread finishes")
+                .expect("expand succeeds")
+        });
 
         assert!(
             registry.worker_mutation_locks.get(&id).is_none(),
