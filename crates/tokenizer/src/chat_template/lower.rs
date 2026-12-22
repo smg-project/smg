@@ -490,9 +490,16 @@ mod tests {
         )
         .is_none());
 
-        // Mismatched AST spans where the second candidate exceeds template len must abort.
-        let full = "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages[2:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}";
+        // A candidate span past the end of the template aborts the whole rewrite; the slices
+        // sit in sibling arms under distinct names so single-slice liveness keeps both as candidates.
+        let full = "{%- if true -%}{%- set a = messages[1:] -%}{%- else -%}{%- set b = messages[2:] -%}{%- endif -%}{%- for i in range(a | length) -%}{{ a[i] }}{%- endfor -%}{%- for i in range(b | length) -%}{{ b[i] }}{%- endfor -%}";
         let ast = parse(full, "chat", SyntaxConfig, WhitespaceConfig::default()).unwrap();
+        let rewritten = materialize_indexed_slices_from_ast(full, &ast)
+            .expect("uncut template must rewrite both candidates");
+        assert!(
+            rewritten.contains("(messages[1:] | list)")
+                && rewritten.contains("(messages[2:] | list)")
+        );
         let cut = full.find("messages[2:]").unwrap() + 4;
         assert!(materialize_indexed_slices_from_ast(&full[..cut], &ast).is_none());
     }
