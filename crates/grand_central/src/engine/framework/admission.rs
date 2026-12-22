@@ -2119,8 +2119,12 @@ impl Held {
                 let _guard = lock.lock();
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
-                } else {
-                    since.store_rooms(&rooms);
+                } else if since.store_rooms(&rooms)
+                    && ready
+                    && !reads_full
+                    && is & (UNCOUNTED & load_limits.queue_rules) == 0
+                {
+                    freed_sized_room = true;
                 }
             }
             if !ready {
@@ -3786,6 +3790,10 @@ impl Admitted {
                 }
                 if since.load_limits.reads_request() {
                     since.publish_request_room();
+                    if since.load.load_panicked.load(SeqCst) {
+                        since.rejudged();
+                        continue;
+                    }
                 }
                 if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.mark_sizing_dirty();

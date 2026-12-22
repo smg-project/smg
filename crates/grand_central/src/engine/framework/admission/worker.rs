@@ -782,18 +782,19 @@ impl Since {
                     *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
                 }
             }
+            if self.load.restating.load(SeqCst) != turn {
+                continue;
+            }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
                 drop(guard);
                 return self.stabilize(false);
             }
-            if self.load.restating.load(SeqCst) == turn {
-                let raised = self.store_rooms(&rooms);
-                self.mark_sizing_dirty();
-                return raised
-                    && !reads_full
-                    && over & (NOT_READY | RETIRED) == 0
-                    && limits.resized(self.pool);
-            }
+            let raised = self.store_rooms(&rooms);
+            self.mark_sizing_dirty();
+            return raised
+                && !reads_full
+                && over & (NOT_READY | RETIRED) == 0
+                && limits.resized(self.pool);
         }
     }
 

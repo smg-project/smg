@@ -14,8 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{Worker, WorkerLoadGuard},
     test_support::{ready_worker, without_runtime_state},
 };
 
@@ -1620,6 +1621,315 @@ fn publish_request_room_second_rule_panic_closes_earlier_room_and_over_without_o
             .for_request(100, 0)
             .overloaded(Role::Single, (room.ids[0], 0)),
         Some(false)
+    );
+}
+
+fn double_counted_request_room() -> (Arc<Room>, Arc<Since>, Instant, [WorkerLoadGuard; 2]) {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut rule = load_limit(
+        &[(CostTerm::SentTokens, 1.0), (CostTerm::InFlight, 10.0)],
+        1000.0,
+        Some(&tally),
+    );
+    rule.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let (room, member, start) = single(measure::sizing(COUNT_ONLY), vec![rule], 0);
+    let room = Arc::new(room);
+    room.load_limits.waits(true);
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let lease_of = |tokens, at| Lease {
+        issued_micros: room.clock.micros(at),
+        tokens,
+        ..Lease::default()
+    };
+
+    assert!(room.pick(10, 0, tok(100)));
+    let (g0, _, _) = room.admitted.pair_primary_guard(
+        Some(Key::Seed(10)),
+        Some((room.ids[0], 0)),
+        false,
+        || Placed::from(Arc::clone(&room.workers[0])).guard(None),
+    );
+    let l0 = lease_of(100, start + Duration::from_millis(1));
+    tally.dispatched(&l0, &target, Side::Single, 0, || true);
+    assert!(room.admitted.sent_booked(
+        (0, Key::Seed(10)),
+        FIRST,
+        (room.ids[0], 0),
+        (tok(100), None),
+    ));
+
+    assert!(room.pick(1, 0, tok(300)));
+    let (g1, _, _) =
+        room.admitted
+            .pair_primary_guard(Some(Key::Seed(1)), Some((room.ids[0], 0)), false, || {
+                Placed::from(Arc::clone(&room.workers[0])).guard(None)
+            });
+    let l1 = lease_of(300, start + Duration::from_millis(2));
+    tally.dispatched(&l1, &target, Side::Single, 0, || true);
+    assert!(room.pick(2, 0, tok(0)));
+    assert!(member.load.stated[0].room(0) < 300.0);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(300, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true),
+        "double-counted room ~270 rejects 300-token prompt before conversion"
+    );
+    let _ = room.admitted.takes_owed();
+    (room, member, start, [g0, g1])
+}
+
+#[test]
+fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_and_wakes_waiters()
+{
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let (room, member, start, _guards) = double_counted_request_room();
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let tok300 = Part {
+        tokens: 300,
+        uncached: 0,
+        output: 0,
+    };
+
+    let (start_restate_tx, start_restate_rx) = mpsc::channel();
+    let (in_turn_tx, in_turn_rx) = mpsc::channel();
+    let (release_restate_tx, release_restate_rx) = mpsc::channel();
+    let (restate_done_tx, restate_done_rx) = mpsc::channel();
+    let release_tx = Arc::new(Mutex::new(Some(release_restate_tx)));
+    let restate_woke = Arc::new(AtomicBool::new(false));
+    let rejudge_observed = Arc::new(AtomicBool::new(false));
+
+    let room_b = Arc::clone(&room);
+    let member_b = Arc::clone(&member);
+    let restate_woke_b = Arc::clone(&restate_woke);
+    let rejudge_observed_b = Arc::clone(&rejudge_observed);
+    let restate_thread = thread::spawn(move || {
+        start_restate_rx.recv().expect("start restate");
+        let member_step = Arc::clone(&member_b);
+        let rejudge_step = Arc::clone(&rejudge_observed_b);
+        look::at_the_look(move || {
+            in_turn_tx.send(()).expect("signal odd restating turn");
+            release_restate_rx.recv().expect("release restate");
+            rejudge_step.store(member_step.load.rejudge.load(SeqCst), SeqCst);
+        });
+        let (woke, _) = room_b.admitted.restated_of_added(
+            &target,
+            &room_b.clock,
+            start + Duration::from_secs(1),
+        );
+        restate_woke_b.store(woke, SeqCst);
+        let _ = restate_done_tx.send(());
+    });
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let start_tx = RefCell::new(Some(start_restate_tx));
+    let in_turn_rx = RefCell::new(Some(in_turn_rx));
+    let done_rx = RefCell::new(Some(restate_done_rx));
+    let release_tx_cb = Arc::clone(&release_tx);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.swap(false, SeqCst) {
+            start_tx
+                .borrow_mut()
+                .take()
+                .expect("start_tx")
+                .send(())
+                .expect("wake restate thread");
+            in_turn_rx
+                .borrow_mut()
+                .take()
+                .expect("in_turn_rx")
+                .recv()
+                .expect("wait for odd restating turn");
+            let release_step = Arc::clone(&release_tx_cb);
+            let done_rx = done_rx.borrow_mut().take().expect("done_rx");
+            super::at_the_room_step(move || {
+                if let Some(tx) = release_step.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ = done_rx.recv();
+            });
+            panic_any("publish_request_room panics while restate is in turn");
+        }
+    });
+
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (tok300, None),));
+    super::at_the_room_step(|| {});
+    super::run_the_room_step();
+    if let Some(tx) = release_tx.lock().take() {
+        let _ = tx.send(());
+    }
+    restate_thread.join().expect("restate thread completes");
+
+    assert!(
+        restate_woke.load(SeqCst) || room.admitted.takes_owed(),
+        "concurrent restate recovering from equal-size conversion panic must wake sized waiters"
+    );
+    assert!(
+        rejudge_observed.load(SeqCst),
+        "publish_request_room must hand off through leave_to_restate before unlocking room_lock"
+    );
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(member.load.stated[0].room(0) > 500.0);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(300, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+}
+
+#[test]
+fn publish_request_room_panic_recovery_before_stabilize_wakes_waiters_from_raised_room() {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let (room, member, start, _guards) = double_counted_request_room();
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let tok300 = Part {
+        tokens: 300,
+        uncached: 0,
+        output: 0,
+    };
+
+    let restate_woke = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let room_cb = Arc::clone(&room);
+    let restate_woke_cb = Arc::clone(&restate_woke);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.swap(false, SeqCst) {
+            let room_step = Arc::clone(&room_cb);
+            let woke_step = Arc::clone(&restate_woke_cb);
+            super::at_the_room_step(move || {
+                let (woke, _) = room_step.admitted.restated_of_added(
+                    &target,
+                    &room_step.clock,
+                    start + Duration::from_secs(1),
+                );
+                woke_step.store(woke, SeqCst);
+            });
+            panic_any("publish_request_room panics before restate recovers");
+        }
+    });
+
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (tok300, None),));
+
+    assert!(
+        restate_woke.load(SeqCst) || room.admitted.takes_owed(),
+        "restate recovering between room_lock unlock and stabilize must wake sized waiters when room rises"
+    );
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(member.load.stated[0].room(0) > 500.0);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(300, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+}
+
+#[test]
+fn ended_on_publish_request_room_panic_closes_member_without_owing_wake() {
+    let settings = SentSettings {
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    };
+    let tally = Arc::new(DispatchCredit::new(settings));
+    let mut request_rule = live(0, 1000.0);
+    request_rule.terms.in_flight = 100.0;
+    request_rule.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    tokens.index = 1;
+    let (room, member, start) = single(measure::sizing(COUNT_ONLY), vec![request_rule, tokens], 0);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 0 {
+            panic_any("ended_on publish_request_room panics on call 0");
+        }
+    });
+    room.admitted.ended_on((room.ids[0], 0));
+
+    assert_eq!(calls.load(SeqCst), 1);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "ended_on panic must close finite candidate.in_flight rule"
+    );
+    assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+    assert!(
+        !room.admitted.takes_owed(),
+        "ended_on must not owe a sized-ticket wake after publish_request_room latches panic on a finite rule"
+    );
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(room.load_limits.open());
+
+    let mut req_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    req_tokens.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let (non_finite, nf_member, _) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![req_tokens, unbound_running_window(1)],
+        0,
+    );
+    non_finite.load_limits.waits(true);
+    let _ = non_finite.admitted.takes_owed();
+    nf_member.load.load_panicked.store(true, SeqCst);
+    non_finite.admitted.ended_on((non_finite.ids[0], 0));
+    assert_eq!(nf_member.load.over.load(SeqCst), 0);
+    assert!(
+        non_finite.admitted.takes_owed(),
+        "member without finite candidate.in_flight rule still wakes on ended_on when load_panicked is latched"
     );
 }
 
