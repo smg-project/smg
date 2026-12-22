@@ -2956,6 +2956,7 @@ mod avx2 {
     #[cfg(test)]
     thread_local! {
         static PAIRED_G1_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PAIRED_G1_FAST_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[target_feature(enable = "avx2")]
@@ -3036,6 +3037,8 @@ mod avx2 {
         for (idx, (four, [t01_a, t01_b, t23_a, t23_b])) in
             near_fours.iter().zip(near_taps).enumerate()
         {
+            #[cfg(test)]
+            PAIRED_G1_FAST_ITERS.with(|iters| iters.set(iters.get() + 1));
             let base = four.base as usize;
             let [s1, s2, s3] = four.steps;
             let (s1, s2, s3) = (usize::from(s1), usize::from(s2), usize::from(s3));
@@ -4328,7 +4331,7 @@ mod avx2 {
             super::{
                 BandScratch, FixedKernel, KernelQuantization, PilResizeFilter, SplitTaps, WidthPass,
             },
-            NEAR_STEPS, PAIRED_G1_CALLS,
+            NEAR_STEPS, PAIRED_G1_CALLS, PAIRED_G1_FAST_ITERS,
         };
 
         #[cfg(not(target_feature = "avx2"))]
@@ -4478,7 +4481,6 @@ mod avx2 {
             let mut saw_paired_c4 = 0usize;
             let mut saw_near_zero = false;
             let mut saw_near_mid = false;
-            let mut saw_fast_full_c3 = false;
             // Source widths 1..=5, out_w in {2, 3}, 8x upscale, and all 0..=9 tails past a four.
             let dims: &[(usize, usize)] = &[
                 (1, 1),
@@ -4563,8 +4565,8 @@ mod avx2 {
                 79,
             );
             assert_eq!((g3_ni, g4_ni, c3_ni, c4_ni), (1, 1, 1, 1));
-            // Span `w = 16..=19` on `in_w = 200` so `w = 17` hits the `C=3` fast-loop clamp and `w = 18..=19` finish all fours in the fast loop.
-            for w in 16..=19 {
+            // Span `w = 16..=19` on `in_w = 200` so `w = 16..=17` clamp C=3 fast iterations to 3 and `w = 18..=19` run all 4.
+            for (w, expected_fast_c3) in [(16, 3), (17, 3), (18, 4), (19, 4)] {
                 let k_full = FixedKernel::new(
                     w,
                     w,
@@ -4572,26 +4574,34 @@ mod avx2 {
                     KernelQuantization::TorchUint8,
                 );
                 let label = format!("k_full w={w}");
+                PAIRED_G1_FAST_ITERS.with(|iters| iters.set(0));
                 let (g_full3, c_full3, n_full3, f_full3) =
                     check_with_kernel::<3>((200, w), (3, 0, 3), &k_full, &label, 111 + w);
+                assert_eq!(
+                    PAIRED_G1_FAST_ITERS.with(std::cell::Cell::get),
+                    expected_fast_c3,
+                    "C=3 fast loop iterations {label}"
+                );
+                PAIRED_G1_FAST_ITERS.with(|iters| iters.set(0));
                 let (g_full4, c_full4, n_full4, f_full4) =
                     check_with_kernel::<4>((200, w), (3, 0, 3), &k_full, &label, 121 + w);
+                assert_eq!(
+                    PAIRED_G1_FAST_ITERS.with(std::cell::Cell::get),
+                    4,
+                    "C=4 fast loop iterations {label}"
+                );
                 assert_eq!(
                     (g_full3, g_full4, c_full3, c_full4),
                     (1, 1, 1, 1),
                     "{label}"
                 );
                 assert_eq!((n_full3, n_full4), (f_full3, f_full4), "{label}");
-                if w >= 18 && f_full3 >= 16 && (w * 3 - 4) / 12 >= f_full3 / 4 {
-                    saw_fast_full_c3 = true;
-                }
             }
 
             assert!(saw_paired_c3 > 0, "C=3 paired G==1 walk never ran");
             assert!(saw_paired_c4 > 0, "C=4 paired G==1 walk never ran");
             assert!(saw_near_zero, "never covered near == 0");
             assert!(saw_near_mid, "never covered 0 < near < fours");
-            assert!(saw_fast_full_c3, "never covered fast_n == fours / 4 on C=3");
         }
 
         #[test]
