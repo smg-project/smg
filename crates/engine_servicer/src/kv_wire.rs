@@ -1182,6 +1182,9 @@ impl Normalizer {
             lora_name: namespace.lora_name,
             cache_salt: namespace.cache_salt,
             group_mask,
+            block_hashes: Vec::new(),
+            content_hashes: Vec::new(),
+            block_size: 0,
         })
     }
 

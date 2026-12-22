@@ -3372,6 +3372,7 @@ mod tests {
                 start_sequence_number: 0,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             }))
             .await
             .expect("subscribed")
@@ -3970,6 +3971,7 @@ mod tests {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only,
+                content_hashes_only: false,
             }))
         };
         let refused = subscribe(false).await.err().expect("no KV events");
@@ -3991,6 +3993,7 @@ mod tests {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: false,
+                content_hashes_only: false,
             }))
             .await
             .expect("subscribed")

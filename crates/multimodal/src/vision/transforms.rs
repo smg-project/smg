@@ -8049,6 +8049,346 @@ pub(crate) fn resize_bicubic_torch_f32(
     torch_cubic_passes(tensor, &x_axis, &y_axis)
 }
 
+/// One axis's packed OpenCV `INTER_AREA` filter taps: `taps[offsets[d]..offsets[d + 1]]`
+/// holds `(source_index, f32_weight)` pairs for destination coordinate `d`.
+struct AreaAxisTaps {
+    taps: Vec<(usize, f32)>,
+    offsets: Vec<usize>,
+}
+
+impl AreaAxisTaps {
+    #[inline]
+    fn taps_for(&self, dst: usize) -> &[(usize, f32)] {
+        &self.taps[self.offsets[dst]..self.offsets[dst + 1]]
+    }
+
+    /// OpenCV `computeResizeAreaTab` (`imgproc/src/resize.cpp`) for downscaling
+    /// (`inv_scale <= 1.0`, `scale = 1.0 / inv_scale`).
+    fn downscale(ssize: usize, dsize: usize, scale: f64) -> Self {
+        let mut taps = Vec::with_capacity(dsize.saturating_mul((scale.ceil() as usize) + 2));
+        let mut offsets = Vec::with_capacity(dsize + 1);
+        offsets.push(0);
+        for dx in 0..dsize {
+            let fsx1 = dx as f64 * scale;
+            let fsx2 = fsx1 + scale;
+            let cell_width = scale.min(ssize as f64 - fsx1);
+            let sx2 = (fsx2.floor() as usize).min(ssize - 1);
+            let sx1 = (fsx1.ceil() as usize).min(sx2);
+            if sx1 as f64 - fsx1 > 1e-3 {
+                taps.push((sx1 - 1, ((sx1 as f64 - fsx1) / cell_width) as f32));
+            }
+            for sx in sx1..sx2 {
+                taps.push((sx, (1.0 / cell_width) as f32));
+            }
+            if fsx2 - sx2 as f64 > 1e-3 {
+                let weight = ((fsx2 - sx2 as f64).min(1.0).min(cell_width) / cell_width) as f32;
+                taps.push((sx2, weight));
+            }
+            offsets.push(taps.len());
+        }
+        Self { taps, offsets }
+    }
+
+    /// OpenCV `INTER_AREA` zoom taps (`imgproc/src/resize.cpp`) used on both
+    /// axes whenever either axis upscales (`inv_scale_x > 1.0 || inv_scale_y > 1.0`).
+    fn zoom(ssize: usize, dsize: usize, inv_scale: f64) -> Self {
+        let scale = 1.0 / inv_scale;
+        let mut taps = Vec::with_capacity(dsize * 2);
+        let mut offsets = Vec::with_capacity(dsize + 1);
+        offsets.push(0);
+        for dx in 0..dsize {
+            let sx = (dx as f64 * scale).floor() as usize;
+            let raw_fx = ((dx + 1) as f64 - (sx + 1) as f64 * inv_scale) as f32;
+            let mut fx = if raw_fx <= 0.0 {
+                0.0
+            } else {
+                raw_fx - raw_fx.floor()
+            };
+            let sx = if sx >= ssize - 1 {
+                fx = 0.0;
+                ssize - 1
+            } else {
+                sx
+            };
+            if sx + 1 < ssize {
+                taps.push((sx, 1.0_f32 - fx));
+                taps.push((sx + 1, fx));
+            } else {
+                taps.push((sx, 1.0_f32));
+            }
+            offsets.push(taps.len());
+        }
+        Self { taps, offsets }
+    }
+}
+
+/// Post-resize rescaling for [`resize_inter_area_f32_rgb_into_chw`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InterAreaRescale {
+    None,
+    /// Default `1.0 / 255.0`: exact `px / 255.0_f32`, bit-identical to `mistral_common`.
+    Div255,
+    Mul(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InterAreaPixelNorm {
+    pub(crate) rescale: InterAreaRescale,
+    pub(crate) normalize: Option<([f32; 3], [f32; 3])>,
+}
+
+impl InterAreaPixelNorm {
+    #[inline]
+    pub(crate) fn apply(self, px: f32, channel: usize) -> f32 {
+        let scaled = match self.rescale {
+            InterAreaRescale::None => px,
+            InterAreaRescale::Div255 => px / 255.0_f32,
+            InterAreaRescale::Mul(factor) => px * factor,
+        };
+        match self.normalize {
+            Some((mean, std)) => (scaled - mean[channel]) / std[channel],
+            None => scaled,
+        }
+    }
+
+    /// Finite across `[0, 256]` (headroom above `255.0` for `f32` `INTER_AREA` tap rounding).
+    pub(crate) fn is_finite_over_area_range(self) -> bool {
+        if let InterAreaRescale::Mul(factor) = self.rescale {
+            if !factor.is_finite() || !(256.0_f32 * factor).is_finite() {
+                return false;
+            }
+        }
+        (0..3)
+            .all(|ch| self.apply(0.0_f32, ch).is_finite() && self.apply(256.0_f32, ch).is_finite())
+    }
+}
+
+/// Refuses a `src` -> `dst` `INTER_AREA` resize whose integer-area cell holds more than 2^24 / 255
+/// samples: its `f32` sum rounds there, and OpenCV's scalar loop adds groups of four
+/// (`CV_ENABLE_UNROLLED`) where [`resize_inter_area_f32_rgb_into_chw`] adds one at a time. The
+/// token count calls it too, so the size is refused before any image is decoded.
+pub(crate) fn check_inter_area_cell(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<()> {
+    let inv_scale_x = f64::from(dst_w) / f64::from(src_w);
+    let inv_scale_y = f64::from(dst_h) / f64::from(src_h);
+    if inv_scale_x > 1.0 || inv_scale_y > 1.0 {
+        return Ok(());
+    }
+    let (scale_x, scale_y) = (1.0 / inv_scale_x, 1.0 / inv_scale_y);
+    let (iscale_x, iscale_y) = (scale_x.round_ties_even(), scale_y.round_ties_even());
+    let is_area_fast =
+        (scale_x - iscale_x).abs() < f64::EPSILON && (scale_y - iscale_y).abs() < f64::EPSILON;
+    if is_area_fast && iscale_x * iscale_y > 65_793.0 {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA integer downscale cell {iscale_x}x{iscale_y} is too large to sum exactly"
+        )));
+    }
+    Ok(())
+}
+
+/// Resizes 8-bit RGB with OpenCV `cv2.INTER_AREA` on `float32` and writes rescaled/normalized
+/// `f32` values into three contiguous CHW planes (`plane_len` floats each, stride `dst_stride`).
+/// Under [`InterAreaRescale::Div255`] + `Some((mean, std))`, matches `mistral_common` bit-for-bit
+/// across identity, `resizeAreaFast`, general area downscale, and zoom.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal CHW resize-and-normalize kernel carrying source geometry, target geometry, and strided plane output"
+)]
+pub(crate) fn resize_inter_area_f32_rgb_into_chw(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pixel_norm: InterAreaPixelNorm,
+    dst_planes: &mut [f32],
+    plane_len: usize,
+    dst_stride: usize,
+) -> Result<()> {
+    let (sw, sh) = (src_w as usize, src_h as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let expected = sw.saturating_mul(sh).saturating_mul(3);
+    if rgb.len() != expected {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA RGB source has {} bytes, expected {expected} for {src_w}x{src_h}",
+            rgb.len()
+        )));
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA RGB resize {src_w}x{src_h} -> {dst_w}x{dst_h} must be non-empty"
+        )));
+    }
+    if dst_stride < dw
+        || dh.checked_mul(dst_stride).is_none_or(|n| n > plane_len)
+        || plane_len
+            .checked_mul(3)
+            .is_none_or(|n| n > dst_planes.len())
+    {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA destination plane_len={plane_len} stride={dst_stride} cannot hold {dst_w}x{dst_h}"
+        )));
+    }
+
+    let (r_plane, rest) = dst_planes.split_at_mut(plane_len);
+    let (g_plane, rest) = rest.split_at_mut(plane_len);
+    let b_plane = &mut rest[..plane_len];
+    // Verify finiteness on non-default overrides; default `Div255` skips the pass.
+    let check_finite = !matches!(pixel_norm.rescale, InterAreaRescale::Div255)
+        || !pixel_norm.is_finite_over_area_range();
+    let check_written_finite = |r: &[f32], g: &[f32], b: &[f32]| -> Result<()> {
+        if !check_finite {
+            return Ok(());
+        }
+        for y in 0..dh {
+            let row = y * dst_stride..y * dst_stride + dw;
+            if r[row.clone()].iter().any(|v| !v.is_finite())
+                || g[row.clone()].iter().any(|v| !v.is_finite())
+                || b[row].iter().any(|v| !v.is_finite())
+            {
+                return Err(TransformError::ShapeError(
+                    "INTER_AREA rescaling/normalization produced non-finite f32 pixel value"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    if sw == dw && sh == dh {
+        for y in 0..dh {
+            let src_row = &rgb[y * sw * 3..(y + 1) * sw * 3];
+            let dst_off = y * dst_stride;
+            for x in 0..dw {
+                let s = x * 3;
+                r_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s]), 0);
+                g_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 1]), 1);
+                b_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 2]), 2);
+            }
+        }
+        return check_written_finite(r_plane, g_plane, b_plane);
+    }
+
+    let inv_scale_x = dw as f64 / sw as f64;
+    let inv_scale_y = dh as f64 / sh as f64;
+    let scale_x = 1.0 / inv_scale_x;
+    let scale_y = 1.0 / inv_scale_y;
+
+    // OpenCV `resizeAreaFast`: exact integer downscale sums the `iscale_x * iscale_y`
+    // block in row-major order and multiplies once by `1.0 / (iscale_x * iscale_y)`.
+    if inv_scale_x <= 1.0 && inv_scale_y <= 1.0 {
+        let iscale_x = scale_x.round_ties_even() as usize;
+        let iscale_y = scale_y.round_ties_even() as usize;
+        let is_area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
+            && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
+        if is_area_fast {
+            check_inter_area_cell(src_w, src_h, dst_w, dst_h)?;
+            let area_scale = (1.0_f64 / (iscale_x * iscale_y) as f64) as f32;
+            for dy in 0..dh {
+                let dst_off = dy * dst_stride;
+                let sy0 = dy * iscale_y;
+                for dx in 0..dw {
+                    let sx0 = dx * iscale_x;
+                    let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+                    for ky in 0..iscale_y {
+                        let row_base = (sy0 + ky) * sw * 3;
+                        for kx in 0..iscale_x {
+                            let s = row_base + (sx0 + kx) * 3;
+                            sr += f32::from(rgb[s]);
+                            sg += f32::from(rgb[s + 1]);
+                            sb += f32::from(rgb[s + 2]);
+                        }
+                    }
+                    r_plane[dst_off + dx] = pixel_norm.apply(sr * area_scale, 0);
+                    g_plane[dst_off + dx] = pixel_norm.apply(sg * area_scale, 1);
+                    b_plane[dst_off + dx] = pixel_norm.apply(sb * area_scale, 2);
+                }
+            }
+            return check_written_finite(r_plane, g_plane, b_plane);
+        }
+    }
+
+    let (x_axis, y_axis) = if inv_scale_x <= 1.0 && inv_scale_y <= 1.0 {
+        (
+            AreaAxisTaps::downscale(sw, dw, scale_x),
+            AreaAxisTaps::downscale(sh, dh, scale_y),
+        )
+    } else {
+        (
+            AreaAxisTaps::zoom(sw, dw, inv_scale_x),
+            AreaAxisTaps::zoom(sh, dh, inv_scale_y),
+        )
+    };
+
+    // Stream horizontal rows on demand: `y_axis` references non-decreasing
+    // source rows, so only the active window of a few rows stays resident.
+    let mut row_cache: std::collections::VecDeque<(usize, Vec<f32>)> =
+        std::collections::VecDeque::new();
+    let mut free_rows: Vec<Vec<f32>> = Vec::new();
+    let row_len = dw * 3;
+
+    for dy in 0..dh {
+        let y_taps = y_axis.taps_for(dy);
+        let min_sy = y_taps[0].0;
+        while row_cache
+            .front()
+            .is_some_and(|(cached_sy, _)| *cached_sy < min_sy)
+        {
+            if let Some((_, recycled)) = row_cache.pop_front() {
+                free_rows.push(recycled);
+            }
+        }
+        for &(sy, _) in y_taps {
+            // `row_cache` stays sorted by source row, so lookups are binary searches.
+            if let Err(at) = row_cache.binary_search_by_key(&sy, |(cached_sy, _)| *cached_sy) {
+                let mut h_row = free_rows.pop().unwrap_or_else(|| vec![0.0_f32; row_len]);
+                let src_row = &rgb[sy * sw * 3..(sy + 1) * sw * 3];
+                for dx in 0..dw {
+                    let (mut ar, mut ag, mut ab) = (0.0_f32, 0.0_f32, 0.0_f32);
+                    for &(sx, alpha) in x_axis.taps_for(dx) {
+                        let s = sx * 3;
+                        ar += f32::from(src_row[s]) * alpha;
+                        ag += f32::from(src_row[s + 1]) * alpha;
+                        ab += f32::from(src_row[s + 2]) * alpha;
+                    }
+                    let d = dx * 3;
+                    h_row[d] = ar;
+                    h_row[d + 1] = ag;
+                    h_row[d + 2] = ab;
+                }
+                row_cache.insert(at, (sy, h_row));
+            }
+        }
+
+        let mut active_rows: Vec<(&[f32], f32)> = Vec::with_capacity(y_taps.len());
+        for &(sy, beta) in y_taps {
+            let (_, h_row) = row_cache
+                .binary_search_by_key(&sy, |(cached_sy, _)| *cached_sy)
+                .ok()
+                .and_then(|at| row_cache.get(at))
+                .ok_or_else(|| {
+                    TransformError::ShapeError(format!("missing cached source row {sy}"))
+                })?;
+            active_rows.push((h_row.as_slice(), beta));
+        }
+
+        let dst_off = dy * dst_stride;
+        for dx in 0..dw {
+            let d = dx * 3;
+            let (mut vr, mut vg, mut vb) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for &(h_row, beta) in &active_rows {
+                vr += h_row[d] * beta;
+                vg += h_row[d + 1] * beta;
+                vb += h_row[d + 2] * beta;
+            }
+            r_plane[dst_off + dx] = pixel_norm.apply(vr, 0);
+            g_plane[dst_off + dx] = pixel_norm.apply(vg, 1);
+            b_plane[dst_off + dx] = pixel_norm.apply(vb, 2);
+        }
+    }
+
+    check_written_finite(r_plane, g_plane, b_plane)
+}
+
 /// What the tests of the torch-style passes see of them: which body ran, a
 /// processor without fused multiply-add on one that has it, and the window
 /// around each band's fill of a kept width.
