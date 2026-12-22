@@ -1830,6 +1830,9 @@ impl Held {
         (expiries, live): Deadlines<'_>,
         (retry, cleared, payloads): (&mut Retry, &mut Vec<Key>, &mut DeferredPayloads),
     ) -> (u64, u64, bool, bool) {
+        if self.all_retired() {
+            return (self.valid_through, self.valid_through, false, true);
+        }
         let orig = self.valid_through;
         let read = self.read(snaps.0, snaps.1, clock, columns, payloads);
         let read_ok = read.is_some();
@@ -1868,6 +1871,9 @@ impl Held {
         (wake_sized, mut url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
+        if self.all_retired() {
+            return Some(false);
+        }
         let worker = &self.worker;
         let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
@@ -1899,6 +1905,9 @@ impl Held {
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
+            if was & RETIRED != 0 {
+                continue;
+            }
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
@@ -2163,7 +2172,44 @@ impl Held {
         }
     }
 
+    /// Retires current memberships on an outgoing registration that no live list names before a
+    /// fallible survivor rebind so an unwind cannot leave departed capacity bookable or open.
+    #[cold]
+    fn invalidate_outgoing(
+        &mut self,
+        known_by_number: &FxHashMap<u64, usize>,
+        pending_latches: &mut FxHashSet<usize>,
+    ) {
+        for m in &mut self.of {
+            m.parts.fill(None);
+            let turn = worker::Turn::begin(&m.since.load.restating);
+            m.since.gone();
+            drop(turn);
+            m.load_limits.close(m.pool);
+            if let Some(&a) = known_by_number.get(&m.load_limits.number()) {
+                pending_latches.insert(a);
+            }
+        }
+    }
+
+    fn retired(&self) -> bool {
+        self.of
+            .iter()
+            .any(|m| m.since.load.over.load(Relaxed) & RETIRED != 0)
+    }
+
+    fn all_retired(&self) -> bool {
+        !self.of.is_empty()
+            && self
+                .of
+                .iter()
+                .all(|m| m.since.load.over.load(Relaxed) & RETIRED != 0)
+    }
+
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        if self.all_retired() {
+            return Some(false);
+        }
         let ready = worker_ready(&*self.worker, payloads)?;
         Some(
             self.of
@@ -2799,6 +2845,7 @@ fn reconcile_keys(
             def.push(Arc::clone(&w));
             mark_dirty(&mut kept.dirty, k, h.ranks);
             kept.retry.remove(k, Some(h));
+            h.invalidate_outgoing(&kept.known_by_number, &mut kept.pending_latches);
             let ds = (&mut kept.expiries, &mut kept.live_deadlines);
             def.push(rebind_held(h, &w, k, wake, &mut kept.by_url, ds));
             sync_unobservable(&mut kept.unobservable, k, h);
@@ -2808,121 +2855,170 @@ fn reconcile_keys(
     rebound
 }
 
-fn pending_for_affected(kept: &Kept, restate_keys: &mut Vec<Key>) {
-    if kept.retry.is_empty() {
-        return;
-    }
-    fn push(num: u64, visited: &mut FxHashSet<u64>, worklist: &mut Vec<u64>) {
-        if visited.insert(num) {
-            worklist.push(num);
+enum PrunedPools {
+    One((usize, usize)),
+    Many(FxHashSet<(usize, usize)>),
+}
+
+impl PrunedPools {
+    fn from_slice(pools: &[(usize, usize)]) -> Self {
+        match *pools {
+            [one] => Self::One(one),
+            _ => Self::Many(pools.iter().copied().collect()),
         }
     }
-    let mut visited = FxHashSet::default();
-    let mut worklist = Vec::new();
-    let mut queued = FxHashSet::default();
-    for &idx in &kept.pending_latches {
-        if let Some(known) = kept.known.get(idx) {
-            push(known.load_limits.number(), &mut visited, &mut worklist);
-        }
-    }
-    for &k in &*restate_keys {
-        queued.insert(k);
-        if let Some(h) = kept.workers.get(&k) {
-            for m in &h.of {
-                push(m.load_limits.number(), &mut visited, &mut worklist);
-            }
-        }
-    }
-    while let Some(num) = worklist.pop() {
-        let Some(keys) = kept.retry.for_limits(num) else {
-            continue;
-        };
-        for &k in keys {
-            #[cfg(test)]
-            tests::join_scope::count_pending_retry_probe();
-            if !queued.insert(k) {
-                continue;
-            }
-            restate_keys.push(k);
-            if let Some(h) = kept.workers.get(&k) {
-                for m in &h.of {
-                    push(m.load_limits.number(), &mut visited, &mut worklist);
-                }
-            }
+
+    fn contains(&self, pair: (usize, usize)) -> bool {
+        match self {
+            Self::One(one) => *one == pair,
+            Self::Many(set) => set.contains(&pair),
         }
     }
 }
 
-fn prune_pool(
+enum LiveInPruned {
+    None,
+    One((usize, usize)),
+    Many(FxHashSet<(usize, usize)>),
+}
+
+impl LiveInPruned {
+    fn insert(&mut self, pair: (usize, usize)) {
+        match self {
+            Self::None => *self = Self::One(pair),
+            Self::One(one) if *one == pair => {}
+            Self::One(one) => {
+                let mut set = FxHashSet::default();
+                set.insert(*one);
+                set.insert(pair);
+                *self = Self::Many(set);
+            }
+            Self::Many(set) => {
+                set.insert(pair);
+            }
+        }
+    }
+
+    fn contains(&self, pair: (usize, usize)) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(one) => *one == pair,
+            Self::Many(set) => set.contains(&pair),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+fn prune_pools(
     kept: &mut Kept,
-    (ki, pool, lim, wake): (usize, usize, &Arc<LoadLimits>, Option<&InFlightWake>),
+    pools: &[(usize, usize)],
+    wake: Option<&InFlightWake>,
     def: &mut Vec<Arc<dyn Worker>>,
-    restate: &mut Vec<Key>,
+    follow_up: &mut Vec<Key>,
 ) -> bool {
-    let lists = &mut kept.known[ki].lists[pool];
+    let pool_set = PrunedPools::from_slice(pools);
     let (mut dead_ids, mut dead_keys) = (FxHashSet::default(), FxHashSet::default());
-    let same = |m: &Member| m.pool == pool && Arc::ptr_eq(&m.load_limits, lim);
-    let (mut s, mut leaving) = (Staged(Vec::new(), def), Vec::new());
+    let (mut s, mut leaving, mut stale_also) = (Staged(Vec::new(), def), Vec::new(), Vec::new());
     'classify: loop {
         s.1.extend(s.0.drain(..).map(|(_, h, _)| h.worker));
         leaving.clear();
-        for (id, list, ks) in lists.iter() {
-            if list.strong_count() == 0 && dead_ids.insert(*id) {
-                dead_keys.extend(ks.iter().copied());
+        stale_also.clear();
+        for &(ki, pool) in pools {
+            for (id, list, ks) in &kept.known[ki].lists[pool] {
+                if list.strong_count() == 0 && dead_ids.insert(*id) {
+                    dead_keys.extend(ks.iter().copied());
+                }
             }
         }
         for &k in &dead_keys {
-            let Some(entry) = kept.workers.get(&k) else {
+            let Some(entry) = kept.workers.get_mut(&k) else {
                 continue;
             };
             let es = kept.key_lists.get(&k).unwrap_or(&provenance::EMPTY);
-            let (mut stays, mut named) = (false, false);
-            for &(eki, ep, lid, ref l, ref w) in es.iter().filter(|e| !dead_ids.contains(&e.2)) {
-                let here = eki == ki && ep == pool;
+            let obj = entry.object();
+            let (mut live_in_pruned, mut named) = (LiveInPruned::None, false);
+            for &(eki, ep, lid, ref l, ref w) in es.iter() {
+                if dead_ids.contains(&lid) {
+                    continue;
+                }
+                let in_pruned = pool_set.contains((eki, ep));
                 if l.strong_count() != 0 {
-                    stays |= here;
-                    named |= w.as_ptr().cast::<()>() == entry.object();
-                } else if here {
+                    named |= w.as_ptr().cast::<()>() == obj;
+                    if in_pruned {
+                        live_in_pruned.insert((eki, ep));
+                    }
+                } else if in_pruned {
                     // Lockstep with `Known::lists` guarantees rescan adds `lid` to `dead_ids`.
-                    debug_assert!(lists.iter().any(|(id, ..)| *id == lid));
+                    debug_assert!(kept.known[eki].lists[ep].iter().any(|(id, ..)| *id == lid));
                     continue 'classify;
                 }
             }
-            if !stays {
-                leaving.push(k);
-            }
-            if named {
-                continue;
-            }
-            // Outgoing registration is no longer named by any live list: invalidate its retry
-            // before fallible rebind reads so an unwind cannot revive it on a later publication.
-            mark_dirty(&mut kept.dirty, k, entry.ranks);
-            kept.retry.remove(k, Some(entry));
-            if !stays && entry.of.iter().all(same) {
-                continue;
-            }
-            let w = match newest_live(es, Some(&dead_ids)) {
-                Some(w) => w,
-                None if stays => continue 'classify,
-                None => continue,
+            let by = &kept.known_by_number;
+            let stays = |m: &Member| {
+                by.get(&m.load_limits.number()).is_none_or(|&ki| {
+                    !pool_set.contains((ki, m.pool)) || live_in_pruned.contains((ki, m.pool))
+                })
             };
-            let rt_ok =
-                |m: &Member| (stays || !same(m)) && m.pool == 0 && m.load_limits.reads_in_flight();
-            s.1.push(Arc::clone(&w));
-            let mut inc = Held::of(&w);
-            inc.valid_through = 0;
-            let rt = inc.resolve_runtime(entry.of.iter().any(rt_ok));
-            s.0.push((k, inc, rt));
+            let (mut any_leaves, mut any_stays) = (false, false);
+            for m in &entry.of {
+                if stays(m) {
+                    any_stays = true;
+                } else {
+                    any_leaves = true;
+                }
+            }
+            if !named {
+                // Outgoing registration is no longer named by any live list: invalidate its retry
+                // and capacity before fallible rebind reads so an unwind cannot leave it bookable
+                // or revive it on a later publication.
+                mark_dirty(&mut kept.dirty, k, entry.ranks);
+                kept.retry.remove(k, Some(entry));
+                entry.invalidate_outgoing(&kept.known_by_number, &mut kept.pending_latches);
+                if any_stays {
+                    let w = match newest_live(es, Some(&dead_ids)) {
+                        Some(w) => w,
+                        None if !live_in_pruned.is_empty() => continue 'classify,
+                        None => {
+                            stale_also.push(k);
+                            if any_leaves {
+                                leaving.push((k, live_in_pruned));
+                            }
+                            continue;
+                        }
+                    };
+                    let rt_ok =
+                        |m: &Member| stays(m) && m.pool == 0 && m.load_limits.reads_in_flight();
+                    s.1.push(Arc::clone(&w));
+                    let mut inc = Held::of(&w);
+                    inc.valid_through = 0;
+                    let rt = inc.resolve_runtime(entry.of.iter().any(rt_ok));
+                    s.0.push((k, inc, rt));
+                }
+            }
+            if any_leaves {
+                leaving.push((k, live_in_pruned));
+            }
         }
         break;
     }
     let commit = std::mem::take(&mut s.0);
     drop(s);
-    lists.retain(|(id, ..)| !dead_ids.contains(id));
+    for &(ki, pool) in pools {
+        kept.known[ki].lists[pool].retain(|(id, ..)| !dead_ids.contains(id));
+    }
     drop_key_refs(&mut kept.key_lists, &dead_keys, &dead_ids);
-    for k in leaving {
+    for (k, live_in_pruned) in leaving {
         if let Some(e) = kept.workers.get_mut(&k) {
-            let left = e.leaving(|m| !same(m));
+            let by = &kept.known_by_number;
+            let stays = |m: &Member| {
+                by.get(&m.load_limits.number()).is_none_or(|&ki| {
+                    !pool_set.contains((ki, m.pool)) || live_in_pruned.contains((ki, m.pool))
+                })
+            };
+            let left = e.leaving(stays);
             kept.retry.sync_left(k, e, &left);
             for m in left {
                 mark_dirty(&mut kept.dirty, k, e.ranks);
@@ -2951,82 +3047,168 @@ fn prune_pool(
             def.push(e.stand_as((inc, rt), k, wake));
             kept.retry.remove(k, Some(e));
             sync_unobservable(&mut kept.unobservable, k, e);
-            restate.push(k);
+            follow_up.push(k);
         }
     }
+    follow_up.extend(stale_also);
     rebound
 }
 
-fn prune_other_required_pools(
+fn expand_and_prune_affected(
     kept: &mut Kept,
     (known_idx, pool): (usize, usize),
     restate_keys: &mut Vec<Key>,
     wake: Option<&InFlightWake>,
     def: &mut Vec<Arc<dyn Worker>>,
 ) -> bool {
-    let mut seen = FxHashSet::default();
-    let mut worklist = Vec::new();
-    let push =
-        |ki: usize, known: &[Known], seen: &mut FxHashSet<usize>, worklist: &mut Vec<usize>| {
-            if known[ki].load_limits.enforced_queue_pools().count_ones() > 1 && seen.insert(ki) {
-                worklist.push(ki);
-            }
+    restate_keys.sort_unstable();
+    restate_keys.dedup();
+    let mut seen_keys: Option<FxHashSet<Key>> = None;
+    let mut seen_prune = FxHashSet::default();
+    let mut prune_worklist = Vec::new();
+    let mut seen_retry = FxHashSet::default();
+    let mut retry_worklist = Vec::new();
+    let retry_non_empty = !kept.retry.is_empty();
+
+    let push_known = |ki: usize,
+                      known: &[Known],
+                      seen_prune: &mut FxHashSet<usize>,
+                      prune_worklist: &mut Vec<usize>,
+                      seen_retry: &mut FxHashSet<u64>,
+                      retry_worklist: &mut Vec<u64>| {
+        let Some(k) = known.get(ki) else {
+            return;
         };
-    push(known_idx, &kept.known, &mut seen, &mut worklist);
-    for &k in &*restate_keys {
-        if let Some(h) = kept.workers.get(&k) {
-            for m in &h.of {
-                if let Some(&ki) = kept.known_by_number.get(&m.load_limits.number()) {
-                    push(ki, &kept.known, &mut seen, &mut worklist);
-                }
+        let mask = k.load_limits.enforced_queue_pools();
+        let unpruned = if ki == known_idx {
+            mask & !(1 << pool)
+        } else {
+            mask
+        };
+        if unpruned != 0 && seen_prune.insert(ki) {
+            prune_worklist.push(ki);
+        }
+        if retry_non_empty {
+            let num = k.load_limits.number();
+            if seen_retry.insert(num) {
+                retry_worklist.push(num);
             }
         }
+    };
+
+    push_known(
+        known_idx,
+        &kept.known,
+        &mut seen_prune,
+        &mut prune_worklist,
+        &mut seen_retry,
+        &mut retry_worklist,
+    );
+    for &ki in &kept.pending_latches {
+        push_known(
+            ki,
+            &kept.known,
+            &mut seen_prune,
+            &mut prune_worklist,
+            &mut seen_retry,
+            &mut retry_worklist,
+        );
     }
+
+    let (mut expanded, mut reconciled) = (0usize, 0usize);
     let mut rebound = false;
-    let mut extra = Vec::new();
-    while !worklist.is_empty() {
-        while let Some(ki) = worklist.pop() {
-            let required = kept.known[ki].load_limits.enforced_queue_pools();
-            for o in 0..POOLS {
-                if required & (1 << o) == 0 || (ki == known_idx && o == pool) {
-                    continue;
+    let mut pools = Vec::new();
+    let mut follow_up = Vec::new();
+    let mut rebound_seen = Vec::new();
+
+    loop {
+        while expanded < restate_keys.len()
+            || (!kept.retry.is_empty() && !retry_worklist.is_empty())
+        {
+            while expanded < restate_keys.len() {
+                let k = restate_keys[expanded];
+                expanded += 1;
+                #[cfg(test)]
+                tests::join_scope::count_scope_key_visit();
+                if let Some(h) = kept.workers.get(&k) {
+                    for m in &h.of {
+                        let num = m.load_limits.number();
+                        if let Some(&ki) = kept.known_by_number.get(&num) {
+                            push_known(
+                                ki,
+                                &kept.known,
+                                &mut seen_prune,
+                                &mut prune_worklist,
+                                &mut seen_retry,
+                                &mut retry_worklist,
+                            );
+                        } else if retry_non_empty && seen_retry.insert(num) {
+                            retry_worklist.push(num);
+                        }
+                    }
                 }
-                if !kept.known[ki].lists[o]
-                    .iter()
-                    .any(|(_, l, _)| l.strong_count() == 0)
-                {
-                    continue;
-                }
-                let lim = Arc::clone(&kept.known[ki].load_limits);
-                rebound |= prune_pool(kept, (ki, o, &lim, wake), def, &mut extra);
-                restaff(&kept.known[ki], o);
-                kept.pending_latches.insert(ki);
             }
-        }
-        if extra.is_empty() {
-            break;
-        }
-        extra.sort_unstable();
-        extra.dedup();
-        rebound |= reconcile_keys(kept, &extra, wake, def);
-        restate_keys.append(&mut extra);
-        restate_keys.sort_unstable();
-        restate_keys.dedup();
-        let before = restate_keys.len();
-        pending_for_affected(kept, restate_keys);
-        if restate_keys.len() > before {
-            rebound |= reconcile_keys(kept, &restate_keys[before..], wake, def);
-        }
-        for &k in &*restate_keys {
-            if let Some(h) = kept.workers.get(&k) {
-                for m in &h.of {
-                    if let Some(&ki) = kept.known_by_number.get(&m.load_limits.number()) {
-                        push(ki, &kept.known, &mut seen, &mut worklist);
+            if kept.retry.is_empty() {
+                retry_worklist.clear();
+                break;
+            }
+            while let Some(num) = retry_worklist.pop() {
+                let Some(keys) = kept.retry.for_limits(num) else {
+                    continue;
+                };
+                for &k in keys {
+                    #[cfg(test)]
+                    tests::join_scope::count_pending_retry_probe();
+                    let seen =
+                        seen_keys.get_or_insert_with(|| restate_keys.iter().copied().collect());
+                    if seen.insert(k) {
+                        restate_keys.push(k);
                     }
                 }
             }
         }
+
+        if reconciled < restate_keys.len() {
+            rebound |= reconcile_keys(kept, &restate_keys[reconciled..], wake, def);
+            reconciled = restate_keys.len();
+        }
+        if !rebound_seen.is_empty() {
+            rebound |= reconcile_keys(kept, &rebound_seen, wake, def);
+            rebound_seen.clear();
+        }
+
+        pools.clear();
+        while let Some(ki) = prune_worklist.pop() {
+            let required = kept.known[ki].load_limits.enforced_queue_pools();
+            for (o, lists) in kept.known[ki].lists.iter().enumerate() {
+                if required & (1 << o) == 0 || (ki == known_idx && o == pool) {
+                    continue;
+                }
+                if lists.iter().any(|(_, l, _)| l.strong_count() == 0) {
+                    pools.push((ki, o));
+                }
+            }
+        }
+        if pools.is_empty() {
+            break;
+        }
+
+        follow_up.clear();
+        rebound |= prune_pools(kept, &pools, wake, def, &mut follow_up);
+        for &(ki, o) in &pools {
+            restaff(&kept.known[ki], o);
+            kept.pending_latches.insert(ki);
+        }
+        for k in follow_up.drain(..) {
+            let seen = seen_keys.get_or_insert_with(|| restate_keys.iter().copied().collect());
+            if seen.insert(k) {
+                restate_keys.push(k);
+            } else {
+                rebound_seen.push(k);
+            }
+        }
     }
+
     rebound
 }
 
@@ -3662,7 +3844,7 @@ impl Admitted {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
-                    if !held.holds(worker) {
+                    if !held.holds(worker) || held.retired() {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
@@ -3717,8 +3899,13 @@ impl Admitted {
         let mut reopened = false;
         pending_latches.insert(known_idx);
         if standing.iter().any(|(_, l, _)| l.strong_count() == 0) {
-            let scope = (known_idx, pool, load_limits, wake);
-            rebound |= prune_pool(&mut guard, scope, def, &mut restate_keys);
+            rebound |= prune_pools(
+                &mut guard,
+                &[(known_idx, pool)],
+                wake,
+                def,
+                &mut restate_keys,
+            );
         }
         let kept = &mut *guard;
         for (o, ls) in kept.known[known_idx].lists.iter().enumerate() {
@@ -3727,12 +3914,7 @@ impl Admitted {
                 load_limits.staff(o, (o == pool && !ls.is_empty()).then_some(any_k), false);
             }
         }
-        restate_keys.sort_unstable();
-        restate_keys.dedup();
-        pending_for_affected(kept, &mut restate_keys);
-        rebound |= reconcile_keys(kept, &restate_keys, wake, def);
-        rebound |=
-            prune_other_required_pools(kept, (known_idx, pool), &mut restate_keys, wake, def);
+        rebound |= expand_and_prune_affected(kept, (known_idx, pool), &mut restate_keys, wake, def);
         if !rebound && !joined_new {
             kept.last_cursor = prev_cursor;
         }
@@ -4049,6 +4231,7 @@ impl Admitted {
                         deferred.push(Arc::clone(&stands));
                         mark_dirty(dirty, *key, held.ranks);
                         retry.remove(*key, Some(held));
+                        held.invalidate_outgoing(known_by_number, pending_latches);
                         deferred.push(rebind_held(
                             held,
                             &stands,

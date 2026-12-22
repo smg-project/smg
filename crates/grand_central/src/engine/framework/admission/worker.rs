@@ -701,6 +701,9 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
+        if self.load.over.load(SeqCst) & RETIRED != 0 {
+            return false;
+        }
         let prev = self.last_unobservable_in_flight.load(SeqCst);
         let cleared = self.stabilize(false);
         let after = self.load.in_flight();
@@ -857,8 +860,11 @@ impl Since {
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
+            if was & RETIRED != 0 {
+                return false;
+            }
             let moved = was ^ read;
-            let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
+            let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
