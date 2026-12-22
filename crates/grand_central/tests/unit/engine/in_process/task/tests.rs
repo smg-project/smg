@@ -652,3 +652,72 @@ fn newest_if_sees_first_publication_once_newest_does() {
         done.store(true, Ordering::Release);
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn upkeep_task_publishes_mixed_age_retirement_expiry_at_boundary() {
+    use tokio::time::Instant as TokioInstant;
+
+    use crate::{
+        engine::view::Candidate,
+        stages::retired_workers::{
+            tests::{take_time_reads, take_window_builds},
+            PoolPlaces, ResolveOutcome, INDEX_CAP, RETIRED_WORKER_TTL,
+        },
+    };
+
+    let engine = preset("consistent_hashing");
+    let rows: Vec<_> = (0..16u32)
+        .map(|i| Candidate::ready(i, WorkerId(u64::from(i) + 1), Default::default()))
+        .collect();
+    let places = PoolPlaces::of_candidates(&rows);
+    let spec = engine.in_force();
+    spec.spec.engine().register_pool(&places);
+    let fence = spec
+        .spec
+        .engine()
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("consistent_hashing fence");
+    drop(spec);
+
+    let task = running(&engine).await;
+    advance(Duration::from_millis(350)).await;
+    let t0 = TokioInstant::now().into_std();
+    let t1 = t0 + Duration::from_secs(3);
+    fence.edit(true, |w| {
+        for r in &rows[..6] {
+            w.retire(r.id, t0);
+        }
+        for r in &rows[6..12] {
+            w.retire(r.id, t1);
+        }
+    });
+
+    // Advance to t0 + TTL (10.35s): after the 10.0s upkeep tick and before the 11.0s tick, so
+    // only the retirement_due deadline timer can publish Wave 1.
+    advance(RETIRED_WORKER_TTL + Duration::from_millis(50)).await;
+    yield_now().await;
+    yield_now().await;
+
+    let now = TokioInstant::now().into_std();
+    let live = fence.load_live_with(|| {}, || now).expect("t1 still live");
+    let mut hits = [0u32; INDEX_CAP];
+    let mut count = 0usize;
+    let ResolveOutcome::Bits(mask) = live.resolve_into(&places, &rows, &mut hits, &mut count)
+    else {
+        panic!("expected ResolveOutcome::Bits");
+    };
+    let mut out = Vec::new();
+    let _ = (take_window_builds(), take_time_reads());
+    mask.extend_eligible(16, &mut out);
+    assert_eq!(out, vec![0, 1, 2, 3, 4, 5, 12, 13, 14, 15]);
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(
+        take_time_reads(),
+        0,
+        "upkeep task must publish Wave 1 mask before placement reads it"
+    );
+    task.abort();
+}

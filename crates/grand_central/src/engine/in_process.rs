@@ -2713,10 +2713,12 @@ impl DecisionEngine for InProcess {
     // Wake each order because time alone sends no load event. Offer room before removing listings
     // that still owe it.
     fn sweep(&self, now: Instant) {
+        let in_force = self.in_force();
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
         let _deferred = self.admitted_swept(now);
-        self.tickets.sweep(&*self.in_force(), now);
+        self.tickets.sweep(&*in_force, now);
+        in_force.spec.engine().sweep_retired(now);
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);

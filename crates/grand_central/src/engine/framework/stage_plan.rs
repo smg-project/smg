@@ -1,8 +1,10 @@
+#[cfg(any(test, feature = "in-process"))]
+use std::time::Instant;
 use std::{ops::Deref, slice::Iter};
 
 use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, WorkerId};
 use crate::stages::retired_workers::{
-    BitsMask, LiveFence, PoolPlaces, ResolveOutcome, RetiredFence, INDEX_CAP,
+    BitsMask, CapturedMask, LiveFence, PoolPlaces, ResolveOutcome, RetiredFence, INDEX_CAP,
 };
 
 type Fences = Box<[(&'static str, Arc<RetiredFence>)]>;
@@ -127,6 +129,27 @@ impl ActiveFences {
     }
 }
 
+pub(super) enum CapturedRetired<'a> {
+    None,
+    One(u32),
+    Few([u32; INDEX_CAP], u8),
+    Bits(CapturedMask<'a>),
+    Scan(&'a ActiveFences),
+}
+
+impl CapturedRetired<'_> {
+    #[inline(always)]
+    pub(super) fn contains_at(&self, at: u32, id: WorkerId) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(pos) => at == *pos,
+            Self::Few(pos, len) => pos[..usize::from(*len)].contains(&at),
+            Self::Bits(mask) => mask.as_test().contains(at),
+            Self::Scan(fences) => fences.contains(id),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum RetiredRows<'a> {
     None,
@@ -136,7 +159,18 @@ pub(super) enum RetiredRows<'a> {
     Scan(&'a ActiveFences),
 }
 
-impl RetiredRows<'_> {
+impl<'a> RetiredRows<'a> {
+    #[inline]
+    pub(super) fn capture(self) -> CapturedRetired<'a> {
+        match self {
+            Self::None => CapturedRetired::None,
+            Self::One(_, pos) => CapturedRetired::One(pos),
+            Self::Few(_, pos, len) => CapturedRetired::Few(pos, len),
+            Self::Bits(_, mask) => CapturedRetired::Bits(mask.capture()),
+            Self::Scan(fences) => CapturedRetired::Scan(fences),
+        }
+    }
+
     #[inline(always)]
     pub(super) const fn is_empty(self) -> bool {
         matches!(self, Self::None)
@@ -218,7 +252,7 @@ impl RetiredRows<'_> {
                     buf.keep_none();
                     return Some(stage);
                 }
-                mask.with_test(buf.kept.len(), |test| {
+                mask.with_test(|test| {
                     buf.retain(|row| !test.contains(row));
                 });
                 buf.is_empty().then_some(stage)
@@ -441,6 +475,40 @@ impl Engine {
                 fence.register_pool(pool);
             }
         }
+    }
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn sweep_retired(&self, now: Instant) {
+        let mut first = 0usize;
+        let mut rest = Vec::new();
+        for plan in &self.plans {
+            for (_, fence) in plan.fences() {
+                if !fence.is_active() {
+                    continue;
+                }
+                let ptr = Arc::as_ptr(fence) as usize;
+                if ptr == first || rest.contains(&ptr) {
+                    continue;
+                }
+                if first == 0 {
+                    first = ptr;
+                } else {
+                    rest.push(ptr);
+                }
+                fence.sweep(now);
+            }
+        }
+    }
+    #[cfg(feature = "in-process")]
+    pub(crate) fn next_retired_expiry(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for plan in &self.plans {
+            for (_, fence) in plan.fences() {
+                if let Some(at) = fence.next_expiry(now) {
+                    earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                }
+            }
+        }
+        earliest
     }
     #[cfg(feature = "in-process")]
     #[inline(always)]

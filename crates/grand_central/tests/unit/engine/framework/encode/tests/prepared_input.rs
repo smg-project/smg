@@ -898,3 +898,200 @@ fn epd_compatibility_pass_avoids_per_candidate_fence_probes_with_places_index() 
         "all 12 retired decoders must be excluded from pick"
     );
 }
+
+#[test]
+fn epd_encoder_preflight_captures_one_valid_mask_without_per_encoder_time_reads() {
+    use std::time::{Duration, Instant};
+
+    use rustc_hash::FxHashSet;
+
+    use crate::stages::retired_workers::{
+        tests::{take_mask_loads, take_probes, take_time_reads, take_window_builds},
+        PoolPlaces, RETIRED_WORKER_TTL,
+    };
+
+    let Some(past_t0) = Instant::now().checked_sub(RETIRED_WORKER_TTL + Duration::from_millis(500))
+    else {
+        return;
+    };
+    let past_t1 = past_t0 + (RETIRED_WORKER_TTL - Duration::from_millis(500));
+
+    let engine = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd presets")
+    .validate()
+    .expect("validates");
+    let n = 32u32;
+    let encoders: Vec<Candidate> = (0..n).map(|i| row(i, Role::Encode, 0, 0)).collect();
+    let enc_facts: Vec<EncoderFacts> = (0..n)
+        .map(|_| EncoderFacts {
+            references: true,
+            ..prepared(1)
+        })
+        .collect();
+    let prefills: Vec<Candidate> = (0..n).map(|i| row(i, Role::Prefill, 1, 0)).collect();
+    let prefill_classes: Vec<u32> = vec![1; n as usize];
+    let decodes: Vec<Candidate> = (0..n).map(|i| row(i, Role::Decode, 1, 0)).collect();
+    let encode_places = PoolPlaces::of_candidates(&encoders);
+    let prefill_places = PoolPlaces::of_candidates(&prefills);
+    let decode_places = PoolPlaces::of_candidates(&decodes);
+    engine.register_pool(&encode_places);
+    engine.register_pool(&prefill_places);
+    engine.register_pool(&decode_places);
+
+    let keys = [Identity::plain(TEXTS[0])];
+    let mut pools = PairPools::of(&prefills, &decodes);
+    pools.prefill_places = Some(&prefill_places);
+    pools.decode_places = Some(&decode_places);
+    let encode = EncodePool {
+        encoders: &encoders,
+        facts: &enc_facts,
+        prefill_classes: &prefill_classes,
+        affinity: &[],
+        signal_cells: None,
+        demands: &[],
+        limit: None,
+        places: Some(&encode_places),
+    };
+    let items = EncodeItems {
+        keys: &keys,
+        one: None,
+        references: true,
+        decode_images: false,
+        ring: None,
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+    let warmup = RequestFacts {
+        model: "m",
+        seed: 0,
+        media: MediaCounts {
+            images: 1,
+            ..MediaCounts::default()
+        },
+        ..RequestFacts::default()
+    };
+    assert!(engine
+        .decide_encode_pair(
+            &warmup,
+            &PoolFacts::default(),
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+
+    let fence = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("fence");
+    fence.edit(true, |w| {
+        for r in &encoders[..16] {
+            w.retire(r.id, past_t0);
+        }
+        for r in &encoders[16..32] {
+            w.retire(r.id, past_t1);
+        }
+    });
+    let expired_ids: FxHashSet<WorkerId> = encoders[..16].iter().map(|r| r.id).collect();
+
+    // Even before upkeep publishes expiry, preflight captures one mask for all 32 encoders
+    // without rebuilding on the request path.
+    let pre_sweep_facts = RequestFacts {
+        model: "m",
+        seed: 99,
+        media: MediaCounts {
+            images: 1,
+            ..MediaCounts::default()
+        },
+        ..RequestFacts::default()
+    };
+    let _ = (
+        take_probes(),
+        take_window_builds(),
+        take_time_reads(),
+        take_mask_loads(),
+    );
+    let decision = engine.decide_encode_pair(
+        &pre_sweep_facts,
+        &PoolFacts::default(),
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    assert!(decision.pick().is_some());
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(take_mask_loads(), 1);
+    assert_eq!(take_time_reads(), 32);
+
+    // Publish expiry independently outside placement (16 expired in by_time; 16..32 are newest).
+    let _ = (take_window_builds(), take_time_reads());
+    engine.sweep_retired(Instant::now());
+    assert_eq!(take_window_builds(), 1);
+    assert_eq!(take_time_reads(), 16);
+
+    for seed in 1..=4u64 {
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            media: MediaCounts {
+                images: 1,
+                ..MediaCounts::default()
+            },
+            ..RequestFacts::default()
+        };
+        let _ = (
+            take_probes(),
+            take_window_builds(),
+            take_time_reads(),
+            take_mask_loads(),
+        );
+        let decision = engine.decide_encode_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        );
+        assert!(decision.pick().is_some(), "EPD pick must succeed");
+        assert!(
+            !placed.encoders.is_empty()
+                && placed.encoders.iter().all(|t| expired_ids.contains(&t.id)),
+            "EPD must pick expired encoders and exclude live retired encoders"
+        );
+        assert_eq!(take_probes(), 0);
+        assert_eq!(take_window_builds(), 0);
+        assert_eq!(
+            take_mask_loads(),
+            1,
+            "EPD encoder preflight must capture one mask per decision, not reload per encoder"
+        );
+        assert_eq!(
+            take_time_reads(),
+            0,
+            "EPD encoder preflight must not repeatedly read retirement timestamps"
+        );
+    }
+}

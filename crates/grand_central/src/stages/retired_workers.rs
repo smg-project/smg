@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -146,17 +146,57 @@ fn valid_bits(len: u32, base: u32) -> u64 {
     }
 }
 
-fn push_eligible_words(words: &[u64], len: u32, eligible_count: u32, out: &mut Vec<u32>) {
-    if eligible_count == 0 {
-        return;
-    }
-    out.reserve(eligible_count as usize);
+fn non_full_words(words: &[u64], len: u32) -> Arc<[u32]> {
+    let mut non_full = Vec::new();
     for (wi, &word) in words.iter().enumerate() {
         let base = (wi as u32) << 6;
         if base >= len {
             break;
         }
-        let mut free = (!word) & valid_bits(len, base);
+        if (!word) & valid_bits(len, base) != 0 {
+            non_full.push(wi as u32);
+        }
+    }
+    non_full.into()
+}
+
+#[cfg(any(test, feature = "in-process"))]
+fn merge_sorted_u32(a: &[u32], b: &[u32]) -> Arc<[u32]> {
+    if a.is_empty() {
+        return b.into();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out.into()
+}
+
+fn push_eligible_words(
+    words: &[u64],
+    non_full: &[u32],
+    len: u32,
+    eligible_count: u32,
+    out: &mut Vec<u32>,
+) {
+    if eligible_count == 0 {
+        return;
+    }
+    out.reserve(eligible_count as usize);
+    for &wi in non_full {
+        #[cfg(test)]
+        tests::record_word_read();
+        let base = wi << 6;
+        let mut free = (!words[wi as usize]) & valid_bits(len, base);
         while free != 0 {
             out.push(base + free.trailing_zeros());
             free &= free - 1;
@@ -165,40 +205,30 @@ fn push_eligible_words(words: &[u64], len: u32, eligible_count: u32, out: &mut V
 }
 
 fn push_eligible_timed(
-    words: &[u64],
-    times: &[Instant],
+    base: &ActiveMask,
+    mixed: &MixedAge,
     len: u32,
     now: Instant,
     out: &mut Vec<u32>,
 ) {
-    for (wi, &word) in words.iter().enumerate() {
-        let base = (wi as u32) << 6;
-        if base >= len {
-            break;
-        }
-        let valid = valid_bits(len, base);
-        let mut pending = word & valid;
-        let mut free = (!word) & valid;
-        while pending != 0 {
-            let bit = pending.trailing_zeros();
-            let pos = base + bit;
-            #[cfg(test)]
-            tests::record_time_read();
-            if times.get(pos as usize).is_none_or(|&at| !is_live(at, now)) {
-                free |= 1u64 << bit;
-            }
-            pending &= pending - 1;
-        }
-        while free != 0 {
-            out.push(base + free.trailing_zeros());
-            free &= free - 1;
-        }
+    let start = out.len();
+    let expired = mixed.by_time.partition_point(|&pos| {
+        #[cfg(test)]
+        tests::record_time_read();
+        !is_live(mixed.times[pos as usize], now)
+    });
+    out.reserve(base.eligible_count as usize + expired);
+    push_eligible_words(&base.words, &base.non_full, len, base.eligible_count, out);
+    out.extend_from_slice(&mixed.by_time[..expired]);
+    if expired > 0 && (base.eligible_count > 0 || expired > 1) {
+        out[start..].sort_unstable();
     }
 }
 
 #[derive(Debug)]
-struct ActiveMask {
+pub(crate) struct ActiveMask {
     words: Box<[u64]>,
+    non_full: Arc<[u32]>,
     eligible_count: u32,
     valid_from: Option<Instant>,
     next_expiry: Option<Instant>,
@@ -218,28 +248,24 @@ impl ActiveMask {
 }
 
 #[derive(Debug)]
-struct ExpiryCursor {
-    by_time: Box<[u32]>,
-    cursor: usize,
-}
-
-#[derive(Debug)]
 struct MixedAge {
+    #[cfg(any(test, feature = "in-process"))]
+    len: u32,
     times: Box<[Instant]>,
+    by_time: Box<[u32]>,
+    #[cfg(any(test, feature = "in-process"))]
     newest: Instant,
     active: ArcSwap<ActiveMask>,
     prev: ArcSwapOption<ActiveMask>,
-    expiry: Mutex<ExpiryCursor>,
+    #[cfg(any(test, feature = "in-process"))]
+    expiry: Mutex<usize>,
 }
 
 impl MixedAge {
     #[inline]
-    fn with_mask<R>(
-        &self,
-        now: Instant,
-        allow_advance: bool,
-        f: impl FnOnce(Option<&ActiveMask>) -> R,
-    ) -> R {
+    fn with_mask<R>(&self, now: Instant, f: impl FnOnce(Option<&ActiveMask>) -> R) -> R {
+        #[cfg(test)]
+        tests::record_mask_load();
         let cur = self.active.load();
         if cur.valid_at(now) {
             return f(Some(&cur));
@@ -248,54 +274,69 @@ impl MixedAge {
             let prev = self.prev.load();
             return f(prev.as_deref().filter(|p| p.valid_at(now)));
         }
-        if !allow_advance {
-            return f(None);
-        }
-        drop(cur);
-        f(self.advance(now).as_deref())
+        f(None)
     }
 
+    #[cfg(any(test, feature = "in-process"))]
     #[cold]
     #[inline(never)]
-    fn advance(&self, now: Instant) -> Option<Arc<ActiveMask>> {
-        let mut state = self.expiry.lock();
-        let cur = self.active.load_full();
-        if cur.valid_at(now) {
-            return Some(cur);
+    fn advance(&self, now: Instant) {
+        let cur = self.active.load();
+        if cur.valid_at(now) || cur.is_before_valid_from(now) {
+            return;
         }
-        if cur.is_before_valid_from(now) {
-            return self.prev.load_full().filter(|p| p.valid_at(now));
+        drop(cur);
+        let mut cursor = self.expiry.lock();
+        let cur = self.active.load_full();
+        if cur.valid_at(now) || cur.is_before_valid_from(now) {
+            return;
         }
         #[cfg(test)]
         tests::record_window_build();
         let mut words = cur.words.clone();
         let mut eligible_count = cur.eligible_count;
+        let mut added_words = Vec::new();
         let mut expired_max = None;
-        while state.cursor < state.by_time.len() {
-            let pos = state.by_time[state.cursor];
+        let mut next_live = None;
+        while *cursor < self.by_time.len() {
+            let pos = self.by_time[*cursor];
+            #[cfg(test)]
+            tests::record_time_read();
             let at = self.times[pos as usize];
             if is_live(at, now) {
+                next_live = Some(at);
                 break;
             }
-            let slot = &mut words[(pos >> 6) as usize];
+            let wi = (pos >> 6) as usize;
+            let slot = &mut words[wi];
             let bit = 1u64 << (pos & 63);
             if *slot & bit != 0 {
+                let valid = valid_bits(self.len, (wi as u32) << 6);
+                let was_full = (*slot & valid) == valid;
                 *slot &= !bit;
                 eligible_count += 1;
+                if was_full {
+                    added_words.push(wi as u32);
+                }
             }
             expired_max = Some(at);
-            state.cursor += 1;
+            *cursor += 1;
         }
+        let non_full = if added_words.is_empty() {
+            Arc::clone(&cur.non_full)
+        } else {
+            added_words.sort_unstable();
+            merge_sorted_u32(&cur.non_full, &added_words)
+        };
         let valid_from = expired_max
             .and_then(|at| at.checked_add(RETIRED_WORKER_TTL))
             .or(cur.valid_from);
-        let next_expiry = state
-            .by_time
-            .get(state.cursor)
-            .map_or(self.newest, |&pos| self.times[pos as usize])
+        let next_expiry = next_live
+            .unwrap_or(self.newest)
             .checked_add(RETIRED_WORKER_TTL);
         let next = Arc::new(ActiveMask {
             words,
+            non_full,
             eligible_count,
             valid_from,
             next_expiry,
@@ -303,8 +344,7 @@ impl MixedAge {
         // Publish `prev` before `active` so a reader observing the new `active` always sees the
         // previous immutable mask installed.
         self.prev.store(Some(cur));
-        self.active.store(Arc::clone(&next));
-        Some(next)
+        self.active.store(next);
     }
 }
 
@@ -351,10 +391,12 @@ impl PoolMask {
             });
         }
         let (oldest, newest) = bounds?;
+        let non_full = non_full_words(&words, len);
         #[cfg(test)]
         tests::record_window_build();
         let base = Arc::new(ActiveMask {
             words: words.into_boxed_slice(),
+            non_full,
             eligible_count: len - set_count,
             valid_from: None,
             next_expiry: oldest.checked_add(RETIRED_WORKER_TTL),
@@ -373,14 +415,16 @@ impl PoolMask {
             }
             by_time.sort_unstable_by_key(|&pos| (times[pos as usize], pos));
             Arc::new(MixedAge {
+                #[cfg(any(test, feature = "in-process"))]
+                len,
                 times: times.into_boxed_slice(),
+                by_time: by_time.into_boxed_slice(),
+                #[cfg(any(test, feature = "in-process"))]
                 newest,
                 active: ArcSwap::from(Arc::clone(&base)),
                 prev: ArcSwapOption::empty(),
-                expiry: Mutex::new(ExpiryCursor {
-                    by_time: by_time.into_boxed_slice(),
-                    cursor: 0,
-                }),
+                #[cfg(any(test, feature = "in-process"))]
+                expiry: Mutex::new(0),
             })
         });
         Some(Self::Bits {
@@ -445,6 +489,56 @@ impl RetiredFence {
     }
     pub(crate) fn retire(&self, id: WorkerId, now: Instant) {
         self.edit(true, |w| w.retire(id, now));
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn sweep(&self, now: Instant) {
+        let Some(snap) = self.is_active().then(|| self.snap.load_full()).flatten() else {
+            return;
+        };
+        if !is_live(snap.newest, now) {
+            self.edit(false, |w| w.expire(now));
+            return;
+        }
+        for mask in snap.masks.values() {
+            if let PoolMask::Bits {
+                mixed: Some(mixed),
+                oldest,
+                newest,
+                ..
+            } = mask
+            {
+                if !is_live(*oldest, now) && is_live(*newest, now) {
+                    mixed.advance(now);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn next_expiry(&self, now: Instant) -> Option<Instant> {
+        let snap = self.is_active().then(|| self.snap.load())?;
+        let s = snap.as_ref()?;
+        if !is_live(s.newest, now) {
+            return Some(now);
+        }
+        let mut earliest = s.newest.checked_add(RETIRED_WORKER_TTL);
+        for mask in s.masks.values() {
+            if let PoolMask::Bits {
+                mixed: Some(mixed),
+                newest,
+                ..
+            } = mask
+            {
+                if !is_live(*newest, now) {
+                    continue;
+                }
+                if let Some(at) = mixed.active.load().next_expiry {
+                    earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                }
+            }
+        }
+        earliest
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -608,6 +702,28 @@ impl RetiredTest<'_> {
     }
 }
 
+pub(crate) enum CapturedMask<'a> {
+    Words(&'a [u64]),
+    Active(Guard<Arc<ActiveMask>>),
+    Prev(Guard<Option<Arc<ActiveMask>>>),
+    Timed(&'a [u64], &'a [Instant], Instant),
+}
+
+impl CapturedMask<'_> {
+    #[inline(always)]
+    pub(crate) fn as_test(&self) -> RetiredTest<'_> {
+        match self {
+            Self::Words(words) => RetiredTest(BitTest::Words(words)),
+            Self::Active(guard) => RetiredTest(BitTest::Words(&guard.words)),
+            Self::Prev(guard) => match guard.as_deref() {
+                Some(m) => RetiredTest(BitTest::Words(&m.words)),
+                None => RetiredTest(BitTest::Words(&[])),
+            },
+            Self::Timed(words, times, now) => RetiredTest(BitTest::Timed(words, times, *now)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct BitsMask<'a> {
     base: &'a ActiveMask,
@@ -615,7 +731,7 @@ pub(crate) struct BitsMask<'a> {
     now: Instant,
 }
 
-impl BitsMask<'_> {
+impl<'a> BitsMask<'a> {
     #[inline(always)]
     pub(crate) fn is_all_retired(self) -> bool {
         // When `mixed` is `Some`, `!is_live(oldest, now)` guarantees at least one eligible row.
@@ -632,7 +748,7 @@ impl BitsMask<'_> {
         let Some(mixed) = self.mixed else {
             return true;
         };
-        mixed.with_mask(self.now, false, |mask| match mask {
+        mixed.with_mask(self.now, |mask| match mask {
             Some(m) => bit_set(&m.words, pos),
             None => {
                 #[cfg(test)]
@@ -646,30 +762,46 @@ impl BitsMask<'_> {
     }
 
     #[inline]
+    pub(crate) fn capture(self) -> CapturedMask<'a> {
+        let Some(mixed) = self.mixed else {
+            return CapturedMask::Words(&self.base.words);
+        };
+        #[cfg(test)]
+        tests::record_mask_load();
+        let cur = mixed.active.load();
+        if cur.valid_at(self.now) {
+            return CapturedMask::Active(cur);
+        }
+        if cur.is_before_valid_from(self.now) {
+            let prev = mixed.prev.load();
+            if prev.as_deref().is_some_and(|p| p.valid_at(self.now)) {
+                return CapturedMask::Prev(prev);
+            }
+        }
+        CapturedMask::Timed(&self.base.words, &mixed.times, self.now)
+    }
+
+    #[inline]
     pub(crate) fn extend_eligible(self, len: u32, out: &mut Vec<u32>) {
         let Some(mixed) = self.mixed else {
-            return push_eligible_words(&self.base.words, len, self.base.eligible_count, out);
+            return push_eligible_words(
+                &self.base.words,
+                &self.base.non_full,
+                len,
+                self.base.eligible_count,
+                out,
+            );
         };
-        mixed.with_mask(self.now, true, |mask| match mask {
-            Some(m) => push_eligible_words(&m.words, len, m.eligible_count, out),
-            None => push_eligible_timed(&self.base.words, &mixed.times, len, self.now, out),
+        mixed.with_mask(self.now, |mask| match mask {
+            Some(m) => push_eligible_words(&m.words, &m.non_full, len, m.eligible_count, out),
+            None => push_eligible_timed(self.base, mixed, len, self.now, out),
         });
     }
 
     #[inline]
-    pub(crate) fn with_test(self, kept_len: usize, f: impl FnOnce(RetiredTest<'_>)) {
-        let Some(mixed) = self.mixed else {
-            return f(RetiredTest(BitTest::Words(&self.base.words)));
-        };
-        let allow_advance = kept_len > self.base.words.len().max(INDEX_CAP);
-        mixed.with_mask(self.now, allow_advance, |mask| match mask {
-            Some(m) => f(RetiredTest(BitTest::Words(&m.words))),
-            None => f(RetiredTest(BitTest::Timed(
-                &self.base.words,
-                &mixed.times,
-                self.now,
-            ))),
-        });
+    pub(crate) fn with_test(self, f: impl FnOnce(RetiredTest<'_>)) {
+        let captured = self.capture();
+        f(captured.as_test());
     }
 }
 

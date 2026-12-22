@@ -111,6 +111,13 @@ async fn published(feed: Option<&mut LoadReceiver>) -> bool {
     }
 }
 
+async fn retirement_due(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => time::sleep_until(time::Instant::from_std(at)).await,
+        None => pending().await,
+    }
+}
+
 impl InProcess {
     /// Pass the load monitor's subscription at startup and whenever the host replaces the monitor;
     /// the latest handover wins.
@@ -168,11 +175,26 @@ impl InProcess {
         let (mut taken, mut feed) = (0, None);
         let mut members = None;
         let mut told = SignalCells::default();
+        let mut retired_paused = false;
         self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
         loop {
+            let due = (!retired_paused)
+                .then(|| {
+                    let now = time::Instant::now().into_std();
+                    self.in_force().spec.engine().next_retired_expiry(now)
+                })
+                .flatten();
             tokio::select! {
                 _ = tick.tick() => {
+                    retired_paused = false;
                     self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+                }
+                () = retirement_due(due) => {
+                    let now = time::Instant::now().into_std();
+                    let at = due.map_or(now, |d| now.max(d));
+                    if self.held(|| self.in_force().spec.engine().sweep_retired(at)).is_none() {
+                        retired_paused = true;
+                    }
                 }
                 went_on = published(feed.as_mut()) => {
                     if went_on {

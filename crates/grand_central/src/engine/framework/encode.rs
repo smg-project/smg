@@ -6,8 +6,10 @@ use std::ops::Range;
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
-    reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
-    PairPools, PairSide, Plan, Planned, RetiredRows, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    reason_of, run_profile, shed,
+    stage_plan::CapturedRetired,
+    undecided, written, AllVetoed, Buffers, Engine, Filter as _, PairPools, PairSide, Plan,
+    Planned, RetiredRows, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 use crate::{
     engine::{
@@ -446,7 +448,7 @@ fn encode_gap(
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
     any_member: bool,
-    retired: RetiredRows<'_>,
+    retired: &CapturedRetired<'_>,
 ) -> &'static str {
     if any_member {
         return ENCODERS;
@@ -502,7 +504,7 @@ fn saturation(
     cx: &Constraints<'_>,
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
-    retired: RetiredRows<'_>,
+    retired: &CapturedRetired<'_>,
 ) -> Option<&'static str> {
     let hard = || profile.hard_filters();
     let taken = || {
@@ -776,14 +778,15 @@ impl Engine {
         let er = ef.resolve(encode.places, encode.encoders);
         let pr = pf.resolve(pools.prefill_places, pools.prefills);
         let dr = df.resolve(pools.decode_places, pools.decodes);
-        let takes = |at, row: &Candidate, of| {
-            !er.contains_at(at as u32, row.id) && wanted.takes(at, row, of)
-        };
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
         if needs {
+            let er_cap = er.capture();
+            let takes = |at, row: &Candidate, of| {
+                !er_cap.contains_at(at as u32, row.id) && wanted.takes(at, row, of)
+            };
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
@@ -804,9 +807,9 @@ impl Engine {
                 key_cx = &unplaced;
             }
             if !side.encoders.any_open() && !held_off {
-                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted, er);
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted, &er_cap);
                 let Some(stage) = veto else {
-                    *room = gap(encode_gap(&encode, &wanted, any_member, er));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, &er_cap));
                     return;
                 };
                 if vetoed != AllVetoed::Steer {
@@ -826,7 +829,7 @@ impl Engine {
                     |row| open(&lifted, row),
                 );
                 if !opened {
-                    *room = gap(encode_gap(&encode, &wanted, any_member, er));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, &er_cap));
                     return;
                 }
                 steered = Constraints {
@@ -855,19 +858,22 @@ impl Engine {
             Some(true) => (&[], &[]),
             _ => (pools.decodes, pools.prefills),
         };
-        let decode_classes = match dr {
-            RetiredRows::None => {
-                side.decode_classes
-                    .fill(decodes, pools.decodes.len(), &pools.table, |_, _| true)
-            }
-            _ => side
-                .decode_classes
+        let decode_classes = if decodes.is_empty() || dr.is_empty() {
+            side.decode_classes
+                .fill(decodes, pools.decodes.len(), &pools.table, |_, _| true)
+        } else {
+            let dr_cap = dr.capture();
+            side.decode_classes
                 .fill(decodes, pools.decodes.len(), &pools.table, |at, r| {
-                    !dr.contains_at(at, r.id)
-                }),
+                    !dr_cap.contains_at(at, r.id)
+                })
         };
+        let pr_cap = (!prefills.is_empty() && !pr.is_empty()).then(|| pr.capture());
         for (at, row) in prefills.iter().enumerate() {
-            if !pr.is_empty() && pr.contains_at(at as u32, row.id) {
+            if pr_cap
+                .as_ref()
+                .is_some_and(|cap| cap.contains_at(at as u32, row.id))
+            {
                 continue;
             }
             let listed = pools.table.of(&row.pair_class);
@@ -888,6 +894,7 @@ impl Engine {
                 }
             }
         }
+        drop(pr_cap);
         if needs && any_pair && !any_served {
             *room = gap(EC_COMPATIBLE);
             return;

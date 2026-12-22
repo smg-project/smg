@@ -3149,6 +3149,7 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
             w.retire(r.id, past_t1);
         }
     });
+    engine.sweep_retired(Instant::now());
 
     let pool = PoolFacts {
         pool_size: rows.len() as u32,
@@ -3192,8 +3193,8 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
         );
         assert_eq!(
             take_window_builds(),
-            usize::from(seed == 1),
-            "mixed-age Bits seed_plain publishes one active mask at expiry then reuses it"
+            0,
+            "mixed-age Bits seed_plain must reuse externally published active mask even on first decision"
         );
         let pick = decision
             .pick()
