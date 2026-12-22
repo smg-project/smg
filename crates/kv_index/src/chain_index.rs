@@ -254,7 +254,6 @@ enum InRun<'b> {
     Done,
     Continue(&'b [StoredBlock]),
     ContinueAt(&'b [StoredBlock], usize),
-    MoveTo(u32, u32),
     AtCap,
 }
 
@@ -1422,7 +1421,6 @@ impl ChainIndex {
                             self.cap_prefix_holders(run_id, &mut meta);
                             next
                         }
-                        InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
                         InRun::AtCap => Err(AtCap),
                     };
                     drop(meta);
@@ -1532,14 +1530,11 @@ impl ChainIndex {
         }
         let held = self.held_by(run_id, worker);
         if held < offset {
-            let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
+            if self.split_locked(run_id, meta, offset).is_err() {
                 return InRun::AtCap;
-            };
-            self.count_split(SplitCause::MidRunStore);
-            if suffix == GONE {
-                return InRun::Continue(remaining);
             }
-            return InRun::MoveTo(suffix, self.slab.run(suffix).generation());
+            self.count_split(SplitCause::MidRunStore);
+            return InRun::Continue(remaining);
         }
         let base = run.base.load(Ordering::Relaxed) + offset as u32;
         let data = run.block.load(Ordering::Relaxed) + base;
@@ -1597,6 +1592,10 @@ impl ChainIndex {
             return Ok(Some(found));
         }
         let len = run.len();
+        debug_assert!(
+            is_root(run_id) || offset > 0,
+            "a non-root child never hangs off offset zero"
+        );
         debug_assert!(
             offset <= len,
             "a child hangs off the run: {offset} <= {len}"

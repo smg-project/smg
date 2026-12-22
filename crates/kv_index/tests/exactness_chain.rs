@@ -773,6 +773,291 @@ fn holes_heal_independently() {
     assert_eq!(production.debug_blocks(), reference.blocks());
 }
 
+fn twins_for(blocks: &[StoredBlock]) -> Vec<StoredBlock> {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(i, block)| StoredBlock {
+            seq_hash: SequenceHash(block.seq_hash.0 ^ (0x5151 << (i + 8))),
+            content_hash: block.content_hash,
+        })
+        .collect()
+}
+
+fn sorted_scores(index: &ChainIndex, query: &[ContentHash]) -> BTreeMap<u32, u32> {
+    index
+        .find_matches(query, false)
+        .scores
+        .into_iter()
+        .collect()
+}
+
+/// A diverging store under a stale twin past the worker's holding splits the run and must link the
+/// new branch onto the prefix at the split offset, not onto offset 0 of the suffix.
+#[test]
+fn diverging_mid_run_store_under_stale_twin_stays_reachable_and_unlinks_suffix() {
+    let production = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = production.intern_worker("w0").unwrap();
+    let w1 = production.intern_worker("w1").unwrap();
+    let w2 = production.intern_worker("w2").unwrap();
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(41, p)).collect();
+    let blocks = blocks_of(&chain);
+    production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+    reference.apply_stored(w0, &blocks, None).unwrap();
+    production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+    reference.apply_stored(w1, &blocks, None).unwrap();
+
+    let twins = twins_for(&blocks[4..6]);
+    production
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .unwrap();
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    production.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(42, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    production
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .unwrap();
+    assert_eq!(production.stats().splits_by_mid_run_store, 1);
+
+    production
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+        .unwrap();
+
+    let expected = reference.find_matches(&diverged);
+    assert_eq!(expected.get(&w0), Some(&6));
+    assert_eq!(expected.get(&w1), Some(&7));
+    assert_eq!(sorted_scores(&production, &diverged), expected);
+
+    let mut kept = Vec::new();
+    production.deepest_into(&diverged, |c| c.0, &[u64::MAX], 8, |_| 0, &mut kept);
+    let deepest: BTreeMap<u32, u32> = kept.into_iter().collect();
+    assert_eq!(deepest, expected);
+
+    production
+        .apply_stored(w2, &diverged_blocks, None, &mut m2)
+        .unwrap();
+    reference.apply_stored(w2, &diverged_blocks, None).unwrap();
+    assert_eq!(production.entry_count(), 9);
+    assert_eq!(production.stats().runs_live, 3);
+    assert_eq!(
+        sorted_scores(&production, &diverged),
+        reference.find_matches(&diverged)
+    );
+
+    let died_before = production.stats().runs_died;
+    let suffix_hashes = [blocks[6].seq_hash, blocks[7].seq_hash];
+    production.apply_removed(w0, &suffix_hashes, &mut m0);
+    reference.apply_removed(w0, &suffix_hashes);
+    let stats = production.stats();
+    assert_eq!(stats.runs_died, died_before + 1);
+    assert_eq!(stats.runs_live, 2);
+    assert_eq!(stats.blocks_live, 7);
+    assert_eq!(production.entry_count(), 7);
+    assert_eq!(
+        sorted_scores(&production, &chain),
+        reference.find_matches(&chain)
+    );
+    assert_eq!(
+        sorted_scores(&production, &diverged),
+        reference.find_matches(&diverged)
+    );
+}
+
+/// Removing the suffix's only holder after a diverging mid-run store must unlink the suffix run
+/// instead of keeping it pinned by an orphaned offset-0 child.
+#[test]
+fn removing_suffix_holders_unlinks_suffix_after_diverging_mid_run_store() {
+    let production = ChainIndex::with_max_workers(8);
+    let w0 = production.intern_worker("w0").unwrap();
+    let w1 = production.intern_worker("w1").unwrap();
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(47, p)).collect();
+    let blocks = blocks_of(&chain);
+    production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+    production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+
+    let twins = twins_for(&blocks[4..6]);
+    production
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    production.apply_removed(w1, &removed, &mut m1);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(48, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    production
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .unwrap();
+
+    let died_before = production.stats().runs_died;
+    production.apply_removed(w0, &[blocks[6].seq_hash, blocks[7].seq_hash], &mut m0);
+    let stats = production.stats();
+    assert_eq!(stats.runs_died, died_before + 1);
+    assert_eq!(stats.runs_live, 2);
+    assert_eq!(stats.blocks_live, 7);
+    assert_eq!(production.entry_count(), 7);
+}
+
+/// When a sibling child already hangs off the split offset, a diverging mid-run store under a
+/// stale twin joins that existing sibling instead of creating a duplicate run.
+#[test]
+fn diverging_mid_run_store_joins_existing_sibling_at_split_offset() {
+    let production = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = production.intern_worker("w0").unwrap();
+    let w1 = production.intern_worker("w1").unwrap();
+    let w2 = production.intern_worker("w2").unwrap();
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(43, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(44, 6));
+    let diverged_blocks = blocks_of(&diverged);
+
+    production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+    reference.apply_stored(w0, &blocks, None).unwrap();
+    production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+    reference.apply_stored(w1, &blocks, None).unwrap();
+    production
+        .apply_stored(w2, &diverged_blocks, None, &mut m2)
+        .unwrap();
+    reference.apply_stored(w2, &diverged_blocks, None).unwrap();
+
+    let twins = twins_for(&blocks[4..6]);
+    production
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .unwrap();
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    production.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    production
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .unwrap();
+    production
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+        .unwrap();
+
+    assert_eq!(production.entry_count(), 9);
+    assert_eq!(production.stats().runs_live, 3);
+    assert_eq!(
+        sorted_scores(&production, &diverged),
+        reference.find_matches(&diverged)
+    );
+
+    let suffix_hashes = [blocks[6].seq_hash, blocks[7].seq_hash];
+    production.apply_removed(w0, &suffix_hashes, &mut m0);
+    reference.apply_removed(w0, &suffix_hashes);
+    assert_eq!(production.stats().runs_live, 2);
+    assert_eq!(production.entry_count(), 7);
+}
+
+/// A non-diverging store under a stale twin past the worker's holding still descends into the
+/// newly split suffix without creating a duplicate run, both for an exact suffix match and when
+/// diverging later inside the suffix.
+#[test]
+fn matching_mid_run_store_under_stale_twin_descends_into_suffix() {
+    for diverge_in_suffix in [false, true] {
+        let production = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let w0 = production.intern_worker("w0").unwrap();
+        let w1 = production.intern_worker("w1").unwrap();
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+        let chain: Vec<ContentHash> = (0..8).map(|p| content(45, p)).collect();
+        let blocks = blocks_of(&chain);
+        production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+        reference.apply_stored(w0, &blocks, None).unwrap();
+        production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+        reference.apply_stored(w1, &blocks, None).unwrap();
+
+        let twins = twins_for(&blocks[4..6]);
+        production
+            .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+            .unwrap();
+        reference
+            .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+            .unwrap();
+        let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+        production.apply_removed(w1, &removed, &mut m1);
+        reference.apply_removed(w1, &removed);
+
+        let mut query = chain[..7].to_vec();
+        query.push(if diverge_in_suffix {
+            content(46, 7)
+        } else {
+            chain[7]
+        });
+        let tail_blocks = blocks_of(&query);
+        production
+            .apply_stored(w1, &tail_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+            .unwrap();
+        reference
+            .apply_stored(w1, &tail_blocks[6..], Some(twins[1].seq_hash))
+            .unwrap();
+        production
+            .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+            .unwrap();
+        reference
+            .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+            .unwrap();
+
+        assert_eq!(production.stats().splits_by_mid_run_store, 1);
+        assert_eq!(
+            production.stats().runs_live,
+            if diverge_in_suffix { 3 } else { 2 }
+        );
+        assert_eq!(
+            production.entry_count(),
+            if diverge_in_suffix { 9 } else { 8 }
+        );
+        assert_eq!(
+            sorted_scores(&production, &query),
+            reference.find_matches(&query)
+        );
+        assert_eq!(
+            sorted_scores(&production, &chain),
+            reference.find_matches(&chain)
+        );
+    }
+}
+
 #[test]
 fn wild_event_sequences_match_the_reference_at_every_step() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
