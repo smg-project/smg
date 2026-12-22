@@ -873,13 +873,6 @@ impl Since {
         self.stabilize(true).0
     }
 
-    /// Returns `(reopened, deferred_to_restate)` so stale reconciliation retains deferred slots.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn rejudged_checked(&self) -> (bool, bool) {
-        self.stabilize(true)
-    }
-
     /// Rechecks an unobservable `candidate.in_flight` member (no `WorkerRuntime`
     /// observer), serialized under `Admitted::kept`. On a sized pool, only owes
     /// a sizing wake when live `in_flight` actually fell below the last observed

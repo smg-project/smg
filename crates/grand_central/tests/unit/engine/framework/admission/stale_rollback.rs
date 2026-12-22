@@ -688,3 +688,58 @@ fn stale_rollback_retired_booking_does_not_rejudge_recycled_slot_replacement() {
     assert!(!room.needs_unobservable_recheck());
     assert!(!room.unbooking_closed());
 }
+
+#[test]
+fn stale_rollback_reconcile_pending_stale_releases_stale_rooms_lock_before_recheck() {
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    admitted.admit("lock-free-bg", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let room = admitted.load_limits(0, MODEL).expect("lock-free-bg");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let (_workers, ids) = staff_fleet(&admitted, &room, "bg", MODEL, 2, &clock, t0);
+    for (i, &id) in ids.iter().enumerate() {
+        assert!(admitted.record(
+            Key::Seed(40 + i as u64),
+            &room,
+            Part::default(),
+            FIRST,
+            &target_of(id)
+        ));
+    }
+    for i in 0..ids.len() {
+        admitted.rollback_unbook(Key::Seed(40 + i as u64), FIRST);
+    }
+
+    let (_, more) = admitted.recheck_stale_bounded(&room);
+    assert!(
+        more,
+        "second dirty member must queue room for background drain"
+    );
+
+    let saw_load = Arc::new(AtomicBool::new(false));
+    let locked_during_recheck = Arc::new(AtomicBool::new(false));
+    let saw_cb = Arc::clone(&saw_load);
+    let locked_cb = Arc::clone(&locked_during_recheck);
+    let adm_cb = Arc::clone(&admitted);
+    let _hook = on_worker_load(move |_| {
+        saw_cb.store(true, SeqCst);
+        if adm_cb.stale_rooms.is_locked() {
+            locked_cb.store(true, SeqCst);
+        }
+    });
+
+    assert!(admitted.reconcile_pending_stale());
+    assert!(
+        saw_load.load(SeqCst),
+        "reconcile_pending_stale must recheck the remaining dirty member"
+    );
+    assert!(
+        !locked_during_recheck.load(SeqCst),
+        "stale_rooms lock must not be held while recheck_unobservable_in_flight runs"
+    );
+    assert!(!room.needs_unobservable_recheck());
+    assert!(!room.unbooking_closed());
+}

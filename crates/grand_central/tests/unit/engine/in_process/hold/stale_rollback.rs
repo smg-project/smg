@@ -3,12 +3,14 @@
 use std::{
     collections::HashSet,
     future::Future,
+    panic::panic_any,
     pin::pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     task::{Context, Poll, Waker},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -26,8 +28,14 @@ use super::{
 use crate::{
     engine::{
         decision::Target,
-        framework::admission::{at_the_unobservable_recheck, on_worker_load, Part},
-        in_process::tickets::{tests::at_the_wake_one, Rooms},
+        framework::admission::{
+            at_the_put_out_look, at_the_room_step, at_the_unobservable_recheck, on_worker_load,
+            Part,
+        },
+        in_process::{
+            tickets::{tests::at_the_wake_one, Rooms},
+            InProcess,
+        },
         records::WorkerVerdict,
         worker_id, Role,
     },
@@ -471,4 +479,112 @@ async fn observable_rollback_burst_bounds_placement_work_and_drains_via_backgrou
     );
     drop(place_a(Some(t_wait)).expect("waiter places once burst finishes draining"));
     drop(engine.turn(t_arrival));
+}
+
+#[tokio::test]
+async fn deferred_rollback_panicking_restate_reopens_sized_room_for_idle_worker() {
+    let limit = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "candidate.in_flight", "multiplier": 100 },
+                { "name": "request.max_output_tokens" }
+            ]
+        }]
+    });
+    let engine = counting_hosted(&two_model_spec("model-a", limit.clone(), "model-b", limit));
+
+    let w0 = ready_worker("http://127.0.0.1:26000", "model-a");
+    let w1 = ready_worker("http://127.0.0.1:26001", "model-a");
+    let id0 = worker_id(&*w0);
+    let id1 = worker_id(&*w1);
+    let members_a = PublishedList::new(Arc::from(vec![Arc::clone(&w0), Arc::clone(&w1)]));
+
+    let place_a = |ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            max_output_tokens: 1,
+            ticket,
+            ..PlaceRequest::of("model-a", WorkerLists::Single(members_a.lent()))
+        })
+    };
+
+    drop(place_a(None).expect("staffs sized model-a room"));
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room_a = Rooms::room(&*doc, "obs", "model-a", FIRST).expect("room-a");
+    assert!(room_a.reads_request(), "room must be sized");
+
+    // Dirty only w0 via rollback while second worker w1 remains completely idle.
+    let target0 = Target {
+        position: 0,
+        id: id0,
+        dp_rank: 0,
+        pair: None,
+    };
+    assert!(admitted.record(Key::Seed(900), &room_a, Part::default(), FIRST, &target0));
+    admitted.rollback_unbook(Key::Seed(900), FIRST);
+    assert!(room_a.needs_unobservable_recheck() && room_a.unbooking_closed());
+
+    // Race: placement drains sole dirty member w0, then `restated_of_added` starts on w0 and
+    // panics on w0's load read, suppressing resize wakes via `!reads_full`.
+    let (start_restate_tx, start_restate_rx) = mpsc::channel::<()>();
+    let (restate_paused_tx, restate_paused_rx) = mpsc::channel::<()>();
+    let (resume_restate_tx, resume_restate_rx) = mpsc::channel::<()>();
+
+    let restater = thread::spawn(move || {
+        start_restate_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wait for drain of sole dirty member");
+        at_the_put_out_look(move || {
+            let _ = restate_paused_tx.send(());
+            let _ = resume_restate_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let _panic_w0 = on_worker_load(move |w| {
+            if w.url() == "http://127.0.0.1:26000" {
+                panic_any("simulated w0 load panic during restate");
+            }
+        });
+        let _ = InProcess::in_flight_guard_added(engine, id0, 0, None);
+    });
+
+    at_the_room_step(move || {
+        start_restate_tx
+            .send(())
+            .expect("start restated_of_added after drain");
+        restate_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("restated_of_added enters Turn::begin");
+    });
+
+    let Err(Unplaced::Held(t_wait)) = place_a(None) else {
+        panic!("arrival must queue while w0 restate defers sole dirty rollback");
+    };
+    let (woke_wait, waker_wait) = recording_waker();
+    let mut cx_wait = Context::from_waker(&waker_wait);
+    let mut turn_wait = pin!(engine.turn(t_wait));
+    assert!(turn_wait.as_mut().poll(&mut cx_wait).is_pending());
+    assert!(room_a.unbooking_closed() && room_a.needs_unobservable_recheck());
+
+    resume_restate_tx
+        .send(())
+        .expect("resume panicking restate");
+    restater.join().expect("restater joins");
+
+    assert!(
+        !room_a.unbooking_closed() && !room_a.needs_unobservable_recheck(),
+        "sized room must reopen after deferred panicking restate finishes"
+    );
+    assert!(
+        woke_wait.0.load(Ordering::SeqCst),
+        "waiter must wake immediately for idle second worker w1"
+    );
+    assert_eq!(
+        turn_wait.as_mut().poll(&mut cx_wait),
+        Poll::Ready(Turn::Now)
+    );
+    let placed = place_a(Some(t_wait)).expect("waiter must place on idle second worker w1");
+    assert_eq!(worker_id(&*placed.worker), id1);
+    drop(placed);
 }

@@ -978,6 +978,9 @@ impl InProcess {
                     if reopened {
                         door.tickets.reported(&*document, now);
                     }
+                    if !reopened && admitted.has_stale_rooms.load(Ordering::SeqCst) {
+                        door.tickets.orders_wake().notify_one();
+                    }
                 });
             }
         }
