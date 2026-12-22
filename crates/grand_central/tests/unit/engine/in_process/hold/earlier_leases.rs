@@ -554,7 +554,8 @@ fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
         .holding_requests()
         .counting_worker_load();
     let spec = |generation: u64| {
-        let ll = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let ll =
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] });
         let document = holding(stock("round_robin"), generation, ll, 8);
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
     };
@@ -685,7 +686,8 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
         .holding_requests()
         .counting_worker_load();
     let spec = |generation: u64| {
-        let ll = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let ll =
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] });
         let document = holding(stock("round_robin"), generation, ll, 8);
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
     };
@@ -750,7 +752,7 @@ async fn a_dispatch_of_an_older_documents_lease_wakes_a_ticket_filed_under_a_lat
     let both = json!({
         "single": [{
             "limit": 2,
-            "metrics": [{ "name": "sent.in_flight" }, { "name": "sent.requests" }]
+            "metrics": [{ "name": "candidate.in_flight" }, { "name": "sent.requests" }]
         }]
     });
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, sent_only))));

@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{basic::Worker, builder::BasicWorkerBuilder, endpoint::strip_scheme},
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
@@ -218,11 +218,16 @@ pub(super) fn dials_http(row: &WorkerRow) -> bool {
     wire(row.facts.wire_modes) == ConnectionMode::Http
 }
 
+pub(crate) fn is_https_url(url: &str) -> bool {
+    strip_scheme(url, "https://").is_some()
+}
+
 /// HTTPS negotiates regardless of the row.
 pub(super) fn answers_http2(row: &WorkerRow) -> bool {
     row.facts.http_version == HttpVersion::Http2
         && dials_http(row)
-        && !row.facts.key.starts_with("https://")
+        && !is_https_url(&row.facts.key)
+        && !is_https_url(dial_address(&row.facts))
 }
 
 /// An omitted drain window uses the worker default. The health machine treats a zero
