@@ -143,11 +143,8 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
 /// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
-    /// profile, recorded so a request under the alias finds it in one step,
-    /// and whether the alias's own name names the vendor whose contract it
-    /// resolves to (such an alias is read as its own name, the way a request
-    /// naming it always was; an opaque alias, and one vendor's name for
-    /// another vendor's model, are read as the served model).
+    /// profile for a one-step lookup and whether to use the alias itself for
+    /// version checks. A known K3 checkpoint defines its own version.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
@@ -219,16 +216,9 @@ fn for_model_registered(
     registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
 }
 
-/// Whether `model` is served under a name that satisfies `names`. A name
-/// the table does not know, and an alias whose own name names the vendor it
-/// resolves to, are read as they are: a request naming them is read the way
-/// it always was. Any other alias (an opaque name, or one vendor's name for
-/// another vendor's model) is read as the served model it resolves to, and
-/// an opaque served model as the vendor-named aliases it is served under,
-/// all of which have to agree. A profile reads a version from the model name through
-/// this, so a request under an opaque alias of a versioned model is read as
-/// that model, and a served model under one version's names as that version
-/// whichever of its names the request carries.
+/// Whether `model` is served under a name that satisfies `names`. An alias naming its
+/// vendor keeps its own name unless the target names a K3 checkpoint. Otherwise use
+/// the target's name, or its vendor aliases for an opaque name where they agree.
 fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     served_under_in(&REGISTRY, model, names)
 }
@@ -464,6 +454,12 @@ impl ProviderProfile {
         canonical: Option<&str>,
         matches: impl Fn(&str) -> bool,
     ) -> bool {
+        // A K3.1 alias cannot give a K3 renderer a fourth effort level.
+        if self == Self::Kimi {
+            if let Some(served) = canonical.filter(|name| kimi::is_k3_name(name)) {
+                return matches(served);
+            }
+        }
         if Self::from_model_segments(requested) == self {
             matches(requested)
         } else if let Some(served) = canonical {
@@ -706,15 +702,14 @@ impl ProviderProfile {
                 }) => (contract, contract_names),
                 None => (None, Vec::new()),
             };
-            // The alias's own name carries the contract only when it names
-            // the vendor the alias resolves to.
             let own = Self::from_model_segments(alias);
+            let use_target_version = profile == Self::Kimi && kimi::is_k3_name(canonical);
             map.insert(
                 (*alias).to_string(),
                 Registered::Alias {
                     served: Arc::from(*canonical),
                     profile,
-                    own_contract: own.is_vendor_contract() && own == profile,
+                    own_contract: own.is_vendor_contract() && own == profile && !use_target_version,
                     contract,
                     contract_names,
                 },

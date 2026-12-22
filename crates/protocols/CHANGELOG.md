@@ -6,6 +6,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
+  `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
+  A known K3 checkpoint determines the version even when its alias says K3.1. An opaque
+  checkpoint can still take its version from the alias.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted
@@ -56,7 +60,6 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   thinking and maps efforts. Flash also applies `do_sample` and zero `top_p` overrides and checks
   effective sampling. Kimi K3 fills defaults and checks sampling, `n`, thinking and strict tools
   against the original inputs, including the temperature bounds before rounding tolerance.
-  Only K3.1 accepts `thinking.effort: "medium"` in the K3 family, at ingress and after resolution.
   GLM-5.3 and K3 discard DeepSeek's synthesized thinking switch but keep client overrides.
   The fourth formats a validation error as `ValidatedJson` does.
 - `ChatCompletionRequest.profile_rewrites` keeps values changed at ingress so a worker card

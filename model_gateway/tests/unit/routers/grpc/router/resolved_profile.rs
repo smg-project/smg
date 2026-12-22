@@ -1007,6 +1007,8 @@ async fn a_k3_card_discards_only_the_thinking_switch_deepseek_supplied() {
 async fn only_k31_accepts_medium_through_an_opaque_card_alias() {
     const K3: &str = "medium-level/plain";
     const K31: &str = "medium-level/pro";
+    const K31_OVER_K3: &str = "medium-level/kimi-k3.1-pro";
+    const K31_OVER_OPAQUE: &str = "medium-level/other/kimi-k3.1-pro";
     const LIVE: &str = "medium-level/moonshotai/Kimi-K3.1-Pro";
     const CONFIGURED: &str = "medium-level/configured";
     ProviderProfile::register_model_aliases([(CONFIGURED, LIVE)]);
@@ -1015,7 +1017,15 @@ async fn only_k31_accepts_medium_through_an_opaque_card_alias() {
     serve(
         &ctx,
         &seen,
-        ModelCard::new("medium-level/kimi-k3").with_alias(K3),
+        ModelCard::new("medium-level/kimi-k3")
+            .with_alias(K3)
+            .with_alias(K31_OVER_K3),
+    )
+    .await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("medium-level/opaque").with_alias(K31_OVER_OPAQUE),
     )
     .await;
     serve(
@@ -1026,13 +1036,15 @@ async fn only_k31_accepts_medium_through_an_opaque_card_alias() {
     .await;
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
     let medium = json!({"thinking":{"effort":"medium"}});
-    assert_refused_before_dispatch(
-        chat_under_alias(&router, K3, medium.clone()).await,
-        &seen,
-        "thinking_effort_invalid",
-    )
-    .await;
-    for model in [K31, LIVE, CONFIGURED] {
+    for model in [K3, K31_OVER_K3] {
+        assert_refused_before_dispatch(
+            chat_under_alias(&router, model, medium.clone()).await,
+            &seen,
+            "thinking_effort_invalid",
+        )
+        .await;
+    }
+    for model in [K31, LIVE, CONFIGURED, K31_OVER_OPAQUE] {
         let response = chat_under_alias(&router, model, medium.clone()).await;
         assert_eq!(response.status(), StatusCode::OK, "{model}");
         assert_eq!(prompt_sent(&seen), Some(vec![EFFORT_ID, 205]));
