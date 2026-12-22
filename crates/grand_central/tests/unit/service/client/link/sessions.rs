@@ -163,9 +163,9 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
         encode: None,
     };
     let shared = &link.shared;
-    shared.read_decide(first, 0, late(decision(7, &[Side::Single])));
+    shared.read_decide(first, late(decision(7, &[Side::Single])));
     let credit = decide_answer::Answer::Credit(Credit { window: 8 });
-    shared.read_decide(first, 0, late(credit));
+    shared.read_decide(first, late(credit));
     let above = ControllerFrame {
         term: WELCOME_TERM + 1,
         ..ControllerFrame::default()
@@ -677,6 +677,7 @@ async fn read_session_turns_records_early_turns_and_closes_when_full() {
         Some(Error::FrameQueueFull)
     ));
     assert!(link.shared.state().turned.is_empty());
+    assert!(!link.shared.is_current_session(session));
     peer.close_streams();
     Peer::readers_end(peer.readers).await;
 }

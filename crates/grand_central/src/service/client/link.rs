@@ -20,11 +20,11 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
 };
-use tonic::{transport::Endpoint, Code, Streaming};
+use tonic::{transport::Endpoint, Code};
 use tracing::warn;
 
 use self::{
-    records::{ended, Decode, Held, Id, Pins, Unanswered},
+    records::{ended, Decode, DecodeGate, Held, Id, Pins, Unanswered},
     session::{Pending, Shared},
 };
 use super::{
@@ -39,8 +39,8 @@ use crate::{
     },
     service::{
         proto::{
-            gateway_frame, gateway_veto, Busy, DecideAnswer, DecideRequest, Decision, Demands,
-            EncodePlaced, Pin, Side, SpecPush, WatchWorkersRequest, Welcome,
+            gateway_frame, gateway_veto, released, Busy, DecideAnswer, DecideRequest, Decision,
+            Demands, EncodePlaced, Pin, Released, Side, SpecPush, WatchWorkersRequest, Welcome,
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
@@ -151,7 +151,7 @@ where
 
 type OpenedDecide = (
     mpsc::UnboundedSender<DecideRequest>,
-    Streaming<DecideAnswer>,
+    tonic::Streaming<DecideAnswer>,
 );
 
 async fn open_extra_decides(
@@ -479,7 +479,7 @@ impl Link {
         match answer {
             Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode, session)),
             Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
-            Ok(Err(_)) => Err(DecisionUnavailable::Ended),
+            Ok(Err(unavailable)) => Err(unavailable),
             Err(_) => {
                 *kept = Some(Kept(pending));
                 Err(DecisionUnavailable::Late)
@@ -622,6 +622,31 @@ fn states_demand(request: &DecideRequest) -> bool {
         .is_some_and(|demands| demands != Demands::default())
 }
 
+type Delivered = (Answer, Option<DecodeGate>);
+
+#[derive(Default)]
+struct Provisional {
+    entered: Option<u64>,
+    decode: Option<(u64, u64, DecodeGate)>,
+}
+
+impl Provisional {
+    fn decode(lease: u64, call: u64, gate: DecodeGate) -> Self {
+        Self {
+            entered: None,
+            decode: Some((lease, call, gate)),
+        }
+    }
+
+    fn is_for(&self, lease: u64) -> bool {
+        self.entered == Some(lease) || self.decode.as_ref().is_some_and(|(id, _, _)| *id == lease)
+    }
+
+    fn decode_gate(&self) -> Option<DecodeGate> {
+        self.decode.as_ref().map(|(_, _, gate)| gate.clone())
+    }
+}
+
 #[derive(Debug)]
 struct State {
     floor: u64,
@@ -631,6 +656,9 @@ struct State {
     cut: usize,
     session: u64,
     welcome: Arc<Welcome>,
+    // 0 until a frame of the controller states a count, and 1 where no controller is to state one.
+    gateways: u32,
+    spec: Option<(u64, Arc<SpecPush>)>,
     stopped: watch::Receiver<()>,
     line: VecDeque<(Instant, gateway_frame::Frame, bool)>,
     dropped: usize,
@@ -642,6 +670,7 @@ struct State {
     unanswered: Unanswered,
     leases: FxHashMap<u64, Held>,
     decodes: FxHashMap<u64, Decode>,
+    decode_calls: u64,
     pins: Pins,
     paged: bool,
     unpaged: bool,
@@ -722,6 +751,55 @@ impl Drop for Wakes {
     }
 }
 
+/// Marks retired under `Shared::state`, dropped after unlocking so a user waker's destructor
+/// cannot re-enter `Shared::state`.
+#[derive(Debug, Default)]
+pub(super) struct Marks {
+    one: Option<Arc<Mark>>,
+    many: Vec<Arc<Mark>>,
+}
+
+impl Marks {
+    pub(super) fn push(&mut self, mark: Arc<Mark>) {
+        if let Some(one) = &self.one {
+            if Arc::ptr_eq(one, &mark) {
+                return;
+            }
+            self.many.push(mark);
+        } else {
+            self.one = Some(mark);
+        }
+    }
+
+    pub(super) fn take(&mut self, mark: Option<Arc<Mark>>) {
+        if let Some(mark) = mark {
+            self.push(mark);
+        }
+    }
+
+    pub(super) fn drop_into(&mut self, first: &mut Option<Box<dyn Any + Send>>) {
+        if let Some(one) = self.one.take() {
+            catching(first, move || drop(one));
+        }
+        for mark in self.many.drain(..) {
+            catching(first, move || drop(mark));
+        }
+    }
+}
+
+impl Drop for Marks {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.one.is_some() {
+            let mut first = None;
+            self.drop_into(&mut first);
+            if let Some(panic) = first {
+                resume_unwind(panic);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Filed {
     waiter: Arc<Waiter>,
@@ -752,6 +830,16 @@ impl State {
         }
         self.floor = term;
         Some(open)
+    }
+
+    /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
+    /// that moved the count the link holds. A 0, or no count at all, leaves the count before
+    /// standing. The caller must have checked the frame's term against the floor so counts stay in
+    /// frame order.
+    fn count(&mut self, gateways: Option<u32>) -> bool {
+        gateways
+            .filter(|&gateways| gateways != 0)
+            .is_some_and(|gateways| mem::replace(&mut self.gateways, gateways) != gateways)
     }
 
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
@@ -830,7 +918,7 @@ impl State {
         let mut open = self.open.take()?;
         #[cfg(test)]
         tests::run_at_the_close();
-        self.hand_back(open.unread.as_mut());
+        self.hand_back(open.unread.as_mut(), &mut open.retired);
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
@@ -838,21 +926,25 @@ impl State {
                 self.unanswered.keep(id);
             }
         }
+        self.reconcile_provisional(None, &mut open.retired);
         Some(open)
     }
 
-    fn wait(&mut self, frame: gateway_frame::Frame, single: bool) {
-        self.make_room();
+    fn wait(&mut self, frame: gateway_frame::Frame, single: bool, retired: &mut Marks) {
+        self.make_room(retired);
         if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
             wait.ended();
         }
         self.line.push_back((Instant::now(), frame, single));
     }
 
-    fn make_room(&mut self) {
+    fn make_room(&mut self, retired: &mut Marks) {
         if self.line.len() == LINE {
             let dropped = self.line.pop_front();
-            self.left(dropped.as_ref().and_then(|(_, frame, _)| ended(frame)));
+            self.left(
+                dropped.as_ref().and_then(|(_, frame, _)| ended(frame)),
+                retired,
+            );
             self.dropped += 1;
         }
         debug_assert!(
@@ -862,13 +954,16 @@ impl State {
     }
 
     /// Every send to a queue holds the lock, so none is half made here.
-    fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>) {
+    fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>, retired: &mut Marks) {
         let Some(unread) = unread else {
             return;
         };
+        // Closed under the lock: a report sent after the caller unlocks fails as `Closed` and
+        // waits in the line, instead of landing in the receiver the caller then drops.
+        unread.close();
         while let Ok((frame, made)) = unread.try_recv() {
             if let Some(made) = made {
-                self.make_room();
+                self.make_room(retired);
                 self.line.push_back((made, frame, true));
             }
         }
@@ -881,17 +976,88 @@ impl State {
         self.open.as_mut().or(self.seated.as_mut())
     }
 
-    fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
+    fn enter(
+        &mut self,
+        lease: u64,
+        own: Option<Held>,
+        decode: Option<Held>,
+        retired: &mut Marks,
+    ) -> Provisional {
         let Some(own) = own else {
             if let (Some(called), Some(pair_decode)) = (decode, self.decodes.get_mut(&lease)) {
-                pair_decode.called(called);
+                let call = self.decode_calls.wrapping_add(1).max(1);
+                if let Some(gate) = pair_decode.called(called, call, self.session) {
+                    self.decode_calls = call;
+                    return Provisional::decode(lease, call, gate);
+                }
             }
-            return;
+            return Provisional::default();
         };
-        self.leases.insert(lease, own);
-        if let Some(side) = decode {
-            self.decodes.insert(lease, Decode::of(side));
+        let old_own = self.leases.insert(lease, own);
+        let entered = old_own.is_none().then_some(lease);
+        if let Some(mut old) = old_own {
+            retired.take(old.take_wait());
         }
+        if let Some(side) = decode {
+            if let Some(mut old) = self.decodes.insert(lease, Decode::of(side)) {
+                retired.take(old.take_wait());
+            }
+        }
+        Provisional {
+            entered,
+            decode: None,
+        }
+    }
+
+    fn reconcile_provisional(&mut self, open_session: Option<u64>, retired: &mut Marks) {
+        let own = &self.leases;
+        let unanswered = &mut self.unanswered;
+        let mut released = Vec::new();
+        self.decodes.retain(|&lease, decode| {
+            let prefill = own.contains_key(&lease);
+            let (cancelled_id, remove) = decode.reconcile_provisional(open_session, prefill);
+            if let Some(id) = cancelled_id {
+                unanswered.keep(&id);
+            }
+            if remove {
+                if let Some(wait) = decode.take_wait() {
+                    wait.ended();
+                    retired.push(wait);
+                }
+                released.push(lease);
+                return false;
+            }
+            true
+        });
+        for lease in released {
+            let frame = gateway_frame::Frame::Released(Released {
+                what: Some(released::What::LeaseId(lease)),
+                reason: released::Reason::LateDecision.into(),
+                side: Side::Unspecified.into(),
+            });
+            // Kept across `hand_back`, unlike other pair ends: no hello lists this pair again, so
+            // this frame alone frees its prefill and issued decode.
+            self.wait(frame, true, retired);
+        }
+    }
+
+    fn rollback(
+        &mut self,
+        provisional: Provisional,
+        ended: Option<(u64, Side)>,
+        retired: &mut Marks,
+    ) -> bool {
+        if provisional.entered.is_some() {
+            self.left(ended, retired);
+            return true;
+        }
+        let Some((lease, call, _)) = provisional.decode else {
+            return true;
+        };
+        let prefill = self.leases.contains_key(&lease);
+        self.decodes
+            .get_mut(&lease)
+            .is_some_and(|decode| decode.restore(call, prefill))
     }
 
     fn waits(&mut self, lease: u64) -> Option<Arc<Mark>> {
@@ -913,41 +1079,51 @@ impl State {
         })
     }
 
-    fn left(&mut self, ended: Option<(u64, Side)>) {
+    fn left(&mut self, ended: Option<(u64, Side)>, retired: &mut Marks) {
         let Some((lease, side)) = ended else {
             return;
         };
         let mut wait = None;
         match side {
             Side::Single | Side::Prefill | Side::Unspecified => {
-                wait = self.leases.remove(&lease).as_ref().and_then(Held::wait);
+                wait = self.leases.remove(&lease).and_then(|mut h| h.take_wait());
             }
             Side::Decode | Side::Encode => {
                 if let Entry::Occupied(own) = self.leases.entry(lease) {
                     if own.get().single() {
-                        wait = own.remove().wait();
+                        wait = own.remove().take_wait();
                     }
                 }
             }
         }
         if !self.decodes.is_empty() {
-            wait = self.decode_left(lease, side).or(wait);
+            if let Some(decode_wait) = self.decode_left(lease, side) {
+                if let Some(prev) = wait.replace(decode_wait) {
+                    if self.wait_of(lease).is_none() {
+                        prev.ended();
+                    }
+                    retired.push(prev);
+                }
+            }
         }
-        if let Some(wait) = wait.filter(|_| self.wait_of(lease).is_none()) {
-            wait.ended();
+        if let Some(wait) = wait {
+            if self.wait_of(lease).is_none() {
+                wait.ended();
+            }
+            retired.push(wait);
         }
     }
 
     fn decode_left(&mut self, lease: u64, side: Side) -> Option<Arc<Mark>> {
         match side {
             Side::Decode | Side::Unspecified => {
-                let decode = self.decodes.remove(&lease)?;
-                decode.wait()
+                let mut decode = self.decodes.remove(&lease)?;
+                decode.take_wait()
             }
             Side::Prefill => {
                 if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
                     if !decode.get_mut().stays_behind_its_prefill() {
-                        decode.remove();
+                        return decode.remove().take_wait();
                     }
                 }
                 None
@@ -966,13 +1142,42 @@ impl State {
     }
 
     /// It lists nothing rather than a list cut short, which would have the controller free the
-    /// sides left out; it states all only with no ticket filed or handed out.
-    fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
-        self.leases.retain(|_, held| !held.lapsed(now));
+    /// sides left out; it states all only with no ticket filed or handed out. A chosen decode whose
+    /// prefill left is listed only while a ticket keeps `resume` off (so `lists_pairs` still frees
+    /// the missing prefill); without a ticket, omitting it lets an empty resuming `Hello` clear
+    /// stale tickets while the queued decode release replays after `Hello`.
+    fn listed(
+        &mut self,
+        offered: u32,
+        now: Instant,
+        retired: &mut Marks,
+    ) -> (Vec<Held>, Vec<Pin>, bool) {
+        self.reconcile_provisional(self.open.as_ref().map(|_| self.session), retired);
+        self.leases.retain(|_, held| {
+            let keep = !held.lapsed(now);
+            if !keep {
+                retired.take(held.take_wait());
+            }
+            keep
+        });
         let own = &self.leases;
-        self.decodes
-            .retain(|lease, decode| own.contains_key(lease) || !decode.lapsed(now));
-        let sides = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
+        self.decodes.retain(|lease, decode| {
+            let keep = own.contains_key(lease) || !decode.lapsed(now);
+            if !keep {
+                retired.take(decode.take_wait());
+            }
+            keep
+        });
+        self.unfiled.retain(|(_, end)| *end > now);
+        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
+        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
+        let no_ticket = self.tickets.is_empty() && none_unfiled;
+        let own = &self.leases;
+        let listed = |(&lease, decode): (&u64, &Decode)| {
+            own.contains_key(&lease) || !(no_ticket && decode.side.still_chosen())
+        };
+        let decodes = self.decodes.iter().filter(|entry| listed(*entry)).count();
+        let sides = u32::try_from(self.leases.len() + decodes).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && sides > HELLO_LEASES {
             warn!(sides, "a hello lists no lease: the link holds too many");
@@ -980,15 +1185,15 @@ impl State {
         let whole = read && sides <= HELLO_LEASES;
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
         if whole {
-            let decodes = self.decodes.values().map(Decode::listed);
+            let decodes = self
+                .decodes
+                .iter()
+                .filter(|entry| listed(*entry))
+                .map(|(_, decode)| decode.listed());
             leases = self.leases.values().cloned().chain(decodes).collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
-        self.unfiled.retain(|(_, end)| *end > now);
-        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
-        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
-        let no_ticket = self.tickets.is_empty() && none_unfiled;
         (leases, pins, whole && no_ticket)
     }
 }
@@ -1012,6 +1217,7 @@ struct Open {
     pending: FxHashMap<Id, Waiting>,
     // Dropped with the queues to wake all stream readers.
     _stop: watch::Sender<()>,
+    retired: Marks,
 }
 
 impl Open {
@@ -1041,6 +1247,7 @@ impl Open {
             lanes,
             pending,
             _stop: stop,
+            mut retired,
         } = self;
         let mut first = None;
         catching(&mut first, move || drop(stub));
@@ -1054,6 +1261,7 @@ impl Open {
             catching(&mut first, move || drop(waiting));
         }
         catching(&mut first, move || drop(stop));
+        retired.drop_into(&mut first);
         if let Some(panic) = first {
             resume_unwind(panic);
         }
@@ -1072,12 +1280,12 @@ fn catching(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
 #[derive(Debug)]
 struct Waiting {
     deadline: Option<Instant>,
-    answer: Option<oneshot::Sender<Answer>>,
+    answer: Option<oneshot::Sender<Delivered>>,
     answered: bool,
 }
 
 impl Waiting {
-    fn take(&mut self) -> Option<oneshot::Sender<Answer>> {
+    fn take(&mut self) -> Option<oneshot::Sender<Delivered>> {
         self.answered = true;
         if self.deadline.is_some_and(|at| Instant::now() >= at) {
             return None;

@@ -653,7 +653,7 @@ impl Buffers {
     fn band(self, bound: impl FnOnce() -> usize) -> Vec<u8> {
         match self {
             Self::Fresh => Vec::new(),
-            Self::Pooled => buffer_pool::take_empty(bound()).unwrap_or_default(),
+            Self::Pooled => buffer_pool::try_take_kept_at_least(bound()).unwrap_or_default(),
         }
     }
 
@@ -4710,7 +4710,8 @@ impl<const C: usize> BandedPasses<'_, C> {
     fn rows(&self, y0: usize, mut out: &mut [u8], shared_mid: Option<&mut Vec<u8>>) {
         let row_len = self.out_w * C;
         let mut owned = if shared_mid.is_none() {
-            self.buffers.band(|| self.band_rows() * row_len)
+            self.buffers
+                .band(|| self.band_rows().saturating_mul(row_len))
         } else {
             Vec::new()
         };
@@ -6992,23 +6993,33 @@ pub(crate) fn crop_rgb(image: &RgbImage, x: u32, y: u32, width: u32, height: u32
 
 const TRANSPOSE_BLOCK: usize = 32;
 
-pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
-    let (width, height) = (image.width() as usize, image.height() as usize);
-    // A zero-sized image has no rows; a chunk size of 0 would panic.
-    let (stride, out_stride) = ((width * 3).max(1), (height * 3).max(1));
-    let mut data = Vec::with_capacity(width * height * 3);
-    let mut block = vec![0_u8; TRANSPOSE_BLOCK.min(width) * height * 3];
-    for first in (0..width).step_by(TRANSPOSE_BLOCK) {
+/// Writes every byte of a `buffer_pool::take_kept_plain` (`>= SMALLEST` capacity, meant to be
+/// recycled) buffer; keep plain rather than `take_kept`/`take_zeroed` to avoid cold zeroed faults.
+fn transpose_pixels<const C: usize>(src: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let len = width.checked_mul(height).and_then(|n| n.checked_mul(C))?;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let (stride, out_stride) = (width * C, height * C);
+    let mut data = buffer_pool::take_kept_plain(len);
+    for (first, band) in (0..width)
+        .step_by(TRANSPOSE_BLOCK)
+        .zip(data.chunks_mut(TRANSPOSE_BLOCK * out_stride))
+    {
         let columns = TRANSPOSE_BLOCK.min(width - first);
-        let block = &mut block[..columns * height * 3];
-        for (y, row) in rgb_pixels(image).chunks_exact(stride).enumerate() {
-            let (pixels, _) = row[first * 3..(first + columns) * 3].as_chunks::<3>();
-            for (out_row, pixel) in block.chunks_exact_mut(out_stride).zip(pixels) {
-                out_row[y * 3..y * 3 + 3].copy_from_slice(pixel);
+        for (y, row) in src[..len].chunks_exact(stride).enumerate() {
+            let (pixels, _) = row[first * C..(first + columns) * C].as_chunks::<C>();
+            for (out_row, pixel) in band.chunks_exact_mut(out_stride).zip(pixels) {
+                out_row[y * C..y * C + C].copy_from_slice(pixel);
             }
         }
-        data.extend_from_slice(block);
     }
+    Some(data)
+}
+
+pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let data = transpose_pixels::<3>(rgb_pixels(image), width, height).unwrap_or_default();
     #[expect(
         clippy::expect_used,
         reason = "data holds exactly height * width * 3 bytes by construction"
@@ -7018,19 +7029,7 @@ pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
 
 pub(crate) fn transpose_luma(image: &image::GrayImage) -> image::GrayImage {
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let len = width * height;
-    let mut data = buffer_pool::take_kept(len);
-    if len > 0 {
-        let src = &image.as_raw()[..len];
-        for first in (0..width).step_by(TRANSPOSE_BLOCK) {
-            let columns = TRANSPOSE_BLOCK.min(width - first);
-            for (y, row) in src.chunks_exact(width).enumerate() {
-                for (dx, &level) in row[first..first + columns].iter().enumerate() {
-                    data[(first + dx) * height + y] = level;
-                }
-            }
-        }
-    }
+    let data = transpose_pixels::<1>(image.as_raw(), width, height).unwrap_or_default();
     #[expect(
         clippy::expect_used,
         reason = "data holds exactly height * width bytes by construction"
@@ -8048,6 +8047,346 @@ pub(crate) fn resize_bicubic_torch_f32(
         return unsafe { torch_cubic_passes_fma(tensor, &x_axis, &y_axis) };
     }
     torch_cubic_passes(tensor, &x_axis, &y_axis)
+}
+
+/// One axis's packed OpenCV `INTER_AREA` filter taps: `taps[offsets[d]..offsets[d + 1]]`
+/// holds `(source_index, f32_weight)` pairs for destination coordinate `d`.
+struct AreaAxisTaps {
+    taps: Vec<(usize, f32)>,
+    offsets: Vec<usize>,
+}
+
+impl AreaAxisTaps {
+    #[inline]
+    fn taps_for(&self, dst: usize) -> &[(usize, f32)] {
+        &self.taps[self.offsets[dst]..self.offsets[dst + 1]]
+    }
+
+    /// OpenCV `computeResizeAreaTab` (`imgproc/src/resize.cpp`) for downscaling
+    /// (`inv_scale <= 1.0`, `scale = 1.0 / inv_scale`).
+    fn downscale(ssize: usize, dsize: usize, scale: f64) -> Self {
+        let mut taps = Vec::with_capacity(dsize.saturating_mul((scale.ceil() as usize) + 2));
+        let mut offsets = Vec::with_capacity(dsize + 1);
+        offsets.push(0);
+        for dx in 0..dsize {
+            let fsx1 = dx as f64 * scale;
+            let fsx2 = fsx1 + scale;
+            let cell_width = scale.min(ssize as f64 - fsx1);
+            let sx2 = (fsx2.floor() as usize).min(ssize - 1);
+            let sx1 = (fsx1.ceil() as usize).min(sx2);
+            if sx1 as f64 - fsx1 > 1e-3 {
+                taps.push((sx1 - 1, ((sx1 as f64 - fsx1) / cell_width) as f32));
+            }
+            for sx in sx1..sx2 {
+                taps.push((sx, (1.0 / cell_width) as f32));
+            }
+            if fsx2 - sx2 as f64 > 1e-3 {
+                let weight = ((fsx2 - sx2 as f64).min(1.0).min(cell_width) / cell_width) as f32;
+                taps.push((sx2, weight));
+            }
+            offsets.push(taps.len());
+        }
+        Self { taps, offsets }
+    }
+
+    /// OpenCV `INTER_AREA` zoom taps (`imgproc/src/resize.cpp`) used on both
+    /// axes whenever either axis upscales (`inv_scale_x > 1.0 || inv_scale_y > 1.0`).
+    fn zoom(ssize: usize, dsize: usize, inv_scale: f64) -> Self {
+        let scale = 1.0 / inv_scale;
+        let mut taps = Vec::with_capacity(dsize * 2);
+        let mut offsets = Vec::with_capacity(dsize + 1);
+        offsets.push(0);
+        for dx in 0..dsize {
+            let sx = (dx as f64 * scale).floor() as usize;
+            let raw_fx = ((dx + 1) as f64 - (sx + 1) as f64 * inv_scale) as f32;
+            let mut fx = if raw_fx <= 0.0 {
+                0.0
+            } else {
+                raw_fx - raw_fx.floor()
+            };
+            let sx = if sx >= ssize - 1 {
+                fx = 0.0;
+                ssize - 1
+            } else {
+                sx
+            };
+            if sx + 1 < ssize {
+                taps.push((sx, 1.0_f32 - fx));
+                taps.push((sx + 1, fx));
+            } else {
+                taps.push((sx, 1.0_f32));
+            }
+            offsets.push(taps.len());
+        }
+        Self { taps, offsets }
+    }
+}
+
+/// Post-resize rescaling for [`resize_inter_area_f32_rgb_into_chw`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InterAreaRescale {
+    None,
+    /// Default `1.0 / 255.0`: exact `px / 255.0_f32`, bit-identical to `mistral_common`.
+    Div255,
+    Mul(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InterAreaPixelNorm {
+    pub(crate) rescale: InterAreaRescale,
+    pub(crate) normalize: Option<([f32; 3], [f32; 3])>,
+}
+
+impl InterAreaPixelNorm {
+    #[inline]
+    pub(crate) fn apply(self, px: f32, channel: usize) -> f32 {
+        let scaled = match self.rescale {
+            InterAreaRescale::None => px,
+            InterAreaRescale::Div255 => px / 255.0_f32,
+            InterAreaRescale::Mul(factor) => px * factor,
+        };
+        match self.normalize {
+            Some((mean, std)) => (scaled - mean[channel]) / std[channel],
+            None => scaled,
+        }
+    }
+
+    /// Finite across `[0, 256]` (headroom above `255.0` for `f32` `INTER_AREA` tap rounding).
+    pub(crate) fn is_finite_over_area_range(self) -> bool {
+        if let InterAreaRescale::Mul(factor) = self.rescale {
+            if !factor.is_finite() || !(256.0_f32 * factor).is_finite() {
+                return false;
+            }
+        }
+        (0..3)
+            .all(|ch| self.apply(0.0_f32, ch).is_finite() && self.apply(256.0_f32, ch).is_finite())
+    }
+}
+
+/// Refuses a `src` -> `dst` `INTER_AREA` resize whose integer-area cell holds more than 2^24 / 255
+/// samples: its `f32` sum rounds there, and OpenCV's scalar loop adds groups of four
+/// (`CV_ENABLE_UNROLLED`) where [`resize_inter_area_f32_rgb_into_chw`] adds one at a time. The
+/// token count calls it too, so the size is refused before any image is decoded.
+pub(crate) fn check_inter_area_cell(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<()> {
+    let inv_scale_x = f64::from(dst_w) / f64::from(src_w);
+    let inv_scale_y = f64::from(dst_h) / f64::from(src_h);
+    if inv_scale_x > 1.0 || inv_scale_y > 1.0 {
+        return Ok(());
+    }
+    let (scale_x, scale_y) = (1.0 / inv_scale_x, 1.0 / inv_scale_y);
+    let (iscale_x, iscale_y) = (scale_x.round_ties_even(), scale_y.round_ties_even());
+    let is_area_fast =
+        (scale_x - iscale_x).abs() < f64::EPSILON && (scale_y - iscale_y).abs() < f64::EPSILON;
+    if is_area_fast && iscale_x * iscale_y > 65_793.0 {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA integer downscale cell {iscale_x}x{iscale_y} is too large to sum exactly"
+        )));
+    }
+    Ok(())
+}
+
+/// Resizes 8-bit RGB with OpenCV `cv2.INTER_AREA` on `float32` and writes rescaled/normalized
+/// `f32` values into three contiguous CHW planes (`plane_len` floats each, stride `dst_stride`).
+/// Under [`InterAreaRescale::Div255`] + `Some((mean, std))`, matches `mistral_common` bit-for-bit
+/// across identity, `resizeAreaFast`, general area downscale, and zoom.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal CHW resize-and-normalize kernel carrying source geometry, target geometry, and strided plane output"
+)]
+pub(crate) fn resize_inter_area_f32_rgb_into_chw(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pixel_norm: InterAreaPixelNorm,
+    dst_planes: &mut [f32],
+    plane_len: usize,
+    dst_stride: usize,
+) -> Result<()> {
+    let (sw, sh) = (src_w as usize, src_h as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let expected = sw.saturating_mul(sh).saturating_mul(3);
+    if rgb.len() != expected {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA RGB source has {} bytes, expected {expected} for {src_w}x{src_h}",
+            rgb.len()
+        )));
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA RGB resize {src_w}x{src_h} -> {dst_w}x{dst_h} must be non-empty"
+        )));
+    }
+    if dst_stride < dw
+        || dh.checked_mul(dst_stride).is_none_or(|n| n > plane_len)
+        || plane_len
+            .checked_mul(3)
+            .is_none_or(|n| n > dst_planes.len())
+    {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA destination plane_len={plane_len} stride={dst_stride} cannot hold {dst_w}x{dst_h}"
+        )));
+    }
+
+    let (r_plane, rest) = dst_planes.split_at_mut(plane_len);
+    let (g_plane, rest) = rest.split_at_mut(plane_len);
+    let b_plane = &mut rest[..plane_len];
+    // Verify finiteness on non-default overrides; default `Div255` skips the pass.
+    let check_finite = !matches!(pixel_norm.rescale, InterAreaRescale::Div255)
+        || !pixel_norm.is_finite_over_area_range();
+    let check_written_finite = |r: &[f32], g: &[f32], b: &[f32]| -> Result<()> {
+        if !check_finite {
+            return Ok(());
+        }
+        for y in 0..dh {
+            let row = y * dst_stride..y * dst_stride + dw;
+            if r[row.clone()].iter().any(|v| !v.is_finite())
+                || g[row.clone()].iter().any(|v| !v.is_finite())
+                || b[row].iter().any(|v| !v.is_finite())
+            {
+                return Err(TransformError::ShapeError(
+                    "INTER_AREA rescaling/normalization produced non-finite f32 pixel value"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    if sw == dw && sh == dh {
+        for y in 0..dh {
+            let src_row = &rgb[y * sw * 3..(y + 1) * sw * 3];
+            let dst_off = y * dst_stride;
+            for x in 0..dw {
+                let s = x * 3;
+                r_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s]), 0);
+                g_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 1]), 1);
+                b_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 2]), 2);
+            }
+        }
+        return check_written_finite(r_plane, g_plane, b_plane);
+    }
+
+    let inv_scale_x = dw as f64 / sw as f64;
+    let inv_scale_y = dh as f64 / sh as f64;
+    let scale_x = 1.0 / inv_scale_x;
+    let scale_y = 1.0 / inv_scale_y;
+
+    // OpenCV `resizeAreaFast`: exact integer downscale sums the `iscale_x * iscale_y`
+    // block in row-major order and multiplies once by `1.0 / (iscale_x * iscale_y)`.
+    if inv_scale_x <= 1.0 && inv_scale_y <= 1.0 {
+        let iscale_x = scale_x.round_ties_even() as usize;
+        let iscale_y = scale_y.round_ties_even() as usize;
+        let is_area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
+            && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
+        if is_area_fast {
+            check_inter_area_cell(src_w, src_h, dst_w, dst_h)?;
+            let area_scale = (1.0_f64 / (iscale_x * iscale_y) as f64) as f32;
+            for dy in 0..dh {
+                let dst_off = dy * dst_stride;
+                let sy0 = dy * iscale_y;
+                for dx in 0..dw {
+                    let sx0 = dx * iscale_x;
+                    let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+                    for ky in 0..iscale_y {
+                        let row_base = (sy0 + ky) * sw * 3;
+                        for kx in 0..iscale_x {
+                            let s = row_base + (sx0 + kx) * 3;
+                            sr += f32::from(rgb[s]);
+                            sg += f32::from(rgb[s + 1]);
+                            sb += f32::from(rgb[s + 2]);
+                        }
+                    }
+                    r_plane[dst_off + dx] = pixel_norm.apply(sr * area_scale, 0);
+                    g_plane[dst_off + dx] = pixel_norm.apply(sg * area_scale, 1);
+                    b_plane[dst_off + dx] = pixel_norm.apply(sb * area_scale, 2);
+                }
+            }
+            return check_written_finite(r_plane, g_plane, b_plane);
+        }
+    }
+
+    let (x_axis, y_axis) = if inv_scale_x <= 1.0 && inv_scale_y <= 1.0 {
+        (
+            AreaAxisTaps::downscale(sw, dw, scale_x),
+            AreaAxisTaps::downscale(sh, dh, scale_y),
+        )
+    } else {
+        (
+            AreaAxisTaps::zoom(sw, dw, inv_scale_x),
+            AreaAxisTaps::zoom(sh, dh, inv_scale_y),
+        )
+    };
+
+    // Stream horizontal rows on demand: `y_axis` references non-decreasing
+    // source rows, so only the active window of a few rows stays resident.
+    let mut row_cache: std::collections::VecDeque<(usize, Vec<f32>)> =
+        std::collections::VecDeque::new();
+    let mut free_rows: Vec<Vec<f32>> = Vec::new();
+    let row_len = dw * 3;
+
+    for dy in 0..dh {
+        let y_taps = y_axis.taps_for(dy);
+        let min_sy = y_taps[0].0;
+        while row_cache
+            .front()
+            .is_some_and(|(cached_sy, _)| *cached_sy < min_sy)
+        {
+            if let Some((_, recycled)) = row_cache.pop_front() {
+                free_rows.push(recycled);
+            }
+        }
+        for &(sy, _) in y_taps {
+            // `row_cache` stays sorted by source row, so lookups are binary searches.
+            if let Err(at) = row_cache.binary_search_by_key(&sy, |(cached_sy, _)| *cached_sy) {
+                let mut h_row = free_rows.pop().unwrap_or_else(|| vec![0.0_f32; row_len]);
+                let src_row = &rgb[sy * sw * 3..(sy + 1) * sw * 3];
+                for dx in 0..dw {
+                    let (mut ar, mut ag, mut ab) = (0.0_f32, 0.0_f32, 0.0_f32);
+                    for &(sx, alpha) in x_axis.taps_for(dx) {
+                        let s = sx * 3;
+                        ar += f32::from(src_row[s]) * alpha;
+                        ag += f32::from(src_row[s + 1]) * alpha;
+                        ab += f32::from(src_row[s + 2]) * alpha;
+                    }
+                    let d = dx * 3;
+                    h_row[d] = ar;
+                    h_row[d + 1] = ag;
+                    h_row[d + 2] = ab;
+                }
+                row_cache.insert(at, (sy, h_row));
+            }
+        }
+
+        let mut active_rows: Vec<(&[f32], f32)> = Vec::with_capacity(y_taps.len());
+        for &(sy, beta) in y_taps {
+            let (_, h_row) = row_cache
+                .binary_search_by_key(&sy, |(cached_sy, _)| *cached_sy)
+                .ok()
+                .and_then(|at| row_cache.get(at))
+                .ok_or_else(|| {
+                    TransformError::ShapeError(format!("missing cached source row {sy}"))
+                })?;
+            active_rows.push((h_row.as_slice(), beta));
+        }
+
+        let dst_off = dy * dst_stride;
+        for dx in 0..dw {
+            let d = dx * 3;
+            let (mut vr, mut vg, mut vb) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for &(h_row, beta) in &active_rows {
+                vr += h_row[d] * beta;
+                vg += h_row[d + 1] * beta;
+                vb += h_row[d + 2] * beta;
+            }
+            r_plane[dst_off + dx] = pixel_norm.apply(vr, 0);
+            g_plane[dst_off + dx] = pixel_norm.apply(vg, 1);
+            b_plane[dst_off + dx] = pixel_norm.apply(vb, 2);
+        }
+    }
+
+    check_written_finite(r_plane, g_plane, b_plane)
 }
 
 /// What the tests of the torch-style passes see of them: which body ran, a
@@ -11369,6 +11708,201 @@ mod tests {
     }
 
     #[test]
+    fn pooled_banded_passes_overwrite_poisoned_bands_across_all_roads() {
+        use crate::{
+            buffer_pool::{self, BufferPool},
+            vision::execution,
+        };
+
+        static BAND_POOL: BufferPool = BufferPool::new();
+        let shapes: [(usize, usize, usize, usize, usize, usize); 26] = [
+            // 1-row bands, tight budgets, oversized bands, upscales, downscales, >7x long kernel, C = 1, 3, 4.
+            (1, 31, 29, 17, 13, 17),
+            (1, 31, 29, 17, 13, 0),
+            (1, 13, 11, 29, 25, usize::MAX),
+            (1, 64, 48, 32, 24, 32),
+            (1, 37, 41, 23, 19, 3 * 23),
+            (1, 19, 23, 37, 41, PIL_BAND_BYTES),
+            (1, 53, 39, 53, 21, PIL_BAND_BYTES),
+            (1, 53, 39, 21, 39, PIL_BAND_BYTES),
+            (3, 31, 29, 17, 13, 17 * 3),
+            (3, 31, 29, 17, 13, 0),
+            (3, 13, 11, 29, 25, usize::MAX),
+            (3, 64, 48, 32, 24, 32 * 3),
+            (3, 80, 60, 48, 36, 3 * 48 * 3),
+            (3, 19, 23, 37, 41, PIL_BAND_BYTES),
+            (3, 256, 256, 252, 252, PIL_BAND_BYTES),
+            (3, 53, 39, 53, 21, PIL_BAND_BYTES),
+            (3, 53, 39, 21, 39, PIL_BAND_BYTES),
+            (3, 600, 171, 512, 100, usize::MAX),
+            (3, 200, 37, 24, 19, PIL_BAND_BYTES),
+            (4, 31, 29, 17, 13, 17 * 4),
+            (4, 31, 29, 17, 13, 0),
+            (4, 13, 11, 29, 25, usize::MAX),
+            (4, 64, 48, 32, 24, 32 * 4),
+            (4, 19, 23, 37, 41, PIL_BAND_BYTES),
+            (4, 53, 39, 53, 21, PIL_BAND_BYTES),
+            (4, 53, 39, 21, 39, PIL_BAND_BYTES),
+        ];
+        let roads = [
+            (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+            (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+            (PilResizeFilter::Lanczos, KernelQuantization::TorchUint8),
+        ];
+
+        fn run_shape<const C: usize>(
+            pool: &'static BufferPool,
+            (in_w, in_h, out_w, out_h, band_bytes, idx): (usize, usize, usize, usize, usize, usize),
+            (filter, quant): (PilResizeFilter, KernelQuantization),
+        ) {
+            let label = format!(
+                "case #{idx} {filter:?}/{quant:?} C={C} {in_w}x{in_h}->{out_w}x{out_h} band_bytes={band_bytes}"
+            );
+            let src: Vec<u8> = (0..in_w * in_h * C)
+                .map(|i| ((i.wrapping_mul(37) + idx * 13 + 7) % 251) as u8)
+                .collect();
+            let prev: Vec<u8> = (0..in_w * in_h * C)
+                .map(|i| ((i.wrapping_mul(53) + idx * 29 + 19) % 251) as u8)
+                .collect();
+            let expected =
+                per_sample_reference_channels::<C>(&src, in_w, in_h, out_w, out_h, filter, quant);
+            let expected_prev =
+                per_sample_reference_channels::<C>(&prev, in_w, in_h, out_w, out_h, filter, quant);
+
+            buffer_pool::with_pool(pool, || {
+                execution::on_caller(|| {
+                    let _ = pool.trim_if_quiet();
+                    let _ = pool.trim_if_quiet();
+                    if in_w == out_w || in_h == out_h {
+                        let mut out = vec![0xA5u8; out_w * out_h * C];
+                        resize_pil_bytes_into::<C>(
+                            &src,
+                            (in_w as u32, in_h as u32),
+                            (out_w as u32, out_h as u32),
+                            (filter, quant),
+                            Buffers::Pooled,
+                            &mut out,
+                        );
+                        assert_same_bytes(&out, &expected, &format!("kept axis {label}"));
+                        assert_eq!(pool.held(), 0, "{label}: kept-axis must not take a band");
+                        return;
+                    }
+
+                    let width = FixedKernel::new(in_w, out_w, filter, quant);
+                    let height = FixedKernel::new(in_h, out_h, filter, quant);
+                    let row_len = out_w * C;
+                    let window = height.bounds.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                    let band_rows = window
+                        .max(band_bytes / row_len)
+                        .saturating_add(PIL_WIDTH_ROWS - 1)
+                        .min(in_h);
+                    let expected_cap = buffer_pool::allocation_capacity(
+                        (band_rows * row_len).max(buffer_pool::SMALLEST),
+                    );
+
+                    // Stage sentinel-poisoned buffer in `aside` so trim_if_quiet() == 0 after a
+                    // call proves that the passes actually popped and returned it.
+                    let poisoned = vec![0xA5u8; expected_cap];
+                    let ptr = poisoned.as_ptr();
+                    pool.recycle(poisoned);
+                    assert_eq!(pool.held(), expected_cap, "{label}: seeded held");
+                    assert_eq!(pool.trim_if_quiet(), 0, "{label}: stage poisoned in aside");
+
+                    let mut out_a = vec![0x5Au8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &prev,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Pooled, None),
+                        &mut out_a,
+                    );
+                    assert_same_bytes(&out_a, &expected_prev, &format!("out_a {label}"));
+                    assert_eq!(pool.held(), expected_cap, "{label}: out_a band must return");
+                    assert_eq!(
+                        pool.trim_if_quiet(),
+                        0,
+                        "{label}: out_a must have taken the poisoned buffer from aside"
+                    );
+
+                    let mut out_b = vec![0xA5u8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &src,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Pooled, None),
+                        &mut out_b,
+                    );
+                    assert_same_bytes(&out_b, &expected, &format!("out_b {label}"));
+                    assert_eq!(pool.held(), expected_cap, "{label}: out_b band must return");
+                    assert_eq!(
+                        pool.trim_if_quiet(),
+                        0,
+                        "{label}: out_b must have taken the buffer from aside"
+                    );
+                    let reused = pool.try_take_kept_at_least(band_rows * row_len).unwrap();
+                    assert_eq!(
+                        reused.as_ptr(),
+                        ptr,
+                        "{label}: band must reuse poisoned buffer without growing"
+                    );
+                    assert_eq!(
+                        reused.len(),
+                        expected_cap,
+                        "{label}: warm band must keep its seeded high-water length without clearing"
+                    );
+                    drop(reused);
+                    let _ = pool.trim_if_quiet();
+                    let _ = pool.trim_if_quiet();
+                    assert_eq!(pool.held(), 0, "{label}: drained pool");
+
+                    // Third pass over real prior-picture band bytes without debug sentinel refill.
+                    let mut prior_band = Vec::new();
+                    let mut out_prev_band = vec![0x5Au8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &prev,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Fresh, Some(&mut prior_band)),
+                        &mut out_prev_band,
+                    );
+                    let mut out_c = vec![0xA5u8; out_w * out_h * C];
+                    pil_resample_both_into::<C>(
+                        &src,
+                        ((in_w, in_h), (out_w, out_h)),
+                        (&width, &WidthPass::new::<C>(&width), &height),
+                        (band_bytes, Buffers::Fresh, Some(&mut prior_band)),
+                        &mut out_c,
+                    );
+                    assert_same_bytes(&out_c, &expected, &format!("out_c prior-picture {label}"));
+                });
+            });
+        }
+
+        for road in roads {
+            for (idx, &(c, in_w, in_h, out_w, out_h, band_bytes)) in shapes.iter().enumerate() {
+                match c {
+                    1 => run_shape::<1>(
+                        &BAND_POOL,
+                        (in_w, in_h, out_w, out_h, band_bytes, idx),
+                        road,
+                    ),
+                    3 => run_shape::<3>(
+                        &BAND_POOL,
+                        (in_w, in_h, out_w, out_h, band_bytes, idx),
+                        road,
+                    ),
+                    4 => run_shape::<4>(
+                        &BAND_POOL,
+                        (in_w, in_h, out_w, out_h, band_bytes, idx),
+                        road,
+                    ),
+                    _ => panic!("unexpected channel count {c}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pil_kernel_sums_fit_32_bits() {
         let sizes = [1usize, 2, 3, 5, 7, 16, 100, 1000, 4096];
         for (filter, quantization) in BOUND_SWEEP_KERNELS {
@@ -12157,7 +12691,142 @@ mod tests {
             let transposed = transpose_rgb(&RgbImage::new(width, height));
             assert_eq!(transposed.dimensions(), (height, width), "{width}x{height}");
             assert!(transposed.as_raw().is_empty(), "{width}x{height}");
+            assert_eq!(transposed.into_raw().capacity(), 0, "{width}x{height}");
+            let grey = transpose_luma(&image::GrayImage::new(width, height));
+            assert_eq!(grey.dimensions(), (height, width), "luma {width}x{height}");
+            assert!(grey.as_raw().is_empty(), "luma {width}x{height}");
+            assert_eq!(grey.into_raw().capacity(), 0, "luma {width}x{height}");
         }
+    }
+
+    #[test]
+    fn transpose_pixels_refuses_overflowing_dimensions_without_touching_pool() {
+        static OVERFLOW_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&OVERFLOW_POOL, || {
+            let _ = OVERFLOW_POOL.trim_if_quiet() + OVERFLOW_POOL.trim_if_quiet();
+            buffer_pool::recycle(vec![0xA5_u8; buffer_pool::SMALLEST]);
+            let held_before = OVERFLOW_POOL.held();
+            assert_eq!(held_before, buffer_pool::SMALLEST);
+
+            for (w, h) in [(usize::MAX, 2), (usize::MAX / 3 + 1, 1)] {
+                assert!(
+                    transpose_pixels::<3>(&[], w, h).is_none(),
+                    "rgb {w}x{h} must return None on size overflow"
+                );
+                assert_eq!(OVERFLOW_POOL.held(), held_before, "rgb {w}x{h} pool held");
+            }
+            for (w, h) in [
+                (usize::MAX, 2),
+                (1_usize << (usize::BITS / 2), 1_usize << (usize::BITS / 2)),
+            ] {
+                assert!(
+                    transpose_pixels::<1>(&[], w, h).is_none(),
+                    "luma {w}x{h} must return None on size overflow"
+                );
+                assert_eq!(OVERFLOW_POOL.held(), held_before, "luma {w}x{h} pool held");
+            }
+            let _ = OVERFLOW_POOL.trim_if_quiet() + OVERFLOW_POOL.trim_if_quiet();
+            assert_eq!(OVERFLOW_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn transpose_rgb_and_luma_overwrite_dirty_pool_across_block_boundaries() {
+        static TRANSPOSE_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let ref_rgb = |img: &RgbImage| -> Vec<u8> {
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let src = img.as_raw();
+            let mut out = vec![0_u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * 3;
+                    let d = (x * h + y) * 3;
+                    out[d..d + 3].copy_from_slice(&src[s..s + 3]);
+                }
+            }
+            out
+        };
+        let ref_luma = |img: &image::GrayImage| -> Vec<u8> {
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let src = img.as_raw();
+            let mut out = vec![0_u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    out[x * h + y] = src[y * w + x];
+                }
+            }
+            out
+        };
+        let avoid_poison = |byte: u8| if byte == 0xA5 { 0xA6 } else { byte };
+
+        buffer_pool::with_pool(&TRANSPOSE_POOL, || {
+            let _ = TRANSPOSE_POOL.trim_if_quiet() + TRANSPOSE_POOL.trim_if_quiet();
+            for (w, h) in [
+                (1_u32, 1),
+                (1, 35),
+                (35, 1),
+                (31, 33),
+                (32, 32),
+                (33, 31),
+                (63, 65),
+                (64, 64),
+                (65, 63),
+                (336, 337),
+                (513, 515),
+            ] {
+                let mut rgb_bytes = lcg_rgb_image(w, h, 29).to_rgb8().into_raw();
+                for byte in &mut rgb_bytes {
+                    *byte = avoid_poison(*byte);
+                }
+                let rgb = RgbImage::from_raw(w, h, rgb_bytes).expect("rgb");
+                let expected_rgb = ref_rgb(&rgb);
+                assert!(!expected_rgb.contains(&0xA5), "rgb {w}x{h} input sentinel");
+                let cls =
+                    buffer_pool::SMALLEST.max((w as usize * h as usize * 3).next_power_of_two());
+                let poison = vec![0xA5_u8; cls];
+                let poison_ptr = poison.as_ptr() as usize;
+                buffer_pool::recycle(poison);
+                let got_rgb = transpose_rgb(&rgb);
+                assert_eq!(got_rgb.dimensions(), (h, w), "rgb {w}x{h} dims");
+                assert_eq!(
+                    got_rgb.as_raw().as_ptr() as usize,
+                    poison_ptr,
+                    "rgb {w}x{h} must reuse pooled buffer"
+                );
+                assert_eq!(got_rgb.as_raw(), &expected_rgb, "rgb {w}x{h} bytes");
+                buffer_pool::recycle(got_rgb.into_raw());
+                let _ = TRANSPOSE_POOL.trim_if_quiet() + TRANSPOSE_POOL.trim_if_quiet();
+
+                let grey = image::GrayImage::from_raw(
+                    w,
+                    h,
+                    (0..w as usize * h as usize)
+                        .map(|i| avoid_poison(((i * 53 + 7) % 251) as u8))
+                        .collect(),
+                )
+                .expect("grey");
+                let expected_luma = ref_luma(&grey);
+                assert!(
+                    !expected_luma.contains(&0xA5),
+                    "luma {w}x{h} input sentinel"
+                );
+                let lcls = buffer_pool::SMALLEST.max((w as usize * h as usize).next_power_of_two());
+                let lpoison = vec![0xA5_u8; lcls];
+                let lpoison_ptr = lpoison.as_ptr() as usize;
+                buffer_pool::recycle(lpoison);
+                let got_luma = transpose_luma(&grey);
+                assert_eq!(got_luma.dimensions(), (h, w), "luma {w}x{h} dims");
+                assert_eq!(
+                    got_luma.as_raw().as_ptr() as usize,
+                    lpoison_ptr,
+                    "luma {w}x{h} must reuse pooled buffer"
+                );
+                assert_eq!(got_luma.as_raw(), &expected_luma, "luma {w}x{h} bytes");
+                buffer_pool::recycle(got_luma.into_raw());
+                let _ = TRANSPOSE_POOL.trim_if_quiet() + TRANSPOSE_POOL.trim_if_quiet();
+            }
+            assert_eq!(TRANSPOSE_POOL.held(), 0);
+        });
     }
 
     #[test]

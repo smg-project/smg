@@ -2096,6 +2096,7 @@ dependencies = [
  "prost-types",
  "rmp-serde",
  "rmpv",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.11.3",

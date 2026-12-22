@@ -336,12 +336,13 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
 #[should_panic(expected = "the report line holds at most LINE reports")]
 fn a_report_that_finds_the_line_over_its_bound_panics() {
     let link = Link::idle();
+    let mut retired = Marks::default();
     let mut state = link.shared.state();
     let over = (0..)
         .take(LINE + 1)
         .map(|lease| (Instant::now(), gone(lease), false));
     state.line.extend(over);
-    state.wait(gone(u64::MAX), false);
+    state.wait(gone(u64::MAX), false, &mut retired);
 }
 
 fn taken_behind(link: &Link, lease: u64, reports: &[gateway_frame::Frame]) -> bool {
@@ -402,6 +403,7 @@ fn a_cancelled_end_whose_answer_sent_no_byte_states_no_first_token() {
 }
 
 fn held(link: &Link, count: u64, id_bytes: usize) {
+    let mut retired = Marks::default();
     let mut state = link.shared.state();
     for lease in 1..=count {
         let mut id = vec![7; id_bytes];
@@ -409,7 +411,7 @@ fn held(link: &Link, count: u64, id_bytes: usize) {
         let request = Id::of(&id);
         let (lease, own, decode) =
             Held::of(&picked_of(lease, Side::Single, &[70]), &request).expect("a single's entry");
-        state.enter(lease, own, decode);
+        state.enter(lease, own, decode, &mut retired);
     }
 }
 
