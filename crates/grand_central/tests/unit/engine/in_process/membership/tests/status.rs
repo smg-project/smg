@@ -547,3 +547,195 @@ async fn readiness_observer_does_not_lock_tickets_or_scan_unrelated_pools_inline
     drop(placed_b);
     task.abort();
 }
+
+#[tokio::test]
+async fn status_not_ready_for_custom_worker_does_not_wake_sized_waiters_or_deadlock_upkeep() {
+    use std::{
+        panic::panic_any,
+        sync::{mpsc, Mutex},
+    };
+
+    use crate::{
+        engine::{
+            framework::admission::on_worker_load,
+            in_process::{request::Prompt, tickets::tests::at_the_file},
+        },
+        tracking::lease::ReleaseReason,
+    };
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [
+                    { "name": "sent.in_flight" },
+                    { "name": "sent.tokens" }
+                ],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": -1,
+                "size": 8,
+                "timeout_ms": 60_000,
+                "order": "first-fit",
+                "starvation_threshold_ms": 59_000
+            }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let reg = Arc::new(Registry::new());
+    for at in 0..2 {
+        reg.register(without_runtime_state(ready_worker(
+            &format!("http://notready-a-{at}:8000"),
+            MODEL,
+        )))
+        .expect("free url");
+    }
+    engine.set_registry(handed(&reg));
+    let follow = started(engine).expect("follows registry");
+    let list_a = PublishedList::new(reg.get_all().into());
+
+    let other_model = "model-b";
+    let w_b = ready_worker("http://notready-b-0:8000", other_model);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+
+    let ten = [1_u32; 10];
+    let eight = [1_u32; 8];
+    let five = [1_u32; 5];
+    let prompt_10 = Prompt {
+        tokens: Some(&ten),
+        ..Prompt::NONE
+    };
+    let prompt_8 = Prompt {
+        tokens: Some(&eight),
+        ..Prompt::NONE
+    };
+    let prompt_5 = Prompt {
+        tokens: Some(&five),
+        ..Prompt::NONE
+    };
+
+    // Unrelated first-fit queue on model-b with free room and a waiting oversized ticket;
+    // any global wake_all locks tickets.file and reads w_b.load() under that mutex.
+    let mut req_b = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b.priority = -100;
+    req_b.prompt = prompt_5;
+    let placed_b = engine.place(&req_b).expect("first half on model-b");
+    let placed_b2 = engine.place(&req_b).expect("saturates model-b");
+    let mut req_b_wait = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b_wait.priority = -100;
+    req_b_wait.prompt = prompt_8;
+    let ticket_b = match engine.place(&req_b_wait) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-b, got {other:?}"),
+    };
+    let ticket_drop = match engine.place(&req_b_wait) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected second Held on model-b, got {other:?}"),
+    };
+    drop(placed_b2);
+
+    // Saturate both runtime-less workers on model-a, hold an 8-token ticket, then free half of
+    // the second worker so it stays Ready while ticket_a still waits (WAITS set on model-a).
+    let mut req_a_full = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a_full.priority = -100;
+    req_a_full.prompt = prompt_10;
+    let placed_a0 = engine.place(&req_a_full).expect("saturates first worker");
+    let mut req_a_half = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a_half.priority = -100;
+    req_a_half.prompt = prompt_5;
+    let placed_a1 = engine.place(&req_a_half).expect("half-fills second worker");
+    let placed_a2 = engine.place(&req_a_half).expect("saturates second worker");
+    assert_ne!(placed_a0.worker.url(), placed_a1.worker.url());
+    assert_eq!(placed_a1.worker.url(), placed_a2.worker.url());
+    let mut req_a_wait = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a_wait.priority = -100;
+    req_a_wait.prompt = prompt_8;
+    let ticket_a = match engine.place(&req_a_wait) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-a, got {other:?}"),
+    };
+    drop(placed_a2);
+
+    let second_url = placed_a1.worker.url().to_owned();
+    let second_id = reg.get_id_by_url(&second_url).expect("second worker id");
+    assert!(reg
+        .transition_status(&second_id, WorkerStatus::NotReady)
+        .is_some());
+
+    let touched_file = Arc::new(AtomicUsize::new(0));
+    let touched_file_cb = Arc::clone(&touched_file);
+    let other_loads = Arc::new(AtomicUsize::new(0));
+    let other_loads_cb = Arc::clone(&other_loads);
+    let b_url = w_b.url().to_owned();
+    let pending_turn = Arc::new(Mutex::new(Some(Box::pin(engine.turn(ticket_drop)))));
+    let pending_turn_cb = Arc::clone(&pending_turn);
+    let rt_handle = tokio::runtime::Handle::current();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _enter = rt_handle.enter();
+        at_the_file(move || {
+            touched_file_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        let _load_hook = on_worker_load(move |w| {
+            if w.url() == b_url {
+                other_loads_cb.fetch_add(1, Ordering::SeqCst);
+                if let Some(turn) = pending_turn_cb.lock().expect("turn lock").take() {
+                    panic_any(turn);
+                }
+            }
+        });
+        let mut follow = follow;
+        drain(engine, &mut follow);
+        let _ = tx.send(follow);
+    });
+    let Ok(mut follow) = rx.recv_timeout(Duration::from_secs(2)) else {
+        std::mem::forget((placed_a0, placed_a1, placed_b, pending_turn));
+        panic!(
+            "NotReady StatusChanged on runtime-less worker must not wake sized waiters or deadlock upkeep"
+        );
+    };
+    handle.join().expect("upkeep thread must not unwind");
+    assert_eq!(
+        (
+            touched_file.load(Ordering::SeqCst),
+            other_loads.load(Ordering::SeqCst),
+        ),
+        (0, 0),
+        "NotReady status reconciliation must not lock tickets.file or scan unrelated sized pools"
+    );
+
+    // Free the second worker while NotReady (ticket stays Pending), then recover Ready and wake it.
+    let mut wait_a = pin!(engine.turn(ticket_a));
+    let mut cx = Context::from_waker(Waker::noop());
+    drop(placed_a1);
+    assert_eq!(wait_a.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(reg
+        .transition_status(&second_id, WorkerStatus::Ready)
+        .is_some());
+    drain(engine, &mut follow);
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "Ready status recovery on runtime-less worker must still wake sized waiters"
+    );
+
+    drop(pending_turn);
+    engine.give_up(ticket_b, ReleaseReason::ClientGone);
+    drop(placed_a0);
+    drop(placed_b);
+}

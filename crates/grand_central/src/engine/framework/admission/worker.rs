@@ -109,7 +109,18 @@ impl Held {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
+        self.restate_until(key, now, columns, (true, url_faulted), payloads)
+    }
+
+    pub(super) fn restate_until(
+        &mut self,
+        key: Key,
+        now: u64,
+        columns: &[SignalColumn],
+        flags: (bool, bool),
+        payloads: &mut DeferredPayloads,
+    ) -> Option<(u64, bool)> {
+        let reopened = self.restate(key, now, flags, payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;

@@ -3658,7 +3658,7 @@ impl Admitted {
             if !held.readiness_changed(payloads)? {
                 return Some(None);
             }
-            held.refresh_until(key, now_micros, &self.columns, (true, false), payloads)
+            held.restate_until(key, now_micros, &self.columns, (false, false), payloads)
                 .map(Some)
         })();
         match step {

@@ -1,5 +1,5 @@
-//! Panic isolation for `Worker::url`, `routing_state`, `status`, and `metadata` during
-//! admission report read and restate passes.
+//! Panic isolation for `Worker::url`, `routing_state`, and `metadata` during admission
+//! report read and restate passes.
 
 use std::{
     cell::RefCell,
@@ -328,14 +328,25 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
                 COUNT_ONLY,
                 [0],
             );
+            let ro_initial = queued_snapshot(&[(0, 10), (1, 10)], t0);
             let ro_limits = report_only.load_limits(0, MODEL).expect("report_only");
             report_only.staffed(
                 &ro_limits,
                 0,
                 (&ro_list, &*ids, None),
-                Some(&initial),
+                Some(&ro_initial),
                 &clock,
                 t0,
+            );
+            let ro_uses = |admitted: &Admitted| {
+                let mut out = Vec::new();
+                admitted.uses(|u| out.push((u.used, u.workers)));
+                out
+            };
+            assert_eq!(
+                ro_uses(&report_only),
+                [(20.0, 2)],
+                "bit={panic_bit} panicker={panicker}: report-only admission must count both workers including the runtime-less peer"
             );
 
             // Build publication snapshot before arming status() panic (`apply_pushed_load` reads status).
@@ -366,11 +377,23 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             let ro_other = report_only
                 .member_of(&ro_limits, 0, (ids[other], 0))
                 .expect("other member");
+            let panicker_counted = if panic_bit == PANIC_STATUS {
+                (0.0, 0)
+            } else {
+                (10.0, 1)
+            };
+            let with_other = [(panicker_counted.0 + 10.0, panicker_counted.1 + 1)];
+            let without_other = [panicker_counted];
             workers[other].set_status(WorkerStatus::NotReady);
             assert_eq!(
                 ro_other.load.over.load(SeqCst) & NOT_READY,
                 0,
                 "runtime-less peer must wait for report-only sweep to mark NotReady"
+            );
+            assert_eq!(
+                ro_uses(&report_only),
+                with_other,
+                "bit={panic_bit} panicker={panicker}: runtime-less peer must stay counted until report-only sweep"
             );
             let t2 = t1 + Duration::from_secs(1);
             assert_eq!(report_only.swept(&clock, t2).1, expected_faults);
@@ -379,11 +402,21 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
                 0,
                 "bit={panic_bit} panicker={panicker}: report-only sweep must mark other NotReady"
             );
+            assert_eq!(
+                ro_uses(&report_only),
+                without_other,
+                "bit={panic_bit} panicker={panicker}: report-only sweep must drop runtime-less peer's counted usage"
+            );
             workers[other].set_status(WorkerStatus::Ready);
             assert_ne!(
                 ro_other.load.over.load(SeqCst) & NOT_READY,
                 0,
                 "runtime-less peer must wait for report-only sweep to clear NotReady"
+            );
+            assert_eq!(
+                ro_uses(&report_only),
+                without_other,
+                "bit={panic_bit} panicker={panicker}: runtime-less peer must stay uncounted until recovery sweep"
             );
             let t3 = t2 + Duration::from_secs(1);
             assert_eq!(report_only.swept(&clock, t3).1, expected_faults);
@@ -391,6 +424,11 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
                 ro_other.load.over.load(SeqCst) & NOT_READY,
                 0,
                 "bit={panic_bit} panicker={panicker}: report-only sweep must clear other NotReady"
+            );
+            assert_eq!(
+                ro_uses(&report_only),
+                with_other,
+                "bit={panic_bit} panicker={panicker}: report-only sweep must restore runtime-less peer's counted usage"
             );
             assert_restating_even(&report_only, &ro_limits, 0, &ids);
 
@@ -424,7 +462,7 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             let mut counted = Vec::new();
             admitted.uses(|u| counted.push((u.used, u.workers)));
             let expected = if panic_bit == PANIC_STATUS {
-                // `ReadinessMemberObserver` immediately marked panicker NotReady before the panic.
+                // The NotReady panicker leaves usage; admission no longer reads `status()`, so nothing panics.
                 [(0.0, 0)]
             } else {
                 [(10.0, 1)]
@@ -2762,7 +2800,7 @@ fn readiness_observer_routing_panic_defers_payload_drop_until_readiness_lock_unl
     let peak = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let mask = Arc::new(AtomicU8::new(0));
-    let hook_admitted = Arc::clone(&admitted);
+    let hook_admitted = Arc::downgrade(&admitted);
     let hook_clock = Arc::clone(&clock);
     let hook_active = Arc::clone(&active);
     let hook_peak = Arc::clone(&peak);
@@ -2772,7 +2810,9 @@ fn readiness_observer_routing_panic_defers_payload_drop_until_readiness_lock_unl
         hook_peak.fetch_max(depth, SeqCst);
         hook_calls.fetch_add(1, SeqCst);
         if depth < 32 {
-            let _ = hook_admitted.swept(&hook_clock, t0 + Duration::from_secs(10));
+            if let Some(admitted) = hook_admitted.upgrade() {
+                let _ = admitted.swept(&hook_clock, t0 + Duration::from_secs(10));
+            }
         }
         hook_active.fetch_sub(1, SeqCst);
     });
@@ -2810,6 +2850,11 @@ fn readiness_observer_routing_panic_defers_payload_drop_until_readiness_lock_unl
     assert_eq!(calls.load(SeqCst), 4);
     assert_eq!(active.load(SeqCst), 0);
     mask.store(0, SeqCst);
+    assert_eq!(
+        Arc::strong_count(&admitted),
+        1,
+        "callback must not hold a strong cycle to Admitted"
+    );
 }
 
 #[test]
@@ -2931,4 +2976,51 @@ fn draining_worker_without_runtime_marks_not_ready_when_status_panics() {
     );
     assert!(limits.open());
     mask.store(0, SeqCst);
+}
+
+#[test]
+fn sized_pool_status_not_ready_does_not_wake_waiters_while_recovery_wakes_and_schedules_expiry() {
+    let w0 = without_runtime_state(ready_worker(&url_of(0), MODEL));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+    admitted.admit("sized", (i32::MIN, -1), vec![rule], sizing(COUNT_ONLY), [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("sized");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap0 = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits, 0, (&workers, &ids, None), Some(&snap0), &clock, t0);
+    assert!(limits.open());
+    limits.waits(true);
+
+    let member = admitted
+        .member_of(&limits, 0, (ids[0], 0))
+        .expect("w0 member");
+    w0.set_status(WorkerStatus::NotReady);
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(
+        admitted.restated_status(Some(&url_of(0)), clock.micros(t1)),
+        (false, 0),
+        "NotReady status reconciliation on a sized pool must preserve wake_sized=false"
+    );
+    assert_ne!(member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    w0.set_status(WorkerStatus::Ready);
+    let t2 = t0 + Duration::from_millis(200);
+    assert_eq!(
+        admitted.restated_status(Some(&url_of(0)), clock.micros(t2)),
+        (true, 0),
+        "Ready status reconciliation on a sized pool must still wake waiters when room opens"
+    );
+    limits.waits(false);
+    assert_eq!(member.load.over.load(SeqCst) & NOT_READY, 0);
+    assert!(limits.open());
+
+    let t3 = t0 + MAX_AGE + Duration::from_secs(1);
+    assert_eq!(admitted.refresh(&clock, t3), (false, 0));
+    assert!(
+        !limits.open(),
+        "status reconciliation must keep signal expiry scheduled"
+    );
 }
