@@ -1140,11 +1140,163 @@ async fn a_grpc_alias_outside_the_requested_pool_does_not_apply_k3_rules() {
             "model":ALIAS,"messages":[{"role":"user","content":"hi"}],"top_p":0.8
         }))
         .await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let response = router
             .route_chat(None, &tenant, Arc::new(chat), ALIAS)
             .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error::extract_error_code_from_response(&response), code);
         assert!(prompt_sent(&seen).is_none());
+        assert_early_refusal(&recorder.handle().render(), "scoped-grpc/kimi-k3", "chat");
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+fn assert_early_refusal(rendered: &str, model: &str, endpoint: &str) {
+    let labels = [
+        format!("model=\"{model}\""),
+        format!("endpoint=\"{endpoint}\""),
+    ];
+    for name in [
+        "smg_router_requests_total",
+        "smg_router_request_errors_total",
+    ] {
+        smg_worker::test_support::assert_metric(rendered, name, &[&labels[0], &labels[1]], "1");
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn responses_checks_the_pool_before_converting_an_orphan_tool_result() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::InferencePoolScope;
+    const SERVED: &str = "gpt-4o-scoped-response";
+    const FAST: &str = "scope-routing/fast";
+    ProviderProfile::register_model_aliases([(SERVED, "scope-routing/backup")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(SERVED).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let scope = InferencePoolScope::new(
+        InferencePoolKey::new("ml", "empty").expect("pool key"),
+        None,
+    );
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    for stream in [false, true] {
+        let body: ResponsesRequest = validated(json!({
+            "model": FAST, "stream": stream,
+            "input": [
+                {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"hi"}]},
+                {"type":"function_call_output", "call_id":"orphan", "output":"ok"}
+            ]
+        }))
+        .await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = router.route_responses(None, &tenant, body, FAST).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "inference_pool_unavailable"
+        );
+        assert!(prompt_sent(&seen).is_none());
+        assert_early_refusal(&recorder.handle().render(), SERVED, "responses");
+    }
+    assert_eq!(
+        orphan_tool_result(&router, &seen, FAST).await,
+        (StatusCode::BAD_REQUEST, false)
+    );
+}
+
+#[tokio::test]
+async fn a_live_deepseek_alias_projects_the_typed_toggle_below_explicit_overrides() {
+    const LIVE: &str = "toggle-projection/deepseek-v4-pro";
+    const FAST: &str = "toggle-projection/fast";
+    ProviderProfile::register_model_aliases([(LIVE, "toggle-projection/MiniMax-M3")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for (kwargs, expected) in [
+        (json!(null), false),
+        (json!({"thinking":null}), false),
+        (json!({"thinking":true}), true),
+        (json!({"enable_thinking":true}), true),
+        (json!({"thinking":false}), false),
+    ] {
+        let body: ChatCompletionRequest = validated(json!({
+            "model": FAST, "messages":[{"role":"user","content":"hi"}],
+            "thinking":{"type":"disabled"},"reasoning_effort":"high", "chat_template_kwargs":kwargs,
+        }))
+        .await;
+        let (chat, _, profile) = router
+            .chat_request_for_pipeline(&tenant, Arc::new(body), FAST)
+            .expect("valid DeepSeek chat");
+        assert_eq!(profile, ProviderProfile::DeepSeek);
+        let args = chat
+            .chat_template_kwargs
+            .as_ref()
+            .expect("projected thinking switch");
+        assert_eq!(args["thinking"], expected);
+    }
+}
+
+#[tokio::test]
+async fn a_live_glm53_over_an_unversioned_glm_alias_maps_chat_and_responses() {
+    const LIVE: &str = "effort-routing-vendor/glm-5.3";
+    const ALIAS: &str = "effort-routing-vendor/glm-prod";
+    const BACKUP: &str = "effort-routing-vendor/MiniMax-M3";
+    ProviderProfile::register_model_aliases([(ALIAS, BACKUP), (LIVE, BACKUP)]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    assert_eq!(
+        minimal_effort_prompts(&router, &seen, ALIAS).await,
+        [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
+    );
+}
+
+#[tokio::test]
+async fn streamed_kimi_and_minimax_card_aliases_report_usage_unless_opted_out() {
+    const K31: &str = "usage-alias/kimi-k3.1-pro";
+    const MINI: &str = "usage-alias/MiniMax-M3";
+    const BACKUP: &str = "usage-alias/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([(K31, BACKUP), (MINI, BACKUP)]);
+    for live in [K31, MINI] {
+        let alias = "usage-alias/fast";
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let seen = Seen::default();
+        serve(&ctx, &seen, ModelCard::new(live).with_alias(alias)).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        for (options, expected) in [
+            (json!(null), true),
+            (json!({}), true),
+            (json!({"include_usage":false}), false),
+            (json!({"include_usage":true}), true),
+        ] {
+            let response = chat_under_alias(
+                &router,
+                alias,
+                json!({"stream":true,"stream_options":options}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("chat stream");
+            let stream = String::from_utf8_lossy(&bytes);
+            let usage = stream
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|chunk| chunk["usage"].is_object());
+            assert_eq!(usage, expected, "{live}: {stream}");
+            assert!(prompt_sent(&seen).is_some());
+        }
     }
 }

@@ -27,13 +27,7 @@ const TOP_P: f32 = 0.95;
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
-    // KVV tests/prompt_tokens reads usage from streams sent without stream_options.
-    if req.stream {
-        req.stream_options
-            .get_or_insert_default()
-            .include_usage
-            .get_or_insert(true);
-    }
+    super::default_stream_usage(req);
     if is_k3(&req.model) {
         apply_k3_defaults(req);
     }

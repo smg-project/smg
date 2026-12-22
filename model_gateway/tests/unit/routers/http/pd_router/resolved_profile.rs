@@ -149,10 +149,28 @@ async fn an_out_of_pool_alias_cannot_replace_a_scope_refusal_with_a_k3_error() {
         (&single, "inference_pool_unavailable"),
         (&pair, "inference_pool_unsupported_mode"),
     ];
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     for (router, code) in routes {
         let response = send(router, &tenant, CARD, json!({"top_p":0.8})).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(extract_error_code_from_response(&response), code);
+    }
+    let rendered = recorder.handle().render();
+    for name in [
+        "smg_router_requests_total",
+        "smg_router_request_errors_total",
+    ] {
+        smg_worker::test_support::assert_metric(
+            &rendered,
+            name,
+            &[
+                r#"model="scope-before-effort/kimi-k3""#,
+                r#"endpoint="chat""#,
+                r#"backend_type="regular""#,
+            ],
+            "1",
+        );
     }
     assert!(recorded
         .iter()

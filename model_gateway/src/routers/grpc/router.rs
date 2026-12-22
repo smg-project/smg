@@ -260,7 +260,12 @@ impl GrpcRouter {
 
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         if let Some(served) = canonical.as_deref() {
-            self.check_inference_pool_scope(tenant_meta, served)?;
+            self.check_generation_scope(
+                tenant_meta,
+                served,
+                metrics_labels::ENDPOINT_CHAT,
+                body.stream,
+            )?;
         }
         let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
         if let Err(err) =
@@ -379,6 +384,14 @@ impl GrpcRouter {
 
         if !self.worker_registry.contains_canonical_model(model_id) {
             return error::model_not_found(model_id);
+        }
+        if let Err(response) = self.check_generation_scope(
+            tenant_meta,
+            model_id,
+            metrics_labels::ENDPOINT_RESPONSES,
+            body.stream.unwrap_or(false),
+        ) {
+            return response;
         }
         if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
             return error_response;
@@ -550,6 +563,21 @@ impl GrpcRouter {
         // set, travel beside the request in `MessagesTools`.
         let tools = MessagesTools::take_from(canonical_body);
         (body, model_id_cloned, tools)
+    }
+
+    /// An early pool refusal never enters the pipeline that normally records these counters.
+    fn check_generation_scope(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        model: &str,
+        endpoint: &'static str,
+        streaming: bool,
+    ) -> Result<(), Response> {
+        self.check_inference_pool_scope(tenant_meta, model)
+            .inspect_err(|refusal| {
+                self.pipeline.record_request(endpoint, model, streaming);
+                self.pipeline.record_error(Some(endpoint), model, refusal);
+            })
     }
 
     /// Check scope before applying an alias contract or skipping `WorkerSelectionStage`

@@ -69,7 +69,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   thinking and maps efforts. Flash also applies `do_sample` and zero `top_p` overrides and checks
   effective sampling. Kimi K3 fills defaults and checks sampling, `n`, thinking and strict tools
   against the original inputs, including the temperature bounds before rounding tolerance.
-  GLM-5.3 and K3 discard DeepSeek's synthesized thinking switch but keep client overrides.
+  A live GLM-5.3 target selects the effort levels even under an unversioned GLM alias, for
+  Chat and for gRPC Responses. DeepSeek uses the same thinking toggle precedence on a card
+  alias as on the model itself. GLM-5.3 and K3 discard DeepSeek's synthesized thinking switch
+  but keep client overrides. Kimi and MiniMax streams include usage unless the client opts out.
   The fourth formats a validation error as `ValidatedJson` does.
 - `ChatCompletionRequest.profile_rewrites` keeps values changed at ingress so a worker card
   resolving to a different contract does not validate the rewritten values as client input.

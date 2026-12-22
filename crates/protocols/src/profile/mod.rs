@@ -391,11 +391,11 @@ impl ProviderProfile {
         effort
     }
 
-    /// Recheck `tool_choice` before Chat dispatch. GLM-5.3 fills sampling defaults, checks
-    /// thinking and maps efforts; Flash also applies `do_sample` and zero `top_p` overrides
-    /// and checks the effective sampling values. Kimi K3 fills defaults and checks sampling,
-    /// `n`, thinking and strict tools on the original inputs. K3.1 also accepts `medium`.
-    /// Neither series inherits a synthesized DeepSeek thinking override or recovers stripped tools.
+    /// Recheck `tool_choice`. DeepSeek projects the thinking switch and maps efforts. Kimi and
+    /// MiniMax default to reporting usage on streams. K3 checks sampling, `n`, thinking and
+    /// strict tools on the original inputs; K3.1 also accepts `medium`. GLM-5.3 fills sampling
+    /// defaults, checks thinking and maps efforts; Flash also applies `do_sample` and zero
+    /// `top_p` overrides and checks effective sampling. Stripped tools cannot be recovered.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -405,7 +405,17 @@ impl ProviderProfile {
         if let Some(tool_choice) = &req.tool_choice {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
+        if matches!(self, Self::Kimi | Self::Minimax) {
+            default_stream_usage(req);
+        }
         match self {
+            Self::DeepSeek if canonical.is_some() => {
+                if let Some(original) = req.profile_rewrites.take() {
+                    original.restore_thinking(req);
+                }
+                deepseek::normalize_thinking(req);
+                deepseek::validate_chat(req)
+            }
             Self::Zai => {
                 let flash = self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
                 if flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name) {
@@ -450,9 +460,14 @@ impl ProviderProfile {
     ) -> bool {
         // Only the route knows which checkpoint is live. A K2 alias gets K3 rules here,
         // and a K3.1 alias cannot give a K3 renderer a fourth effort level.
-        if self == Self::Kimi {
-            if let Some(served) = canonical.filter(|name| kimi::is_k3_name(name)) {
+        if let Some(served) = canonical {
+            if (self == Self::Kimi && kimi::is_k3_name(served))
+                || (self == Self::Zai && zai::is_glm53_name(served))
+            {
                 return matches(served);
+            }
+            if self == Self::Zai && served_model_under(served, zai::is_glm53_name) {
+                return served_model_under(served, matches);
             }
         }
         if Self::from_model_segments(requested) == self {
@@ -1045,6 +1060,16 @@ fn drop_foreign_chat_extensions(
     }
 }
 
+/// Kimi and MiniMax include usage by default on streams, unless the client opts out.
+fn default_stream_usage(req: &mut ChatCompletionRequest) {
+    if req.stream {
+        req.stream_options
+            .get_or_insert_default()
+            .include_usage
+            .get_or_insert(true);
+    }
+}
+
 #[inline(never)]
 fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
     let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
@@ -1060,7 +1085,7 @@ fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
 #[inline(never)]
 fn normalize_minimax_chat(req: &mut ChatCompletionRequest) {
     minimax::normalize_chat(req);
-    minimax::apply_defaults(req);
+    default_stream_usage(req);
     strip_foreign_chat_extensions(req, ProviderProfile::Minimax);
 }
 

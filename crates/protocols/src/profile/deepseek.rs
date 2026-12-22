@@ -110,6 +110,11 @@ fn vendor_alias(effort: &str) -> Option<&'static str> {
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    normalize_thinking(req);
+    drop_forced_choice_without_tools(req);
+}
+
+pub(super) fn normalize_thinking(req: &mut ChatCompletionRequest) {
     // The vendor's API reads `adaptive` as `enabled` (measured 2026-12-16 on
     // both versions: each effort renders `enabled`'s prompt, and `none` keeps
     // thinking on), so the request reads as `enabled` from here on.
@@ -120,7 +125,6 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
         }
     }
     super::map_chat_efforts(req, vendor_alias);
-    drop_forced_choice_without_tools(req);
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.

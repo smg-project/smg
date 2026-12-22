@@ -3706,11 +3706,14 @@ impl RouterTrait for Router {
             (model.canonical.as_deref(), scope_of_meta(Some(tenant_meta)))
         {
             if !self.has_selection_candidates(served, Some(scope)) {
-                return self.report_refusal(
+                let refusal = self.report_refusal(
                     "Router::route_typed_request",
                     served,
                     placement_response(served, Some(scope), PlacementFailure::NoCandidates),
                 );
+                self.begin_route("/v1/chat/completions", served, body.stream)
+                    .answered_typed(&refusal, Instant::now());
+                return refusal;
             }
         }
         let mut body = Arc::unwrap_or_clone(body);
