@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -34,7 +34,7 @@ pub(crate) use crate::load_report::Sample;
 use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
-    kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
+    kv_state::{LiveState, RankCut, Snapshot, SnapshotChunks, SnapshotCopy, StateCounts},
     kv_wire::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
         Counts as WireCounts, Normalizer, WireBatch,
@@ -901,6 +901,103 @@ const EVENT_ID_CHUNK: u64 = 1_024;
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
+struct SubWake {
+    notified: AtomicBool,
+    notify: Notify,
+}
+
+impl SubWake {
+    fn new() -> Self {
+        Self {
+            notified: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    #[inline]
+    fn wake(&self) {
+        if !self.notified.load(Ordering::SeqCst) && !self.notified.swap(true, Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
+    }
+
+    async fn wait_after<T>(&self, mut poll: impl FnMut() -> Option<T>) -> T {
+        loop {
+            if let Some(res) = poll() {
+                return res;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.notified.store(false, Ordering::SeqCst);
+            if let Some(res) = poll() {
+                return res;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct RankLive {
+    tx: Option<broadcast::Sender<Live>>,
+    wakers: Vec<(u64, Arc<SubWake>)>,
+}
+
+impl RankLive {
+    fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self {
+            tx: Some(tx),
+            wakers: Vec::new(),
+        }
+    }
+
+    fn wake_subscribers(&self) {
+        for (_, wake) in &self.wakers {
+            wake.wake();
+        }
+    }
+
+    fn subscribe(&self) -> Option<broadcast::Receiver<Live>> {
+        self.tx.as_ref().map(broadcast::Sender::subscribe)
+    }
+
+    fn register_waker(&mut self, id: u64, wake: Arc<SubWake>) {
+        self.wakers.push((id, wake));
+    }
+
+    fn remove_waker(&mut self, id: u64) {
+        self.wakers.retain(|(entry, _)| *entry != id);
+    }
+
+    fn close(&mut self) {
+        self.tx = None;
+        self.wake_subscribers();
+    }
+
+    fn send(&self, item: Live) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(item);
+            self.wake_subscribers();
+        }
+    }
+
+    fn send_batch(&self, batch: common::KvEventBatch) {
+        if let Some(tx) = &self.tx {
+            let receivers = tx.receiver_count();
+            if receivers > 0 {
+                let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+                self.wake_subscribers();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn waker_count(&self) -> usize {
+        self.wakers.len()
+    }
+}
+
 struct RankRecord {
     history: History,
     cursor: Option<u64>,
@@ -921,8 +1018,10 @@ struct RankRecord {
     /// start replay pages on to the engine's newest batch while the socket
     /// is not read), and are duplicates, not a restart.
     replayed_ahead: Option<ReplayedAhead>,
+    state: LiveState,
     counts: RelayCounts,
     wire: WireCounts,
+    live: RankLive,
 }
 
 /// The sequences a replay relayed past the last live batch of a rank, each with its payload's
@@ -981,13 +1080,13 @@ impl PayloadDigest {
 
 #[derive(Default)]
 struct GlobalState {
-    state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
     counts: RelayCounts,
     failed: Option<String>,
     subscribed: usize,
     snapshot_build: Weak<SnapshotBuild>,
+    next_sub_id: u64,
 }
 
 /// Lock order is strictly `global` before `ranks[0] -> ranks[1] -> ... -> ranks[N - 1]`.
@@ -1031,7 +1130,7 @@ impl RestartReason {
 }
 
 impl RankRecord {
-    fn new(history_batches: usize, history_bytes: usize) -> Self {
+    fn new(history_batches: usize, history_bytes: usize, live_capacity: usize) -> Self {
         Self {
             history: History::new(history_batches, history_bytes),
             cursor: None,
@@ -1039,8 +1138,10 @@ impl RankRecord {
             unknown_before: 0,
             cleared: false,
             replayed_ahead: None,
+            state: LiveState::new(),
             counts: RelayCounts::default(),
             wire: WireCounts::default(),
+            live: RankLive::new(live_capacity),
         }
     }
 
@@ -1115,11 +1216,12 @@ impl RankRecord {
 }
 
 impl RelayCore {
-    fn new(ranks: usize, history_batches: usize, history_bytes: usize) -> Self {
+    fn new(ranks: usize, history_batches: usize, history_bytes: usize, live_cap: usize) -> Self {
         let make = |_| {
             CachePadded(parking_lot::Mutex::new(RankRecord::new(
                 history_batches,
                 history_bytes,
+                live_cap,
             )))
         };
         Self {
@@ -1165,9 +1267,22 @@ impl RelayCore {
         record.unknown_before = 0;
         record.cleared = false;
         record.replayed_ahead = None;
-        global.state.clear_rank(dp_rank);
+        record.state.clear_rank(dp_rank);
         record.counts.publisher_restarts += 1;
+        record.live.send(Live::Restart { generation });
         generation
+    }
+
+    fn close_live(&self) {
+        for rank in &self.ranks {
+            rank.0.lock().live.close();
+        }
+    }
+
+    fn deregister_waker(&self, sub_id: u64) {
+        for rank in &self.ranks {
+            rank.0.lock().live.remove_waker(sub_id);
+        }
     }
 
     fn counts(&self) -> RelayCounts {
@@ -1190,18 +1305,45 @@ impl RelayCore {
         if !tracing::enabled!(tracing::Level::INFO) {
             return;
         }
-        let (live_blocks, live_entries) = {
-            let g = self.global();
-            (g.state.blocks(), g.state.entries())
-        };
+        let mut counts = self.global().counts.clone();
+        let mut wire = WireCounts::default();
+        let (mut live_blocks, mut live_entries) = (0u64, 0usize);
+        for rank in &self.ranks {
+            let r = rank.0.lock();
+            counts.add_rank(&r.counts);
+            wire.add(&r.wire);
+            live_blocks += r.state.blocks();
+            live_entries += r.state.entries();
+        }
         info!(
             endpoint = %label,
-            counts = ?self.counts(),
-            wire = ?self.wire_counts(),
+            ?counts,
+            ?wire,
             live_blocks,
             live_entries,
             "KV event relay summary"
         );
+    }
+
+    #[cfg(test)]
+    fn live_ranks(&self) -> usize {
+        self.ranks.iter().map(|r| r.0.lock().state.ranks()).sum()
+    }
+
+    #[cfg(test)]
+    fn copies_in_flight(&self) -> usize {
+        self.ranks
+            .iter()
+            .map(|r| r.0.lock().state.copies_in_flight())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn waker_counts(&self) -> Vec<usize> {
+        self.ranks
+            .iter()
+            .map(|r| r.0.lock().live.waker_count())
+            .collect()
     }
 }
 
@@ -1225,6 +1367,64 @@ impl DerefMut for AllRanks<'_> {
 }
 
 impl AllRanks<'_> {
+    fn rank_count(&self) -> usize {
+        self.ranks.len()
+    }
+
+    fn try_subscribe_live(&self) -> Option<Vec<broadcast::Receiver<Live>>> {
+        let mut rxs = Vec::with_capacity(self.ranks.len());
+        for record in &self.ranks {
+            rxs.push(record.live.subscribe()?);
+        }
+        Some(rxs)
+    }
+
+    fn register_waker(&mut self, wake: &Arc<SubWake>) -> u64 {
+        self.global.next_sub_id += 1;
+        let id = self.global.next_sub_id;
+        for record in &mut self.ranks {
+            record.live.register_waker(id, Arc::clone(wake));
+        }
+        id
+    }
+
+    fn begin_snapshots(&mut self) -> Vec<(usize, SnapshotCopy)> {
+        self.ranks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, r)| (r.state.entries() > 0).then(|| (i, r.state.begin_snapshot())))
+            .collect()
+    }
+
+    fn live_blocks(&self) -> u64 {
+        self.ranks.iter().map(|r| r.state.blocks()).sum()
+    }
+
+    fn live_entries(&self) -> usize {
+        self.ranks.iter().map(|r| r.state.entries()).sum()
+    }
+
+    fn state_counts(&self) -> StateCounts {
+        let mut total = StateCounts::default();
+        for record in &self.ranks {
+            let StateCounts {
+                stored,
+                removed,
+                removed_unknown,
+                capped,
+                cleared,
+                token_overflow,
+            } = *record.state.counts();
+            total.stored += stored;
+            total.removed += removed;
+            total.removed_unknown += removed_unknown;
+            total.capped += capped;
+            total.cleared += cleared;
+            total.token_overflow += token_overflow;
+        }
+        total
+    }
+
     fn total_counts(&self) -> RelayCounts {
         let mut total = self.global.counts.clone();
         for record in &self.ranks {
@@ -1330,7 +1530,6 @@ impl LiveBatch {
 pub struct KvEventRelay {
     config: Arc<RelayConfig>,
     shared: Arc<RelayCore>,
-    live: broadcast::Sender<Live>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
@@ -1346,6 +1545,7 @@ impl Drop for KvEventRelay {
         {
             task.abort();
         }
+        self.shared.close_live();
         let wire = self.shared.wire_counts();
         let shared = self.shared.lock_all();
         let counts = shared.total_counts();
@@ -1357,9 +1557,9 @@ impl Drop for KvEventRelay {
             window = shared.window(),
             holes = shared.holes(),
             bytes = shared.bytes(),
-            live_blocks = shared.state.blocks(),
-            live_entries = shared.state.entries(),
-            state = ?shared.state.counts(),
+            live_blocks = shared.live_blocks(),
+            live_entries = shared.live_entries(),
+            state = ?shared.state_counts(),
             "KV event relay closed"
         );
     }
@@ -1372,11 +1572,11 @@ impl KvEventRelay {
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
         );
-        let (live, _) = broadcast::channel(live_channel_capacity());
         let shared = Arc::new(RelayCore::new(
             config.sources.len(),
             config.history_batches,
             config.history_bytes,
+            live_channel_capacity(),
         ));
         let prime_requests = config
             .sources
@@ -1386,7 +1586,6 @@ impl KvEventRelay {
         Arc::new(Self {
             shared,
             config: Arc::new(config),
-            live,
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(OnceLock::new()),
@@ -1428,12 +1627,11 @@ impl KvEventRelay {
 
     #[cfg(test)]
     pub(crate) fn live_ranks(&self) -> usize {
-        self.shared.global().state.ranks()
+        self.shared.live_ranks()
     }
 
     #[cfg(test)]
     fn preload(&self, batches: impl IntoIterator<Item = common::KvEventBatch>) {
-        let mut global = self.shared.global();
         for batch in batches {
             let sequence = batch.sequence_number;
             let index = self
@@ -1451,7 +1649,7 @@ impl KvEventRelay {
             if clears_rank(&batch) {
                 record.cleared = true;
             }
-            global.state.apply(&batch);
+            record.state.apply(&batch);
             record.counts.relayed += 1;
         }
     }
@@ -1494,14 +1692,13 @@ impl KvEventRelay {
         for (index, prime_request) in self.prime_requests.iter().enumerate() {
             let config = Arc::clone(&self.config);
             let shared = Arc::clone(&self.shared);
-            let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
             )]
-            let handle = tokio::spawn(run(config, index, shared, live, prime_request, load_source));
+            let handle = tokio::spawn(run(config, index, shared, prime_request, load_source));
             tasks.push(handle);
         }
     }
@@ -1523,9 +1720,6 @@ impl KvEventRelay {
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
             }
-            // Subscribed under the lock that relays: no batch lands between the history read below
-            // and the live stream, and every later batch counts this receiver.
-            let rx = self.live.subscribe();
             let generation = shared.generation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
@@ -1564,7 +1758,7 @@ impl KvEventRelay {
                                 })
                                 .collect();
                             // Only the cut here: the copy runs in steps on the blocking pool.
-                            let copy = shared.state.begin_snapshot();
+                            let copies = shared.begin_snapshots();
                             shared.counts.snapshots_built += 1;
                             let (done, built) = watch::channel(None);
                             let build = Arc::new(SnapshotBuild {
@@ -1576,7 +1770,7 @@ impl KvEventRelay {
                             shared.snapshot_build = Arc::downgrade(&build);
                             let pending = PendingCopy {
                                 shared: Arc::clone(&self.shared),
-                                copy: Some(copy),
+                                copies,
                                 build: Arc::downgrade(&build),
                                 done,
                                 endpoint: label.to_string(),
@@ -1665,6 +1859,9 @@ impl KvEventRelay {
                     }
                 }
             };
+            // Subscribed under the lock that relays: no batch lands between the history read above
+            // and the live stream, and every later batch counts this receiver.
+            let rx = LiveReceivers::subscribe(&self.shared, &mut shared);
             (rx, generation, serve)
         };
         let (replay, sent, snapshot) = match serve {
@@ -1791,7 +1988,7 @@ type Built = Result<Arc<SnapshotChunks>, String>;
 
 struct PendingCopy {
     shared: Arc<RelayCore>,
-    copy: Option<SnapshotCopy>,
+    copies: Vec<(usize, SnapshotCopy)>,
     build: Weak<SnapshotBuild>,
     done: watch::Sender<Option<Built>>,
     endpoint: String,
@@ -1802,15 +1999,18 @@ struct PendingCopy {
 
 impl Drop for PendingCopy {
     fn drop(&mut self) {
-        if let Some(copy) = self.copy.take() {
-            // Dropped after the lock is released.
-            let retired = self.shared.global().state.abandon_snapshot(&copy);
-            drop(retired);
-        }
+        self.abandon_remaining();
     }
 }
 
 impl PendingCopy {
+    fn abandon_remaining(&mut self) {
+        for (index, copy) in self.copies.drain(..) {
+            // Dropped after the lock is released.
+            let retired = self.shared.rank(index).state.abandon_snapshot(&copy);
+            drop(retired);
+        }
+    }
     fn run(mut self) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build())) {
             Ok(Some(chunks)) => {
@@ -1847,15 +2047,11 @@ impl PendingCopy {
         }
         let started = Instant::now();
         let (mut steps, mut longest_hold) = (0u64, Duration::ZERO);
-        loop {
-            let copy = self.copy.as_mut()?;
-            let mut shared = self.shared.global();
+        let (mut done_ranks, mut total_blocks) = (Vec::new(), 0u64);
+        while let Some(&(rank_index, _)) = self.copies.first() {
             if self.build.strong_count() == 0 {
-                let retired = shared.state.abandon_snapshot(copy);
-                shared.counts.snapshots_abandoned += 1;
-                drop(shared);
-                drop(retired);
-                self.copy = None;
+                self.abandon_remaining();
+                self.shared.global().counts.snapshots_abandoned += 1;
                 info!(
                     endpoint = %self.endpoint,
                     steps,
@@ -1864,19 +2060,28 @@ impl PendingCopy {
                 );
                 return None;
             }
+            let mut record = self.shared.rank(rank_index);
             let hold = Instant::now();
-            let (complete, retired) = shared.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
+            let (complete, retired) = record
+                .state
+                .copy_snapshot(&mut self.copies[0].1, SNAPSHOT_COPY_STEP);
             longest_hold = longest_hold.max(hold.elapsed());
             // A waiting publisher task or subscribe call takes the lock
             // before the next step; what the step retired is dropped after.
-            MutexGuard::unlock_fair(shared);
+            MutexGuard::unlock_fair(record);
             drop(retired);
             steps += 1;
             if complete {
-                break;
+                let snap = self.copies.remove(0).1.finish();
+                total_blocks += snap.blocks;
+                done_ranks.extend(snap.ranks);
             }
         }
-        let snapshot = self.copy.take()?.finish();
+        done_ranks.sort_by_key(|(rank, _)| *rank);
+        let snapshot = Snapshot {
+            ranks: done_ranks,
+            blocks: total_blocks,
+        };
         let collected = started.elapsed();
         #[cfg(test)]
         if let Some(copied) = SNAPSHOT_COPIED_FOR_TEST.with(std::cell::RefCell::take) {
@@ -1946,10 +2151,86 @@ pub(crate) fn unix_seconds() -> f64 {
 
 type Item = Result<common::KvEventBatch, Status>;
 
+struct LiveReceivers {
+    rxs: Vec<broadcast::Receiver<Live>>,
+    wake: Option<Arc<SubWake>>,
+    next_rank: usize,
+    sub_id: u64,
+    shared: Arc<RelayCore>,
+}
+
+impl Drop for LiveReceivers {
+    fn drop(&mut self) {
+        self.rxs.clear();
+        if self.sub_id != 0 {
+            self.shared.deregister_waker(self.sub_id);
+        }
+    }
+}
+
+impl LiveReceivers {
+    fn subscribe(shared: &Arc<RelayCore>, all: &mut AllRanks<'_>) -> Self {
+        let rxs = all.try_subscribe_live().unwrap_or_default();
+        let (sub_id, wake) = if all.rank_count() > 1 {
+            let wake = Arc::new(SubWake::new());
+            let id = all.register_waker(&wake);
+            (id, Some(wake))
+        } else {
+            (0, None)
+        };
+        Self {
+            rxs,
+            wake,
+            next_rank: 0,
+            sub_id,
+            shared: Arc::clone(shared),
+        }
+    }
+
+    fn try_poll_all(&mut self) -> Option<Result<Live, broadcast::error::RecvError>> {
+        let n = self.rxs.len();
+        let mut all_closed = true;
+        for offset in 0..n {
+            let idx = (self.next_rank + offset) % n;
+            match self.rxs[idx].try_recv() {
+                Ok(live) => {
+                    self.next_rank = (idx + 1) % n;
+                    return Some(Ok(live));
+                }
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    self.next_rank = (idx + 1) % n;
+                    return Some(Err(broadcast::error::RecvError::Lagged(skipped)));
+                }
+                Err(broadcast::error::TryRecvError::Empty) => all_closed = false,
+                Err(broadcast::error::TryRecvError::Closed) => {}
+            }
+        }
+        all_closed.then_some(Err(broadcast::error::RecvError::Closed))
+    }
+
+    async fn recv(&mut self) -> Result<Live, broadcast::error::RecvError> {
+        if self.rxs.len() == 1 {
+            return self.rxs[0].recv().await;
+        }
+        let Some(wake) = self.wake.as_ref().map(Arc::clone) else {
+            return Err(broadcast::error::RecvError::Closed);
+        };
+        wake.wait_after(|| self.try_poll_all()).await
+    }
+
+    fn resubscribe(&mut self, all: &AllRanks<'_>) -> bool {
+        let Some(fresh) = all.try_subscribe_live() else {
+            return false;
+        };
+        self.rxs = fresh;
+        true
+    }
+}
+
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
-    rx: broadcast::Receiver<Live>,
+    rx: LiveReceivers,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
     generation: u64,
@@ -1982,6 +2263,7 @@ enum RefillRefused {
     Failed(String),
     Restarted(u64),
     Behind,
+    Closed,
 }
 
 impl Subscriber {
@@ -2219,6 +2501,9 @@ impl Subscriber {
                                 Err(_) => return Err(RefillRefused::Behind),
                             }
                         }
+                        if !self.rx.resubscribe(&shared) {
+                            return Err(RefillRefused::Closed);
+                        }
                         Ok(batches)
                     })();
                     match refill {
@@ -2237,6 +2522,10 @@ impl Subscriber {
                         }
                         Err(RefillRefused::Restarted(generation)) => {
                             return Some(self.restarted(generation));
+                        }
+                        Err(RefillRefused::Closed) => {
+                            self.done = true;
+                            return None;
                         }
                         Err(RefillRefused::Behind) => {
                             self.done = true;
@@ -2274,7 +2563,6 @@ async fn run(
     config: Arc<RelayConfig>,
     index: usize,
     shared: Arc<RelayCore>,
-    live: broadcast::Sender<Live>,
     prime_request: Arc<Notify>,
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
 ) {
@@ -2288,8 +2576,9 @@ async fn run(
         Err(status) => {
             let error = status.message().to_string();
             let mut global = shared.global();
+            let record = shared.rank(index);
             global.failed = Some(error.clone());
-            let _ = live.send(Live::Failed(error));
+            record.live.send(Live::Failed(error));
             return;
         }
     };
@@ -2298,7 +2587,6 @@ async fn run(
         source,
         index,
         shared: &shared,
-        live: &live,
         normalizer: Normalizer::from_env(),
         progress: &load_source,
         event_ids: (0, 0),
@@ -2410,7 +2698,6 @@ async fn run(
                     ?counts,
                     "KV event publisher restarted; live subscribers end with DATA_LOSS"
                 );
-                let _ = live.send(Live::Restart { generation });
                 relay.normalizer = Normalizer::from_env();
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
@@ -2451,7 +2738,6 @@ struct Relaying<'a> {
     source: &'a RankSource,
     index: usize,
     shared: &'a RelayCore,
-    live: &'a broadcast::Sender<Live>,
     normalizer: Normalizer,
     progress: &'a OnceLock<Arc<dyn LoadSource>>,
     event_ids: (u64, u64),
@@ -2517,7 +2803,6 @@ impl Relaying<'_> {
         // Encoded off the lock, so the hold is only the push, the state's apply and the send.
         let encoded = EncodedBatch::new(&batch);
         let log_summary = {
-            let mut global = self.shared.global();
             let mut record = self.rank();
             record.history.push(sequence, encoded);
             if record.started_at.is_none() {
@@ -2537,7 +2822,7 @@ impl Relaying<'_> {
                 // a flag, not a reset of the count: the replay paths settle the count afterwards.
                 record.cleared = true;
             }
-            global.state.apply(&batch);
+            record.state.apply(&batch);
             record.counts.relayed += 1;
             if undecodable {
                 record.counts.undecodable_batches += 1;
@@ -2545,12 +2830,7 @@ impl Relaying<'_> {
             record.wire = self.normalizer.counts().clone();
             // Sent under the lock in which subscribers join, so the receivers counted here are the
             // ones this batch reaches and the last to claim takes it uncopied.
-            let receivers = self.live.receiver_count();
-            if receivers > 0 {
-                let _ = self
-                    .live
-                    .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
-            }
+            record.live.send_batch(batch);
             record.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES)
         };
         if log_summary {
@@ -2658,7 +2938,6 @@ impl Relaying<'_> {
                             "KV event publisher restarted between start replay pages; dropping \
                              stale prefix"
                         );
-                        let _ = self.live.send(Live::Restart { generation });
                         self.normalizer = Normalizer::from_env();
                         return false;
                     }
