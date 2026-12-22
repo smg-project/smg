@@ -1313,12 +1313,9 @@ fn cleared_payload() -> Vec<u8> {
 #[test]
 fn restart_rules_read_the_same_on_every_wire() {
     let mut record = RankRecord {
-        history: History::new(10, usize::MAX),
         cursor: Some(500),
         started_at: Some(0),
-        unknown_before: 0,
-        cleared: false,
-        replayed_ahead: None,
+        ..RankRecord::new(10, usize::MAX)
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
     assert_eq!(record.admit(501, false), Admission::Accept);
@@ -2844,7 +2841,7 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
     }
     wait_relayed(&lab.relay, 2 + 200 + 7 + 64).await;
     assert!(
-        lock(&lab.relay.shared).snapshot_build.strong_count() > 0,
+        lab.relay.shared.global().snapshot_build.strong_count() > 0,
         "the build is still held, so only the window keeps the third out"
     );
     let mut third = lab.subscribe(0).expect("a fresh snapshot");
@@ -2869,7 +2866,7 @@ async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
     let mut released = false;
     for _ in 0..250 {
         released = {
-            let shared = lock(&lab.relay.shared);
+            let shared = lab.relay.shared.global();
             shared.state.copies_in_flight() == 0 && shared.snapshot_build.strong_count() == 0
         };
         if released {
@@ -2901,7 +2898,7 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let pending = {
-        let mut shared = lock(&lab.relay.shared);
+        let mut shared = lab.relay.shared.global();
         let (done, built) = watch::channel(None);
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::new(),
@@ -2922,7 +2919,7 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
     };
     pending.run();
     assert_eq!(lab.relay.counts().snapshots_abandoned, 1);
-    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
 }
 
 #[tokio::test]
@@ -2930,7 +2927,7 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let (build, pending) = {
-        let mut shared = lock(&lab.relay.shared);
+        let mut shared = lab.relay.shared.global();
         let (done, built) = watch::channel(None);
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::new(),
@@ -2955,7 +2952,7 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
     pending.run();
     let counts = lab.relay.counts();
     assert_eq!(counts.snapshots_abandoned, 1, "{counts:?}");
-    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
 }
 
 #[tokio::test]
@@ -2963,7 +2960,7 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let (build, pending) = {
-        let mut shared = lock(&lab.relay.shared);
+        let mut shared = lab.relay.shared.global();
         let (done, built) = watch::channel(None);
         let cut = RankCut {
             through: 100,
@@ -3004,7 +3001,7 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
     assert!(status.message().contains("an injected panic"), "{status}");
     assert!(joined.next().await.is_none(), "the stream ends");
     assert_eq!(lab.relay.counts().snapshots_failed, 1);
-    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
 
     let mut next = lab.subscribe(0).expect("a snapshot of its own");
     assert_eq!(lab.relay.counts().snapshots_built, 1);
@@ -3027,9 +3024,9 @@ async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot(
     lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
     let held = lab.subscribe(0).expect("a snapshot");
     {
-        let mut shared = lock(&lab.relay.shared);
-        shared.ranks[0].unknown_before = 7;
-        shared.ranks[0].cleared = false;
+        let mut record = lab.relay.shared.rank(0);
+        record.unknown_before = 7;
+        record.cleared = false;
     }
     let _fresh = lab.subscribe(0).expect("a snapshot of its own");
     assert_eq!(lab.relay.counts().snapshots_built, 2);
@@ -3041,7 +3038,7 @@ async fn a_restart_since_the_cut_starts_a_new_snapshot() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let _first = lab.subscribe(0).expect("a snapshot");
-    lock(&lab.relay.shared).restart_rank(1, Some(1));
+    lab.relay.shared.restart_rank(1, Some(1));
     lab.relay.preload((0..=110).map(|seq| common::KvEventBatch {
         dp_rank: Some(1),
         ..synthetic_batch(seq, 1)
@@ -3113,7 +3110,7 @@ async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
             let mut taken = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
-                drop(lock(&shared));
+                drop(shared.global());
                 let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 worst_us.fetch_max(waited, Ordering::Relaxed);
                 taken += 1;
@@ -5183,4 +5180,262 @@ async fn replay_page_bounds_wait_by_paused_clock_deadline() {
         "{elapsed:?}"
     );
     drop(listener);
+}
+
+#[test]
+fn reserve_event_ids_batches_chunks_without_overlap() {
+    let core = RelayCore::new(2, 16, 1 << 20);
+    let mut r0 = (0, 0);
+    let mut r1 = (0, 0);
+
+    assert_eq!(core.reserve_event_ids(&mut r0, 0), 0);
+    assert_eq!(r0, (0, 0));
+
+    let first0 = core.reserve_event_ids(&mut r0, 10);
+    let first1 = core.reserve_event_ids(&mut r1, 5);
+    assert_eq!(first0, 0);
+    assert_eq!(first1, EVENT_ID_CHUNK);
+    assert_eq!(r0, (10, EVENT_ID_CHUNK));
+    assert_eq!(r1, (EVENT_ID_CHUNK + 5, 2 * EVENT_ID_CHUNK));
+
+    let near_end = core.reserve_event_ids(&mut r0, EVENT_ID_CHUNK - 12);
+    assert_eq!(near_end, 10);
+    assert_eq!(r0.1 - r0.0, 2);
+
+    let straddled = core.reserve_event_ids(&mut r0, 6);
+    assert_eq!(straddled, 2 * EVENT_ID_CHUNK);
+    assert_eq!(r0, (2 * EVENT_ID_CHUNK + 6, 3 * EVENT_ID_CHUNK));
+
+    let oversize = EVENT_ID_CHUNK + 77;
+    let big = core.reserve_event_ids(&mut r1, oversize);
+    assert_eq!(big, 3 * EVENT_ID_CHUNK);
+    assert_eq!(r1.0, r1.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_ranks_push_and_stream_concurrently_with_unique_event_ids() {
+    use std::{collections::HashSet, sync::Barrier};
+
+    const RANKS: usize = 8;
+    const PER_RANK: u64 = 250;
+    const EVENTS_PER_BATCH: usize = 10;
+
+    let lab = start_rank_lab(RANKS as i32, 512).await;
+    let s1 = lab.subscribe(0).expect("sub 1");
+    let s2 = lab.subscribe(0).expect("sub 2");
+
+    let barrier = Arc::new(Barrier::new(RANKS + 1));
+    let mut producers = Vec::with_capacity(RANKS);
+    for r in 0..RANKS {
+        let relay = Arc::clone(&lab.relay);
+        let barrier = Arc::clone(&barrier);
+        producers.push(std::thread::spawn(move || {
+            let mut rlg = Relaying {
+                config: &relay.config,
+                source: &relay.config.sources[r],
+                index: r,
+                shared: &relay.shared,
+                live: &relay.live,
+                normalizer: Normalizer::new(),
+                progress: &relay.load_source,
+                event_ids: (0, 0),
+            };
+            barrier.wait();
+            for seq in 0..PER_RANK {
+                let events: Vec<_> = (0..EVENTS_PER_BATCH)
+                    .map(|e| {
+                        let hash = ((r as i64 + 1) << 24)
+                            + (seq as i64 * EVENTS_PER_BATCH as i64)
+                            + e as i64;
+                        serde_json::json!({
+                            "type": "BlockStored",
+                            "block_hashes": [hash],
+                            "parent_block_hash": null,
+                            "token_ids": [0u32, 1u32],
+                            "block_size": 2,
+                            "lora_id": null,
+                            "medium": "GPU",
+                        })
+                    })
+                    .collect();
+                let body = rmp_serde::to_vec_named(&serde_json::json!([seq as f64, events, 0]))
+                    .expect("encodes");
+                rlg.relay_live(seq, super::decode(&body, seq));
+            }
+        }));
+    }
+    barrier.wait();
+
+    let drain = |mut stream: BoxStream<common::KvEventBatch>| async move {
+        let mut seqs: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
+        let mut ids: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
+        for _ in 0..(RANKS as u64 * PER_RANK) {
+            let batch = read(&mut stream).await;
+            let rank = batch.dp_rank.expect("dp_rank");
+            seqs.entry(rank).or_default().push(batch.sequence_number);
+            for event in &batch.events {
+                ids.entry(rank).or_default().push(event.event_id);
+            }
+        }
+        (seqs, ids)
+    };
+    let ((seqs1, ids1), (seqs2, ids2)) = tokio::join!(drain(s1), drain(s2));
+    for p in producers {
+        p.join().expect("producer");
+    }
+
+    let expected_seqs: Vec<u64> = (0..PER_RANK).collect();
+    let expected_events_per_rank = PER_RANK as usize * EVENTS_PER_BATCH;
+    for (seqs, ids) in [(seqs1, ids1), (seqs2, ids2)] {
+        assert_eq!(seqs.len(), RANKS);
+        let mut all_ids = HashSet::with_capacity(RANKS * expected_events_per_rank);
+        for r in 0..RANKS as i32 {
+            assert_eq!(seqs[&r], expected_seqs, "rank {r} sequences");
+            let rank_ids = &ids[&r];
+            assert_eq!(rank_ids.len(), expected_events_per_rank);
+            assert!(
+                rank_ids.windows(2).all(|w| w[0] < w[1]),
+                "rank {r} event IDs must increase strictly"
+            );
+            for &id in rank_ids {
+                assert!(all_ids.insert(id), "duplicate event_id {id}");
+            }
+        }
+        assert_eq!(all_ids.len(), RANKS * expected_events_per_rank);
+    }
+    assert_eq!(
+        lab.relay.shared.event_id.0.load(Ordering::Relaxed),
+        (RANKS as u64) * 3 * EVENT_ID_CHUNK
+    );
+    assert_eq!(lab.relay.counts().relayed, RANKS as u64 * PER_RANK);
+    assert_eq!(lab.relay.live_ranks(), RANKS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_eight_rank_push_during_snapshot_cut_and_copy_is_atomic() {
+    use std::sync::Barrier;
+
+    const RANKS: usize = 8;
+    const PRELOAD: u64 = 40;
+    const LIVE: u64 = 60;
+
+    let lab = start_rank_lab(RANKS as i32, 32).await;
+    lab.relay.preload(ranked_batches(RANKS as i32, PRELOAD, 4));
+
+    let barrier = Arc::new(Barrier::new(RANKS + 1));
+    let mut producers = Vec::with_capacity(RANKS);
+    for r in 0..RANKS {
+        let relay = Arc::clone(&lab.relay);
+        let barrier = Arc::clone(&barrier);
+        producers.push(std::thread::spawn(move || {
+            let mut rlg = Relaying {
+                config: &relay.config,
+                source: &relay.config.sources[r],
+                index: r,
+                shared: &relay.shared,
+                live: &relay.live,
+                normalizer: Normalizer::new(),
+                progress: &relay.load_source,
+                event_ids: (0, 0),
+            };
+            barrier.wait();
+            for seq in (PRELOAD + 1)..=(PRELOAD + LIVE) {
+                let hash = ((r as i64 + 1) << 24) + seq as i64;
+                let body = store_payload(seq as f64, &[hash], None);
+                rlg.relay_live(seq, super::decode(&body, seq));
+                if seq % 8 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
+    barrier.wait();
+
+    let mut stream = lab.subscribe(0).expect("snapshot stream");
+
+    let mut cuts: BTreeMap<i32, u64> = BTreeMap::new();
+    let mut last_seen: BTreeMap<i32, u64> = BTreeMap::new();
+    loop {
+        let batch = read(&mut stream).await;
+        let rank = batch.dp_rank.expect("dp_rank");
+        if let Some(marker) = batch.snapshot {
+            cuts.insert(rank, batch.sequence_number);
+            last_seen.insert(rank, batch.sequence_number);
+            if marker.index + 1 == marker.count {
+                break;
+            }
+        }
+    }
+    assert_eq!(cuts.len(), RANKS);
+
+    let remaining: u64 = cuts.values().map(|&cut| (PRELOAD + LIVE) - cut).sum();
+    for _ in 0..remaining {
+        let batch = read(&mut stream).await;
+        let rank = batch.dp_rank.expect("dp_rank");
+        let prev = last_seen.get(&rank).copied().expect("rank seen in cut");
+        assert_eq!(
+            batch.sequence_number,
+            prev + 1,
+            "rank {rank} gap or duplicate after snapshot cut"
+        );
+        last_seen.insert(rank, batch.sequence_number);
+    }
+    for p in producers {
+        p.join().expect("producer");
+    }
+    for r in 0..RANKS as i32 {
+        assert_eq!(last_seen[&r], PRELOAD + LIVE);
+    }
+    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
+}
+
+#[test]
+fn relay_counts_and_wire_counts_aggregate_global_and_all_ranks() {
+    let core = RelayCore::new(3, 16, 1 << 20);
+    {
+        let mut g = core.global();
+        g.counts.served_from_history = 2;
+        g.counts.served_snapshots = 3;
+        g.counts.snapshots_built = 4;
+        g.counts.snapshots_abandoned = 1;
+        g.counts.snapshots_failed = 1;
+        g.counts.out_of_range = 5;
+        g.counts.subscribers_lagged = 6;
+    }
+    for i in 0..3 {
+        let mut r = core.rank(i);
+        let n = (i + 1) as u64;
+        r.counts.relayed = 10 * n;
+        r.counts.undecodable_batches = n;
+        r.counts.publisher_gaps = 2 * n;
+        r.counts.gap_batches_recovered = 3 * n;
+        r.counts.gap_batches_lost = 4 * n;
+        r.counts.unknown_before_start = 5 * n;
+        r.counts.primed_batches = 6 * n;
+        r.counts.publisher_restarts = n;
+        r.counts.live_duplicates = 7 * n;
+        r.wire.forwarded_stored = 100 * n;
+    }
+
+    let expected = RelayCounts {
+        relayed: 60,
+        undecodable_batches: 6,
+        served_from_history: 2,
+        served_snapshots: 3,
+        snapshots_built: 4,
+        snapshots_abandoned: 1,
+        snapshots_failed: 1,
+        out_of_range: 5,
+        publisher_gaps: 12,
+        gap_batches_recovered: 18,
+        gap_batches_lost: 24,
+        unknown_before_start: 30,
+        primed_batches: 36,
+        publisher_restarts: 6,
+        subscribers_lagged: 6,
+        live_duplicates: 42,
+    };
+    assert_eq!(core.counts(), expected);
+    assert_eq!(core.lock_all().total_counts(), expected);
+    assert_eq!(core.wire_counts().forwarded_stored, 600);
 }
