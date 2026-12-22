@@ -46,7 +46,7 @@ use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::{deepseek_common::SMALL_OBJECT_MAX, RendererProfile};
+use super::RendererProfile;
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
@@ -56,6 +56,9 @@ use crate::{
     json_dumps, small_map,
     traits::RendererCapabilities,
 };
+
+/// Linear-scan cap for Kimi K3 message and sub-object `serde_json::Map` lookups.
+const SMALL_OBJECT_MAX: usize = 6;
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
