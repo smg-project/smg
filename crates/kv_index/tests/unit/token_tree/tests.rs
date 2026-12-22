@@ -2914,8 +2914,7 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         }
         scope.spawn(|| {
             entered.store(true, Ordering::Relaxed);
-            let taken = tree.remove_tenant_and_cleanup(&node, &purged).0;
-            tree.sub_tenant_tokens(&purged, taken);
+            let _ = tree.remove_tenant_and_cleanup(&node, &purged);
         });
         // The split is let go once the ownership left, as it does where the
         // helper takes it ahead of the guard, or 50 ms into the helper's wait.
@@ -4235,8 +4234,19 @@ fn evict_by_size_does_not_promote_unpublished_split_prefix() {
     tree.insert_tokens(&px, "t1");
     tree.insert_tokens(&px, "t2");
 
-    let (_, sentinel_node) = root_child_for(&tree, &sentinel);
+    let (sentinel_key, sentinel_node) = root_child_for(&tree, &sentinel);
     let (p_key, px_node) = root_child_for(&tree, &px);
+    {
+        // The evictor detaches the sentinel while this test holds root's entry for `p_key`.
+        let _p_entry = tree.root.children.entry(p_key);
+        assert!(
+            !matches!(
+                tree.root.children.try_get_mut(&sentinel_key),
+                dashmap::try_result::TryResult::Locked
+            ),
+            "sentinel and PX must sit in different root shards"
+        );
+    }
     let t1 = intern_tenant("t1");
     let budget = 2 * PAGE_SIZE;
     let done = AtomicBool::new(false);
@@ -5332,6 +5342,7 @@ fn remove_tenant_all_queues_detached_grandparent_after_concurrent_eviction() {
 
     let pass_state = Cell::new(1usize);
     let evicted_pass = Cell::new(0usize);
+    let parent_node: std::cell::RefCell<Option<NodeRef>> = std::cell::RefCell::new(None);
 
     tree.remove_tenant_all_inner(
         &tenant("t1"),
@@ -5346,6 +5357,21 @@ fn remove_tenant_all_queues_detached_grandparent_after_concurrent_eviction() {
             tree.insert_tokens(&full[..n - 1], "t2");
             tree.insert_tokens(&full[..n - 2], "t2");
             tree.evict_tenant(&tenant("t2"), 0);
+            let gp = Arc::clone(
+                tree.root
+                    .children
+                    .get(&page_key_of(&full[..1], 1))
+                    .expect("grandparent node")
+                    .value(),
+            );
+            let parent = Arc::clone(
+                gp.children
+                    .get(&page_key_of(&full[n - 2..n - 1], 1))
+                    .expect("parent node")
+                    .value(),
+            );
+            assert!(parent.tenant_last_access_time.contains_key("t1"));
+            parent_node.replace(Some(parent));
         },
         || {
             let pass = pass_state.get();
@@ -5359,10 +5385,22 @@ fn remove_tenant_all_queues_detached_grandparent_after_concurrent_eviction() {
                 3 => 3,
                 _ => return,
             };
-            tree.evict_tenant(&tenant("t1"), n - 1);
+            tree.evict_tenant(&tenant("t1"), n - 2);
+            assert_eq!(
+                tree.tenant_token_size(&tenant("t1")),
+                n - 2,
+                "concurrent eviction must strip parent before cleanup"
+            );
+            let parent = parent_node.borrow().clone().expect("tracked parent node");
+            assert!(
+                !parent.tenant_last_access_time.contains_key("t1"),
+                "parent must lose t1 ownership before cleanup resumes"
+            );
         },
         |_| {},
     );
+
+    assert!(evicted_pass.get() >= 1);
 
     assert_eq!(
         tree.tenant_token_size(&tenant("t1")),
@@ -7880,6 +7918,7 @@ fn remove_tenant_all_clears_root_filter_after_full_fallback_discovers_root() {
         let (p2_go_tx, p2_go_rx) = mpsc::channel();
         let (ev_ready_tx, ev_ready_rx) = mpsc::channel();
         let (ev_go_tx, ev_go_rx) = mpsc::channel();
+        let (ev_done_tx, ev_done_rx) = mpsc::channel();
 
         let purge = scope.spawn(move || {
             let mut passes = 0usize;
@@ -7893,7 +7932,9 @@ fn remove_tenant_all_clears_root_filter_after_full_fallback_discovers_root() {
                         tree_ref.insert_tokens(&a, "t1");
                         tree_ref.insert_tokens(&c, "t1");
                         let _ = p2_ready_tx.send(());
-                        let _ = p2_go_rx.recv_timeout(timeout);
+                        p2_go_rx
+                            .recv_timeout(timeout)
+                            .expect("main thread released pass 2");
                     } else if pass == 3 {
                         tree_ref.insert_tokens(&b[..3], "t2");
                         tree_ref.insert_tokens(&b[..2], "t2");
@@ -7926,11 +7967,14 @@ fn remove_tenant_all_clears_root_filter_after_full_fallback_discovers_root() {
                     if !paused {
                         paused = true;
                         let _ = ev_ready_tx.send(());
-                        let _ = ev_go_rx.recv_timeout(timeout);
+                        ev_go_rx
+                            .recv_timeout(timeout)
+                            .expect("main thread released evictor");
                     }
                 },
                 || {},
             );
+            let _ = ev_done_tx.send(());
         });
 
         ev_ready_rx
@@ -7948,15 +7992,23 @@ fn remove_tenant_all_clears_root_filter_after_full_fallback_discovers_root() {
         {
             thread::yield_now();
         }
-        assert!(
-            matches!(tree.root.children.try_get_mut(&a_key), TryResult::Locked),
-            "pass 3 recollection never paused on root A after reading remaining=5"
-        );
+        let paused_on_a = matches!(tree.root.children.try_get_mut(&a_key), TryResult::Locked);
+        if !paused_on_a {
+            drop(a_tenant_guard);
+            let _ = ev_go_tx.send(());
+            let _ = evictor.join();
+            let _ = purge.join();
+            panic!("pass 3 recollection never paused on root A after reading remaining=5");
+        }
 
         ev_go_tx.send(()).expect("evict C while pass 3 pauses on A");
-        evictor.join().unwrap();
+        let evictor_done = ev_done_rx.recv_timeout(timeout);
         drop(a_tenant_guard);
-        purge.join().unwrap()
+        let evictor_res = evictor.join();
+        let purge_res = purge.join();
+        evictor_done.expect("evictor finished removing C before timeout");
+        evictor_res.unwrap();
+        purge_res.unwrap()
     });
 
     assert_eq!(
@@ -8118,11 +8170,13 @@ fn remove_tenant_all_coalesces_fragmented_tracker_segments_after_reinsert() {
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 
-    // When an intermediate boundary has another live initial child branch, coalescing must stop at
-    // that branch while still merging single-child runs around it.
+    // When an intermediate boundary has a contiguous continuation AND a second surviving child,
+    // coalescing must merge runs around the branch point without dropping either branch.
+    let branch_at = (total - 3) / 2;
     let trunk: Vec<TokenId> = (433_000..433_000 + total as u32).collect();
-    let mut side = trunk[..k / 2].to_vec();
-    side.extend(433_500..433_504);
+    let side_tail_len = 12usize;
+    let mut side = trunk[..branch_at].to_vec();
+    side.extend(433_500..433_500 + side_tail_len as u32);
     let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
     tree.insert_tokens(&trunk, "t1");
     tree.insert_tokens(&side, "t1");
@@ -8130,43 +8184,532 @@ fn remove_tenant_all_coalesces_fragmented_tracker_segments_after_reinsert() {
     PURGE_TRACKER_STEPS.with(|n| n.set(0));
     PURGE_TRACKER_COMPARED_TOKENS.with(|n| n.set(0));
     let mut branch_passes = 0usize;
+    let mut checked_coalesce_pass = false;
     tree.remove_tenant_all_inner(
         &tenant("t1"),
         |pass| {
             branch_passes = pass;
             if pass == 1 {
-                for split_at in 1..=k {
+                for split_at in 1..=(branch_at + 12) {
                     tree.insert_tokens(&trunk[..split_at], "t2");
                 }
+                let mut side_guard = side.clone();
+                side_guard.push(433_901);
+                tree.insert_tokens(&side_guard, "t1");
+                tree.insert_tokens(&trunk[..total - 1], "t2");
+                tree.insert_tokens(&trunk[..total - 2], "t2");
+                tree.insert_tokens(&trunk[..total - 3], "t2");
+                tree.insert_tokens(&side_guard, "t1");
+                let cur = tree.tenant_token_size(&tenant("t1"));
+                tree.evict_tenant(&tenant("t1"), cur - 3);
             } else if pass == 2 {
+                // Reinsert trunk[..total-3] as one buffer and split 50/50 at branch_at so prefix
+                // and trunk continuation stay contiguous while side remains a second live child.
                 tree.evict_tenant(&tenant("t1"), 0);
                 tree.insert_tokens(&trunk[..total - 3], "t1");
                 tree.insert_tokens(&side, "t1");
-            }
-            if pass <= k {
-                let n = total - 3 * (pass - 1);
-                if n > k / 2 + 3 {
-                    tree.insert_tokens(&trunk[..n - 1], "t2");
-                    tree.insert_tokens(&trunk[..n - 2], "t2");
-                    tree.insert_tokens(&trunk[..n - 3], "t2");
-                    tree.insert_tokens(&side, "t1");
-                    let cur = tree.tenant_token_size(&tenant("t1"));
-                    tree.evict_tenant(&tenant("t1"), cur - 3);
-                }
+                let prefix_node = Arc::clone(
+                    tree.root
+                        .children
+                        .get(&page_key_of(&trunk[..1], 1))
+                        .expect("branch prefix")
+                        .value(),
+                );
+                let cont_node = Arc::clone(
+                    prefix_node
+                        .children
+                        .get(&page_key_of(&trunk[branch_at..branch_at + 1], 1))
+                        .expect("contiguous continuation")
+                        .value(),
+                );
+                assert!(
+                    prefix_node
+                        .tokens
+                        .read()
+                        .is_contiguous_with(&cont_node.tokens.read()),
+                    "50/50 split must keep prefix and trunk continuation on one backing buffer"
+                );
+                let mut trunk_guard = trunk[..total - 3].to_vec();
+                trunk_guard.push(433_990);
+                tree.insert_tokens(&trunk_guard, "t1");
+                let s_len = side.len();
+                let mut side_guard = side[..s_len - 2].to_vec();
+                side_guard.push(433_902);
+                tree.insert_tokens(&side_guard, "t1");
+                tree.insert_tokens(&side[..s_len - 1], "t2");
+                tree.insert_tokens(&side[..s_len - 2], "t2");
+                tree.insert_tokens(&trunk_guard, "t1");
+                tree.insert_tokens(&side_guard, "t1");
+                let cur = tree.tenant_token_size(&tenant("t1"));
+                tree.evict_tenant(&tenant("t1"), cur - 2);
+                tree.evict_tenant(&tenant("t2"), 0);
+            } else if (3..=6).contains(&pass) {
+                // Shrink only the surviving side branch at constant total balance to prove it
+                // remained tracked after pass-3 coalescing.
+                let s_len = side.len() - 2 * (pass - 2);
+                let mut prev_trunk_guard = trunk[..total - 3].to_vec();
+                prev_trunk_guard.push(if pass == 3 {
+                    433_990
+                } else {
+                    433_990 + (pass - 1) as u32
+                });
+                let mut trunk_guard = trunk[..total - 3].to_vec();
+                trunk_guard.push(433_990 + pass as u32);
+                tree.insert_tokens(&trunk_guard, "t1");
+                let mut side_guard = side[..s_len - 2].to_vec();
+                side_guard.push(433_900 + pass as u32);
+                tree.insert_tokens(&side_guard, "t1");
+                tree.insert_tokens(&side[..s_len - 1], "t2");
+                tree.insert_tokens(&side[..s_len - 2], "t2");
+                // Keep total balance >= min_balance so only tracker_shrank on `side` grants retries.
+                let pad_len = 2 * (pass - 2);
+                let pad: Vec<TokenId> = (434_900..434_900 + pad_len as u32).collect();
+                tree.insert_tokens(&pad, "t1");
+                // Touch every other leaf newest so LRU evicts prev side_guard -> side[s_len-1] -> side[s_len-2].
+                tree.insert_tokens(&prev_trunk_guard, "t1");
+                tree.insert_tokens(&trunk_guard, "t1");
+                tree.insert_tokens(&side_guard, "t1");
+                let cur = tree.tenant_token_size(&tenant("t1"));
+                tree.evict_tenant(&tenant("t1"), cur - 3);
+                tree.evict_tenant(&tenant("t2"), 0);
             }
         },
         || {
             tree.evict_tenant(&tenant("t2"), 0);
         },
-        |_| {},
+        |recollect_pass| {
+            if recollect_pass == 2 {
+                assert_eq!(
+                    tree.match_prefix_with_counts(&side).matched_token_count,
+                    side.len(),
+                    "side branch must survive pass 1 into the tracker"
+                );
+            } else if recollect_pass == 3 {
+                assert_eq!(
+                    tree.match_prefix_with_counts(&side[..side.len() - 2])
+                        .matched_token_count,
+                    side.len() - 2,
+                    "side branch must survive pass 2 into coalescing"
+                );
+                checked_coalesce_pass = true;
+            }
+        },
     );
     let branch_compared = PURGE_TRACKER_COMPARED_TOKENS.with(|n| n.get());
 
-    assert!(branch_passes >= 2);
+    assert!(checked_coalesce_pass);
+    assert!(
+        branch_passes >= 7,
+        "surviving side branch must remain tracked after coalescing to grant broken-link retries (ran {branch_passes} passes)"
+    );
     assert!(
         branch_compared <= 6 * total,
         "coalescing around a live branch point must stay linear (compared {branch_compared} tokens for total={total}, expected <= {})",
         6 * total
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Direct BranchTracker check: contiguous continuation + surviving side child both stay reachable.
+    let mut edges = Vec::new();
+    let mut parent_edge = 0usize;
+    for &tok in &trunk[..branch_at + 12] {
+        edges.push((parent_edge, TokenSpan::from_slice(&[tok])));
+        parent_edge = edges.len();
+    }
+    let side_span = TokenSpan::from_slice(&side[branch_at..]);
+    edges.push((branch_at, side_span.clone()));
+    let mut bt = BranchTracker::from_edges(edges, 1);
+    let unified = TokenSpan::from_slice(&trunk[..branch_at + 12]);
+    let prefix_span = unified.subspan(0, branch_at);
+    let cont_span = unified.subspan(branch_at, 12);
+    assert!(prefix_span.is_contiguous_with(&cont_span));
+    let at_branch = bt
+        .mark_edge((0, 0), prefix_span.clone(), 1)
+        .expect("mark prefix");
+    assert!(bt.mark_edge(at_branch, cont_span.clone(), 1).is_some());
+    assert!(bt.mark_edge(at_branch, side_span.clone(), 1).is_some());
+    assert!(!bt.finish_mark(1));
+
+    let head = *bt.nodes[0]
+        .children
+        .get(&page_key_of(&trunk[..1], 1))
+        .expect("coalesced prefix head");
+    assert_eq!(bt.nodes[head].tokens.len(), branch_at);
+    assert_eq!(bt.nodes[head].children.len(), 2);
+    assert_eq!(bt.active.len(), 3);
+    let at_branch = bt
+        .mark_edge((0, 0), prefix_span, 1)
+        .expect("re-mark coalesced prefix");
+    assert!(bt.might_match(at_branch, &cont_span, 1));
+    assert!(bt.might_match(at_branch, &side_span, 1));
+    assert!(bt.mark_edge(at_branch, cont_span, 1).is_some());
+    assert!(bt
+        .mark_edge(at_branch, side_span.subspan(0, side_tail_len - 1), 1)
+        .is_some());
+    assert!(
+        bt.finish_mark(1),
+        "shrinking side branch after coalescing must register progress"
+    );
+}
+
+#[test]
+fn evict_by_size_revalidates_live_budget_after_size_guard_wait() {
+    use dashmap::try_result::TryResult;
+
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    let b: Vec<TokenId> = (434_000..434_016).collect();
+    let a: [TokenId; 1] = [434_100];
+
+    let t1 = "t1";
+    tree.insert_tokens(&b, t1);
+    let t2 = {
+        let _t1_guard = tree.tenant_token_count.get_mut(t1).expect("t1 size row");
+        (2u32..256)
+            .map(|i| format!("t{i}"))
+            .find(|cand| {
+                !matches!(
+                    tree.tenant_token_count.try_get_mut(cand.as_str()),
+                    TryResult::Locked
+                )
+            })
+            .expect("find tenant on a distinct size-row shard")
+    };
+    tree.insert_tokens(&a, &t2);
+    assert_eq!(tree.total_token_size(), 17);
+
+    let b_node = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&b, 1))
+            .expect("root B")
+            .value(),
+    );
+    let timeout = Duration::from_secs(2);
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let t1_reader = tree.tenant_token_count.get(t1).expect("t1 size reader");
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_by_size(16);
+            done.store(true, Ordering::Release);
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut parked = false;
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            if b_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0
+                && b_node.tokens.try_write().is_none()
+            {
+                parked = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        if !parked {
+            drop(t1_reader);
+            evictor.join().unwrap();
+            panic!("evictor never blocked on t1 size row while holding B's guards");
+        }
+
+        tree.remove_tenant_all(&tenant(&t2));
+        assert_eq!(tree.total_token_size(), 16);
+
+        // Refresh B via the unguarded exact hit path while EvictGuard is held on B.
+        let hit = tree.match_and_insert_with(&b, |_| Some(t1));
+        assert_eq!(hit.matched_token_count, 16);
+
+        drop(t1_reader);
+        evictor.join().unwrap();
+    });
+
+    assert_eq!(
+        tree.total_token_size(),
+        16,
+        "size sweep must not discard refreshed root B after live total already reached max_size"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant(t1)), 16);
+    assert_eq!(reachable_tokens(&tree, t1), 16);
+    assert_eq!(tree.match_prefix_with_counts(&b).matched_token_count, 16);
+    assert_prefix_ownership_and_counts(&tree, &[t1, &t2]);
+
+    // Same live-limit revalidation for per-tenant eviction after waiting on a leaf guard.
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&b, t1);
+    tree.insert_tokens(&a, t1);
+    assert_eq!(tree.tenant_token_size(&tenant(t1)), 17);
+
+    let b_node = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&b, 1))
+            .expect("root B")
+            .value(),
+    );
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let mut b_extend = ExtendGuard::unlocked(Arc::clone(&b_node));
+        b_extend.acquire();
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant(&tenant(t1), 16);
+            done.store(true, Ordering::Release);
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut parked = false;
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            if b_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0 {
+                parked = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        if !parked {
+            drop(b_extend);
+            evictor.join().unwrap();
+            panic!("per-tenant evictor never waited on B's ExtendGuard");
+        }
+
+        // Refresh B so A is now older under LRU, then evict A down to 16 tokens.
+        let hit = tree.match_and_insert_with(&b, |_| Some(t1));
+        assert_eq!(hit.matched_token_count, 16);
+        tree.evict_tenant(&tenant(t1), 16);
+        assert_eq!(tree.tenant_token_size(&tenant(t1)), 16);
+
+        drop(b_extend);
+        evictor.join().unwrap();
+    });
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant(t1)),
+        16,
+        "per-tenant eviction must not strip B after live tenant count already reached max_tokens"
+    );
+    assert_eq!(reachable_tokens(&tree, t1), 16);
+    assert_eq!(tree.match_prefix_with_counts(&b).matched_token_count, 16);
+    assert_prefix_ownership_and_counts(&tree, &[t1]);
+}
+
+#[test]
+fn evict_tenant_caches_unowned_ancestors_and_revalidates_nearest_owner() {
+    let depth = 64usize;
+    let children = 64usize;
+    let prefix: Vec<TokenId> = (435_000..435_000 + depth as u32).collect();
+    let unrelated: [TokenId; 1] = [435_500];
+
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    tree.insert_tokens(&prefix, "t1");
+    for split_at in 1..depth {
+        tree.insert_tokens(&prefix[..split_at], "t2");
+    }
+    tree.evict_tenant(&tenant("t2"), 0);
+    for i in 0..children {
+        let mut child = prefix.clone();
+        child.push(435_100 + i as u32);
+        tree.insert_tokens(&child, "t1");
+    }
+    tree.insert_tokens(&unrelated, "t1");
+
+    EVICT_ANCESTOR_HOPS.with(|n| n.set(0));
+    let mut inner_hops = 0usize;
+    let mut stripped = false;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            if !stripped {
+                stripped = true;
+                let before = EVICT_ANCESTOR_HOPS.with(|n| n.get());
+                tree.evict_tenant(&tenant("t1"), depth + 1);
+                inner_hops += EVICT_ANCESTOR_HOPS.with(|n| n.get()) - before;
+            }
+        },
+        || {},
+    );
+    let hops = EVICT_ANCESTOR_HOPS.with(|n| n.get()) - inner_hops;
+
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert!(
+        hops <= 4 * (children + depth),
+        "evict_tenant performed {hops} ancestor hops for {children} stale siblings under {depth} unowned ancestors (expected <= {})",
+        4 * (children + depth)
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Caching unowned hops must still revalidate the nearest owned ancestor once its blocker clears.
+    let g_prefix: Vec<TokenId> = (436_000..436_000 + (depth + 1) as u32).collect();
+    let s_path: [TokenId; 2] = [g_prefix[0], 436_999];
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    tree.insert_tokens(&g_prefix, "t1");
+    tree.insert_tokens(&g_prefix, "t2");
+    for split_at in 1..=depth {
+        tree.insert_tokens(&g_prefix[..split_at], "t2");
+    }
+    for i in 0..children {
+        let mut child = g_prefix.clone();
+        child.push(436_100 + i as u32);
+        tree.insert_tokens(&child, "t1");
+    }
+    tree.insert_tokens(&s_path, "t1");
+
+    let g_node = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&g_prefix[..1], 1))
+            .expect("root G")
+            .value(),
+    );
+    let s_node = Arc::clone(
+        g_node
+            .children
+            .get(&page_key_of(&s_path[1..], 1))
+            .expect("sibling S")
+            .value(),
+    );
+
+    EVICT_ANCESTOR_HOPS.with(|n| n.set(0));
+    let mut inner_hops = 0usize;
+    let mut steps = 0usize;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            steps += 1;
+            if steps == 1 {
+                let before = EVICT_ANCESTOR_HOPS.with(|n| n.get());
+                tree.evict_tenant(&tenant("t1"), 2);
+                inner_hops += EVICT_ANCESTOR_HOPS.with(|n| n.get()) - before;
+            } else if steps == children / 2 {
+                let before = EVICT_ANCESTOR_HOPS.with(|n| n.get());
+                let _ = tree.remove_tenant_and_cleanup(&s_node, &tenant("t1"));
+                inner_hops += EVICT_ANCESTOR_HOPS.with(|n| n.get()) - before;
+            }
+        },
+        || {},
+    );
+    let hops = EVICT_ANCESTOR_HOPS.with(|n| n.get()) - inner_hops;
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "cached unowned chain must revalidate nearest owner G once sibling S clears"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert!(
+        hops <= 4 * (children + depth),
+        "evict_tenant performed {hops} ancestor hops across blocked-then-eligible owner G (expected <= {})",
+        4 * (children + depth)
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn branch_tracker_coalesces_from_chain_heads_without_repeated_child_reparenting() {
+    let dead_count = 288usize;
+    let chain_len = 32usize;
+    let fanout = 256usize;
+    let chain: Vec<TokenId> = (437_500..437_500 + chain_len as u32).collect();
+
+    let mut edges = Vec::with_capacity(dead_count + chain_len + fanout);
+    for i in 0..dead_count {
+        edges.push((0usize, TokenSpan::from_slice(&[437_000 + i as u32])));
+    }
+    let mut parent_edge = 0usize;
+    for &tok in &chain {
+        edges.push((parent_edge, TokenSpan::from_slice(&[tok])));
+        parent_edge = edges.len();
+    }
+    let chain_tail_edge = parent_edge;
+    let child_spans: Vec<TokenSpan> = (0..fanout)
+        .map(|i| TokenSpan::from_slice(&[438_000 + i as u32]))
+        .collect();
+    for span in &child_spans {
+        edges.push((chain_tail_edge, span.clone()));
+    }
+
+    let mut tracker = BranchTracker::from_edges(edges, 1);
+    assert_eq!(tracker.active.len(), dead_count + chain_len + fanout);
+
+    PURGE_TRACKER_REPARENTS.with(|n| n.set(0));
+    let contiguous_chain = TokenSpan::from_slice(&chain);
+    let cursor = tracker
+        .mark_edge((0, 0), contiguous_chain.clone(), 1)
+        .expect("mark contiguous chain");
+    for span in &child_spans {
+        assert!(tracker.mark_edge(cursor, span.clone(), 1).is_some());
+    }
+    assert!(tracker.finish_mark(1));
+
+    let reparents = PURGE_TRACKER_REPARENTS.with(|n| n.get());
+    assert!(
+        reparents <= fanout,
+        "coalescing rewrote {reparents} child parent links for {chain_len}-node chain with {fanout} children (expected <= {fanout})"
+    );
+    assert_eq!(tracker.active.len(), 1 + fanout);
+
+    let head = *tracker.nodes[0]
+        .children
+        .get(&page_key_of(&chain, 1))
+        .expect("coalesced chain head");
+    assert_eq!(tracker.nodes[head].tokens.len(), chain_len);
+    assert_eq!(tracker.nodes[head].children.len(), fanout);
+    for &child_id in tracker.nodes[head].children.values() {
+        assert_eq!(tracker.nodes[child_id].parent, head);
+    }
+
+    let cursor = tracker
+        .mark_edge((0, 0), contiguous_chain, 1)
+        .expect("re-mark coalesced chain");
+    for span in &child_spans {
+        assert!(tracker.might_match(cursor, span, 1));
+        assert!(tracker.mark_edge(cursor, span.clone(), 1).is_some());
+    }
+    assert!(!tracker.finish_mark(1));
+    assert_eq!(tracker.alive_tokens, chain_len + fanout);
+}
+
+#[test]
+fn remove_tenant_all_recycles_merged_tracker_node_slots() {
+    let k = 16usize;
+    let cycles = 2 * k;
+    let total = cycles + k + 4;
+    let full: Vec<TokenId> = (439_000..439_000 + total as u32).collect();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full, "t1");
+
+    PURGE_TRACKER_PEAK_NODES.with(|n| n.set(0));
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass > cycles {
+                return;
+            }
+            let n = total - (pass - 1);
+            tree.insert_tokens(&full[..n - 1], "t2");
+            tree.evict_tenant(&tenant("t1"), 0);
+            tree.evict_tenant(&tenant("t2"), 0);
+            if pass % 2 == 1 {
+                for split_at in 1..=k {
+                    tree.insert_tokens(&full[..split_at], "t1");
+                }
+            }
+            tree.insert_tokens(&full[..n - 1], "t1");
+        },
+        || {},
+        |_| {},
+    );
+
+    let peak_nodes = PURGE_TRACKER_PEAK_NODES.with(|n| n.get());
+    assert_eq!(passes, cycles + 1);
+    assert!(
+        peak_nodes <= k + 4,
+        "repeated split/merge cycles accumulated {peak_nodes} tracker node slots for k={k} across {cycles} retries (expected <= {})",
+        k + 4
     );
     assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
