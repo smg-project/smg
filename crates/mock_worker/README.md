@@ -421,7 +421,7 @@ experiments against it transfer to engines:
 | `--max-batched-tokens` | 8192 | token budget per pass |
 | `--max-running` | 256 | sequences per pass |
 | `--kv-tokens` / `--kv-blocks` | 524288 tokens | KV pool capacity |
-| `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker under `--prefill-engine true` takes it |
+| `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear` or a calibration with `decode_table_vs_batch_ms`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker under `--prefill-engine true` takes it |
 | `--worker-pass-time-scale` | none | `worker=factor,...`: every pass of the named workers takes `factor` times the timing model's duration (0.001 to 1000; above 1 a slower engine, below 1 a faster one); the rates the worker reports follow, as a servicer measures them. Named and limited as `--worker-kv-tokens` |
 | `--global-l3-blocks` | 0 (off) | capacity of the process-wide shared KV tier, in blocks (above) |
 | `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier |
@@ -456,17 +456,42 @@ batched prefills (`prefill_pass_ms: {"intercept_ms", "ms_per_token"}`, from a
 concurrent sweep): a lone request costs its table value, a pass that prefills
 several requests costs the pass-total form and never less than the table
 value of its largest request; or, without a table, from the polynomial
-`prefill_fit_ms` / `prefill_ms` (`{"a","b","c"}` or `[a,b,c]`). Decode is
+`prefill_fit_ms` / `prefill_ms` (`{"a","b","c"}` or `[a,b,c]`). A prefill
+point table that repeats a token count fails the load. Decode comes
+either from an optional point table over the number of requests decoding
+together (`decode_table_vs_batch_ms: [[batch, ms], ...]`, at least two
+two-number pairs with distinct `batch >= 1` and `ms >= 0`, paired with a
+prefill point table; malformed entries fail loudly instead of being ignored),
+interpolated linearly by the same rule as prefill (the first value below the
+first point, linear between points, and the last segment's slope clamped to at
+least zero beyond the last point) — when present it replaces the utilisation
+polynomial and makes that polynomial optional (the `calibrate` binary does not
+yet write this key); or, without the table, from
 `decode_fit_vs_utilisation_ms` / `decode_ms` (`{"d","e","f"}` or `[d,e,f]`, ms
-over KV utilisation); capacity is `kv_capacity_tokens` or
+over KV utilisation). A pass whose total modelled time (prefill, decode and
+shared-tier restore combined) is zero still takes the scheduler's 1 ms floor
+while work remains, as with a zero-cost `--timing linear`. Capacity is
+`kv_capacity_tokens` or
 `kv_capacity_blocks` with `block_size`; `request_overhead_ms` shifts every
 event of a stream. Unknown keys are ignored, and `--block-size`,
 `--kv-tokens`/`--kv-blocks` and `--request-overhead-ms` given explicitly win
 over the file (a restricted pool is, for example, `--kv-blocks 12000
---block-size 16`); the decode fit's utilisation is still read against the
-file's `kv_capacity_tokens`, so a smaller pool changes how much fits, not
-how long a decode step takes. The defaults stay AISimulate's uncalibrated
+--block-size 16`); with a decode polynomial its utilisation is still read
+against the file's `kv_capacity_tokens` so a smaller pool changes how much
+fits, not how long a decode step takes, while a file with
+`decode_table_vs_batch_ms` does not read utilisation at all (`--worker-pass-time-scale`
+still multiplies every pass). The defaults stay AISimulate's uncalibrated
 baseline.
+
+Example calibration file with a decode batch table (illustrative round numbers):
+
+```json
+{
+  "prefill_table_ms": [[1, 20], [1024, 70], [4096, 100]],
+  "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
+  "kv_capacity_tokens": 524288
+}
+```
 
 Agreement with hardware is the caller's problem: AISimulate's published
 agreement for these polynomials (mean absolute percentage error 48.5% on TTFT,
