@@ -241,14 +241,10 @@ impl ChainIndex {
 
 #[inline(never)]
 fn match_prefix<T>(req: &[T], hashes: &[AtomicU64], hash_of: &impl Fn(&T) -> u64) -> usize {
-    let (mut i, n) = (0, req.len().min(hashes.len()));
-    while i + 1 < n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed) {
-        if hash_of(&req[i + 1]) != hashes[i + 1].load(Ordering::Relaxed) {
-            return i + 1;
-        }
-        i += 2;
-    }
-    i + usize::from(i + 1 == n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed))
+    let eq = |k: usize| hash_of(&req[k]) == hashes[k].load(Ordering::Relaxed);
+    let (n, pair) = (req.len().min(hashes.len()), |k| eq(2 * k) && eq(2 * k + 1));
+    let i = 2 * Option::unwrap_or((0..n / 2).position(|k| !pair(k)), n / 2);
+    i + usize::from(i < n && eq(i))
 }
 
 /// Every word of one score comes before the next score or the next single worker.

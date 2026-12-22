@@ -1493,6 +1493,11 @@ impl ChainIndex {
                                 blocks.len() - remaining.len(),
                                 pending,
                             )
+                            .or_else(|e| {
+                                offset = end;
+                                let g = self.hot_grow(worker, run_id, remaining);
+                                g.then_some(Some((run_id, expected))).ok_or(e)
+                            })
                         }
                         InRun::ContinueAt(rest, at) => {
                             remaining = rest;
@@ -1514,9 +1519,9 @@ impl ChainIndex {
                     drop(meta);
                     match next {
                         Ok(Some((child, generation))) => {
+                            offset = if child == run_id { offset } else { 0 };
                             run_id = child;
                             expected = generation;
-                            offset = 0;
                         }
                         Ok(None) => return Walk::Done,
                         Err(AtCap) => return Walk::AtCap(0),
@@ -1687,12 +1692,7 @@ impl ChainIndex {
             offset <= len,
             "a child hangs off the run: {offset} <= {len}"
         );
-        let own_leaf = offset == len
-            && !is_root(run_id)
-            && children == NONE
-            && writer.forwards.load(Ordering::Relaxed) == NONE
-            && run.version.load(Ordering::Relaxed) & HOT_MASK == 0
-            && covered_only_by(coverage, worker, self.coverage_words());
+        let own_leaf = self.leaf(run_id, coverage, worker, offset) == Some(0);
         let (target, first) = if own_leaf {
             self.append(&run, writer, remaining)?;
             (run_id, len)
@@ -1756,9 +1756,8 @@ impl ChainIndex {
         let base = run.base.load(Ordering::Relaxed) as usize;
         let len = run.len();
         let header = self.arena.array_header(block);
-        let (used, class) = unpack_array(header.load(Ordering::Acquire));
         let end = base + len;
-        if used as usize == end && end + blocks.len() <= class_capacity(class) {
+        if self.fits_in_place(run, blocks.len()) {
             // Only this locked trailing run ends at `used`; adding `blocks.len()` stays within
             // `ARRAY_USED_MASK` and commutes with concurrent `refs` updates in bits 28..64.
             header.fetch_add(blocks.len() as u64, Ordering::AcqRel);
@@ -2095,8 +2094,7 @@ impl ChainIndex {
                 .map(|(_, child, _)| child)
                 .collect();
             if let [only] = children[..] {
-                self.switch_hot(run_id, true);
-                self.switch_hot(only, true);
+                let _ = (self.switch_hot(run_id, true), self.switch_hot(only, true));
                 let (child_window, _) = self.slab.run(only).snapshot();
                 let parent_words = self.slab.coverage(run_id).to_words();
                 let child_words = self.slab.coverage(only).to_words();
