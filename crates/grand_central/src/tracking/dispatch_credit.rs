@@ -664,6 +664,16 @@ pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
 
     fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)>;
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn entry_non_empty(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
+        self.entry(row)
+    }
 }
 
 impl DispatchCreditPass<'_> {
@@ -707,6 +717,17 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
     #[inline(always)]
     fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
         let since = self.ranks.get(&(row.id, row.dp_rank))?;
+        Some((since, (self.through)(row.load_sampled_at_micros)))
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.ranks.is_empty()
+    }
+
+    #[inline(always)]
+    fn entry_non_empty(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
+        let since = self.ranks.get_non_empty(&(row.id, row.dp_rank))?;
         Some((since, (self.through)(row.load_sampled_at_micros)))
     }
 }

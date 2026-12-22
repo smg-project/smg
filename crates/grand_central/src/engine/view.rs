@@ -378,6 +378,10 @@ pub struct LoadRow {
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
+    /// Running prefill token-work estimated by the engine (`0` when unreported).
+    pub running_prefill_tokens: u32,
+    /// Whether the report states running prefill work; host-only.
+    pub running_prefill_reported: bool,
     /// KV-cache usage, in permille.
     pub kv_usage_permille: u16,
     /// The share of the KV cache the running requests hold, in permille.

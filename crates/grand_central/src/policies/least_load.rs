@@ -230,7 +230,29 @@ impl LeastLoad {
     }
 
     #[inline(always)]
+    fn uses_running_prefill(role: Role) -> bool {
+        matches!(role, Role::Single | Role::Prefill)
+    }
+
+    #[inline(always)]
     fn owed_row(
+        &self,
+        role: Role,
+        r: &LoadRow,
+        in_flight: u32,
+        sent: SentCredit,
+        running_mean: f32,
+        active: Option<(u32, u32)>,
+    ) -> f32 {
+        if Self::uses_running_prefill(role) {
+            self.owed_row_with::<true>(r, in_flight, sent, running_mean, active)
+        } else {
+            self.owed_row_with::<false>(r, in_flight, sent, running_mean, active)
+        }
+    }
+
+    #[inline(always)]
+    fn owed_row_with<const USES_PREFILL: bool>(
         &self,
         r: &LoadRow,
         in_flight: u32,
@@ -253,9 +275,12 @@ impl LeastLoad {
         } else {
             (mean_reqs + u64::from(r.queued), sent.tokens)
         };
-        exact_tokens as f32
-            + mean_reqs as f32 * self.mean_prefill_tokens as f32
-            + r.running as f32 * running_mean
+        let running_work = if USES_PREFILL && r.running_prefill_reported {
+            r.running_prefill_tokens as f32
+        } else {
+            r.running as f32 * running_mean
+        };
+        exact_tokens as f32 + mean_reqs as f32 * self.mean_prefill_tokens as f32 + running_work
     }
 
     #[inline(always)]
@@ -366,7 +391,7 @@ impl LeastLoad {
 
     /// A measured decoder keeps its KV price. Only count-based prices can deduct ended requests.
     #[inline(always)]
-    fn owed_for(
+    fn owed_for<const USES_PREFILL: bool>(
         &self,
         facts: &RequestFacts<'_>,
         (c, r): (&Candidate, &LoadRow),
@@ -386,7 +411,7 @@ impl LeastLoad {
         } else {
             SentCredit::default()
         };
-        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+        Ok(self.owed_row_with::<USES_PREFILL>(r, facts.in_flight(c), sent, mean, active))
     }
 
     #[cold]
@@ -413,16 +438,22 @@ impl LeastLoad {
         } else {
             (u64::from(ended.saturating_sub(r.queued)).min(cap) as u32, 0)
         };
+        let running_left = r.running.saturating_sub(drop_run);
         let less = LoadRow {
-            running: r.running.saturating_sub(drop_run),
+            running: running_left,
             queued: r.queued - drop_q,
+            running_prefill_tokens: if drop_run > 0 && running_left == 0 {
+                0
+            } else {
+                r.running_prefill_tokens
+            },
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        Some(self.owed_row(&less, in_flight, sent, mean, None))
+        Some(self.owed_row(c.role, &less, in_flight, sent, mean, None))
     }
 
-    #[inline(never)]
+    #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the walk writes what it met in place, and its answer is the one word more"
@@ -437,6 +468,31 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
+        if sends.is_empty() {
+            self.walk_rows::<SUMS, KV, false>(facts, candidates, rows, out, load, sends, walked);
+        } else {
+            self.walk_rows::<SUMS, KV, true>(facts, candidates, rows, out, load, sends, walked);
+        }
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the walk writes what it met in place, and its answer is the one word more"
+    )]
+    fn walk_rows<const SUMS: bool, const KV: bool, const HAS_SENDS: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &impl ReportedSends,
+        walked: &mut Walked,
+    ) {
+        if HAS_SENDS && sends.is_empty() {
+            return;
+        }
         let prefill_mean = self.mean_prefill_tokens as f32;
         let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
         let mut kv = if KV { facts.decode_kv } else { None };
@@ -453,14 +509,35 @@ impl LeastLoad {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => 'row: {
+                    let entry = if HAS_SENDS {
+                        sends.entry_non_empty(c)
+                    } else {
+                        None
+                    };
+                    if !KV && c.role == Role::Single {
+                        let owed = match self.owed_for::<true>(
+                            facts,
+                            (c, report),
+                            entry,
+                            single_mean,
+                            None,
+                        ) {
+                            Ok(owed) | Err(owed) => owed,
+                        };
+                        break 'row self.wait_of(report, owed, self.default_throughput);
+                    }
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
                         prefill_mean
                     };
-                    let entry = sends.entry(c);
-                    let price =
-                        |active| self.owed_for(facts, (c, report), entry, running_mean, active);
+                    let price = |active| {
+                        if Self::uses_running_prefill(c.role) {
+                            self.owed_for::<true>(facts, (c, report), entry, running_mean, active)
+                        } else {
+                            self.owed_for::<false>(facts, (c, report), entry, running_mean, active)
+                        }
+                    };
                     let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
                         let slot = c.decode_slot?;
                         #[cfg(feature = "in-process")]
@@ -594,7 +671,55 @@ impl LeastLoad {
         if let Some(view) = facts.decode_kv {
             return self.reported_pair_kv(facts, view, (c0, c1), (r0, r1), sends, (o0, o1));
         }
-        self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, (None, None, 0), (o0, o1))
+        if c0.role == Role::Single && c1.role == Role::Single {
+            return self.reported_pair_single(facts, (c0, c1), (r0, r1), sends, (o0, o1));
+        }
+        if c0.role == Role::Prefill && c1.role == Role::Prefill {
+            return self.reported_pair_with::<1>(
+                facts,
+                (c0, c1),
+                (r0, r1),
+                sends,
+                (None, None, 0),
+                (o0, o1),
+            );
+        }
+        if c0.role == Role::Decode && c1.role == Role::Decode {
+            return self.reported_pair_with::<0>(
+                facts,
+                (c0, c1),
+                (r0, r1),
+                sends,
+                (None, None, 0),
+                (o0, o1),
+            );
+        }
+        self.reported_pair_with::<2>(facts, (c0, c1), (r0, r1), sends, (None, None, 0), (o0, o1))
+    }
+
+    #[inline(always)]
+    fn reported_pair_single(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c0, c1): (&Candidate, &Candidate),
+        (r0, r1): (&LoadRow, &LoadRow),
+        sends: &impl ReportedSends,
+        (o0, o1): (&mut f32, &mut f32),
+    ) -> TieBand {
+        let single_mean = self.mean_prefill_tokens as f32 * SINGLE_RUNNING_SHARE;
+        let has_sends = !sends.is_empty();
+        let wait = |c: &Candidate, r: &LoadRow| {
+            let entry = if has_sends {
+                sends.entry_non_empty(c)
+            } else {
+                None
+            };
+            let owed = match self.owed_for::<true>(facts, (c, r), entry, single_mean, None) {
+                Ok(owed) | Err(owed) => owed,
+            };
+            self.wait_of(r, owed, self.default_throughput)
+        };
+        Self::normalize_pair(wait(c0, r0), wait(c1, r1), o0, o1)
     }
 
     #[inline(never)]
@@ -634,11 +759,15 @@ impl LeastLoad {
             ),
             None => (None, None, 0),
         };
-        self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
+        if c0.role == Role::Decode && c1.role == Role::Decode {
+            self.reported_pair_with::<0>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
+        } else {
+            self.reported_pair_with::<2>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
+        }
     }
 
     #[inline(always)]
-    fn reported_pair_with(
+    fn reported_pair_with<const PREFILL: u8>(
         &self,
         facts: &RequestFacts<'_>,
         (c0, c1): (&Candidate, &Candidate),
@@ -659,16 +788,24 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
+        let has_sends = !sends.is_empty();
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
+            let entry = if has_sends {
+                sends.entry_non_empty(c)
+            } else {
+                None
+            };
+            let active = active_tokens.map(|tokens| (tokens, pool_mean));
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            self.owed_for(
-                facts,
-                (c, r),
-                sends.entry(c),
-                running_mean,
-                active_tokens.map(|tokens| (tokens, pool_mean)),
-            )
-            .unwrap_or_else(|owed| owed)
+            let priced = match PREFILL {
+                0 => self.owed_for::<false>(facts, (c, r), entry, running_mean, active),
+                1 => self.owed_for::<true>(facts, (c, r), entry, running_mean, active),
+                _ if Self::uses_running_prefill(c.role) => {
+                    self.owed_for::<true>(facts, (c, r), entry, running_mean, active)
+                }
+                _ => self.owed_for::<false>(facts, (c, r), entry, running_mean, active),
+            };
+            priced.unwrap_or_else(|owed| owed)
         };
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0, a0), drain(c0, s0, s1)),

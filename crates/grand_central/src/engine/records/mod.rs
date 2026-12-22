@@ -428,11 +428,20 @@ impl<'a> Live<'a> {
                 }
             }
         } else {
-            for (row, state) in rows.iter_mut().zip(states) {
-                Self::state_as(state.as_ref(), row);
-                if AGED {
-                    self.stamp(row);
-                }
+            self.states_over_plain::<AGED>(rows, states);
+        }
+    }
+
+    #[inline(never)]
+    fn states_over_plain<const AGED: bool>(
+        &self,
+        rows: &mut [Candidate],
+        states: &[Arc<WorkerRuntime>],
+    ) {
+        for (row, state) in rows.iter_mut().zip(states) {
+            Self::state_as(state.as_ref(), row);
+            if AGED {
+                self.stamp(row);
             }
         }
     }
@@ -457,7 +466,7 @@ impl<'a> Live<'a> {
     fn stamp(&self, row: &mut Candidate) {
         if let Some(load) = &mut row.load {
             let micros = self.now_micros.saturating_sub(row.load_sampled_at_micros);
-            load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
+            load.report_age_ms = (micros / 1_000).min(u64::from(u32::MAX)) as u32;
         }
     }
 }

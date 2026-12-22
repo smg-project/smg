@@ -626,7 +626,7 @@ impl LeastCost {
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
         counts: impl Fn(&Candidate) -> u32,
     ) -> (CostBounds, bool) {
-        let resident = self.terms.resident_tokens != 0.0;
+        let resident = self.terms.names_optional_tokens();
         let waiting = self.terms.waiting_uncached_tokens != 0.0;
         match (resident, waiting) {
             (false, false) => {

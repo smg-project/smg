@@ -11,7 +11,7 @@ pub(crate) enum CostTerm {
 }
 
 impl CostTerm {
-    pub(crate) const NAMES: [(&str, Self); 9] = [
+    pub(crate) const NAMES: [(&str, Self); 10] = [
         ("candidate.in_flight", Self::InFlight),
         ("load.active_kv_permille", Self::Load(LoadField::ActiveKv)),
         ("load.kv_usage_permille", Self::Load(LoadField::KvUsage)),
@@ -21,6 +21,10 @@ impl CostTerm {
             Self::Load(LoadField::ResidentTokens),
         ),
         ("load.running", Self::Load(LoadField::Running)),
+        (
+            "load.running_prefill_tokens",
+            Self::Load(LoadField::RunningPrefillTokens),
+        ),
         (
             "load.waiting_uncached_tokens",
             Self::Load(LoadField::WaitingUncachedTokens),
@@ -53,6 +57,7 @@ pub(crate) fn signal_named(written: &str) -> Option<&str> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LoadField {
     Running,
+    RunningPrefillTokens,
     Queued,
     WaitingUncachedTokens,
     KvUsage,
@@ -68,6 +73,7 @@ pub(crate) struct Coefficients {
     queued: f64,
     pub(crate) resident_tokens: f64,
     running: f64,
+    pub(crate) running_prefill_tokens: f64,
     pub(crate) waiting_uncached_tokens: f64,
     pub(crate) sent_requests: f64,
     pub(crate) sent_tokens: f64,
@@ -85,6 +91,7 @@ impl Coefficients {
                     LoadField::Queued => &mut coefficients.queued,
                     LoadField::ResidentTokens => &mut coefficients.resident_tokens,
                     LoadField::Running => &mut coefficients.running,
+                    LoadField::RunningPrefillTokens => &mut coefficients.running_prefill_tokens,
                     LoadField::WaitingUncachedTokens => &mut coefficients.waiting_uncached_tokens,
                 },
                 CostTerm::SentRequests => &mut coefficients.sent_requests,
@@ -97,6 +104,10 @@ impl Coefficients {
             *field = coefficient;
         }
         coefficients
+    }
+
+    pub(crate) fn names_optional_tokens(&self) -> bool {
+        self.resident_tokens != 0.0 || self.running_prefill_tokens != 0.0
     }
 
     pub(crate) fn names_kv_or_running(&self) -> bool {
@@ -119,7 +130,7 @@ impl Coefficients {
     /// A missing named value ends the sum under `over_least` and adds nothing otherwise.
     #[inline(always)]
     pub(crate) fn add_report<
-        const RESIDENT: bool,
+        const OPTIONAL: bool,
         const WAITING: bool,
         const KV_OR_RUNNING: bool,
     >(
@@ -133,7 +144,7 @@ impl Coefficients {
             sum += f64::from(row.kv_usage_permille) * self.kv_usage;
         }
         sum += f64::from(row.queued) * self.queued;
-        if RESIDENT {
+        if OPTIONAL && self.resident_tokens != 0.0 {
             if row.resident_counted {
                 sum += f64::from(row.resident_tokens) * self.resident_tokens;
             } else if over_least {
@@ -142,6 +153,13 @@ impl Coefficients {
         }
         if KV_OR_RUNNING {
             sum += f64::from(row.running) * self.running;
+        }
+        if OPTIONAL && self.running_prefill_tokens != 0.0 {
+            if row.running_prefill_reported {
+                sum += f64::from(row.running_prefill_tokens) * self.running_prefill_tokens;
+            } else if over_least {
+                return None;
+            }
         }
         if WAITING {
             // A queue reported by depth alone gives no count of its tokens.
@@ -157,10 +175,12 @@ impl Coefficients {
     #[cfg(feature = "in-process")]
     pub(crate) fn report_sum(&self, row: &LoadRow) -> Option<f64> {
         let lacks_resident = self.resident_tokens != 0.0 && !row.resident_counted;
+        let lacks_running_prefill =
+            self.running_prefill_tokens != 0.0 && !row.running_prefill_reported;
         let lacks_waiting = self.waiting_uncached_tokens != 0.0
             && row.waiting_uncached_tokens == 0
             && row.queued != 0;
-        if lacks_resident || lacks_waiting {
+        if lacks_resident || lacks_running_prefill || lacks_waiting {
             return None;
         }
         self.add_report::<true, true, true>(0.0, row, false)

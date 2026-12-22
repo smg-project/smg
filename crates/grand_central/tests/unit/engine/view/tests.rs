@@ -137,7 +137,7 @@ fn a_candidate_rows_fields_take_119_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(119));
+    assert_eq!(ends.into_iter().max(), Some(123));
 }
 
 #[test]
@@ -289,10 +289,8 @@ fn rows_named_in_the_columns_place_read_what_each_holds() {
 
 #[test]
 fn the_load_row_holds_its_resident_count_flag_in_its_padding() {
-    // 34 bytes of fields in a row aligned to four: the flag adds no
-    // byte, and an optional row needs no tag beside it.
-    assert_eq!(size_of::<LoadRow>(), 36);
-    assert_eq!(size_of::<Option<LoadRow>>(), 36);
+    assert_eq!(size_of::<LoadRow>(), 40);
+    assert_eq!(size_of::<Option<LoadRow>>(), 40);
 }
 
 #[test]

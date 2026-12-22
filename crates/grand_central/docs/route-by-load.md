@@ -46,14 +46,14 @@ Grand Central reads three kinds of number about a worker:
 
 | Kind | Names in a spec | Where it comes from |
 |---|---|---|
-| The worker's load report | `load.running`, `load.queued`, `load.waiting_uncached_tokens`, `load.kv_usage_permille`, `load.active_kv_permille`, `load.resident_tokens` | Polled from the worker, or pushed by the worker on a stream it keeps open. |
+| The worker's load report | `load.running`, `load.running_prefill_tokens`, `load.queued`, `load.waiting_uncached_tokens`, `load.kv_usage_permille`, `load.active_kv_permille`, `load.resident_tokens` | Polled from the worker, or pushed by the worker on a stream it keeps open. |
 | Requests sent since that report | `sent.requests`, `sent.tokens` | Counted by Grand Central as its gateway sends. |
 | Requests in flight | `candidate.in_flight` | Counted by the gateway. |
 
 gRPC workers push their load on the `SubscribeKvEvents` stream.
 The gateway polls HTTP workers every 10 seconds by default.
 Set the HTTP interval in seconds with `--load-monitor-interval` or in milliseconds with `--load-monitor-interval-ms` (minimum 100 ms).
-`load.resident_tokens` is there only when the worker's report counts it.
+`load.resident_tokens` and `load.running_prefill_tokens` are there only when the worker's report states them.
 
 A few words on this page need explaining:
 
@@ -98,6 +98,8 @@ It divides the worker's queued and running work, in tokens, by its drain rate: t
 It adds a penalty that grows as active KV usage nears full.
 Where no worker reports at all, it compares the counts of requests in flight.
 A request whose prompt size is not known when it is sent counts as `mean_prefill_tokens` tokens.
+
+When a `single` or `prefill` worker reports running prefill tokens, `least-load` uses that count in place of the running-request estimate.
 
 | Parameter | Default |
 |---|---|

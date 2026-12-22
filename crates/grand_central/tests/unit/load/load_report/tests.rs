@@ -833,3 +833,52 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
     assert_eq!(full_scores, [0.0, 0.5]);
 }
+
+#[test]
+fn running_prefill_tokens_sum_over_complete_ranks_and_saturate() {
+    let now = Instant::now();
+    let stating = |tokens: Option<f64>| {
+        let mut r = rank(1, 0, 0.1, 40.0, None);
+        r.estimated_running_prefill_tokens = tokens;
+        r
+    };
+    let row_of = |loads: Vec<SchedulerLoadSnapshot>, dp_rank_count: i32| {
+        let mut rep = report(loads);
+        rep.dp_rank_count = dp_rank_count;
+        let row = load_row(&rep, Role::Single, now, now, SignalSource::Events);
+        (row.running_prefill_tokens, row.running_prefill_reported)
+    };
+
+    assert_eq!(row_of(vec![stating(None)], 1), (0, false));
+    assert_eq!(row_of(vec![stating(Some(0.0))], 1), (0, true));
+    assert_eq!(
+        row_of(vec![stating(Some(40_000.4)), stating(Some(60_000.6))], 2),
+        (100_001, true)
+    );
+    assert_eq!(
+        row_of(vec![stating(Some(100.0)), stating(None)], 2),
+        (0, false)
+    );
+    assert_eq!(row_of(vec![stating(Some(100.0))], 2), (0, false));
+    assert_eq!(row_of(vec![], 0), (0, false));
+    assert_eq!(row_of(vec![stating(Some(-1.0))], 1), (0, false));
+    assert_eq!(row_of(vec![stating(Some(f64::NAN))], 1), (0, false));
+    assert_eq!(row_of(vec![stating(Some(f64::INFINITY))], 1), (0, false));
+    assert_eq!(
+        row_of(
+            vec![
+                stating(Some(3_000_000_000.0)),
+                stating(Some(3_000_000_000.0))
+            ],
+            2
+        ),
+        (u32::MAX, true)
+    );
+    assert_eq!(
+        row_of(vec![stating(Some(f64::MAX)), stating(Some(f64::MAX))], 2),
+        (u32::MAX, true)
+    );
+    let mut excluded = stating(Some(500.0));
+    excluded.verdict_excluded = true;
+    assert_eq!(row_of(vec![excluded, stating(Some(200.0))], 2), (0, false));
+}

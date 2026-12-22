@@ -103,13 +103,14 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
     }
 }
 
-const COST_TERMS: [(&str, f64); 7] = [
+const COST_TERMS: [(&str, f64); 8] = [
     ("candidate.in_flight", 9.9e14),
     ("load.active_kv_permille", -1.25),
     ("load.kv_usage_permille", 0.75),
     ("load.queued", -9.9e14),
     ("load.resident_tokens", 0.5),
     ("load.running", -0.25),
+    ("load.running_prefill_tokens", 1.5),
     ("load.waiting_uncached_tokens", 2.75),
 ];
 
@@ -150,6 +151,8 @@ fn field_sums_match_the_terms_read_in_name_order() {
                 active_kv_permille: draw.below(1_001) as u16,
                 resident_tokens: draw.next_u64() as u32,
                 resident_counted: position.is_multiple_of(3),
+                running_prefill_tokens: draw.next_u64() as u32,
+                running_prefill_reported: position.is_multiple_of(4),
                 ..LoadRow::default()
             });
             row
@@ -204,20 +207,23 @@ fn a_document_with_one_term_costs_its_field_times_the_coefficient() {
         queued: 29,
         resident_tokens: 31,
         running: 37,
-        waiting_uncached_tokens: 41,
+        running_prefill_tokens: 41,
+        running_prefill_reported: true,
+        waiting_uncached_tokens: 43,
         resident_counted: true,
         ..LoadRow::default()
     });
     let zero = Candidate {
         load: Some(LoadRow {
             resident_counted: true,
+            running_prefill_reported: true,
             ..LoadRow::default()
         }),
         ..candidate(1, 0)
     };
     let facts = RequestFacts::default();
     let mut costs = Vec::new();
-    for ((name, _), value) in COST_TERMS.into_iter().zip([17, 19, 23, 29, 31, 37, 41]) {
+    for ((name, _), value) in COST_TERMS.into_iter().zip([17, 19, 23, 29, 31, 37, 41, 43]) {
         let params: LeastCostParams = serde_yaml::from_str(&format!(
             "terms: {{{name}: -2.5}}\nunreported: missing-as-zero"
         ))

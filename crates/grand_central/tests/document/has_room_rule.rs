@@ -745,3 +745,22 @@ fn a_rule_that_leaves_its_capacity_out_is_refused_at_the_words_path() {
         "profiles.p.filter[0].has-room.capacity_per_worker = unset is not a finite number above zero, or a declared signal written signal.<name>"
     );
 }
+
+#[test]
+fn has_room_reads_running_prefill_tokens_and_drops_unreported() {
+    let policy = policy(
+        r#"{"has-room":{"used":{"load.running_prefill_tokens":1},"capacity_per_worker":10000}}"#,
+    );
+    let make = |position: u32, reported: Option<u32>| {
+        let mut r = row(position, 0);
+        if let Some(load) = r.load.as_mut() {
+            if let Some(tokens) = reported {
+                load.running_prefill_tokens = tokens;
+                load.running_prefill_reported = true;
+            }
+        }
+        r
+    };
+    let rows = [make(0, Some(2_000)), make(1, Some(50_000)), make(2, None)];
+    assert_eq!(kept(&policy, 0, &request(0), &rows), [0]);
+}

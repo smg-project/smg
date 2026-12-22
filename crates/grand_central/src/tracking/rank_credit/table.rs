@@ -23,11 +23,22 @@ pub(crate) struct RankRows<'a> {
 
 impl<'a> RankRows<'a> {
     #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline(always)]
     pub(crate) fn get(&self, rank: &RankKey) -> Option<&'a Arc<RankCredit>> {
         if self.slots.is_empty() {
             return None;
         }
-        let mask = self.slots.len() - 1;
+        self.get_non_empty(rank)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_non_empty(&self, rank: &RankKey) -> Option<&'a Arc<RankCredit>> {
+        debug_assert!(!self.slots.is_empty());
+        let mask = self.slots.len().wrapping_sub(1);
         let mut at = RankTable::start(rank) & mask;
         loop {
             match self.slots.get(at)? {

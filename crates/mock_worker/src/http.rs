@@ -225,6 +225,9 @@ async fn loads(State(state): State<Arc<AppState>>) -> Response {
     if let Some(active) = fields.active_token_usage {
         value["active_token_usage"] = json!(active);
     }
+    if let Some(running_prefill) = fields.estimated_running_prefill_tokens {
+        value["estimated_running_prefill_tokens"] = json!(running_prefill);
+    }
     if let Some(values) = fields.values {
         value["values"] = values
             .iter()

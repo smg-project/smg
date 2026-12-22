@@ -109,17 +109,19 @@ enum Term {
     KvUsage,
     ActiveKv,
     ResidentTokens,
+    RunningPrefillTokens,
     WaitingUncachedTokens,
 }
 
 impl Term {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::InFlight,
         Self::Running,
         Self::Queued,
         Self::KvUsage,
         Self::ActiveKv,
         Self::ResidentTokens,
+        Self::RunningPrefillTokens,
         Self::WaitingUncachedTokens,
     ];
 
@@ -131,6 +133,7 @@ impl Term {
             Self::KvUsage => "load.kv_usage_permille",
             Self::ActiveKv => "load.active_kv_permille",
             Self::ResidentTokens => "load.resident_tokens",
+            Self::RunningPrefillTokens => "load.running_prefill_tokens",
             Self::WaitingUncachedTokens => "load.waiting_uncached_tokens",
         }
     }
@@ -149,6 +152,10 @@ impl Term {
             Self::ResidentTokens => {
                 let report = row.load.filter(|report| report.resident_counted)?;
                 report.resident_tokens
+            }
+            Self::RunningPrefillTokens => {
+                let report = row.load.filter(|report| report.running_prefill_reported)?;
+                report.running_prefill_tokens
             }
             Self::WaitingUncachedTokens => {
                 let report = row.load?;
@@ -630,6 +637,8 @@ fn generate_report(generator: &mut Generator) -> LoadRow {
     let context = generator.one_of(&[0, 256, 512, 1024]);
     report.resident_tokens = context * (report.running + report.queued);
     report.resident_counted = !generator.one_in(4);
+    report.running_prefill_tokens = context * report.running;
+    report.running_prefill_reported = !generator.one_in(4);
     report.waiting_uncached_tokens = if generator.one_in(4) {
         0
     } else {

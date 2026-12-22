@@ -327,6 +327,7 @@ load.kv_usage_permille
 load.queued
 load.resident_tokens
 load.running
+load.running_prefill_tokens
 load.waiting_uncached_tokens
 request.max_output_tokens
 request.prompt_tokens
@@ -351,6 +352,7 @@ load.kv_usage_permille
 load.queued
 load.resident_tokens
 load.running
+load.running_prefill_tokens
 load.waiting_uncached_tokens
 sent.requests
 sent.tokens

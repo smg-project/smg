@@ -618,7 +618,7 @@ engines do not expose:
   them. It takes `num_running_reqs`, `num_waiting_reqs`,
   `num_waiting_uncached_tokens`, `num_used_tokens`, `max_total_num_tokens`,
   `max_running_requests`, `token_usage`, `active_token_usage`,
-  `num_resident_tokens` and `values`. Each named value has a `name` and a
+  `estimated_running_prefill_tokens`, `num_resident_tokens` and `values`. Each named value has a `name` and a
   `value`, with an optional `unit` and `age_ms`. Common fields apply to
   every rank. An optional `ranks` array has one object per rank, in order,
   whose fields take precedence on that rank. A count is not negative. A

@@ -257,7 +257,7 @@ pub struct StateLoad {
     pub rank: Written<u32>,
 }
 
-const LOAD_FIELDS: [&str; 11] = [
+const LOAD_FIELDS: [&str; 12] = [
     "num_running_reqs",
     "num_waiting_reqs",
     "num_waiting_uncached_tokens",
@@ -266,6 +266,7 @@ const LOAD_FIELDS: [&str; 11] = [
     "max_running_requests",
     "token_usage",
     "active_token_usage",
+    "estimated_running_prefill_tokens",
     "num_resident_tokens",
     "values",
     "ranks",
