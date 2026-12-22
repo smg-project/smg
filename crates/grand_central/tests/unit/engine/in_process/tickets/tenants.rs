@@ -7,6 +7,7 @@ const AGE: Duration = Duration::from_millis(500);
 const LARGE: Part = Part {
     tokens: 64,
     uncached: 0,
+    output: 0,
 };
 
 const A: u64 = 0xA;

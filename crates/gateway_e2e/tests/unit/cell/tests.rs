@@ -276,7 +276,7 @@ fn steps_conditions_and_expectations_require_one_kind_with_a_value() {
         (
             entry,
             "- {}",
-            "an expectation is one of `answers`, `received`, `peak` and `metric`",
+            "an expectation is one of `answers`, `received`, `calls`, `peak` and `metric`",
         ),
     ] {
         let refusal = refusal(&edited(from, to));
@@ -4078,4 +4078,98 @@ expect:
             && got.contains("`send.ends`"),
         "unexpected refusal: {got}"
     );
+}
+
+#[test]
+fn remote_tokenizer_calls_expectation_and_zero_gateways_under_controller_validate() {
+    let ok = "\
+shows: Standalone controller registers a gRPC worker without fetching its tokenizer.
+controller: { replicas: [lead] }
+gateways: []
+workers: [{ name: a, wire: grpc, tokenizer: remote }]
+script:
+  - until: { metric: { of: lead, name: smg_policy_admission_load_limit_workers, is: 1 } }
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - calls: { method: get_model_info, worker: { a: { min: 1 } } }
+";
+    let parsed = parse(ok).unwrap();
+    assert!(parsed.gateway_names().is_empty());
+    assert!(parsed.harness_flags().next().is_none());
+
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, tokenizer: remote }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` requires `wire: grpc`",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "the cell has no gateway to send `one` to",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { metric: { name: smg_policy_hosts, is: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "set `metric.of` to the controller replica",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }, { calls: { method: get_tokenizer, worker: { gone: 0 } } }]\n",
+            "no worker is named `gone`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn zero_gateways_refuses_leave_replace_spec_and_report_read() {
+    for (text, want) in [
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ leave: a }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`leave` with no gateway is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ replace: a }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`replace` with no gateway is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ spec: { file: other.yaml } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`spec` under `controller` is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { report_read: { worker: a, running: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`until.report_read` under `controller` is not supported yet",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn remote_tokenizer_refuses_trtllm_wire_and_advertised_flag() {
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire, trtllm] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` is not served on `--grpc-wire trtllm`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire=trtllm] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` is not served on `--grpc-wire trtllm`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, args: [--advertised-tokenizer-path, /tmp/t] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`--advertised-tokenizer-path`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+
+    let ok_vllm = "\
+shows: Remote tokenizer works on vllm wire.
+workers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire, vllm] }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    parse(ok_vllm).unwrap();
 }

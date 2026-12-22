@@ -13,6 +13,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
 | `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. Every worker in a cell speaks one wire. Over `grpc`, a send `to` a worker is not supported yet, and an open send with a `body` is supported only for a single-request body on `/v1/chat/completions` or `/v1/completions` (no batched prompts, no non-object body, and no `n` other than 1 on disaggregated workers). |
+| `workers[].tokenizer` | `local` or `remote`, on `grpc` workers: unwritten (`local`), the harness passes the fixture directory to both worker and gateway; `remote` omits `--tokenizer-path` on the gateway, keeps the fixture on the worker for local tokenization while advertising an absent path in `GetModelInfo`, and serves the fixture archive on `GetTokenizer`. Refused on `--grpc-wire trtllm`. |
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. A cell with `prefill` and `decode` workers starts each mock worker with `--worker-type` (and a bootstrap port on `prefill`) and starts the gateway with `--pd-disaggregation`, `--prefill` and `--decode`; mixing `single` with pair sides, `encode`, and disaggregated roles under `controller` are refused. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
@@ -20,7 +21,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. No worker bears a replica's name: a step that names a process reaches the replica of that name. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
-| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
+| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. Under `controller`, `[]` runs a standalone controller with no gateway: `join` returns once the discovery file is written (so the script must wait on a controller metric), and `leave` and `replace` are refused. No gateway or controller replica is named `each`. |
 | `not_under` | Neighbouring spec files in the cell's folder under which the cell's expectations must fail: each names `file` (a plain file name other than `cell.yaml` and `spec.yaml`, differing from `spec.yaml`) and an optional `why`. Refused alongside `spec` steps. Entries with axis keys (`mode`, `wire`, `gateways`) are not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
@@ -142,6 +143,7 @@ At least one worker must start at the start, every `joins: later` worker must be
 **`leave`** removes a worker (via `DELETE /workers/{id}` on every gateway, or from the controller's discovery manifest under `controller`) and waits until none lists it: `leave: b`.
 The worker's process stays as it was so its received count stays readable.
 A worker leaves once, and no later `until.report_read` may name it.
+Refused when `gateways` is empty.
 
 **`restart`** ends a running worker process (or starts a killed one again) on the same ports, preserving its earlier received count and receipts: `restart: a`.
 If the worker is listed, the step waits until every gateway lists it as healthy (and ready over gRPC).
@@ -154,7 +156,7 @@ Restarting a gateway without `controller` is not supported yet.
 **`replace`** removes a listed worker, ends its process if running, starts a fresh process on the same ports, and registers it again, waiting until every gateway lists it as healthy under a new worker ID: `replace: a`.
 Its earlier received count and receipts are preserved.
 Under `controller`, `replace: g1` ends a gateway process where one still runs (discarding its open requests after `SIGKILL`) and starts a fresh process on new loopback ports (a new `$HOSTNAME-$port` identity), updating the gateway's URL and metrics address and waiting until it lists every live worker as healthy.
-Replacing a gateway without `controller`, or a controller replica, is not supported yet.
+Replacing a gateway without `controller`, a controller replica, or a worker when `gateways` is empty is not supported yet.
 
 **`kill`** ends a running worker process abruptly without removing it from the gateways, preserving its earlier received count and receipts: `kill: b`.
 A killed worker cannot take direct sends (`send.to`), `state_load` or `health` until a later `restart` or `replace` starts it again.
@@ -198,7 +200,7 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 
 ## The entries of `expect`
 
-Each entry is a map of one key: `answers`, `received` or `metric`.
+Each entry is a map of one key: `answers`, `received`, `calls` or `metric`.
 The key `peak`, the most requests each worker held at once, is not supported yet.
 Nor are `under`, the cases that read the entry, and `why`, written beside the key.
 
@@ -242,6 +244,8 @@ A worker counts generation requests alone.
 `since` and `until` beside the counts, marks between which the counts are read, are not supported yet.
 Nor are `each`, the count of each worker alone, and `fleet`, the workers' count together.
 
+**`calls`** holds each worker's mock-worker admin count (`calls.<method>` on `/admin/ops/all`) for one RPC or HTTP metadata method: `calls: { method: get_tokenizer, worker: { a: 1, b: 0 } }`. `method` is one of `get_loads`, `get_tokenizer`, `get_model_info`, `get_server_info`, `health`, `subscribe_kv_events`, `http_health`, `http_load`, `http_server_info` and `http_model_info`. Counts accumulate across `restart`, `replace` and `kill`, and unlike `received` nothing is subtracted: every caller (the controller and every gateway) counts.
+
 **`metric`** holds one series of a program's metrics page, read when the script has ended.
 
 | Word | What it is |
@@ -260,7 +264,7 @@ A label's value may also be `{ not: x }`, any value but `x`; that is not support
 
 A count is one number, or a map of `min` and `max`: `20`, `{ min: 18 }`, `{ min: 1, max: 3 }`.
 A map names one of the two at least, and so does a header's map of `present`, `min` and `max`: an expectation that holds of every answer is refused.
-So is a count from none up, `{ min: 0 }`, of `worker`, of `received`, of `took_ms` and of `attempts`.
+So is a count from none up, `{ min: 0 }`, of `worker`, of `received`, of `calls`, of `took_ms` and of `attempts`.
 Among the statuses of a send it says that the status may be carried, and in `until` that a report was read.
 
 A text may hold a placeholder:

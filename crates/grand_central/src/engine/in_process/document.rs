@@ -487,6 +487,18 @@ impl InForce {
         Some(&kept.name)
     }
 
+    #[cfg(feature = "follower")]
+    pub(super) fn number_for(
+        &self,
+        mut places: impl Iterator<Item = usize>,
+        name: &[u8],
+    ) -> Option<NonZeroU16> {
+        places.find_map(|at| {
+            let binding = u32::try_from(at).ok()?;
+            self.named(binding, name).ok().flatten()?.1
+        })
+    }
+
     fn nameable(
         &self,
         binding: u32,
