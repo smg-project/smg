@@ -2259,8 +2259,6 @@ fn readmit_circuit_breaker_does_not_skip_when_threshold_failure_holds_breaker_lo
         readmitted,
         "readmit_circuit_breaker must transition Open -> HalfOpen after waiting for in-flight threshold failure"
     );
-    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
-    assert!(worker.is_available());
     assert_eq!(
         summary
             .try_snapshot()
@@ -2268,6 +2266,8 @@ fn readmit_circuit_breaker_does_not_skip_when_threshold_failure_holds_breaker_lo
             .has_available(),
         Some(true)
     );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert!(worker.is_available());
 
     worker.record_circuit_breaker_outcome(false);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
