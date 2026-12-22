@@ -101,4 +101,16 @@ impl RefusalSpec {
     pub(crate) fn status_or(&self, unstated: u16) -> u16 {
         self.status.unwrap_or(unstated)
     }
+
+    pub(crate) fn is_header_name(name: &str) -> bool {
+        let token =
+            |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
+        !name.is_empty() && name.bytes().all(token)
+    }
+
+    pub(crate) fn is_header_value(text: &str) -> bool {
+        text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+            && !text.starts_with(' ')
+            && !text.ends_with(' ')
+    }
 }

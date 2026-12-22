@@ -32,51 +32,57 @@ pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> Applied
         .expect("a controller's catalog takes an admission under count-only")
 }
 
-/// The controller disables `refusal` even if the registry supports it. It sends no client response.
+/// The controller declares `answering_refusal_blocks` so rate-limit, scheduler and `has-capacity`
+/// refusal blocks validate on the standalone controller.
 #[test]
-fn a_controllers_catalog_refuses_a_written_refusal_block() {
-    use crate::document::spec::SpecError;
-
-    let document = r#"{
+fn a_controllers_catalog_accepts_a_written_refusal_block() {
+    let rate_limit_doc = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
           "profiles": { "p": { "pick": "random" } },
           "admissions": { "batch": { "rate_limits": [
-            { "requests_per_minute": 600, "refusal": { "status": 529 } }
+            { "requests_per_minute": 600, "mode": "enforce",
+              "refusal": { "status": 529, "headers": { "x-busy": "limit" } } }
           ] } },
           "bindings": [{ "profile": "p", "admission": "batch" }]
         }"#;
-    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
-    let path = "admissions.batch.rate_limits[0].refusal";
-    let said = StageRegistry::builtin().answering_refusal_blocks();
-    for handed in [StageRegistry::builtin(), said] {
-        let catalog = Controller::served_catalog(handed);
-        let refused = document.validate_in(&catalog, &[]).err();
-        assert!(
-            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == path),
-            "{refused:?}"
-        );
-    }
-
+    let scheduler_doc = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": {
+            "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+              "mode": "enforce",
+              "retry_after_s": { "min": 1, "max": 2 },
+              "queues": [{ "priority": 0, "size": 4, "timeout_ms": 1000 }],
+              "refusal": { "status": 503, "headers": { "x-busy": "queue" } }
+            }
+          } },
+          "bindings": [{ "profile": "p", "admission": "batch" }]
+        }"#;
     let capacity_doc = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
           "profiles": { "p": {
-            "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true, "refusal": { "status": 529 } } }],
+            "filter": ["healthy", { "has-capacity": {
+              "refuse_when_all_overloaded": true,
+              "refusal": { "status": 529, "headers": { "x-busy": "workers" } }
+            } }],
             "pick": "random"
           } },
           "bindings": [{ "profile": "p" }]
         }"#;
-    let capacity_doc: PolicySpec = serde_json::from_str(capacity_doc).expect("valid spec");
-    let capacity_path = "profiles.p.filter[1].has-capacity.refusal";
-    let said = StageRegistry::builtin().answering_refusal_blocks();
-    for handed in [StageRegistry::builtin(), said] {
-        let catalog = Controller::served_catalog(handed);
-        let refused = capacity_doc.validate_in(&catalog, &[]).err();
-        assert!(
-            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == capacity_path),
-            "{refused:?}"
-        );
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    for (name, raw) in [
+        ("rate_limit", rate_limit_doc),
+        ("scheduler", scheduler_doc),
+        ("has_capacity", capacity_doc),
+    ] {
+        let document: PolicySpec = serde_json::from_str(raw).expect("valid spec JSON");
+        document
+            .validate_in(&catalog, &[])
+            .unwrap_or_else(|err| panic!("{name}: expected controller catalog to accept: {err}"));
     }
 }
 
@@ -215,4 +221,158 @@ async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     assert_eq!(busy(&answer), Reason::NotLeader);
     assert_eq!(decode_on_file(&bed, id).0, LeaseState::Chosen);
     assert_eq!(words(&bed), (1, 1), "chosen again, and its word with it");
+}
+
+fn wire_refusal(answer: &proto::DecideAnswer) -> Option<(u32, Vec<(&str, &str)>)> {
+    let Some(Answer::Decision(decision)) = &answer.answer else {
+        panic!("expected a decision: {answer:?}");
+    };
+    decision.refusal.as_ref().map(|r| {
+        (
+            r.status,
+            r.headers
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.as_str()))
+                .collect(),
+        )
+    })
+}
+
+fn refusing_spec(with_blocks: bool) -> AppliedSpec {
+    let limit_refusal = if with_blocks {
+        r#", "refusal": { "status": 403, "headers": { "x-busy": "budget" } }"#
+    } else {
+        ""
+    };
+    let sched_refusal = if with_blocks {
+        r#", "refusal": { "status": 503, "headers": { "x-busy": "queue" } }"#
+    } else {
+        ""
+    };
+    let cap_refusal = if with_blocks {
+        r#", "refusal": { "status": 529, "headers": { "x-busy": "workers" } }"#
+    } else {
+        ""
+    };
+    let raw = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{ "p": {{
+            "filter": ["healthy", {{ "has-capacity": {{ "refuse_when_all_overloaded": true{cap_refusal} }} }}],
+            "pick": "round-robin"
+          }} }},
+          "admissions": {{ "batch": {{
+            "rate_limits": [{{
+              "by": "tenant", "requests_per_minute": 6, "mode": "enforce"{limit_refusal}
+            }}],
+            "load_limits": {{ "single": [{{ "limit": 1, "metrics": [{{ "name": "sent.requests" }}] }}] }},
+            "scheduler": {{
+              "mode": "enforce",
+              "retry_after_s": {{ "min": 60, "max": 60 }},
+              "queues": [{{ "priority": -1, "size": 1, "timeout_ms": 60000 }}]{sched_refusal}
+            }}
+          }} }},
+          "bindings": [{{ "profile": "p", "admission": "batch" }}]
+        }}"#
+    );
+    let doc: PolicySpec = serde_json::from_str(&raw).expect("valid spec");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let digest = doc.digest().expect("digest");
+    AppliedSpec::validate_digested(&doc, digest, &catalog, &[]).expect("controller validates")
+}
+
+#[tokio::test]
+async fn a_decider_carries_refusal_blocks_for_limit_scheduler_and_overload_and_omits_defaults() {
+    let for_tenant = |id: u8, tenant: &str, priority: i32| {
+        let mut req = frame(id, u64::from(id));
+        req.holds_requests = true;
+        let facts = req.facts.as_mut().expect("facts");
+        facts.priority = priority;
+        facts.tenant = Some(proto::Identity {
+            form: Some(proto::identity::Form::Plain(tenant.to_owned())),
+        });
+        req
+    };
+
+    async fn dispatch(bed: &Bed, answer: &proto::DecideAnswer) {
+        use crate::service::controller::lifecycle::{self, tests::a_dispatched};
+
+        let id = LeaseId(lease_of(answer).id);
+        let frame = a_dispatched(id.0);
+        let hand = Hand::new(GATEWAY);
+        lifecycle::dispatched(&bed.store, &hand, &frame, Instant::now()).expect("dispatched");
+        settled(|| {
+            let state = MemoryStore::get(&bed.store, GATEWAY, id).map(|record| record.state);
+            matches!(state, Some(LeaseState::Dispatched { .. }))
+        })
+        .await;
+    }
+
+    let mut with_blocks = bed(Some(refusing_spec(true)), true, (1, 1), []);
+    for id in 1..=3 {
+        let pick = with_blocks.ask(for_tenant(id, "a", 0)).await;
+        assert!(matches!(outcome(&pick), Outcome::Pick(_)), "pick {id}");
+        assert_eq!(wire_refusal(&pick), None);
+        dispatch(&with_blocks, &pick).await;
+    }
+
+    let held = with_blocks.ask(for_tenant(4, "a", -100)).await;
+    assert!(
+        matches!(outcome(&held), Outcome::Queue(_)),
+        "held: {held:?}"
+    );
+    assert_eq!(wire_refusal(&held), Some((503, vec![("x-busy", "queue")])));
+
+    let full = with_blocks.ask(for_tenant(5, "a", -100)).await;
+    assert!(matches!(outcome(&full), Outcome::Shed(_)), "full: {full:?}");
+    assert_eq!(wire_refusal(&full), Some((503, vec![("x-busy", "queue")])));
+
+    let over = with_blocks.ask(for_tenant(6, "a", 0)).await;
+    assert!(matches!(outcome(&over), Outcome::Shed(_)), "over: {over:?}");
+    assert_eq!(
+        wire_refusal(&over),
+        Some((529, vec![("x-busy", "workers")]))
+    );
+
+    let limited = with_blocks.ask(for_tenant(7, "a", 0)).await;
+    assert!(
+        matches!(outcome(&limited), Outcome::Shed(_)),
+        "limited: {limited:?}"
+    );
+    assert_eq!(
+        wire_refusal(&limited),
+        Some((403, vec![("x-busy", "budget")]))
+    );
+
+    let steps = [Step::At(Duration::ZERO), Step::At(FENCED)];
+    with_blocks.script.steps.lock().extend(steps);
+    let fenced_busy = with_blocks.ask(for_tenant(8, "a", 0)).await;
+    assert_eq!(busy(&fenced_busy), Reason::NotLeader);
+    with_blocks
+        .script
+        .steps
+        .lock()
+        .push_back(Step::At(Duration::ZERO));
+    let other_tenant = with_blocks.ask(for_tenant(9, "b", 0)).await;
+    assert!(matches!(outcome(&other_tenant), Outcome::Shed(_)));
+    assert_eq!(
+        wire_refusal(&other_tenant),
+        Some((529, vec![("x-busy", "workers")]))
+    );
+
+    let mut bare = bed(Some(refusing_spec(false)), true, (1, 1), []);
+    for id in 1..=3 {
+        let pick = bare.ask(for_tenant(id, "a", 0)).await;
+        assert_eq!(wire_refusal(&pick), None, "bare pick {id}");
+        dispatch(&bare, &pick).await;
+    }
+    for (id, prio) in [(4, -100), (5, -100), (6, 0), (7, 0)] {
+        let ans = bare.ask(for_tenant(id, "a", prio)).await;
+        assert!(
+            !matches!(outcome(&ans), Outcome::Pick(_)),
+            "bare {id}: {ans:?}"
+        );
+        assert_eq!(wire_refusal(&ans), None, "bare {id}");
+    }
 }

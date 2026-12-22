@@ -357,6 +357,14 @@ impl<'a> PlaceRequest<'a> {
         block
     }
 
+    #[cfg(feature = "follower")]
+    #[inline]
+    pub(super) fn keep_refusal_block(&self, block: Option<RefusalBlock>) {
+        if let (Some(kept), Some(block)) = (self.refusal_block_kept, block) {
+            kept.set(Some(block));
+        }
+    }
+
     #[inline]
     pub(crate) fn band(&self) -> i32 {
         self.made.get().unwrap_or(self.priority)

@@ -228,6 +228,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 
@@ -1432,6 +1433,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 

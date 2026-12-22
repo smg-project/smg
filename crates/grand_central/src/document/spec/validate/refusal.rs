@@ -50,8 +50,7 @@ pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecEr
         if RefusalSpec::KEPT_HEADERS.contains(&name.as_str()) {
             return Err(at.bad("headers", name, KEPT_HEADER));
         }
-        let printable = text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
-        if !printable || text.starts_with(' ') || text.ends_with(' ') {
+        if !RefusalSpec::is_header_value(text) {
             let path = format!("{}.headers.{name}", at.0);
             let value = format!("{text:?}");
             return Err(SpecError::BadField {

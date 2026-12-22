@@ -53,3 +53,130 @@ async fn the_hosts_own_ticket_and_its_shed_at_the_cap_read_the_schedulers_block(
     assert_eq!(refused.err(), Some(closed));
     assert_eq!(read(&kept[9]), None, "the close's shed names no block");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
+    use crate::engine::decision::{LimitAmount, ADMISSION_LIMIT, ADMISSION_PREEMPTED};
+
+    let mut peer = Peer::speaking(16, 3);
+    peer.read_hello().await;
+    let host = Host::of(answering(), 2, &peer);
+
+    let wire_block = |status, k: &str, v: &str| {
+        Some(Box::new(proto::RefusalBlock {
+            status,
+            headers: vec![proto::RefusalHeader {
+                name: k.to_owned(),
+                value: v.to_owned(),
+            }],
+        }))
+    };
+
+    let cases = [
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+            wire_block(403, "x-busy", "budget"),
+            Some((403, 1)),
+            Some(LimitAmount::Requests),
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION,
+            proto::LimitAmount::Unspecified,
+            wire_block(503, "x-busy", "queue"),
+            Some((503, 1)),
+            None,
+        ),
+        (
+            proto::ShedReason::Saturated,
+            "has-capacity",
+            proto::LimitAmount::Unspecified,
+            wire_block(529, "x-busy", "workers"),
+            Some((529, 1)),
+            None,
+        ),
+        (
+            proto::ShedReason::PolicyDeclined,
+            ADMISSION_CLOSED,
+            proto::LimitAmount::Unspecified,
+            wire_block(503, "x-busy", "ignored"),
+            None,
+            None,
+        ),
+        (
+            proto::ShedReason::Saturated,
+            ADMISSION_PREEMPTED,
+            proto::LimitAmount::Unspecified,
+            wire_block(503, "x-busy", "ignored"),
+            None,
+            None,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+            None,
+            None,
+            Some(LimitAmount::Requests),
+        ),
+    ];
+
+    for (reason, name, amount, block, expected_block, expected_amount) in cases {
+        let kept = Cell::new(None);
+        let lacked = Cell::new(None);
+        let mut request = host.request();
+        request.refusal_block_kept = Some(&kept);
+        request.refusal_amount_kept = Some(&lacked);
+        let told = Answer::Decision(proto::Decision {
+            outcome: Some(Told::Shed(proto::Shed {
+                reason: reason.into(),
+                emptied_by: name.to_owned(),
+                retry_after_secs: 7,
+                amount: amount.into(),
+                ..proto::Shed::default()
+            })),
+            refusal: block,
+            ..proto::Decision::default()
+        });
+        let (_, asked) = host.asked(&mut peer, &request, told).await;
+        assert!(asked.place(&request).is_err());
+        assert_eq!(read(&kept), expected_block, "{name}");
+        assert_eq!(lacked.get(), expected_amount, "{name}");
+    }
+
+    let kept = Cell::new(None);
+    let mut request = host.request();
+    request.refusal_block_kept = Some(&kept);
+    let queued_with_block = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Queue(proto::Queue {
+            ticket: TICKET,
+            max_wait_micros: 10_000,
+        })),
+        refusal: wire_block(503, "x-busy", "queue"),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &request, queued_with_block).await;
+    assert!(matches!(asked.place(&request), Err(Unplaced::Held(_))));
+    assert_eq!(read(&kept), Some((503, 1)), "queued ticket carries block");
+
+    let kept = Cell::new(None);
+    let mut request = host.request();
+    request.refusal_block_kept = Some(&kept);
+    let bad_wire = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Shed(proto::Shed {
+            reason: proto::ShedReason::FlowLimit.into(),
+            emptied_by: ADMISSION_LIMIT.to_owned(),
+            retry_after_secs: 7,
+            ..proto::Shed::default()
+        })),
+        refusal: wire_block(200, "x-busy", "bad"),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &request, bad_wire).await;
+    assert!(
+        asked.unavailable().is_some(),
+        "malformed refusal is rejected"
+    );
+}

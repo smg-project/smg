@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 
+use axum::http::HeaderMap;
 use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
         ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
         RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError, TenantSpec,
     },
+    engine::RefusalBlock,
     stages::{Callers, StageRegistry},
 };
 use smg_worker::identity::basic::ConnectionMode;
@@ -323,21 +325,14 @@ impl RouterConfig {
     fn check_refusal_headers(document: &PolicySpec) -> Result<(), SpecError> {
         use smg_grand_central::document::{FilterSpec, FilterStage, RefusalSpec};
 
-        use crate::middleware::request_id::REQUEST_ID;
-
         const RESERVED: &str = "a header a refusal may set (the gateway reserves this name)";
 
-        // Every `x-smg-` name is the gateway's own, including any it adds later; a refused request
-        // reached no worker, so a block may not claim one.
         fn reserved(block: &RefusalSpec) -> Option<&str> {
-            block.headers.keys().map(String::as_str).find(|&name| {
-                matches!(name, "x-request-id" | "traceparent" | "tracestate")
-                    || name == REQUEST_ID.as_str()
-                    || name
-                        .get(..6)
-                        .is_some_and(|head| head.eq_ignore_ascii_case("x-smg-"))
-                    || name.starts_with("access-control-")
-            })
+            block
+                .headers
+                .keys()
+                .map(String::as_str)
+                .find(|&name| is_reserved_refusal_header(name))
         }
         for (name, admission) in &document.admissions {
             if !document.names_admission(name) {
@@ -640,6 +635,27 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
             cache_boundaries,
         },
     }
+}
+
+pub(crate) fn extend_refusal_headers(headers: &mut HeaderMap, block: &RefusalBlock) {
+    headers.extend(
+        block
+            .headers()
+            .iter()
+            .filter(|(name, _)| !is_reserved_refusal_header(name.as_str()))
+            .cloned(),
+    );
+}
+
+fn is_reserved_refusal_header(name: &str) -> bool {
+    use crate::middleware::request_id::REQUEST_ID;
+
+    matches!(name, "x-request-id" | "traceparent" | "tracestate")
+        || name == REQUEST_ID.as_str()
+        || name
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("x-smg-"))
+        || name.starts_with("access-control-")
 }
 
 #[cfg(test)]

@@ -1,0 +1,107 @@
+shows: Under a controller, rate-limit, scheduler full-queue, scheduler timeout and has-capacity overload refusals each use their own refusal status, headers, JSON error code and retry hint.
+
+not_under:
+  - file: not-under-no-refusal.yaml
+    why: Without refusal blocks, each refusal falls back to its default status (429 or 503) and omits the custom x-busy header.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: prime }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - send: { as: queued, headers: { x-smg-priority: bulk, x-request-id: queue-request } }
+  - send: { as: contenders, count: 2, at_once: true, headers: { x-smg-priority: bulk } }
+  - send: { as: overloaded, headers: { x-request-id: overload-request } }
+  - send: { as: over-budget, headers: { x-request-id: budget-request } }
+
+expect:
+  - answers: { of: prime, status: 200, headers: { x-busy: { present: false } } }
+  - answers:
+      of: queued
+      status: 503
+      code: policy_hold_timeout
+      headers:
+        x-busy: queue
+        x-request-id: queue-request
+        x-smg-error-code: policy_hold_timeout
+        x-smg-preempted: { present: false }
+        retry-after: "60"
+  - answers:
+      of: contenders
+      status: 503
+      headers:
+        x-busy: queue
+        x-smg-preempted: { present: false }
+        retry-after: "60"
+  - answers:
+      of: overloaded
+      status: 529
+      code: worker_overload_protection_shed
+      headers:
+        x-busy: workers
+        x-request-id: overload-request
+        x-smg-error-code: worker_overload_protection_shed
+        retry-after: { min: 1 }
+  - answers:
+      of: over-budget
+      status: 403
+      code: policy_rate_limit_exceeded
+      headers:
+        x-busy: budget
+        x-request-id: budget-request
+        x-smg-error-code: policy_rate_limit_exceeded
+        x-smg-preempted: { present: false }
+        retry-after: { min: 1, max: 12 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 1
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 2
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: full }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: waited }
+      is: 2
+  - metric:
+      of: lead
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: refused, amount: requests }
+      is: 1

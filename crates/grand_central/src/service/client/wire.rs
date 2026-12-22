@@ -3,17 +3,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use http::{HeaderName, HeaderValue, StatusCode};
+
 use crate::{
+    document::spec::RefusalSpec,
     engine::{
         decision::{
             Decision, LiftedVeto, LimitAmount, Pair, Pick, Queue, Shed, ShedReason, Survivors,
-            Target, Targets, Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER,
-            MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
+            Target, Targets, Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT,
+            ADMISSION_PREEMPTED, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS, PROFILE_OVERRIDE,
+            TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
         framework::{EncodeItems, EncodePlaced},
         view::{HashKind, Identity, Phase, RequestFacts, Session, WorkerId},
+        RefusalBlock,
     },
     service::{
         client::MAX_HASHES,
@@ -227,6 +232,8 @@ fn emptied_by(stage: &str) -> &'static str {
             TARGET_WORKER,
             DECODE_LATER,
             ADMISSION,
+            ADMISSION_CLOSED,
+            ADMISSION_PREEMPTED,
             PROFILE_OVERRIDE,
             ADMISSION_LIMIT,
         ])
@@ -264,7 +271,7 @@ pub(crate) fn decided_asking(
     told: &proto::Decision,
     now: Instant,
     asks: Asks,
-) -> Result<(DecideOutcome, bool), Unread> {
+) -> Result<(DecideOutcome, bool, Option<RefusalBlock>), Unread> {
     let trace = told
         .trace
         .as_ref()
@@ -297,6 +304,16 @@ pub(crate) fn decided_asking(
             trace,
         }),
     };
+    let refusal = match (&decision, told.refusal.as_deref()) {
+        (Decision::Pick(_), Some(_)) => {
+            return Err(unread(
+                "refusal",
+                "only a shed or queue carries a refusal block",
+            ));
+        }
+        (_, Some(block)) => Some(refusal_block(block)?),
+        (_, None) => None,
+    };
     let (lease, later) = match decision.pick() {
         Some(pick) => pick_lease(&told.leases, &pick.targets, now, asks)?,
         None if told.leases.is_empty() => (None, false),
@@ -308,7 +325,45 @@ pub(crate) fn decided_asking(
         lease,
         decode_session: Session::NONE,
     };
-    Ok((decided, later))
+    Ok((decided, later, refusal))
+}
+
+pub(crate) fn refusal_block(told: &proto::RefusalBlock) -> Result<RefusalBlock, Unread> {
+    let code: u16 = narrow(told.status, "refusal.status")?;
+    let status = (RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS)
+        .contains(&code)
+        .then(|| StatusCode::from_u16(code).ok())
+        .flatten()
+        .ok_or_else(|| unread("refusal.status", "status out of range"))?;
+    if told.headers.len() > RefusalSpec::MOST_HEADERS {
+        return Err(unread("refusal.headers", "too many headers"));
+    }
+    let mut bytes = 0usize;
+    let mut headers = Vec::with_capacity(told.headers.len());
+    for entry in &told.headers {
+        let valid_name = RefusalSpec::is_header_name(&entry.name)
+            && !RefusalSpec::KEPT_HEADERS.contains(&entry.name.as_str());
+        let name = valid_name
+            .then(|| HeaderName::from_bytes(entry.name.as_bytes()).ok())
+            .flatten()
+            .ok_or_else(|| unread("refusal.headers.name", "invalid header name"))?;
+        let value = RefusalSpec::is_header_value(&entry.value)
+            .then(|| HeaderValue::from_str(&entry.value).ok())
+            .flatten()
+            .ok_or_else(|| unread("refusal.headers.value", "invalid header value"))?;
+        bytes = bytes
+            .saturating_add(entry.name.len())
+            .saturating_add(entry.value.len());
+        if bytes > RefusalSpec::MOST_BYTES {
+            return Err(unread("refusal.headers", "headers exceed byte limit"));
+        }
+        headers.push((name, value));
+    }
+    headers.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+    if headers.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(unread("refusal.headers.name", "duplicate header name"));
+    }
+    Ok(RefusalBlock::from_parts(status, headers.into_boxed_slice()))
 }
 
 pub(crate) fn placed(

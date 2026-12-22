@@ -1373,3 +1373,75 @@ fn pair_unplaced_uses_captured_shedding_across_pairs_over_vetoes_and_verdict() {
     );
     assert!(matches!(verdict, PlacementFailure::AllOverloaded(_)));
 }
+
+#[test]
+fn a_remote_refusal_block_cannot_overwrite_gateway_owned_headers() {
+    use std::cell::Cell;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, PlaceRequest, PublishedList, RefusalBlock, WorkerLists},
+        stages::StageRegistry,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "batch": { "rate_limits": [{
+            "shared": true,
+            "requests_per_minute": 1,
+            "mode": "enforce",
+            "refusal": {
+                "status": 403,
+                "headers": {
+                    "x-busy": "remote",
+                    "x-smg-error-code": "spoof",
+                    "x-request-id": "spoof",
+                    "traceparent": "00-spoof",
+                    "access-control-allow-origin": "*"
+                }
+            }
+        }] } },
+        "bindings": [{ "profile": "p", "admission": "batch" }]
+    }))
+    .expect("spec");
+    let catalog = StageRegistry::builtin().answering_refusal_blocks();
+    let applied =
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates without gw judge");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let registry = http_registry(&["http://127.0.0.1:9180"]);
+    let pool: Arc<[Arc<dyn Worker>]> = registry
+        .get_workers_filtered(Some(MODEL), None, None, None, false)
+        .into();
+    let workers = PublishedList::new(pool);
+    let kept: Cell<Option<RefusalBlock>> = Cell::new(None);
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(workers.lent()));
+    req.refusal_block_kept = Some(&kept);
+    drop(engine.place(&req).expect("first request passes"));
+    assert!(engine.place(&req).is_err(), "second request hits limit");
+    let block = req.refusal_block().expect("limit refusal block");
+
+    let details = RefusalDetails {
+        amount: None,
+        block: Some(block.clone()),
+    };
+    let rate = rate_limited(NonZeroU16::new(5), Some(&details));
+    assert_eq!(rate.status(), StatusCode::FORBIDDEN);
+    assert_eq!(rate.headers()["x-busy"], "remote");
+    assert_eq!(rate.headers()["x-smg-error-code"], POLICY_RATE_LIMIT_CODE);
+    assert!(rate.headers().get("x-request-id").is_none());
+    assert!(rate.headers().get("traceparent").is_none());
+    assert!(rate.headers().get("access-control-allow-origin").is_none());
+
+    let shed = overload::selection_shed_with(MODEL, Some(&block));
+    assert_eq!(shed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(shed.headers()["x-busy"], "remote");
+    assert_eq!(
+        shed.headers()["x-smg-error-code"],
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+    assert!(shed.headers().get("x-request-id").is_none());
+    assert!(shed.headers().get("traceparent").is_none());
+    assert!(shed.headers().get("access-control-allow-origin").is_none());
+}

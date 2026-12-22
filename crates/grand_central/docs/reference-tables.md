@@ -110,7 +110,7 @@ A controller built with worker discovery also accepts the gateway's discovery fl
 ## What the gateway answers
 
 With a policy spec or a controller, an SMG gateway can also answer a request in these ways.
-When the gateway decides locally, a `refusal` block can change the status and add headers for the three 429 responses and overload refusals (default 503).
+A `refusal` block can change the status and add headers for the three 429 responses and overload refusals (default 503), both locally and under a controller.
 The JSON `error.type` follows the status.
 The error code and retry hint stay the same.
 

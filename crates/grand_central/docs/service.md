@@ -1067,6 +1067,13 @@ The call takes no principal.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`.
   No lease is issued for an encoder.
 
+- A custom `refusal` block on a rate limit, scheduler or `has-capacity` filter crosses on `Decision.refusal` beside a `Shed` or `Queue`.
+  Picks and default refusals omit the field.
+
+- The gateway checks the status (400 to 599) and header bounds (at most 64 headers, 8192 bytes, lowercase non-host-owned names, printable ASCII values).
+  When an older controller omits `Decision.refusal`, the gateway uses default status and headers.
+  The gateway also strips its own reserved headers before answering.
+
 - A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.
   The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
