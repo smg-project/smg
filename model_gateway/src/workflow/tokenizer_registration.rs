@@ -213,6 +213,20 @@ impl ModelLoadState {
         newly
     }
 
+    fn remember_ready_recovery(&mut self, recovery: PendingReadyRecovery) {
+        self.pending_recoveries
+            .retain(|r| r.worker.strong_count() > 0);
+        if let Some(slot) = self
+            .pending_recoveries
+            .iter_mut()
+            .find(|r| r.worker_id == recovery.worker_id)
+        {
+            *slot = recovery;
+        } else {
+            self.pending_recoveries.push_back(recovery);
+        }
+    }
+
     fn take_ready_handoff(
         &mut self,
         is_ready: &dyn Fn(&PendingReadyRecovery) -> bool,
@@ -502,13 +516,21 @@ impl TokenizerLoadFailures {
     }
 
     /// Whether an automatic reload must skip `model`: a load or restore is active, or it was removed.
+    #[cfg(test)]
     pub(crate) fn blocks_auto_reload(&self, model: &str) -> bool {
         self.by_model
             .get(model)
             .is_some_and(|state| state.has_active() || state.is_removed())
     }
 
+    pub(crate) fn blocks_no_source_reconcile(&self, model: &str) -> bool {
+        self.by_model.get(model).is_some_and(|state| {
+            state.has_active() || state.is_removed() || state.failure.is_some()
+        })
+    }
+
     /// Skip reconciliation for `model` only if removed or the same `(source, tpl)` is in flight.
+    #[cfg(test)]
     pub(crate) fn blocks_reconcile(&self, model: &str, source: &str, tpl: Option<&str>) -> bool {
         self.by_model.get(model).is_some_and(|s| {
             s.is_removed()
@@ -519,8 +541,34 @@ impl TokenizerLoadFailures {
         })
     }
 
-    /// Return `true` to submit immediately; if a load or restore is active, remember `recovery`
-    /// under lock.
+    pub(crate) fn should_submit_reconcile(
+        &self,
+        model: &str,
+        source: &str,
+        tpl: Option<&str>,
+        ready_recovery: Option<PendingReadyRecovery>,
+    ) -> bool {
+        let Some(mut s) = self.by_model.get_mut(model) else {
+            return true;
+        };
+        if s.is_removed() {
+            return false;
+        }
+        let same_in_flight = s.in_flight > 0
+            && s.active_candidates
+                .values()
+                .any(|(src, t)| src == source && t.as_deref() == tpl);
+        if same_in_flight {
+            if let Some(recovery) = ready_recovery {
+                s.remember_ready_recovery(recovery);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Return `true` to submit immediately; skip `Removed` and `NoSource`, and remember `recovery`
+    /// under lock while a load or restore is active.
     pub(crate) fn should_submit_ready_recovery(
         &self,
         model: &str,
@@ -529,22 +577,13 @@ impl TokenizerLoadFailures {
         let Some(mut s) = self.by_model.get_mut(model) else {
             return true;
         };
-        if s.is_removed() {
+        if s.is_removed() || matches!(s.failure, Some(TokenizerLoadFailure::NoSource)) {
             return false;
         }
         if !s.has_active() {
             return true;
         }
-        s.pending_recoveries.retain(|r| r.worker.strong_count() > 0);
-        if let Some(slot) = s
-            .pending_recoveries
-            .iter_mut()
-            .find(|r| r.worker_id == recovery.worker_id)
-        {
-            *slot = recovery;
-        } else {
-            s.pending_recoveries.push_back(recovery);
-        }
+        s.remember_ready_recovery(recovery);
         false
     }
 

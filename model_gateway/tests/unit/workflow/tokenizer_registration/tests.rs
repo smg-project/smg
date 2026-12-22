@@ -2812,3 +2812,43 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
     assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
     assert!(warn_errors.lock().is_empty());
 }
+
+#[test]
+fn should_submit_ready_recovery_preserves_no_source() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://no-src:30000", "m");
+    let rec = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&worker),
+        candidate: ("/src/m".to_owned(), None),
+    };
+
+    assert!(!failures.blocks_no_source_reconcile("m"));
+    assert!(failures.record("m", TokenizerLoadFailure::NoSource));
+    assert!(failures.blocks_no_source_reconcile("m"));
+    assert!(
+        !failures.should_submit_ready_recovery("m", rec.clone()),
+        "Ready recovery must not override terminal NoSource"
+    );
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
+
+    failures.load_started_job("m", "j-1", ("/src/m".to_owned(), None));
+    assert!(failures.blocks_no_source_reconcile("m"));
+    assert!(
+        !failures.should_submit_reconcile("m", "/src/m", None, Some(rec.clone())),
+        "reconcile must not submit a duplicate while the same candidate is in flight"
+    );
+    assert!(
+        failures.should_submit_reconcile("m", "/src/other", None, Some(rec.clone())),
+        "reconcile must still submit distinct candidates while another is in flight"
+    );
+    let (_handoff_id, cand) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-1"), "boom", |_| true)
+        .expect("reconcile on standing Ready worker must queue one retry on failure");
+    assert_eq!(cand, ("/src/m".to_owned(), None));
+
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec)));
+}
