@@ -276,6 +276,45 @@ async fn grpc_encodes_a_scripted_text_with_the_workers_tokenizer() {
 }
 
 #[tokio::test]
+async fn grpc_encodes_scripted_text_while_advertising_remote_tokenizer_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1,"answer":2,"is":3,"42":4},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write the tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        advertised_tokenizer_path: Some("/nonexistent/tokenizer".to_string()),
+        tokenizer_bundle: Some(dir.path().to_path_buf()),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("the worker starts");
+    let info = client.get_model_info().await.expect("model info");
+    assert_eq!(info.tokenizer_path, "/nonexistent/tokenizer");
+    let bundle = client.get_tokenizer().await.expect("tokenizer bundle");
+    let extracted =
+        smg_grpc_client::tokenizer_bundle::extract_bundle_to_tempdir(&bundle).expect("extract");
+    assert!(extracted.path().join("tokenizer.json").is_file());
+
+    script::enqueue(
+        &worker,
+        vec![script::Answer::parse(
+            &json!({"output_text": "the answer is 42", "finish_reason": "stop"}),
+        )
+        .expect("a text answer")],
+    )
+    .expect("a started worker");
+    let frames = generate(&client, grpc_request("t", &[7, 7], true, false))
+        .await
+        .expect("the worker encodes output_text using its local tokenizer");
+    assert!(matches!(
+        frames.last().and_then(|f| f.response.as_ref()),
+        Some(GenResp::Complete(c)) if c.output_ids == vec![1, 2, 3, 4] && c.completion_tokens == 4
+    ));
+}
+
+#[tokio::test]
 async fn grpc_streams_engine_output_the_workers_tokenizer_decodes() {
     let dir = tempfile::tempdir().expect("temp dir");
     let vocab: Vec<String> = (0..300).map(|id| format!(r#""w{id}":{id}"#)).collect();

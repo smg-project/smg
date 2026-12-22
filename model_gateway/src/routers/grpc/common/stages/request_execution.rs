@@ -728,12 +728,10 @@ fn pd_batch_refusal(
 
 #[inline(never)]
 fn batch_decode_sent(
-    behind: &mut Option<DecodeBehindPrefill<'_>>,
+    behind: DecodeBehindPrefill<'_>,
     workers: &WorkerSelection,
 ) -> Option<Instant> {
-    let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) else {
-        return None;
-    };
+    let decode = workers.decode()?;
     behind.guards.map_decode(|ahead| decode.sent(ahead));
     Some(Instant::now())
 }
@@ -1259,20 +1257,19 @@ pub(super) async fn execute_batch_dispatch(
             workers.take_count(),
         ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-            if let Some(load) = prefill_guard.as_ref() {
-                load.ahead_of_its_send(|| -> Result<(), Response> {
-                    pd_batch_refusal(&requests, workers, language_model_reads_grids)?;
-                    if let Some(sent_at) = batch_decode_sent(behind, workers) {
-                        decode_dispatched_at = sent_at;
-                    }
-                    Ok(())
-                })?;
+            let prefill = require_prefill_guard(prefill_guard)?;
+            prefill.ahead_of_its_send(|| {
+                pd_batch_refusal(&requests, workers, language_model_reads_grids)
+            })?;
+            // Said even where the refusal above is skipped: a prefill that owes no send pairs with
+            // a decode that keeps no side, whose send tells the engine nothing.
+            if let Some(sent_at) = behind
+                .take()
+                .and_then(|behind| batch_decode_sent(behind, workers))
+            {
+                decode_dispatched_at = sent_at;
             }
-            debug_assert!(
-                prefill_guard.is_none() || behind.is_none(),
-                "a prefill's load whose send says nothing lies beside decode guards made ahead of their send"
-            );
-            let (load, count) = require_prefill_guard(prefill_guard)?.sent();
+            let (load, count) = prefill.sent();
             let loads = load.replicate_to(requests.len());
             (loads.into_iter().map(Some).collect(), count)
         }
@@ -7941,3 +7938,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_sticky_rank_rows;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/batch_decode_sent.rs"]
+mod batch_decode_sent;
