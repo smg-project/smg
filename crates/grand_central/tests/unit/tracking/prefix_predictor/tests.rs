@@ -17,6 +17,19 @@ thread_local! {
     static REPLAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLAY_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLAY_MAX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn note_walk_steps(steps: usize) {
+    WALK_STEPS.with(|s| s.set(s.get() + steps));
+}
+
+pub(crate) fn reset_walk_steps() {
+    WALK_STEPS.with(|s| s.set(0));
+}
+
+pub(crate) fn walk_steps() -> usize {
+    WALK_STEPS.with(std::cell::Cell::get)
 }
 
 pub(crate) fn note_replay_window(built: bool, work: usize) {
@@ -1410,19 +1423,113 @@ fn replay_window_limits_probe_ancestry_and_fallback_tracks_room_and_evictions() 
     sim.record_behind(&other, 0, worker(2), 2);
     assert!(!sim.holds_key(chain[256], worker(1)));
 
-    assert!(predictor.evicts_key(chain[256], (None, None), &[], 1, 10));
-    assert!(!predictor.evicts_key(chain[255], (None, None), &[], 1, 10));
-    assert!(predictor.evicts_key(chain[255], (None, None), &[], 2, 12));
+    let mut budget = cap;
+    assert!(predictor.evicts_key(chain[256], (None, None), &[], (1, 10), &mut budget));
+    assert!(!predictor.evicts_key(chain[255], (None, None), &[], (1, 10), &mut budget));
+    assert!(predictor.evicts_key(chain[255], (None, None), &[], (2, 12), &mut budget));
 
     let mut shared = PrefixPredictor::new(6);
     let four = keys(SEED + 2, &[1, 2, 3, 4]);
     shared.record(&four, worker(2), 1);
     shared.record(&four[..2], worker(1), 1);
-    let (held, room, keep, _) = shared.room_on(&four, worker(1));
-    assert_eq!((held, room), (2, 0));
+    let (have, held, keep, _) = shared.depths_on(&four, worker(1));
+    assert_eq!((have, held), (4, 2));
     let keep = keep.expect("shared end");
+    let mut budget = cap;
+    assert_eq!(shared.protected_on(keep, None, 0, &mut budget), Some(6));
     assert_eq!(
-        shared.room_after_evict(keep, worker(1), &[], 2, 12),
+        shared.room_after_evict(keep, worker(1), &[], (2, 12), &mut budget),
         Some(4)
     );
+}
+
+#[test]
+fn evict_margin_tracks_parents_becoming_leaves_across_lru_orders() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+
+    // Parent x listed AFTER child y on LRU: peeling y drops x.after to 0 before x is visited.
+    let mut listed_after = PrefixPredictor::new(42);
+    let xy = keys(SEED, &[1, 2]);
+    let ab = keys(SEED + 1, &[1, 2]);
+    listed_after.record(&xy, worker(1), 1);
+    listed_after.record(&xy[..1], worker(1), 2);
+    listed_after.record(&ab, worker(1), 3);
+    let mut budget = cap;
+    reset_walk_steps();
+    assert!(!listed_after.evicts_key(ab[1], (None, None), &[], (2, 20), &mut budget));
+    assert!(walk_steps() <= 4);
+    assert!(listed_after.evicts_key(ab[1], (None, None), &[], (3, 20), &mut budget));
+
+    // Parent x listed BEFORE child y on LRU: x is unlinked while after==1, then y relinks x oldest.
+    let mut listed_before = PrefixPredictor::new(42);
+    listed_before.record(&xy, worker(1), 1);
+    listed_before.record(&xy[..1], worker(1), 2);
+    listed_before.record(&xy, worker(1), 3);
+    listed_before.record(&ab, worker(1), 4);
+    let mut budget = cap;
+    assert!(!listed_before.evicts_key(ab[1], (None, None), &[], (2, 20), &mut budget));
+    assert!(listed_before.evicts_key(ab[1], (None, None), &[], (3, 20), &mut budget));
+
+    // Two-child parent x becomes a leaf only after both y1 and y2 drop.
+    let mut two_children = PrefixPredictor::new(42);
+    let xy1 = keys(SEED + 2, &[1, 2]);
+    let xy2 = keys(SEED + 2, &[1, 3]);
+    two_children.record(&xy1, worker(1), 1);
+    two_children.record(&xy2, worker(1), 2);
+    two_children.record(&ab, worker(1), 3);
+    let mut budget = cap;
+    assert!(!two_children.evicts_key(ab[1], (None, None), &[], (3, 20), &mut budget));
+    assert!(two_children.evicts_key(ab[1], (None, None), &[], (4, 20), &mut budget));
+}
+
+#[test]
+fn replay_window_preserves_pending_sweep_order_and_second_pass() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut predictor = PrefixPredictor::new(259);
+    let chain_raw: Vec<u64> = (1..=258).collect();
+    let chain = keys(SEED, &chain_raw);
+    let u1 = keys(SEED + 1, &[1]);
+    let u2 = keys(SEED + 2, &[1]);
+    predictor.record(&chain, worker(1), 1);
+    predictor.record(&chain[..1], worker(2), 1);
+    predictor.forget(worker(2));
+
+    let mut sim = predictor
+        .replay_window(
+            [u1.as_slice(), u2.as_slice()].into_iter(),
+            &[chain[256]],
+            148,
+            cap,
+        )
+        .expect("replay window with pending sweep must build within cap");
+    sim.record_behind(&u1, 0, worker(3), 2);
+    assert_eq!(sim.sweep(64), 64);
+    sim.record_behind(&u2, 0, worker(4), 3);
+    assert!(
+        sim.holds_key(chain[256], worker(1)),
+        "first sweep must free worker 2's placement on block 1 so u2 keeps block 257"
+    );
+
+    // Second-pass sweep via `gone`: advance cursor past block 0, then forget worker 3 holding
+    // block 0 so clearing happens in pass 2.
+    let mut two_pass = PrefixPredictor::new(6);
+    let p = keys(SEED + 3, &[1, 2, 3, 4]);
+    two_pass.record(&p, worker(1), 1);
+    two_pass.record(&p[..1], worker(2), 1);
+    two_pass.record(&p[..1], worker(3), 1);
+    two_pass.forget(worker(2));
+    assert_eq!(two_pass.sweep(2), 2);
+    two_pass.forget(worker(3));
+    let mut sim2 = two_pass
+        .replay_window([u1.as_slice()].into_iter(), &[p[3]], 64, cap)
+        .expect("two-pass pending sweep replay window");
+    let mut sweep_budget = cap;
+    let (freed, visited, done) = two_pass.sweep_dead_placements(0, 64, &mut sweep_budget);
+    assert_eq!((freed, done), (1, true));
+    assert!(visited > 0);
+    assert_eq!(sim2.len(), two_pass.len());
+    sim2.sweep(64);
+    two_pass.sweep(64);
+    assert_eq!(sim2.len(), two_pass.len());
+    sim2.check();
 }

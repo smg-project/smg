@@ -8,6 +8,8 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
+#[cfg(any(test, feature = "in-process"))]
+use rustc_hash::FxHashSet;
 
 use crate::engine::view::{fold_block, WorkerId};
 
@@ -454,7 +456,7 @@ impl PrefixPredictor {
     pub(crate) const REPLAY_WINDOW_CAP: usize = 256;
 
     #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn room_on(
+    pub(crate) fn depths_on(
         &self,
         keys: &[u64],
         worker: WorkerId,
@@ -464,18 +466,108 @@ impl PrefixPredictor {
             .places
             .get(&worker)
             .map_or((0, NONE), |&p| self.depth(keys, have, Ask::Holds(p)));
-        let (mut cur, mut protected) = (keep, 0usize);
-        while cur != NONE && protected < self.bound {
-            let block = self.block(cur);
-            protected += usize::from(!block.unheld()) * self.holders(block).len();
-            cur = block.before;
-        }
         (
+            have,
             held,
-            self.bound.saturating_sub(protected),
             (keep != NONE).then_some(keep),
             (own != NONE).then_some(own),
         )
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn find_block(&self, key: u64) -> Option<u32> {
+        self.find(key)
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn protected_on(
+        &self,
+        keep: u32,
+        stop: Option<u32>,
+        base: usize,
+        budget: &mut usize,
+    ) -> Option<usize> {
+        let stop = stop.unwrap_or(NONE);
+        let (mut cur, mut added) = (keep, 0usize);
+        let limit = self.bound.saturating_sub(base);
+        while cur != NONE && cur != stop && added < limit {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            #[cfg(test)]
+            tests::note_walk_steps(1);
+            let block = self.block(cur);
+            added += usize::from(!block.unheld()) * self.holders(block).len();
+            cur = block.before;
+        }
+        let total = if cur == stop {
+            base.saturating_add(added)
+        } else if cur == NONE {
+            added
+        } else {
+            self.bound
+        };
+        Some(total.min(self.bound))
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn sweep_dead_placements(
+        &self,
+        offset: usize,
+        limit: usize,
+        budget: &mut usize,
+    ) -> (usize, usize, bool) {
+        if self.to_visit == 0 {
+            return (0, 0, true);
+        }
+        let pass1 = self.to_visit as usize;
+        let pass2 = if self.gone.is_empty() {
+            0
+        } else {
+            self.span as usize
+        };
+        let total = pass1 + pass2;
+        if offset >= total {
+            return (0, 0, true);
+        }
+        let take = limit.min(total - offset);
+        let (p1_start, p1_end) = (self.cursor, self.cursor + self.to_visit);
+        let (mut freed, mut visited) = (0usize, 0usize);
+        for step in 0..take {
+            if *budget == 0 {
+                return (freed, visited, false);
+            }
+            *budget -= 1;
+            #[cfg(test)]
+            tests::note_walk_steps(1);
+            visited += 1;
+            let pos = offset + step;
+            let at = if pos < pass1 {
+                p1_start + pos as u32
+            } else {
+                let id = (pos - pass1) as u32;
+                if (p1_start..p1_end).contains(&id) {
+                    continue;
+                }
+                id
+            };
+            let b = self.block(at);
+            if b.after == FREE || b.unheld() {
+                continue;
+            }
+            if b.group == NONE {
+                if !self.is_live(b.lone) {
+                    freed += 1;
+                }
+            } else {
+                freed += self.groups[b.group as usize]
+                    .iter()
+                    .filter(|&&p| !self.is_live(p))
+                    .count();
+            }
+        }
+        (freed, visited, offset + visited >= total)
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -484,71 +576,105 @@ impl PrefixPredictor {
         target: u32,
         (keep, own): (u32, u32),
         touched: &[u32],
-        excess: usize,
-        max_steps: usize,
+        (excess, max_steps): (usize, usize),
+        budget: &mut usize,
     ) -> Option<usize> {
         if target == NONE || excess == 0 || max_steps == 0 || target == keep || target == own {
             return None;
         }
         let max_steps = max_steps.min(Self::REPLAY_WINDOW_CAP);
+        let (mut waiting_head, mut oldest_head, mut touched_idx) = (self.waiting, self.oldest, 0);
+        let (mut push_waiting, mut push_oldest) = (Vec::<u32>::new(), Vec::<u32>::new());
+        let mut dec_after = FxHashMap::<u32, u32>::default();
+        let mut removed = FxHashSet::<u32>::default();
         let (mut freed, mut steps) = (0usize, 0usize);
-        let mut peel = |at: u32, in_waiting: bool| -> Option<Option<usize>> {
-            if at == keep {
-                return Some(None);
-            }
-            let b = self.block(at);
-            if b.after != 0 {
-                steps += 1;
-                return (steps >= max_steps).then_some(None);
-            }
-            if at == own {
-                return Some(None);
-            }
-            let mut cur = at;
-            loop {
-                if cur == target {
-                    return Some(Some(excess - freed));
-                }
-                let cb = self.block(cur);
-                freed += usize::from(!cb.unheld()) * self.holders(cb).len();
-                steps += 1;
-                if freed >= excess || steps >= max_steps {
-                    return Some(None);
-                }
-                let parent = cb.before;
-                if parent == NONE || parent == keep {
-                    return None;
-                }
-                let pb = self.block(parent);
-                if pb.after != 1
-                    || (in_waiting && !pb.unheld())
-                    || (!pb.unheld() && (pb.older != UNLISTED || touched.contains(&parent)))
-                {
-                    return None;
-                }
-                if parent == own {
-                    return Some(None);
-                }
-                cur = parent;
-            }
-        };
-        for (mut at, in_waiting) in [(self.waiting, true), (self.oldest, false)] {
-            while at != NONE {
-                let next = self.block(at).newer;
-                if at != keep && !touched.contains(&at) {
-                    if let Some(done) = peel(at, in_waiting) {
-                        return done;
+        while freed < excess && steps < max_steps && *budget > 0 {
+            let mut from_waiting = true;
+            let next = if let Some(at) = push_waiting.pop() {
+                Some(at)
+            } else {
+                let mut found = None;
+                while waiting_head != NONE {
+                    let at = waiting_head;
+                    waiting_head = self.block(at).newer;
+                    if at != keep && !removed.contains(&at) && !touched.contains(&at) {
+                        found = Some(at);
+                        break;
                     }
                 }
-                at = next;
-            }
-        }
-        for &at in touched {
-            if at == keep {
+                found
+            };
+            let at = match next {
+                Some(at) => at,
+                None => {
+                    from_waiting = false;
+                    if let Some(at) = push_oldest.pop() {
+                        at
+                    } else {
+                        let mut found = None;
+                        while oldest_head != NONE {
+                            let at = oldest_head;
+                            oldest_head = self.block(at).newer;
+                            if at != keep && !removed.contains(&at) && !touched.contains(&at) {
+                                found = Some(at);
+                                break;
+                            }
+                        }
+                        if let Some(at) = found {
+                            at
+                        } else {
+                            while touched_idx < touched.len() {
+                                let at = touched[touched_idx];
+                                touched_idx += 1;
+                                if at != keep && !removed.contains(&at) {
+                                    found = Some(at);
+                                    break;
+                                }
+                            }
+                            found?
+                        }
+                    }
+                }
+            };
+            *budget -= 1;
+            #[cfg(test)]
+            tests::note_walk_steps(1);
+            steps += 1;
+            let b = self.block(at);
+            let eff_after = b
+                .after
+                .saturating_sub(dec_after.get(&at).copied().unwrap_or(0));
+            if !from_waiting && eff_after != 0 {
+                removed.insert(at);
                 continue;
             }
-            if let Some(done) = peel(at, false) {
-                return done;
+            if !from_waiting && at == own {
+                return None;
+            }
+            if at == target {
+                return Some(excess - freed);
+            }
+            removed.insert(at);
+            freed += usize::from(!b.unheld()) * self.holders(b).len();
+            let parent = b.before;
+            if parent == NONE {
+                continue;
+            }
+            let dec = dec_after.entry(parent).or_default();
+            *dec += 1;
+            let pb = self.block(parent);
+            if pb.after != *dec || parent == keep {
+                continue;
+            }
+            if pb.unheld() {
+                removed.insert(parent);
+                push_waiting.push(parent);
+            } else {
+                let still_listed = !removed.contains(&parent)
+                    && (pb.older != UNLISTED || touched[touched_idx..].contains(&parent));
+                if !still_listed {
+                    push_oldest.push(parent);
+                }
             }
         }
         None
@@ -560,16 +686,16 @@ impl PrefixPredictor {
         key: u64,
         (keep, own): (Option<u32>, Option<u32>),
         touched: &[u32],
-        excess: usize,
-        max_steps: usize,
+        (excess, max_steps): (usize, usize),
+        budget: &mut usize,
     ) -> bool {
         self.find(key).is_some_and(|target| {
             self.evict_margin(
                 target,
                 (keep.unwrap_or(NONE), own.unwrap_or(NONE)),
                 touched,
-                excess,
-                max_steps,
+                (excess, max_steps),
+                budget,
             )
             .is_some()
         })
@@ -581,12 +707,19 @@ impl PrefixPredictor {
         keep: u32,
         worker: WorkerId,
         touched: &[u32],
-        excess: usize,
-        max_steps: usize,
+        (excess, max_steps): (usize, usize),
+        budget: &mut usize,
     ) -> Option<usize> {
-        let mut rem = self.evict_margin(keep, (NONE, NONE), touched, excess, max_steps)?;
+        let mut rem =
+            self.evict_margin(keep, (NONE, NONE), touched, (excess, max_steps), budget)?;
         let (mut cur, mut steps) = (keep, 0usize);
         while cur != NONE && rem > 0 && steps < Self::REPLAY_WINDOW_CAP {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            #[cfg(test)]
+            tests::note_walk_steps(1);
             let b = self.block(cur);
             rem = rem.saturating_sub(usize::from(!b.unheld()) * self.holders(b).len());
             steps += 1;
@@ -600,6 +733,12 @@ impl PrefixPredictor {
         let place = self.places.get(&worker).copied();
         let mut other = 0usize;
         while cur != NONE && other < self.bound {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            #[cfg(test)]
+            tests::note_walk_steps(1);
             let b = self.block(cur);
             let holders = usize::from(!b.unheld()) * self.holders(b).len();
             let mine = usize::from(place.is_some_and(|p| self.passes(b, Ask::Holds(p))));
@@ -607,6 +746,30 @@ impl PrefixPredictor {
             cur = b.before;
         }
         Some(self.bound.saturating_sub(other))
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn has_dead(&self, b: &Block) -> (bool, bool) {
+        if b.after == FREE {
+            return (false, false);
+        }
+        if b.unheld() {
+            return (b.waits(), true);
+        }
+        if b.group == NONE {
+            let dead = !self.is_live(b.lone);
+            (dead, dead)
+        } else {
+            let (mut any_dead, mut any_live) = (false, false);
+            for &p in &self.groups[b.group as usize] {
+                if self.is_live(p) {
+                    any_live = true;
+                } else {
+                    any_dead = true;
+                }
+            }
+            (any_dead, any_dead && !any_live)
+        }
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -680,6 +843,65 @@ impl PrefixPredictor {
                 }
             }
         }
+        let (mut sweep_slots, mut sweep_all_dead, mut sweep_partial_dead) = (
+            Vec::<Option<u32>>::new(),
+            Vec::<u32>::new(),
+            Vec::<u32>::new(),
+        );
+        if self.to_visit > 0 && budget > 0 {
+            let pass1 = (self.to_visit as usize).min(budget);
+            let (p1_start, p1_end) = (self.cursor, self.cursor + self.to_visit);
+            let pass2 = if pass1 < budget && !self.gone.is_empty() {
+                (self.span as usize).min(budget - pass1)
+            } else {
+                0
+            };
+            let total_rem = self.to_visit as usize
+                + if self.gone.is_empty() {
+                    0
+                } else {
+                    self.span as usize
+                };
+            let full_sweep = pass1 + pass2 >= total_rem;
+            sweep_slots.reserve(pass1 + pass2 + usize::from(!full_sweep));
+            let mut push_sweep = |at: Option<u32>| {
+                let Some(at) = at else {
+                    sweep_slots.push(None);
+                    return;
+                };
+                let (dead, all_dead) = self.has_dead(self.block(at));
+                if dead {
+                    if all_dead {
+                        sweep_all_dead.push(at);
+                    } else {
+                        sweep_partial_dead.push(at);
+                    }
+                    sweep_slots.push(Some(at));
+                } else {
+                    sweep_slots.push(None);
+                }
+            };
+            for k in 0..pass1 {
+                push_sweep(Some(p1_start + k as u32));
+            }
+            for k in 0..pass2 {
+                let at = k as u32;
+                push_sweep((!(p1_start..p1_end).contains(&at)).then_some(at));
+            }
+            if !full_sweep {
+                push_sweep(None);
+            }
+        }
+        for at in sweep_all_dead {
+            if !add(&mut seen, &mut order, at, depth) {
+                return None;
+            }
+        }
+        for at in sweep_partial_dead {
+            if !add(&mut seen, &mut order, at, 1) {
+                return None;
+            }
+        }
         for &k in probes {
             let Some(at) = self.find(k) else {
                 continue;
@@ -698,9 +920,27 @@ impl PrefixPredictor {
                 if b.waits() { &mut waiting } else { &mut lru }.push(at);
             }
         }
+        let mut old_to_new = FxHashMap::<u32, u32>::default();
+        for (slot, entry) in sweep_slots.iter().enumerate() {
+            if let Some(old_id) = *entry {
+                old_to_new.insert(old_id, slot as u32);
+            }
+        }
+        let mut next_slot = sweep_slots.len() as u32;
+        for &old_id in &order {
+            old_to_new.entry(old_id).or_insert_with(|| {
+                let id = next_slot;
+                next_slot += 1;
+                id
+            });
+        }
+        let total_slots = next_slot as usize;
         let mut sim = Self::new(self.bound);
-        (sim.placements, sim.blocks, sim.span) = (self.placements, order.len(), order.len() as u32);
-        if order.is_empty() {
+        sim.placements = self.placements;
+        sim.blocks = order.len();
+        sim.span = total_slots as u32;
+        sim.to_visit = sweep_slots.len() as u32;
+        if total_slots == 0 {
             return Some(sim);
         }
         let mut place_map = FxHashMap::<u16, u16>::default();
@@ -714,12 +954,20 @@ impl PrefixPredictor {
                 if self.is_live(p) {
                     sim.live[id as usize / 64] |= 1 << (id % 64);
                     sim.places.insert(w, id);
+                } else {
+                    sim.clearing.push(id);
                 }
                 id
             })
         };
-        let mut blocks = Vec::with_capacity(order.len());
-        for (new_id, &old_id) in order.iter().enumerate() {
+        let alloc = if total_slots < CHUNK {
+            total_slots.next_power_of_two().max(FIRST)
+        } else {
+            total_slots.div_ceil(CHUNK) * CHUNK
+        };
+        let mut blocks = vec![Block::BLANK; alloc];
+        for &old_id in &order {
+            let new_id = old_to_new[&old_id];
             let b = *self.block(old_id);
             let (lone, group) = if b.unheld() {
                 (NOBODY, NONE)
@@ -733,30 +981,24 @@ impl PrefixPredictor {
                 sim.groups.push(g);
                 (NOBODY, (sim.groups.len() - 1) as u32)
             };
-            sim.maps[map_of(b.key)].insert(Halves::of(b.key), new_id as u32);
-            let before = seen.get(&b.before).copied().unwrap_or(NONE);
-            blocks.push(Block {
+            sim.maps[map_of(b.key)].insert(Halves::of(b.key), new_id);
+            let before = old_to_new.get(&b.before).copied().unwrap_or(NONE);
+            blocks[new_id as usize] = Block {
                 before,
                 older: UNLISTED,
                 newer: UNLISTED,
                 group,
                 lone,
                 ..b
-            });
+            };
         }
-        let alloc = if blocks.len() < CHUNK {
-            blocks.len().next_power_of_two().max(FIRST)
-        } else {
-            blocks.len().div_ceil(CHUNK) * CHUNK
-        };
-        blocks.resize(alloc, Block::BLANK);
         sim.chunks
             .extend(blocks.chunks(CHUNK).map(|c| c.to_vec().into_boxed_slice()));
         for &old_id in &lru {
-            sim.link_newest(seen[&old_id]);
+            sim.link_newest(old_to_new[&old_id]);
         }
         for &old_id in waiting.iter().rev() {
-            sim.link_waiting(seen[&old_id]);
+            sim.link_waiting(old_to_new[&old_id]);
         }
         Some(sim)
     }
