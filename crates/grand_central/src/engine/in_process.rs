@@ -2261,9 +2261,7 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2
-            && !records.has_ranks()
-            && records.stands(workers, smg_worker::runtime::published_word());
+        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -2845,21 +2843,13 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
     Some(rows)
 }
 
-const ASKS_ITS_LIST: usize = 3;
-
 #[inline]
-fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
-    let workers = &members.workers;
-    if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
-        return None;
-    }
+fn resting(members: &PoolMembers) -> Option<&PoolRecords> {
     let records = members.records.get()?;
-    if records.fixed().len() != workers.len() {
+    if records.fixed().len() != members.workers.len() {
         return None;
     }
-    records
-        .stands(workers, smg_worker::runtime::published_word())
-        .then_some(records)
+    records.stands().then_some(records)
 }
 
 const FOLDS_ITS_KEY: usize = 4;
@@ -2869,7 +2859,7 @@ fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
     if places.is_empty() {
         return None;
     }
-    let records = resting(members, places.len())?;
+    let records = resting(members)?;
     if places.len() > FOLDS_ITS_KEY {
         if let Some(kept) = records.key_at(places) {
             return Some(kept);
