@@ -1150,7 +1150,7 @@ fn deepseek_v32_tools_keep_earlier_developer_turn_and_isolate_schema_controls() 
         json!({"role": "user", "content": "u2"}),
         json!({
             "role": "assistant",
-            "reasoning_content": "keep-my-thought",
+            "reasoning_content": "final-thought",
             "content": "a2"
         }),
     ];
@@ -1179,7 +1179,7 @@ fn deepseek_v32_tools_keep_earlier_developer_turn_and_isolate_schema_controls() 
         out_b.text
     );
     assert!(
-        out_b.text.contains("keep-my-thought"),
+        out_b.text.contains("final-thought"),
         "final assistant reasoning after last user turn missing: {}",
         out_b.text
     );

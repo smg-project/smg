@@ -1595,7 +1595,7 @@ pub(crate) mod tests {
             user("u1"),
             json!({"role": "assistant", "reasoning_content": "earlier", "content": "a1"}),
             user("u2"),
-            json!({"role": "assistant", "reasoning_content": "keep-thought", "content": "a2"}),
+            json!({"role": "assistant", "reasoning_content": "final-thought", "content": "a2"}),
         ];
         let (keep_spans, _) = render_spans(
             &keep_msgs,
@@ -1607,7 +1607,10 @@ pub(crate) mod tests {
         .expect("keep earlier developer turn with tools");
         assert!(keep_spans.text().contains("Keep dev."));
         assert!(!keep_spans.text().contains("earlier"));
-        assert!(keep_spans.text().contains("keep-thought"));
+        assert!(
+            keep_spans.text().contains("final-thought"),
+            "final assistant reasoning after last user turn renders regardless of drop_thinking"
+        );
 
         // An invalid colliding leading turn omits server-injected tools from the error dump.
         let diff_a_msgs = vec![
@@ -1656,13 +1659,14 @@ pub(crate) mod tests {
             drop_thinking: false,
         };
         for (kind, t) in [("fn_tool", &tool), ("non_fn_tool", &no_fn_tool)] {
-            let want_err = injected_render(
+            let Err(want_err) = injected_render(
                 &lead_tool,
                 Some(std::slice::from_ref(t)),
                 ThinkingMode::Chat,
                 &p,
-            )
-            .unwrap_err();
+            ) else {
+                panic!("{kind}: expected leading tool error from injected_render");
+            };
             let Err(got_marked_err) = render_messages_with_tools(
                 &lead_tool,
                 Some(std::slice::from_ref(t)),
