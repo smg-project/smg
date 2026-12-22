@@ -18,8 +18,8 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
         drop_thinking_would_change, find_last_user_index, push_response_format, text, to_json,
-        tool_schemas, PromptScratchHold, Turn, ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS,
-        THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
+        tool_schemas, tools_from_openai_format, PromptScratchHold, Turn, ASSISTANT,
+        ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
     },
     marks::{self, PromptSink, SpanPrompt},
     RendererProfile,
@@ -580,9 +580,11 @@ pub fn encode_messages(
 }
 
 /// Shared V3.2 rendering core: strips request marks, applies `drop_thinking`,
+/// attaches borrowed `request_tools` to the leading system turn without cloning,
 /// and emits text and control tokens into `S`.
 fn render_into<S: PromptSink>(
     messages: &[Value],
+    request_tools: Option<&[Value]>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     make_sink: impl FnOnce(&[Value]) -> S,
@@ -592,23 +594,25 @@ fn render_into<S: PromptSink>(
     // to its template path, which this encoder never takes), so the vendor
     // encoding's developer branch renders it: a user turn under a heading.
     const KEPT: &[&str] = &["user", "system", "tool"];
+    let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let clean = marks::without_marks(messages);
     let owned_dropped;
     let mut orig_indices = None;
-    let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
-        let last_user_idx = find_last_user_index(&clean);
-        if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
-            let (dropped, indices) =
-                drop_thinking_messages_with_indices(clean.into_owned(), last_user_idx, KEPT);
-            owned_dropped = dropped;
-            orig_indices = Some(indices);
-            &owned_dropped
+    let full_messages: &[Value] =
+        if thinking_mode.is_thinking() && params.drop_thinking && request_tools.is_none() {
+            let last_user_idx = find_last_user_index(&clean);
+            if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
+                let (dropped, indices) =
+                    drop_thinking_messages_with_indices(clean.into_owned(), last_user_idx, KEPT);
+                owned_dropped = dropped;
+                orig_indices = Some(indices);
+                &owned_dropped
+            } else {
+                &clean
+            }
         } else {
             &clean
-        }
-    } else {
-        &clean
-    };
+        };
     let remap_err = |mut err: DsEncodingError| {
         if let (Some(map), DsEncodingError::InvalidToolMessages { index, .. }) =
             (&orig_indices, &mut err)
@@ -629,6 +633,45 @@ fn render_into<S: PromptSink>(
     // Read behind the drop, which can move the last user turn.
     let last_user_idx = find_last_user_index(full_messages);
     let mut idx = 0;
+    let mut synthetic_leading_system = false;
+    // Checked only when tools exist and on raw messages so tool-less renders pay
+    // zero cost and a marked `"system"` role still gets a synthetic leading turn.
+    if let Some(request_tools) = request_tools {
+        let first_is_system = messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("system");
+        let clean_tools = marks::without_marks(request_tools);
+        let converted = tools_from_openai_format(&clean_tools);
+        let carried = (!converted.is_empty()).then_some(converted.as_slice());
+        if !first_is_system {
+            synthetic_leading_system = true;
+            if let Some(tools) = carried {
+                push_tools_and_response_format(prompt, Some(tools), None);
+            }
+        } else if let Some(first) = full_messages.first() {
+            // Mirrors `render_message`'s system/developer arms inline so the main loop stays single-caller.
+            match text(first, "role") {
+                "system" => {
+                    let turn = Turn::read(0, full_messages)?;
+                    prompt.push_str(turn.content);
+                    push_tools_and_response_format(prompt, carried, turn.response_format);
+                    idx = 1;
+                }
+                "developer" => {
+                    let mut turn = Turn::read(0, full_messages)?;
+                    turn.tools = (!converted.is_empty()).then_some(converted);
+                    let opens_thinking =
+                        equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
+                    render_developer(prompt, &turn, opens_thinking)?;
+                    idx = 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
     while idx < full_messages.len() {
         if text(&full_messages[idx], "role") == "tool" {
             let run_end = idx
@@ -637,6 +680,13 @@ fn render_into<S: PromptSink>(
                     .take_while(|m| text(m, "role") == "tool")
                     .count();
             let run_len = run_end - idx;
+            // Same context text as `tool_run_call_count` for a preceding `"system"` role.
+            if idx == 0 && synthetic_leading_system {
+                return Err(DsEncodingError::InvalidToolMessages {
+                    index: 0,
+                    context: "tool result follows a system message, not an assistant turn with tool_calls".to_string(),
+                });
+            }
             let call_count = tool_run_call_count(idx, full_messages).map_err(remap_err)?;
             if run_len > call_count {
                 return Err(DsEncodingError::NoToolCalls);
@@ -716,7 +766,26 @@ pub(crate) fn render_messages(
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
     let mut scratch = PromptScratchHold::take();
-    render_into(messages, thinking_mode, *params, |_| scratch.buf())?;
+    render_into(messages, None, thinking_mode, *params, |_| scratch.buf())?;
+    Ok(scratch)
+}
+
+/// Test helper exercising `render_into<&mut String>` with borrowed `request_tools`.
+#[cfg(test)]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the same signature as `encode_messages`"
+)]
+pub(crate) fn render_messages_with_tools(
+    messages: &[Value],
+    request_tools: Option<&[Value]>,
+    thinking_mode: ThinkingMode,
+    params: &EncodeParams,
+) -> Result<PromptScratchHold, DsEncodingError> {
+    let mut scratch = PromptScratchHold::take();
+    render_into(messages, request_tools, thinking_mode, *params, |_| {
+        scratch.buf()
+    })?;
     Ok(scratch)
 }
 
@@ -729,6 +798,7 @@ pub(crate) fn render_messages(
 )]
 pub(crate) fn render_spans(
     messages: &[Value],
+    request_tools: Option<&[Value]>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
     prefix_reserve: usize,
@@ -736,7 +806,7 @@ pub(crate) fn render_spans(
     #[cfg(test)]
     tests::V32_SPAN_CALLS.with(|c| c.set(c.get() + 1));
     let mut last_is_assistant = false;
-    let spans = render_into(messages, thinking_mode, *params, |full| {
+    let spans = render_into(messages, request_tools, thinking_mode, *params, |full| {
         last_is_assistant = full.last().is_some_and(|m| text(m, "role") == "assistant");
         let (bytes, ctrls) = base_span_capacity(full, params.add_default_bos_token, prefix_reserve);
         SpanPrompt::with_capacity(bytes, ctrls)
@@ -810,7 +880,7 @@ pub(crate) mod tests {
         let direct_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let flatten_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
         let (spans, last_is_assistant) =
-            render_spans(msgs, mode, &params, prefix_reserve).expect(label);
+            render_spans(msgs, None, mode, &params, prefix_reserve).expect(label);
         assert_eq!(
             last_is_assistant,
             marks::without_marks(msgs)
@@ -979,8 +1049,14 @@ pub(crate) mod tests {
     #[test]
     fn render_spans_reserves_prefix_capacity_without_realloc() {
         let msgs = [user("Hello")];
-        let (mut spans, _) =
-            render_spans(&msgs, ThinkingMode::Chat, &EncodeParams::default(), 32).unwrap();
+        let (mut spans, _) = render_spans(
+            &msgs,
+            None,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+            32,
+        )
+        .unwrap();
         let rendered_len = spans.text().len();
         let ptr_before = spans.text().as_ptr();
         let cap_before = spans.text_capacity();
@@ -1007,7 +1083,7 @@ pub(crate) mod tests {
             + ASSISTANT_SP_TOKEN.len()
             + THINKING_END_TOKEN.len();
         assert_eq!(base_span_capacity(&msgs, true, 0), (expected_len, 4));
-        let (spans, _) = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
+        let (spans, _) = render_spans(&msgs, None, ThinkingMode::Chat, &default_p, 0).unwrap();
         let text = spans.into_text();
         assert_eq!(text.len(), expected_len);
 
@@ -1126,6 +1202,506 @@ pub(crate) mod tests {
         }
         assert_eq!(checked, 500);
         assert_eq!(v32_span_calls() - v32_before, 500);
+    }
+
+    #[test]
+    fn request_tools_render_matches_injected_across_all_system_and_mark_shapes() {
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Find records",
+                "parameters": { "type": "object", "properties": { "q": { "type": "string" } } }
+            }
+        });
+        let weather_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Read forecast",
+                "parameters": { "type": "object", "properties": { "city": { "type": "string" } } }
+            }
+        });
+        let marked_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "a\u{FDD0}b\u{FDD1}c",
+                "parameters": { "type": "object" }
+            }
+        });
+        let other_tool = json!({
+            "type": "function",
+            "function": { "name": "embedded", "description": "Old", "parameters": {} }
+        });
+        let spoof_tool = json!({
+            "type": "function",
+            "function": { "name": "spoof", "description": "Spoofed", "parameters": {} }
+        });
+        let lookalike_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "f_</think>",
+                "description": "<｜User｜>\u{FDD0}</think>\u{FDD1}｜DSML｜",
+                "parameters": { "type": "object", "properties": { "<｜Assistant｜>": { "type": "string" } } }
+            }
+        });
+        let no_fn_tool = json!({ "type": "other" });
+
+        let injected_render = |msgs: &[Value],
+                               tools: Option<&[Value]>,
+                               mode: ThinkingMode,
+                               params: &EncodeParams|
+         -> Result<String, DsEncodingError> {
+            let tools = tools.filter(|t| !t.is_empty());
+            let mut owned = msgs.to_vec();
+            let prepended = if let Some(tools) = tools {
+                let first_sys = owned
+                    .first()
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("system");
+                if !first_sys {
+                    owned.insert(0, json!({ "role": "system", "content": "" }));
+                }
+                if let Some(obj) = owned[0].as_object_mut() {
+                    obj.insert("tools".into(), Value::Array(tools.to_vec()));
+                }
+                usize::from(!first_sys)
+            } else {
+                0
+            };
+            render_messages(&owned, mode, params)
+                .map(|m| m.to_string())
+                .map_err(|mut e| {
+                    if prepended > 0 {
+                        if let DsEncodingError::InvalidToolMessages { index, .. } = &mut e {
+                            *index = index.saturating_sub(prepended);
+                        }
+                    }
+                    e
+                })
+        };
+
+        let cases = [
+            ("none_tools", vec![user("hi")], None),
+            ("empty_tools", vec![user("hi")], Some(vec![])),
+            (
+                "first_system",
+                vec![
+                    json!({"role": "system", "content": "Be brief."}),
+                    user("hi"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "first_system_two_tools",
+                vec![
+                    json!({"role": "system", "content": "Be brief."}),
+                    user("hi"),
+                ],
+                Some(vec![tool.clone(), weather_tool]),
+            ),
+            (
+                "first_system_overrides_embedded_tools",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "tools": [other_tool.clone()]}),
+                    user("hi"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "first_system_overridden_by_non_function_tool",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "tools": [other_tool.clone()]}),
+                    user("hi"),
+                ],
+                Some(vec![no_fn_tool.clone()]),
+            ),
+            ("no_system", vec![user("hi")], Some(vec![tool.clone()])),
+            (
+                "non_first_system",
+                vec![
+                    user("first"),
+                    json!({"role": "system", "content": "Mid.", "tools": [other_tool.clone()]}),
+                    user("second"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "multiple_systems",
+                vec![
+                    json!({"role": "system", "content": "S0."}),
+                    user("u1"),
+                    json!({"role": "system", "content": "S2.", "tools": [other_tool]}),
+                    user("u2"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "system_parts_null_empty",
+                vec![
+                    json!({"role": "system", "content": [{"type": "text", "text": "p"}]}),
+                    json!({"role": "system", "content": null}),
+                    json!({"role": "system", "content": ""}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "response_format_truthy_with_tools",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "response_format": {"type": "json_object"}}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "response_format_falsy_with_tools",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "response_format": {}}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "marked_tool_description",
+                vec![json!({"role": "system", "content": "Sys."}), user("u")],
+                Some(vec![marked_tool]),
+            ),
+            (
+                "marked_system_role",
+                vec![
+                    json!({"role": "\u{FDD0}system", "content": "Sys."}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "colliding_marked_role_user",
+                vec![
+                    json!({"role": "system", "ro\u{FDD0}le": "user", "content": "hi"}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "colliding_marked_role_developer",
+                vec![
+                    json!({"role": "system", "ro\u{FDD0}le": "developer", "content": "dev"}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "colliding_marked_role_developer_is_last_user",
+                vec![json!({"role": "system", "ro\u{FDD0}le": "developer", "content": "dev"})],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "colliding_marked_role_developer_overridden_by_non_function_tool",
+                vec![
+                    json!({"role": "system", "ro\u{FDD0}le": "developer", "content": "dev", "tools": [other_tool.clone()]}),
+                    user("u"),
+                ],
+                Some(vec![no_fn_tool.clone()]),
+            ),
+            (
+                "trailing_assistant_plain",
+                vec![
+                    json!({"role": "system", "content": "Sys."}),
+                    user("u"),
+                    json!({"role": "assistant", "reasoning_content": "th", "content": "done"}),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "trailing_assistant_marked_role",
+                vec![
+                    user("u"),
+                    json!({"role": "\u{FDD0}assistant", "reasoning_content": "th", "content": "done"}),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "plain_leading_developer",
+                vec![
+                    json!({"role": "developer", "content": "Dev rules."}),
+                    user("u"),
+                ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "empty_messages_with_tools",
+                vec![],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "empty_tools_preserves_embedded",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "tools": [other_tool.clone()]}),
+                    user("u"),
+                ],
+                Some(vec![]),
+            ),
+            (
+                "response_format_no_tools_none",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "response_format": {"type": "json_object"}}),
+                    user("u"),
+                ],
+                None,
+            ),
+            (
+                "response_format_no_tools_empty",
+                vec![
+                    json!({"role": "system", "content": "Sys.", "response_format": {"type": "json_object"}}),
+                    user("u"),
+                ],
+                Some(vec![]),
+            ),
+            (
+                "tool_schema_control_lookalikes",
+                vec![user("u")],
+                Some(vec![lookalike_tool]),
+            ),
+        ];
+
+        for (label, msgs, tools) in &cases {
+            for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+                let p = EncodeParams {
+                    add_default_bos_token: true,
+                    drop_thinking: true,
+                };
+                let ref_p = EncodeParams {
+                    add_default_bos_token: true,
+                    drop_thinking: tools.as_deref().is_none_or(<[Value]>::is_empty),
+                };
+                let want = injected_render(msgs, tools.as_deref(), mode, &ref_p)
+                    .unwrap_or_else(|e| panic!("{label} mode={mode:?} injected failed: {e}"));
+                let got_marked = render_messages_with_tools(msgs, tools.as_deref(), mode, &p)
+                    .unwrap_or_else(|e| {
+                        panic!("{label} mode={mode:?} marked borrowed failed: {e}")
+                    });
+                assert_eq!(&*got_marked, want.as_str(), "marked {label} mode={mode:?}");
+
+                let v32_before = v32_span_calls();
+                let direct_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+                let flatten_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+                let (spans, last_is_assistant) = render_spans(msgs, tools.as_deref(), mode, &p, 0)
+                    .unwrap_or_else(|e| panic!("{label} mode={mode:?} spans borrowed failed: {e}"));
+                assert_eq!(
+                    v32_span_calls() - v32_before,
+                    1,
+                    "{label} mode={mode:?}: v32_span_calls"
+                );
+                assert_eq!(
+                    marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - direct_before,
+                    1,
+                    "{label} mode={mode:?}: direct_span_calls"
+                );
+                assert_eq!(
+                    marks::FLATTEN_CALLS.with(std::cell::Cell::get),
+                    flatten_before,
+                    "{label} mode={mode:?}: render_spans must not call marks::flatten"
+                );
+                assert_eq!(
+                    last_is_assistant,
+                    marks::without_marks(msgs)
+                        .last()
+                        .is_some_and(|m| text(m, "role") == "assistant"),
+                    "{label} mode={mode:?}: last_is_assistant"
+                );
+                let (want_text, want_controls) = marks::flatten(&want)
+                    .unwrap_or_else(|e| panic!("{label} mode={mode:?} flatten want: {e}"));
+                assert_eq!(spans.text(), want_text, "spans text {label} mode={mode:?}");
+                assert_eq!(
+                    spans.controls(),
+                    want_controls,
+                    "spans controls {label} mode={mode:?}"
+                );
+                assert!(
+                    !marks::has_marks(spans.text()),
+                    "{label} mode={mode:?}: residual mark in spans.text"
+                );
+
+                if *label == "first_system" {
+                    assert_eq!(
+                        spans.text().matches("## Tools\n").count(),
+                        1,
+                        "{label} mode={mode:?}: expected single tools block"
+                    );
+                }
+                if *label == "first_system_two_tools" {
+                    assert!(
+                        spans.text().contains("\"name\": \"lookup\"")
+                            && spans.text().contains("\"description\": \"Find records\"")
+                            && spans.text().contains("\"name\": \"weather\"")
+                            && spans.text().contains("\"description\": \"Read forecast\""),
+                        "{label} mode={mode:?}: missing tool fields"
+                    );
+                }
+                if *label == "no_system" || *label == "non_first_system" {
+                    let tools_pos = spans
+                        .text()
+                        .find("## Tools\n")
+                        .unwrap_or_else(|| panic!("{label} mode={mode:?}: tools block"));
+                    let user_pos = spans
+                        .text()
+                        .find(USER_SP_TOKEN)
+                        .unwrap_or_else(|| panic!("{label} mode={mode:?}: user turn"));
+                    assert!(
+                        tools_pos < user_pos,
+                        "{label} mode={mode:?}: tools must precede first user turn"
+                    );
+                }
+                if *label == "response_format_truthy_with_tools" {
+                    let tools_pos = spans
+                        .text()
+                        .find("## Tools\n")
+                        .unwrap_or_else(|| panic!("{label} mode={mode:?}: tools block"));
+                    let rf_pos = spans
+                        .text()
+                        .find("## Response Format:")
+                        .unwrap_or_else(|| panic!("{label} mode={mode:?}: response format block"));
+                    assert!(
+                        tools_pos < rf_pos,
+                        "{label} mode={mode:?}: tools must precede response format"
+                    );
+                }
+                if *label == "marked_tool_description" {
+                    assert!(
+                        spans.text().contains("abc"),
+                        "{label} mode={mode:?}: expected stripped description"
+                    );
+                }
+                if *label == "tool_schema_control_lookalikes" {
+                    let s_start = spans
+                        .text()
+                        .find("<functions>\n")
+                        .unwrap_or_else(|| panic!("{label} mode={mode:?}: functions open"))
+                        + "<functions>\n".len();
+                    let s_end = spans
+                        .text()
+                        .find("\n</functions>\n")
+                        .unwrap_or_else(|| panic!("{label} mode={mode:?}: functions close"));
+                    assert!(
+                        spans
+                            .controls()
+                            .iter()
+                            .all(|r| r.end <= s_start || r.start >= s_end),
+                        "{label} mode={mode:?}: control span inside tool schema: {:?}",
+                        spans.controls()
+                    );
+                }
+            }
+        }
+
+        // `render_into` itself disables `drop_thinking` when `request_tools` is `Some`.
+        let keep_msgs = vec![
+            json!({"role": "developer", "content": "Keep dev."}),
+            user("u1"),
+            json!({"role": "assistant", "reasoning_content": "earlier", "content": "a1"}),
+            user("u2"),
+            json!({"role": "assistant", "reasoning_content": "final-thought", "content": "a2"}),
+        ];
+        let (keep_spans, _) = render_spans(
+            &keep_msgs,
+            Some(std::slice::from_ref(&tool)),
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+            0,
+        )
+        .expect("keep earlier developer turn with tools");
+        assert!(keep_spans.text().contains("Keep dev."));
+        assert!(!keep_spans.text().contains("earlier"));
+        assert!(
+            keep_spans.text().contains("final-thought"),
+            "final assistant reasoning after last user turn renders regardless of drop_thinking"
+        );
+
+        // An invalid colliding leading turn omits server-injected tools from the error dump.
+        let diff_a_msgs = vec![
+            json!({"role": "system", "ro\u{FDD0}le": "developer", "content": ""}),
+            user("u"),
+        ];
+        let Err(DsEncodingError::InvalidMessage { msg, .. }) = render_spans(
+            &diff_a_msgs,
+            Some(std::slice::from_ref(&tool)),
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+            0,
+        ) else {
+            panic!("expected InvalidMessage on empty colliding developer turn");
+        };
+        assert!(
+            !msg.contains("\"tools\""),
+            "error dump must not include server-injected tools: {msg}"
+        );
+
+        // `request_tools` overrides a colliding marked `"to\u{FDD0}ols"` key.
+        let diff_b_msgs = vec![
+            json!({
+                "role": "system",
+                "tools": [other_tool],
+                "to\u{FDD0}ols": [spoof_tool],
+                "content": "Sys."
+            }),
+            user("u"),
+        ];
+        let (diff_b_spans, _) = render_spans(
+            &diff_b_msgs,
+            Some(std::slice::from_ref(&tool)),
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+            0,
+        )
+        .expect("colliding marked tools key");
+        assert!(diff_b_spans.text().contains("\"name\": \"lookup\""));
+        assert!(!diff_b_spans.text().contains("\"name\": \"spoof\""));
+        assert!(!diff_b_spans.text().contains("\"name\": \"embedded\""));
+
+        let lead_tool = vec![json!({"role": "tool", "content": "orphan"})];
+        let p = EncodeParams {
+            add_default_bos_token: true,
+            drop_thinking: false,
+        };
+        for (kind, t) in [("fn_tool", &tool), ("non_fn_tool", &no_fn_tool)] {
+            let Err(want_err) = injected_render(
+                &lead_tool,
+                Some(std::slice::from_ref(t)),
+                ThinkingMode::Chat,
+                &p,
+            ) else {
+                panic!("{kind}: expected leading tool error from injected_render");
+            };
+            let Err(got_marked_err) = render_messages_with_tools(
+                &lead_tool,
+                Some(std::slice::from_ref(t)),
+                ThinkingMode::Chat,
+                &p,
+            ) else {
+                panic!("{kind}: expected leading tool error from render_messages_with_tools");
+            };
+            let Err(got_spans_err) = render_spans(
+                &lead_tool,
+                Some(std::slice::from_ref(t)),
+                ThinkingMode::Chat,
+                &p,
+                0,
+            ) else {
+                panic!("{kind}: expected leading tool error from render_spans");
+            };
+            assert_eq!(got_marked_err.to_string(), want_err.to_string(), "{kind}");
+            assert_eq!(got_spans_err.to_string(), want_err.to_string(), "{kind}");
+            assert!(
+                matches!(
+                    got_spans_err,
+                    DsEncodingError::InvalidToolMessages { index: 0, .. }
+                ),
+                "{kind}: got {got_spans_err:?}"
+            );
+        }
     }
 
     #[test]
