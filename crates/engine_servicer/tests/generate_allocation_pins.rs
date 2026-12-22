@@ -472,9 +472,9 @@ fn stored_chain(blocks: usize, first: u32) -> WireBatch {
             cache_salt: None,
             extra_keys: None,
             tail: EventTail {
-                medium: Some("GPU".to_string()),
+                medium: Some("GPU".into()),
                 group_idx: Some(0),
-                kv_cache_spec_kind: Some("full_attention".to_string()),
+                kv_cache_spec_kind: Some("full_attention".into()),
                 ..EventTail::default()
             },
         })],
