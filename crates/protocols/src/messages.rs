@@ -558,7 +558,8 @@ pub(crate) mod fast_json {
             let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
             let (val, offset) = read(start)?;
             let slice = start.as_bytes().get(..offset)?;
-            (slice.len() < limit * 2 || !exceeds_depth(slice, limit)).then_some(())?;
+            let nested = matches!(slice.first(), Some(b'[' | b'{')) && slice.len() >= limit * 2;
+            (!nested || !exceeds_depth(slice, limit)).then_some(())?;
             self.0 = start.get(offset..)?;
             Some(val)
         }

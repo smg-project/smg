@@ -2004,7 +2004,6 @@ fn typed_poll_messages(
                             };
                         }
                     }
-                    return Poll::Ready(stock(bytes));
                 }
                 None => {}
             }
@@ -6731,7 +6730,7 @@ mod pool_tests {
 
     #[tokio::test]
     async fn messages_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
-        use crate::messages::CreateMessageRequest;
+        use crate::messages::{fast_json, CreateMessageRequest};
 
         let depth_body = |depth: usize| -> String {
             let (open, close) = ("[".repeat(depth - 1), "]".repeat(depth - 1));
@@ -6741,6 +6740,21 @@ mod pool_tests {
         };
         let depth_ok = depth_body(127);
         let depth_err = depth_body(128);
+        let elem_depth_body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 6), "]".repeat(depth - 6));
+            format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"x":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+            )
+        };
+        let elem_depth_ok = elem_depth_body(127);
+        let elem_depth_err = elem_depth_body(128);
+        assert!(
+            stock::<CreateMessageRequest>(Bytes::copy_from_slice(elem_depth_ok.as_bytes())).is_ok()
+        );
+        assert!(
+            stock::<CreateMessageRequest>(Bytes::copy_from_slice(elem_depth_err.as_bytes()))
+                .is_err()
+        );
         let large_ok = format!(
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"{}"}}]}}"#,
             "a".repeat(5000)
@@ -6749,9 +6763,41 @@ mod pool_tests {
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"{}"}}"#,
             "a".repeat(5000)
         );
+        let deferred_ok = format!(
+            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            "s".repeat(2500)
+        );
+        let deferred_invalid = format!(
+            r#"{{"model":"m","max_tokens":1024,"temperature":2.5,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            "s".repeat(2500)
+        );
+        let deferred_trailing = format!(
+            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}} trailing"#,
+            "s".repeat(2500)
+        );
+        for deferred in [&deferred_ok, &deferred_invalid, &deferred_trailing] {
+            let mut slot = CreateMessageRequest::wire_default();
+            assert_eq!(fast_json::try_deserialize(deferred, &mut slot), Some(false));
+        }
+        assert!(
+            stock::<CreateMessageRequest>(Bytes::copy_from_slice(deferred_ok.as_bytes())).is_ok()
+        );
+        assert!(
+            stock::<CreateMessageRequest>(Bytes::copy_from_slice(deferred_invalid.as_bytes()))
+                .is_err()
+        );
+        assert!(stock::<CreateMessageRequest>(Bytes::copy_from_slice(
+            deferred_trailing.as_bytes()
+        ))
+        .is_err());
         let cases: &[(&[u8], usize)] = &[
             (large_ok.as_bytes(), 0),
             (large_err.as_bytes(), 1),
+            (deferred_ok.as_bytes(), 0),
+            (deferred_invalid.as_bytes(), 0),
+            (deferred_trailing.as_bytes(), 1),
+            (elem_depth_ok.as_bytes(), 0),
+            (elem_depth_err.as_bytes(), 1),
             (br#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#, 0),
             (br#"{"model":"m","max_tokens":0,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"hello there!"}]}"#, 0),
             (br#"{"model":"m","max_tokens":4294967295,"messages":[{"role":"user","content":"a very long plain ascii string well past sixteen bytes to exercise SWAR scanning"}]}"#, 0),
