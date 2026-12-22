@@ -911,15 +911,48 @@ fn reordered_indexed_generate_batch_with_zero_tokens_in_ties_at_one() {
     let mut out = [0.0f32; 2];
 
     for side in [Side::Decode, Side::Single] {
+        for tokens_out in [4, 0] {
+            let scorer = LatencyFeedback::default();
+            let first_short = ok_outcome(pool[0].id, side, 0, 100_000, 0, tokens_out);
+            let first_long = ok_outcome(pool[1].id, side, 0, 100_000, 0, tokens_out);
+            scorer.on_completed(&lease_at(1_000_000, 256), &first_short);
+            scorer.on_completed(&lease_at(1_000_000, 4_096), &first_long);
+
+            scorer.score(
+                &RequestFacts {
+                    now_micros: 1_200_000,
+                    ..RequestFacts::default()
+                },
+                &pool,
+                &kept,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                [1.0, 1.0],
+                "side={side:?}, tokens_out={tokens_out}: reordered indexed /generate batch with tokens_in==0 broke 1.0 tie"
+            );
+        }
+    }
+}
+
+#[test]
+fn uncounted_http_outcomes_with_different_output_lengths_tie_at_one() {
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+    let lease = lease_at(1_000_000, 1_000);
+
+    for side in [Side::Single, Side::Decode] {
         let scorer = LatencyFeedback::default();
-        let first_short = ok_outcome(pool[0].id, side, 0, 100_000, 0, 4);
-        let first_long = ok_outcome(pool[1].id, side, 0, 100_000, 0, 4);
-        scorer.on_completed(&lease_at(1_000_000, 256), &first_short);
-        scorer.on_completed(&lease_at(1_000_000, 4_096), &first_long);
+        let long_reply = ok_outcome(pool[0].id, side, 0, 45_000 + 199 * 10_000, 0, 0);
+        let short_reply = ok_outcome(pool[1].id, side, 0, 45_000 + 19 * 10_000, 0, 0);
+        scorer.on_completed(&lease, &long_reply);
+        scorer.on_completed(&lease, &short_reply);
 
         scorer.score(
             &RequestFacts {
-                now_micros: 1_200_000,
+                now_micros: 3_100_000,
                 ..RequestFacts::default()
             },
             &pool,
@@ -929,7 +962,133 @@ fn reordered_indexed_generate_batch_with_zero_tokens_in_ties_at_one() {
         assert_eq!(
             out,
             [1.0, 1.0],
-            "side={side:?}: reordered indexed /generate batch with tokens_in==0 broke 1.0 tie"
+            "side={side:?}: equally fast workers with 200 vs 20 uncounted HTTP tokens broke 1.0 tie"
         );
+    }
+
+    let prefill = LatencyFeedback::default();
+    let slow_p = ok_outcome(pool[0].id, Side::Prefill, 0, 135_000, 1_000, 0);
+    let fast_p = ok_outcome(pool[1].id, Side::Prefill, 0, 45_000, 1_000, 0);
+    prefill.on_completed(&lease, &slow_p);
+    prefill.on_completed(&lease, &fast_p);
+    prefill.score(
+        &RequestFacts {
+            now_micros: 1_200_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(out[1], 1.0);
+    assert!(
+        out[0] < 0.5,
+        "duration-only 3x Side::Prefill straggler should score < 0.5, got {}",
+        out[0]
+    );
+}
+
+#[test]
+fn unmeasured_completions_clear_failures_without_inserting_or_evicting_slots() {
+    let empty = LatencyFeedback::default();
+    let lease = lease_at(1_000_000, 1_000);
+    empty.on_completed(
+        &lease,
+        &ok_outcome(WorkerId(1), Side::Decode, 0, 80_000, 1_000, 4),
+    );
+    empty.on_completed(
+        &lease,
+        &ok_outcome(WorkerId(2), Side::Single, 0, 80_000, 0, 0),
+    );
+    let mut cached_one = ok_outcome(WorkerId(3), Side::Single, 20_000, 30_000, 1_000, 1);
+    cached_one.tokens_cached = 990;
+    empty.on_completed(&lease, &cached_one);
+    assert_eq!(
+        empty.tracked_workers(),
+        0,
+        "unmeasured successful completions must not allocate empty slots"
+    );
+
+    let full = LatencyFeedback::default();
+    let slow = ok_outcome(WorkerId(1), Side::Single, 90_000, 330_000, 1_000, 10);
+    full.on_completed(&lease_at(1_000_000, 1_000), &slow);
+    for id in 2..=(FEEDBACK_MAX_WORKERS as u64) {
+        let fast = ok_outcome(WorkerId(id), Side::Single, 30_000, 110_000, 1_000, 10);
+        full.on_completed(&lease_at(2_000_000 + id, 1_000), &fast);
+    }
+    assert_eq!(full.tracked_workers(), FEEDBACK_MAX_WORKERS);
+
+    for extra in 10_000u64..10_016 {
+        let side = if extra % 2 == 0 {
+            Side::Decode
+        } else {
+            Side::Single
+        };
+        let (tin, tout) = if side == Side::Decode {
+            (1_000, 4)
+        } else {
+            (0, 0)
+        };
+        let rec = ok_outcome(WorkerId(extra), side, 0, 100_000, tin, tout);
+        full.on_completed(&lease_at(2_100_000, 1_000), &rec);
+    }
+    assert_eq!(
+        full.tracked_workers(),
+        FEEDBACK_MAX_WORKERS,
+        "unmeasured completions must not evict valid feedback at capacity"
+    );
+    let mut pool = [candidate(0), candidate(1)];
+    pool[0].id = WorkerId(1);
+    pool[1].id = WorkerId(2);
+    let mut out = [0.0f32; 2];
+    full.score(
+        &RequestFacts {
+            now_micros: 2_200_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &[0, 1],
+        &mut out,
+    );
+    assert!(
+        out[0] < 0.5,
+        "eviction must not have discarded tracked straggler feedback, got {}",
+        out[0]
+    );
+
+    for (side, tin, tout) in [(Side::Decode, 1_000, 4), (Side::Single, 0, 0)] {
+        let scorer = LatencyFeedback::new(0.25, 3_000, 30_000);
+        let pair = [candidate(0), candidate(1)];
+        let failed =
+            Outcome::reported(502, TransportClass::ConnectFailed).with_served(side, pair[0].id);
+        scorer.on_completed(&lease_at(1_000_000, 1_000), &failed);
+        scorer.score(
+            &RequestFacts {
+                now_micros: 1_000_000,
+                ..RequestFacts::default()
+            },
+            &pair,
+            &[0, 1],
+            &mut out,
+        );
+        assert_eq!(out, [0.0, 1.0]);
+
+        let ok = ok_outcome(pair[0].id, side, 0, 80_000, tin, tout);
+        scorer.on_completed(&lease_at(1_050_000, 1_000), &ok);
+        scorer.score(
+            &RequestFacts {
+                now_micros: 1_200_000,
+                ..RequestFacts::default()
+            },
+            &pair,
+            &[0, 1],
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [1.0, 1.0],
+            "side={side:?}: unmeasured success must clear an existing failure streak"
+        );
+        assert_eq!(scorer.tracked_workers(), 1);
     }
 }

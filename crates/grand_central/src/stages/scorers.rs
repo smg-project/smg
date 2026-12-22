@@ -968,7 +968,7 @@ struct FeedbackSlot {
     fail_at: AtomicU64,
 }
 
-fn update_ewma(cell: &AtomicU64, sample: f64, alpha: f64) {
+fn update_ewma(cell: &AtomicU64, stamp: &AtomicU64, sample: f64, at: u64, alpha: f64) {
     let s = sample.max(0.1);
     let _ = cell.try_update(RELAXED, RELAXED, |b| {
         let p = f64::from_bits(b);
@@ -979,48 +979,7 @@ fn update_ewma(cell: &AtomicU64, sample: f64, alpha: f64) {
         };
         Some(n.to_bits())
     });
-}
-
-impl FeedbackSlot {
-    fn record(&self, lease: &Lease, o: &Outcome, at: u64, alpha: f64, failed: bool) {
-        if failed {
-            let _ = self
-                .failures
-                .try_update(RELAXED, RELAXED, |n| Some(n.saturating_add(1)));
-            self.fail_at.fetch_max(at, RELAXED);
-            return;
-        }
-        self.failures.store(0, RELAXED);
-        let tin = match o.tokens_in {
-            0 => lease.prompt_size(),
-            n => n,
-        };
-        let uncached = tin.saturating_sub(o.tokens_cached);
-        let p_side = matches!(o.side, Side::Single | Side::Prefill);
-        let d_side = matches!(o.side, Side::Single | Side::Decode);
-        let (ttft, dur, out) = (o.ttft_micros, o.duration_micros, o.tokens_out);
-        let p_units = f64::from(if p_side { uncached } else { 0 }) + PREFILL_FIXED_OVERHEAD_TOKENS;
-        let p_us = match (ttft > 0 && p_side, ttft == 0 && !(out > 0 && d_side)) {
-            (true, _) => ttft,
-            (false, true) => dur,
-            _ => 0,
-        };
-        if p_us > 0 && (o.tokens_cached == 0 || uncached >= MIN_PREFILL_SAMPLE_TOKENS) {
-            update_ewma(&self.prefill, f64::from(p_us) / p_units, alpha);
-            self.prefill_at.fetch_max(at, RELAXED);
-        }
-        let tpot = match (d_side && dur > 0, ttft, out) {
-            (true, 1.., 2..) if dur > ttft => Some(f64::from(dur - ttft) / f64::from(out - 1)),
-            (true, 0, 1..) if o.side == Side::Single && o.tokens_in > 0 => {
-                Some(f64::from(dur) / (f64::from(out - 1) + p_units / PREFILL_TO_DECODE_TOKENS))
-            }
-            _ => None,
-        };
-        if let Some(s) = tpot {
-            update_ewma(&self.tpot, s, alpha);
-            self.tpot_at.fetch_max(at, RELAXED);
-        }
-    }
+    stamp.fetch_max(at, RELAXED);
 }
 
 thread_local! {
@@ -1114,8 +1073,51 @@ impl Lifecycle for LatencyFeedback {
         let at = lease
             .issued_micros
             .saturating_add(u64::from(o.duration_micros));
-        self.slot_for(o.served)
-            .record(lease, o, at, self.alpha, failed);
+        if failed {
+            let slot = self.slot_for(o.served);
+            let _ = slot
+                .failures
+                .try_update(RELAXED, RELAXED, |n| Some(n.saturating_add(1)));
+            slot.fail_at.fetch_max(at, RELAXED);
+            return;
+        }
+        let tin = match o.tokens_in {
+            0 => lease.prompt_size(),
+            n => n,
+        };
+        let uncached = tin.saturating_sub(o.tokens_cached);
+        let p_side = matches!(o.side, Side::Single | Side::Prefill);
+        let d_side = matches!(o.side, Side::Single | Side::Decode);
+        let (ttft, dur, out) = (o.ttft_micros, o.duration_micros, o.tokens_out);
+        let p_units = f64::from(if p_side { uncached } else { 0 }) + PREFILL_FIXED_OVERHEAD_TOKENS;
+        let p_us = match (ttft > 0 && p_side, ttft == 0 && !d_side) {
+            (true, _) => ttft,
+            (false, true) => dur,
+            _ => 0,
+        };
+        let prefill = (p_us > 0 && (o.tokens_cached == 0 || uncached >= MIN_PREFILL_SAMPLE_TOKENS))
+            .then(|| f64::from(p_us) / p_units);
+        let tpot = match (d_side && dur > 0, ttft, out) {
+            (true, 1.., 2..) if dur > ttft => Some(f64::from(dur - ttft) / f64::from(out - 1)),
+            (true, 0, 1..) if o.side == Side::Single && o.tokens_in > 0 => {
+                Some(f64::from(dur) / (f64::from(out - 1) + p_units / PREFILL_TO_DECODE_TOKENS))
+            }
+            _ => None,
+        };
+        if prefill.is_none() && tpot.is_none() {
+            if let Some(slot) = self.table.load().get(&o.served) {
+                slot.failures.store(0, RELAXED);
+            }
+            return;
+        }
+        let slot = self.slot_for(o.served);
+        slot.failures.store(0, RELAXED);
+        if let Some(s) = prefill {
+            update_ewma(&slot.prefill, &slot.prefill_at, s, at, self.alpha);
+        }
+        if let Some(s) = tpot {
+            update_ewma(&slot.tpot, &slot.tpot_at, s, at, self.alpha);
+        }
     }
 
     fn on_membership(&self, change: &Membership<'_>) {

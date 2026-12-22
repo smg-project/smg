@@ -587,6 +587,7 @@ With this scorer alone, `best` draws from those rows before the others.
 
 `latency-feedback` tracks each worker's EWMA normalized TTFT and decode TPOT from completed dispatches, plus a decaying penalty for transport or 5xx failures.
 Healthy workers within 1.35x of the lower-median baseline tie at 1, while slower stragglers and recently failed workers score lower.
+Over HTTP, `latency-feedback` learns latency on decoding sides only where token counts are stated; without them, only transport and 5xx failures apply.
 A worker's entry leaves when membership removes, replaces or re-adds that worker.
 
 | Setting | Default | Bounds |
