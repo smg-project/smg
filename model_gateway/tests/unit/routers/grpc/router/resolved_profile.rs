@@ -840,9 +840,9 @@ async fn resolved_flash_applies_defaults_before_greedy_overrides() {
 
 #[tokio::test]
 async fn resolved_glm53_rejects_disabled_thinking_and_none_efforts() {
-    const ALIAS: &str = "glm-thinking/glm-5.3";
-    const K2: &str = "glm-thinking/kimi-k2";
-    const LIVE: &str = "glm-thinking/glm-5.3-live";
+    const ALIAS: &str = "alias-efforts-test/glm-5.3";
+    const K2: &str = "alias-efforts-test/kimi-k2";
+    const LIVE: &str = "alias-efforts-test/glm-5.3-live";
     ProviderProfile::register_model_aliases([(K2, LIVE), (ALIAS, K2)]);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
     let ctx = grpc_ctx(regular_routing_mode()).await;
