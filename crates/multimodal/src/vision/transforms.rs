@@ -2983,7 +2983,7 @@ mod avx2 {
             at.checked_add(16).is_some_and(|end| end <= row.len()),
             "paired width-pass input row too short for 16-byte window"
         );
-        row[at..at + 16].first_chunk::<16>().unwrap_or(&[0; 16])
+        &row[at..at + 16].as_chunks::<16>().0[0]
     }
 
     /// Writes `0..fours` for two rows of a one-group (`split.pairs / 2 == 1`) whole-tap pass.
