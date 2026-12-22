@@ -3538,6 +3538,7 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
                 start_sequence_number: 0,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             }),
     )
     .await

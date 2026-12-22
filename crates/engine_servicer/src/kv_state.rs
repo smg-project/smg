@@ -1197,6 +1197,9 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
             lora_name: tail.lora_name.clone(),
             cache_salt: tail.cache_salt.clone(),
             group_mask: tail.group_mask,
+            block_hashes: Vec::new(),
+            content_hashes: Vec::new(),
+            block_size: 0,
         })),
     }
 }
