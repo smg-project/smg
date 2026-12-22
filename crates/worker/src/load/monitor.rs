@@ -623,6 +623,7 @@ struct MergedPoll {
     added_pushed: bool,
     dropped_from_verdict: bool,
     replayed_push: bool,
+    pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<(i32, Instant)>,
 }
 
@@ -955,6 +956,9 @@ impl PushedFile {
         let transient = self.is_conflicting_remap_union(&load);
         if transient {
             self.exclude_superseded_remap_ranks(&mut load, None);
+            if let Some(at) = NewestSample::of(load.current_ranks()) {
+                load.sampled_at = Some(at);
+            }
         }
         let mut observe = Vec::new();
         for (row, sample) in load.loads.iter().zip(&self.samples) {
@@ -1060,6 +1064,14 @@ impl NewestSample {
 
     fn get(&self) -> Option<Instant> {
         self.reported.or(self.placeholder)
+    }
+
+    fn of<'a>(rows: impl IntoIterator<Item = &'a SchedulerLoadSnapshot>) -> Option<Instant> {
+        let mut newest = Self::default();
+        for row in rows {
+            newest.note(row);
+        }
+        newest.get()
     }
 }
 
@@ -1810,6 +1822,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut replayed_push = true;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
+        let mut pushed_ranks = Vec::new();
         let mut placeholder_observe = Vec::new();
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1861,6 +1874,7 @@ impl<G: Generation> WorkerMonitor<G> {
             row.verdict_excluded = sample.is_excluded();
             if !row.verdict_excluded {
                 cutoff.note(row);
+                pushed_ranks.push(row.dp_rank);
                 if row.is_placeholder {
                     placeholder_observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
                 }
@@ -1960,6 +1974,7 @@ impl<G: Generation> WorkerMonitor<G> {
             added_pushed: !same_members,
             dropped_from_verdict: excluded || departed,
             replayed_push,
+            pushed_ranks,
             placeholder_observe,
         }
     }
@@ -2242,8 +2257,8 @@ impl<G: Generation> WorkerMonitor<G> {
                         {
                             load.dp_rank_count_unverified = false;
                         }
-                        let union_push = merged.added_pushed
-                            || (merged.pushed > 0 && merged.pushed == load.loads.len());
+                        let all_pushed = merged.pushed > 0 && merged.pushed == load.loads.len();
+                        let union_push = merged.added_pushed || all_pushed;
                         transient_window = union_push
                             && load.dp_rank_count_unverified
                             && file
@@ -2252,6 +2267,18 @@ impl<G: Generation> WorkerMonitor<G> {
                         if transient_window {
                             if let Some(file) = file.as_deref() {
                                 file.exclude_superseded_remap_ranks(load, Some((version, asked)));
+                                if all_pushed {
+                                    if let Some(at) = NewestSample::of(load.current_ranks()) {
+                                        load.sampled_at = Some(at);
+                                    }
+                                } else {
+                                    let cutoff = NewestSample::of(
+                                        load.current_ranks()
+                                            .filter(|r| merged.pushed_ranks.contains(&r.dp_rank)),
+                                    );
+                                    load.sampled_at =
+                                        Some(cutoff.map_or(sampled_at, |at| at.min(sampled_at)));
+                                }
                             }
                         }
                     }
@@ -9896,12 +9923,16 @@ mod native_loads_tests {
                 t0 + Duration::from_secs(1),
             );
             mon.flush_pushed();
-            let after_ph = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+            let snap = mon.load_state.snapshot();
+            let (after_ph, ph_at) = snap.report(w.url()).unwrap();
+            let expected_ph = t0 + Duration::from_secs(1) - PUSHED_ONE_WAY_MARGIN;
+            assert_eq!(after_ph.sampled_at, Some(expected_ph), "{url}");
+            assert_eq!(ph_at, expected_ph, "{url}");
             assert!(!after_ph.lists_every_rank(), "{url}");
             assert_eq!(w.max_running_requests(), Some(128), "{url}");
             if old_mask.is_some() {
-                assert_eq!(rank_ids_of(&after_ph), [0], "{url}");
-                assert_eq!(shape(&after_ph), (1, 2, false), "{url}");
+                assert_eq!(rank_ids_of(after_ph), [0], "{url}");
+                assert_eq!(shape(after_ph), (1, 2, false), "{url}");
             } else {
                 let current_ids: Vec<i32> = after_ph.current_ranks().map(|r| r.dp_rank).collect();
                 let current_running: i32 =

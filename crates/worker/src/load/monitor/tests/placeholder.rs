@@ -981,3 +981,111 @@ async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failu
         "fresh pushed busy rank must keep KeptForScoring on failure"
     );
 }
+
+#[tokio::test]
+async fn remap_poll_merge_recomputes_sampled_at_after_final_exclusions() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let poll_asked = t0 + Duration::from_millis(50);
+    let t_old = t0 + Duration::from_millis(100);
+    let expected_old = t_old - PUSHED_ONE_WAY_MARGIN;
+    let t_ph = t0 + Duration::from_secs(1);
+    let expected_ph = t_ph - PUSHED_ONE_WAY_MARGIN;
+    let poll_early = t0 + Duration::from_millis(500);
+    let poll_late = t0 + Duration::from_secs(2);
+
+    let old_rep = common::EngineLoad {
+        running_requests: 40,
+        max_running_requests: 64,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let ph = common::EngineLoad {
+        dp_rank_count: Some(0),
+        ..Default::default()
+    };
+    let poll_with = |ranks: &[i32], at: Instant, max_running: i32| WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: max_running,
+                sampled_at: Some(at),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    for (url, poll_ranks, poll_at, expected_source, expected_at) in [
+        (
+            "grpc://remap-poll-mixed-late.invalid:50051",
+            &[1][..],
+            poll_late,
+            LoadReportSource::Poll,
+            expected_ph,
+        ),
+        (
+            "grpc://remap-poll-mixed-early.invalid:50051",
+            &[1][..],
+            poll_early,
+            LoadReportSource::Poll,
+            poll_early,
+        ),
+        (
+            "grpc://remap-poll-pure-pushed.invalid:50051",
+            &[2, 3][..],
+            poll_early,
+            LoadReportSource::Events,
+            expected_ph,
+        ),
+    ] {
+        let w = worker_with_mode(url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("register");
+        for rank in [2, 3] {
+            monitor.apply_pushed_load(&w, rank, &old_rep, t_old);
+        }
+        monitor.apply_pushed_load(&w, 0, &ph, t_ph);
+        publish_poll_at(&monitor, &w, poll_asked, poll_with(poll_ranks, poll_at, 0));
+
+        let snap = monitor.load_snapshot();
+        let (report, at) = snap.report(w.url()).expect("remap poll published");
+        let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+        assert_eq!(current, [0], "{url}");
+        assert_eq!(report.source, expected_source, "{url}");
+        assert_eq!(report.sampled_at, Some(expected_at), "{url}");
+        assert_eq!(at, expected_at, "{url}");
+    }
+
+    let known = worker_with_mode(
+        "grpc://remap-poll-known-window.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&known)).expect("register");
+    for rank in [1, 2] {
+        monitor.apply_pushed_load(&known, rank, &old_rep, t_old);
+    }
+    publish_poll_at(
+        &monitor,
+        &known,
+        poll_asked,
+        poll_with(&[0], poll_early, 64),
+    );
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap
+        .report(known.url())
+        .expect("known-window mixed remap poll published");
+    let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+    assert_eq!(current, [0, 1, 2]);
+    assert_eq!(report.source, LoadReportSource::Poll);
+    assert_eq!(
+        report.sampled_at,
+        Some(expected_old),
+        "known-window mixed remap poll must not advance cutoff past retained pushes"
+    );
+    assert_eq!(at, expected_old);
+}
