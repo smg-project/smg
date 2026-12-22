@@ -467,7 +467,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single`, `prefill` or `decode`), or `signal.<name>`. No `request.` or other `candidate.` name, and no name twice. | Required |
+| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single`, `prefill` or `decode`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -484,10 +484,10 @@ Under `limit: load.max_running`, a worker that states no running window always h
 The profile can steer requests in any band away from overloaded workers.
 Requests that arrive together are each checked before any of them is placed, so a burst can pass whole and land on one worker.
 
-An arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
+Without a `request.` metric, an arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
 Only `order: first-fit` and `order: best-fit` set a held request's size against a worker: [Which requests it holds](#which-requests-it-holds) explains them.
 
-A metric's `name` is one of three kinds listed in [Route by load](route-by-load.md#where-the-numbers-come-from):
+A metric's `name` is one of four kinds: the three worker kinds in [Route by load](route-by-load.md#where-the-numbers-come-from), or a `request.` name:
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
   It stands until the worker's next report, so it still counts work that ended since.
@@ -495,6 +495,9 @@ A metric's `name` is one of three kinds listed in [Route by load](route-by-load.
   A load limit leaves out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
   A controller counts the sends that it decided, for all its gateways.
 - A `signal.<name>` is a value that the spec declares under `signals`.
+- `request.prompt_tokens` and `request.max_output_tokens` size the request beside a worker metric or signal limit.
+  A worker short of room is overloaded for that request alone; the worker's mark stays unchanged.
+  They count no send, treat absent `max_tokens` as 0, and follow [The values and the pool](admission.md#the-values-and-the-pool).
 
 One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-requests-size) counts the sent tokens less what the worker holds of them.
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.

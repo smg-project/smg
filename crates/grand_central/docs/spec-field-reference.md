@@ -222,7 +222,7 @@ Limits that read only reports or signals steer placement without holding request
 |---|---|---|---|---|
 | `limit` | number, `signal.<name>` or `load.max_running` | A number from 1e-12 to 1e12 | Required | The most for one worker, in the units of `metrics`. A signal's value above 0 reads from 1e-12 to 1e12. `load.max_running` reads each worker's own running window. |
 | `metrics` | list of metrics | At least one | Required | A worker's load, measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
-| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single`, `prefill` or `decode`), or `signal.<name>`. No `request.` or other `candidate.` name. No name twice | Required | The worker value this metric reads. |
+| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single`, `prefill` or `decode`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name. No name twice in one load limit | Required | The worker or request value this metric reads. |
 | `metrics[].multiplier` | number | Above 0, at most 1e15 | `1` | What one unit of the value counts. |
 | `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
 | `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |

@@ -1885,7 +1885,7 @@
           ]
         },
         "metrics": {
-          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. No request\nvalue is read, only `candidate.in_flight` of a candidate, and no value\nis named twice.",
+          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. Only\n`candidate.in_flight` of a candidate and `request.prompt_tokens` or\n`request.max_output_tokens` of a request are read, and no value is\nnamed twice.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/LoadLimitMetric"
@@ -1944,7 +1944,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single`, `prefill` or `decode` role takes\n`candidate.in_flight` (every worker load guard the host holds on that\nworker, under a host that says `counting_worker_load`). `single` also\ntakes `sent.uncached_tokens` (a send counts at the prompt left to\nprefill, and a request at its estimate of that). `prefill` and\n`decode` take `sent.uncached_tokens` where `pd-pair` and `epd`\nbindings alone name its admission. A decode worker prefills nothing,\nso `sent.uncached_tokens` reads whole tokens in that role.",
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single`, `prefill` or `decode` role takes\n`candidate.in_flight` (every worker load guard the host holds on that\nworker, under a host that says `counting_worker_load`). `single` also\ntakes `sent.uncached_tokens` (a send counts at the prompt left to\nprefill, and a request at its estimate of that). `prefill` and\n`decode` take `sent.uncached_tokens` where `pd-pair` and `epd`\nbindings alone name its admission. A decode worker prefills nothing,\nso `sent.uncached_tokens` reads whole tokens in that role.",
           "type": "string"
         },
         "multiplier": {

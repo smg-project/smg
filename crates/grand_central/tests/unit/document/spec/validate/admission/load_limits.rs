@@ -14,9 +14,9 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     let outside = [
         (json!({ "metrics": [] }), "metrics", "[]"),
         (
-            counted(1.0, json!({ "request.prompt_tokens": 1.0 })),
+            counted(1.0, json!({ "request.unknown": 1.0 })),
             "metrics[1].name",
-            "request.prompt_tokens",
+            "request.unknown",
         ),
         (
             counted(1.0, json!({ "candidate.unread": 1.0 })),
@@ -657,5 +657,134 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
             "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`"
         ),
         "{words}"
+    );
+}
+
+#[test]
+fn request_token_metrics_validate_roles_worker_pairing_and_bounds() {
+    let valid_cases = [
+        json!({
+            "single": [{
+                "limit": 200_000.0,
+                "metrics": [
+                    { "name": "load.waiting_uncached_tokens" },
+                    { "name": "sent.tokens" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }),
+        json!({
+            "single": [{
+                "limit": 1000.0,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100.0 },
+                    { "name": "request.prompt_tokens" },
+                    { "name": "request.max_output_tokens", "multiplier": 0.5 }
+                ]
+            }]
+        }),
+    ];
+    for load_limits in valid_cases {
+        let doc = holding(json!({ "load_limits": load_limits }));
+        assert!(
+            taken_where_built(&doc, &StageRegistry::builtin()),
+            "{load_limits}"
+        );
+    }
+
+    let mut with_signal = holding(json!({
+        "load_limits": {
+            "single": [{
+                "limit": "signal.kv_cap",
+                "metrics": [
+                    { "name": "request.prompt_tokens" },
+                    { "name": "request.max_output_tokens" }
+                ]
+            }]
+        }
+    }));
+    with_signal.signals.insert(
+        "kv_cap".to_owned(),
+        serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 1000 })).expect("signal"),
+    );
+    assert!(taken_where_built(&with_signal, &StageRegistry::builtin()));
+
+    let epd = json!({
+        "plan": "epd",
+        "profile": { "encode": "p", "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let epd_doc = document(
+        json!({
+            "held": {
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 1000.0,
+                        "metrics": [{ "name": "load.running" }, { "name": "request.prompt_tokens" }]
+                    }],
+                    "decode": [{
+                        "limit": 1000.0,
+                        "metrics": [{ "name": "load.running" }, { "name": "request.max_output_tokens" }]
+                    }],
+                    "encode": [{
+                        "limit": 1000.0,
+                        "metrics": [{ "name": "load.queued" }, { "name": "request.prompt_tokens" }]
+                    }]
+                }
+            }
+        }),
+        json!([epd]),
+    );
+    assert!(taken_where_built(&epd_doc, &StageRegistry::builtin()));
+
+    for (load_limit_json, field, value) in [
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "request.prompt_tokens" }] }),
+            "metrics",
+            "request.prompt_tokens",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "request.max_output_tokens" }] }),
+            "metrics",
+            "request.max_output_tokens",
+        ),
+        (
+            json!({ "limit": "load.max_running", "metrics": [{ "name": "request.prompt_tokens" }] }),
+            "metrics",
+            "request.prompt_tokens",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "load.running" }, { "name": "request.unknown" }] }),
+            "metrics[1].name",
+            "request.unknown",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "load.running" }, { "name": "request.prompt_tokens" }, { "name": "request.prompt_tokens" }] }),
+            "metrics[2].name",
+            "request.prompt_tokens",
+        ),
+        (
+            json!({ "limit": 1000.0, "metrics": [{ "name": "load.running" }, { "name": "request.max_output_tokens", "multiplier": 0.0 }] }),
+            "metrics[1].multiplier",
+            "0",
+        ),
+    ] {
+        let doc = holding(json!({ "load_limits": { "single": [load_limit_json] } }));
+        let path = format!("admissions.held.load_limits.single[0].{field}");
+        assert_eq!(refused_field(&doc), bad(&path, value));
+    }
+
+    let scheduled_without_send = listing(load_limit(json!({
+        "metrics": [
+            { "name": "load.queued" },
+            { "name": "request.prompt_tokens" }
+        ]
+    })));
+    assert_eq!(
+        refused_field(&scheduled_without_send),
+        bad(
+            "admissions.held.load_limits.single",
+            "no `sent.` or `candidate.in_flight` metric"
+        )
     );
 }
