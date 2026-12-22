@@ -928,7 +928,7 @@ A picker that takes turns is one exception, and a scorer that orders by its rows
 Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision.
 A model whose first binding states a fact of the request has no one profile: its request is held by the word of its own binding's profile (section 5.6).
 Under a picker that takes turns, a rule that refuses a worker and takes another then costs its request one read of each worker it takes.
-Over a list every worker of which publishes its state available it costs none, where the rule takes a third of the list's workers or more.
+Over a list published with its routing summary every worker of which publishes its state available it costs none, regardless of how many workers the rule takes.
 The pick is made among them, still on the short path.
 A retry and a request that states a demand take the full path among them.
 Under a scorer that orders by its rows the request takes the full path among them too.
