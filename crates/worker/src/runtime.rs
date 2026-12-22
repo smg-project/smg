@@ -1765,11 +1765,14 @@ impl WorkerRuntime {
         }
         let prev = self.stall_reason();
         if prev == Some(StallReason::Unreachable) {
-            if self.contact_age() >= stall
-                && self.liveness_word.load(Ordering::Acquire) & REQUEST_ONLY_BIT != 0
+            if self.liveness_word.load(Ordering::Acquire) & (REQUEST_ONLY_BIT | ENGINE_STALLED_BIT)
+                != 0
             {
-                let _ =
-                    self.update_liveness(|w| Some(w & !(REQUEST_ONLY_BIT | ENGINE_STALLED_BIT)));
+                let _ = self.update_liveness(|w| {
+                    ((w & STALL_MASK) == UNREACH
+                        && w & (REQUEST_ONLY_BIT | ENGINE_STALLED_BIT) != 0)
+                        .then_some(w & !(REQUEST_ONLY_BIT | ENGINE_STALLED_BIT))
+                });
             }
             *since = super::health::liveness::now_ms();
             return None;
@@ -1835,24 +1838,40 @@ impl WorkerRuntime {
 
     pub(crate) fn promote_monitor_failure(&self) -> Option<Option<StallReason>> {
         let mut since = self.unreachable_since_ms.lock();
-        if self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT == 0 {
-            return None;
-        }
         let clr = STALL_MASK | REQUEST_ONLY_BIT | PROVISIONAL_UNREACHABLE_BIT | ENGINE_STALLED_BIT;
         let prev = self.update_liveness(|w| {
+            if self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT == 0 {
+                return None;
+            }
             let already_monitor_unreach = (w & STALL_MASK) == UNREACH && w & REQUEST_ONLY_BIT == 0;
-            (!already_monitor_unreach).then_some((w & !clr) | UNREACH)
+            if already_monitor_unreach {
+                return None;
+            }
+            #[cfg(test)]
+            tests::fire_promote_monitor_hook();
+            Some((w & !clr) | UNREACH)
         })?;
         *since = super::health::liveness::now_ms();
         (prev & STALL_MASK != UNREACH).then(|| stall_of(prev))
     }
 
-    /// Registers a queued request failure and returns the `contact_epoch` visible after it.
-    /// `SeqCst` orders the increment before the epoch load so same-ms tokens stop coalescing.
+    /// Registers a queued request failure, advances probe failure sequencing, and returns the
+    /// `contact_state` epoch visible after it. `SeqCst` orders the increment before the epoch
+    /// read so same-ms tokens stop coalescing.
     pub(crate) fn begin_request_failure(&self) -> (RequestFailureGuard<'_>, u64) {
         self.queued_request_failures.fetch_add(1, Ordering::SeqCst);
-        let epoch = self.liveness_word.load(Ordering::SeqCst) & LIVENESS_EPOCH_MASK;
-        (RequestFailureGuard(&self.queued_request_failures), epoch)
+        let state_epoch =
+            self.contact_state
+                .update(Ordering::SeqCst, Ordering::Acquire, bump_failure_seq)
+                & CONTACT_EPOCH_MASK;
+        (
+            RequestFailureGuard(&self.queued_request_failures),
+            state_epoch,
+        )
+    }
+
+    pub(crate) fn contact_state_epoch(&self) -> u64 {
+        self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK
     }
 
     pub(crate) fn contact_epoch(&self) -> u64 {
@@ -1883,12 +1902,8 @@ impl WorkerRuntime {
                     | ts,
             )
         })?;
-        if prev & STALL_MASK == UNREACH {
-            None
-        } else {
-            *since = super::health::liveness::now_ms();
-            Some(stall_of(prev))
-        }
+        *since = super::health::liveness::now_ms();
+        (prev & STALL_MASK != UNREACH).then(|| stall_of(prev))
     }
 
     /// Callers must call [`Self::note_contact`] or [`Self::note_token_progress_at`] first:
@@ -2882,7 +2897,26 @@ impl WorkerRuntime {
         {
             return false;
         }
-        self.bump_liveness_epoch_and_clear_failure();
+        #[cfg(test)]
+        tests::fire_probe_before_liveness_clear_hook();
+        {
+            let _liveness = self.liveness_lock();
+            if self
+                .liveness_word
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+                    if (self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK) != expected {
+                        return None;
+                    }
+                    let next_epoch = ((w & LIVENESS_EPOCH_MASK)
+                        .wrapping_add(1 << LIVENESS_EPOCH_SHIFT))
+                        & LIVENESS_EPOCH_MASK;
+                    Some((w & FLAGS_MASK) | next_epoch)
+                })
+                .is_err()
+            {
+                return false;
+            }
+        }
         fence(Ordering::SeqCst);
         #[cfg(test)]
         tests::fire_probe_epoch_hook();
@@ -3797,6 +3831,10 @@ pub(crate) mod tests {
     std::thread_local! {
         pub(crate) static PROBE_EPOCH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
             const { RefCell::new(None) };
+        pub(crate) static PROBE_BEFORE_LIVENESS_CLEAR_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+        pub(crate) static PROMOTE_MONITOR_HOOK: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
         pub(crate) static PROVISIONAL_STALL_HOOK: RefCell<Option<ProvisionalStallHook>> =
             const { RefCell::new(None) };
     }
@@ -3804,6 +3842,24 @@ pub(crate) mod tests {
     pub(super) fn fire_probe_epoch_hook() {
         if let Some(hook) = PROBE_EPOCH_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
+        }
+    }
+
+    pub(super) fn fire_probe_before_liveness_clear_hook() {
+        if let Some(hook) = PROBE_BEFORE_LIVENESS_CLEAR_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    pub(super) fn fire_promote_monitor_hook() {
+        let hook = PROMOTE_MONITOR_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+            PROMOTE_MONITOR_HOOK.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(hook);
+                }
+            });
         }
     }
 

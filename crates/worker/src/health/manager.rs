@@ -1221,17 +1221,14 @@ async fn apply_probe_completion<G: Generation>(
     );
     if probe_ok {
         let current = registry
-            .with_current_worker(&worker, || {
-                let matches = registry
-                    .get(&worker_id)
-                    .is_some_and(|w| Arc::ptr_eq(&w, &worker))
-                    && worker.revision() == expected_revision;
+            .apply_if_revision(&worker_id, expected_revision, |live| {
+                let matches = Arc::ptr_eq(live, &worker);
                 if matches {
                     liveness::on_probe_passed_if_seq(&worker, probe_contact);
                 }
-                matches
+                (matches, None)
             })
-            .unwrap_or(false);
+            .is_some_and(|(matches, _)| matches);
         if !current {
             debug!(
                 worker_url = %worker.redacted_url(),

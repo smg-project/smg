@@ -760,15 +760,18 @@ fn on_transport_failure_with(
     let Some(s) = state.as_ref() else {
         return set(worker, None, u, what);
     };
-    let (_queued, contact_epoch) = s.begin_request_failure();
+    let (_queued, state_epoch) = s.begin_request_failure();
     let now = now.unwrap_or_else(now_ms);
     before_lock();
     let liveness = s.liveness_lock();
-    if s.contact_epoch() != contact_epoch {
+    let contact_epoch = s.contact_epoch();
+    if s.contact_state_epoch() != state_epoch {
         return;
     }
     let prev = s.note_request_transport_failure(now, contact_epoch, &liveness);
-    if prev.is_none() && s.contact_epoch() != contact_epoch {
+    if prev.is_none()
+        && (s.contact_state_epoch() != state_epoch || s.contact_epoch() != contact_epoch)
+    {
         return;
     }
     publish_liveness(worker, s);
@@ -7386,5 +7389,134 @@ mod tests {
             );
             assert!(!rt.transport_failure_pending());
         }
+    }
+
+    #[test]
+    fn sweep_promote_monitor_failure_aborts_when_contact_clears_pending_mid_cas() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc as std_mpsc,
+        };
+
+        use crate::runtime::tests::PROMOTE_MONITOR_HOOK;
+
+        let stall = Duration::from_millis(10);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        for trigger_call in [1usize, 2] {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://w-promote-cas-race:8000")
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let rt = w.runtime_state().unwrap();
+            rt.note_transport_failure();
+            rt.set_last_contact_for_test(1);
+            assert_eq!(w.stall_reason(), None);
+
+            let w_contact = Arc::clone(&w);
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_hook = Arc::clone(&fired);
+            let mut calls = 0usize;
+            PROMOTE_MONITOR_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    calls += 1;
+                    if calls == trigger_call {
+                        fired_hook.store(true, Ordering::Release);
+                        let (done_tx, done_rx) = std_mpsc::channel();
+                        let w_bg = Arc::clone(&w_contact);
+                        let handle = thread::spawn(move || {
+                            on_contact(&w_bg);
+                            done_tx.send(()).unwrap();
+                        });
+                        done_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .expect("on_contact must return without blocking when no veto exists");
+                        handle.join().unwrap();
+                    }
+                }));
+            });
+
+            sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+            PROMOTE_MONITOR_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+            assert!(
+                fired.load(Ordering::Acquire),
+                "call {trigger_call}: promote_monitor_failure hook must fire"
+            );
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "call {trigger_call}: sweep must not install Unreachable after on_contact cleared TRANSPORT_FAILED_BIT"
+            );
+            assert!(!rt.transport_failure_pending());
+            assert!(!w.routing_state().stalled);
+        }
+    }
+
+    #[test]
+    fn monitor_failure_while_contact_fresh_prevents_request_cooldown_expiry() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w-fresh-mon-cooldown:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        on_contact(&w);
+        on_transport_failure(&w, "http request");
+        rt.note_engine_stall(true);
+        on_contact_failed(&w, "load poll");
+        assert!(rt.transport_failure_pending());
+
+        thread::sleep(DEFAULT_STALL + Duration::from_millis(50));
+        assert!(
+            w.routing_state().stalled,
+            "monitor failure while contact is fresh must drop REQUEST_ONLY_BIT so request cooldown cannot expire Unreachable"
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            !rt.engine_stalled(),
+            "accepted monitor failure on existing Unreachable must clear ENGINE_STALLED_BIT"
+        );
+    }
+
+    #[test]
+    fn request_failure_while_unreachable_refreshes_trial_release_clock() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w-trial-refresh-req:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        let trial = Duration::from_millis(80);
+        let stall = Duration::from_millis(10);
+
+        on_contact_failed_with(&w, "primary transport", Duration::ZERO);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+
+        thread::sleep(Duration::from_millis(60));
+        on_transport_failure(&w, "http request");
+
+        thread::sleep(Duration::from_millis(30));
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "newer request failure while already Unreachable must refresh the trial release clock"
+        );
+        assert!(
+            rt.transport_failure_pending(),
+            "trial release must not erase a fresh request failure timestamp"
+        );
+
+        thread::sleep(Duration::from_millis(65));
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "trial release must still fire once the refreshed trial window elapses"
+        );
     }
 }
