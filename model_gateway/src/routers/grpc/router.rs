@@ -248,6 +248,7 @@ impl GrpcRouter {
     /// Resolve the route once. Keep the requested name until the chat context selects its wire.
     fn chat_request_for_pipeline(
         &self,
+        tenant_meta: &TenantRequestMeta,
         mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Result<(Arc<ChatCompletionRequest>, String, ProviderProfile), Response> {
@@ -258,6 +259,9 @@ impl GrpcRouter {
         debug!("Processing chat completion request for model: {}", model_id);
 
         let canonical = self.worker_registry.resolve_model_alias(model_id);
+        if let Some(served) = canonical.as_deref() {
+            self.check_inference_pool_scope(tenant_meta, served)?;
+        }
         let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
         if let Err(err) =
             provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, canonical.as_deref())
@@ -548,8 +552,8 @@ impl GrpcRouter {
         (body, model_id_cloned, tools)
     }
 
-    /// Paths that skip `WorkerSelectionStage` (`max_tokens: 0`, `count_tokens`) call this to fail
-    /// closed on an `InferencePool` scope.
+    /// Check scope before applying an alias contract or skipping `WorkerSelectionStage`
+    /// (`max_tokens: 0`, `count_tokens`).
     fn check_inference_pool_scope(
         &self,
         tenant_meta: &TenantRequestMeta,
@@ -971,7 +975,7 @@ impl RouterTrait for GrpcRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        match self.chat_request_for_pipeline(body, model_id) {
+        match self.chat_request_for_pipeline(tenant_meta, body, model_id) {
             Ok((body, model_id, provider)) => {
                 let pipeline = &self.pipeline;
                 self.route_chat_impl(headers, tenant_meta, body, model_id, provider, pipeline)

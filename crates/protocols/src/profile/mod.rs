@@ -358,29 +358,23 @@ impl ProviderProfile {
         for_model_in(&REGISTRY, model)
     }
 
-    /// The profile a route applies to `requested`, resolved to the served model `canonical`
-    /// (`None`: no alias): `for_model(requested)` if `canonical` is `None`, reads alike by
-    /// name or as served (its vendor-named aliases' contract, else its name's), or has no
-    /// vendor contract as served while `requested` literally names that vendor. Otherwise
-    /// `for_model(canonical)`.
+    /// With no alias, keep the requested profile. For a live alias, use the served model's
+    /// contract without following an outbound mapping on that name. A literal vendor alias
+    /// can supply the contract only when the served model has none of its own and ingress
+    /// recognized that same vendor.
     pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
-        let validated = Self::for_model(requested);
         let Some(served) = canonical else {
-            return validated;
+            return Self::for_model(requested);
         };
-        let named = Self::for_model(served);
-        if named == validated {
-            return validated;
-        }
         let own = Self::for_served_model(served);
-        if own == validated
-            || (validated.is_vendor_contract()
-                && Self::from_model_segments(requested) == validated
-                && !own.is_vendor_contract())
-        {
-            validated
+        if own.is_vendor_contract() {
+            return own;
+        }
+        let literal = Self::from_model_segments(requested);
+        if literal.is_vendor_contract() && Self::for_model(requested) == literal {
+            literal
         } else {
-            named
+            own
         }
     }
 
@@ -2007,8 +2001,8 @@ mod tests {
     }
 
     #[test]
-    fn the_route_reads_validations_profile_of_an_alias_wherever_validation_has_one() {
-        use ProviderProfile::{Generic, Kimi, Minimax, OpenAi};
+    fn a_live_target_uses_its_own_contract_instead_of_an_outbound_alias() {
+        use ProviderProfile::{DeepSeek, Generic, Kimi, Minimax, OpenAi};
         ProviderProfile::register_model_aliases([
             ("route-rule/prod", "route-rule/MiniMax-M3"),
             ("route-rule/fast", "route-rule/prod"),
@@ -2041,14 +2035,14 @@ mod tests {
                 "route-rule/deepseek-v4-pro",
                 Minimax,
                 Minimax,
-                Minimax,
+                DeepSeek,
             ),
             (
                 "route-rule/card",
                 "route-rule/deepseek-v4-pro",
                 Generic,
                 Minimax,
-                Minimax,
+                DeepSeek,
             ),
             (
                 "route-rule/kimi-card",
@@ -2090,14 +2084,14 @@ mod tests {
                 "route-rule/bound",
                 Kimi,
                 Minimax,
-                Minimax,
+                DeepSeek,
             ),
             (
                 "route-rule/card/kimi-k3",
                 "route-rule/deepseek-v4-pro",
                 Kimi,
                 Minimax,
-                Minimax,
+                DeepSeek,
             ),
         ];
         let read = rows.map(|(alias, served, ..)| {

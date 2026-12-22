@@ -355,7 +355,11 @@ async fn a_lora_normalized_kimi_alias_rejects_unconstrainable_required_tool_choi
     assert_eq!(normalized, FAST);
 
     let response = router
-        .chat_request_for_pipeline(Arc::new(chat), &normalized)
+        .chat_request_for_pipeline(
+            &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+            Arc::new(chat),
+            &normalized,
+        )
         .expect_err("unconstrainable forced tool choice must be rejected");
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -985,7 +989,11 @@ async fn a_k3_card_discards_only_the_thinking_switch_deepseek_supplied() {
         .await;
         assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
         let (chat, _, provider) = router
-            .chat_request_for_pipeline(Arc::new(req), ALIAS)
+            .chat_request_for_pipeline(
+                &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                Arc::new(req),
+                ALIAS,
+            )
             .expect("K3 chat");
         assert_eq!(provider, ProviderProfile::Kimi);
         assert_eq!(chat.reasoning_effort.as_deref(), Some("minimal"));
@@ -1074,7 +1082,11 @@ async fn a_k2_alias_applies_k3_rules_only_when_the_k3_worker_is_live() {
         .await;
         assert_eq!((bare.temperature, bare.top_p, bare.n), (None, None, None));
         let (prepared, target, _) = router
-            .chat_request_for_pipeline(Arc::new(bare), ALIAS)
+            .chat_request_for_pipeline(
+                &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                Arc::new(bare),
+                ALIAS,
+            )
             .expect("valid chat");
         assert_eq!(target, live);
         let expected = if live == K3 {
@@ -1097,5 +1109,42 @@ async fn a_k2_alias_applies_k3_rules_only_when_the_k3_worker_is_live() {
                 .expect("sampling params");
             assert_eq!(sp.top_p, Some(0.8));
         }
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn a_grpc_alias_outside_the_requested_pool_does_not_apply_k3_rules() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::InferencePoolScope;
+
+    const ALIAS: &str = "scoped-grpc/fast";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("scoped-grpc/kimi-k3").with_alias(ALIAS),
+    )
+    .await;
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    for (mode, code) in [
+        (Mode::Regular, "inference_pool_unavailable"),
+        (Mode::PrefillDecode, "inference_pool_unsupported_mode"),
+    ] {
+        let router = GrpcRouter::new(&ctx, mode).expect("gRPC router");
+        let chat: ChatCompletionRequest = validated(json!({
+            "model":ALIAS,"messages":[{"role":"user","content":"hi"}],"top_p":0.8
+        }))
+        .await;
+        let response = router
+            .route_chat(None, &tenant, Arc::new(chat), ALIAS)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error::extract_error_code_from_response(&response), code);
+        assert!(prompt_sent(&seen).is_none());
     }
 }

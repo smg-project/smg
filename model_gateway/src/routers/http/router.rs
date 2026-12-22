@@ -3702,6 +3702,17 @@ impl RouterTrait for Router {
         model_id: &str,
     ) -> Response {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
+        if let (Some(served), Some(scope)) =
+            (model.canonical.as_deref(), scope_of_meta(Some(tenant_meta)))
+        {
+            if !self.has_selection_candidates(served, Some(scope)) {
+                return self.report_refusal(
+                    "Router::route_typed_request",
+                    served,
+                    placement_response(served, Some(scope), PlacementFailure::NoCandidates),
+                );
+            }
+        }
         let mut body = Arc::unwrap_or_clone(body);
         if let Err(refusal) = model.prepare_chat(&mut body) {
             return refusal;

@@ -12,8 +12,13 @@ const ALIAS: &str = "http-live-target/kimi-k2";
 const K3: &str = "http-live-target/kimi-k3";
 const K2: &str = "http-live-target/moonshotai/Kimi-K2.6";
 
-async fn send(router: &dyn RouterTrait, mut fields: Value) -> Response {
-    fields["model"] = json!(ALIAS);
+async fn send(
+    router: &dyn RouterTrait,
+    tenant: &TenantRequestMeta,
+    alias: &str,
+    mut fields: Value,
+) -> Response {
+    fields["model"] = json!(alias);
     fields["messages"] = json!([{"role":"user", "content":"hi"}]);
     let request = Request::builder()
         .header(CONTENT_TYPE, "application/json")
@@ -21,33 +26,38 @@ async fn send(router: &dyn RouterTrait, mut fields: Value) -> Response {
         .expect("chat request");
     let ValidatedJson(chat) = ValidatedJson::<ChatCompletionRequest>::from_request(request, &())
         .await
-        .expect("K2 ingress");
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    router
-        .route_chat(None, &tenant, Arc::new(chat), ALIAS)
-        .await
+        .expect("valid ingress");
+    router.route_chat(None, tenant, Arc::new(chat), alias).await
+}
+
+type Recorded = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+async fn http_workers(live: &str, alias: &str) -> (Router, PDRouter, Vec<Recorded>) {
+    let app = create_test_app_context();
+    let mut recorded = Vec::new();
+    for role in [WorkerType::Regular, WorkerType::Prefill, WorkerType::Decode] {
+        let (url, log) = spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
+        let worker = worker_with_model_aliases(&url, live, &[alias], role);
+        worker.set_status(WorkerStatus::Ready);
+        app.worker_registry
+            .register(worker)
+            .expect("registered worker");
+        recorded.push(log);
+    }
+    let single = Router::new(&app).await.expect("regular router");
+    let pair = PDRouter::new(&app).await.expect("PD router");
+    (single, pair, recorded)
 }
 
 #[tokio::test]
 async fn regular_and_pd_http_apply_k3_rules_only_for_the_live_target() {
     ProviderProfile::register_model_aliases([(ALIAS, K3)]);
     for live in [K3, K2] {
-        let app = create_test_app_context();
-        let mut recorded = Vec::new();
-        for role in [WorkerType::Regular, WorkerType::Prefill, WorkerType::Decode] {
-            let (url, log) = spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
-            let worker = worker_with_model_aliases(&url, live, &[ALIAS], role);
-            worker.set_status(WorkerStatus::Ready);
-            app.worker_registry
-                .register(worker)
-                .expect("registered worker");
-            recorded.push(log);
-        }
-        let single = Router::new(&app).await.expect("regular router");
-        let pair = PDRouter::new(&app).await.expect("PD router");
+        let (single, pair, recorded) = http_workers(live, ALIAS).await;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let routes: [&dyn RouterTrait; 2] = [&single, &pair];
         for router in routes {
-            let response = send(router, json!({"top_p":0.8})).await;
+            let response = send(router, &tenant, ALIAS, json!({"top_p":0.8})).await;
             if live == K3 {
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -65,7 +75,10 @@ async fn regular_and_pd_http_apply_k3_rules_only_for_the_live_target() {
                 .all(|log| log.lock().expect("requests").is_empty()));
         }
         for router in routes {
-            assert_eq!(send(router, json!({})).await.status(), StatusCode::OK);
+            assert_eq!(
+                send(router, &tenant, ALIAS, json!({})).await.status(),
+                StatusCode::OK
+            );
         }
         for log in recorded {
             let calls = log.lock().expect("requests");
@@ -85,4 +98,63 @@ async fn regular_and_pd_http_apply_k3_rules_only_for_the_live_target() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn both_http_routers_map_effort_only_for_the_live_deepseek_target() {
+    const CARD: &str = "effort-routing/fast";
+    const K31: &str = "effort-routing/kimi-k3.1-pro";
+    const DEEPSEEK: &str = "effort-routing/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([(K31, DEEPSEEK)]);
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for (live, expected) in [(K31, "medium"), (DEEPSEEK, "high")] {
+        let (single, pair, recorded) = http_workers(live, CARD).await;
+        let routes: [&dyn RouterTrait; 2] = [&single, &pair];
+        for router in routes {
+            for fields in [
+                json!({"thinking":{"effort":"medium"}}),
+                json!({"reasoning_effort":"medium"}),
+            ] {
+                assert_eq!(
+                    send(router, &tenant, CARD, fields).await.status(),
+                    StatusCode::OK
+                );
+            }
+        }
+        for log in recorded {
+            let calls = log.lock().expect("worker requests");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].1["model"], live);
+            assert_eq!(calls[0].1["thinking"]["effort"], expected);
+            assert_eq!(calls[1].1["reasoning_effort"], expected);
+        }
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn an_out_of_pool_alias_cannot_replace_a_scope_refusal_with_a_k3_error() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::{
+        error::extract_error_code_from_response, inference_pool::InferencePoolScope,
+    };
+
+    const CARD: &str = "scope-before-effort/fast";
+    let (single, pair, recorded) = http_workers("scope-before-effort/kimi-k3", CARD).await;
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    let routes: [(&dyn RouterTrait, &str); 2] = [
+        (&single, "inference_pool_unavailable"),
+        (&pair, "inference_pool_unsupported_mode"),
+    ];
+    for (router, code) in routes {
+        let response = send(router, &tenant, CARD, json!({"top_p":0.8})).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(extract_error_code_from_response(&response), code);
+    }
+    assert!(recorded
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
 }

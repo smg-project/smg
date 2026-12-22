@@ -3045,7 +3045,11 @@ async fn m31_flash_batching_follows_the_requested_alias() {
         );
         let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
         let (body, id, provider) = router
-            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+            .chat_request_for_pipeline(
+                &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                Arc::new(chat_request(alias, true)),
+                alias,
+            )
             .expect("valid chat request");
         let mut ctx =
             RequestContext::for_resolved_chat(body, None, id, provider, router.shared_components);

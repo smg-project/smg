@@ -15,7 +15,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   version from its card alias.
 - Buffered Chat on both self-hosted HTTP routers now checks aliases against the same live
   target as gRPC before dispatch, including forced tool choices and GLM-5.3 and Kimi K3
-  sampling and thinking. External routing and raw request streaming are unchanged.
+  sampling and thinking. Both HTTP routes map the effort aliases `minimal`, `medium`,
+  `xhigh` and `ultra` to `low`, `high`, `high` and `max` for a live DeepSeek target,
+  not for another worker whose id is also configured as an alias of DeepSeek. External
+  routing and raw request streaming are unchanged.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted

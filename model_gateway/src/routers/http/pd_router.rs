@@ -693,6 +693,14 @@ impl PDRouter {
             .map(ToOwned::to_owned)
     }
 
+    fn unsupported_pool(caller: &TenantRequestMeta) -> Option<Response> {
+        scope_of_meta(Some(caller)).map(|scope| {
+            pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ))
+        })
+    }
+
     async fn route_pd<R: PdRoute + TenantCharge + Serialize>(
         &self,
         headers: Option<&HeaderMap>,
@@ -702,10 +710,8 @@ impl PDRouter {
         model: &ResolvedModel<'_>,
     ) -> Response {
         // InferencePool discovery yields Regular workers only, so PD cannot form a pool-scoped pair (TLS is moot).
-        if let Some(scope) = scope_of_meta(Some(caller)) {
-            return pool_unsupported_mode(format!(
-                "Prefill/decode routing is not supported for InferencePool {scope}"
-            ));
+        if let Some(refusal) = Self::unsupported_pool(caller) {
+            return refusal;
         }
         let (text, tokens) = if self.policies_need_request_text() {
             body.routing_inputs()
@@ -753,6 +759,8 @@ impl PDRouter {
 
         let route = context.route;
         let is_stream = context.is_stream;
+        // `route_pd` supplies the canonical id: retry configs, hash rings and policies
+        // would silently fall back to defaults for an alias.
         let model = context.model_id;
         let model_label = self.worker_registry.metric_model_label(model);
         let endpoint = route_to_endpoint(route);
@@ -3486,6 +3494,9 @@ impl RouterTrait for PDRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
+        if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
+            return refusal;
+        }
         let model = ResolvedModel::new(&self.worker_registry, model_id);
         let mut body = Arc::unwrap_or_clone(body);
         if let Err(refusal) = model.prepare_chat(&mut body) {
@@ -3502,10 +3513,8 @@ impl RouterTrait for PDRouter {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            return pool_unsupported_mode(format!(
-                "Prefill/decode routing is not supported for InferencePool {scope}"
-            ));
+        if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
+            return refusal;
         }
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
@@ -3527,10 +3536,8 @@ impl RouterTrait for PDRouter {
         mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            return pool_unsupported_mode(format!(
-                "Prefill/decode routing is not supported for InferencePool {scope}"
-            ));
+        if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
+            return refusal;
         }
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let model_id = canonical_model.as_deref().unwrap_or(model_id);
