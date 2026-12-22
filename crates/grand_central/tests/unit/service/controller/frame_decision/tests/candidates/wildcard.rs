@@ -163,11 +163,12 @@ fn a_decode_call_that_states_the_wildcard_is_decided_over_every_decode() {
 
 #[test]
 fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
-    use crate::worker_host::reach::ListReach;
+    use crate::worker_host::{reach::ListReach, Members};
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     let http_a = ready(&store, &objects, "a0", MODEL, Role::Single, WireModes::HTTP);
     let grpc_a = ready(&store, &objects, "a1", MODEL, Role::Single, WireModes::GRPC);
     let grpc_b = ready(
@@ -236,9 +237,10 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             fleet_reach.takes_calls()
         ),
-        (0, 0),
+        (0, 0, 0),
         "first unfiltered wildcard decision must build zero wire indexes"
     );
 
@@ -261,9 +263,10 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             fleet_reach.takes_calls()
         ),
-        (0, 0),
+        (0, 0, 0),
         "wire-filtered wildcard requests must add zero wire-index builds"
     );
 
@@ -296,6 +299,7 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
         "local writes leave fleet by_role lazy"
     );
     let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     assert_eq!(
         singles_named(&store, &objects, |n| with_wires(n, WireModes::HTTP)),
         BTreeSet::from([http_a, local_http])
@@ -314,9 +318,10 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             local_reach.takes_calls()
         ),
-        (0, 0),
+        (0, 0, 0),
         "first wire-filtered wildcard on mixed host-local fleet must add zero wire-index builds"
     );
 }

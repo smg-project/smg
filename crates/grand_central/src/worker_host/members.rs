@@ -232,6 +232,11 @@ thread_local! {
     static STAGED: RefCell<Option<Staged>> = const { RefCell::new(None) };
 }
 
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static STAGED_REACH_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "in-process")]
 pub(super) struct StagedGuard<'a>(
     parking_lot::MutexGuard<'a, Staged>,
@@ -383,7 +388,7 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ByRole {
         self.by_role
-            .get_or_init(|| self.with_cells(self.cut(&state(&self.members))))
+            .get_or_init(|| self.with_cells(self.cut(&state(&self.members), true)))
     }
 
     #[inline]
@@ -415,7 +420,7 @@ impl Members {
 
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
-            let by_role = self.with_cells(self.cut(&stated));
+            let by_role = self.with_cells(self.cut(&stated, false));
             #[cfg(not(feature = "controller"))]
             let _ = model;
             #[cfg(feature = "controller")]
@@ -467,8 +472,13 @@ impl Members {
         ring::take_ring_counts()
     }
 
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn take_staged_reach_misses() -> usize {
+        STAGED_REACH_MISSES.with(|n| n.replace(0))
+    }
+
     /// Check the count in every build. A short zip would silently omit workers.
-    fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
+    fn cut(&self, stated: &[Option<Stated>], lazy: bool) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
@@ -486,12 +496,23 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
+        #[cfg(not(all(test, feature = "controller")))]
+        let _ = lazy;
         #[cfg(feature = "controller")]
         let reach = self
             .staged_reach
             .as_ref()
             .filter(|pre| (0..4).all(|at| pre[at].same_workers(&reach[at])))
-            .map_or_else(|| Arc::new(reach.map(ListReach::new)), Arc::clone);
+            .map_or_else(
+                || {
+                    #[cfg(test)]
+                    if lazy && !self.members.is_empty() {
+                        STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
+                    }
+                    Arc::new(reach.map(ListReach::new))
+                },
+                Arc::clone,
+            );
         #[cfg(not(feature = "controller"))]
         let reach = Arc::new(reach.map(ListReach::new));
         Arc::new(Cut {

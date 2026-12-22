@@ -772,6 +772,7 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
 
     let fleet = objects.registry().global_generation();
     assert!(!fleet.is_cut(), "ordinary writes leave fleet by_role lazy");
+    let _ = Members::take_staged_reach_misses();
     let fleet_lent = objects.lent(&fleet, Role::Single);
     let fleet_reach = objects.reach(&fleet, Role::Single);
     let mut buffers = GatewayPlaces::default();
@@ -788,9 +789,10 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             fleet_reach.takes_calls()
         ),
-        (0, 0)
+        (0, 0, 0)
     );
 
     let expected_http: Vec<u32> = (0_u32..)
@@ -849,6 +851,7 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
         "local writes leave fleet by_role lazy"
     );
     let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     let local_lent = objects.lent(&local_fleet, Role::Single);
     let local_reach = objects.reach(&local_fleet, Role::Single);
     assert_eq!(
@@ -872,7 +875,13 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     assert!(local_reach
         .published_wire_slice(Some(ASKER), GRPC)
         .is_some());
-    assert_eq!(ListReach::take_wire_index_builds(), 0);
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses()
+        ),
+        (0, 0)
+    );
 
     let expected_local_http: Vec<u32> = (0_u32..)
         .zip(local_lent.workers.iter())
@@ -910,6 +919,7 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     let restored = objects.registry().global_generation();
     assert!(!restored.is_cut(), "reconcile leaves fleet by_role lazy");
     let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     let restored_reach = objects.reach(&restored, Role::Single);
     assert!(restored_reach.published_wire_slice(None, HTTP).is_some());
     assert!(restored_reach.published_wire_slice(None, GRPC).is_some());
@@ -920,12 +930,14 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             restored_reach.takes_calls(),
         ),
-        (0, 0)
+        (0, 0, 0)
     );
 
-    // Removing a worker before a stale uncut fleet generation is lazily cut stays aligned.
+    // Removing a worker before a stale uncut fleet generation is lazily cut counts a staging miss
+    // and falls back to rebuilding the wire index aligned with the remaining workers.
     upsert("stale-http", "model-c", any(HTTP));
     let stale_fleet = objects.registry().global_generation();
     assert!(!stale_fleet.is_cut());
@@ -935,13 +947,29 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     assert!(objects
         .remove(&store, stale_row.id, stale_row.revision)
         .is_some());
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     let stale_lent = objects.lent(&stale_fleet, Role::Single);
     let stale_reach = objects.reach(&stale_fleet, Role::Single);
     assert_eq!(stale_reach.worker_count(), stale_lent.workers.len());
+    assert_eq!(Members::take_staged_reach_misses(), 1);
+    assert!(ListReach::take_wire_index_builds() >= 1);
+    let expected_stale_http: Vec<u32> = (0_u32..)
+        .zip(stale_lent.workers.iter())
+        .filter(|(_, w)| w.url().contains("-http"))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        Answer::from(buffers.taken(stale_reach, stating(ASKER, HTTP), std::iter::empty())),
+        held(Some(&expected_stale_http), &[], &[])
+    );
+    assert_eq!(stale_reach.takes_calls(), 0);
 }
 
 #[test]
-fn warm_rings_fills_wire_index_on_already_cut_fleet() {
+fn uncarried_fleet_outside_enter_staged_counts_miss_and_builds_wire_index() {
+    use smg_worker::registry::Generation;
+
     let store = MemoryStore::new();
     let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
     let upsert = |name: &str, model: &str, reach: Reach| {
@@ -967,6 +995,86 @@ fn warm_rings_fills_wire_index_on_already_cut_fleet() {
 
     let fleet = objects.registry().global_generation();
     let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let unstaged = Members::of_fleet(fleet.members(), Vec::new).expect("uncarried fleet");
+    assert!(!unstaged.is_cut());
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses()
+        ),
+        (0, 0)
+    );
+
+    let lent = objects.lent(&unstaged, Role::Single);
+    let reach = objects.reach(&unstaged, Role::Single);
+    assert_eq!(Members::take_staged_reach_misses(), 1);
+    assert!(ListReach::take_wire_index_builds() >= 1);
+    let expected_http: Vec<u32> = (0_u32..)
+        .zip(lent.workers.iter())
+        .filter(|(_, w)| w.url().contains("a-http"))
+        .map(|(p, _)| p)
+        .collect();
+    let expected_grpc: Vec<u32> = (0_u32..)
+        .zip(lent.workers.iter())
+        .filter(|(_, w)| w.url().contains("grpc"))
+        .map(|(p, _)| p)
+        .collect();
+    let http_slice = reach
+        .published_wire_slice(None, HTTP)
+        .expect("fallback builds HTTP wire slice");
+    let grpc_slice = reach
+        .published_wire_slice(None, GRPC)
+        .expect("fallback builds gRPC wire slice");
+    assert_eq!(http_slice, expected_http.as_slice());
+    assert_eq!(grpc_slice, expected_grpc.as_slice());
+    let mut buffers = GatewayPlaces::default();
+    let Taken::Held(held_http) = buffers.taken(reach, stating(ASKER, HTTP), std::iter::empty())
+    else {
+        panic!("expected narrowed HTTP slice");
+    };
+    assert!(ptr::eq(
+        held_http.places.expect("narrowed HTTP").as_ptr(),
+        http_slice.as_ptr()
+    ));
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn warm_rings_builds_no_wire_index_on_staged_fleet() {
+    let store = MemoryStore::new();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let upsert = |name: &str, model: &str, reach: Reach| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("the store takes the write");
+    };
+    upsert("a-http", MODEL, any(HTTP));
+    upsert("a-grpc", MODEL, any(GRPC));
+    upsert("b-grpc", "model-b", any(GRPC));
+
+    let fleet = objects.registry().global_generation();
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     let fleet_reach = objects.reach(&fleet, Role::Single);
     let mut buffers = GatewayPlaces::default();
     assert_eq!(
@@ -979,27 +1087,25 @@ fn warm_rings_fills_wire_index_on_already_cut_fleet() {
     let staged_grpc = fleet_reach
         .published_wire_slice(None, GRPC)
         .expect("gRPC wire slice staged at publication");
-    assert_eq!(ListReach::take_wire_index_builds(), 0);
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses()
+        ),
+        (0, 0)
+    );
 
-    // Repeat warm_rings (mirroring generations.rs:206,210) performs zero wire-index rebuilds.
+    // Repeat warm_rings (mirroring Generations::stating's reload hook) builds zero wire indexes.
     objects.warm_rings();
     objects.warm_rings();
 
-    let warmed_http = fleet_reach
-        .published_wire_slice(None, HTTP)
-        .expect("HTTP wire slice stays published");
-    let warmed_grpc = fleet_reach
-        .published_wire_slice(None, GRPC)
-        .expect("gRPC wire slice stays published");
-    assert!(ptr::eq(warmed_http.as_ptr(), staged_http.as_ptr()));
-    assert!(ptr::eq(warmed_grpc.as_ptr(), staged_grpc.as_ptr()));
     let Taken::Held(h_http) = buffers.taken(fleet_reach, stating(ASKER, HTTP), std::iter::empty())
     else {
         panic!("expected narrowed HTTP slice");
     };
     assert!(ptr::eq(
         h_http.places.expect("narrowed HTTP").as_ptr(),
-        warmed_http.as_ptr()
+        staged_http.as_ptr()
     ));
     let Taken::Held(h_grpc) = buffers.taken(fleet_reach, stating(ASKER, GRPC), std::iter::empty())
     else {
@@ -1007,26 +1113,34 @@ fn warm_rings_fills_wire_index_on_already_cut_fleet() {
     };
     assert!(ptr::eq(
         h_grpc.places.expect("narrowed gRPC").as_ptr(),
-        warmed_grpc.as_ptr()
+        staged_grpc.as_ptr()
     ));
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             fleet_reach.takes_calls()
         ),
-        (0, 0)
+        (0, 0, 0)
     );
 
     upsert("local-http", MODEL, local(ASKER, HTTP));
     upsert("local-grpc", "model-b", local(ASKER, GRPC));
     let local_fleet = objects.registry().global_generation();
     let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
     let local_reach = objects.reach(&local_fleet, Role::Single);
     assert_eq!(
         Answer::from(buffers.taken(local_reach, plain(ASKER), std::iter::empty())),
         held(None, &[], &[])
     );
-    assert_eq!(ListReach::take_wire_index_builds(), 0);
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses()
+        ),
+        (0, 0)
+    );
 
     objects.warm_rings();
     objects.warm_rings();
@@ -1046,8 +1160,9 @@ fn warm_rings_fills_wire_index_on_already_cut_fleet() {
     assert_eq!(
         (
             ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
             local_reach.takes_calls()
         ),
-        (0, 0)
+        (0, 0, 0)
     );
 }
