@@ -1,6 +1,6 @@
 //! Operator commands on the Grand Central control listener.
 
-mod controller;
+pub(in crate::cli) mod controller;
 
 use std::{
     ffi::OsStr,
@@ -15,7 +15,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use clap::{
     builder::{NonEmptyStringValueParser, TypedValueParser},
     error::ErrorKind,
-    CommandFactory, Parser, Subcommand,
+    Args, CommandFactory, Parser, Subcommand,
 };
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer},
@@ -26,10 +26,8 @@ use tokio::{runtime::Builder, time::timeout};
 use tonic::metadata::AsciiMetadataValue;
 use url::Url;
 
-/// Read, apply or roll back a Grand Central controller's policy spec
-#[derive(Parser, Debug)]
-#[command(bin_name = "smg spec")]
-pub(super) struct Spec {
+#[derive(Args, Debug)]
+pub(in crate::cli) struct ControlArgs {
     /// HTTP or HTTPS URL of the controller's control listener
     #[arg(long, value_name = "URL")]
     controller: String,
@@ -39,6 +37,14 @@ pub(super) struct Spec {
     /// PEM root certificate for HTTPS (required, at most 1 MiB)
     #[arg(long, value_name = "FILE")]
     ca_cert: Option<PathBuf>,
+}
+
+/// Read, apply or roll back a Grand Central controller's policy spec
+#[derive(Parser, Debug)]
+#[command(bin_name = "smg spec")]
+pub(super) struct Spec {
+    #[command(flatten)]
+    control: ControlArgs,
     #[command(subcommand)]
     operation: Operation,
 }
@@ -83,7 +89,7 @@ impl TypedValueParser for PrincipalParser {
 
     fn parse_ref(
         &self,
-        _: &clap::Command,
+        cmd: &clap::Command,
         _: Option<&clap::Arg>,
         value: &OsStr,
     ) -> Result<Self::Value, clap::Error> {
@@ -92,7 +98,7 @@ impl TypedValueParser for PrincipalParser {
             .filter(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic()))
             .and_then(|name| name.parse().ok())
             .ok_or_else(|| {
-                usage_error(
+                cmd.clone().error(
                     ErrorKind::InvalidValue,
                     "--principal requires a nonempty name in visible ASCII",
                 )
@@ -115,23 +121,28 @@ fn origin(input: &str) -> Option<Url> {
     Url::parse(input).ok()
 }
 
-impl Spec {
-    pub(super) fn run(self) -> ExitCode {
+impl ControlArgs {
+    pub(in crate::cli) fn run(
+        self,
+        usage: fn(ErrorKind, &str) -> clap::Error,
+        timeout_message: &'static str,
+        send: impl AsyncFnOnce(&mut controller::Client) -> Result<()>,
+    ) -> ExitCode {
         let Some(url) = origin(&self.controller) else {
-            usage_error(
+            usage(
                 ErrorKind::InvalidValue,
                 "--controller requires an HTTP or HTTPS origin without credentials, path, query or fragment",
             )
             .exit();
         };
         if (url.scheme() == "https") != self.ca_cert.is_some() {
-            usage_error(
+            usage(
                 ErrorKind::InvalidValue,
                 "HTTPS requires --ca-cert and HTTP does not accept it",
             )
             .exit();
         }
-        match self.execute(url) {
+        match self.execute(url, timeout_message, send) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 let _ = writeln!(io::stderr(), "error: {error:#}");
@@ -140,20 +151,35 @@ impl Spec {
         }
     }
 
-    fn execute(self, url: Url) -> Result<()> {
+    fn execute(
+        self,
+        url: Url,
+        timeout_message: &'static str,
+        send: impl AsyncFnOnce(&mut controller::Client) -> Result<()>,
+    ) -> Result<()> {
         let ca = self.ca_cert.as_deref().map(read_ca).transpose()?;
         let runtime = Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
-            let client = controller::Client::new(&url, self.principal, ca)?;
-            timeout(Duration::from_secs(30), self.operation.send(client))
+            let mut client = controller::Client::new(&url, self.principal, ca)?;
+            timeout(Duration::from_secs(30), send(&mut client))
                 .await
-                .context("controller request timed out, check the running spec before retrying")?
+                .context(timeout_message)?
         })
     }
 }
 
+impl Spec {
+    pub(super) fn run(self) -> ExitCode {
+        self.control.run(
+            usage_error,
+            "controller request timed out, check the running spec before retrying",
+            async |client| self.operation.send(client).await,
+        )
+    }
+}
+
 impl Operation {
-    async fn send(self, mut client: controller::Client) -> Result<()> {
+    async fn send(self, client: &mut controller::Client) -> Result<()> {
         match self {
             Self::Get => client.get().await,
             Self::Apply {

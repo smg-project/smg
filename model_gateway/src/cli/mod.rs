@@ -1,10 +1,11 @@
-//! Gateway launch options and the Grand Central spec client.
+//! Gateway launch options and Grand Central operator clients.
 
 pub(crate) mod configure;
 pub(crate) mod secrets;
 mod spec;
 pub(crate) mod url_port;
 pub(crate) mod value;
+mod worker;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
@@ -107,6 +108,7 @@ Shepherd Model Gateway - Rust-based inference gateway
 
 Usage:
   smg spec [OPTIONS] <COMMAND>     Manage a Grand Central controller's policy
+  smg worker [OPTIONS] <COMMAND>   Manage a Grand Central controller's workers
   smg launch [OPTIONS]             Launch gateway (short command)
   amg launch [OPTIONS]             Launch gateway (alternative)
   shepherd-model-gateway launch [OPTIONS] Launch gateway (full name)
@@ -146,6 +148,7 @@ enum Commands {
     #[command(visible_alias = "start")]
     Launch(Box<CliArgs>),
     Spec(spec::Spec),
+    Worker(worker::Worker),
 }
 
 // Mirror visible aliases in Python's RouterArgs. Clap lists Mesh Server flags under Options.
@@ -2182,6 +2185,10 @@ impl Cli {
                 ErrorKind::ArgumentConflict,
                 "spec must precede all options",
             )),
+            Some(Commands::Worker(_)) => Err(worker::usage_error(
+                ErrorKind::ArgumentConflict,
+                "worker must precede all options",
+            )),
         }
     }
 }
@@ -2290,7 +2297,7 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
         .finish()
 }
 
-/// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
+/// `spec` and `worker` skip gateway setup. `--print-policy-spec` reads no secrets and
 /// writes only the document to stdout or its refusal to stderr.
 ///
 /// `--check-policy-spec` builds the startup configuration, including secrets and the file,
@@ -2310,6 +2317,9 @@ pub(super) fn main_from_args(
     }
     if args.get(1).is_some_and(|name| name == "spec") {
         return Ok(spec::Spec::parse_from(args.into_iter().skip(1)).run());
+    }
+    if args.get(1).is_some_and(|name| name == "worker") {
+        return Ok(worker::Worker::parse_from(args.into_iter().skip(1)).run());
     }
     let args = args
         .into_iter()
@@ -2793,6 +2803,36 @@ mod tests {
         );
         let regular = cli_args_from(&["--worker-urls", "http://user:s3cret@10.0.0.7:9"]);
         assert!(regular.node_lines(&prefill, &[]).is_empty());
+
+        use smg_grand_central::service::proto::{
+            worker_event::Event, Removed, WorkerEvent, WorkerRow,
+        };
+        let format_event = |inner| {
+            let mut event = WorkerEvent::default();
+            event.event = Some(inner);
+            let mut out = Vec::new();
+            worker::write_event(&mut out, &event).expect("format worker event");
+            String::from_utf8(out).expect("utf8")
+        };
+        for (raw, shown) in [
+            ("http://p1:1", "http://p1:1"),
+            ("http://p2:2/", "http://p2:2/"),
+            ("http://user:s3cret@10.0.0.7:9", "http://***@10.0.0.7:9"),
+            ("http://p2:2/v1?token=s3cret", "http://p2:2/v1"),
+            ("http://user:s3cret@10.0.0.7:port", "<unparsable address>"),
+        ] {
+            let mut row = WorkerRow::default();
+            row.url = raw.to_owned();
+            let mut rem = Removed::default();
+            rem.registration_key = raw.to_owned();
+            for text in [
+                format_event(Event::Registered(row)),
+                format_event(Event::Removed(rem)),
+            ] {
+                assert!(text.contains(&format!("url={shown}")), "{text}");
+                assert!(!text.contains("s3cret"), "{text}");
+            }
+        }
     }
 
     /// A flag whose value has a required shape is refused by name when the

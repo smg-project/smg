@@ -79,8 +79,8 @@ There are two ways to fill the list:
 
 - Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
   [Worker discovery](service.md#worker-discovery) lists each provider's flags.
-- Register each worker: call `RegisterWorker` on the control listener.
-  Use a gRPC client of your own for registration with [the controller's contract](../contracts/grand_central.proto).
+- Register each worker on the control listener with `smg worker register`, or call `RegisterWorker` directly.
+  `smg worker` also patches, lists and deregisters workers using [the controller's contract](../contracts/grand_central.proto).
   [The controller's wire test](../tests/controller_cases/decisions.rs) shows the call in Rust.
 
 A controller that starts again has none of the workers it had before.

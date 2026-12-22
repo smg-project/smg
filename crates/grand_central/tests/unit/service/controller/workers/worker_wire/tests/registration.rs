@@ -1018,3 +1018,30 @@ fn a_url_past_its_rules_is_refused_before_its_row_is_looked_up() {
     assert!(registration(&named(text(URL_BYTES)), lookup).is_ok());
     assert_eq!(looked.get(), 1);
 }
+
+#[test]
+fn a_wire_round_trip_with_omitted_signals_keeps_events_and_other_signals() {
+    let grpc_standing = full().facts;
+    assert_eq!(grpc_standing.wire_modes, WireModes::GRPC);
+    assert!(grpc_standing.signals.events);
+    assert!(grpc_standing.signals.loads);
+    assert_eq!(grpc_standing.signals.scrape_interval_ms, 2_500);
+
+    // Leaving gRPC without a signals block preserves omitted signals per the contract.
+    let to_http = proto::WorkerSpec {
+        wire: proto::WireMode::Http as i32,
+        ..spec()
+    };
+    let switched = facts(&to_http, Some(&grpc_standing)).expect("gRPC to HTTP");
+    assert_eq!(switched.wire_modes, WireModes::HTTP);
+    assert_eq!(switched.signals, grpc_standing.signals);
+
+    // Returning to gRPC without a signals block still has events enabled alongside load and scrape settings.
+    let back_to_grpc = proto::WorkerSpec {
+        wire: proto::WireMode::Grpc as i32,
+        ..spec()
+    };
+    let returned = facts(&back_to_grpc, Some(&switched)).expect("HTTP back to gRPC");
+    assert_eq!(returned.wire_modes, WireModes::GRPC);
+    assert_eq!(returned.signals, grpc_standing.signals);
+}
