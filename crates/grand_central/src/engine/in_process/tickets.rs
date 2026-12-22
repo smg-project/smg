@@ -90,7 +90,7 @@ pub(crate) trait Room {
         self.unbook(part, pools);
     }
     /// Keeps the latch and room capacity closed across an unobservable
-    /// `sent.in_flight` turn release until the post-unbook refresh completes.
+    /// `candidate.in_flight` turn release until the post-unbook refresh completes.
     /// Returns `true` when paired [`Self::end_unbook_hold`] must run.
     fn begin_unbook_hold(&self) -> bool {
         false

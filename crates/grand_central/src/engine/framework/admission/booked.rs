@@ -577,7 +577,7 @@ struct Booking {
     left: i64,
     pools: u8,
     to_send: bool,
-    /// State of this single booking's `sent.in_flight` unsent unit once a
+    /// State of this single booking's `candidate.in_flight` unsent unit once a
     /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
     in_flight: Option<super::UnsentInFlight>,
 }

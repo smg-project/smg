@@ -641,7 +641,7 @@ impl Since {
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
     ///
-    /// On a live `sent.in_flight` member, newly published overload marks are
+    /// On a live `candidate.in_flight` member, newly published overload marks are
     /// revalidated against current live load in [`Self::stabilize_with`]: `+free`
     /// deltas from clearing CAS transitions are held until the follow-up
     /// re-cross finishes so concurrent increments cannot observe transient free
@@ -769,7 +769,7 @@ impl Since {
         self.stabilize_with(false, true, None)
     }
 
-    /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
+    /// Rechecks an unobservable `candidate.in_flight` member (no `WorkerRuntime`
     /// observer), serialized under `Admitted::kept`. On a sized pool, only owes
     /// a sizing wake when live `in_flight` actually fell below the last observed
     /// value, avoiding per-request wake passes under a steady backlog.
