@@ -2708,3 +2708,130 @@ fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
         );
     }
 }
+
+#[tokio::test]
+async fn retry_retention_prefers_newer_withdrawal_over_older_idle_sample_and_survives_refresh() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let worker_url = worker.url().to_owned();
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(10, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker_url.clone(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+    let mut idle_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    idle_report.sampled_at = Some(t0 + Duration::from_secs(10));
+    idle_report.loads[0].dp_rank = 1;
+    let idle_older =
+        LoadSnapshot::from_loads_with_sources_for_test(vec![(worker_url, idle_report)], |_| {
+            Some(Arc::clone(&worker))
+        });
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let mut admitted = Admitted::new(2);
+    admitted.admit(
+        "a",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "b",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits_a = admitted.load_limits(0, MODEL).expect("a");
+    let limits_b = admitted.load_limits(1, MODEL).expect("b");
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids_a = [worker_id(&*worker)];
+    admitted.staffed(&limits_a, 0, (&list_a, &ids_a, None), Some(&p0), &clock, t0);
+    let mut uses = Vec::new();
+    admitted.uses(|u| {
+        if u.admission == "a" {
+            uses.push((u.used, u.workers));
+        }
+    });
+    assert_eq!(uses, [(10.0, 1)]);
+
+    let other1 = ready_worker("http://retry-withdraw-other-1:8000", MODEL);
+    let other2 = ready_worker("http://retry-withdraw-other-2:8000", MODEL);
+    let list_b1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other1)]);
+    let list_b2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other2)]);
+    let ids_b1 = [worker_id(&*other1)];
+    let ids_b2 = [worker_id(&*other2)];
+
+    mask.store(PANIC_URL, SeqCst);
+    admitted.staffed(
+        &limits_b,
+        0,
+        (&list_b1, &ids_b1, None),
+        Some(&idle_older),
+        &clock,
+        t0 + Duration::from_secs(1),
+    );
+    admitted.staffed(
+        &limits_b,
+        0,
+        (&list_b2, &ids_b2, None),
+        Some(&withdrawn),
+        &clock,
+        t0 + Duration::from_secs(2),
+    );
+
+    // Update::Refresh must not clear an unread retry snapshot before a sweep or publication reads it.
+    mask.store(0, SeqCst);
+    let _ = admitted.refresh(&clock, t0 + Duration::from_secs(3));
+    let (deferred, faults) = admitted.swept(&clock, t0 + Duration::from_secs(4));
+    drop(deferred);
+    assert_eq!(faults, 0);
+
+    uses.clear();
+    admitted.uses(|u| {
+        if u.admission == "a" {
+            uses.push((u.used, u.workers));
+        }
+    });
+    assert_eq!(
+        uses,
+        [(0.0, 0)],
+        "newer withdrawal publication must replace older idle sample in retry and clear report on sweep"
+    );
+    monitor.stop().await;
+    server.abort_all();
+}

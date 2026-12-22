@@ -945,6 +945,15 @@ impl LoadSnapshot {
             .map(LoadEntry::update)
     }
 
+    /// The latest publication number for `worker`'s registration filed at `url`, withdrawals
+    /// included; `None` when the snapshot holds nothing from that registration at `url`.
+    pub fn publication_at(&self, url: &str, worker: &dyn Worker) -> Option<u64> {
+        self.entries
+            .get(url)
+            .filter(|entry| entry.matches_worker(worker))
+            .map(|entry| entry.publication)
+    }
+
     #[cfg(test)]
     pub(crate) fn contains(&self, url: &str) -> bool {
         self.get(url).is_some()
@@ -3765,5 +3774,62 @@ mod tests {
             1,
             "slot fold must preserve full 64-bit denominators and match exact bucket total"
         );
+    }
+
+    #[test]
+    fn publication_at_tracks_registration_and_withdrawals_without_reading_url() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+        use crate::test_support::{panicking_reads, PANIC_URL};
+
+        let url = "http://pub-at-w0:8080";
+        let (registry, state) = setup();
+        let mask = Arc::new(AtomicU8::new(0));
+        let first = panicking_reads(ready_worker(url, "m"), Arc::clone(&mask));
+        let id = registry.register(Arc::clone(&first)).expect("registered");
+
+        start_idle(&state, &first);
+        let snap_start = state.snapshot();
+        state.publish(vec![(Arc::clone(&first), load(7))]);
+        let snap_report = state.snapshot();
+        state.publish(vec![(Arc::clone(&first), Failed)]);
+        let snap_failed = state.snapshot();
+        state.publish(vec![(Arc::clone(&first), Empty)]);
+        let snap_withdrawn = state.snapshot();
+
+        mask.store(PANIC_URL, SeqCst);
+        let p_start = snap_start
+            .publication_at(url, first.as_ref())
+            .expect("starting publication");
+        let p_report = snap_report
+            .publication_at(url, first.as_ref())
+            .expect("report publication");
+        let p_failed = snap_failed
+            .publication_at(url, first.as_ref())
+            .expect("retained publication");
+        let p_withdrawn = snap_withdrawn
+            .publication_at(url, first.as_ref())
+            .expect("withdrawal publication");
+        assert!(p_start < p_report);
+        assert_eq!(p_failed, p_report);
+        assert!(p_report < p_withdrawn);
+        assert_eq!(
+            snap_report.publication_at("http://other:8080", first.as_ref()),
+            None
+        );
+
+        mask.store(0, SeqCst);
+        let next = ready_worker(url, "m");
+        assert!(registry.replace(&id, Arc::clone(&next)));
+        state.enqueue_eviction(Arc::clone(&first));
+        state.publish(vec![(Arc::clone(&next), load(2))]);
+        let snap_next = state.snapshot();
+
+        mask.store(PANIC_URL, SeqCst);
+        assert_eq!(snap_next.publication_at(url, first.as_ref()), None);
+        let p_next = snap_next
+            .publication_at(url, next.as_ref())
+            .expect("successor publication");
+        assert!(p_withdrawn < p_next);
     }
 }

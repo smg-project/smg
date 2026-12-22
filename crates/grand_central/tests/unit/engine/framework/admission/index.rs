@@ -1196,95 +1196,166 @@ fn standing_list_dedup_uses_arc_and_cut_identity() {
 
 #[test]
 fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
-    let admitted = Arc::new(admitted);
-    let limits = admitted.load_limits(0, MODEL).expect("batch");
-    let (clock, now) = (DecisionClock::new(), Instant::now());
+    for shared in [true, false] {
+        let mut admitted = Admitted::new(2);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule_a = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        let rule_b = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], COUNT_ONLY, [0]);
+        admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [0]);
+        let admitted = Arc::new(admitted);
+        let limits_a = admitted.load_limits(0, MODEL).expect("batch-a");
+        let limits_b = admitted.load_limits(1, MODEL).expect("batch-b");
+        let (clock, now) = (DecisionClock::new(), Instant::now());
 
-    let p_id = WorkerId(11);
-    let d_id = WorkerId(21);
-    let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://react-p0:8000", MODEL)]);
-    let d_list: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://react-d0:8000", MODEL)]);
-    let pub1 = Arc::new(());
-    admitted.staffed_published(
-        &limits,
-        0,
-        (&p_list, Some(&pub1), &[p_id], None, 0),
-        None,
-        &clock,
-        now,
-    );
-    let since = admitted.member_of(&limits, 0, (p_id, 0)).expect("member");
-    let part = Part {
-        tokens: 1,
-        uncached: 0,
-    };
-    let picked = Target {
-        id: p_id,
-        ..Target::default()
-    };
-    assert!(admitted.record(Key::Seed(1), &limits, part, FIRST, &picked));
-    assert_eq!(since.load.on.read().0, 1);
+        let p_id = WorkerId(11);
+        let d_id = WorkerId(21);
+        let p_list: Arc<[Arc<dyn Worker>]> =
+            Arc::from([ready_worker("http://react-p0:8000", MODEL)]);
+        let d_list: Arc<[Arc<dyn Worker>]> =
+            Arc::from([ready_worker("http://react-d0:8000", MODEL)]);
+        let pub_a1 = Arc::new(());
+        let pub_b1 = shared.then(|| Arc::new(()));
+        admitted.staffed_published(
+            &limits_a,
+            0,
+            (&p_list, Some(&pub_a1), &[p_id], None, 0),
+            None,
+            &clock,
+            now,
+        );
+        if let Some(pub_b1) = &pub_b1 {
+            admitted.staffed_published(
+                &limits_b,
+                0,
+                (&p_list, Some(pub_b1), &[p_id], None, 0),
+                None,
+                &clock,
+                now,
+            );
+        }
+        let since_a = admitted.member_of(&limits_a, 0, (p_id, 0)).expect("a");
+        let since_b = shared.then(|| admitted.member_of(&limits_b, 0, (p_id, 0)).expect("b"));
+        let part = Part {
+            tokens: 1,
+            uncached: 0,
+        };
+        let picked = Target {
+            id: p_id,
+            ..Target::default()
+        };
+        assert!(admitted.record(Key::Seed(1), &limits_a, part, FIRST, &picked));
+        assert_eq!(since_a.load.on.read().0, 1);
 
-    drop(pub1);
-    admitted.swept(&clock, now + Duration::from_secs(1));
-    assert_eq!(since.memberships((p_id, 0)), 0);
+        drop(pub_a1);
+        admitted.swept(&clock, now + Duration::from_secs(1));
+        assert_eq!(since_a.memberships((p_id, 0)), 0);
+        if let Some(since_b) = &since_b {
+            assert_eq!(since_b.memberships((p_id, 0)), 1);
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_b, Some(-100))
+                    .overloaded(Role::Prefill, (p_id, 0)),
+                Some(false),
+                "admission B must start under its sent.requests limit before A's booking sends"
+            );
+        }
 
-    let pub2 = Arc::new(());
-    let d_pub = Arc::new(());
-    let admitted_hook = Arc::clone(&admitted);
-    let since_hook = Arc::clone(&since);
-    let hooked = Arc::new(AtomicBool::new(false));
-    let hooked_in = Arc::clone(&hooked);
-    let sent_ok = Arc::new(AtomicBool::new(false));
-    let sent_ok_in = Arc::clone(&sent_ok);
-    let memberships_before_send = Arc::new(AtomicUsize::new(0));
-    let memberships_in = Arc::clone(&memberships_before_send);
-    let on_after_send = Arc::new(AtomicUsize::new(0));
-    let on_in = Arc::clone(&on_after_send);
-    let sent_after_send = Arc::new(AtomicUsize::new(0));
-    let sent_in = Arc::clone(&sent_after_send);
-    on_between_pools(move |pool| {
-        assert_eq!(pool, 0);
-        memberships_in.store(since_hook.memberships((p_id, 0)), SeqCst);
-        let ok = admitted_hook.sent_booked((0, Key::Seed(1)), FIRST, (p_id, 0), (part, None));
-        sent_ok_in.store(ok, SeqCst);
-        on_in.store(since_hook.load.on.read().0.max(0) as usize, SeqCst);
-        sent_in.store(since_hook.load.sent.read().0.max(0) as usize, SeqCst);
-        hooked_in.store(true, SeqCst);
-    });
+        let pub_a2 = Arc::new(());
+        let d_pub = Arc::new(());
+        let admitted_hook = Arc::clone(&admitted);
+        let limits_b_hook = Arc::clone(&limits_b);
+        let since_a_hook = Arc::clone(&since_a);
+        let since_b_hook = since_b.clone();
+        let hooked = Arc::new(AtomicBool::new(false));
+        let hooked_in = Arc::clone(&hooked);
+        let sent_ok = Arc::new(AtomicBool::new(false));
+        let sent_ok_in = Arc::clone(&sent_ok);
+        let memberships_before_send = Arc::new(AtomicUsize::new(0));
+        let memberships_in = Arc::clone(&memberships_before_send);
+        let a_on_after_send = Arc::new(AtomicUsize::new(0));
+        let a_on_in = Arc::clone(&a_on_after_send);
+        let a_sent_after_send = Arc::new(AtomicUsize::new(0));
+        let a_sent_in = Arc::clone(&a_sent_after_send);
+        let b_on_after_send = Arc::new(AtomicUsize::new(0));
+        let b_on_in = Arc::clone(&b_on_after_send);
+        let b_sent_after_send = Arc::new(AtomicUsize::new(0));
+        let b_sent_in = Arc::clone(&b_sent_after_send);
+        let b_overloaded_after_send = Arc::new(AtomicBool::new(false));
+        let b_over_in = Arc::clone(&b_overloaded_after_send);
+        on_between_pools(move |pool| {
+            assert_eq!(pool, 0);
+            memberships_in.store(since_a_hook.memberships((p_id, 0)), SeqCst);
+            let ok = admitted_hook.sent_booked((0, Key::Seed(1)), FIRST, (p_id, 0), (part, None));
+            sent_ok_in.store(ok, SeqCst);
+            a_on_in.store(since_a_hook.load.on.read().0.max(0) as usize, SeqCst);
+            a_sent_in.store(since_a_hook.load.sent.read().0.max(0) as usize, SeqCst);
+            if let Some(since_b) = &since_b_hook {
+                b_on_in.store(since_b.load.on.read().0.max(0) as usize, SeqCst);
+                b_sent_in.store(since_b.load.sent.read().0.max(0) as usize, SeqCst);
+                let over = admitted_hook
+                    .verdicts(&limits_b_hook, Some(-100))
+                    .overloaded(Role::Prefill, (p_id, 0))
+                    == Some(true);
+                b_over_in.store(over, SeqCst);
+            }
+            hooked_in.store(true, SeqCst);
+        });
 
-    let mut deferred = DeferredDrops::default();
-    let pools = [
-        Some((0, (&p_list, Some(&pub2), &[p_id][..], None, 0))),
-        Some((1, (&d_list, Some(&d_pub), &[d_id][..], None, 0))),
-    ];
-    let _ = admitted.staffed_into_pools(
-        &limits,
-        &pools,
-        None,
-        (&clock, now + Duration::from_secs(2)),
-        &mut deferred,
-        (|_| true, |_| {}),
-    );
-    on_between_pools(|_| {});
+        let mut deferred = DeferredDrops::default();
+        let pools = [
+            Some((0, (&p_list, Some(&pub_a2), &[p_id][..], None, 0))),
+            Some((1, (&d_list, Some(&d_pub), &[d_id][..], None, 0))),
+        ];
+        let _ = admitted.staffed_into_pools(
+            &limits_a,
+            &pools,
+            None,
+            (&clock, now + Duration::from_secs(2)),
+            &mut deferred,
+            (|_| true, |_| {}),
+        );
+        on_between_pools(|_| {});
 
-    assert!(hooked.load(SeqCst), "between-pools hook must run");
-    assert_eq!(
-        memberships_before_send.load(SeqCst),
-        1,
-        "reactivate() must restore memberships to 1 before sync_senders"
-    );
-    assert!(
-        sent_ok.load(SeqCst),
-        "Booking::sent must retain dispatched booking on reactivated Since before sync_senders"
-    );
-    assert_eq!(on_after_send.load(SeqCst), 1);
-    assert_eq!(sent_after_send.load(SeqCst), 1);
-    drop((pub2, d_pub));
+        assert!(hooked.load(SeqCst), "between-pools hook must run");
+        assert!(
+            sent_ok.load(SeqCst),
+            "Booking::sent must retain dispatched booking on reactivated Since before sync_senders"
+        );
+        assert_eq!(a_on_after_send.load(SeqCst), 1, "shared={shared}");
+        assert_eq!(a_sent_after_send.load(SeqCst), 1, "shared={shared}");
+        if let Some(since_b) = &since_b {
+            assert_eq!(
+                b_on_after_send.load(SeqCst),
+                1,
+                "live admission B must count A's parked booking dispatch before sync_senders"
+            );
+            assert_eq!(
+                b_sent_after_send.load(SeqCst),
+                1,
+                "live admission B must record sent.requests for A's parked booking dispatch"
+            );
+            assert!(
+                b_overloaded_after_send.load(SeqCst),
+                "live admission B must mark worker overloaded before sync_senders so cached B requests cannot exceed sent.requests"
+            );
+            assert_eq!(since_a.memberships((p_id, 0)), 2);
+            assert_eq!(since_b.memberships((p_id, 0)), 2);
+        } else {
+            assert_eq!(
+                since_a.memberships((p_id, 0)),
+                1,
+                "sync_senders must restore exact exclusive membership count after reactivation"
+            );
+        }
+        assert!(
+            memberships_before_send.load(SeqCst) > 1,
+            "reactivate() must store a provisional shared membership count before sync_senders \
+             (shared={shared}, got={})",
+            memberships_before_send.load(SeqCst)
+        );
+        drop((pub_a2, pub_b1, d_pub));
+    }
 }
 
 #[test]

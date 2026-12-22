@@ -3330,3 +3330,286 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
         engine.give_up(ticket_a, ReleaseReason::ClientGone);
     }
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn two_failed_joins_keep_newer_publication_over_later_timestamp() {
+    for test_foreign_registration in [false, true] {
+        let adm = || -> Admission {
+            serde_json::from_value(json!({
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 4,
+                        "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+                    }],
+                    "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                    "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            }))
+            .expect("admission")
+        };
+        let engine = hosted(&two_model_epd(adm(), adm()));
+        let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+        let pa_url = "http://pub-order-pa:8000";
+        let ea_url = "http://pub-order-ea:8000";
+        let pb_url = "http://pub-order-pb:8000";
+        let eb_url = "http://pub-order-eb:8000";
+        let pa_mask = Arc::new(AtomicU8::new(0));
+        let pa = panicking_reads(
+            make_worker(pa_url, WorkerType::Prefill),
+            Arc::clone(&pa_mask),
+        );
+        let other_pa = make_worker(pa_url, WorkerType::Prefill);
+        let da = make_worker("http://pub-order-da:8000", WorkerType::Decode);
+        let ea = make_worker(ea_url, WorkerType::Regular);
+        let pb = make_worker(pb_url, WorkerType::Prefill);
+        let db = make_worker("http://pub-order-db:8000", WorkerType::Decode);
+        let eb = make_worker(eb_url, WorkerType::Regular);
+
+        let snap_at = |pa_queued: i32, pa_at: Instant, pa_src: &Arc<dyn Worker>| {
+            let mut pa_load = one_rank_load_reqs_only(pa_queued, 0.0, 0.0);
+            pa_load.sampled_at = Some(pa_at);
+            LoadSnapshot::from_loads_with_sources_for_test(
+                vec![
+                    (pa_url.to_owned(), pa_load),
+                    (ea_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                    (pb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                    (eb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                ],
+                |url| (url == pa_url).then(|| Arc::clone(pa_src)),
+            )
+        };
+        let t0 = Instant::now();
+        let busy_initial = snap_at(9, t0, &pa);
+        let idle_older = snap_at(0, t0 + Duration::from_millis(50), &pa);
+        let second_snap = if test_foreign_registration {
+            snap_at(9, t0 + Duration::from_millis(80), &other_pa)
+        } else {
+            snap_at(9, t0 + Duration::from_millis(10), &pa)
+        };
+        let idle_final = snap_at(0, t0 + Duration::from_millis(90), &pa);
+
+        let pa_list = PublishedList::new(Arc::from([Arc::clone(&pa)]));
+        let da_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
+        let ea_list = PublishedList::new(Arc::from([Arc::clone(&ea)]));
+        let mut placed = EncodePlaced::new();
+        let asks_a = EncodeAsks {
+            model: MODEL,
+            priority: -100,
+            prompt_tokens: 0,
+            lists: epd_lists(&pa_list, &da_list, &ea_list, &classes),
+            loads: Some(busy_initial),
+        };
+        let (dec_a, _) = engine
+            .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, || t0)
+            .expect("model-a queues behind overloaded pa");
+        let Decision::Queue(queue_a) = dec_a.decision else {
+            panic!(
+                "ticket must wait while pa is overloaded: {:?}",
+                dec_a.decision
+            );
+        };
+        let ticket_a = Ticket {
+            id: queue_a.ticket,
+            max_wait_micros: queue_a.max_wait_micros,
+        };
+        let turn_a = engine.turn(ticket_a);
+        tokio::pin!(turn_a);
+
+        pa_mask.store(PANIC_URL, SeqCst);
+        for (idx, loads) in [idle_older, second_snap].into_iter().enumerate() {
+            let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+            let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+            let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+            let asks_b = EncodeAsks {
+                model: "model-b",
+                priority: 0,
+                prompt_tokens: 0,
+                lists: epd_lists(&pb_list, &db_list, &eb_list, &classes),
+                loads: Some(loads),
+            };
+            let join_at = t0 + Duration::from_millis(60 + idx as u64);
+            let (dec_b, later_b) = engine
+                .decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, || join_at)
+                .expect("fresh pair join isolates pa url() panic");
+            assert!(matches!(dec_b.decision, Decision::Pick(_)));
+            drop(DecisionGuard::holding(
+                engine,
+                GatewayId::LOCAL,
+                dec_b,
+                later_b,
+                join_at,
+            ));
+        }
+
+        pa_mask.store(0, SeqCst);
+        engine.sweep(t0 + Duration::from_millis(100));
+        if test_foreign_registration {
+            tokio::select! {
+                biased;
+                turn = &mut turn_a => assert_eq!(turn, Turn::Now),
+                () = tokio::task::yield_now() => {
+                    panic!(
+                        "snapshot from a different registration at the same URL overwrote pa's \
+                         retained idle report"
+                    );
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                turn = &mut turn_a => {
+                    panic!(
+                        "recovery applied stale older idle report over newer busy publication with \
+                         earlier timestamp: {turn:?}"
+                    );
+                }
+                () = tokio::task::yield_now() => {}
+            }
+            engine.admitted_loads(&idle_final, t0 + Duration::from_millis(110));
+            tokio::select! {
+                biased;
+                turn = &mut turn_a => assert_eq!(turn, Turn::Now),
+                () = tokio::task::yield_now() => panic!("newer idle report must reopen the pool"),
+            }
+        }
+        engine.give_up(ticket_a, ReleaseReason::ClientGone);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
+    let adm = || -> Admission {
+        serde_json::from_value(json!({
+            "load_limits": {
+                "prefill": [{
+                    "limit": 4,
+                    "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+                }],
+                "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission")
+    };
+    let engine = hosted(&two_model_epd(adm(), adm()));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let pa_url = "http://clear-retain-pa:8000";
+    let ea_url = "http://clear-retain-ea:8000";
+    let pb_url = "http://clear-retain-pb:8000";
+    let eb_url = "http://clear-retain-eb:8000";
+    let pa_mask = Arc::new(AtomicU8::new(0));
+    let pa = panicking_reads(
+        make_worker(pa_url, WorkerType::Prefill),
+        Arc::clone(&pa_mask),
+    );
+    let da = make_worker("http://clear-retain-da:8000", WorkerType::Decode);
+    let ea = make_worker(ea_url, WorkerType::Regular);
+    let pb = make_worker(pb_url, WorkerType::Prefill);
+    let db = make_worker("http://clear-retain-db:8000", WorkerType::Decode);
+    let eb = make_worker(eb_url, WorkerType::Regular);
+
+    let snap = |pa_queued: i32| {
+        LoadSnapshot::from_loads_for_test(vec![
+            (
+                pa_url.to_owned(),
+                one_rank_load_reqs_only(pa_queued, 0.0, 0.0),
+            ),
+            (ea_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            (pb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            (eb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+        ])
+    };
+    let pa_list = PublishedList::new(Arc::from([Arc::clone(&pa)]));
+    let da_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
+    let ea_list = PublishedList::new(Arc::from([Arc::clone(&ea)]));
+    let mut placed = EncodePlaced::new();
+    let asks_a = EncodeAsks {
+        model: MODEL,
+        priority: -100,
+        prompt_tokens: 0,
+        lists: epd_lists(&pa_list, &da_list, &ea_list, &classes),
+        loads: Some(snap(9)),
+    };
+    let (dec_a, _) = engine
+        .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, Instant::now)
+        .expect("model-a queues behind overloaded pa");
+    let Decision::Queue(queue_a) = dec_a.decision else {
+        panic!(
+            "ticket must wait while pa is overloaded: {:?}",
+            dec_a.decision
+        );
+    };
+    let ticket_a = Ticket {
+        id: queue_a.ticket,
+        max_wait_micros: queue_a.max_wait_micros,
+    };
+    let turn_a = engine.turn(ticket_a);
+    tokio::pin!(turn_a);
+
+    let idle = snap(0);
+    let idle_weak = Arc::downgrade(&idle);
+    let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+    let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+    let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+    let asks_b = EncodeAsks {
+        model: "model-b",
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pb_list, &db_list, &eb_list, &classes),
+        loads: Some(idle),
+    };
+    let now_b = Instant::now();
+    pa_mask.store(PANIC_URL, SeqCst);
+    let (dec_b, later_b) = engine
+        .decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, || now_b)
+        .expect("fresh pair join isolates pa url() panic");
+    assert!(matches!(dec_b.decision, Decision::Pick(_)));
+    drop(asks_b);
+    drop(DecisionGuard::holding(
+        engine,
+        GatewayId::LOCAL,
+        dec_b,
+        later_b,
+        now_b,
+    ));
+    assert_eq!(
+        idle_weak.strong_count(),
+        1,
+        "unread request snapshot must stay retained in retry after url() panic"
+    );
+
+    pa_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        idle_weak.strong_count(),
+        0,
+        "consumed retry snapshot must be cleared once Held::read succeeds even if routing_state() panics"
+    );
+    assert_eq!(engine.upkeep_faults(), 2);
+    tokio::select! {
+        biased;
+        turn = &mut turn_a => panic!("ticket must not wake while routing_state() panics: {turn:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    pa_mask.store(0, SeqCst);
+    engine.sweep(Instant::now());
+    tokio::select! {
+        biased;
+        turn = &mut turn_a => assert_eq!(turn, Turn::Now),
+        () = tokio::task::yield_now() => {
+            panic!("key must stay pending in retry and restate from stored report after routing_state() recovers");
+        }
+    }
+    engine.give_up(ticket_a, ReleaseReason::ClientGone);
+}

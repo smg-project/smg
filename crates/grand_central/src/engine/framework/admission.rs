@@ -1004,7 +1004,7 @@ pub(super) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
-    /// Updated before publishing the senders table. Zero while retired; reactivating restores 1.
+    /// Updated before publishing the senders table. Zero while retired; reactivating stores 2 until `sync_senders`.
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
@@ -1805,6 +1805,11 @@ impl Held {
             payloads,
         );
         let read_ok = read.is_some();
+        if was_pending && read_ok {
+            if let Some(slot) = retry.get_mut(&key) {
+                *slot = None;
+            }
+        }
         let step = (|| {
             let changed = read.unwrap_or(false)
                 || force
@@ -1812,18 +1817,13 @@ impl Held {
             self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
         })();
         let Some((until, woke)) = step else {
-            retain_retry(
-                retry,
-                key,
-                &self.filed,
-                (!read_ok).then_some(given).flatten(),
-            );
+            retain_retry(retry, key, self, (!read_ok).then_some(given).flatten());
             return (park_due(self, now), false, false);
         };
         if was_pending && read_ok {
             cleared.push(key);
         } else if !read_ok {
-            retain_retry(retry, key, &self.filed, given);
+            retain_retry(retry, key, self, given);
         }
         (until, woke, true)
     }
@@ -2316,23 +2316,23 @@ impl ParkedSince {
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
 
-fn retain_retry(retry: &mut RetryMap, key: Key, filed: &str, given: Option<&Arc<LoadSnapshot>>) {
+fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
     let slot = retry.entry(key).or_insert(None);
     let Some(new) = given.filter(|loads| !loads.is_empty()) else {
         return;
     };
-    let replace = match slot.as_ref() {
-        None => true,
-        Some(old) if Arc::ptr_eq(old, new) => false,
-        Some(old) if old.changed_since(new.cursor()).is_some() => false,
-        Some(old) if new.changed_since(old.cursor()).is_some() => true,
-        Some(old) => match (old.report(filed), new.report(filed)) {
-            (Some((_, old_at)), Some((_, new_at))) => new_at >= old_at,
-            (Some(_), None) => false,
-            _ => true,
-        },
+    if slot.as_ref().is_some_and(|old| Arc::ptr_eq(old, new)) {
+        return;
+    }
+    let Some(new_pub) = new.publication_at(&held.filed, held.worker.as_ref()) else {
+        return;
     };
-    if replace {
+    let cur_pub = slot
+        .as_ref()
+        .and_then(|old| old.publication_at(&held.filed, held.worker.as_ref()))
+        .unwrap_or(0)
+        .max(held.publication);
+    if new_pub > cur_pub {
         *slot = Some(Arc::clone(new));
     }
 }
