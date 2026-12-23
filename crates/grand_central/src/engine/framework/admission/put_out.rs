@@ -764,9 +764,12 @@ impl LoadLimits {
         off: (i64, i64, i64),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
-        let word = load.over.load(SeqCst) & self.queue_rules;
+        let word = self.pool_word(pool, load.over.load(SeqCst));
         let turn = load.restating.load(SeqCst);
-        if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
+        if word & (super::UNCOUNTED | super::VETOED) != 0
+            || lacks && has_room(word, level)
+            || turn & 1 != 0
+        {
             return false;
         }
         // Read `sent_on` and `live_guards` after `turn` so a guard release that

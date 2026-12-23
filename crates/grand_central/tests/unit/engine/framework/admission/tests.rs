@@ -4766,7 +4766,9 @@ fn an_overload_vetoed_worker_is_excluded_from_count_ceiling_and_room_until_clear
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[0], 0))
         .expect("worker 0 member");
-    assert_ne!(member0.load.over.load(Relaxed) & super::NOT_READY, 0);
+    assert_ne!(member0.load.over.load(Relaxed) & super::VETOED, 0);
+    assert_eq!(member0.load.over.load(Relaxed) & super::NOT_READY, 0);
+    assert!(room.overloaded(0));
     assert_eq!(
         room.first(),
         (12.0, 12.0, 3),
@@ -4782,7 +4784,9 @@ fn an_overload_vetoed_worker_is_excluded_from_count_ceiling_and_room_until_clear
     assert!(room.workers[0].set_overloaded(false));
     let t2 = t1 + Duration::from_secs(1);
     room.admitted.swept(&room.clock, t2);
+    assert_eq!(member0.load.over.load(Relaxed) & super::VETOED, 0);
     assert_eq!(member0.load.over.load(Relaxed) & super::NOT_READY, 0);
+    assert!(!room.overloaded(0));
     assert_eq!(room.first(), (13.0, 16.0, 4));
     assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 1);
     assert!(room.load_limits.open());
@@ -4828,8 +4832,10 @@ fn a_load_limits_own_crossing_never_self_excludes_its_workers() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_overload_veto_toggle_restates_on_publication_with_unchanged_sample() {
     let registry = Arc::new(WorkerRegistry::new());
-    let worker = ready_worker("http://ov-pub-0:8000", MODEL);
-    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let w0 = ready_worker("http://ov-pub-0:8000", MODEL);
+    let w1 = ready_worker("http://ov-pub-1:8000", MODEL);
+    assert!(registry.register(Arc::clone(&w0)).is_some());
+    assert!(registry.register(Arc::clone(&w1)).is_some());
     let monitor = Arc::new(WorkerMonitor::with_sink(
         registry,
         Arc::new(IncrementalSink),
@@ -4839,7 +4845,8 @@ async fn an_overload_veto_toggle_restates_on_publication_with_unchanged_sample()
     ));
     let clock = DecisionClock::new();
     let t0 = Instant::now();
-    monitor.apply_pushed_load(&worker, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(4), t0);
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
 
@@ -4852,31 +4859,33 @@ async fn an_overload_veto_toggle_restates_on_publication_with_unchanged_sample()
         [0],
     );
     let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
-    let ids = [worker_id(&*worker)];
-    admitted.staffed(&load_limits, 0, (&list, &ids, None), Some(&s0), &clock, t0);
-    admitted.reported(&s0, &clock, t0);
-
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let ids = [worker_id(&*w0), worker_id(&*w1)];
     let read_use = || {
         let mut out = None;
         admitted.uses(|u| out = Some((u.used, u.ceiling, u.workers)));
         out.expect("one load limit")
     };
-    assert_eq!(read_use(), (1.0, 4.0, 1));
+
+    admitted.staffed(&load_limits, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    assert_eq!(read_use(), (5.0, 8.0, 2));
     assert!(load_limits.open());
 
-    assert!(worker.set_overloaded(true));
-    monitor.apply_pushed_load(&worker, 0, &QueuedSample(1), t0);
-    monitor.flush_pushed_for_test();
-    admitted.reported(&monitor.load_snapshot(), &clock, t0);
-    assert_eq!(read_use(), (0.0, 0.0, 0));
+    assert!(w0.set_overloaded(true));
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(read_use(), (4.0, 4.0, 1));
     assert!(!load_limits.open());
 
-    assert!(worker.set_overloaded(false));
-    monitor.apply_pushed_load(&worker, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(1), t0);
     monitor.flush_pushed_for_test();
-    admitted.reported(&monitor.load_snapshot(), &clock, t0);
-    assert_eq!(read_use(), (1.0, 4.0, 1));
+    let s1 = monitor.load_snapshot();
+    admitted.staffed(&load_limits, 0, (&list, &ids, None), Some(&s1), &clock, t0);
+    assert_eq!(read_use(), (4.0, 4.0, 1));
+    assert!(!load_limits.open());
+
+    assert!(w0.set_overloaded(false));
+    admitted.reported(&s1, &clock, t0);
+    assert_eq!(read_use(), (5.0, 8.0, 2));
     assert!(load_limits.open());
 }
 
@@ -4906,7 +4915,7 @@ fn clearing_overload_veto_reports_reopened_only_when_queue_room_opens() {
     );
     assert!(
         reopened,
-        "clearing NOT_READY on a worker under its limit must report reopened for waiting tickets"
+        "clearing VETOED on a worker under its limit must report reopened for waiting tickets"
     );
     assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 1);
     room.load_limits.waits(false);
@@ -4930,7 +4939,137 @@ fn clearing_overload_veto_reports_reopened_only_when_queue_room_opens() {
     );
     assert!(
         !reopened_full,
-        "clearing NOT_READY on a worker still over its limit must not falsely wake waiters"
+        "clearing VETOED on a worker still over its limit must not falsely wake waiters"
     );
     assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 0);
+}
+
+#[test]
+fn an_all_vetoed_pool_counts_all_ready_workers_again_and_verdict_stays_overloaded() {
+    let room = room(vec![queued_and_sent(4.0)], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1), (1, 4)], start), start);
+    assert_eq!(room.first(), (5.0, 8.0, 2));
+    assert!(room.load_limits.open());
+    assert!(!room.overloaded(0));
+    assert!(room.overloaded(1));
+
+    assert!(room.workers[0].set_overloaded(true));
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t1);
+    assert!(
+        room.overloaded(0),
+        "verdict of a vetoed worker under its load limit must report overloaded"
+    );
+    assert_eq!(room.first(), (4.0, 4.0, 1));
+    assert!(!room.load_limits.open());
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold)
+    );
+
+    assert!(room.workers[1].set_overloaded(true));
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (5.0, 8.0, 2),
+        "when every ready worker is vetoed, all ready workers count again"
+    );
+    assert!(room.load_limits.open());
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    assert!(room.overloaded(0) && room.overloaded(1));
+
+    assert!(room.workers[1].set_overloaded(false));
+    let t3 = t2 + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t3);
+    assert_eq!(room.first(), (4.0, 4.0, 1));
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    room.workers[1].set_status(WorkerStatus::NotReady);
+    let t4 = t3 + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t4);
+    assert_eq!(
+        room.first(),
+        (1.0, 4.0, 1),
+        "when the sole remaining ready worker is vetoed, it counts again"
+    );
+    assert!(room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    room.workers[1].set_status(WorkerStatus::Ready);
+    let t5 = t4 + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t5);
+    assert_eq!(room.first(), (4.0, 4.0, 1));
+    assert!(!room.load_limits.open());
+
+    assert!(room.workers[0].set_overloaded(false));
+    let t6 = t5 + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t6);
+    assert_eq!(room.first(), (5.0, 8.0, 2));
+    assert!(room.load_limits.open());
+    assert!(!room.overloaded(0));
+}
+
+#[test]
+fn transitioning_to_all_vetoed_reopens_and_leaving_last_unvetoed_wakes_waiters() {
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut room = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 2);
+    let start = Instant::now();
+    assert!(room.workers[0].set_overloaded(true));
+    let loads = room.loads(&[(0, 1), (1, 4)], start);
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (4.0, 4.0, 1));
+    assert!(!room.load_limits.open());
+    room.load_limits.waits(true);
+
+    let t1 = start + Duration::from_millis(10);
+    assert!(room.workers[1].set_overloaded(true));
+    let reopened = room.admitted.staffed(
+        &room.load_limits,
+        0,
+        (&room.workers, &room.ids, None),
+        Some(&loads),
+        &room.clock,
+        t1,
+    );
+    assert!(
+        reopened,
+        "becoming all-vetoed with a vetoed worker under its limit must report reopened"
+    );
+    assert_eq!(room.first(), (5.0, 8.0, 2));
+    room.load_limits.waits(false);
+    assert!(room.load_limits.open());
+
+    assert!(room.workers[1].set_overloaded(false));
+    let t2 = t1 + Duration::from_millis(10);
+    room.admitted.swept(&room.clock, t2);
+    assert!(!room.load_limits.open());
+    room.load_limits.waits(true);
+
+    room.workers = Arc::from([Arc::clone(&room.workers[0])]);
+    room.ids.truncate(1);
+    let t3 = t2 + Duration::from_millis(10);
+    let reopened_on_leave = room.admitted.staffed(
+        &room.load_limits,
+        0,
+        (&room.workers, &room.ids, None),
+        Some(&loads),
+        &room.clock,
+        t3,
+    );
+    assert!(
+        reopened_on_leave,
+        "removing the last unvetoed worker while a vetoed worker has room must wake waiters"
+    );
+    assert_eq!(room.first(), (1.0, 4.0, 1));
+    room.load_limits.waits(false);
+    assert!(room.load_limits.open());
 }

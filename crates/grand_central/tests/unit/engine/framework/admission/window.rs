@@ -126,23 +126,41 @@ fn a_limit_of_sends_needs_no_report() {
 }
 
 #[test]
-fn a_role_limit_replaces_the_worker_flag_only_on_that_side() {
+fn a_role_limit_applies_only_on_that_side_and_keeps_the_worker_veto() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);
     let at = Instant::now();
-    let loads = stating(&room, &[(0, 1, 8)], at);
-    assert!(room.workers[0].set_overloaded(true));
-    room.staffed(&loads, at);
+    let full = stating(&room, &[(0, 8, 8)], at);
+    room.staffed(&full, at);
     let spec = AppliedSpec::unbound();
     let records = PoolRecords::new(&room.workers, &spec, &room.clock);
     let verdicts = room.admitted.verdicts(&room.load_limits, Some(-100));
-    let live = Live::at(spec.engine(), &room.clock, at, Some(&loads), None);
+    let live = Live::at(spec.engine(), &room.clock, at, Some(&full), None);
     let mut rows = Vec::new();
-    for (role, expected) in [(Role::Prefill, false), (Role::Decode, true)] {
+    for (role, expected) in [(Role::Prefill, true), (Role::Decode, false)] {
         let read = live.judged_by(role, Some(&verdicts));
         let row = records.read(&room.workers, &read, 0).expect("one worker");
         assert_eq!(row.health.overloaded, expected);
         let (all, _) = records.write(&room.workers, &read, &mut rows);
         assert_eq!(all[0].health.overloaded, expected);
+    }
+
+    let under = stating(&room, &[(0, 1, 8)], at + Duration::from_secs(1));
+    assert!(room.workers[0].set_overloaded(true));
+    room.admitted
+        .reported(&under, &room.clock, at + Duration::from_secs(1));
+    let live = Live::at(
+        spec.engine(),
+        &room.clock,
+        at + Duration::from_secs(1),
+        Some(&under),
+        None,
+    );
+    for role in [Role::Prefill, Role::Decode] {
+        let read = live.judged_by(role, Some(&verdicts));
+        let row = records.read(&room.workers, &read, 0).expect("one worker");
+        assert!(row.health.overloaded);
+        let (all, _) = records.write(&room.workers, &read, &mut rows);
+        assert!(all[0].health.overloaded);
     }
 }
 
@@ -874,4 +892,24 @@ async fn a_mixed_window_push_after_a_remap_union_does_not_falsely_overload() {
         "replacement ranks' 80 running requests must not trigger overload against 128 slots"
     );
     monitor.stop().await;
+}
+
+#[test]
+fn an_overload_vetoed_healthy_worker_still_warns_of_no_window() {
+    let rule = load_limit(&[(RUNNING, 1.0)], 1.0, None);
+    let room = windowed(rule, 100, &[None, Some(4)]);
+    let start = Instant::now();
+    assert!(room.workers[0].set_overloaded(true));
+    let reports = [(0, 1, 0), (1, 1, 0)];
+    let text = edges::tests::logged(|| {
+        room.staffed(&stating(&room, &reports, start), start);
+    });
+    let of_window = |line: &&str| line.contains("states no running window");
+    let warned: Vec<&str> = text.lines().filter(of_window).collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "healthy vetoed worker must still warn of missing running window: {text}"
+    );
+    assert!(warned[0].contains("worker=http://worker-0:8000"));
 }

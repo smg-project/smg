@@ -472,6 +472,7 @@ The scheduler uses only those that count sends.
 
 - **Which workers.**
   A load limit counts usable workers: ready, with no open breaker, no liveness veto, and no worker overload veto.
+  When every ready worker of a pool carries a worker overload veto, all ready workers of that pool count again.
   Of these it counts the ones with a value of every `load.` name and a fresh value of every signal it reads.
 
 - **Under labels.**
@@ -709,10 +710,10 @@ For `first-fit` and `best-fit`, the size check locks the list of workers in each
 **A load limit is no second count of the regime frame.**
 A controller already sums each model's workers for autoscalers: by zone, over every role, once a tick.
 A load limit reads one side's pool, by the names its spec picks, at each event and in any host.
-It starts from those workers and leaves out any with a worker overload veto.
+It starts from those workers and leaves out any with a worker overload veto unless every ready worker of the pool carries one.
 
 **The worker's own overload flag.**
-When the admission lists limits for a role, they supply the verdict for that role in place of the worker's flag.
+When the admission lists limits for a role, a worker is overloaded if it crosses any of those limits or carries a worker overload veto; when every ready worker of the pool is vetoed, the binding's all-vetoed rule lifts the veto or sheds.
 Other roles keep the flag.
 The host still checks its prefill slots.
 
@@ -740,7 +741,7 @@ This section is a host's own process.
   [A scheduler by band](#a-scheduler-by-band) has the ageing, and [The order inside a band](#the-order-inside-a-band) the orders.
 
 - **Capacity.**
-  A worker has capacity while it is overloaded under no load limit of its pool.
+  A worker has capacity while it is overloaded under no load limit of its pool and carries no worker overload veto (unless every ready worker of its pool is vetoed).
   The first ticket takes its turn while each pool on its road has more workers with capacity than turns out.
 
 - **A ticket's part.**

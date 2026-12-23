@@ -20,7 +20,7 @@ pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
 use super::put_out::OfLease;
 use super::{
-    crossed_for, fits, has_room,
+    crossed_for, fits,
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
@@ -172,7 +172,7 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            let free = room.free_at(level);
             stands &= !unbooking && i64::from(free) > i64::from(out);
         }
         if stands && self.before_count() {
@@ -209,7 +209,7 @@ impl LoadLimits {
             if self.unbooking_closed() {
                 return false;
             }
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            let free = room.free_at(level);
             i64::from(free) > i64::from(out)
         })
     }
@@ -344,7 +344,7 @@ impl LoadLimits {
         rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        if !self.pool_has_room(pool, load.over.load(SeqCst), level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -407,7 +407,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !self.pool_has_room(pool, load.over.load(SeqCst), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -447,7 +447,7 @@ impl LoadLimits {
             }));
         };
         for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
+            if !self.pool_has_room(rule.pool, member.over.load(SeqCst), level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);

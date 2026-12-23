@@ -103,13 +103,14 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
+const VETOED: u64 = uncounted_bit(put_out::RULES + 2);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 2 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
-    word & (UNCOUNTED | OVER << level) == 0
+    word & (UNCOUNTED | VETOED | OVER << level) == 0
 }
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -509,11 +510,36 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    vetoed_free: [AtomicI32; BandEntries::LEVELS],
+    unvetoed_ready: AtomicU32,
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
     /// Only sized ticket orders consult the members; `Since::gone` or `Member::drop` unregisters.
     sizing: Option<Box<Sizing>>,
+}
+
+impl PoolRoom {
+    #[inline(always)]
+    fn all_vetoed(&self) -> bool {
+        self.unvetoed_ready.load(SeqCst) == 0
+    }
+
+    #[inline(always)]
+    fn free_at(&self, level: usize) -> i32 {
+        let Some(free) = self.free.get(level) else {
+            return 0;
+        };
+        if self.unvetoed_ready.load(SeqCst) != 0 {
+            return free.load(SeqCst);
+        }
+        let vetoed = self.vetoed_free[level].load(SeqCst);
+        if self.unvetoed_ready.load(SeqCst) != 0 {
+            free.load(SeqCst)
+        } else {
+            vetoed
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -636,6 +662,7 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
+    vetoed_counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
     sized_ends: bool,
@@ -692,7 +719,7 @@ impl LoadLimits {
                 local_pools |= pool;
             }
             queue_pools |= pool;
-            queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
+            queue_rules |= NOT_READY | VETOED | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
                 let slot = &mut pools[rule.pool].sizing;
                 slot.get_or_insert_with(Sizing::new);
@@ -720,6 +747,7 @@ impl LoadLimits {
             queue_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
+            vetoed_counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             takes_ends,
             sized_ends,
@@ -941,32 +969,54 @@ impl LoadLimits {
         if honor_unbook_hold && self.unbooking_closed() {
             return self.hold.entries.every_level();
         }
-        let free = room.free.iter().take(self.hold.entries.levels());
-        let closed = |(level, free): (usize, &AtomicI32)| {
-            if i64::from(free.load(SeqCst)) <= out {
+        let closed = |level: usize| {
+            if i64::from(room.free_at(level)) <= out {
                 crossed_for(level)
             } else {
                 0
             }
         };
-        free.enumerate().map(closed).fold(0, |all, bit| all | bit)
+        (0..self.hold.entries.levels())
+            .map(closed)
+            .fold(0, |all, bit| all | bit)
     }
 
     fn closed_by_pool_checked(&self, room: &PoolRoom) -> (u64, bool) {
         let out = i64::from(room.turns_out.load(SeqCst));
         let unbooking = self.unbooking_closed();
-        let free = room.free.iter().take(self.hold.entries.levels());
-        let closed = |(level, free): (usize, &AtomicI32)| {
-            if i64::from(free.load(SeqCst)) <= out {
+        let closed = |level: usize| {
+            if i64::from(room.free_at(level)) <= out {
                 crossed_for(level)
             } else {
                 0
             }
         };
         (
-            free.enumerate().map(closed).fold(0, |all, bit| all | bit),
+            (0..self.hold.entries.levels())
+                .map(closed)
+                .fold(0, |all, bit| all | bit),
             unbooking,
         )
+    }
+
+    pub(super) fn workers_counted(&self, at: usize, pool: usize) -> u32 {
+        if self.pools[pool].all_vetoed() {
+            self.vetoed_counted[at].load(Relaxed)
+        } else {
+            self.counted[at].load(Relaxed)
+        }
+    }
+
+    pub(super) fn pool_word(&self, pool: usize, word: u64) -> u64 {
+        let mut masked = word & self.queue_rules;
+        if self.pools[pool].all_vetoed() {
+            masked &= !VETOED;
+        }
+        masked
+    }
+
+    pub(super) fn pool_has_room(&self, pool: usize, word: u64, level: usize) -> bool {
+        has_room(self.pool_word(pool, word), level)
     }
 
     /// Call after taking room or starting a turn.
@@ -1736,8 +1786,25 @@ fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Optio
         .ok()
 }
 
-fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
-    caught(|| object_stated(worker).0.routable(), payloads)
+const fn readiness_bits(ready: bool, vetoed: bool) -> u64 {
+    if !ready {
+        NOT_READY
+    } else if vetoed {
+        VETOED
+    } else {
+        0
+    }
+}
+
+fn worker_readiness(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<(bool, bool)> {
+    caught(
+        || {
+            let health = object_stated(worker).0;
+            let ready = health.routable_ignoring_overload();
+            (ready, ready && !health.routable())
+        },
+        payloads,
+    )
 }
 
 fn park_due(held: &mut Held, now_micros: u64) -> u64 {
@@ -1910,8 +1977,8 @@ impl Held {
     /// Read the old marks before removing sends from the tally. Then read and publish the
     /// parts before rereading the tally and replacing the verdict. A send between removal
     /// and the part read can count twice until the next restate, but cannot slip between them.
-    /// Unroutable workers (including overload-vetoed ones) have no room. For missing inputs see
-    /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
+    /// Unready workers have no room; vetoed ones count only when all ready are vetoed. See
+    /// [`LoadLimitRule::part`] and [`LoadLimits::counts_nothing`].
     fn restate(
         &mut self,
         (id, first): Key,
@@ -1920,7 +1987,7 @@ impl Held {
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
         let worker = &self.worker;
-        let ready = worker_ready(&**worker, payloads)?;
+        let (ready, vetoed) = worker_readiness(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -1977,7 +2044,7 @@ impl Held {
             load.on.less(load.sent.take());
             #[cfg(test)]
             tests::look::run_the_look_step();
-            let mut is = if ready { 0 } else { NOT_READY };
+            let mut is = readiness_bits(ready, vetoed);
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let mut prev_parts = [None; put_out::RULES];
             let mut to_warn = 0_u8;
@@ -2151,19 +2218,20 @@ impl Held {
                 let now_over = load.over.load(SeqCst);
                 let queue_open = load_limits.enforced_queue_pools() & (1 << pool) != 0
                     && (0..entries.levels())
-                        .any(|level| has_room(now_over & load_limits.queue_rules, level));
+                        .any(|level| load_limits.pool_has_room(pool, now_over, level));
                 cleared = late_cleared
                     || (cleared
-                        && (was & !now_over & !(UNCOUNTED | UNREPORTED) != 0
-                            || (was & UNCOUNTED != 0 && queue_open)));
+                        && (was & !now_over & OVER_MASK != 0
+                            || (was & (UNCOUNTED | VETOED) != 0 && queue_open)));
                 reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
                     .any(|((rule, _), part)| finite_in_flight(rule, part));
             }
             if sized_pool && !reads_full && freed_sized_room {
-                let over = load.over.load(SeqCst) & load_limits.queue_rules;
-                freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
+                let over = load.over.load(SeqCst);
+                freed_sized_room =
+                    (0..entries.levels()).any(|level| load_limits.pool_has_room(pool, over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
@@ -2195,18 +2263,19 @@ impl Held {
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
-            if was & NOT_READY == 0 {
-                let _ = m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+            if was & NOT_READY == 0 && m.since.load_limits.moved(m.pool, was, was | NOT_READY) {
+                m.since.load_limits.owe();
             }
         }
     }
 
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
-        let ready = worker_ready(&*self.worker, payloads)?;
+        let (ready, vetoed) = worker_readiness(&*self.worker, payloads)?;
+        let want = readiness_bits(ready, vetoed);
         Some(
             self.of
                 .iter()
-                .any(|m| (m.since.load.over.load(Relaxed) & NOT_READY == 0) != ready),
+                .any(|m| m.since.load.over.load(Relaxed) & (NOT_READY | VETOED) != want),
         )
     }
 
@@ -2325,6 +2394,11 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
+            if member.since.load.over.load(Relaxed) & VETOED != 0
+                && !limits.pools[rule.pool].all_vetoed()
+            {
+                continue;
+            }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -3871,7 +3945,12 @@ impl Admitted {
                         continue;
                     }
                 }
-                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                let excluded = if since.load_limits.pools[since.pool].all_vetoed() {
+                    UNCOUNTED
+                } else {
+                    UNCOUNTED | VETOED
+                };
+                if over & ((excluded & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }
@@ -4111,12 +4190,12 @@ impl Admitted {
                 continue;
             };
             let load_limits = &known.load_limits;
-            for (load_limit, (rule, counted)) in load_limits.limits().enumerate() {
+            for (load_limit, (rule, _)) in load_limits.limits().enumerate() {
                 if load_limits.counts_nothing(rule) {
                     continue;
                 }
                 let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);
-                let workers = counted.load(Relaxed);
+                let workers = load_limits.workers_counted(load_limit, rule.pool);
                 let idle = workers == 0
                     && rule.pool == LoadLimits::ENCODERS
                     && load_limits.encoders_absent();

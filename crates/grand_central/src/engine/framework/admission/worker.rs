@@ -22,6 +22,7 @@ use super::{
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
     OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    VETOED,
 };
 use crate::{
     engine::{
@@ -392,17 +393,56 @@ impl LoadLimits {
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Answers whether any queue level gained a free worker.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
-        let mut reopened = false;
-        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
-            let free = self.pools[pool].free.iter().enumerate();
-            for (level, free) in free.take(self.hold.entries.levels()) {
-                let free_at = |word| has_room(word & self.queue_rules, level);
-                let (had, has) = (free_at(was), free_at(is));
-                if had != has {
-                    free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    reopened |= has;
+        let ur_delta = i32::from(is & (NOT_READY | VETOED | RETIRED) == 0)
+            - i32::from(was & (NOT_READY | VETOED | RETIRED) == 0);
+        let enforced = self.enforced_queue_pools() & (1 << pool) != 0;
+        let rules_moved = (was ^ is) & self.queue_rules != 0;
+        let levels = self.hold.entries.levels();
+        let room = &self.pools[pool];
+        let slots = [&room.free, &room.vetoed_free];
+        let mut deltas = [[0_i32; BandEntries::LEVELS]; 2];
+        if enforced && rules_moved {
+            let (w, n) = (was & self.queue_rules, is & self.queue_rules);
+            for level in 0..levels {
+                [deltas[0][level], deltas[1][level]] = free_deltas(w, n, level);
+            }
+        }
+        let apply = |k: usize| {
+            for (&delta, slot) in deltas[k].iter().zip(slots[k]).take(levels) {
+                if delta != 0 {
+                    slot.fetch_add(delta, SeqCst);
                 }
             }
+        };
+        let mut reopened = false;
+        if ur_delta != 0 {
+            let (first, second) = if ur_delta < 0 { (1, 0) } else { (0, 1) };
+            if enforced {
+                apply(first);
+            }
+            let flipped = if ur_delta < 0 {
+                room.unvetoed_ready.fetch_sub(1, SeqCst) == 1
+            } else {
+                room.unvetoed_ready.fetch_add(1, SeqCst) == 0
+            };
+            if enforced {
+                if flipped {
+                    let sized = self.sized_pool(pool);
+                    for level in 0..levels {
+                        let after = slots[first][level].load(SeqCst);
+                        let before = slots[second][level].load(SeqCst);
+                        reopened |= after > before.max(0) || (sized && after > 0);
+                    }
+                } else {
+                    reopened |= deltas[0][..levels].iter().any(|&d| d > 0);
+                }
+                apply(second);
+            }
+        } else if enforced && rules_moved {
+            apply(0);
+            apply(1);
+            let active = usize::from(room.all_vetoed());
+            reopened |= deltas[active][..levels].iter().any(|&d| d > 0);
         }
         self.moved_counted(pool, was, is);
         reopened
@@ -418,8 +458,13 @@ impl LoadLimits {
         }
     }
 
-    fn add_free(&self, pool: usize, level: usize, by: i32) {
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
+    fn add_free(&self, pool: usize, level: usize, by: i32, vetoed: bool) {
+        let slots = if vetoed {
+            &self.pools[pool].vetoed_free
+        } else {
+            &self.pools[pool].free
+        };
+        slots[level].fetch_add(by, SeqCst);
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -430,13 +475,30 @@ impl LoadLimits {
                 count.fetch_add(1, SeqCst);
             }
         };
-        for (at, (rule, counted)) in self.limits().enumerate() {
+        for (at, ((rule, counted), vetoed_counted)) in
+            self.limits().zip(&self.vetoed_counted).enumerate()
+        {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
-                turned(was & bit == 0, is & bit == 0, counted);
+                let u_bit = NOT_READY | VETOED | uncounted_bit(at);
+                turned(was & u_bit == 0, is & u_bit == 0, counted);
+                let v_bit = NOT_READY | uncounted_bit(at);
+                turned(
+                    was & VETOED != 0 && was & v_bit == 0,
+                    is & VETOED != 0 && is & v_bit == 0,
+                    vetoed_counted,
+                );
             }
         }
     }
+}
+
+fn free_deltas(was: u64, is: u64, level: usize) -> [i32; 2] {
+    let u = |w: u64| has_room(w, level);
+    let v = |w: u64| w & VETOED != 0 && has_room(w & !VETOED, level);
+    [
+        i32::from(u(is)) - i32::from(u(was)),
+        i32::from(v(is)) - i32::from(v(was)),
+    ]
 }
 
 /// Defers `+free` deltas produced by clearing CAS transitions in [`Since::stabilize`]
@@ -448,7 +510,7 @@ impl LoadLimits {
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
-    deltas: [i32; BandEntries::LEVELS],
+    deltas: [[i32; BandEntries::LEVELS]; 2],
     any: bool,
 }
 
@@ -458,7 +520,7 @@ impl<'a> PendingFree<'a> {
         Self {
             load_limits,
             pool,
-            deltas: [0; BandEntries::LEVELS],
+            deltas: [[0; BandEntries::LEVELS]; 2],
             any: false,
         }
     }
@@ -470,13 +532,13 @@ impl<'a> PendingFree<'a> {
         {
             return;
         }
+        let (m, n) = (mid & queue_rules, next & queue_rules);
         for level in 0..self.load_limits.hold.entries.levels() {
-            let had = has_room(mid & queue_rules, level);
-            let has = has_room(next & queue_rules, level);
-            let delta = i32::from(has) - i32::from(had);
-            if delta != 0 {
-                self.deltas[level] += delta;
-                self.any = true;
+            for (v, delta) in free_deltas(m, n, level).into_iter().enumerate() {
+                if delta != 0 {
+                    self.deltas[v][level] += delta;
+                    self.any = true;
+                }
             }
         }
     }
@@ -491,22 +553,22 @@ impl<'a> PendingFree<'a> {
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
             && (was ^ is) & queue_rules != 0
         {
-            let levels = self.load_limits.hold.entries.levels();
-            for (level, deferred) in self.deltas.iter_mut().enumerate().take(levels) {
-                let had = has_room(was & queue_rules, level);
-                let has = has_room(is & queue_rules, level);
-                let delta = i32::from(has) - i32::from(had);
-                if delta < 0 {
-                    let cancel = (*deferred).min(-delta);
-                    *deferred -= cancel;
-                    let rem = delta + cancel;
-                    if rem != 0 {
-                        self.load_limits.add_free(self.pool, level, rem);
-                        decreased = true;
+            let (w, n) = (was & queue_rules, is & queue_rules);
+            for level in 0..self.load_limits.hold.entries.levels() {
+                for (v, delta) in free_deltas(w, n, level).into_iter().enumerate() {
+                    let deferred = &mut self.deltas[v][level];
+                    if delta < 0 {
+                        let cancel = (*deferred).min(-delta);
+                        *deferred -= cancel;
+                        let rem = delta + cancel;
+                        if rem != 0 {
+                            self.load_limits.add_free(self.pool, level, rem, v != 0);
+                            decreased = true;
+                        }
+                    } else if delta > 0 {
+                        *deferred += delta;
+                        self.any = true;
                     }
-                } else if delta > 0 {
-                    *deferred += delta;
-                    self.any = true;
                 }
             }
         }
@@ -524,17 +586,15 @@ impl<'a> PendingFree<'a> {
         }
         self.any = false;
         let mut restored = false;
-        for (level, delta) in self
-            .deltas
-            .iter_mut()
-            .enumerate()
-            .take(self.load_limits.hold.entries.levels())
-        {
-            let amount = std::mem::replace(delta, 0);
-            if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
-                if amount > 0 {
-                    restored = true;
+        let levels = self.load_limits.hold.entries.levels();
+        for v in 0..2 {
+            for (level, delta) in self.deltas[v].iter_mut().enumerate().take(levels) {
+                let amount = std::mem::replace(delta, 0);
+                if amount != 0 {
+                    self.load_limits.add_free(self.pool, level, amount, v != 0);
+                    if amount > 0 {
+                        restored = true;
+                    }
                 }
             }
         }
@@ -798,6 +858,7 @@ impl Since {
             return raised
                 && !reads_full
                 && over & (NOT_READY | RETIRED) == 0
+                && (over & VETOED == 0 || limits.pools[self.pool].all_vetoed())
                 && limits.resized(self.pool);
         }
     }
@@ -1019,7 +1080,9 @@ impl Since {
             if let Some(_guard) = room_guard {
                 if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
                     self.mark_sizing_dirty();
-                    if !reads_full {
+                    if !reads_full
+                        && (was & VETOED == 0 || load_limits.pools[self.pool].all_vetoed())
+                    {
                         let _ = load_limits.resized(self.pool);
                     }
                 }
@@ -1073,8 +1136,8 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
+    /// we cleared. Answers whether an overload mark cleared or a queue level
+    /// gained a free worker.
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
@@ -1083,7 +1146,7 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let cleared_over = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let cleared_over = was & !next & OVER_MASK != 0;
                     let mut cleared = cleared_over;
                     if was != next {
                         cleared |= self.load_limits.moved(self.pool, was, next);
@@ -1111,7 +1174,12 @@ impl Since {
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        let _ = self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self
+            .load_limits
+            .moved(self.pool, was, was | UNCOUNTED | RETIRED)
+        {
+            self.load_limits.owe();
+        }
     }
 }
 

@@ -1,8 +1,6 @@
 //! Logs the loss and return of the last counted worker once per load limit; an empty encoder pool
 //! closes nothing and has a separate warning.
 
-use std::sync::atomic::Ordering::Relaxed;
-
 use tracing::{info, warn};
 
 use super::{LoadLimitRule, LoadLimits};
@@ -24,11 +22,11 @@ pub(super) enum Edge {
 
 impl LoadLimits {
     pub(super) fn edges(&self, said: &mut [Said], mut each: impl FnMut(&LoadLimitRule, Edge)) {
-        for ((rule, counted), said) in self.limits().zip(said) {
+        for (at, ((rule, _), said)) in self.limits().zip(said).enumerate() {
             if self.counts_nothing(rule) {
                 continue;
             }
-            let stale = counted.load(Relaxed) == 0;
+            let stale = self.workers_counted(at, rule.pool) == 0;
             let idle = stale && rule.pool == Self::ENCODERS && self.encoders_absent();
             if (stale, idle) != (said.stale, said.idle) {
                 (said.stale, said.idle) = (stale, idle);

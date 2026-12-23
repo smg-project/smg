@@ -630,3 +630,98 @@ async fn an_overload_vetoed_worker_holds_requests_and_clearing_the_veto_wakes_th
     drop(place(Some(ticket2)).expect("second turn places on worker 0"));
     task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn overload_veto_agrees_with_selection_for_partial_and_all_vetoed_pools() {
+    let engine = engine_of(single(&[limit(4, &["load.running", "sent.requests"])]));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&stating_queued_and_running(&[(0, 0), (0, 0)]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let read_limit = || {
+        let mut out = None;
+        engine.admission_load_limits(|l| out = Some((l.used, l.ceiling, l.workers)));
+        out.expect("one load limit")
+    };
+
+    drop(place(None).expect("initial placement"));
+    assert_eq!(read_limit(), (0.0, 8.0, 2));
+
+    assert!(list[0].set_overloaded(true));
+    engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(1));
+    assert_eq!(read_limit(), (0.0, 4.0, 1));
+    for _ in 0..4 {
+        let placed = place(None).expect("unvetoed worker 1 has room");
+        assert!(
+            Arc::ptr_eq(&placed.worker, &list[1]),
+            "selection must skip overload-vetoed worker 0 even while under its load limit"
+        );
+        drop(placed);
+    }
+
+    assert!(list[1].set_overloaded(true));
+    engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(2));
+    assert_eq!(
+        read_limit(),
+        (0.0, 8.0, 2),
+        "all-vetoed pool counts all ready workers again"
+    );
+    drop(place(None).expect("all-vetoed pool under limit lifts veto instead of holding"));
+
+    assert!(list[1].set_overloaded(false));
+    feed.publish(&stating_queued_and_running(&[(0, 0), (0, 4)]));
+    settle().await;
+    assert_eq!(read_limit(), (4.0, 4.0, 1));
+    let ticket = match place(None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("partial veto with full unvetoed worker must hold: {other:?}"),
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+    assert!(!turned(ticket));
+
+    assert!(list[1].set_overloaded(true));
+    engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(3));
+    assert_eq!(read_limit(), (4.0, 8.0, 2));
+    assert!(
+        turned(ticket),
+        "transitioning to all-vetoed reopens room and wakes held ticket"
+    );
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(place(Some(ticket)).expect("woken ticket places when all-vetoed pool counts again"));
+    task.abort();
+
+    let mut shed_spec = holding(
+        stock("round_robin"),
+        1,
+        single(&[limit(4, &["load.running", "sent.requests"])]),
+        8,
+    );
+    shed_spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    let shed_engine = hosted(&shed_spec);
+    let shed_list = pool(2);
+    let shed_members = PublishedList::new(Arc::clone(&shed_list));
+    let (_shed_feed, shed_channel) = monitor(&stating_queued_and_running(&[(0, 0), (0, 0)]));
+    shed_engine.set_loads(shed_channel);
+    let shed_task = spawned(shed_engine.run()).await;
+    let shed_place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(shed_members.lent()));
+        shed_engine.place(&request)
+    };
+    drop(shed_place().expect("initial placement before all-vetoed shed"));
+    assert!(shed_list[0].set_overloaded(true));
+    assert!(shed_list[1].set_overloaded(true));
+    shed_engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(1));
+    match shed_place().map(|_| ()) {
+        Err(Unplaced::Shed { .. }) => {}
+        other => panic!("shed_when_all_vetoed must shed immediately rather than hold: {other:?}"),
+    }
+    shed_task.abort();
+}
