@@ -2218,14 +2218,14 @@ mod fast_json {
     use std::{cell::Cell, marker::PhantomData as PD, mem::take, task::Poll};
 
     use super::{ChatCompletionRequest as Req, ChatRequestField as F, *};
-    use crate::{common::deserialize_optional_arc_slice as de_tools, kind_read::*, validated::*};
+    use crate::{kind_read::*, validated::*};
 
     thread_local! { static TAIL: Cell<Vec<ChatMessage>> = const { Cell::new(Vec::new()) }; }
 
     macro_rules! de_wrap {
         ($($n:ident($t:ty, $f:expr);)*) => { $(struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { ($f)(d).map(Self) } })* };
     }
-    de_wrap! { ArcTools(Option<Arc<[Tool]>>, de_tools); ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
+    de_wrap! { ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
 
     fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
         (*seen & field.bit() == 0).then(|| *seen |= field.bit())
@@ -2466,7 +2466,18 @@ mod fast_json {
 
         #[expect(deprecated, reason = "deprecated ChatCompletionRequest wire fields")]
         #[inline(never)]
-        fn read_opt(&mut self, key: Cow<'a, str>, req: &mut Req, seen: &mut u64) -> Option<()> {
+        fn read_opt(
+            &mut self,
+            key: Cow<'a, str>,
+            s: &mut ChatPollSlot,
+            seen: &mut u64,
+        ) -> Option<()> {
+            let l = self.0.len();
+            self.2 = key != "tools"
+                && l >= 2048
+                && (self.1 - l) * 4 < l
+                && self.0.starts_with(['[', '{']);
+            let req = (!self.2).then(|| spill_cold(s))??;
             let Some(field) = F::from_str(&key) else {
                 req.other.insert(key.into_owned(), self.resume::<127, _>()?);
                 return Some(());
@@ -2474,7 +2485,7 @@ mod fast_json {
             mark(seen, field)?;
             macro_rules! opt_fields {
                 (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
-                    F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, ArcTools>()?.0),
+                    F::Tools => { let (v, r) = crate::common::parse_arc_tools_str(self.0)?; write_fresh_field(&mut req.tools, (self.0 = r, v).1); }
                     F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
                     F::ToolChoice => write_fresh_field(&mut req.tool_choice, match [("\"auto\"", ToolChoiceValue::Auto), ("\"none\"", ToolChoiceValue::None), ("\"required\"", ToolChoiceValue::Required)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, Some(ToolChoice::Value(v))).1)) { Some(v) => v, None => self.resume::<127, _>()? }),
                     $(F::$b => req.$fb = [("true", true), ("false", false), ("null", $d)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, v).1))?,)*
@@ -2564,11 +2575,7 @@ mod fast_json {
                         more = cur.next_or_end(b']')?;
                     }
                 }
-                _ => {
-                    let l = cur.0.len();
-                    cur.2 = l >= 2048 && (cur.1 - l) * 4 < l && cur.0.starts_with(['[', '{']);
-                    cur.read_opt(key, (!cur.2).then(|| spill_cold(slot))??, &mut seen)?;
-                }
+                _ => cur.read_opt(key, slot, &mut seen)?,
             }
             more_top = cur.next_or_end(b'}')?;
         }
