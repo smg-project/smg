@@ -1018,3 +1018,176 @@ async fn a_put_out_estimated_request_across_a_spec_push_preserves_its_split_unti
         drop(out);
     }
 }
+
+#[derive(Clone, Copy)]
+enum AbandonOrder {
+    LeaseFailedThenDropWait,
+    LeaseReleasedThenDropWait,
+    DropWaitThenLeaseFailed,
+    DropWaitThenLeaseReleased,
+    LeaseFailedBeforePutBack,
+    PutBackThenPushThenDropWait,
+    PutBackThenTurnDropped,
+    LeaseUncountedBeforePutBack,
+    LeaseTruedBeforePutBack,
+}
+
+fn run_abandoned_put_back(order: AbandonOrder) {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = putting_out(holding(stock("cache_aware"), 1, load_limits.clone(), 8));
+    let engine = lent(&limited_by(document, &by_kind(12_000)));
+    let mut warm = engine
+        .place(&stating(0, None, &members, &entry))
+        .expect("warm");
+    let holder = Arc::clone(&warm.worker);
+    warm.sent(Side::Single);
+    warm.ended(Side::Single, good(0));
+    drop(warm);
+    stand(engine, whole, 0.0);
+
+    let other = |worker: &dyn Worker| worker.url() != holder.url();
+    let bare = |priority: i32| {
+        let request = PlaceRequest {
+            admits: if priority == -100 { Some(&other) } else { None },
+            ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let stays = [0, 1].map(|_| {
+        let (placed, wait) = bare(-100);
+        (placed.expect("room on other"), wait)
+    });
+    let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+    let holder_stay = engine
+        .place(&PlaceRequest {
+            admits: Some(&on_holder),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("first slot on holder");
+    let (out, out_wait) =
+        engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+    let mut out = out.expect("room");
+    assert!(Arc::ptr_eq(&out.worker, &holder));
+    let out_wait = out_wait.expect("listed");
+    stand(engine, whole, whole);
+    out.sent(Side::Single);
+    let (arrival, _) = bare(-5);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+    let fail = || Outcome::reported(502, TransportClass::ServerError);
+    match order {
+        AbandonOrder::LeaseFailedThenDropWait => {
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            out.ended(Side::Single, fail());
+            stand(engine, whole, whole);
+            drop(out_wait);
+            stand(engine, 2.0 * whole, 0.0);
+            drop(out);
+        }
+        AbandonOrder::LeaseReleasedThenDropWait => {
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            drop(out);
+            stand(engine, whole, whole);
+            drop(out_wait);
+            stand(engine, 2.0 * whole, 0.0);
+        }
+        AbandonOrder::DropWaitThenLeaseFailed => {
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            drop(out_wait);
+            stand(engine, 2.0 * whole, 0.0);
+            out.ended(Side::Single, fail());
+            stand(engine, 2.0 * whole, 0.0);
+            drop(out);
+        }
+        AbandonOrder::DropWaitThenLeaseReleased => {
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            drop(out_wait);
+            stand(engine, 2.0 * whole, 0.0);
+            drop(out);
+            stand(engine, 2.0 * whole, 0.0);
+        }
+        AbandonOrder::LeaseFailedBeforePutBack => {
+            out.ended(Side::Single, fail());
+            stand(engine, 2.0 * whole, 0.0);
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            drop(out_wait);
+            stand(engine, 2.0 * whole, 0.0);
+            drop(out);
+        }
+        AbandonOrder::PutBackThenPushThenDropWait => {
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            let mut next = limited_by(
+                putting_out(holding(stock("round_robin"), 1, load_limits, 8)),
+                &by_kind(12_000),
+            );
+            next.generation = 2;
+            engine.apply(validated(&next)).expect("gen 2");
+            drop(out_wait);
+            stand(engine, 2.0 * whole, 0.0);
+            out.ended(Side::Single, fail());
+            stand(engine, 2.0 * whole, 0.0);
+            drop(out);
+        }
+        AbandonOrder::PutBackThenTurnDropped => {
+            let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+                panic!("put back");
+            };
+            let turn = engine.turn(back);
+            drop(out_wait);
+            out.ended(Side::Single, fail());
+            stand(engine, whole, whole);
+            drop(turn);
+            stand(engine, 2.0 * whole, 0.0);
+            drop(out);
+        }
+        AbandonOrder::LeaseUncountedBeforePutBack => {
+            out.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+            stand(engine, whole, whole);
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            drop(out_wait);
+            stand(engine, whole, whole);
+            drop(out);
+        }
+        AbandonOrder::LeaseTruedBeforePutBack => {
+            out.ended(Side::Single, good(1_000));
+            stand(engine, whole + 3_096.0, 1_000.0);
+            assert!(matches!(put_out(&out_wait), Some(Unplaced::Held(_))));
+            drop(out_wait);
+            stand(engine, whole + 3_096.0, 1_000.0);
+            drop(out);
+        }
+    }
+    drop((stays, holder_stay));
+}
+
+#[test]
+fn abandoned_put_back_moves_cached_to_uncached_when_lease_ends_first() {
+    for order in [
+        AbandonOrder::LeaseFailedThenDropWait,
+        AbandonOrder::LeaseReleasedThenDropWait,
+        AbandonOrder::LeaseFailedBeforePutBack,
+        AbandonOrder::PutBackThenTurnDropped,
+        AbandonOrder::LeaseUncountedBeforePutBack,
+        AbandonOrder::LeaseTruedBeforePutBack,
+    ] {
+        run_abandoned_put_back(order);
+    }
+}
+
+#[test]
+fn abandoned_put_back_moves_cached_to_uncached_when_wait_drops_first() {
+    for order in [
+        AbandonOrder::DropWaitThenLeaseFailed,
+        AbandonOrder::DropWaitThenLeaseReleased,
+        AbandonOrder::PutBackThenPushThenDropWait,
+    ] {
+        run_abandoned_put_back(order);
+    }
+}

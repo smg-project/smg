@@ -451,7 +451,7 @@ impl<'a> PairLists<'a> {
         request: &mut Request<'_>,
         held: Option<&Target>,
     ) -> Decision {
-        let _charged = tickets::scope_charged();
+        let _charged = tickets::found::scope_charged();
         let document = engine.in_force();
         let engine = engine.under(&document);
         if engine.cuts_bands() {

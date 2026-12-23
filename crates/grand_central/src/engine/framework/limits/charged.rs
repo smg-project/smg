@@ -103,40 +103,37 @@ impl Charged {
     }
 
     /// `prev.marks` indexes the charging list by position, valid here only because `Admitted::succeed` pairs limits by position and restarts `carried_since` otherwise.
-    pub(crate) fn turned(
-        limits: &[Limit],
-        admission: usize,
-        under: u64,
-        prev: Self,
-        tenant: u64,
-        tokens: u32,
-    ) -> Self {
-        let overflow = u8::from(prev.marks & !LIMITS == 0) * (prev.admission >> LIMIT_BITS);
-        let (active, m) = (of_tokens(limits), prev.marks & LIMITS & !overflow);
-        let mut gives = 0;
-        if tokens != 0 && m != 0 && tokens == prev.tokens && under != u64::MAX {
-            let m = m & active;
-            for (p, l) in limits.iter().take(LIMIT_BITS).enumerate() {
-                let by = l.by != RateLimitBy::Tenant || tenant == prev.tenant;
-                if m & bit(p) != 0 && by && l.carried_since().iter().any(|&s| s <= under) {
-                    gives |= bit(p);
-                }
+    pub(crate) fn turned(l: &[Limit], a: usize, (u, p): (u64, Self), (t, tok): (u64, u32)) -> Self {
+        let ov = u8::from(p.marks & !LIMITS == 0) * (p.admission >> LIMIT_BITS);
+        let (active, ok) = (of_tokens(l), tok != 0 && tok == p.tokens && u != u64::MAX);
+        let (m, mut gives) = (u8::from(ok) * (p.marks & active & !ov), 0);
+        for (i, lim) in l.iter().take(LIMIT_BITS).enumerate() {
+            let by = lim.by != RateLimitBy::Tenant || t == p.tenant;
+            if m & bit(i) != 0 && by && lim.carried_since().iter().any(|&s| s <= u) {
+                gives |= bit(i);
             }
         }
-        let word = Self::of(admission, (active, 0), tenant, tokens);
+        let mut word = Self::of(a, (active, 0), t, tok);
         if gives == 0 || !word.any() {
-            return Self::again(limits, admission, tenant, tokens, false);
+            return Self::again(l, a, t, tok, false);
         }
-        let (stamps, len) = carried_stamps(limits, gives);
-        let rank = stamps[..len].partition_point(|&s| s <= under);
+        let (stamps, len) = carried_stamps(l, gives);
+        let rank = stamps[..len].partition_point(|&s| s <= u);
         if gives == active && rank == len {
-            return Self::again(limits, admission, tenant, tokens, true);
+            return Self::again(l, a, t, tok, true);
         }
-        Self {
-            admission: word.admission | (gives << LIMIT_BITS),
-            marks: word.marks | ((rank as u8) << LIMIT_BITS),
-            ..word
+        word.admission |= gives << LIMIT_BITS;
+        word.marks |= (rank as u8) << LIMIT_BITS;
+        word
+    }
+    pub(crate) const fn only(self, ok: bool) -> Self {
+        [Self::NONE, self][ok as usize]
+    }
+    pub(crate) fn untrued_at(mut self, l: &[Limit], p: usize, u: u64, cur: u64, now: u64) {
+        if u != cur {
+            self = Self::turned(l, p, (u, self), (self.tenant, self.tokens)).holding(self.cached());
         }
+        untrued(l, self, || now);
     }
 
     #[must_use]
@@ -191,13 +188,13 @@ impl Charged {
     }
 }
 
+const _: () = assert!(LIMIT_BITS * REFUNDABLE.len() <= 1 << (u8::BITS as usize - LIMIT_BITS));
 fn carried_stamps(limits: &[Limit], mask: u8) -> ([u64; LIMIT_BITS * REFUNDABLE.len()], usize) {
     let (mut stamps, mut len) = ([u64::MAX; LIMIT_BITS * REFUNDABLE.len()], 0);
     for (p, l) in limits.iter().take(LIMIT_BITS).enumerate() {
         for s in l.carried_since() {
             if mask & bit(p) != 0 && s != u64::MAX && !stamps[..len].contains(&s) {
-                stamps[len] = s;
-                len += 1;
+                (stamps[len], len) = (s, len + 1);
             }
         }
     }
@@ -322,8 +319,9 @@ pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> 
         return;
     }
     let part = f64::from(cached);
+    let deltas = [0.0, 0.0, part, -part, 0.0];
     let end = Ended {
-        deltas: [0.0, 0.0, part, -part, 0.0],
+        deltas,
         kinds: [0; KINDS.len()],
     };
     settle_ended(limits, charged, end, now());

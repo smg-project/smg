@@ -125,7 +125,7 @@ impl EncodeLists<'_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
     ) -> Decision {
-        let _charged = super::tickets::scope_charged();
+        let _charged = super::tickets::found::scope_charged();
         let document = engine.in_force();
         let engine = engine.under(&document);
         if engine.cuts_bands() {
@@ -686,7 +686,7 @@ impl InProcess {
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
     ) -> Result<(DecideOutcome, bool), DecisionRefused> {
-        let _charged = super::tickets::scope_charged();
+        let _charged = super::tickets::found::scope_charged();
         #[cfg(test)]
         let maker = &super::Handed(maker);
         // The clock is read once at the most, as its type above says: a
@@ -738,7 +738,7 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
-        let _charged = super::tickets::scope_charged();
+        let _charged = super::tickets::found::scope_charged();
         #[cfg(test)]
         let maker = &super::Handed(maker);
         self.over_three(maker, None, placed, |lists, request, loads, placed| {

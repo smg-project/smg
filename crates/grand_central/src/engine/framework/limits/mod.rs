@@ -56,13 +56,10 @@ pub(crate) const AMOUNTS: [LimitAmount; 6] = [
 ];
 
 const INPUT_PARTS: [LimitAmount; 2] = [LimitAmount::UncachedTokens, LimitAmount::CachedTokens];
-
-pub(super) const REFUNDABLE: [LimitAmount; 4] = [
-    LimitAmount::Tokens,
-    LimitAmount::UncachedTokens,
-    LimitAmount::CachedTokens,
-    LimitAmount::InputTokens,
-];
+pub(super) const REFUNDABLE: [LimitAmount; 4] = {
+    use LimitAmount::{CachedTokens, InputTokens, Tokens, UncachedTokens};
+    [Tokens, UncachedTokens, CachedTokens, InputTokens]
+};
 
 const PLAIN: usize = 2;
 
@@ -783,11 +780,9 @@ impl Limit {
             slot.store(if s[amount as usize] { n } else { u64::MAX }, Relaxed);
         }
     }
-
     pub(crate) fn carried_since(&self) -> [u64; REFUNDABLE.len()] {
         self.carried_since.each_ref().map(|slot| slot.load(Relaxed))
     }
-
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
     /// its amounts pay the time before the push.
     pub(crate) fn succeed(&self, standing: &Self) {

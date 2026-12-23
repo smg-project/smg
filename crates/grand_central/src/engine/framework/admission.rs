@@ -3925,9 +3925,16 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn held_under(&self, number: u64) {
+    pub(crate) fn held_under(&self, n: u64) {
         for l in &self.limited {
-            l.limits.iter().for_each(|l| l.held_under(number));
+            l.limits.iter().for_each(|l| l.held_under(n));
+        }
+    }
+    pub(crate) fn untrued_ticket(&self, adm: &str, u: u64, cur: u64, c: limits::Charged, now: u64) {
+        for (p, l) in self.limited.iter().enumerate() {
+            if *l.name == *adm {
+                return c.untrued_at(&l.limits, p, u, cur, now);
+            }
         }
     }
 

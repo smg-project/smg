@@ -19,10 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 use tracing::info;
 
-pub(super) use self::{
-    charged_here::{clear_taken_cached, pop_taken, push_taken},
-    found::{note_charged, scope_charged, take_charged},
-};
+pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
 pub(crate) type TurnWord = (u64, u32, Charged);
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
@@ -61,7 +58,7 @@ mod asked;
 mod best_fit;
 mod charged_here;
 mod first_fit;
-mod found;
+pub(super) mod found;
 mod order;
 mod room;
 mod smallest_first;
@@ -326,6 +323,7 @@ pub(crate) trait Rooms {
     fn number(&self) -> u64;
 
     fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration);
+    fn untrued(&self, _admission: &str, _under: u64, _charged: Charged, _now: u64) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -955,13 +953,6 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn charged_for(&self, adm: &str) -> Charged {
-        if *self.admission == *adm {
-            self.charged
-        } else {
-            Charged::NONE
-        }
-    }
     fn turn(&mut self, now: Instant, booked: TurnBooking) {
         self.stands = Stands::Turned(now, booked);
         self.waiter.mark(NOW);
@@ -1162,6 +1153,7 @@ struct File {
     spare_held: SpareHeld,
     charged_here: ChargedHere,
     led: u64,
+    origin: Option<Instant>,
 }
 
 impl File {
@@ -2116,6 +2108,11 @@ impl File {
         (end, until): (TicketEnd, Instant),
         rooms: &'a R,
     ) -> Option<R::Room<'a>> {
+        let (o, a, u, c) = (file.origin, &ticket.admission, ticket.under, ticket.charged);
+        if end != TicketEnd::Turn && ticket.charged_cached != 0 && c.cached() != 0 {
+            let d = o.map_or(Duration::ZERO, |o| until.saturating_duration_since(o));
+            rooms.untrued(a, u, c, u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        }
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         // A turn survives a push even if its admission does not.
         if let Some(on) = ticket.booked_room() {
@@ -2454,6 +2451,9 @@ impl Pushing<'_> {
 }
 
 impl Tickets {
+    pub(super) fn set_origin(&self, origin: Instant) {
+        self.file.lock().origin = Some(origin);
+    }
     pub(super) fn first_pass(&self) -> FirstPass {
         self.file.lock().first.clone()
     }
@@ -2747,11 +2747,12 @@ impl Tickets {
                         let (gateway, stated) = (asked.gateway, asked.ticket);
                         let (word, c) =
                             found::filed_under(gateway, stated, under, asked.minted_under);
-                        let c = c.unwrap_or_else(|| match take_charged(asked.seed) {
-                            Some((u, w)) if u == under => w,
-                            _ => Charged::NONE,
+                        let c = c.unwrap_or_else(|| {
+                            found::take_charged(asked.seed)
+                                .map_or(Charged::NONE, |(u, w)| w.only(u == under))
                         });
-                        (under, word, c.cached(), c, asked.held_tokens, false)
+                        let (cached, kept) = (c.cached(), c.holding(0));
+                        (under, word, cached, kept, asked.held_tokens, false)
                     },
                     |paid| {
                         let same = *paid.admission == *asked.admission;
@@ -2759,7 +2760,7 @@ impl Tickets {
                             paid.under,
                             paid.filed_under,
                             if same { paid.cached } else { 0 },
-                            paid.charged_for(asked.admission),
+                            paid.charged.only(same),
                             paid.held_tokens,
                             paid.starved(),
                         )
@@ -3163,9 +3164,12 @@ impl Tickets {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn trued(&self, id: u64) {
-        if let Some(ticket) = self.file.lock().tickets.get_mut(&id) {
-            ticket.under = TRUED_UP;
+    pub(crate) fn back_ended(&self, id: u64, ended: Option<u32>) {
+        if let Some(t) = self.file.lock().tickets.get_mut(&id) {
+            match ended {
+                None => (t.under, t.charged_cached, t.charged) = (TRUED_UP, 0, Charged::NONE),
+                Some(c) => (t.charged_cached, t.charged) = (c, t.charged.holding(0)),
+            }
         }
     }
 
@@ -3263,9 +3267,7 @@ impl Tickets {
         self.turned_under(id, model, pools).is_some()
     }
 
-    /// The number of the spec that charged the request. After a spec change the end only charges
-    /// use beyond the request's size and gives nothing back: a limit may have started to count
-    /// tokens since the charge.
+    /// The number of the spec that charged the request; a turn behind a push refunds only on limits whose counter carried over from it.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         self.turned_charged(id, "", model, pools).map(|(u, ..)| u)
     }
@@ -3278,7 +3280,8 @@ impl Tickets {
         let own = matches!(ticket.stands, Stands::Turned(..))
             && *ticket.model == *model
             && ticket.pools == p;
-        own.then(|| (ticket.under, ticket.charged_cached, ticket.charged_for(a)))
+        let c = ticket.charged.only(*ticket.admission == *a);
+        own.then_some((ticket.under, ticket.charged_cached, c))
     }
 
     pub(crate) fn charged_cached(&self, id: u64, cached: u32) {
@@ -3330,12 +3333,9 @@ impl Tickets {
             Stands::Waiting => *ticket.admission == *admission,
             Stands::Closed => false,
         };
-        let c = ticket.charged_for(admission);
-        let own = (ticket.gateway == gateway && plan && stands).then_some((
-            ticket.under,
-            ticket.filed_under,
-            c,
-        ));
+        let c = ticket.charged.only(*ticket.admission == *admission);
+        let ok = ticket.gateway == gateway && plan && stands;
+        let own = ok.then_some((ticket.under, ticket.filed_under, c));
         found::keep(gateway, id, own);
         own
     }
@@ -3923,6 +3923,11 @@ impl Rooms for InForce {
     fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
         if let Some(admitted) = self.spec.engine().admitted() {
             admitted.ticket_ended(admission, band, end, waited);
+        }
+    }
+    fn untrued(&self, adm: &str, under: u64, c: Charged, now: u64) {
+        if let Some(a) = self.spec.engine().admitted() {
+            a.untrued_ticket(adm, under, self.thread_keeps_under, c, now);
         }
     }
 }

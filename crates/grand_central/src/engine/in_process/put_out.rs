@@ -582,12 +582,9 @@ impl Drop for Preemptible {
 #[cold]
 #[inline(never)]
 fn ends_untrued(admitted: &Admitted, held: &HeldDecision<'_>, said: Said, listed: &Listed) -> bool {
+    let key = lease_events::key(held.decision, held.lease);
     let drop_only = |ok: bool| {
-        if !ok {
-            if let Some(k) = lease_events::key(held.decision, held.lease) {
-                let _ = admitted.given_up_under(k);
-            }
-        }
+        let _ = (!ok).then(|| key.and_then(|k| admitted.given_up_under(k)));
         !ok
     };
     let Said::Completed(outcome) = said else {
@@ -726,9 +723,8 @@ impl InProcess {
                     id,
                     max_wait_micros,
                 } => {
-                    match listed.asks(listed.carried().charged.cached()) {
-                        None => self.tickets.trued(id),
-                        Some(cached) => self.tickets.charged_cached(id, cached),
+                    if let Some(ended) = listed.asks() {
+                        self.tickets.back_ended(id, ended);
                     }
                     Some((id, max_wait_micros))
                 }

@@ -63,10 +63,10 @@ pub(super) fn filed_under(
         .get()
         .filter(|found| found.gateway == gateway && Some(found.id) == stated)
     {
-        Some(found) if (found.under, found.filed_under) != (number, minted_under) => {
+        Some(f) if (f.under, f.filed_under) != (number, minted_under) => {
             (UNCHARGED, Some(Charged::NONE))
         }
-        Some(found) => (minted_under, Some(found.charged)),
+        Some(f) => (minted_under, Some(f.charged)),
         None => (minted_under, None),
     }
 }

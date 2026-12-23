@@ -285,17 +285,16 @@ impl Listed {
         filed.map(|(id, _)| id)
     }
 
-    /// `None` where a good end of the run that was put out trued the charge up first; else the
-    /// tokens the ticket keeps as charged as cached.
-    pub(crate) fn asks(&self, carried: u32) -> Option<u32> {
+    /// `None` when `ASKED` claimed the estimate; `Some(None)` when trued up; `Some(Some(cached))` after an untrued or uncounted end.
+    pub(crate) fn asks(&self) -> Option<Option<u32>> {
         let first = self
             .charge
             .compare_exchange(UNASKED, ASKED, AcqRel, Acquire);
         match first {
-            Ok(_) | Err(ASKED) => Some(carried),
-            Err(TRUED) => None,
-            Err(UNTRUED) => Some(0),
-            Err(_) => Some(self.estimated.load(Relaxed)),
+            Ok(_) | Err(ASKED) => None,
+            Err(TRUED) => Some(None),
+            Err(UNTRUED) => Some(Some(0)),
+            Err(_) => Some(Some(self.estimated.load(Relaxed))),
         }
     }
 
@@ -305,12 +304,10 @@ impl Listed {
             .compare_exchange(UNASKED, TRUED, AcqRel, Acquire);
         first.map_or_else(|stood| stood == TRUED, |_| true)
     }
-
     pub(crate) fn untrued(&self) -> bool {
-        let first = self
-            .charge
-            .compare_exchange(UNASKED, UNTRUED, AcqRel, Acquire);
-        first.map_or_else(|stood| stood == UNTRUED, |_| true)
+        self.charge
+            .compare_exchange(UNASKED, UNTRUED, AcqRel, Acquire)
+            .map_or_else(|s| s == UNTRUED, |_| true)
     }
 
     /// The part is written ahead of the word: a filing that reads the word reads the part. `false`

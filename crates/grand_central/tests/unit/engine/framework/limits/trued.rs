@@ -465,7 +465,7 @@ fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
     assert_eq!(gen2[0].carried_since()[0], 1);
     assert_eq!(gen2[1].carried_since()[0], 2);
 
-    let word = Charged::turned(&gen2, 0, 1, first, NOBODY, 100);
+    let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
     assert_eq!(word.made(), Again::Sized);
     true_up(&gen2, word, 30, 10, || MINUTE);
     assert_eq!(gen2[0].spent(NOBODY), Some(140.0));
@@ -483,7 +483,7 @@ fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
     added_back.succeed(&dropped);
     assert_eq!(added_back.carried_since()[0], 4);
     assert_eq!(
-        Charged::turned(&[added_back], 0, 1, first, NOBODY, 100).made(),
+        Charged::turned(&[added_back], 0, (1, first), (NOBODY, 100)).made(),
         Again::Taking
     );
 }
@@ -511,7 +511,7 @@ fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state(
     gen2[0].succeed(&gen1[0]);
     let _other = charged(&gen2, NOBODY, 500, MINUTE + 1);
 
-    let word1 = Charged::turned(&gen2, 0, 1, first1, NOBODY, 100).holding(80);
+    let word1 = Charged::turned(&gen2, 0, (1, first1), (NOBODY, 100)).holding(80);
     super::super::true_up(
         &gen2,
         true,
@@ -540,7 +540,7 @@ fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state(
         spent(LimitAmount::InputTokens)
     );
 
-    let word2 = Charged::turned(&gen2, 0, 1, first2, NOBODY, 100).holding(80);
+    let word2 = Charged::turned(&gen2, 0, (1, first2), (NOBODY, 100)).holding(80);
     super::super::true_up(
         &gen2,
         true,
@@ -575,7 +575,7 @@ fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state(
     unshared[0].held_under(2);
     let _own = charged(&unshared, NOBODY, 100, MINUTE);
     unshared[0].succeed(&plain1[0]);
-    let turn = Charged::turned(&unshared, 0, 1, plain_first, NOBODY, 100);
+    let turn = Charged::turned(&unshared, 0, (1, plain_first), (NOBODY, 100));
     true_up(&unshared, turn, 20, 0, || MINUTE);
     assert_eq!(
         unshared[0].spent(NOBODY),
@@ -756,7 +756,7 @@ fn overflow_first_and_turned_words_keep_overflow_and_fallback_refund_rules_disti
         next.held_under(2);
         next.succeed(prev);
     }
-    let turned = Charged::turned(&gen2, 0, 1, first, overflow, 100);
+    let turned = Charged::turned(&gen2, 0, (1, first), (overflow, 100));
     assert_eq!(turned.made(), Again::Sized);
     true_up(&gen2, turned, 30, 10, || MINUTE);
     let Slot::Plain(Counters::Tenants(table)) = &gen2[0].state().counters else {
@@ -776,7 +776,7 @@ fn overflow_first_and_turned_words_keep_overflow_and_fallback_refund_rules_disti
     let no_tenant_2 = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     no_tenant_2[0].held_under(2);
     no_tenant_2[0].succeed(&no_tenant_1[0]);
-    let turned_nt = Charged::turned(&no_tenant_2, 0, 1, first_nt, NOBODY, 100);
+    let turned_nt = Charged::turned(&no_tenant_2, 0, (1, first_nt), (NOBODY, 100));
     true_up(&no_tenant_2, turned_nt, 30, 10, || MINUTE);
     assert_eq!(no_tenant_2[0].spent(NOBODY), Some(40.0));
 }

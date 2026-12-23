@@ -664,7 +664,7 @@ fn under_right(
 }
 
 fn unheld(facts: &RequestFacts<'_>) -> Carried {
-    let taken = tickets::take_charged(facts.seed);
+    let taken = tickets::found::take_charged(facts.seed);
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
