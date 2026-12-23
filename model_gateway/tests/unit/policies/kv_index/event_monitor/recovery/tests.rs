@@ -149,6 +149,124 @@ fn an_unfilled_gap_carrying_a_cache_clear_leaves_the_rank_healthy() {
 }
 
 #[test]
+fn admit_with_separates_restart_from_cache_clear_and_gates_recovery_on_indexed() {
+    let mut rank = RankState::default();
+    rank.mark_degraded();
+    assert_eq!(rank.admit_with(10, false, true, false), Admission::Apply);
+    assert_eq!(rank.cursor(), Cursor::Live(10));
+    assert!(rank.is_degraded());
+
+    rank.reset();
+    rank.mark_degraded();
+    assert_eq!(rank.admit_with(10, false, false, true), Admission::Apply);
+    assert_eq!(rank.cursor(), Cursor::Live(10));
+    assert!(rank.is_degraded());
+
+    rank.reset();
+    rank.mark_degraded();
+    assert_eq!(rank.admit_with(10, false, true, true), Admission::Apply);
+    assert_eq!(rank.cursor(), Cursor::Live(10));
+    assert!(!rank.is_degraded());
+
+    let far = 11 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        rank.admit_with(far, false, false, true),
+        Admission::Replay { expected: 11 }
+    );
+    assert_eq!(
+        rank.admit_with(far, false, false, true),
+        Admission::Unrecovered {
+            missed: far - 11,
+            cleared: true,
+        }
+    );
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far - 2, false, true, true),
+        Admission::Stale
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far));
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 1, true, true, false),
+        Admission::Apply
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far + 1));
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 2, false, false, true),
+        Admission::Apply
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far + 2));
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 3, false, true, true),
+        Admission::Apply
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far + 3));
+    assert!(!rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 7, false, false, true),
+        Admission::Replay { expected: far + 4 }
+    );
+    assert_eq!(
+        rank.admit_with(far + 7, false, false, true),
+        Admission::Unrecovered {
+            missed: 3,
+            cleared: false,
+        }
+    );
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 11, true, true, false),
+        Admission::Replay { expected: far + 8 }
+    );
+    assert_eq!(
+        rank.admit_with(far + 11, true, true, false),
+        Admission::Unrecovered {
+            missed: 3,
+            cleared: false,
+        }
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far + 11));
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 9, true, true, false),
+        Admission::Restart
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far + 9));
+    assert!(rank.is_degraded());
+
+    assert_eq!(
+        rank.admit_with(far + 7, true, true, true),
+        Admission::Restart
+    );
+    assert_eq!(rank.cursor(), Cursor::Live(far + 7));
+    assert!(!rank.is_degraded());
+
+    let far2 = far + 8 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        rank.admit_with(far2, false, true, true),
+        Admission::Replay { expected: far + 8 }
+    );
+    assert_eq!(
+        rank.admit_with(far2, false, true, true),
+        Admission::Unrecovered {
+            missed: far2 - (far + 8),
+            cleared: true,
+        }
+    );
+    assert!(!rank.is_degraded());
+}
+
+#[test]
 fn a_sequence_far_below_the_cursor_is_a_publisher_restart() {
     let mut rank = RankState::default();
     for seq in 1..=3_000 {

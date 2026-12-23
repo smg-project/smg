@@ -1,9 +1,11 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use smg_grpc_client::common_proto::{KvEventBatch, KvSnapshotChunk};
+use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch, KvSnapshotChunk};
 use smg_worker::{
     identity::{basic::Worker, endpoint::Endpoint},
-    kv_events::apply::{apply_cleared, apply_counted, WorkerIndexState},
+    kv_events::apply::{
+        apply_cleared, apply_counted, Admission as ApplyAdmission, GroupsShown, WorkerIndexState,
+    },
     metrics::writers::Metrics,
 };
 use tracing::{debug, info, warn};
@@ -105,9 +107,13 @@ impl WorkerStreamState {
     }
 
     fn counts_rank(&self, rank: i32) -> bool {
-        match self.rank {
+        Self::rank_counted(self.rank, self.saw_unranked, rank)
+    }
+
+    fn rank_counted(pinned: Option<i32>, saw_unranked: bool, rank: i32) -> bool {
+        match pinned {
             None => true,
-            Some(mine) => mine == rank || (rank == 0 && self.saw_unranked),
+            Some(mine) => mine == rank || (rank == 0 && saw_unranked),
         }
     }
 
@@ -131,6 +137,22 @@ pub(super) enum BatchOutcome {
     Skipped,
     /// A gap: the caller reconnects asking for a replay from `expected`.
     Gap { expected: u64, received: u64 },
+}
+
+fn batch_clears_cache(batch: &KvEventBatch) -> bool {
+    batch.events.iter().any(|event| {
+        matches!(
+            &event.data,
+            Some(kv_cache_event::Data::Cleared(cleared))
+                if GroupsShown::default().admit(
+                    None,
+                    None,
+                    false,
+                    None,
+                    cleared.ownership.as_deref(),
+                ) == ApplyAdmission::Main
+        )
+    })
 }
 
 impl KvEventMonitor {
@@ -181,6 +203,7 @@ impl KvEventMonitor {
         let rank = batch.dp_rank.unwrap_or(0);
         let seq = facts.sequence;
         let clears = facts.clears;
+        let clears_cache = clears || batch_clears_cache(batch);
         // A clear reaches the index only if the batch's rank is one this worker indexes.
         let indexed = state.indexes(batch);
         let shared_unattached = state.targets.is_some() && !indexed;
@@ -189,7 +212,7 @@ impl KvEventMonitor {
         // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
         let was_degraded = cursor.is_degraded();
-        let admission = cursor.admit(seq, clears);
+        let admission = cursor.admit_with(seq, clears, clears_cache, indexed);
         if cursor.is_degraded() != was_degraded {
             *degraded_changed = true;
         }
@@ -202,7 +225,7 @@ impl KvEventMonitor {
                 return BatchOutcome::Skipped;
             }
             Admission::Restart if indexed => {
-                let dropped = Self::clear_worker(worker_id, indexer, state, rank);
+                let dropped = Self::clear_worker(worker_id, indexer, state, rank, false);
                 let url = state.target_url(worker_url, rank);
                 warn!(
                     worker_url = %Endpoint::redacted_str(url),
@@ -243,7 +266,7 @@ impl KvEventMonitor {
             }
             Admission::Unrecovered { missed, cleared } => {
                 let dropped = (cleared && indexed)
-                    .then(|| Self::clear_worker(worker_id, indexer, state, rank));
+                    .then(|| Self::clear_worker(worker_id, indexer, state, rank, true));
                 let url = state.target_url(worker_url, rank);
                 warn!(
                     worker_url = %Endpoint::redacted_str(url),
@@ -416,6 +439,7 @@ impl KvEventMonitor {
         indexer: &KvIndex,
         state: &mut WorkerStreamState,
         rank: i32,
+        degrade_siblings: bool,
     ) -> u64 {
         if let Some(targets) = &mut state.targets {
             if let Some(t) = targets.get_mut(&rank) {
@@ -424,11 +448,16 @@ impl KvEventMonitor {
             return 0;
         }
         apply_cleared(worker_id, indexer, &mut state.index);
+        let (pinned, saw_unranked) = (state.rank, state.saw_unranked);
         let mut dropped = 0;
         for (other, cursor) in &mut state.ranks {
             if *other != rank {
                 dropped += cursor.pending_gap();
                 cursor.reset();
+                if degrade_siblings && WorkerStreamState::rank_counted(pinned, saw_unranked, *other)
+                {
+                    cursor.mark_degraded();
+                }
             }
         }
         dropped

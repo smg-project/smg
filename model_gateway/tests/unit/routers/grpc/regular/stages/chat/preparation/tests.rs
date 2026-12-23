@@ -328,39 +328,15 @@ async fn a_media_part_the_rendered_prompt_leaves_out_is_refused_on_every_road() 
     assert_eq!(answers, [(false, refused()), (true, refused())]);
 }
 
-const TOOLS_MESSAGE_TEMPLATE: &str = "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
-
 #[tokio::test]
 async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message() {
-    use std::sync::Arc;
-
     use llm_multimodal::MediaContentPart;
-    use llm_tokenizer::HuggingFaceTokenizer;
 
-    use crate::routers::grpc::regular::stages::testing::components_forwarding_media_of;
+    use crate::routers::grpc::{
+        regular::stages::testing::components_forwarding_media_of, testing::tools_message_tokenizer,
+    };
 
-    let checkpoint = tempfile::tempdir().unwrap();
-    let tokenizer_path = checkpoint.path().join("tokenizer.json");
-    std::fs::write(
-        &tokenizer_path,
-        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
-            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": null, "decoder": null,
-            "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        checkpoint.path().join("config.json"),
-        r#"{"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        checkpoint.path().join("tokenizer_config.json"),
-        json!({"chat_template": TOOLS_MESSAGE_TEMPLATE}).to_string(),
-    )
-    .unwrap();
-    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-    let (_dir, components) = components_forwarding_media_of("m", Arc::new(tokenizer)).await;
+    let (_dir, components) = components_forwarding_media_of("m", tools_message_tokenizer()).await;
 
     let mut answers = Vec::new();
     for tools in [None, Some(json!([])), Some(json!([tool("lookup")]))] {
@@ -670,7 +646,9 @@ async fn resolved_chat_preparation_rejects_repointed_alias_even_with_cached_toke
             {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
         ]}]
     }));
-    let mut ctx = RequestContext::for_resolved_chat(Arc::new(body), None, PROD.into(), components);
+    let provider = ProviderProfile::for_model(PROD);
+    let mut ctx =
+        RequestContext::for_resolved_chat(Arc::new(body), None, PROD.into(), provider, components);
     let err = ChatPreparationStage::new(&[])
         .prepare(&mut ctx)
         .await

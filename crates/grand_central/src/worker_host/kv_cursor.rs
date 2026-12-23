@@ -21,7 +21,8 @@ pub enum BatchAdmission {
     Restart,
     /// On the first gap, reconnect from `expected`. Leave this batch for replay.
     Replay { expected: u64 },
-    /// Unrecovered gap losing `missed` batches; clears if `cleared`, degrades unless `clears`.
+    /// A gap while replay is pending loses `missed` batches. Clear the rank if `cleared`, and
+    /// mark it degraded unless the batch clears the cache; then apply the batch.
     Unrecovered { missed: u64, cleared: bool },
 }
 
@@ -37,7 +38,17 @@ pub struct RankCursor {
 impl RankCursor {
     /// What to do with the batch numbered `seq` ([`BatchAdmission`]); the first batch may start
     /// anywhere.
+    #[cfg(test)]
     pub fn admit(&mut self, seq: u64, clears: bool) -> BatchAdmission {
+        self.admit_clear(seq, clears, clears)
+    }
+
+    pub(super) fn admit_clear(
+        &mut self,
+        seq: u64,
+        restart_clear: bool,
+        clears_cache: bool,
+    ) -> BatchAdmission {
         let fresh = std::mem::replace(&mut self.fresh, false);
         let Some(last) = self.applied else {
             self.applied = Some(seq);
@@ -47,14 +58,14 @@ impl RankCursor {
         if seq == last + 1 {
             self.applied = Some(seq);
             self.replay = None;
-            if clears {
+            if clears_cache {
                 self.degraded = false;
             }
             return BatchAdmission::Apply;
         }
         if seq <= last {
             // Replay starts at the next expected sequence, so a lower 0 or 1 signals counter reset.
-            let restarted = clears
+            let restarted = restart_clear
                 || (fresh && seq < last)
                 || (seq <= 1 && seq < last)
                 || seq + RESTART_WINDOW <= last;
@@ -74,7 +85,7 @@ impl RankCursor {
         let missed = seq - expected;
         let cleared = missed > GAP_CLEAR_THRESHOLD;
         self.replay = None;
-        self.degraded = !clears;
+        self.degraded = !clears_cache;
         self.applied = Some(seq);
         BatchAdmission::Unrecovered { missed, cleared }
     }

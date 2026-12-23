@@ -82,18 +82,32 @@ impl RankState {
             .map_or(0, |replay| replay.received - replay.expected)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, seq: u64, clears: bool) -> Admission {
+        self.admit_with(seq, clears, clears, true)
+    }
+
+    pub(crate) fn admit_with(
+        &mut self,
+        seq: u64,
+        restart_clear: bool,
+        clears_cache: bool,
+        indexed: bool,
+    ) -> Admission {
         let fresh = std::mem::replace(&mut self.fresh, false);
         match self.cursor {
             Cursor::Initial => {
                 self.cursor = Cursor::Live(seq);
                 self.replay = None;
+                if indexed && clears_cache {
+                    self.degraded = false;
+                }
                 Admission::Apply
             }
             Cursor::Live(last) if seq == last + 1 => {
                 self.cursor = Cursor::Live(seq);
                 self.replay = None;
-                if clears {
+                if indexed && clears_cache {
                     self.degraded = false;
                 }
                 Admission::Apply
@@ -101,14 +115,16 @@ impl RankState {
             Cursor::Live(last) if seq <= last => {
                 // Replays never reach below `cursor + 1`, so 0 or 1 under a cursor of 2 or
                 // more is a restarted counter, not a late duplicate.
-                let restarted = clears
+                let restarted = restart_clear
                     || (fresh && seq < last)
                     || (seq <= 1 && seq < last)
                     || seq + RESTART_WINDOW <= last;
                 if restarted {
                     self.cursor = Cursor::Live(seq);
                     self.replay = None;
-                    self.degraded = false;
+                    if indexed {
+                        self.degraded = false;
+                    }
                     Admission::Restart
                 } else {
                     Admission::Stale
@@ -129,7 +145,7 @@ impl RankState {
                         let missed = seq - expected;
                         let cleared = missed > GAP_CLEAR_THRESHOLD;
                         self.replay = None;
-                        self.degraded = !clears;
+                        self.degraded = !(indexed && clears_cache);
                         self.cursor = Cursor::Live(seq);
                         Admission::Unrecovered { missed, cleared }
                     }

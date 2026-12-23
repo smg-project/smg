@@ -20,7 +20,10 @@ use smg_worker::{
     common_proto::{kv_cache_event::Data, KvEventBatch},
     identity::basic::Worker,
     kv_events::{
-        apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState},
+        apply::{
+            apply_batch_measured, Admission as ApplyAdmission, BlockIndex, GroupsShown, HeldBlocks,
+            WorkerIndexState,
+        },
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
     },
@@ -31,8 +34,8 @@ use smg_worker::{
 
 use super::{
     kv_tables::{
-        ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, SequenceHash, StoredBlock,
-        WorkerGroups,
+        AdmitFacts, ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, SequenceHash,
+        StoredBlock, WorkerGroups,
     },
     Objects,
 };
@@ -664,10 +667,26 @@ impl KvAdapter {
     ) -> BatchOutcome {
         let url = &*feed.url;
         let snapshot = facts.snapshot.is_some();
-        let stores = batch
-            .events
-            .iter()
-            .any(|event| matches!(event.data, Some(Data::Stored(_))));
+        let (mut stores, mut clears_cache) = (false, facts.clears);
+        for event in &batch.events {
+            match &event.data {
+                Some(Data::Stored(_)) => stores = true,
+                Some(Data::Cleared(cleared)) => {
+                    clears_cache |= GroupsShown::default().admit(
+                        None,
+                        None,
+                        false,
+                        None,
+                        cleared.ownership.as_deref(),
+                    ) == ApplyAdmission::Main;
+                }
+                _ => {}
+            }
+        }
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache,
+        };
         let mut record = None;
         let mut stats = None;
         let mut row_blocks = 0usize;
