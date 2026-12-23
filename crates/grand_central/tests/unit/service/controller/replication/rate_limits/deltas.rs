@@ -1050,8 +1050,8 @@ fn a_promoted_standby_enforces_fallback_budgets_replicated_over_live_deltas() {
     assert!(!passes(&store, overflow_b, 0, t3));
 }
 
-#[test]
-fn fallback_full_copy_preserves_fallback_dirty_marks_and_converges_with_delta_peer() {
+#[tokio::test(start_paused = true)]
+async fn fallback_full_copy_preserves_fallback_dirty_marks_and_converges_with_delta_peer() {
     let token_policy = r#"apiVersion: smg.policy/v1
 profiles:
   turns:
@@ -1064,22 +1064,42 @@ admissions:
 bindings:
   - { match: { model: "*" }, profile: turns, admission: batch }
 "#;
-    let mut leader = Leader::leading();
-    let source = source_with(&leader, token_policy);
     let (store_a, follower_a) = delta_standby();
     let (store_b, follower_b) = delta_standby();
+    let mut leader = Leader::leading();
+    if let Some(gap) = leader.at.checked_duration_since(stream_now()) {
+        tokio::time::advance(gap).await;
+    }
+    let t0 = stream_now();
+    let _ = leader.elector.tick(t0);
+    let source = source_with(&leader, token_policy);
+    let sample_store = |store: &MemoryStore, at: Instant| {
+        store.with_snapshot(|world| {
+            let limit = world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("admitted")
+                .rate_limits()
+                .next()
+                .expect("tenant limit")
+                .2;
+            spending::sample(limit, world.front().clock().micros(at))
+        })
+    };
 
     let mut feed_a = delta_feed(&source, &leader, START);
     let mut feed_b = delta_feed(&source, &leader, START);
     feed_a.rate_limit_fallbacks = true;
     feed_b.rate_limit_fallbacks = true;
-    let base_a = batch(feed_a.look(leader.at));
-    follower_a.apply(&base_a, leader.at).expect("A baseline");
-    let base_b = batch(feed_b.look(leader.at));
-    follower_b.apply(&base_b, leader.at).expect("B baseline");
+    let base_a = batch(feed_a.look(t0));
+    follower_a.apply(&base_a, t0).expect("A baseline");
+    let base_b = batch(feed_b.look(t0));
+    follower_b.apply(&base_b, t0).expect("B baseline");
     feed_b.deltas = Some((0, Vec::new()));
 
-    let t1 = leader.at + BEAT;
+    tokio::time::advance(BEAT).await;
+    let t1 = stream_now();
     let _ = leader.elector.tick(t1);
     assert!(passes(&leader.store, 0, 50, t1));
     let delta1 = batch(feed_a.look(t1));
@@ -1120,8 +1140,11 @@ bindings:
     follower_b.apply(&fallback_b, t1).expect("B fallback copy");
 
     assert!(passes(&leader.store, 0, 40, t1));
+    let (_, recharged, _, _) = sample_store(&leader.store, t1).expect("untracked leader sample");
+    assert_eq!(recharged, vec![50.0, 0.0]);
 
-    let t2 = leader.at + 2 * BEAT;
+    tokio::time::advance(BEAT).await;
+    let t2 = stream_now();
     let _ = leader.elector.tick(t2);
     let delta2_a = batch(feed_a.look(t2));
     let c2_a = copies(&delta2_a);
@@ -1145,23 +1168,9 @@ bindings:
     assert!(c2_b[0].tenant_fingerprints.is_empty());
     follower_b.apply(&delta2_b, t2).expect("B delta 2");
 
-    let sample_store = |store: &MemoryStore| {
-        store.with_snapshot(|world| {
-            let limit = world
-                .spec()
-                .engine()
-                .admitted()
-                .expect("admitted")
-                .rate_limits()
-                .next()
-                .expect("tenant limit")
-                .2;
-            spending::sample(limit, world.front().clock().micros(t2))
-        })
-    };
-    let (keys_l, spent_l, mask_l, _) = sample_store(&leader.store).expect("sample leader");
-    let (keys_a, spent_a, mask_a, _) = sample_store(&store_a).expect("sample A");
-    let (keys_b, spent_b, mask_b, _) = sample_store(&store_b).expect("sample B");
+    let (keys_l, spent_l, mask_l, _) = sample_store(&leader.store, t2).expect("sample leader");
+    let (keys_a, spent_a, mask_a, _) = sample_store(&store_a, t2).expect("sample A");
+    let (keys_b, spent_b, mask_b, _) = sample_store(&store_b, t2).expect("sample B");
     assert_eq!((&keys_a, mask_a), (&keys_l, mask_l));
     assert_eq!((&keys_b, mask_b), (&keys_l, mask_l));
     assert_eq!(spent_l.len(), 2);
