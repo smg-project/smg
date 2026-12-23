@@ -1630,6 +1630,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
         parent: RwLock::new(Some(Arc::downgrade(&hel))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&hel) as usize),
         last_tenant: RwLock::new(Some(intern_tenant("w2"))),
+        leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
     });
     replacement
@@ -3194,6 +3195,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
         last_tenant: RwLock::new(None),
+        leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
     });
     tree.root.children.insert('a', replacement);
@@ -3245,6 +3247,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
         last_tenant: RwLock::new(None),
+        leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
     });
     *leaf.parent.write() = Some(Arc::downgrade(&split_node));
@@ -3414,6 +3417,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
         parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
         last_tenant: RwLock::new(Some(fresh_key.clone())),
+        leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
     });
     split_node.tenant_last_access_time.insert(fresh_key, 1);
@@ -5803,6 +5807,9 @@ struct ClearEvictHookOnDrop;
 
 impl Drop for ClearEvictHookOnDrop {
     fn drop(&mut self) {
+        AFTER_EVICT_LEAF_CHECK_HOOK.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         BEFORE_EVICT_PARENT_READ_HOOK.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -6230,7 +6237,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
 
 #[test]
 fn split_suffix_publication_preserves_prefix_ownership_under_eviction() {
-    let tree = Tree::new();
+    let tree = Arc::new(Tree::new());
     let t1: TenantId = Arc::from("t1");
     tree.insert_text("abcdef", "t1");
     tree.insert_text("old", "t2");
@@ -6240,6 +6247,7 @@ fn split_suffix_publication_preserves_prefix_ownership_under_eviction() {
     tree.insert_text("keep", "t3");
 
     let stripped_first = Arc::new(AtomicBool::new(false));
+    let checked_before_parent_link = Arc::new(AtomicBool::new(false));
     let allow_parent_read = Arc::new(AtomicBool::new(false));
     let stripped_second = Arc::new(AtomicBool::new(false));
     let inserter_done = Arc::new(AtomicBool::new(false));
@@ -6290,13 +6298,44 @@ fn split_suffix_publication_preserves_prefix_ownership_under_eviction() {
         );
 
         let inserter = {
+            let checked_before_parent_link = Arc::clone(&checked_before_parent_link);
             let allow_parent_read = Arc::clone(&allow_parent_read);
             let stripped_second = Arc::clone(&stripped_second);
             let inserter_done = Arc::clone(&inserter_done);
             let evictor_done = Arc::clone(&evictor_done);
+            let tree_for_hook = Arc::clone(&tree);
+            let t1_for_hook = Arc::clone(&t1);
             let tree = &tree;
             scope.spawn(move || {
                 let _done_guard = SetFlagOnDrop(inserter_done);
+                let _clear_hooks = ClearSplitHooksOnDrop;
+                BEFORE_SPLIT_PARENT_LINK_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move |new_node| {
+                        checked_before_parent_link.store(true, Ordering::Release);
+                        assert_eq!(new_node.text.read().as_str(), "abc");
+                        assert!(
+                            new_node.tenant_last_access_time.contains_key(&t1_for_hook),
+                            "split prefix must attach t1 before matched_node.parent exposes it"
+                        );
+                        let suffix_child = new_node
+                            .children
+                            .get(&'x')
+                            .map(|entry| Arc::clone(entry.value()))
+                            .expect("split suffix `xyz` must attach before matched_node.parent exposes it");
+                        assert_eq!(suffix_child.text.read().as_str(), "xyz");
+                        assert!(
+                            suffix_child
+                                .tenant_last_access_time
+                                .contains_key(&t1_for_hook),
+                            "split suffix `xyz` must attach t1 before matched_node.parent exposes it"
+                        );
+                        assert_eq!(
+                            tree_for_hook.tenant_char_size(&t1_for_hook),
+                            6 + 2 * NODE_WEIGHT,
+                            "split prefix and suffix must credit t1 before matched_node.parent exposes it"
+                        );
+                    }));
+                });
                 AFTER_SPLIT_ATTACH_HOOK.with(|cell| {
                     *cell.borrow_mut() = Some(Box::new(move || {
                         allow_parent_read.store(true, Ordering::Release);
@@ -6321,6 +6360,10 @@ fn split_suffix_publication_preserves_prefix_ownership_under_eviction() {
         evictor.join().expect("evictor panicked");
     });
 
+    assert!(
+        checked_before_parent_link.load(Ordering::Acquire),
+        "BEFORE_SPLIT_PARENT_LINK_HOOK must fire before parent-link exposure"
+    );
     assert_tenant_counts_match(&tree);
     assert_eq!(
         tree.prefix_match_tenant("abcxyz", "t1"),
@@ -6336,6 +6379,142 @@ fn split_suffix_publication_preserves_prefix_ownership_under_eviction() {
     assert_eq!(tree.tenant_char_size(&t1), 0);
     assert_eq!(reachable_chars(&tree, "t1"), 0);
     assert_tenant_counts_match(&tree);
+}
+
+#[test]
+fn prefix_extension_serializes_with_size_eviction_leaf_check() {
+    for use_match_and_insert in [false, true] {
+        let tree = Tree::new();
+        let t1: TenantId = Arc::from("t1");
+        tree.insert_text("abc", "t1");
+        if use_match_and_insert {
+            tree.insert_text("abcxyz", "t2");
+        } else {
+            tree.insert_text("abc", "t2");
+        }
+        let max_size = if use_match_and_insert {
+            6 + 2 * NODE_WEIGHT
+        } else {
+            3 + NODE_WEIGHT
+        };
+
+        let evictor_paused = Arc::new(AtomicBool::new(false));
+        let resume_evictor = Arc::new(AtomicBool::new(false));
+        let inserter_started = Arc::new(AtomicBool::new(false));
+        let inserter_done = Arc::new(AtomicBool::new(false));
+
+        let finished_during_pause = thread::scope(|scope| {
+            let _resume_guard = SetFlagOnDrop(Arc::clone(&resume_evictor));
+            let evictor = {
+                let evictor_paused = Arc::clone(&evictor_paused);
+                let resume_evictor = Arc::clone(&resume_evictor);
+                let tree = &tree;
+                scope.spawn(move || {
+                    let _clear_hook = ClearEvictHookOnDrop;
+                    AFTER_EVICT_LEAF_CHECK_HOOK.with(|cell| {
+                        *cell.borrow_mut() = Some(Box::new(move || {
+                            evictor_paused.store(true, Ordering::Release);
+                            assert!(
+                                wait_until(|| resume_evictor.load(Ordering::Acquire)),
+                                "timed out waiting to resume evictor"
+                            );
+                        }));
+                    });
+                    tree.evict_tenant_by_size(max_size);
+                })
+            };
+
+            assert!(
+                wait_until(|| evictor_paused.load(Ordering::Acquire)),
+                "evictor never paused after leaf check"
+            );
+
+            let inserter = {
+                let inserter_started = Arc::clone(&inserter_started);
+                let inserter_done = Arc::clone(&inserter_done);
+                let tree = &tree;
+                scope.spawn(move || {
+                    let _done_guard = SetFlagOnDrop(inserter_done);
+                    inserter_started.store(true, Ordering::Release);
+                    if use_match_and_insert {
+                        tree.match_and_insert("abcxyz", "t1");
+                    } else {
+                        tree.insert_text("abcxyz", "t1");
+                    }
+                })
+            };
+
+            assert!(
+                wait_until(|| inserter_started.load(Ordering::Acquire)),
+                "inserter thread never started"
+            );
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !inserter_done.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let finished = inserter_done.load(Ordering::Acquire);
+            resume_evictor.store(true, Ordering::Release);
+
+            inserter.join().expect("inserter panicked");
+            evictor.join().expect("evictor panicked");
+            finished
+        });
+
+        assert_tenant_counts_match(&tree);
+        assert_eq!(
+            tree.prefix_match_tenant("abcxyz", "t1"),
+            "abcxyz",
+            "use_match_and_insert={use_match_and_insert}: eviction must not strip t1 from `abc` while leaving t1 on `xyz`"
+        );
+        assert_eq!(
+            reachable_chars(&tree, "t1"),
+            6 + 2 * NODE_WEIGHT,
+            "use_match_and_insert={use_match_and_insert}: t1 must retain both `abc` and `xyz`"
+        );
+        assert_eq!(tree.tenant_char_size(&t1), 6 + 2 * NODE_WEIGHT);
+        assert!(
+            !finished_during_pause,
+            "use_match_and_insert={use_match_and_insert}: extension must wait while eviction holds the prefix leaf guard"
+        );
+        tree.remove_tenant_all(&t1);
+        assert_eq!(tree.tenant_char_size(&t1), 0);
+        assert_eq!(reachable_chars(&tree, "t1"), 0);
+        assert_tenant_counts_match(&tree);
+    }
+
+    let tree = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    tree.insert_text("abc", "t1");
+    tree.insert_text("abc", "t2");
+    let abc = tree
+        .root
+        .children
+        .get(&'a')
+        .map(|entry| Arc::clone(entry.value()))
+        .expect("prefix `abc` must exist");
+    thread::scope(|scope| {
+        let extend = ExtendGuard::lock(&abc);
+        let tree = &tree;
+        let evictor = scope.spawn(move || {
+            tree.evict_tenant_by_size(3 + NODE_WEIGHT);
+        });
+        assert!(
+            wait_until(|| abc.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0),
+            "evictor never blocked on prefix leaf guard"
+        );
+        assert!(
+            abc.tenant_last_access_time.contains_key(&t1),
+            "evictor must not strip `t1` while ExtendGuard is held"
+        );
+        let leaf = tree.make_leaf(&abc, "xyz", &intern_tenant("t1"), Naming::None);
+        abc.children.insert('x', leaf);
+        drop(extend);
+        evictor.join().expect("evictor panicked");
+    });
+    assert_tenant_counts_match(&tree);
+    assert_eq!(tree.prefix_match_tenant("abcxyz", "t1"), "abcxyz");
+    assert_eq!(reachable_chars(&tree, "t1"), 6 + 2 * NODE_WEIGHT);
+    assert_eq!(reachable_chars(&tree, "t2"), 0);
 }
 
 #[test]

@@ -3,7 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -158,6 +158,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_EVICT_LEAF_CHECK_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
     static BEFORE_EVICT_PARENT_READ_HOOK: std::cell::RefCell<Option<RepeatingTestHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -267,6 +269,74 @@ fn get_epoch() -> u64 {
     EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+const LEAF_EVICTING: u32 = 1 << 31;
+
+#[cold]
+#[inline(never)]
+fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 {
+    let mut spins = 0u32;
+    loop {
+        if let Ok(prev) = state.try_update(Ordering::Acquire, Ordering::Relaxed, &step) {
+            return prev;
+        }
+        if spins < 16 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Shared prefix-extension guard serialized against [`EvictGuard`].
+/// Lock order: parent `children` shard, child `leaf_state`, child `children`, `text`, tenant maps.
+struct ExtendGuard<'a>(&'a Node);
+
+impl<'a> ExtendGuard<'a> {
+    #[inline]
+    fn lock(node: &'a Node) -> Self {
+        if node
+            .leaf_state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            lock_leaf_state(&node.leaf_state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
+        }
+        Self(node)
+    }
+}
+
+impl Drop for ExtendGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.leaf_state.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Exclusive leaf-eviction guard; never lock a parent's `children` shard while held.
+struct EvictGuard<'a>(&'a Node);
+
+impl<'a> EvictGuard<'a> {
+    fn lock(node: &'a Node) -> Self {
+        let prev = lock_leaf_state(&node.leaf_state, |s| {
+            (s & LEAF_EVICTING == 0).then_some(s | LEAF_EVICTING)
+        });
+        let guard = Self(node);
+        if prev != 0 {
+            lock_leaf_state(&node.leaf_state, |s| (s == LEAF_EVICTING).then_some(s));
+        }
+        guard
+    }
+}
+
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .leaf_state
+            .fetch_and(!LEAF_EVICTING, Ordering::Release);
+    }
+}
+
 struct Node {
     /// Children nodes indexed by first character.
     /// Using custom hasher optimized for char keys.
@@ -277,6 +347,7 @@ struct Node {
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
     parent_ptr: AtomicUsize,
     last_tenant: RwLock<Option<TenantKey>>,
+    leaf_state: AtomicU32,
     /// Hash of the root-to-node path set by a hashed insert ending here; `0` when none did.
     path_hash: AtomicU64,
 }
@@ -537,6 +608,7 @@ impl Tree {
                 parent: RwLock::new(None),
                 parent_ptr: AtomicUsize::new(0),
                 last_tenant: RwLock::new(None),
+                leaf_state: AtomicU32::new(0),
                 path_hash: AtomicU64::new(0),
             }),
             tenant_char_count: DashMap::with_hasher_and_shard_amount(
@@ -654,7 +726,12 @@ impl Tree {
     }
 
     fn record_if_live(&self, node: &NodeRef, naming: Naming) {
-        if matches!(naming, Naming::None) || Arc::ptr_eq(node, &self.root) {
+        let unchanged = match naming {
+            Naming::None => true,
+            Naming::Newest(path_hash) => node.path_hash.load(Ordering::Relaxed) == path_hash,
+            Naming::UnlessNamed(_) => node.path_hash.load(Ordering::Relaxed) != 0,
+        };
+        if unchanged || Arc::ptr_eq(node, &self.root) {
             return;
         }
         loop {
@@ -705,6 +782,7 @@ impl Tree {
             parent: RwLock::new(Some(Arc::downgrade(parent))),
             parent_ptr: AtomicUsize::new(Arc::as_ptr(parent) as usize),
             last_tenant: RwLock::new(Some(TenantKey::clone(tenant_id))),
+            leaf_state: AtomicU32::new(0),
             path_hash: AtomicU64::new(0),
         });
         self.add_tenant_chars(tenant_id, char_count + NODE_WEIGHT);
@@ -803,11 +881,17 @@ impl Tree {
                 .as_ref()
                 .and_then(|(parent, key)| parent.children.get(key));
             if above.is_some()
-                && (!edge
+                && !edge
                     .as_ref()
                     .is_some_and(|edge| Arc::ptr_eq(edge.value(), &prev))
-                    || !prev.tenant_last_access_time.contains_key(&tenant_id))
             {
+                drop(edge);
+                (above, prev, remaining) = (None, Arc::clone(&self.root), text);
+                continue;
+            }
+            let _extend = above.is_some().then(|| ExtendGuard::lock(&prev));
+            if above.is_some() && !prev.tenant_last_access_time.contains_key(&tenant_id) {
+                drop(_extend);
                 drop(edge);
                 (above, prev, remaining) = (None, Arc::clone(&self.root), text);
                 continue;
@@ -854,6 +938,7 @@ impl Tree {
                             parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
                             tenant_last_access_time: tenant_map,
                             last_tenant: RwLock::new(last_tenant),
+                            leaf_state: AtomicU32::new(0),
                             path_hash: AtomicU64::new(0),
                         });
                         // The prefix node counts one node weight more per cloned tenant, before any
@@ -925,6 +1010,7 @@ impl Tree {
                 }
             };
 
+            drop(_extend);
             drop(edge);
             match step {
                 InsertStep::Done => return, // New leaf created with timestamp, we're done
@@ -1167,6 +1253,11 @@ impl Tree {
                 continue;
             }
             let parent = if i == 0 { &self.root } else { &path[i - 1] };
+            let _extend = (i > 0).then(|| ExtendGuard::lock(parent));
+            if i > 0 && !parent.tenant_last_access_time.contains_key(&tenant_id) {
+                lost_edge = true;
+                break;
+            }
             let edge = parent.children.get(&keys[i]);
             if !edge
                 .as_ref()
@@ -1388,18 +1479,27 @@ impl Tree {
                 continue;
             }
 
-            let is_still_leaf = node.tenant_last_access_time.contains_key(tenant.as_ref())
-                && !node.children.iter().any(|child| {
-                    child
-                        .value()
-                        .tenant_last_access_time
-                        .contains_key(tenant.as_ref())
-                });
-            if !is_still_leaf {
-                continue;
-            }
+            let node_len = {
+                let _evict = EvictGuard::lock(&node);
+                let is_still_leaf = node.tenant_last_access_time.contains_key(tenant.as_ref())
+                    && !node.children.iter().any(|child| {
+                        child
+                            .value()
+                            .tenant_last_access_time
+                            .contains_key(tenant.as_ref())
+                    });
+                if !is_still_leaf {
+                    continue;
+                }
+                #[cfg(test)]
+                if let Some(hook) =
+                    AFTER_EVICT_LEAF_CHECK_HOOK.with(|cell| cell.borrow_mut().take())
+                {
+                    hook();
+                }
 
-            let node_len = self.remove_tenant_from_node(&node, &tenant);
+                self.remove_tenant_from_node(&node, &tenant)
+            };
             self.sub_tenant_chars(&tenant, node_len);
 
             #[cfg(test)]
@@ -2346,6 +2446,7 @@ impl Tree {
                 parent: RwLock::new(Some(Arc::downgrade(target))),
                 parent_ptr: AtomicUsize::new(Arc::as_ptr(target) as usize),
                 last_tenant: RwLock::new(None),
+                leaf_state: AtomicU32::new(0),
                 path_hash: AtomicU64::new(0),
             });
 
@@ -2688,6 +2789,7 @@ impl Tree {
                                 parent: RwLock::new(Some(Arc::downgrade(&local))),
                                 parent_ptr: AtomicUsize::new(Arc::as_ptr(&local) as usize),
                                 last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
+                                leaf_state: AtomicU32::new(0),
                                 path_hash: AtomicU64::new(0),
                             });
                             for t in &split_node.tenant_last_access_time {
@@ -2810,6 +2912,7 @@ impl Tree {
                 parent: RwLock::new(parent_ref.map(Arc::downgrade)),
                 parent_ptr: AtomicUsize::new(parent_ref.map_or(0, |p| Arc::as_ptr(p) as usize)),
                 last_tenant: RwLock::new(node.last_tenant.clone()),
+                leaf_state: AtomicU32::new(0),
                 path_hash: AtomicU64::new(0),
             })
         };
