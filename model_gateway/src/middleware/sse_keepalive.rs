@@ -82,8 +82,7 @@ tokio::task_local! {
 pub(crate) fn pending_for(response: &Response) -> Option<(Duration, Bytes)> {
     ACTIVE_KEEP_ALIVE
         .try_with(|&(keep_alive, messages)| keep_alive.eligible(response, messages))
-        .ok()
-        .flatten()
+        .ok()?
 }
 
 fn is_event_stream(response: &Response) -> bool {

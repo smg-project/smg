@@ -3616,10 +3616,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
                 let outcome = state.lock().outcome.take();
                 let wait = match (outcome, wait) {
                     (None, Some(wait)) => Some(wait),
-                    other => {
-                        drop(other);
-                        None
-                    }
+                    _ => None,
                 };
                 Poll::Ready((response, wait))
             }

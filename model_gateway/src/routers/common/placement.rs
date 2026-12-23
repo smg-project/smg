@@ -1885,9 +1885,8 @@ impl WatchedRoute {
 fn emit_deferred_outcome() {
     if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
         if let Some(slot) = route.relay.take() {
-            if let RelayOutcome::Pending(Some(outcome)) =
-                std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed)
-            {
+            let prev = std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed);
+            if let RelayOutcome::Pending(Some(outcome)) = prev {
                 route.deferred = Some(outcome);
             }
         }
@@ -1909,19 +1908,27 @@ fn record_preempted_error(answer: &Response) {
     }
 }
 
-pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let slot = WATCHED_ROUTE
+pub(crate) struct RelaySlot(Arc<parking_lot::Mutex<RelayOutcome>>);
+
+pub(crate) fn relay_slot() -> Option<RelaySlot> {
+    WATCHED_ROUTE
         .try_with(|route| {
             let mut r = route.take()?;
             let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending(None)));
             let slot = Arc::clone(r.relay.get_or_insert_with(init));
             route.set(Some(r));
-            Some(slot)
+            Some(RelaySlot(slot))
         })
-        .ok()
-        .flatten();
-    match slot {
-        Some(slot) => futures_util::future::Either::Right(RELAY_OUTCOME.scope(slot, future)),
+        .ok()?
+}
+
+pub(crate) fn in_relay_slot<F: Future>(slot: RelaySlot, f: F) -> impl Future<Output = F::Output> {
+    RELAY_OUTCOME.scope(slot.0, f)
+}
+
+pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    match relay_slot() {
+        Some(slot) => futures_util::future::Either::Right(in_relay_slot(slot, future)),
         None => futures_util::future::Either::Left(future),
     }
 }
@@ -2020,13 +2027,11 @@ impl HttpBody for PrependedBody {
     fn size_hint(&self) -> SizeHint {
         let mut hint = self.inner.size_hint();
         if let Some(Ok(frame)) = &self.first {
-            if let Some(data) = frame.data_ref() {
-                let len = data.len() as u64;
-                if let Some(upper) = hint.upper() {
-                    hint.set_upper(upper.saturating_add(len));
-                }
-                hint.set_lower(hint.lower().saturating_add(len));
+            let len = frame.data_ref().map_or(0, |d| d.len() as u64);
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(len));
             }
+            hint.set_lower(hint.lower().saturating_add(len));
         }
         hint
     }
@@ -2037,15 +2042,19 @@ fn prepend_frame(response: Response, first: Result<Frame<Bytes>, axum::Error>) -
     response.map(|inner| Body::new(PrependedBody { first, inner }))
 }
 
-struct PendingKeepAlive(TokioInstant, Bytes, Option<Pin<Box<Sleep>>>);
+struct PendingKeepAlive {
+    deadline: TokioInstant,
+    frame: Bytes,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
 
 impl PendingKeepAlive {
     fn poll_expired(&mut self, cx: &mut std::task::Context<'_>) -> Option<Bytes> {
         let sleep = self
-            .2
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.0)));
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.deadline)));
         let ready = sleep.as_mut().poll(cx).is_ready();
-        ready.then(|| self.1.clone())
+        ready.then(|| self.frame.clone())
     }
 }
 
@@ -2056,8 +2065,12 @@ struct PendingFirstFrame {
 
 impl PendingFirstFrame {
     fn new(response: Response, wait: Preemptible) -> Self {
-        let keep_alive = sse_keepalive::pending_for(&response)
-            .map(|(interval, frame)| PendingKeepAlive(TokioInstant::now() + interval, frame, None));
+        let keep_alive =
+            sse_keepalive::pending_for(&response).map(|(interval, frame)| PendingKeepAlive {
+                deadline: TokioInstant::now() + interval,
+                frame,
+                sleep: None,
+            });
         Self {
             pending: Some((response, wait)),
             keep_alive,
@@ -2090,11 +2103,9 @@ impl PendingFirstFrame {
     fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
         use std::task::Poll;
 
+        let pending = self.pending.take();
         #[expect(clippy::expect_used, reason = "polled only until Ready")]
-        let (mut response, wait) = self
-            .pending
-            .take()
-            .expect("PendingFirstFrame polled after completion");
+        let (mut response, wait) = pending.expect("PendingFirstFrame polled after completion");
         let mut keep_alive = self.keep_alive.take();
         if let Some(refusal) = poll_preemptible(&wait, cx) {
             return Poll::Ready(Self::preempted(response, wait, refusal));

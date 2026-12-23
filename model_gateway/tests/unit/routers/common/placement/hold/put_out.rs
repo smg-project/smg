@@ -2104,7 +2104,7 @@ fn a_scoped_relay_duration_is_held_until_commit_and_suppressed_on_preemption() {
 #[test]
 fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_shed() {
     use metrics_exporter_prometheus::PrometheusBuilder;
-    use tokio::sync::Notify;
+    use tokio::sync::{oneshot, Notify};
 
     use crate::{
         observability::metrics::{metrics_labels, Metrics},
@@ -2124,12 +2124,11 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
         runtime.block_on(async {
             let (registry, policies) = with_the_right();
             let probe = Arc::new(Notify::new());
-            let done = Arc::new(Notify::new());
+            let (done_tx, done_rx) = oneshot::channel::<()>();
             let work = {
                 let registry = Arc::clone(&registry);
                 let policies = policies.clone();
                 let probe = Arc::clone(&probe);
-                let done = Arc::clone(&done);
                 async move {
                     Metrics::record_router_request(
                         metrics_labels::ROUTER_GRPC,
@@ -2155,7 +2154,7 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
                             "engine_error",
                             "engine_error",
                         );
-                        done.notify_one();
+                        let _ = done_tx.send(());
                         ReadingEnd::Failed
                     };
                     let response =
@@ -2185,7 +2184,10 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
             placed_at_its_turn(turning, &registry, &policies).await;
 
             probe.notify_one();
-            done.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), done_rx)
+                .await
+                .expect("detached reading ends in time")
+                .expect("detached reading reports its end");
         });
     });
     let page = handle.render();
@@ -2214,12 +2216,11 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
         runtime.block_on(async {
             let (registry, policies) = with_the_right();
             let probe = Arc::new(Notify::new());
-            let done = Arc::new(Notify::new());
+            let (done_tx, done_rx) = oneshot::channel::<()>();
             let work = {
                 let registry = Arc::clone(&registry);
                 let policies = policies.clone();
                 let probe = Arc::clone(&probe);
-                let done = Arc::clone(&done);
                 async move {
                     Metrics::record_router_request(
                         metrics_labels::ROUTER_GRPC,
@@ -2247,7 +2248,7 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
                             "engine_error",
                             "engine_error",
                         );
-                        done.notify_one();
+                        let _ = done_tx.send(());
                         ReadingEnd::Failed
                     };
                     let response =
@@ -2272,7 +2273,10 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
             drop(ok);
 
             probe.notify_one();
-            done.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), done_rx)
+                .await
+                .expect("detached reading ends in time")
+                .expect("detached reading reports its end");
         });
     });
     let page = mid_handle.render();

@@ -1634,6 +1634,84 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
         .build()
         .expect("current_thread runtime");
 
+    let document: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 2000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("preemption spec");
+
+    type ChunkTx = mpsc::Sender<Result<Bytes, std::io::Error>>;
+    let make_work = |registry: Arc<WorkerRegistry>,
+                     policies: PolicyRegistry,
+                     relay_worker: Arc<dyn Worker>,
+                     upstream: Rc<RefCell<Option<ChunkTx>>>| async move {
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            "m",
+            metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
+            "true",
+        );
+        let hold = placement::RequestHold::default();
+        let inputs = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let placed = placement::select_single(
+            &registry,
+            &policies,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            inputs,
+            || placement::Stated::nothing().of_caller(0, 0),
+        )
+        .expect("load limit has room");
+        let guard = placed.guard_keeping_end(None);
+        let end = placement::RequestEnd::of(&guard);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        *upstream.borrow_mut() = Some(tx);
+        let res = reqwest::Response::from(
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+                .expect("response"),
+        );
+        let outcome = RouteOutcome {
+            model_label: Cow::Borrowed("m"),
+            endpoint: metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
+        };
+        relay_transcription_stream(
+            res,
+            StatusCode::OK,
+            &relay_worker,
+            end,
+            guard,
+            outcome,
+            Charges::default(),
+            Instant::now(),
+        )
+    };
+
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     ::metrics::with_local_recorder(&recorder, || {
@@ -1643,94 +1721,23 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
             registry
                 .register(Arc::clone(&worker))
                 .expect("register worker");
-            let document: PolicySpec = serde_json::from_value(json!({
-                "apiVersion": "smg.policy/v1",
-                "generation": 1,
-                "tenants": { "*": { "max_priority": 100 } },
-                "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
-                "admissions": {
-                    "gate": {
-                        "load_limits": {
-                            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
-                        },
-                        "scheduler": {
-                            "mode": "enforce",
-                            "retry_after_s": { "min": 1, "max": 1 },
-                            "queues": [
-                                { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
-                                { "size": 4, "timeout_ms": 2000, "can_preempt": true }
-                            ]
-                        }
-                    }
-                },
-                "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
-            }))
-            .expect("preemption spec");
+            let relay_worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:10", "m"));
             let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
             policies.set_engine(engine_under(&registry, &document));
 
-            type ChunkTx = mpsc::Sender<Result<Bytes, std::io::Error>>;
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));
-            let work = {
-                let registry = Arc::clone(&registry);
-                let policies = policies.clone();
-                let upstream = Rc::clone(&upstream);
-                async move {
-                    Metrics::record_router_request(
-                        metrics_labels::ROUTER_HTTP,
-                        metrics_labels::BACKEND_REGULAR,
-                        metrics_labels::CONNECTION_HTTP,
-                        "m",
-                        metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
-                        "true",
-                    );
-                    let hold = placement::RequestHold::default();
-                    let inputs = PlacementInputs {
-                        hold: Some(&hold),
-                        ..PlacementInputs::default()
-                    };
-                    let placed = placement::select_single(
-                        &registry,
-                        &policies,
-                        "m",
-                        RoutingPool::HttpRegular,
-                        None,
-                        inputs,
-                        || placement::Stated::nothing().of_caller(0, 0),
-                    )
-                    .expect("load limit has room");
-                    let guard = placed.guard_keeping_end(None);
-                    let end = placement::RequestEnd::of(&guard);
-                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-                    *upstream.borrow_mut() = Some(tx);
-                    let res = reqwest::Response::from(
-                        http::Response::builder()
-                            .status(StatusCode::OK)
-                            .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
-                            .expect("response"),
-                    );
-                    let outcome = RouteOutcome {
-                        model_label: Cow::Borrowed("m"),
-                        endpoint: metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
-                    };
-                    relay_transcription_stream(
-                        res,
-                        StatusCode::OK,
-                        placed.worker(),
-                        end,
-                        guard,
-                        outcome,
-                        Charges::default(),
-                        Instant::now(),
-                    )
-                }
-            };
+            let work = make_work(
+                Arc::clone(&registry),
+                policies.clone(),
+                Arc::clone(&relay_worker),
+                Rc::clone(&upstream),
+            );
             let mut victim = pin!(placement::watched(&policies, work));
             let flag = Arc::new(Flag::default());
             let waker = std::task::Waker::from(Arc::clone(&flag));
             let mut cx = Context::from_waker(&waker);
             assert!(victim.as_mut().poll(&mut cx).is_pending());
-            let count_with_relay = Arc::strong_count(&worker);
+            assert_eq!(Arc::strong_count(&relay_worker), 2);
 
             // Preempt with a higher-priority placement while PendingFirstFrame waits.
             let high_hold = placement::RequestHold::default();
@@ -1760,9 +1767,10 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .await
                 .expect("send short chunk");
             drop(tx);
-            until("transcription relay finishes and drops its worker clone", || {
-                Arc::strong_count(&worker) < count_with_relay
-            })
+            until(
+                "transcription relay finishes and drops its worker clone",
+                || Arc::strong_count(&relay_worker) == 1,
+            )
             .await;
 
             let Poll::Ready(refusal) = victim.as_mut().poll(&mut cx) else {
@@ -1781,5 +1789,73 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
     assert!(
         !page.contains("smg_router_request_duration_seconds"),
         "preempted transcription stream must suppress deferred relay duration:\n{page}"
+    );
+
+    // Positive control: without preemption, the same transcription relay holds its duration
+    // until the first frame commits and then records exactly one duration row.
+    let committed_recorder = PrometheusBuilder::new().build_recorder();
+    let committed_handle = committed_recorder.handle();
+    ::metrics::with_local_recorder(&committed_recorder, || {
+        runtime.block_on(async {
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:9", "m"));
+            registry
+                .register(Arc::clone(&worker))
+                .expect("register worker");
+            let relay_worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:10", "m"));
+            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            policies.set_engine(engine_under(&registry, &document));
+
+            let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));
+            let work = make_work(
+                Arc::clone(&registry),
+                policies.clone(),
+                Arc::clone(&relay_worker),
+                Rc::clone(&upstream),
+            );
+            let mut delivered = pin!(placement::watched(&policies, work));
+            let flag = Arc::new(Flag::default());
+            let waker = std::task::Waker::from(Arc::clone(&flag));
+            let mut cx = Context::from_waker(&waker);
+            assert!(delivered.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(Arc::strong_count(&relay_worker), 2);
+
+            let tx = upstream.borrow_mut().take().expect("relay started");
+            tx.send(Ok(Bytes::from_static(b"data: hi\n\n")))
+                .await
+                .expect("send short chunk");
+            drop(tx);
+            until(
+                "committed transcription relay finishes and drops its worker clone",
+                || Arc::strong_count(&relay_worker) == 1,
+            )
+            .await;
+
+            assert!(
+                !committed_handle
+                    .render()
+                    .contains("smg_router_request_duration_seconds"),
+                "relay duration must stay held until first frame commits"
+            );
+
+            let ok = delivered.await;
+            assert_eq!(ok.status(), StatusCode::OK);
+            let body = BodyExt::collect(ok.into_body())
+                .await
+                .expect("body")
+                .to_bytes();
+            assert_eq!(&body[..], b"data: hi\n\n");
+        });
+    });
+    let committed_page = committed_handle.render();
+    let durations: Vec<&str> = committed_page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_duration_seconds_count{"))
+        .collect();
+    assert_eq!(durations.len(), 1, "{durations:?}\n{committed_page}");
+    assert!(durations[0].ends_with(" 1"), "{durations:?}");
+    assert!(
+        !committed_page.contains("smg_router_request_errors_total"),
+        "committed transcription stream must record no router error:\n{committed_page}"
     );
 }
