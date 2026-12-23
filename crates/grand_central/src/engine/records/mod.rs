@@ -358,10 +358,21 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[cfg(test)]
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        self.write_for::<REST>(worker, row, false)
+    }
+
+    #[inline(never)]
+    fn write_for<const REST: bool>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+        reads_window: bool,
+    ) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, row, reads_window)
     }
 
     #[inline(never)]
@@ -370,16 +381,22 @@ impl<'a> Live<'a> {
         state: &WorkerRuntime,
         worker: &Arc<dyn Worker>,
         row: &mut Candidate,
+        reads_window: bool,
     ) -> bool {
         self.object_as::<false>(Some(state), worker.as_ref(), row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, row, reads_window)
     }
 
     #[inline(always)]
-    fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+    fn report_and_age(
+        &self,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+        reads_window: bool,
+    ) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, row, reads_window));
         self.stamp(row);
         reported
     }
@@ -606,16 +623,18 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
+    reads_window: bool,
 ) -> bool {
+    if reads_window {
+        return report_into_slow(worker, loads, clock, row);
+    }
     let Some(scored) = loads.scored_row_for(worker.as_ref()) else {
-        apply_window(None, worker.as_ref(), loads, row);
         return false;
     };
     let Some(sampled_at_micros) = clock.micros_from_anchor(scored.oldest_packed) else {
         return report_into_slow(worker, loads, clock, row);
     };
     apply_scored_row(scored, sampled_at_micros, row);
-    apply_window(Some(scored), worker.as_ref(), loads, row);
     true
 }
 
@@ -1402,9 +1421,9 @@ impl PoolRecords {
                 let mut all = true;
                 for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
                     all &= match s.and_then(|s| s.get(at)) {
-                        Some(st) => live.write_counted(st.as_ref(), w, r),
-                        None if live.rest => live.write::<true>(w, r),
-                        None => live.write::<false>(w, r),
+                        Some(st) => live.write_counted(st.as_ref(), w, r, self.has_capacity_limits),
+                        None if live.rest => live.write_for::<true>(w, r, self.has_capacity_limits),
+                        None => live.write_for::<false>(w, r, self.has_capacity_limits),
                     };
                 }
                 return (rows.as_mut_slice(), all);
@@ -1511,8 +1530,17 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(state, worker, &mut row),
-                                None => live.write::<REST>(worker, &mut row),
+                                Some(state) => live.write_counted(
+                                    state,
+                                    worker,
+                                    &mut row,
+                                    self.has_capacity_limits,
+                                ),
+                                None => live.write_for::<REST>(
+                                    worker,
+                                    &mut row,
+                                    self.has_capacity_limits,
+                                ),
                             };
                             row
                         }));
