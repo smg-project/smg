@@ -456,7 +456,8 @@ mod tests {
             }
         }
 
-        // Finite inputs whose running vector sum overflows to ±inf must fall back to exact true.
+        // Extreme values (`f32::MAX`, `f32::MIN`, and `f32::MAX / 2.0` at len >= 64) overflow
+        // the vector sum and fall back to exact true.
         for len in [16_usize, 64, 65, 4_096, 4_097, 8_192, 8_195] {
             check_all_roads(&vec![f32::MAX; len], true, &format!("max_len={len}"));
             check_all_roads(&vec![f32::MIN; len], true, &format!("min_len={len}"));
@@ -465,6 +466,30 @@ mod tests {
             // Non-finite in the tail (including after exact_mode flips in block 0) must still fail.
             half_max[len - 1] = f32::NAN;
             check_all_roads(&half_max, false, &format!("half_max_tail_nan={len}"));
+        }
+
+        let mut clean_then_nan = vec![0.25_f32; 4_097];
+        clean_then_nan[4_096] = f32::NAN;
+        check_all_roads(&clean_then_nan, false, "clean_block_then_scalar_nan");
+
+        // A clean block 0 keeps later blocks on the sum path; late non-finite samples must fail.
+        for len in [8_192_usize, 8_195] {
+            let mut buf = vec![0.25_f32; len];
+            check_all_roads(&buf, true, &format!("sum_path_len={len}"));
+            for pos in [4_096, 4_159, 8_191, len - 1] {
+                buf[pos] = f32::NAN;
+                check_all_roads(&buf, false, &format!("sum_path_len={len}_pos={pos}"));
+                buf[pos] = 0.25;
+            }
+        }
+        // Overflow first reached in block 1 must exact-scan block 1, then switch to exact_mode.
+        let mut late = vec![0.25_f32; 4_096];
+        late.resize(8_195, f32::MAX);
+        check_all_roads(&late, true, "late_overflow");
+        for pos in [8_191_usize, 8_194] {
+            late[pos] = f32::NAN;
+            check_all_roads(&late, false, &format!("late_overflow_nan_pos={pos}"));
+            late[pos] = f32::MAX;
         }
 
         for lane in 0..8_usize {
