@@ -1,17 +1,14 @@
 use std::{cell::Cell, rc::Rc};
 
 use super::*;
-use crate::{
-    engine::{in_process::document::tests::behind_the_store, AdmissionResult},
-    service::client::apply_pushes,
-};
+use crate::{engine::in_process::document::tests::behind_the_store, service::client::apply_pushes};
 
 fn reading() -> serde_json::Value {
     json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] })
 }
 
-fn limited(mode: &str, load_limits: serde_json::Value) -> PolicySpec {
-    let mut document = admitting(mode);
+fn limited(load_limits: serde_json::Value) -> PolicySpec {
+    let mut document = admitting();
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(load_limits).expect("load limits");
     document
@@ -58,7 +55,7 @@ async fn unasked<'a>(host: &Host, request: &PlaceRequest<'a>) -> Result<Placemen
 async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let document = charging(limited("enforce", reading()));
+    let document = charging(limited(reading()));
     let host = Host::of(holds(document), 2, &peer);
     let request = host.request();
     let placed = unasked(&host, &request).await;
@@ -73,7 +70,7 @@ async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_reads_a_rep
 async fn a_ticket_no_later_ask_mends_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let document = charging(limited("enforce", reading()));
+    let document = charging(limited(reading()));
     let host = Host::of(holds(document), 2, &peer);
     let request = host.request();
     let queue = held(&host, &mut peer, &request, queued(TICKET)).await;
@@ -94,7 +91,7 @@ async fn a_ticket_no_later_ask_mends_is_placed_under_a_load_limit_that_reads_a_r
 async fn a_first_ask_of_bindings_in_part_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let document = in_part(charging(limited("enforce", reading())));
+    let document = in_part(charging(limited(reading())));
     let host = Host::of(holds(document), 2, &peer);
     let request = host.request();
     let placed = unanswered(&host, &mut peer, &request).await;
@@ -108,7 +105,7 @@ async fn a_first_ask_of_bindings_in_part_is_placed_under_a_load_limit_that_reads
 async fn placed_under_a_signal(by_signal: serde_json::Value) {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let mut document = charging(limited("enforce", by_signal));
+    let mut document = charging(limited(by_signal));
     let signal = json!({ "unit": "tokens", "max_age_ms": 60_000 });
     let signal = serde_json::from_value(signal).expect("a well-formed signal");
     document.signals.insert("held".to_owned(), signal);
@@ -136,19 +133,6 @@ async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_whose_capacity_i
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_first_ask_with_no_answer_counts_no_would_hold_by_a_load_limit_that_reads_a_report() {
-    let mut peer = Peer::speaking(8, 3);
-    peer.read_hello().await;
-    let host = Host::of(holds(limited("count-only", reading())), 2, &peer);
-    let request = host.request();
-    let placed = unanswered(&host, &mut peer, &request).await;
-    let placement = placed.expect("the host's own engine places it");
-    assert!(host.decided_itself(&placement));
-    assert_eq!(answers(&host), 0, "no `would-hold`");
-    drop(placement);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
@@ -156,7 +140,7 @@ async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
         { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
         { "limit": 3, "metrics": [{ "name": "load.queued" }] }
     ] });
-    let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
+    let host = Host::of(holds(in_part(limited(sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
     let second = unasked(&host, &request).await.expect("the last room");
@@ -179,7 +163,7 @@ async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind()
     let of_each = json!({
         "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }, { "limit": 64, "metrics": [{ "name": "load.queued" }] }],
     });
-    let document = charging(limited("enforce", of_each));
+    let document = charging(limited(of_each));
     let host = Host::of(holds(document), 2, &peer);
     let request = host.request();
     let placed = unasked(&host, &request).await;
@@ -196,7 +180,7 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
     let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
-    let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
+    let host = Host::of(holds(in_part(limited(sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
     let second = host.engine.place(&request).expect("the last room");
@@ -211,7 +195,7 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
 
     // Apply this limit after the turn. Under a controller it could never grant the turn itself.
     let by_report = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut next = in_part(limited("enforce", by_report));
+    let mut next = in_part(limited(by_report));
     next.generation = 2;
     let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
@@ -252,16 +236,6 @@ fn load_limit_rows(host: &Host) -> Vec<String> {
     page.lines().filter(told).map(str::to_owned).collect()
 }
 
-fn would_hold(host: &Host) -> u64 {
-    let mut counted = 0;
-    host.engine.admission_counts(|count| {
-        if count.result == AdmissionResult::WouldHold {
-            counted += count.count;
-        }
-    });
-    counted
-}
-
 fn placed_and_said<'a>(
     host: &Host,
     request: &PlaceRequest<'a>,
@@ -278,7 +252,7 @@ fn placed_and_said<'a>(
 async fn a_load_limit_that_reads_a_report_is_shown_and_said_nowhere_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
+    let host = Host::of(holds(limited(reading())), 2, &peer);
     let request = host.request();
     let wait = Duration::ZERO;
     let ask = host
@@ -302,7 +276,7 @@ async fn a_load_limit_that_reads_a_report_is_shown_and_said_nowhere_under_a_cont
 async fn the_engines_own_call_is_held_by_no_load_limit_that_reads_a_report_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
+    let host = Host::of(holds(limited(reading())), 2, &peer);
     let request = host.request();
     let first = unasked(&host, &request).await;
     let first = first.expect("the host's own engine places it");
@@ -315,27 +289,10 @@ async fn the_engines_own_call_is_held_by_no_load_limit_that_reads_a_report_under
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_engines_own_call_counts_no_would_hold_by_such_a_load_limit_under_a_controller() {
-    let mut peer = Peer::speaking(8, 3);
-    peer.read_hello().await;
-    let host = Host::of(holds(limited("count-only", reading())), 2, &peer);
-    let request = host.request();
-    let first = unasked(&host, &request).await;
-    let first = first.expect("the host's own engine places it");
-    let (own, said) = placed_and_said(&host, &request);
-    let own = own.expect("`count-only` holds nobody");
-    assert_eq!(would_hold(&host), 0, "no `would-hold` is counted");
-    assert_eq!(answers(&host), 0, "no answer is counted");
-    assert!(!said.contains("counts no worker"), "no warning: {said}");
-    assert_eq!(load_limit_rows(&host), NO_ROW, "no row of a load limit");
-    drop((first, own));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_there() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
+    let host = Host::of(holds(limited(reading())), 2, &peer);
     let catalog = StageRegistry::builtin().holding_requests();
     let put = |_: PolicySpec, spec: AppliedSpec| host.engine.apply(spec);
     let mut reads = pin!(apply_pushes(&host.link, host.engine, &catalog, &[], put));
@@ -357,13 +314,13 @@ async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_ther
 async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
+    let host = Host::of(holds(limited(reading())), 2, &peer);
     let request = host.request();
     let first = unasked(&host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
     let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut next = limited("enforce", by_report);
+    let mut next = limited(by_report);
     next.generation = 2;
     let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
@@ -382,20 +339,23 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
 async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
+    let host = Host::of(holds(limited(reading())), 2, &peer);
     let request = host.request();
     let (own, said) = placed_and_said(&host, &request);
-    let own = own.map(drop);
-    let Err(Unplaced::Held(ticket)) = own else {
-        panic!("the load limit counts no worker: {own:?}");
-    };
-    assert_eq!(said.matches("counts no worker").count(), 1, "{said}");
+    let own = own.expect("missing reports do not block a ready worker");
+    assert_eq!(answers(&host), 1, "the admission judged the request");
+    assert_eq!(
+        said.matches("counts no worker: it measures no capacity")
+            .count(),
+        1,
+        "{said}"
+    );
     let rows = load_limit_rows(&host);
     let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 0")];
     assert_eq!(rows, shown, "the load limit as it stands");
-    host.engine.give_up(ticket, ReleaseReason::ClientGone);
+    drop(own);
 }
 
 #[tokio::test(start_paused = true)]
@@ -403,7 +363,7 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
-    let host = Host::of(holds(limited("enforce", sends)), 2, &peer);
+    let host = Host::of(holds(limited(sends)), 2, &peer);
     let request = host.request();
     let first = unasked(&host, &request).await;
     let first = first.expect("room");
@@ -429,14 +389,14 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
 async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
+    let host = Host::of(holds(limited(reading())), 2, &peer);
     let host: &'static Host = Box::leak(Box::new(host));
     let request = host.request();
     let first = unasked(host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
     let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut next = limited("enforce", by_report);
+    let mut next = limited(by_report);
     next.generation = 2;
     let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);

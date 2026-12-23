@@ -172,6 +172,7 @@ pub(crate) struct Carried {
     pub(crate) waited: Duration,
     pub(crate) held_tokens: u32,
     /// `None` with no ticket: the document that lent the load limits that list it charged it.
+    /// `Some(UNCHARGED)` marks a request no document charged, so its put-back gives nothing back.
     pub(crate) under: Option<u64>,
 }
 
@@ -703,6 +704,14 @@ impl List {
         }
     }
 
+    pub(super) fn is_quiescent(&self) -> bool {
+        self.owed.load(SeqCst) == 0
+            && self
+                .shards
+                .iter()
+                .all(|shard| shard.live.iter().all(|live| live.load(SeqCst) == 0))
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> (usize, usize) {
         let mut held = (0, 0);
@@ -764,8 +773,10 @@ impl LoadLimits {
         off: (i64, i64, i64),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
-        let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
+        #[cfg(test)]
+        super::tests::look::run_the_reopen_step();
+        let word = load.over.load(SeqCst) & self.queue_rules;
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
         }

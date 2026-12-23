@@ -52,7 +52,7 @@ use futures::Stream;
 #[cfg(feature = "test-util")]
 pub use kv_events::{
     FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig, ReplayFrameStream,
-    SubFrameStream, TransportFut, ZmqFrameTransport,
+    SubFrameStream, ZmqFrameTransport,
 };
 pub use server::init_tracing;
 pub(crate) use server::{lock, record_error, ServerThread, SharedError, Shutdown, STOP_MARGIN};

@@ -17,9 +17,9 @@ use std::{
 use bytes::Bytes;
 use engine_servicer::{
     kv_events::RankSource, FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig,
-    ReplayFrameStream, SubFrameStream, TransportFut, ZmqFrameTransport,
+    ReplayFrameStream, SubFrameStream, ZmqFrameTransport,
 };
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 use serde_json::json;
 use smg_grpc_client::{
     common_proto as common,
@@ -626,7 +626,7 @@ fn with_live_channel_capacity_rejects_zero() {
 async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_clock() {
     struct ChannelSub(mpsc::UnboundedReceiver<Result<FrameMessage, String>>);
     impl SubFrameStream for ChannelSub {
-        fn recv(&mut self) -> TransportFut<'_, Result<FrameMessage, String>> {
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>> {
             Box::pin(async move {
                 match self.0.recv().await {
                     Some(item) => item,
@@ -638,7 +638,7 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
 
     struct VecReplay(VecDeque<Result<FrameMessage, String>>);
     impl ReplayFrameStream for VecReplay {
-        fn recv(&mut self) -> TransportFut<'_, Result<FrameMessage, String>> {
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>> {
             let next = self.0.pop_front();
             Box::pin(async move {
                 match next {
@@ -659,7 +659,7 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
             &self,
             _endpoint: &str,
             _topic: &str,
-        ) -> TransportFut<'_, Result<Box<dyn SubFrameStream>, Status>> {
+        ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>> {
             let rx = self.sub_rx.lock().expect("lock").take();
             Box::pin(async move {
                 rx.map(|rx| Box::new(ChannelSub(rx)) as Box<dyn SubFrameStream>)
@@ -671,7 +671,7 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
             &self,
             _endpoint: &str,
             from: u64,
-        ) -> TransportFut<'_, Result<Box<dyn ReplayFrameStream>, String>> {
+        ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
             let frames = match from {
                 0 => vec![Ok(self.end_marker.clone())],
                 1 => vec![Ok(self.gap_frame.clone()), Ok(self.end_marker.clone())],
@@ -753,14 +753,22 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
     live_tx.send(Ok(live_msg(2))).expect("seq 2");
 
     let mut seqs = Vec::with_capacity(3);
+    let mut stored_hashes = Vec::with_capacity(3);
     for _ in 0..3 {
         let batch = timed("read inproc batch", stream.message())
             .await
             .expect("ok")
             .expect("batch");
         seqs.push(batch.sequence_number);
+        assert_eq!(batch.events.len(), 1, "expected 1 event in {batch:?}");
+        let Some(common::kv_cache_event::Data::Stored(stored)) = &batch.events[0].data else {
+            panic!("expected Stored event, got {:?}", batch.events[0].data);
+        };
+        let hashes: Vec<i64> = stored.blocks.iter().map(|b| b.block_hash).collect();
+        stored_hashes.push(hashes);
     }
     assert_eq!(seqs, vec![0, 1, 2]);
+    assert_eq!(stored_hashes, vec![vec![1], vec![2], vec![3]]);
     assert_eq!(relay.counts().gap_batches_recovered, 1);
     assert_eq!(start.elapsed(), Duration::ZERO);
 

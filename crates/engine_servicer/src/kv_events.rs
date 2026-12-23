@@ -624,47 +624,49 @@ pub use load_source::{LoadSample, LoadSource};
 
 #[cfg(any(test, feature = "test-util"))]
 mod frame_transport {
-    use std::{future::Future, pin::Pin};
-
     use bytes::Bytes;
+    use futures::future::BoxFuture;
     use tonic::Status;
 
     /// Raw multipart ZMQ message frames for live PUB/SUB or DEALER replay hops.
     pub type FrameMessage = Vec<Bytes>;
 
-    /// Boxed future returned by [`ZmqFrameTransport`] and its frame streams.
-    pub type TransportFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
     /// Live PUB/SUB frame stream backed by an in-process [`ZmqFrameTransport`].
     pub trait SubFrameStream: Send {
-        fn recv(&mut self) -> TransportFut<'_, Result<FrameMessage, String>>;
+        /// Receive `[topic, sequence (8 bytes, big-endian), payload]`; must be cancel-safe
+        /// (dropped when replay priming wins `select!`) and pend, never err, once exhausted
+        /// (the relay treats `Err` as transient and retries every 100 ms).
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
     }
 
     /// Per-page DEALER replay frame stream backed by an in-process [`ZmqFrameTransport`].
     pub trait ReplayFrameStream: Send {
-        fn recv(&mut self) -> TransportFut<'_, Result<FrameMessage, String>>;
+        /// Receive 3 frames (SGLang) or 4 (vLLM), whose last two frames are 8-byte big-endian
+        /// sequence and payload; sequence `[0xff; 8]` ends the page.
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
     }
 
     /// In-process seam replacing `KvEventRelay`'s ZMQ SUB and DEALER replay sockets.
     pub trait ZmqFrameTransport: Send + Sync + 'static {
+        /// Subscribe applying the `topic` prefix filter (`split_frames` never reads frame 0);
+        /// `Err` is permanent.
         fn subscribe(
             &self,
             endpoint: &str,
             topic: &str,
-        ) -> TransportFut<'_, Result<Box<dyn SubFrameStream>, Status>>;
+        ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>>;
 
+        /// Open one replay page asked from `from`; pending past the page timeout fails the page.
         fn open_replay(
             &self,
             endpoint: &str,
             from: u64,
-        ) -> TransportFut<'_, Result<Box<dyn ReplayFrameStream>, String>>;
+        ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>>;
     }
 }
 
 #[cfg(any(test, feature = "test-util"))]
-pub use frame_transport::{
-    FrameMessage, ReplayFrameStream, SubFrameStream, TransportFut, ZmqFrameTransport,
-};
+pub use frame_transport::{FrameMessage, ReplayFrameStream, SubFrameStream, ZmqFrameTransport};
 
 #[cfg(any(test, feature = "test-util"))]
 tokio::task_local! {
@@ -1622,6 +1624,7 @@ impl KvEventRelay {
     }
 
     /// Create a relay backed by an in-process [`ZmqFrameTransport`] instead of ZMQ sockets.
+    /// `None` keeps the default live channel capacity; `Some(0)` panics.
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_transport(
         config: RelayConfig,
@@ -3542,7 +3545,16 @@ impl LiveSub {
     async fn connect(endpoint: &str, topic: &str) -> Result<Self, Status> {
         #[cfg(any(test, feature = "test-util"))]
         if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
-            return transport.subscribe(endpoint, topic).await.map(Self::Custom);
+            return transport
+                .subscribe(endpoint, topic)
+                .await
+                .map(Self::Custom)
+                .map_err(|status| {
+                    Status::failed_precondition(format!(
+                        "SubscribeKvEvents: could not subscribe to {endpoint}: {}",
+                        status.message()
+                    ))
+                });
         }
         connect(endpoint, topic).await.map(Self::Zmq)
     }

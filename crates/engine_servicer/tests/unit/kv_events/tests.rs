@@ -4,7 +4,7 @@ use std::{
 };
 
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 use smg_grpc_client::common_proto::{kv_cache_event, KvCacheLocality, KvCacheTier};
 use tokio::{sync::mpsc, time::timeout};
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
@@ -7791,7 +7791,7 @@ struct MpscSubStream {
 }
 
 impl SubFrameStream for MpscSubStream {
-    fn recv(&mut self) -> TransportFut<'_, FrameResult> {
+    fn recv(&mut self) -> BoxFuture<'_, FrameResult> {
         Box::pin(async move {
             match self.rx.recv().await {
                 Some(item) => item,
@@ -7806,7 +7806,7 @@ struct MpscReplayStream {
 }
 
 impl ReplayFrameStream for MpscReplayStream {
-    fn recv(&mut self) -> TransportFut<'_, FrameResult> {
+    fn recv(&mut self) -> BoxFuture<'_, FrameResult> {
         Box::pin(async move {
             match self.rx.recv().await {
                 Some(item) => item,
@@ -7882,7 +7882,7 @@ impl ZmqFrameTransport for MpscZmqTransport {
         &self,
         endpoint: &str,
         topic: &str,
-    ) -> TransportFut<'_, Result<Box<dyn SubFrameStream>, Status>> {
+    ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>> {
         let result = {
             let mut state = self.state.lock().expect("lock");
             state
@@ -7907,7 +7907,7 @@ impl ZmqFrameTransport for MpscZmqTransport {
         &self,
         endpoint: &str,
         from: u64,
-    ) -> TransportFut<'_, Result<Box<dyn ReplayFrameStream>, String>> {
+    ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
         let plan = {
             let mut state = self.state.lock().expect("lock");
             state.replay_calls.push((endpoint.to_string(), from));
@@ -8087,6 +8087,7 @@ async fn in_process_transport_relays_live_multi_rank_frames_and_heartbeats_under
         tokio::task::yield_now().await;
     }
     assert_eq!(relay.counts().relayed, 0);
+    assert_eq!(relay.counts().undecodable_batches, 0);
 
     tx0.send(Ok(live_frame(b"kv", 0, &payload))).expect("r0");
     tx1.send(Ok(live_frame(b"kv.r1", 0, &payload))).expect("r1");
@@ -8294,6 +8295,7 @@ async fn in_process_transport_handles_subscribe_error_recv_retry_and_replay_fail
         })
         .expect("initial subscribe");
     let status = read_error(&mut bad_stream).await;
+    assert!(status.message().contains("inproc://bad-sub"), "{status}");
     assert!(status.message().contains("inproc sub boom"), "{status}");
     assert!(bad_relay.subscribed());
     let late_err = bad_relay
@@ -8306,6 +8308,10 @@ async fn in_process_transport_handles_subscribe_error_recv_retry_and_replay_fail
         })
         .err()
         .expect("late subscribe fails");
+    assert!(
+        late_err.message().contains("inproc://bad-sub"),
+        "{late_err}"
+    );
     assert!(late_err.message().contains("inproc sub boom"), "{late_err}");
 
     let p0 = golden::bytes(golden::BATCH1);
