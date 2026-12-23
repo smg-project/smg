@@ -299,10 +299,11 @@ in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
 `num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
 when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and canned ranks emit no `prefill_stats`. `--zmq-step-ms <ms>` has the ranks send an
-engine's steps: one message per period carrying the next token of every
-running request (a request that produced faster than the period waits its
-turn, one output per step), instead of one message per token;
+outputs omit it, and a canned rank sends none outside a scripted answer.
+`--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
+period carrying the next token of every running request (a request that
+produced faster than the period waits its turn, one output per step), instead
+of one message per token;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
 (cumulative; a reset does not clear them). A rank waits for the frontend to

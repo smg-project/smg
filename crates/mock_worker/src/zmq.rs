@@ -1845,13 +1845,32 @@ mod tests {
                 };
                 let mut stream = client.generate(req).await.expect("generate").into_inner();
                 let mut seen = Vec::new();
+                let mut chunk_tokens = 0usize;
+                let mut completes = Vec::new();
                 while let Some(item) = stream.message().await.expect("frame") {
-                    seen.push(match item.response.expect("response") {
-                        GenResp::Chunk(c) => (c.prompt_tokens, c.cached_tokens),
-                        GenResp::Complete(c) => (c.prompt_tokens, c.cached_tokens),
-                    });
+                    match item.response.expect("response") {
+                        GenResp::Chunk(c) => {
+                            assert!(completes.is_empty(), "{tag}-{n}: chunk after complete");
+                            chunk_tokens += c.token_ids.len();
+                            seen.push((c.prompt_tokens, c.cached_tokens));
+                        }
+                        GenResp::Complete(c) => {
+                            completes.push((
+                                c.finish_reason,
+                                c.output_ids.len(),
+                                c.completion_tokens,
+                            ));
+                            seen.push((c.prompt_tokens, c.cached_tokens));
+                        }
+                    }
                 }
-                assert!(!seen.is_empty() && seen.iter().all(|&p| p == seen[0]));
+                assert_eq!(chunk_tokens, 3, "{tag}-{n}: streamed token count");
+                assert_eq!(
+                    completes,
+                    vec![("length".to_string(), 3, 3)],
+                    "{tag}-{n}: terminal completion"
+                );
+                assert!(seen.iter().all(|&p| p == seen[0]), "{tag}-{n}: {seen:?}");
                 counts.push(seen[0]);
             }
             counts
