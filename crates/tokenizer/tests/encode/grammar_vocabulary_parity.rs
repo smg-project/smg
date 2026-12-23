@@ -338,8 +338,8 @@ fn assert_parity(checkpoints: &[Checkpoint], files: &[(&str, usize)]) {
         let dir = match cached(repo, revision, files) {
             Ok(dir) => dir,
             Err(error) => {
-                println!("grammar vocabulary parity skipped (transport error): {error}");
-                return;
+                println!("grammar vocabulary parity stopped at {repo} (transport error): {error}");
+                break;
             }
         };
         let tokenizer = create_tokenizer(dir.to_str().expect("a UTF-8 path"))

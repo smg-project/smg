@@ -163,7 +163,7 @@ pub fn cached_download_if_answered(
     }
     println!("Downloading {url}...");
     let answer = match fetch(client, url) {
-        Err(error) if !answered(&error) => return Err(error),
+        Err(error) if is_transport_error(&error) && !answered(&error) => return Err(error),
         answer => answer.unwrap_or_else(|error| panic!("GET {url}: {error}")),
     };
     assert!(
