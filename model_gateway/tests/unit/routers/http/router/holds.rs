@@ -784,6 +784,21 @@ async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_
                 .worker_registry
                 .register_or_replace(Arc::new(dp_worker));
             assert!(router.worker_registry.remove_by_url(plain_url).is_some());
+            // Removing `plain_url` marks it NotReady immediately, so dropping `ahead` cannot wake
+            // the ticket from it; staff `[dp_worker]` into admission to open a booked turn.
+            let staffed = placement::OwnPlacer(router.policy_registry.engine()).select_single(
+                &router.worker_registry,
+                &router.policy_registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs::default(),
+                placement::Stated::nothing,
+            );
+            assert!(
+                staffed.is_err(),
+                "staffing the replacement list wakes the waiting ticket before a new arrival"
+            );
         },
     )
     .await;
@@ -2334,6 +2349,82 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
         .await;
     assert_eq!(answer_other.status(), StatusCode::OK);
     assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_igw() {
+    use std::num::NonZeroU16;
+
+    let http_url = "http://127.0.0.1:9";
+    let (registry, _ctx, http_router, gateway, grpc_hits) = igw_grpc_switch_setup(http_url).await;
+    holding_rpm_on(&http_router, 1).await;
+
+    let mut req_http = streamed_chat();
+    req_http
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:http-preempt")));
+    HandedBack::carry(
+        &mut req_http,
+        "m",
+        HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+    );
+    let caller_http = req_http
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let (answer_http, rows_http) = with_rows(
+        "smg_router_request_errors_total{",
+        http_router.route_chat(None, &caller_http, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
+    assert_eq!(answer_http.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer_http),
+        placement::PREEMPTED_CODE
+    );
+    assert_eq!(rows_http.len(), 1, "{rows_http:?}");
+    assert!(
+        rows_http[0].contains(r#"error_type="unavailable""#)
+            && rows_http[0].contains(r#"reason="overload_shed""#)
+            && rows_http[0].ends_with(" 1"),
+        "{rows_http:?}"
+    );
+
+    assert!(registry.remove_by_url(http_url).is_some());
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50058", "m")));
+    let mut req_igw = streamed_chat();
+    req_igw
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:igw-preempt")));
+    HandedBack::carry(
+        &mut req_igw,
+        "m",
+        HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+    );
+    let caller_igw = req_igw
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let (answer_igw, rows_igw) = with_rows(
+        "smg_router_request_errors_total{",
+        gateway.route_chat(None, &caller_igw, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
+    assert_eq!(answer_igw.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer_igw),
+        placement::PREEMPTED_CODE
+    );
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(rows_igw.len(), 1, "{rows_igw:?}");
+    assert!(
+        rows_igw[0].contains(r#"error_type="unavailable""#)
+            && rows_igw[0].contains(r#"reason="overload_shed""#)
+            && rows_igw[0].ends_with(" 1"),
+        "{rows_igw:?}"
+    );
 }
 
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
