@@ -382,6 +382,7 @@ pub struct LoadRow {
     pub kv_usage_permille: u16,
     /// The share of the KV cache the running requests hold, in permille.
     pub active_kv_permille: u16,
+    /// No rank measured KV usage, so both KV ratios read zero (host-only).
     pub(crate) kv_unmeasured: bool,
     /// Tokens per second the worker drains; `0` when unknown, and a known
     /// rate under one reads as `1`.

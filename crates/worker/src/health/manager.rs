@@ -2576,7 +2576,8 @@ impl WorkerManager {
                 .unwrap_or(0)
                 .max(report.loads.len());
             let start = loads.len();
-            loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
+            let measured = report.current_ranks().filter(|rank| !rank.is_placeholder);
+            loads.extend(measured.map(|rank| SchedulerLoadSnapshot {
                 worker: Some(worker.redacted_url().to_string()),
                 worker_type: Some(worker_type.clone()),
                 ..rank.clone()

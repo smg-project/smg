@@ -792,3 +792,37 @@ bindings:
     stage.score_with(&kv_req, &kv_rows, &[0, 1, 2], &mut out, |_| None);
     assert_eq!(out, [0.0, 0.0, 1.0], "score_with honors its load reader");
 }
+
+#[test]
+fn warmup_slice_skips_load_reads_when_kv_and_backend_queue_are_off() {
+    let params = WarmupSliceParams {
+        share: Some(1.0),
+        divert_every: Some(1),
+        blocks: Some(8),
+        ..WarmupSliceParams::default()
+    };
+    let stage = WarmupSlice::new(&params, Gates::of(None, None, Some(16)));
+    let miss_pool = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    let (miss_rows, miss_col) = (rows(&miss_pool), column(&miss_pool));
+    let miss_req = RequestFacts {
+        affinity: &miss_col,
+        ..facts(16)
+    };
+    let mut out = [0.0; 3];
+    stage.score_with(&miss_req, &miss_rows, &[0, 1, 2], &mut out, |_| {
+        panic!("warmup-slice should not read loads when KV gate and backend_queue are off")
+    });
+    assert_eq!(out, [0.0, 0.0, 1.0]);
+
+    let hit_pool = [sized(0, 4, 12, 64), sized(1, 4, 0, 64), sized(2, 0, 0, 0)];
+    let (hit_rows, hit_col) = (rows(&hit_pool), column(&hit_pool));
+    let hit_req = RequestFacts {
+        affinity: &hit_col,
+        now_micros: 1_000,
+        ..facts(16)
+    };
+    stage.score_with(&hit_req, &hit_rows, &[0, 1, 2], &mut out, |_| {
+        panic!("warmup-slice divert should not read loads when KV gate and backend_queue are off")
+    });
+    assert_eq!(out, [0.0, 0.0, 1.0]);
+}

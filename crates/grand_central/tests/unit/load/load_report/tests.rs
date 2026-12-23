@@ -924,3 +924,204 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
     assert_eq!(full_scores, [0.0, 0.5]);
 }
+
+#[test]
+fn mixed_rank_placeholder_matches_controller_overload_threshold() {
+    use smg_worker::health::overload::OverloadThresholds;
+
+    let now = Instant::now();
+    let mut placeholder_rank = rank(0, 0, 0.0, 0.0, None);
+    placeholder_rank.dp_rank = 1;
+    placeholder_rank.is_placeholder = true;
+    let mixed = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            active_token_usage: Some(0.90),
+            ..rank(1, 0, 0.90, 100.0, None)
+        },
+        placeholder_rank.clone(),
+    ]);
+    let row = load_row(&mixed, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.kv_usage_permille, 900);
+    assert_eq!(row.active_kv_permille, 900);
+    assert!(!row.kv_unmeasured);
+
+    let limit_80 = OverloadThresholds {
+        waiting_requests: None,
+        token_usage: Some(0.80),
+    };
+    let limit_95 = OverloadThresholds {
+        waiting_requests: None,
+        token_usage: Some(0.95),
+    };
+    assert!(
+        limit_80.is_overloaded(&mixed),
+        "controller overload threshold must agree with 900 permille load_row"
+    );
+    assert!(!limit_95.is_overloaded(&mixed));
+    assert!((mixed.effective_token_usage() - 0.90).abs() < 1e-9);
+    assert!((mixed.effective_kv_pressure() - 0.90).abs() < 1e-9);
+
+    let all_placeholder = report(vec![placeholder_rank]);
+    let empty_row = load_row(
+        &all_placeholder,
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(empty_row.active_kv_permille, 0);
+    assert!(empty_row.kv_unmeasured);
+    assert!(!limit_80.is_overloaded(&all_placeholder));
+    assert_eq!(all_placeholder.effective_kv_pressure(), 0.0);
+}
+
+#[test]
+fn fleet_loads_hop_preserves_kv_pressure_scores_for_placeholder_reports() {
+    use smg_worker::{
+        health::manager::WorkerManager,
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    use crate::{
+        document::spec::{KvPressureParams, PrefixAffinityParams},
+        engine::{
+            view::{AffinityFacts, Candidate, RequestFacts, WorkerId},
+            Scorer,
+        },
+        policies::cache_aware::{Gates, PrefixAffinity},
+    };
+
+    let now = Instant::now();
+    let hop = |src: &WorkerLoadResponse| -> WorkerLoadResponse {
+        let registry = WorkerRegistry::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://inner-worker.invalid:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(worker).unwrap();
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(
+            "grpc://inner-worker.invalid:50051".to_string(),
+            src.clone(),
+        )]);
+        let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "test");
+        let json = serde_json::to_string(&body).expect("serialize fleet loads");
+        serde_json::from_str(&json).expect("deserialize fleet loads")
+    };
+
+    let mut placeholder_rank = rank(0, 0, 0.0, 0.0, None);
+    placeholder_rank.dp_rank = 1;
+    placeholder_rank.is_placeholder = true;
+    let mixed = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            active_token_usage: Some(0.60),
+            ..rank(1, 0, 0.60, 100.0, None)
+        },
+        placeholder_rank.clone(),
+    ]);
+    let mixed_direct = load_row(&mixed, Role::Single, now, now, SignalSource::Events);
+    let mixed_hopped = load_row(&hop(&mixed), Role::Single, now, now, SignalSource::Poll);
+    assert_eq!(mixed_direct.active_kv_permille, 600);
+    assert_eq!(mixed_hopped.active_kv_permille, 600);
+
+    let hashes = [0u64; 16];
+    let column = [
+        AffinityFacts {
+            overlap_blocks: 8,
+            ..AffinityFacts::default()
+        },
+        AffinityFacts::default(),
+    ];
+    let facts = RequestFacts {
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        affinity: &column,
+        ..RequestFacts::default()
+    };
+    let score_two = |kv: &KvPressureParams, a: LoadRow, b: LoadRow| {
+        let params = PrefixAffinityParams::default();
+        let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), Some(kv), Some(16)));
+        let rows = [
+            Candidate {
+                id: WorkerId(0),
+                load: Some(a),
+                ..Candidate::default()
+            },
+            Candidate {
+                id: WorkerId(1),
+                load: Some(b),
+                ..Candidate::default()
+            },
+        ];
+        let mut out = [0.0; 2];
+        stage.score(&facts, &rows, &[0, 1], &mut out);
+        out
+    };
+
+    let cool = load_row(
+        &report(vec![rank(1, 0, 0.20, 100.0, None)]),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    let ceiling = KvPressureParams {
+        ceiling: Some(0.50),
+        ..KvPressureParams::default()
+    };
+    assert_eq!(score_two(&ceiling, mixed_direct, cool), [0.0, 0.5]);
+    assert_eq!(score_two(&ceiling, mixed_hopped, cool), [0.0, 0.5]);
+
+    // All-placeholder vs measured 0.0 must also stay consistent across a /loads hop.
+    let holder_040 = load_row(
+        &report(vec![rank(1, 0, 0.40, 100.0, None)]),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    let only_placeholder = report(vec![SchedulerLoadSnapshot {
+        dp_rank: 0,
+        ..placeholder_rank
+    }]);
+    let measured_zero = report(vec![rank(0, 0, 0.0, 0.0, None)]);
+    let spread = KvPressureParams {
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let ph_direct = load_row(
+        &only_placeholder,
+        Role::Single,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    let ph_hopped = load_row(
+        &hop(&only_placeholder),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert!(ph_direct.kv_unmeasured);
+    assert!(ph_hopped.kv_unmeasured);
+    assert_eq!(score_two(&spread, holder_040, ph_direct), [1.0, 0.5]);
+    assert_eq!(score_two(&spread, holder_040, ph_hopped), [1.0, 0.5]);
+
+    let zero_hopped = load_row(
+        &hop(&measured_zero),
+        Role::Single,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert!(!zero_hopped.kv_unmeasured);
+    assert_eq!(score_two(&spread, holder_040, zero_hopped), [0.0, 0.5]);
+}

@@ -232,4 +232,31 @@ mod tests {
         };
         assert!(!thresholds.is_overloaded(&load));
     }
+
+    #[test]
+    fn token_usage_ignores_placeholder_ranks() {
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.8),
+        };
+        let mixed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    token_usage: 0.9,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    is_placeholder: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(thresholds.is_overloaded(&mixed));
+        assert!((mixed.effective_kv_pressure() - 0.9).abs() < 1e-9);
+        assert!((mixed.effective_token_usage() - 0.9).abs() < 1e-9);
+    }
 }

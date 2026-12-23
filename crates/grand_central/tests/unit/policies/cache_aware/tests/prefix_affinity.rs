@@ -1169,3 +1169,158 @@ fn kv_or_concurrency_blocked_peers_do_not_set_backlog_spill_floor() {
         [1.0, 0.0, 0.5]
     );
 }
+
+#[test]
+fn priced_holder_surviving_concurrency_gate_sets_backlog_spill_floor() {
+    let req = facts(16);
+    let spill = SpillParams {
+        prefix_margin_tokens: Some(8),
+        ..SpillParams::default()
+    };
+    let stage = affinity(Some(spill.clone())).with_backend_queue(true);
+    let two_holders = [loaded(0, 2, 8, 2, 0, 2_048), loaded(1, 20, 8, 20, 0, 0)];
+    assert_eq!(scores(&stage, &req, &two_holders), [0.0, 1.0]);
+
+    // Converse: a cold peer at 20 still exceeds the unpriced limit (18) and cannot set the floor.
+    let cold_peer_over = [
+        loaded(0, 2, 8, 2, 0, 2_048),
+        loaded(1, 20, 0, 20, 0, 0),
+        loaded(2, 2, 0, 2, 0, 2_048),
+    ];
+    assert_eq!(scores(&stage, &req, &cold_peer_over), [1.0, 0.0, 0.5]);
+
+    // Converse: a holder past even its priced limit (27) cannot set the floor either.
+    let priced_holder_over = [loaded(0, 2, 8, 2, 0, 2_048), loaded(1, 40, 8, 40, 0, 0)];
+    assert_eq!(scores(&stage, &req, &priced_holder_over), [1.0, 0.0]);
+
+    // Proportional runner-up surviving its own runner-up priced limit also sets the floor.
+    let prop_params = PrefixAffinityParams {
+        proportional: Some(true),
+        spill: Some(spill.clone()),
+        ..PrefixAffinityParams::default()
+    };
+    let prop_stage =
+        PrefixAffinity::new(&prop_params, Gates::of(Some(&prop_params), None, Some(16)))
+            .with_backend_queue(true);
+    let prop_pool = [loaded(0, 2, 16, 2, 0, 2_048), loaded(1, 20, 8, 20, 0, 0)];
+    let prop_scores = scores(&prop_stage, &req, &prop_pool);
+    assert_eq!(prop_scores[0], 0.0);
+    assert!(prop_scores[1] > 0.5 && prop_scores[1] < 1.0);
+
+    // Tree and decayed passes apply the same per-holder prefix margin to floor eligibility.
+    let tree_rows = rows(&two_holders);
+    let tree_holders = [holder(0, 0), holder(1, 0)];
+    assert_eq!(
+        scores_named(&stage, &req, &tree_rows, in_tree(&tree_holders, 128, 256)),
+        [0.0, 1.0]
+    );
+
+    let decay_params = PrefixAffinityParams {
+        decay: Some(1.0),
+        proportional: Some(true),
+        spill: Some(spill),
+        ..PrefixAffinityParams::default()
+    };
+    let decayed_stage = PrefixAffinity::tempered(
+        &decay_params,
+        Gates::of(Some(&decay_params), None, Some(16)),
+    )
+    .with_backend_queue(true);
+    assert_eq!(scores(&decayed_stage, &req, &two_holders), [0.0, 1.0]);
+}
+
+#[test]
+fn sampled_cache_miss_respects_joined_warming_workers_complete_report() {
+    let stage = affinity(None).with_backend_queue(true);
+    let req = facts(16);
+    let pool = [
+        candidate(0, 1, 0),
+        candidate(1, 1, 0),
+        loaded(2, 0, 0, 20, 0, 0),
+    ];
+    let pool_rows = rows(&pool);
+    let drawn_miss = AffinityRows {
+        mean_in_flight: Some(1.0),
+        drawn_count: 2,
+        ..named(&[], &[2], true)
+    };
+    assert_eq!(
+        scores_named(&stage, &req, &pool_rows, drawn_miss),
+        [0.5, 0.5, 0.0]
+    );
+
+    // Matches when a drawn peer reports its unchanged count of 1.
+    let reported_drawn = [
+        loaded(0, 1, 0, 1, 0, 0),
+        candidate(1, 1, 0),
+        loaded(2, 0, 0, 20, 0, 0),
+    ];
+    assert_eq!(
+        scores_named(&stage, &req, &rows(&reported_drawn), drawn_miss),
+        [0.5, 0.5, 0.0]
+    );
+
+    // Same for a joined holder when drawn peers are unreported.
+    let holders = [holder(2, 8)];
+    let drawn_holder = AffinityRows {
+        mean_in_flight: Some(1.0),
+        drawn_count: 2,
+        ..named(&holders, &[], false)
+    };
+    assert_eq!(
+        scores_named(&stage, &req, &pool_rows, drawn_holder),
+        [0.5, 0.5, 0.0]
+    );
+
+    // Same for drawn tree miss and drawn decayed miss.
+    let tree_miss = AffinityRows {
+        mean_in_flight: Some(1.0),
+        drawn_count: 2,
+        ..in_tree(&[], 0, 256)
+    };
+    assert_eq!(
+        scores_named(&stage, &req, &pool_rows, tree_miss),
+        [0.5, 0.5, 0.0]
+    );
+
+    let decay_params = PrefixAffinityParams {
+        decay: Some(1.0),
+        ..PrefixAffinityParams::default()
+    };
+    let decayed = PrefixAffinity::tempered(
+        &decay_params,
+        Gates::of(Some(&decay_params), None, Some(16)),
+    )
+    .with_backend_queue(true);
+    assert_eq!(
+        scores_named(&decayed, &req, &pool_rows, drawn_miss),
+        [0.5, 0.5, 0.0]
+    );
+}
+
+#[test]
+fn rank_reads_each_kept_load_once_before_scoring() {
+    let stage = affinity(None).with_backend_queue(true);
+    let pool = [
+        candidate(0, 1, 8),
+        candidate(1, 1, 0),
+        loaded(2, 1, 0, 1, 0, 0),
+    ];
+    let (pool_rows, col) = (rows(&pool), column(&pool));
+    let req = RequestFacts {
+        affinity: &col,
+        ..facts(16)
+    };
+    let reads = std::cell::Cell::new(0u32);
+    let mut out = [0.0; 3];
+    stage.score_with(&req, &pool_rows, &kept(3), &mut out, |c| {
+        reads.set(reads.get() + 1);
+        c.load.as_ref()
+    });
+    assert_eq!(out, [1.0, 0.5, 0.5]);
+    assert_eq!(
+        reads.get(),
+        6,
+        "one load read per row in rank count pass plus one in score_loaded"
+    );
+}
