@@ -48,7 +48,7 @@ use crate::{
     },
     stages::{
         filters::{NotTried, RowTests},
-        lifecycle::{lease_plugins, Lifecycle},
+        lifecycle::{plugins_of, Lifecycle},
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
     },
@@ -826,11 +826,11 @@ impl Profile {
         }
     }
 
-    pub(super) fn lease_plugins(&self, f: &mut dyn FnMut(usize, usize, EventSet, bool)) {
+    pub(super) fn plugins_of(&self, all: bool, f: &mut dyn FnMut(usize, usize, EventSet, bool)) {
         for (i, w) in self.scorers.iter().enumerate() {
-            lease_plugins(&*w.scorer, &mut |id, h, s| f(i, id, h, s));
+            plugins_of(&*w.scorer, all, &mut |id, h, s| f(i, id, h, s));
         }
-        lease_plugins(&*self.picker, &mut |id, h, s| f(usize::MAX, id, h, s));
+        plugins_of(&*self.picker, all, &mut |id, h, s| f(usize::MAX, id, h, s));
     }
 
     /// Whether any stage holds a [`DecisionScope`].
@@ -7396,11 +7396,9 @@ impl Engine {
             let picker = (picker.name(), picker.needs(), picker.hears(), calls);
             filters.chain(scorers).chain([picker]).collect::<Vec<_>>()
         };
-        let checks_forwarded = self.stages_hear.intersects(EventSet::LEASE)
-            || standing.stages_hear.intersects(EventSet::LEASE);
         let forwarded = |of: &Profile| {
             let mut ids = Vec::new();
-            of.lease_plugins(&mut |i, id, h, _| ids.push((i, id, h)));
+            of.plugins_of(true, &mut |i, id, h, _| ids.push((i, id, h)));
             ids
         };
         let mut places = HashMap::with_capacity(standing.profiles.len());
@@ -7412,7 +7410,8 @@ impl Engine {
             let like = tables
                 && same(&built.name)
                 && said(built) == said(&standing.profiles[stood])
-                && (!checks_forwarded || forwarded(built) == forwarded(&standing.profiles[stood]))
+                && (self.stage_table == Some(0)
+                    || forwarded(built) == forwarded(&standing.profiles[stood]))
                 && self.read_as(at, standing, stood);
             like.then_some(stood)
         };

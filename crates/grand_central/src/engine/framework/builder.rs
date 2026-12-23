@@ -5,10 +5,7 @@ use std::sync::Arc;
 use super::{Binding, Engine, Profile};
 use crate::{
     document::spec::Needs,
-    tracking::{
-        dispatch_credit::{DispatchCredit, SentSettings},
-        lease::EventSet,
-    },
+    tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +22,6 @@ impl SentOf {
             Self::Credit(at, _) => Some(at),
             Self::None(_) => None,
         }
-    }
-
-    const fn sizes_sends(self) -> bool {
-        let (Self::None(sizes) | Self::Credit(_, sizes)) = self;
-        sizes
     }
 }
 
@@ -75,12 +67,7 @@ impl EngineBuilder {
         self.profiles.len()
     }
 
-    pub(crate) fn push(
-        &mut self,
-        profile: Profile,
-        asked: Option<Arc<DispatchCredit>>,
-        sizes_sends: bool,
-    ) {
+    pub(crate) fn push(&mut self, p: Profile, asked: Option<Arc<DispatchCredit>>, sizes: bool) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
             match self.sent_credits.iter().position(listed) {
@@ -91,11 +78,9 @@ impl EngineBuilder {
                 }
             }
         });
-        let sent = read.map_or(SentOf::None(sizes_sends), |at| {
-            SentOf::Credit(at, sizes_sends)
-        });
-        self.sent_of.push(sent);
-        self.profiles.push(profile);
+        self.sent_of
+            .push(read.map_or(SentOf::None(sizes), |at| SentOf::Credit(at, sizes)));
+        self.profiles.push(p);
     }
 }
 
@@ -112,15 +97,16 @@ impl Engine {
         generation: u64,
         needs: Needs,
     ) -> Self {
+        use crate::tracking::lease::EventSet;
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         for (named, &sent) in engine.named_by.iter_mut().zip(&build.sent_of) {
-            named.sizes_sends = sent.sizes_sends();
+            named.sizes_sends = matches!(sent, SentOf::None(true) | SentOf::Credit(_, true));
         }
         if engine.stages_hear.intersects(EventSet::LEASE) {
             let mut forwarded = Vec::new();
             for p in &engine.profiles {
-                p.lease_plugins(&mut |_, id, _, sized| {
-                    if sized {
+                p.plugins_of(false, &mut |_, id, _, sized| {
+                    if sized && !forwarded.contains(&id) {
                         forwarded.push(id);
                     }
                 });

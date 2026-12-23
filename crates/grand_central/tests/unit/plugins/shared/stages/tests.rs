@@ -3547,7 +3547,7 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
         }
     }
 
-    for (host_hops, expects_sized) in [(16, true), (17, false)] {
+    for host_hops in [16, 17, 32] {
         let shared = Told::listing_with(issued, sized);
         let mut catalog = StageRegistry::builtin();
         catalog
@@ -3586,10 +3586,15 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             ]}"#;
         let doc: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
         let engine = doc.validate_in(&catalog, &[]).expect("spec validates");
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
         assert_eq!(
+            shared.told()[Told::at(EventKind::Issued)],
+            1,
+            "observer behind {host_hops} host hops over {NESTED} plugin fallbacks must hear Issued"
+        );
+        assert!(
             engine.sizes_prefill_sends(),
-            expects_sized,
-            "host depth boundary at {host_hops} host hops over {NESTED} plugin fallbacks"
+            "observer behind {host_hops} host hops over {NESTED} plugin fallbacks must size prefill sends"
         );
     }
 
@@ -3618,4 +3623,563 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
         let engine = doc.validate_in(&catalog, &[]).expect("spec validates");
         assert!(!engine.sizes_prefill_sends());
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_profile_when_membership_or_signal_fallback_changes() {
+    use crate::document::AppliedSpec;
+
+    #[derive(Debug)]
+    struct NonLeaseWrapScorer {
+        inner: PluginScorer<Told>,
+        event: EventKind,
+    }
+
+    impl Lifecycle for NonLeaseWrapScorer {
+        fn on_membership(&self, change: &Membership<'_>) {
+            if self.event == EventKind::Membership {
+                self.inner.on_membership(change);
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            if self.event == EventKind::Signal {
+                self.inner.on_signal(signal);
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::NONE
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            visit(&self.inner, EventSet::of([self.event]));
+        }
+    }
+
+    impl Scorer for NonLeaseWrapScorer {
+        fn name(&self) -> &'static str {
+            "non-lease-wrap-scorer"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    #[derive(Debug)]
+    struct NonLeaseWrapPicker {
+        inner: PluginPicker<Told>,
+        event: EventKind,
+    }
+
+    impl Lifecycle for NonLeaseWrapPicker {
+        fn on_membership(&self, change: &Membership<'_>) {
+            if self.event == EventKind::Membership {
+                self.inner.on_membership(change);
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            if self.event == EventKind::Signal {
+                self.inner.on_signal(signal);
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::NONE
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            visit(&self.inner, EventSet::of([self.event]));
+        }
+    }
+
+    impl Picker for NonLeaseWrapPicker {
+        fn name(&self) -> &'static str {
+            "non-lease-wrap-picker"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            self.inner.pick(facts, candidates, kept, scores, band, out);
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    let sized = Needs {
+        prompt_size: true,
+        ..Needs::default()
+    };
+
+    for is_picker in [false, true] {
+        for event in [EventKind::Membership, EventKind::Signal] {
+            for outer_issued in [true, false] {
+                let outer_observes = if outer_issued {
+                    EventSet::of([EventKind::Issued])
+                } else {
+                    EventSet::NONE
+                };
+                let plugin_a = Arc::new(Told {
+                    name: Some("plugin_a"),
+                    observes: outer_observes,
+                    ..Told::default()
+                });
+                let plugin_b = Told::listing_with(EventSet::of([EventKind::Issued, event]), sized);
+                let plugin_c = Told::listing_with(EventSet::of([EventKind::Issued, event]), sized);
+                let use_c = Arc::new(AtomicBool::new(false));
+
+                let mut catalog = StageRegistry::builtin();
+                catalog
+                    .filter_with("told", {
+                        let plugin_b = Arc::clone(&plugin_b);
+                        let plugin_c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&plugin_c)
+                            } else {
+                                Arc::clone(&plugin_b)
+                            };
+                            Ok(Box::new(PluginFilter::new(p, None)))
+                        }
+                    })
+                    .expect("a free name");
+                if is_picker {
+                    catalog
+                        .picker_with("plugin_a", {
+                            let plugin_a = Arc::clone(&plugin_a);
+                            let plugin_b = Arc::clone(&plugin_b);
+                            let plugin_c = Arc::clone(&plugin_c);
+                            let use_c = Arc::clone(&use_c);
+                            move |_| {
+                                let p = if use_c.load(Ordering::Relaxed) {
+                                    Arc::clone(&plugin_c)
+                                } else {
+                                    Arc::clone(&plugin_b)
+                                };
+                                let fallback: Box<dyn Picker> = Box::new(NonLeaseWrapPicker {
+                                    inner: PluginPicker::new(p, None),
+                                    event,
+                                });
+                                Ok(Box::new(PluginPicker::new(
+                                    Arc::clone(&plugin_a),
+                                    Some(fallback),
+                                )))
+                            }
+                        })
+                        .expect("a free name");
+                } else {
+                    catalog
+                        .scorer_with("plugin_a", {
+                            let plugin_a = Arc::clone(&plugin_a);
+                            let plugin_b = Arc::clone(&plugin_b);
+                            let plugin_c = Arc::clone(&plugin_c);
+                            let use_c = Arc::clone(&use_c);
+                            move |_| {
+                                let p = if use_c.load(Ordering::Relaxed) {
+                                    Arc::clone(&plugin_c)
+                                } else {
+                                    Arc::clone(&plugin_b)
+                                };
+                                let fallback: Box<dyn Scorer> = Box::new(NonLeaseWrapScorer {
+                                    inner: PluginScorer::new(p, None),
+                                    event,
+                                });
+                                Ok(Box::new(PluginScorer::new(
+                                    Arc::clone(&plugin_a),
+                                    Some(fallback),
+                                )))
+                            }
+                        })
+                        .expect("a free name");
+                }
+
+                let decode_stage = if is_picker {
+                    r#""filter":["healthy"],"pick":"plugin_a""#
+                } else {
+                    r#""filter":["healthy"],"score":["plugin_a"],"pick":"best""#
+                };
+                let doc_of = |generation: u64| -> PolicySpec {
+                    serde_json::from_str(&format!(
+                        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                            "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                            "profiles":{{
+                                "a_prefill":{{"filter":["healthy","told"],"pick":"round-robin"}},
+                                "z_decode":{{{decode_stage}}},
+                                "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                            }},
+                            "bindings":[
+                                {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                                {{"match":{{"model":"*"}},"profile":"plain"}}
+                            ]}}"#
+                    ))
+                    .expect("valid policy spec")
+                };
+                let deliver = |engine: &Engine| match event {
+                    EventKind::Membership => {
+                        engine.on_membership(&Membership::Added(WorkerId(1)));
+                    }
+                    _ => {
+                        engine.on_signal(&Signal::Health {
+                            worker: WorkerId(1),
+                            health: Health::default(),
+                        });
+                    }
+                };
+
+                let standing = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1");
+                assert!(
+                    !standing.engine().sizes_prefill_sends(),
+                    "non-lease wrapper must not enable prefill sizing (picker={is_picker}, event={event:?}, outer_issued={outer_issued})"
+                );
+                deliver(standing.engine());
+                assert_eq!(plugin_b.told()[Told::at(event)], 1);
+                assert_eq!(plugin_c.told()[Told::at(event)], 0);
+
+                use_c.store(true, Ordering::Relaxed);
+                plugin_a.observer_taken.store(false, Ordering::Relaxed);
+                plugin_c.observer_taken.store(false, Ordering::Relaxed);
+                let mut next = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2");
+                assert!(!next.engine().sizes_prefill_sends());
+                next.keep_from(&standing);
+                deliver(next.engine());
+                assert_eq!(
+                    plugin_b.told()[Told::at(event)],
+                    1,
+                    "gen 2 must stop delivering {event:?} to replaced plugin B (picker={is_picker}, outer_issued={outer_issued})"
+                );
+                assert_eq!(
+                    plugin_c.told()[Told::at(event)],
+                    1,
+                    "gen 2 must rebuild profile so replacement plugin C receives {event:?} (picker={is_picker}, outer_issued={outer_issued})"
+                );
+
+                plugin_a.observer_taken.store(false, Ordering::Relaxed);
+                plugin_c.observer_taken.store(false, Ordering::Relaxed);
+                let mut gen3 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 3");
+                gen3.keep_from(&next);
+                deliver(gen3.engine());
+                assert_eq!(plugin_b.told()[Told::at(event)], 1);
+                assert_eq!(plugin_c.told()[Told::at(event)], 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
+    use std::sync::{atomic::AtomicUsize, OnceLock};
+
+    #[derive(Debug)]
+    struct BranchingScorerCycle {
+        slot: Arc<OnceLock<Vec<Box<dyn Scorer>>>>,
+        visits: Arc<AtomicUsize>,
+    }
+
+    impl Lifecycle for BranchingScorerCycle {
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Issued])
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            let n = self.visits.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(
+                n <= 64,
+                "branching scorer cycle must not expand exponentially (visits={n})"
+            );
+            if let Some(children) = self.slot.get() {
+                for child in children {
+                    visit(child.as_ref(), EventSet::ALL);
+                }
+            }
+        }
+    }
+
+    impl Scorer for BranchingScorerCycle {
+        fn name(&self) -> &'static str {
+            "branching-scorer-cycle"
+        }
+
+        fn score(
+            &self,
+            _facts: &RequestFacts<'_>,
+            _candidates: &[Candidate],
+            _kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    #[derive(Debug)]
+    struct BranchingPickerCycle {
+        slot: Arc<OnceLock<Vec<Box<dyn Picker>>>>,
+        visits: Arc<AtomicUsize>,
+    }
+
+    impl Lifecycle for BranchingPickerCycle {
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Issued])
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            let n = self.visits.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(
+                n <= 64,
+                "branching picker cycle must not expand exponentially (visits={n})"
+            );
+            if let Some(children) = self.slot.get() {
+                for child in children {
+                    visit(child.as_ref(), EventSet::ALL);
+                }
+            }
+        }
+    }
+
+    impl Picker for BranchingPickerCycle {
+        fn name(&self) -> &'static str {
+            "branching-picker-cycle"
+        }
+
+        fn pick(
+            &self,
+            _facts: &RequestFacts<'_>,
+            _candidates: &[Candidate],
+            _kept: &[u32],
+            _scores: &[f32],
+            _band: TieBand,
+            _out: &mut Targets,
+        ) {
+        }
+    }
+
+    let sized = Needs {
+        prompt_size: true,
+        ..Needs::default()
+    };
+    let issued = EventSet::of([EventKind::Issued]);
+
+    for is_picker in [false, true] {
+        let plugins: Vec<Arc<Told>> = (0..4).map(|_| Told::listing_with(issued, sized)).collect();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .filter_with("told", {
+                let last = Arc::clone(&plugins[3]);
+                move |_| Ok(Box::new(PluginFilter::new(Arc::clone(&last), None)))
+            })
+            .expect("a free name");
+        if is_picker {
+            catalog
+                .picker_with("branching-picker-cycle", {
+                    let plugins = plugins.clone();
+                    let visits = Arc::clone(&visits);
+                    move |_| {
+                        let slot: Arc<OnceLock<Vec<Box<dyn Picker>>>> = Arc::new(OnceLock::new());
+                        let children: Vec<Box<dyn Picker>> = plugins
+                            .iter()
+                            .map(|p| {
+                                Box::new(PluginPicker::new(
+                                    Arc::clone(p),
+                                    Some(Box::new(BranchingPickerCycle {
+                                        slot: Arc::clone(&slot),
+                                        visits: Arc::clone(&visits),
+                                    })),
+                                )) as Box<dyn Picker>
+                            })
+                            .collect();
+                        let _ = slot.set(children);
+                        Ok(Box::new(BranchingPickerCycle {
+                            slot,
+                            visits: Arc::clone(&visits),
+                        }))
+                    }
+                })
+                .expect("a free name");
+        } else {
+            catalog
+                .scorer_with("branching-scorer-cycle", {
+                    let plugins = plugins.clone();
+                    let visits = Arc::clone(&visits);
+                    move |_| {
+                        let slot: Arc<OnceLock<Vec<Box<dyn Scorer>>>> = Arc::new(OnceLock::new());
+                        let children: Vec<Box<dyn Scorer>> = plugins
+                            .iter()
+                            .map(|p| {
+                                Box::new(PluginScorer::new(
+                                    Arc::clone(p),
+                                    Some(Box::new(BranchingScorerCycle {
+                                        slot: Arc::clone(&slot),
+                                        visits: Arc::clone(&visits),
+                                    })),
+                                )) as Box<dyn Scorer>
+                            })
+                            .collect();
+                        let _ = slot.set(children);
+                        Ok(Box::new(BranchingScorerCycle {
+                            slot,
+                            visits: Arc::clone(&visits),
+                        }))
+                    }
+                })
+                .expect("a free name");
+        }
+        let decode_stage = if is_picker {
+            r#""filter":["healthy"],"pick":"branching-picker-cycle""#
+        } else {
+            r#""filter":["healthy"],"score":["branching-scorer-cycle"],"pick":"best""#
+        };
+        let doc_of = |generation: u64| -> PolicySpec {
+            serde_json::from_str(&format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                    "profiles":{{
+                        "a_prefill":{{"filter":["healthy","told"],"pick":"round-robin"}},
+                        "z_decode":{{{decode_stage}}},
+                        "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                    }},
+                    "bindings":[
+                        {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                        {{"match":{{"model":"*"}},"profile":"plain"}}
+                    ]}}"#
+            ))
+            .expect("valid policy spec")
+        };
+        let engine = doc_of(1)
+            .validate_in(&catalog, &[])
+            .expect("spec validates");
+        assert!(
+            engine.sizes_prefill_sends(),
+            "4-child branching cycle must still discover all children for prefill sizing (picker={is_picker})"
+        );
+        assert!(
+            visits.load(Ordering::Relaxed) <= 10,
+            "4-child branching cycle must validate in linear visits (got {}, picker={is_picker})",
+            visits.load(Ordering::Relaxed)
+        );
+        #[cfg(feature = "in-process")]
+        {
+            use crate::document::AppliedSpec;
+            visits.store(0, Ordering::Relaxed);
+            for p in &plugins {
+                p.observer_taken.store(false, Ordering::Relaxed);
+            }
+            let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1");
+            for p in &plugins {
+                p.observer_taken.store(false, Ordering::Relaxed);
+            }
+            let mut gen2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2");
+            gen2.keep_from(&gen1);
+            assert!(
+                visits.load(Ordering::Relaxed) <= 25,
+                "4-child branching cycle reload must stay linear (got {}, picker={is_picker})",
+                visits.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct SplitMaskDiamond(PluginScorer<Told>);
+
+    impl Lifecycle for SplitMaskDiamond {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.0.on_decision_issued(lease, decision);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Issued, EventKind::Dispatched])
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            visit(&self.0, EventSet::of([EventKind::Dispatched]));
+            visit(&self.0, EventSet::of([EventKind::Issued]));
+        }
+    }
+
+    impl Scorer for SplitMaskDiamond {
+        fn name(&self) -> &'static str {
+            "split-mask-diamond"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    let shared = Arc::new(Told {
+        observes: EventSet::of([EventKind::Issued, EventKind::Dispatched]),
+        sized_events: Some(issued),
+        needs: sized,
+        ..Told::default()
+    });
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .filter_with("told", {
+            let shared = Arc::clone(&shared);
+            move |_| Ok(Box::new(PluginFilter::new(Arc::clone(&shared), None)))
+        })
+        .expect("a free name");
+    catalog
+        .scorer_with("split-mask-diamond", {
+            let shared = Arc::clone(&shared);
+            move |_| {
+                Ok(Box::new(SplitMaskDiamond(PluginScorer::new(
+                    Arc::clone(&shared),
+                    None,
+                ))))
+            }
+        })
+        .expect("a free name");
+    let json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+            "a_prefill":{"filter":["healthy","told"],"pick":"round-robin"},
+            "z_decode":{"filter":["healthy"],"score":["split-mask-diamond"],"pick":"best"},
+            "plain":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"a_prefill","decode":"z_decode"}},
+            {"match":{"model":"*"},"profile":"plain"}
+        ]}"#;
+    let doc: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+    let engine = doc.validate_in(&catalog, &[]).expect("spec validates");
+    engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+    assert_eq!(shared.told()[Told::at(EventKind::Issued)], 1);
+    assert!(
+        engine.sizes_prefill_sends(),
+        "earlier Dispatched visit must not suppress later Issued visit on same node"
+    );
 }

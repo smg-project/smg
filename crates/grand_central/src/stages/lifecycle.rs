@@ -1,3 +1,7 @@
+use std::{any::type_name, ptr};
+
+use rustc_hash::FxHashMap;
+
 use crate::{
     engine::decision::{Decision, Target},
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
@@ -75,22 +79,38 @@ pub trait Lifecycle: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn lease_plugins(&self, mask: EventSet, depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
-        if let Some(next) = depth.checked_sub(1) {
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
+        let fresh = walk.take(self, mask);
+        if !fresh.is_empty() {
             self.forwards_to(&mut |part, events| {
-                let forwarded = mask.intersection(events);
-                if !forwarded.is_empty() {
-                    part.lease_plugins(forwarded, next, f);
-                }
+                part.plugins_of(fresh.intersection(events), walk);
             });
         }
     }
 }
 
-pub(crate) fn lease_plugins(stage: &dyn Lifecycle, f: &mut dyn FnMut(usize, EventSet, bool)) {
-    let mask = stage.hears().intersection(EventSet::LEASE);
+#[doc(hidden)]
+pub struct PluginWalk<'a>(
+    FxHashMap<(usize, &'static str), EventSet>,
+    #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
+    pub(crate)  &'a mut dyn FnMut(usize, EventSet, bool),
+);
+
+impl PluginWalk<'_> {
+    pub(crate) fn take<T: ?Sized>(&mut self, stage: &T, mask: EventSet) -> EventSet {
+        let key = (ptr::from_ref(stage).cast::<()>() as usize, type_name::<T>());
+        let slot = self.0.entry(key).or_insert(EventSet::NONE);
+        let fresh = mask.without(*slot);
+        *slot = slot.union(fresh);
+        fresh
+    }
+}
+
+pub(crate) fn plugins_of(s: &dyn Lifecycle, all: bool, f: &mut dyn FnMut(usize, EventSet, bool)) {
+    let extra = [EventSet::NONE, EventSet::ALL.without(EventSet::LEASE)][usize::from(all)];
+    let mask = s.hears().intersection(EventSet::LEASE).union(extra);
     if !mask.is_empty() {
-        stage.lease_plugins(mask, 16, f);
+        s.plugins_of(mask, &mut PluginWalk(FxHashMap::default(), f));
     }
 }
 
@@ -145,8 +165,8 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
         (**self).forwards_to(visit);
     }
 
-    fn lease_plugins(&self, mask: EventSet, depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
-        (**self).lease_plugins(mask, depth, f);
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
+        (**self).plugins_of(mask, walk);
     }
 }
 

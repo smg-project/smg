@@ -14,7 +14,7 @@ use crate::{
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
     stages::{
-        lifecycle::Lifecycle,
+        lifecycle::{Lifecycle, PluginWalk},
         pickers::Best,
         registry::{PluginHold, StageKind},
     },
@@ -227,11 +227,11 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
         self.observes
     }
 
-    fn lease_plugins(&self, mask: EventSet, _depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
-        let heard = mask.intersection(self.observes);
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
+        let heard = walk.take(self, mask.intersection(self.observes));
         if !heard.is_empty() {
             let sized = heard.intersects(self.bound.sized_lease_events());
-            f(self.bound.plugin_id(), heard, sized);
+            (walk.1)(self.bound.plugin_id(), heard, sized);
         }
     }
 }
@@ -592,13 +592,6 @@ macro_rules! forward_lifecycle {
                 visit(&self.forwards, EventSet::ALL);
                 if let Some(fallback) = &self.fallback {
                     visit(fallback, EventSet::ALL);
-                }
-            }
-
-            fn lease_plugins(&self, m: EventSet, d: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
-                self.forwards.lease_plugins(m, d, f);
-                if let Some(fallback) = &self.fallback {
-                    fallback.lease_plugins(m, d, f);
                 }
             }
         }

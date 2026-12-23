@@ -1806,3 +1806,161 @@ fn wasm_deep_fallback_chain_sizes_prefill_sends() {
         "mismatched prefill filter must not size prefill sends"
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() {
+    use std::sync::atomic::AtomicBool;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::{Candidate, InProcess, Scorer, TieBand},
+        plugins::wasm::{WasmFilter, WasmScorer},
+        stages::StageRegistry,
+        tracking::Membership,
+    };
+
+    #[derive(Debug)]
+    struct MembershipOnlyWrapper(WasmScorer);
+
+    impl Lifecycle for MembershipOnlyWrapper {
+        fn on_membership(&self, change: &Membership<'_>) {
+            self.0.on_membership(change);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::NONE
+        }
+
+        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            visit(&self.0, EventSet::of([EventKind::Membership]));
+        }
+    }
+
+    impl Scorer for MembershipOnlyWrapper {
+        fn name(&self) -> &'static str {
+            "membership-only-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    let runtime = runtime();
+    let mut cfg_a = spec("plugin_a", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    cfg_a.observes = EventSet::of([EventKind::Issued]);
+    let plugin_a = loaded(&runtime, cfg_a);
+
+    let mut cfg_b = spec("shared_filter", guest::record_guest(), mode::KEEP_EVEN);
+    cfg_b.needs.prompt_size = true;
+    cfg_b.observes = EventSet::of([EventKind::Issued, EventKind::Membership]);
+    let plugin_b = loaded(&runtime, cfg_b);
+    warmed(&plugin_b);
+
+    let mut cfg_c = spec("shared_filter", guest::record_guest(), mode::KEEP_EVEN);
+    cfg_c.needs.prompt_size = true;
+    cfg_c.observes = EventSet::of([EventKind::Issued, EventKind::Membership]);
+    let plugin_c = loaded(&runtime, cfg_c);
+    warmed(&plugin_c);
+
+    let use_c = Arc::new(AtomicBool::new(false));
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter_with("shared_filter", {
+            let plugin_b = Arc::clone(&plugin_b);
+            let plugin_c = Arc::clone(&plugin_c);
+            let use_c = Arc::clone(&use_c);
+            move |_| {
+                let p = if use_c.load(Ordering::Relaxed) {
+                    &plugin_c
+                } else {
+                    &plugin_b
+                };
+                Ok(Box::new(WasmFilter::new(p.bind(), None)))
+            }
+        })
+        .expect("a free name");
+    stages
+        .scorer_with("plugin_a", {
+            let plugin_a = Arc::clone(&plugin_a);
+            let plugin_b = Arc::clone(&plugin_b);
+            let plugin_c = Arc::clone(&plugin_c);
+            let use_c = Arc::clone(&use_c);
+            move |_| {
+                let p = if use_c.load(Ordering::Relaxed) {
+                    &plugin_c
+                } else {
+                    &plugin_b
+                };
+                let fallback: Box<dyn Scorer> =
+                    Box::new(MembershipOnlyWrapper(WasmScorer::new(p.bind(), None)));
+                Ok(Box::new(WasmScorer::new(plugin_a.bind(), Some(fallback))))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "a_prefill":{{"filter":["healthy","shared_filter"],"pick":"round-robin"}},
+                    "z_decode":{{"filter":["healthy"],"score":["plugin_a"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &stages, &[]).expect("gen 1 validates");
+    let host = InProcess::new(gen1);
+    assert!(
+        !host.spec().engine().sizes_prefill_sends(),
+        "Membership-only wrapper must not enable prefill prompt sizing"
+    );
+    host.spec()
+        .engine()
+        .on_membership(&Membership::Added(WorkerId(1)));
+    warmed(&plugin_b);
+    warmed(&plugin_c);
+    assert_eq!(plugin_b.stats().observed, 1);
+    assert_eq!(plugin_c.stats().observed, 0);
+
+    use_c.store(true, Ordering::Relaxed);
+    let gen2 = AppliedSpec::validate_in(&doc_of(2), &stages, &[]).expect("gen 2 validates");
+    host.apply(gen2).expect("gen 2 applies");
+    assert!(
+        !host.spec().engine().sizes_prefill_sends(),
+        "Membership-only wrapper on gen 2 must not enable prefill prompt sizing"
+    );
+    host.spec()
+        .engine()
+        .on_membership(&Membership::Added(WorkerId(2)));
+    warmed(&plugin_b);
+    warmed(&plugin_c);
+    assert_eq!(
+        plugin_b.stats().observed,
+        1,
+        "gen 2 must stop delivering membership changes to replaced plugin B"
+    );
+    assert_eq!(
+        plugin_c.stats().observed,
+        1,
+        "gen 2 must deliver membership changes to replacement plugin C"
+    );
+}
