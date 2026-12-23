@@ -835,12 +835,16 @@ fn in_place_take_resync_records_member_joined_metric_and_runtime_total() {
         let rt = worker.runtime_state().expect("runtime");
         rt.init_kv_event_stats(true);
 
+        let snapshot_facts = |sequence| BatchFacts {
+            snapshot: Some(SnapshotChunk::default()),
+            ..facts(sequence)
+        };
         assert_eq!(
-            f.sink.admit(f.lower, 0, facts(1), &wide(1, 16)),
+            f.sink.admit(f.lower, 0, snapshot_facts(1), &wide(1, 16)),
             BatchOutcome::Applied
         );
         assert_eq!(
-            f.sink.admit(f.lower, 1, facts(1), &wide(2, 16)),
+            f.sink.admit(f.lower, 1, snapshot_facts(1), &wide(2, 16)),
             BatchOutcome::Skipped
         );
         let _upper = f.upper();

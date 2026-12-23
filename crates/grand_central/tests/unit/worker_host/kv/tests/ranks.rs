@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    store::{WorkerRow, WorkerStatus},
+    worker_host::{kv_tables::INDEX_WORKERS, objects::tests::held_write_locked},
+};
 
 pub(super) const UPPER: &str = "http://a:8000#1";
 const BESIDE: &str = "http://a:8000#0";
@@ -1663,4 +1667,396 @@ fn competing_rank_zero_preserves_existing_upper_rank_lanes_on_late_registration(
         BatchOutcome::Applied
     );
     assert_eq!(f.tables.indexed_blocks(rank3, 3), 1);
+}
+
+fn fill_index_leaving_zero_slots(tables: &KvTables) -> WorkerId {
+    use std::time::Instant;
+
+    let now = Instant::now();
+    let mut first = WorkerId(0);
+    for n in 1..INDEX_WORKERS {
+        let id = WorkerId(10_000 + u64::try_from(n).expect("index slot fits u64"));
+        if first.0 == 0 {
+            first = id;
+        }
+        let key = format!("http://fill-{n}:8000");
+        let row = WorkerRow {
+            id,
+            facts: rank_facts(&key, &key, 0),
+            status: WorkerStatus::Ready,
+            overloaded: false,
+            revision: 1,
+            admitted_at: now,
+            maker: Registrant::Control,
+        };
+        assert!(tables.member(&row).is_some(), "slot {n} must intern");
+    }
+    first
+}
+
+#[test]
+fn late_upper_rank_acquiring_lane_after_full_index_skip_schedules_resync() {
+    let f = Ranked::new();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let snapshot_facts = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(sequence)
+    };
+    let freed = fill_index_leaving_zero_slots(&f.tables);
+
+    let upper = f.upper();
+    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(upper));
+    assert!(!f.tables.has_lane(upper, 1));
+
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 0, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(10), &batch([store(2)])),
+        BatchOutcome::Skipped
+    );
+    assert_eq!(
+        *watch.changes.borrow(),
+        0,
+        "missing-lane skip must not trigger resync before a lane is available"
+    );
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(11), &batch([store(3)])),
+        BatchOutcome::Skipped
+    );
+    assert_eq!(*watch.changes.borrow(), 0);
+
+    f.tables.forget(freed);
+    let mut restated = rank_facts(UPPER, URL, 1);
+    restated.labels.insert("slot".into(), "open".into());
+    assert_eq!(f.write(restated), upper);
+    assert!(f.tables.has_lane(upper, 1));
+    assert_eq!(
+        *watch.changes.borrow(),
+        1,
+        "acquiring a lane after a missing-lane skip must schedule resync"
+    );
+    assert!(f.sink.take_resync(f.lower).expect("watch").resynced);
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(12), &batch([store(2)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+}
+
+#[test]
+fn first_batch_records_seen_rank_before_releasing_lane_for_replacement() {
+    use std::time::{Duration, Instant};
+
+    let f = Ranked::new();
+    let upper = f.upper();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let snapshot_facts = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(sequence)
+    };
+
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+    assert_eq!(*watch.changes.borrow(), 0);
+
+    let applied = Arc::clone(
+        &f.sink
+            .rows
+            .lock()
+            .written
+            .get(&upper)
+            .expect("upper owned by rank 0")
+            .applied,
+    );
+    let streams = f.sink.resyncs.streams.lock();
+    let f_ref = &f;
+    let released_early = std::thread::scope(|scope| {
+        let admit_thread = scope.spawn(|| {
+            assert_eq!(
+                f_ref.sink.admit(
+                    f_ref.lower,
+                    1,
+                    snapshot_facts(20),
+                    &batch([store(2), store(3)])
+                ),
+                BatchOutcome::Applied
+            );
+        });
+        let enter_deadline = Instant::now() + Duration::from_secs(2);
+        while applied.try_lock().is_some()
+            && applied.blocks.load(Ordering::Acquire) < 2
+            && Instant::now() < enter_deadline
+        {
+            std::thread::yield_now();
+        }
+        let replace_thread = scope.spawn(|| {
+            let mut changed = rank_facts(UPPER, URL, 1);
+            changed.models = vec!["n".into()];
+            assert_eq!(f_ref.write(changed), upper);
+        });
+        let probe_deadline = Instant::now() + Duration::from_millis(50);
+        let mut released = false;
+        while Instant::now() < probe_deadline {
+            if applied.blocks.load(Ordering::Acquire) >= 2 {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(streams);
+        admit_thread.join().expect("admit thread");
+        replace_thread.join().expect("replace thread");
+        released
+    });
+    assert!(
+        !released_early,
+        "first batch must record seen_ranks while the admitted lane lock is held"
+    );
+    assert_eq!(
+        *watch.changes.borrow(),
+        1,
+        "concurrent lane replacement must observe seen_ranks and schedule resync"
+    );
+    assert!(f.sink.take_resync(f.lower).expect("watch").resynced);
+}
+
+#[test]
+fn on_time_upper_rank_registration_during_first_snapshot_triggers_no_resync() {
+    use std::time::{Duration, Instant};
+
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let snapshot_facts = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(sequence)
+    };
+
+    // Case 1: Objects::put_beside captures prior observations under Objects::held write lock.
+    let f = Ranked::new();
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 0, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+    let books = f.tables.resync_books.lock();
+    let f_ref = &f;
+    let (upper, outcome) = std::thread::scope(|scope| {
+        let reg_thread = scope.spawn(|| f_ref.upper());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut held_locked = false;
+        while Instant::now() < deadline {
+            if held_write_locked(&f_ref.host.objects) {
+                std::thread::sleep(Duration::from_millis(10));
+                if held_write_locked(&f_ref.host.objects) {
+                    held_locked = true;
+                    break;
+                }
+            } else if f_ref.host.objects.rank_row(f_ref.lower, 1).is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        let admit_thread = scope.spawn(move || {
+            let outcome = f_ref
+                .sink
+                .admit(f_ref.lower, 1, snapshot_facts(10), &batch([store(2)]));
+            let _ = done_tx.send(outcome);
+            outcome
+        });
+        if held_locked {
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                done_rx.try_recv().is_err(),
+                "admit must wait until Objects::held write lock drops"
+            );
+        } else {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
+        drop(books);
+        let upper = reg_thread.join().expect("put_beside thread");
+        let outcome = admit_thread.join().expect("admit thread");
+        (upper, outcome)
+    });
+    assert_eq!(outcome, BatchOutcome::Applied);
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+    assert_eq!(
+        *watch.changes.borrow(),
+        0,
+        "on-time registration via put_beside must not trigger a spurious resync"
+    );
+    assert!(!f.sink.take_resync(f.lower).expect("watch").resynced);
+
+    // Case 2: Objects::restate captures prior observations under Objects::held write lock.
+    let f = Ranked::new();
+    let freed = fill_index_leaving_zero_slots(&f.tables);
+    let upper = f.upper();
+    assert!(!f.tables.has_lane(upper, 1));
+    f.tables.forget(freed);
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 0, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    let mut cut = f.host.objects.checkpoint(&f.store);
+    let row = cut
+        .rows
+        .iter_mut()
+        .find(|row| row.id == upper)
+        .expect("upper row in checkpoint");
+    row.maker = Registrant::provider("p", "k").expect("provider");
+
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+    let books = f.tables.resync_books.lock();
+    let f_ref = &f;
+    let outcome = std::thread::scope(|scope| {
+        let restate_thread = scope.spawn(|| {
+            assert!(f_ref.host.objects.watch_from(&f_ref.store, cut));
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut held_locked = false;
+        while Instant::now() < deadline {
+            if held_write_locked(&f_ref.host.objects) {
+                std::thread::sleep(Duration::from_millis(10));
+                if held_write_locked(&f_ref.host.objects) {
+                    held_locked = true;
+                    break;
+                }
+            } else if f_ref.tables.has_lane(upper, 1) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        let admit_thread = scope.spawn(move || {
+            let outcome = f_ref
+                .sink
+                .admit(f_ref.lower, 1, snapshot_facts(10), &batch([store(2)]));
+            let _ = done_tx.send(outcome);
+            outcome
+        });
+        if held_locked {
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                done_rx.try_recv().is_err(),
+                "admit must wait until Objects::held write lock drops"
+            );
+        } else {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
+        drop(books);
+        restate_thread.join().expect("restate thread");
+        admit_thread.join().expect("admit thread")
+    });
+    assert_eq!(outcome, BatchOutcome::Applied);
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+    assert_eq!(
+        *watch.changes.borrow(),
+        0,
+        "on-time lane creation via restate must not trigger a spurious resync"
+    );
+    assert!(!f.sink.take_resync(f.lower).expect("watch").resynced);
+}
+
+#[test]
+fn departing_active_upper_rank_promotes_shadowed_duplicate_and_resyncs() {
+    let f = Ranked::new();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let snapshot_facts = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(sequence)
+    };
+    let active = f.upper();
+    let shadow = f.write(rank_facts("http://a:8000#1-shadow", URL, 1));
+    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(active));
+
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 0, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(10), &batch([store(2)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(active, 1), 1);
+    assert_eq!(f.tables.indexed_blocks(shadow, 1), 0);
+
+    // Case 1: Objects::remove -> Objects::end -> Held::leave promotes shadow.
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+    assert_eq!(*watch.changes.borrow(), 0);
+    let rev = f.host.objects.read_row(active).expect("active").revision;
+    assert!(f.host.objects.remove(&f.store, active, rev).is_some());
+    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(shadow));
+    assert_eq!(
+        *watch.changes.borrow(),
+        1,
+        "promoting a shadowed duplicate on Objects::end must schedule resync"
+    );
+    assert!(f.sink.take_resync(f.lower).expect("watch").resynced);
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(11), &batch([store(2)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(shadow, 1), 1);
+
+    // Case 2: handed replacement in Objects::put_beside -> Held::leave promotes shadow2.
+    let shadow2 = f.write(rank_facts("http://a:8000#1-shadow2", URL, 1));
+    let watch2 = f.sink.take_resync(f.lower).expect("watch2");
+    assert_eq!(*watch2.changes.borrow(), 1);
+    let mut next_life = rank_facts("http://a:8000#1-shadow", URL, 1);
+    next_life.incarnation = 2;
+    let _replaced = f.write(next_life);
+    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(shadow2));
+    assert_eq!(
+        *watch2.changes.borrow(),
+        2,
+        "promoting a shadowed duplicate via put_beside handed leave must schedule resync"
+    );
+    assert!(f.sink.take_resync(f.lower).expect("watch2").resynced);
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(12), &batch([store(2)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(shadow2, 1), 1);
+}
+
+#[test]
+fn steady_state_unregistered_upper_rank_skips_without_locking_streams() {
+    let f = Ranked::new();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    assert_eq!(
+        f.sink.admit(f.lower, 1, facts(1), &batch([store(1)])),
+        BatchOutcome::Skipped
+    );
+    {
+        let _streams = f.sink.resyncs.streams.lock();
+        assert_eq!(
+            f.sink.admit(f.lower, 1, facts(2), &batch([store(2)])),
+            BatchOutcome::Skipped
+        );
+    }
+    assert!(
+        f.sink.resyncs.record_seen_rank(f.lower, 70),
+        "first insertion of high rank must return true"
+    );
+    assert!(
+        !f.sink.resyncs.record_seen_rank(f.lower, 70),
+        "duplicate insertion of high rank must return false"
+    );
 }

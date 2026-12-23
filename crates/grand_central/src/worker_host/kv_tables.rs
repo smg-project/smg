@@ -218,14 +218,22 @@ struct Lane {
     cursor: RankCursor,
     degraded: Arc<AtomicBool>,
     heard: bool,
+    late_join: bool,
     held: Option<Held>,
 }
 
 impl Lane {
+    fn mark_degraded(&mut self, late: bool) {
+        self.late_join = late;
+        self.cursor.mark_degraded();
+        self.degraded.store(true, Ordering::Relaxed);
+    }
+
     fn start_over(&mut self) {
         self.cursor.reset();
         self.degraded.store(false, Ordering::Relaxed);
         self.heard = false;
+        self.late_join = false;
         if let Some(held) = &mut self.held {
             held.cleared();
         }
@@ -351,107 +359,90 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
     facts.models.first().filter(|_| facts.signals.events)
 }
 
-struct StreamResync {
+/// Bit 0 of `seen_low` records snapshot capability; bits 1..64 track seen upper ranks `< 64`.
+pub(super) const SNAPSHOT_BIT: u64 = 1;
+
+pub(super) struct StreamResync {
     tx: watch::Sender<u64>,
     applied: u64,
-    seen_ranks: Vec<u16>,
+    seen_low: Arc<AtomicU64>,
+    seen_high: rustc_hash::FxHashSet<u16>,
 }
 
 impl StreamResync {
-    fn new() -> Self {
-        Self {
-            tx: watch::channel(0).0,
-            applied: 0,
-            seen_ranks: Vec::new(),
+    fn watch(&self, resynced: bool) -> ResyncWatch {
+        ResyncWatch {
+            changes: self.tx.subscribe(),
+            applied: self.applied,
+            resynced,
         }
     }
 }
 
-pub(super) enum ResyncPlan {
-    Idle(ResyncWatch),
-    Apply(u64),
+pub(super) type PendingResyncs = Vec<watch::Sender<u64>>;
+
+pub(super) fn notify_resyncs(pending: PendingResyncs) {
+    for tx in pending {
+        tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
 }
 
 /// Leaf-locked per-stream resync watches for late upper-rank registrations.
 #[derive(Default)]
 pub(super) struct ResyncBook {
-    streams: Mutex<FxHashMap<WorkerId, StreamResync>>,
+    pub(super) streams: Mutex<FxHashMap<WorkerId, StreamResync>>,
 }
 
 impl ResyncBook {
-    pub(super) fn open(&self, id: WorkerId) {
-        self.streams
-            .lock()
-            .entry(id)
-            .or_insert_with(StreamResync::new);
-    }
-
-    pub(super) fn close(&self, id: WorkerId) {
-        self.streams.lock().remove(&id);
+    pub(super) fn open(&self, id: WorkerId) -> Arc<AtomicU64> {
+        let mut streams = self.streams.lock();
+        let entry = streams.entry(id).or_insert_with(|| StreamResync {
+            tx: watch::channel(0).0,
+            applied: 0,
+            seen_low: Arc::default(),
+            seen_high: rustc_hash::FxHashSet::default(),
+        });
+        Arc::clone(&entry.seen_low)
     }
 
     pub(super) fn record_seen_rank(&self, id: WorkerId, rank: u16) -> bool {
         let mut streams = self.streams.lock();
-        let Some(entry) = streams.get_mut(&id) else {
+        let Some(e) = streams.get_mut(&id) else {
             return false;
         };
-        if !entry.seen_ranks.contains(&rank) {
-            entry.seen_ranks.push(rank);
+        if rank < 64 {
+            let bit = 1u64 << rank;
+            (e.seen_low.fetch_or(bit, Ordering::AcqRel) & bit) == 0
+        } else {
+            e.seen_high.insert(rank)
         }
-        true
     }
 
     pub(super) fn clear_seen_ranks(&self, id: WorkerId) {
-        if let Some(entry) = self.streams.lock().get_mut(&id) {
-            entry.seen_ranks.clear();
+        if let Some(e) = self.streams.lock().get_mut(&id) {
+            e.seen_low.fetch_and(SNAPSHOT_BIT, Ordering::Release);
+            e.seen_high.clear();
         }
     }
 
-    pub(super) fn upper_rank_registered(&self, rank0s: &[WorkerId], rank: u16) {
-        let mut streams = self.streams.lock();
-        for id in rank0s {
-            let Some(entry) = streams.get_mut(id) else {
-                continue;
-            };
-            if let Some(pos) = entry.seen_ranks.iter().position(|&seen| seen == rank) {
-                entry.seen_ranks.swap_remove(pos);
-                entry.tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+    pub(super) fn take(&self, id: WorkerId, clear: impl FnOnce()) -> Option<(ResyncWatch, bool)> {
+        let target = {
+            let mut streams = self.streams.lock();
+            let e = streams.get_mut(&id)?;
+            let req = *e.tx.borrow();
+            if req == e.applied {
+                return Some((e.watch(false), false));
             }
-        }
-    }
-
-    pub(super) fn plan_resync(&self, id: WorkerId) -> Option<ResyncPlan> {
+            e.seen_low.fetch_and(SNAPSHOT_BIT, Ordering::Release);
+            e.seen_high.clear();
+            req
+        };
+        clear();
         let mut streams = self.streams.lock();
-        let entry = streams.get_mut(&id)?;
-        let requested = *entry.tx.borrow();
-        if requested == entry.applied {
-            return Some(ResyncPlan::Idle(ResyncWatch {
-                changes: entry.tx.subscribe(),
-                applied: entry.applied,
-                resynced: false,
-            }));
-        }
-        entry.seen_ranks.clear();
-        Some(ResyncPlan::Apply(requested))
-    }
-
-    pub(super) fn finish_resync(
-        &self,
-        id: WorkerId,
-        requested: u64,
-    ) -> Option<(ResyncWatch, bool)> {
-        let mut streams = self.streams.lock();
-        let entry = streams.get_mut(&id)?;
-        let fresh = entry.applied != requested;
-        entry.applied = requested;
-        Some((
-            ResyncWatch {
-                changes: entry.tx.subscribe(),
-                applied: entry.applied,
-                resynced: true,
-            },
-            fresh,
-        ))
+        let e = streams.get_mut(&id)?;
+        let fresh = e.applied != target;
+        e.applied = target;
+        Some((e.watch(true), fresh))
     }
 }
 
@@ -460,7 +451,7 @@ impl ResyncBook {
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
-    resync_books: Mutex<Vec<Weak<ResyncBook>>>,
+    pub(super) resync_books: Mutex<Vec<Weak<ResyncBook>>>,
     /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
     /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
@@ -509,6 +500,7 @@ impl KvTables {
             cursor: RankCursor::default(),
             degraded,
             heard: false,
+            late_join: false,
             held: Some(Held {
                 index,
                 worker,
@@ -581,24 +573,52 @@ impl KvTables {
         books.push(Arc::downgrade(book));
     }
 
-    pub(super) fn upper_rank_registered(&self, rank0s: &[WorkerId], rank: u16) {
-        if rank0s.is_empty() || rank == 0 {
-            return;
+    pub(super) fn plan_rank(&self, ids: &[WorkerId], row: WorkerId, rank: u16) -> PendingResyncs {
+        if ids.is_empty() || rank == 0 {
+            return Vec::new();
         }
-        let live: Vec<Arc<ResyncBook>> = {
-            let mut books = self.resync_books.lock();
-            let mut live = Vec::with_capacity(books.len());
-            books.retain(|weak| match weak.upgrade() {
-                Some(book) => {
-                    live.push(book);
-                    true
-                }
-                None => false,
-            });
-            live
-        };
+        let mut live = Vec::new();
+        self.resync_books
+            .lock()
+            .retain(|w| w.upgrade().map(|b| live.push(b)).is_some());
+        let (mut pending, mut degrade) = (Vec::new(), false);
+        let bit = 1u64 << rank.min(63);
         for book in live {
-            book.upper_rank_registered(rank0s, rank);
+            let mut streams = book.streams.lock();
+            for id in ids {
+                let Some(e) = streams.get_mut(id) else {
+                    continue;
+                };
+                let snap = (e.seen_low.load(Ordering::Acquire) & SNAPSHOT_BIT) != 0;
+                let seen = match (rank < 64, snap) {
+                    (true, true) => (e.seen_low.fetch_and(!bit, Ordering::AcqRel) & bit) != 0,
+                    (true, false) => (e.seen_low.load(Ordering::Acquire) & bit) != 0,
+                    (false, true) => e.seen_high.remove(&rank),
+                    (false, false) => e.seen_high.contains(&rank),
+                };
+                if seen && snap {
+                    pending.push(e.tx.clone());
+                } else if seen {
+                    degrade = true;
+                }
+            }
+        }
+        if degrade {
+            if let Some(lane) = self.lane(row, Some(rank)) {
+                lane.lock().mark_degraded(true);
+            }
+        }
+        pending
+    }
+
+    pub(super) fn take_lane(&self, id: WorkerId) {
+        if let Some(lane) = self.lane(id, None) {
+            let mut lane = lane.lock();
+            let late = lane.late_join;
+            lane.start_over();
+            if late {
+                lane.mark_degraded(false);
+            }
         }
     }
 
@@ -681,6 +701,7 @@ impl KvTables {
             cursor,
             degraded,
             heard,
+            late_join,
             held,
         } = lane;
         let Some(held) = held else {
@@ -691,6 +712,7 @@ impl KvTables {
             Ok(note) => note,
             Err(outcome) => return (outcome, AdmitNote::default()),
         };
+        *late_join = false;
         degraded.store(cursor.view().degraded, Ordering::Relaxed);
         if let Some(reason) = note.resync {
             self.note(reason);
@@ -705,41 +727,31 @@ impl KvTables {
         }
     }
 
-    /// A snapshot its stream did not finish is the one reason that keeps the blocks. A `rank` that
-    /// is not the row's resets nothing; `None` asks no check.
-    pub(super) fn resync(&self, id: WorkerId, rank: Option<u16>, reason: ResyncReason) -> u64 {
-        let pending = if let Some(lane) = self.lane(id, rank) {
-            let mut lane = lane.lock();
-            let pending = lane.cursor.pending_gap();
-            lane.cursor.reset();
-            lane.degraded.store(false, Ordering::Relaxed);
-            if reason != ResyncReason::SnapshotAbandoned {
-                if let Some(held) = &mut lane.held {
-                    held.cleared();
-                }
-            }
-            pending
-        } else {
-            0
-        };
-        self.note(reason);
-        pending
-    }
-
-    /// Resets a lane's cursor and blocks for an in-place stream resync without counting a
-    /// `ResyncReason` slot.
-    pub(super) fn resync_in_place(&self, id: WorkerId) -> u64 {
-        let Some(lane) = self.lane(id, None) else {
+    fn reset_lane(&self, id: WorkerId, rank: Option<u16>, clear_blocks: bool) -> u64 {
+        let Some(lane) = self.lane(id, rank) else {
             return 0;
         };
         let mut lane = lane.lock();
         let pending = lane.cursor.pending_gap();
         lane.cursor.reset();
         lane.degraded.store(false, Ordering::Relaxed);
-        if let Some(held) = &mut lane.held {
+        lane.late_join = false;
+        if let Some(held) = lane.held.as_mut().filter(|_| clear_blocks) {
             held.cleared();
         }
         pending
+    }
+
+    /// A snapshot its stream did not finish is the one reason that keeps the blocks. A `rank` that
+    /// is not the row's resets nothing; `None` asks no check.
+    pub(super) fn resync(&self, id: WorkerId, rank: Option<u16>, reason: ResyncReason) -> u64 {
+        let pending = self.reset_lane(id, rank, reason != ResyncReason::SnapshotAbandoned);
+        self.note(reason);
+        pending
+    }
+
+    pub(super) fn resync_in_place(&self, id: WorkerId) -> u64 {
+        self.reset_lane(id, None, true)
     }
 
     /// The cursor of the row `id` at `rank`, once the rank has been heard from; `None` for a row

@@ -31,8 +31,8 @@ use smg_worker::{
 
 use super::{
     kv_tables::{
-        ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, ResyncBook, ResyncPlan,
-        SequenceHash, StoredBlock, WorkerGroups,
+        notify_resyncs, ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, ResyncBook,
+        SequenceHash, StoredBlock, WorkerGroups, SNAPSHOT_BIT,
     },
     Objects,
 };
@@ -285,6 +285,7 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
+    seen_low: Arc<AtomicU64>,
 }
 
 impl KvAdapter {
@@ -415,7 +416,7 @@ impl KvAdapter {
                 feed.has_other_ranks.store(true, Ordering::Release);
             }
         }
-        self.tables.removed(row);
+        self.tables.take_lane(row);
         // Published after the clear while still holding `rows`: a lock-free fast-path admission
         // sees the entry only once the lane is cleared, and until then waits in `applied`.
         self.publish_written(&rows);
@@ -578,6 +579,7 @@ impl KvAdapter {
         runtime: Option<Arc<WorkerRuntime>>,
         has_other_ranks: bool,
     ) {
+        let seen_low = self.resyncs.open(row);
         let mut feeds = self.feeds.lock();
         let open = feeds
             .get(&row)
@@ -589,11 +591,28 @@ impl KvAdapter {
             open: AtomicU32::new(open + 1),
             learned_size: AtomicU64::new(0),
             has_other_ranks: AtomicBool::new(has_other_ranks),
+            seen_low,
         };
         feeds.insert(row, Arc::new(feed));
         self.feeds_view.store(Arc::new(feeds.clone()));
-        drop(feeds);
-        self.resyncs.open(row);
+    }
+
+    fn note_skipped_upper_rank(&self, id: WorkerId, rank: u16, snapshot: bool, feed: &Feed) {
+        if snapshot {
+            feed.seen_low.fetch_or(SNAPSHOT_BIT, Ordering::Release);
+        }
+        if rank == 0
+            || (rank < 64 && (feed.seen_low.load(Ordering::Acquire) & (1u64 << rank)) != 0)
+            || !self.resyncs.record_seen_rank(id, rank)
+        {
+            return;
+        }
+        if let Some(row) = self
+            .routed(id, rank)
+            .filter(|&r| self.tables.has_lane(r, rank))
+        {
+            notify_resyncs(self.tables.plan_rank(&[id], row, rank));
+        }
     }
 
     fn model_left(&self, model: &str) {
@@ -677,7 +696,6 @@ impl KvAdapter {
         let mut record = None;
         let mut stats = None;
         let mut row_blocks = 0usize;
-        let mut newly_seen = false;
         // Held from this read through the admission: a release behind the
         // read waits for it, and its clear takes what the batch stored.
         let mut locked = applied.state.lock();
@@ -694,7 +712,9 @@ impl KvAdapter {
             self.tables
                 .admit_noted_cached(row, rank, cached_lane, facts, &mut |lane| {
                     if *emptied != Some(lane.emptied()) {
-                        newly_seen = true;
+                        if rank > 0 {
+                            self.resyncs.record_seen_rank(id, rank);
+                        }
                         state.index_emptied_in(&Lane(lane), lane.worker());
                     }
                     let worker = lane.worker();
@@ -718,9 +738,6 @@ impl KvAdapter {
             BatchOutcome::Applied => {
                 if !kept {
                     self.keep(id, Arc::clone(applied));
-                }
-                if rank > 0 && newly_seen {
-                    self.resyncs.record_seen_rank(id, rank);
                 }
                 if let Some(reason) = note.resync {
                     Metrics::record_kv_event_resync(url, reason.as_str());
@@ -784,6 +801,8 @@ impl KvAdapter {
                     if let Some(runtime) = &feed.runtime {
                         runtime.record_kv_event_batch(KvBatchDisposition::Stale);
                     }
+                } else {
+                    self.note_skipped_upper_rank(id, rank, false, feed);
                 }
             }
             BatchOutcome::Gap { .. } => {
@@ -806,11 +825,8 @@ impl KvEventSink for KvAdapter {
         batch: &KvEventBatch,
     ) -> BatchOutcome {
         let Some(row) = self.routed(id, rank) else {
-            if rank > 0
-                && self.resyncs.record_seen_rank(id, rank)
-                && self.routed(id, rank).is_some()
-            {
-                self.resyncs.upper_rank_registered(&[id], rank);
+            if let Some(feed) = self.feeds_view.load().get(&id) {
+                self.note_skipped_upper_rank(id, rank, facts.snapshot.is_some(), feed);
             }
             return BatchOutcome::Skipped;
         };
@@ -818,6 +834,9 @@ impl KvEventSink for KvAdapter {
         let Some(feed) = feeds.get(&id) else {
             return BatchOutcome::Skipped;
         };
+        if facts.snapshot.is_some() {
+            feed.seen_low.fetch_or(SNAPSHOT_BIT, Ordering::Release);
+        }
         let written = self.written_view.load();
         if let Some(entry) = written.get(&row) {
             if entry.stream == id
@@ -854,6 +873,11 @@ impl KvEventSink for KvAdapter {
         // The record is read first and its lock let go; the series is written last, with no lock
         // held: a recorder is the host's, and a removal asks for the records' lock under the rows'.
         let feed = self.feeds.lock().get(&id).cloned();
+        if reason == ResyncReason::Snapshot {
+            if let Some(feed) = &feed {
+                feed.seen_low.fetch_or(SNAPSHOT_BIT, Ordering::Release);
+            }
+        }
         let mut missed = 0;
         match rank {
             Some(rank) => {
@@ -883,7 +907,9 @@ impl KvEventSink for KvAdapter {
                     }
                     missed += self.tables.resync(row, None, reason);
                 }
-                self.resyncs.clear_seen_ranks(id);
+                if reason != ResyncReason::SnapshotAbandoned {
+                    self.resyncs.clear_seen_ranks(id);
+                }
             }
         }
         if let Some(feed) = feed {
@@ -904,33 +930,29 @@ impl KvEventSink for KvAdapter {
     }
 
     fn take_resync(&self, id: WorkerId) -> Option<ResyncWatch> {
-        let target = match self.resyncs.plan_resync(id)? {
-            ResyncPlan::Idle(watch) => return Some(watch),
-            ResyncPlan::Apply(target) => target,
-        };
-        let feed = self.feeds.lock().get(&id).cloned();
-        let mut missed = 0;
-        for (row, applied) in self.written_by(id) {
-            let locked = applied.state.lock();
-            if locked.released {
-                continue;
+        let (mut feed, mut missed) = (None, 0);
+        let (watch, fresh) = self.resyncs.take(id, || {
+            feed = self.feeds.lock().get(&id).cloned();
+            for (row, applied) in self.written_by(id) {
+                if !applied.state.lock().released {
+                    missed += self.tables.resync_in_place(row);
+                    applied.blocks.store(0, Ordering::Release);
+                }
             }
-            missed += self.tables.resync_in_place(row);
-            applied.blocks.store(0, Ordering::Release);
-        }
-        let (watch, fresh) = self.resyncs.finish_resync(id, target)?;
+        })?;
         if let Some(feed) = feed {
+            let rt = feed.runtime.as_deref();
             if missed > 0 {
                 Metrics::record_kv_event_missed_batches(&feed.url, missed);
-                if let Some(runtime) = &feed.runtime {
-                    runtime.record_kv_event_missed_batches(missed);
+                if let Some(rt) = rt {
+                    rt.record_kv_event_missed_batches(missed);
                 }
             }
             if fresh {
                 Metrics::record_kv_event_resync(&feed.url, "member_joined");
                 Metrics::set_kv_index_blocks(&feed.url, 0);
-                if let Some(runtime) = &feed.runtime {
-                    runtime.record_kv_event_member_joined_resync();
+                if let Some(rt) = rt {
+                    rt.record_kv_event_member_joined_resync();
                 }
             }
         }
@@ -944,7 +966,6 @@ impl KvEventSink for KvAdapter {
 
     fn removed(&self, id: WorkerId) {
         self.leave(id, None, |rows| {
-            let mut closed = false;
             {
                 let mut feeds = self.feeds.lock();
                 let stays = |feed: &Arc<Feed>| feed.open.fetch_sub(1, Ordering::Relaxed) > 1;
@@ -953,11 +974,8 @@ impl KvEventSink for KvAdapter {
                 }
                 if feeds.remove(&id).is_some() {
                     self.feeds_view.store(Arc::new(feeds.clone()));
-                    closed = true;
+                    self.resyncs.streams.lock().remove(&id);
                 }
-            }
-            if closed {
-                self.resyncs.close(id);
             }
             let own = rows
                 .written

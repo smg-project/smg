@@ -358,3 +358,81 @@ async fn simultaneous_upper_rank_registration_triggers_no_spurious_resync() {
 
     tokio::join!(biased; feed.run(stopped), driver);
 }
+
+#[tokio::test(start_paused = true)]
+async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degraded() {
+    let (feed, mut bed) = LateRankBed::new();
+    let rank0 = bed.upsert_rank(RANK0_URL, 0, 2).expect("rank 0 row");
+    let (stop, stopped) = watch::channel(false);
+
+    let driver = async {
+        let initial = bed.next_subscribe().await.expect("initial subscribe");
+        assert_eq!(initial.start_seq, 0);
+        let tx1 = initial.open_stream();
+
+        tx1.send(Ok(ranked_delta(1, 1, 1)))
+            .expect("send rank 1 live delta before registration");
+        tx1.send(Ok(ranked_delta(0, 1, 3)))
+            .expect("send rank 0 live delta");
+        bed.wait_cursor(rank0, 0, 1).await;
+        bed.assert_blocks(rank0, 0, &[3]);
+
+        let rank1 = bed.upsert_rank(RANK1_URL, 1, 2).expect("rank 1 row");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            bed.subscribes.try_recv().is_err(),
+            "live-only relay must not reconnect destructively on late upper-rank join"
+        );
+        bed.assert_blocks(rank0, 0, &[3]);
+        assert_eq!(
+            bed.tables.lane_metrics().get(&rank1),
+            Some(&(0, true)),
+            "late upper rank on live-only relay must be marked degraded immediately"
+        );
+
+        tx1.send(Ok(ranked_delta(0, 2, 5)))
+            .expect("send rank 0 follow-up delta on retained stream");
+        tx1.send(Ok(ranked_delta(1, 2, 4)))
+            .expect("send rank 1 follow-up delta on retained stream");
+        bed.wait_cursor(rank0, 0, 2).await;
+        bed.wait_cursor(rank1, 1, 2).await;
+
+        bed.assert_blocks(rank0, 0, &[3, 5]);
+        bed.assert_blocks(rank1, 1, &[4]);
+        assert_eq!(
+            bed.tables.cursor(rank0, 0),
+            Some(KvCursor {
+                applied: 2,
+                replay_pending: false,
+                degraded: false,
+            })
+        );
+        assert_eq!(
+            bed.tables.cursor(rank1, 1),
+            Some(KvCursor {
+                applied: 2,
+                replay_pending: false,
+                degraded: true,
+            })
+        );
+        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(1, true)));
+        let rank0_worker = bed
+            .objects
+            .registry()
+            .get_by_url(RANK0_URL)
+            .expect("rank 0 worker");
+        assert_eq!(
+            rank0_worker
+                .runtime_state()
+                .and_then(|s| s.kv_event_totals())
+                .map(|t| t.member_joined_resyncs),
+            Some(0)
+        );
+        assert!(bed.subscribes.try_recv().is_err());
+
+        stop.send_replace(true);
+        drop(tx1);
+    };
+
+    tokio::join!(biased; feed.run(stopped), driver);
+}

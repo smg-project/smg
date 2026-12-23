@@ -57,7 +57,7 @@ use super::reach::{ListReach, Reach};
 use super::sent_trees::SentTrees;
 use super::{
     found::{as_built, engine_of, untold_engine_id},
-    kv_tables::KvTables,
+    kv_tables::{notify_resyncs, KvTables, PendingResyncs},
     membership_writer::RowRevision,
     object::{
         answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
@@ -163,35 +163,37 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) -> Option<(Arc<KvTables>, Vec<WorkerId>, u16)> {
+    fn state(&mut self, row: &WorkerRow) -> PendingResyncs {
         let engine = dial_address(&row.facts);
-        let same_place = self.objects.get(&row.id).is_some_and(|(_, laid)| {
-            engine_of(laid.object.as_ref()) == engine && laid.remainder.dp_rank == row.facts.dp_rank
+        let same = self.objects.get(&row.id).is_some_and(|(_, l)| {
+            engine_of(l.object.as_ref()) == engine && l.remainder.dp_rank == row.facts.dp_rank
         });
-        self.unrank(row.id);
+        let promoted = self.unrank(row.id);
         self.rank(row.id, &row.facts);
-        let tables = self.tables.as_ref()?;
-        let new_lane = tables.member(row).is_some();
-        if row.facts.dp_rank == 0 || (!new_lane && same_place) {
-            return None;
+        let new_lane = self.tables.as_ref().and_then(|t| t.member(row)).is_some();
+        let mut pending =
+            promoted.map_or_else(Vec::new, |(e, r, id)| self.notify_rank(&e, id, r, true));
+        if new_lane || !same {
+            pending.extend(self.notify_rank(engine, row.id, row.facts.dp_rank, !new_lane));
         }
-        if !new_lane && !tables.has_lane(row.id, row.facts.dp_rank) {
-            return None;
-        }
-        let rows = self.ranks.get(engine)?;
-        let active = rows
-            .iter()
-            .find(|&&(rank, _)| rank == row.facts.dp_rank)
-            .is_some_and(|&(_, id)| id == row.id);
+        pending
+    }
+
+    fn notify_rank(&self, eng: &str, row: WorkerId, rank: u16, check_lane: bool) -> PendingResyncs {
+        let (Some(tables), Some(rows)) = (&self.tables, self.ranks.get(eng)) else {
+            return Vec::new();
+        };
+        let active = rank > 0
+            && (!check_lane || tables.has_lane(row, rank))
+            && rows.iter().find(|&&(r, _)| r == rank).map(|&(_, id)| id) == Some(row);
         if !active {
-            return None;
+            return Vec::new();
         }
-        let rank0s: Vec<WorkerId> = rows
+        let rank0s: Vec<_> = rows
             .iter()
-            .filter(|&&(rank, _)| rank == 0)
-            .map(|&(_, id)| id)
+            .filter_map(|&(r, id)| (r == 0).then_some(id))
             .collect();
-        (!rank0s.is_empty()).then(|| (Arc::clone(tables), rank0s, row.facts.dp_rank))
+        tables.plan_rank(&rank0s, row, rank)
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -201,32 +203,39 @@ impl Held {
             .push((facts.dp_rank, row));
     }
 
-    fn unrank(&mut self, row: WorkerId) {
-        let standing = self.objects.get(&row);
-        let Some(address) = standing.map(|(_, laid)| engine_of(laid.object.as_ref())) else {
-            return;
-        };
-        let Some(rows) = self.ranks.get_mut(address) else {
-            return;
-        };
+    fn unrank(&mut self, row: WorkerId) -> Option<(String, u16, WorkerId)> {
+        let (_, laid) = self.objects.get(&row)?;
+        let (address, rank) = (engine_of(laid.object.as_ref()), laid.remainder.dp_rank);
+        let rows = self.ranks.get_mut(address)?;
+        let first =
+            |rs: &[(u16, WorkerId)]| rs.iter().find(|&&(r, _)| r == rank).map(|&(_, id)| id);
+        let was_active = rank > 0 && first(rows) == Some(row);
         rows.retain(|&(_, ranked)| ranked != row);
+        let next = was_active
+            .then(|| first(rows))
+            .flatten()
+            .map(|id| (address.to_owned(), rank, id));
         if rows.is_empty() {
             self.ranks.remove(address);
         }
+        next
     }
 
     /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
-    fn leave(&mut self, id: WorkerId) -> Option<Laid> {
+    fn leave(&mut self, id: WorkerId) -> (Option<Laid>, PendingResyncs) {
         // The rank first: it is found by the row's object.
-        self.unrank(id);
+        let promoted = self.unrank(id);
         let stood = self.replace(id, None);
         if let Some(tables) = &self.tables {
             tables.forget(id);
         }
-        stood
+        (
+            stood,
+            promoted.map_or_else(Vec::new, |(e, r, id)| self.notify_rank(&e, id, r, true)),
+        )
     }
 
-    fn end(&mut self, id: WorkerId) -> Option<Laid> {
+    fn end(&mut self, id: WorkerId) -> (Option<Laid>, PendingResyncs) {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
@@ -1078,7 +1087,8 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        let stood = self.held.write().end(id);
+        let (stood, notify) = self.held.write().end(id);
+        notify_resyncs(notify);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
         #[cfg(all(test, feature = "controller"))]
         notify_after_end(id);
@@ -1101,11 +1111,9 @@ impl<G: Generation> Objects<G> {
             ..standing
         };
         held.replace(row.id, Some((id, laid)));
-        let notify = dialed.then(|| held.state(row)).flatten();
+        let notify = if dialed { held.state(row) } else { Vec::new() };
         drop(held);
-        if let Some((tables, rank0s, rank)) = notify {
-            tables.upper_rank_registered(&rank0s, rank);
-        }
+        notify_resyncs(notify);
     }
 
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
@@ -1218,12 +1226,13 @@ impl<G: Generation> Objects<G> {
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                let stood = {
+                let (stood, leave_notify) = {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
                     held.leave(other.row)
                 };
+                notify_resyncs(leave_notify);
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }
@@ -1278,9 +1287,7 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        if let Some((tables, rank0s, rank)) = notify {
-            tables.upper_rank_registered(&rank0s, rank);
-        }
+        notify_resyncs(notify);
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();

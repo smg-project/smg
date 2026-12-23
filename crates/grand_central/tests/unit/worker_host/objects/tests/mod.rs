@@ -42,6 +42,10 @@ const E: &str = "http://e:8000";
 const F: &str = "http://f:8000";
 const G: &str = "http://g:8000";
 
+pub(crate) fn held_write_locked<G>(objects: &Objects<G>) -> bool {
+    objects.held.try_read().is_none()
+}
+
 fn facts(key: &str, incarnation: u64) -> WorkerFacts {
     WorkerFacts {
         key: key.to_string(),

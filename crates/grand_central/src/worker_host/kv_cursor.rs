@@ -86,6 +86,10 @@ impl RankCursor {
         self.fresh = false;
     }
 
+    pub fn mark_degraded(&mut self) {
+        self.degraded = true;
+    }
+
     /// Marks a new connection; call it before the connection's first batch.
     pub fn reconnected(&mut self) {
         self.fresh = true;
