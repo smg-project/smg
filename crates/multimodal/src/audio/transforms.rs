@@ -109,7 +109,7 @@ struct PhaseSpan {
     tap_start: u32,
     window_offset: u16,
     /// Limb kernels pack `padded_len` in bits `0..=12` (`<= 4096`), `pad = padded_len - raw_len`
-    /// (`0..=3`) in bits `13..=14`, and exact symmetry (`orig_freq == 2`) in bit 15.
+    /// (`0..=3`) in bits `13..=14`, and exact symmetry (`orig_freq <= 2`) in bit 15.
     tap_len: u16,
 }
 
@@ -1182,7 +1182,7 @@ fn pack_exact_kernel_limbs(
         let (ts, len) = (span.tap_start as usize, span.tap_len as usize);
         let raw_taps = &kernel.taps[ts..ts + len];
         let padded_len = len.next_multiple_of(4);
-        let sym_flag = if kernel.key.0 == 2 && is_exact_symmetric(raw_taps) {
+        let sym_flag = if kernel.key.0 <= 2 && is_exact_symmetric(raw_taps) {
             PhaseSpan::SYM_BIT
         } else {
             0
@@ -1465,6 +1465,8 @@ thread_local! {
     static EXACT_LIMBS_STRIDE2_8_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Stride-2 4-output AVX2 tail iterations on this thread.
     static EXACT_LIMBS_STRIDE2_4_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Stride-1 symmetric folded loop iterations on this thread.
+    static EXACT_LIMBS_STRIDE1_SYM_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Stride-2 symmetric folded loop iterations on this thread.
     static EXACT_LIMBS_STRIDE2_SYM_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Lane-0 `[p00, p01, p10, p11]` accumulators from the most recent folded block on this thread.
@@ -1694,21 +1696,143 @@ fn store_strided_4(out: &mut [f32], out_idx: usize, new_freq: usize, vals: [f32;
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+macro_rules! v4 {
+    ($w:expr) => {
+        bytemuck::must_cast([$w[0], $w[1], $w[2], $w[3]])
+    };
+}
+
+#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
+fn record_folded_lanes(a: [__m256i; 4]) {
+    let lanes: [[i64; 4]; 4] = bytemuck::must_cast(a);
+    EXACT_LIMBS_LAST_FOLDED_LANES
+        .with(|c| c.set([lanes[0][0], lanes[1][0], lanes[2][0], lanes[3][0]]));
+}
+
+/// Stride-1 AVX2 limb phase kernel; caller must pass `phase_taps` sliced to `span.raw_len()`
+/// (`&taps[ts..ts + span.raw_len()]`).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "phase loop geometry")]
 fn convolve_exact_phase_stride1_avx2(
     q_phase: &[i64],
     phase_taps: &[i64],
+    symmetric: bool,
     phase_blocks: usize,
     new_freq: usize,
     phase_idx: usize,
     output_scale: f64,
     out: &mut [f32],
 ) -> usize {
-    use std::arch::x86_64::{_mm256_set1_epi32, _mm256_setzero_si256};
+    use std::arch::x86_64::{_mm256_add_epi32, _mm256_set1_epi32, _mm256_setzero_si256};
     let len = phase_taps.len();
+    assert!(
+        !symmetric || (len > 0 && phase_taps.first() == phase_taps.last()),
+        "symmetric stride-1 phase taps must be non-empty and trimmed to raw_len"
+    );
+    if phase_blocks < 4 {
+        return 0;
+    }
     let tap_pairs: &[[i32; 2]] = bytemuck::cast_slice(phase_taps);
     let (mut b, mut out_idx) = (0_usize, phase_idx);
+    if symmetric && len > 0 {
+        let (half, is_odd) = (len / 2, len % 2 == 1);
+        while b + 8 <= phase_blocks {
+            #[cfg(test)]
+            {
+                EXACT_LIMBS_STRIDE1_8_ENTRIES.with(|c| c.set(c.get() + 1));
+                EXACT_LIMBS_STRIDE1_SYM_ENTRIES.with(|c| c.set(c.get() + 1));
+            }
+            let (mut a, mut p) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
+            if half > 0 {
+                let (la, lb) = (&q_phase[b..b + half + 3], &q_phase[b + 4..b + half + 7]);
+                let (ha, hb) = (
+                    &q_phase[b + len - half..b + len + 3],
+                    &q_phase[b + 4 + len - half..b + 4 + len + 3],
+                );
+                for ((((&[c0, c1], wa_lo), wa_hi), wb_lo), wb_hi) in tap_pairs[..half]
+                    .iter()
+                    .zip(la.windows(4))
+                    .zip(ha.windows(4).rev())
+                    .zip(lb.windows(4))
+                    .zip(hb.windows(4).rev())
+                {
+                    let (vc0, vc1) = (_mm256_set1_epi32(c0), _mm256_set1_epi32(c1));
+                    acc_limbs_4x2(&mut a, vc0, vc1, _mm256_add_epi32(v4!(wa_lo), v4!(wa_hi)));
+                    acc_limbs_4x2(&mut p, vc0, vc1, _mm256_add_epi32(v4!(wb_lo), v4!(wb_hi)));
+                }
+            }
+            if is_odd {
+                let [c0, c1] = tap_pairs[half];
+                let (vc0, vc1) = (_mm256_set1_epi32(c0), _mm256_set1_epi32(c1));
+                let (wa, wb) = (
+                    &q_phase[b + half..b + half + 4],
+                    &q_phase[b + 4 + half..b + 8 + half],
+                );
+                acc_limbs_4x2(&mut a, vc0, vc1, v4!(wa));
+                acc_limbs_4x2(&mut p, vc0, vc1, v4!(wb));
+            }
+            #[cfg(test)]
+            record_folded_lanes(a);
+            store_strided_4(
+                out,
+                out_idx,
+                new_freq,
+                limbs_to_f32x4_avx2(a[0], a[1], a[2], a[3], output_scale),
+            );
+            store_strided_4(
+                out,
+                out_idx + 4 * new_freq,
+                new_freq,
+                limbs_to_f32x4_avx2(p[0], p[1], p[2], p[3], output_scale),
+            );
+            b += 8;
+            out_idx += 8 * new_freq;
+        }
+        if b + 4 <= phase_blocks {
+            #[cfg(test)]
+            {
+                EXACT_LIMBS_STRIDE1_4_ENTRIES.with(|c| c.set(c.get() + 1));
+                EXACT_LIMBS_STRIDE1_SYM_ENTRIES.with(|c| c.set(c.get() + 1));
+            }
+            let mut a = [_mm256_setzero_si256(); 4];
+            if half > 0 {
+                for ((&[c0, c1], wl), wh) in tap_pairs[..half]
+                    .iter()
+                    .zip(q_phase[b..b + half + 3].windows(4))
+                    .zip(q_phase[b + len - half..b + len + 3].windows(4).rev())
+                {
+                    acc_limbs_4x2(
+                        &mut a,
+                        _mm256_set1_epi32(c0),
+                        _mm256_set1_epi32(c1),
+                        _mm256_add_epi32(v4!(wl), v4!(wh)),
+                    );
+                }
+            }
+            if is_odd {
+                let [c0, c1] = tap_pairs[half];
+                let wa = &q_phase[b + half..b + half + 4];
+                acc_limbs_4x2(
+                    &mut a,
+                    _mm256_set1_epi32(c0),
+                    _mm256_set1_epi32(c1),
+                    v4!(wa),
+                );
+            }
+            #[cfg(test)]
+            record_folded_lanes(a);
+            store_strided_4(
+                out,
+                out_idx,
+                new_freq,
+                limbs_to_f32x4_avx2(a[0], a[1], a[2], a[3], output_scale),
+            );
+            b += 4;
+        }
+        return b;
+    }
     while b + 8 <= phase_blocks {
         #[cfg(test)]
         EXACT_LIMBS_STRIDE1_8_ENTRIES.with(|c| c.set(c.get() + 1));
@@ -1716,18 +1840,8 @@ fn convolve_exact_phase_stride1_avx2(
         let (qa, qb) = (&q_phase[b..b + len + 3], &q_phase[b + 4..b + len + 7]);
         for ((&[c0, c1], wa), wb) in tap_pairs.iter().zip(qa.windows(4)).zip(qb.windows(4)) {
             let (vc0, vc1) = (_mm256_set1_epi32(c0), _mm256_set1_epi32(c1));
-            acc_limbs_4x2(
-                &mut a,
-                vc0,
-                vc1,
-                bytemuck::must_cast([wa[0], wa[1], wa[2], wa[3]]),
-            );
-            acc_limbs_4x2(
-                &mut p,
-                vc0,
-                vc1,
-                bytemuck::must_cast([wb[0], wb[1], wb[2], wb[3]]),
-            );
+            acc_limbs_4x2(&mut a, vc0, vc1, v4!(wa));
+            acc_limbs_4x2(&mut p, vc0, vc1, v4!(wb));
         }
         store_strided_4(
             out,
@@ -1753,7 +1867,7 @@ fn convolve_exact_phase_stride1_avx2(
                 &mut a,
                 _mm256_set1_epi32(c0),
                 _mm256_set1_epi32(c1),
-                bytemuck::must_cast([wa[0], wa[1], wa[2], wa[3]]),
+                v4!(wa),
             );
         }
         store_strided_4(
@@ -1765,20 +1879,6 @@ fn convolve_exact_phase_stride1_avx2(
         b += 4;
     }
     b
-}
-
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-macro_rules! v4 {
-    ($w:expr) => {
-        bytemuck::must_cast([$w[0], $w[1], $w[2], $w[3]])
-    };
-}
-
-#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
-fn record_folded_lanes(a: [__m256i; 4]) {
-    let lanes: [[i64; 4]; 4] = bytemuck::must_cast(a);
-    EXACT_LIMBS_LAST_FOLDED_LANES
-        .with(|c| c.set([lanes[0][0], lanes[1][0], lanes[2][0], lanes[3][0]]));
 }
 
 /// Strip-local scratch length (`2 * samples.div_ceil(2)`) for AVX2 stride-2 deinterleaving, or `0`
@@ -2296,7 +2396,8 @@ fn convolve_exact_strip_limbs_avx2<const MODE: u8>(
         let b = if MODE == 1 {
             convolve_exact_phase_stride1_avx2(
                 q_phase,
-                phase_taps,
+                &phase_taps[..span.raw_len()],
+                span.is_symmetric(),
                 phase_blocks,
                 new_freq,
                 phase_idx,
@@ -6024,14 +6125,17 @@ mod tests {
         fn exact_limbs_symmetric_fold_and_trimmed_taps_match_scalar() {
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             let output_scale = 2f64.powi(-102);
-            let sym2_count = || -> usize {
+            let sym_counts = || -> (usize, usize) {
                 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                 {
-                    super::super::EXACT_LIMBS_STRIDE2_SYM_ENTRIES.with(std::cell::Cell::get)
+                    (
+                        super::super::EXACT_LIMBS_STRIDE1_SYM_ENTRIES.with(std::cell::Cell::get),
+                        super::super::EXACT_LIMBS_STRIDE2_SYM_ENTRIES.with(std::cell::Cell::get),
+                    )
                 }
                 #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
                 {
-                    0
+                    (0, 0)
                 }
             };
 
@@ -6105,7 +6209,7 @@ mod tests {
                     }
                 };
                 #[cfg(target_arch = "x86_64")]
-                let poison_before_avx2 = poison_pad && blocks.is_multiple_of(4) && orig_freq == 2;
+                let poison_before_avx2 = poison_pad && blocks.is_multiple_of(4) && orig_freq <= 2;
                 #[cfg(target_arch = "x86_64")]
                 {
                     let span = k_limbs.phases[phase_idx];
@@ -6173,7 +6277,7 @@ mod tests {
                     output_scale,
                     &mut out_ref,
                 );
-                let s2_0 = sym2_count();
+                let (s1_0, s2_0) = sym_counts();
                 convolve_exact_strip(
                     &packed_q,
                     &k_limbs,
@@ -6183,17 +6287,24 @@ mod tests {
                     output_scale,
                     &mut out_got,
                 );
-                let s2_1 = sym2_count();
+                let (s1_1, s2_1) = sym_counts();
                 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                 if exact_limbs_supported() {
-                    let want_sym_iters = if orig_freq == 2 && expect_sym && raw_len > 0 {
+                    let want_sym_iters = if orig_freq <= 2 && expect_sym && raw_len > 0 {
                         blocks / 8 + (blocks % 8) / 4
                     } else {
                         0
                     };
+                    let want_pair = if orig_freq == 1 {
+                        (want_sym_iters, 0)
+                    } else if orig_freq == 2 {
+                        (0, want_sym_iters)
+                    } else {
+                        (0, 0)
+                    };
                     assert_eq!(
-                        s2_1 - s2_0,
-                        want_sym_iters,
+                        (s1_1 - s1_0, s2_1 - s2_0),
+                        want_pair,
                         "{label}: exact sym road count mismatch"
                     );
                     if let Some(want_lanes) = expect_lanes {
@@ -6205,7 +6316,7 @@ mod tests {
                         );
                     }
                 }
-                let _ = (s2_0, s2_1);
+                let _ = (s1_0, s2_0, s1_1, s2_1);
                 assert_eq!(bits(&out_got), bits(&out_ref), "{label}: parity mismatch");
 
                 #[cfg(target_arch = "x86_64")]
@@ -6231,227 +6342,227 @@ mod tests {
                 }
             };
 
-            let orig_freq = 2_usize;
-            run_case(
-                orig_freq,
-                3,
-                &[],
-                8,
-                0,
-                0,
-                None,
-                false,
-                false,
-                None,
-                &format!("empty of={orig_freq}"),
-            );
-            for raw_len in 1_usize..=32 {
-                let taps = make_sym_taps(raw_len);
-                for blocks in [4_usize, 8, 12] {
-                    run_case(
-                        orig_freq,
-                        3,
-                        &taps,
-                        blocks,
-                        0,
-                        0,
-                        None,
-                        true,
-                        true,
-                        None,
-                        &format!("sym of={orig_freq} len={raw_len} b={blocks}"),
-                    );
-                }
-            }
-            for raw_len in [1_usize, 2, 3, 4, 6, 7, 12, 13, 25] {
-                let taps = make_sym_taps(raw_len);
-                for (wo, prefix) in [(0_u16, 0_usize), (1, 0), (0, 7), (1, 13)] {
-                    for blocks in [12_usize, 13] {
+            for orig_freq in [1_usize, 2] {
+                run_case(
+                    orig_freq,
+                    3,
+                    &[],
+                    8,
+                    0,
+                    0,
+                    None,
+                    false,
+                    false,
+                    None,
+                    &format!("empty of={orig_freq}"),
+                );
+                for raw_len in 1_usize..=32 {
+                    let taps = make_sym_taps(raw_len);
+                    for blocks in [4_usize, 8, 12] {
                         run_case(
                             orig_freq,
                             3,
                             &taps,
                             blocks,
-                            wo,
-                            prefix,
+                            0,
+                            0,
                             None,
                             true,
                             true,
                             None,
-                            &format!(
-                                "offset of={orig_freq} len={raw_len} b={blocks} wo={wo} pre={prefix}"
-                            ),
+                            &format!("sym of={orig_freq} len={raw_len} b={blocks}"),
                         );
                     }
                 }
-                for blocks in [1_usize, 5, 7, 9, 13] {
-                    run_case(
-                        orig_freq,
-                        3,
-                        &taps,
-                        blocks,
-                        0,
-                        0,
-                        None,
-                        true,
-                        true,
-                        None,
-                        &format!("sym_rem of={orig_freq} len={raw_len} b={blocks}"),
-                    );
-                }
-            }
-
-            // Stride-1 and general kernels keep SYM_BIT clear here and trim portable pads.
-            for other_of in [1_usize, 3] {
-                let sym13 = make_sym_taps(13);
-                for blocks in [4_usize, 5] {
-                    run_case(
-                        other_of,
-                        3,
-                        &sym13,
-                        blocks,
-                        0,
-                        0,
-                        None,
-                        true,
-                        false,
-                        None,
-                        &format!("unfolded_of={other_of} b={blocks}"),
-                    );
-                }
-            }
-
-            // Raw-asymmetric phase whose 4-tap zero-padded table [0, 16, 16, 0] is symmetric.
-            run_case(
-                orig_freq,
-                3,
-                &[0_i64, 16, 16],
-                12,
-                0,
-                0,
-                None,
-                true,
-                false,
-                None,
-                &format!("asym_pad_sym of={orig_freq}"),
-            );
-            for raw_len in [4_usize, 7, 12, 13, 25] {
-                for pair_idx in [0_usize, raw_len / 2 - 1] {
-                    let mut taps = make_sym_taps(raw_len);
-                    taps[raw_len - 1 - pair_idx] += 1;
-                    run_case(
-                        orig_freq,
-                        3,
-                        &taps,
-                        12,
-                        0,
-                        0,
-                        None,
-                        true,
-                        false,
-                        None,
-                        &format!("asym of={orig_freq} len={raw_len} pair={pair_idx}"),
-                    );
-                    let mut small = vec![0_i64; raw_len];
-                    for k in 0..raw_len.div_ceil(2) {
-                        let v = (k as i64 + 1) * 16;
-                        small[k] = v;
-                        small[raw_len - 1 - k] = v;
+                for raw_len in [1_usize, 2, 3, 4, 6, 7, 12, 13, 25] {
+                    let taps = make_sym_taps(raw_len);
+                    for (wo, prefix) in [(0_u16, 0_usize), (1, 0), (0, 7), (1, 13)] {
+                        for blocks in [12_usize, 13] {
+                            run_case(
+                                orig_freq,
+                                3,
+                                &taps,
+                                blocks,
+                                wo,
+                                prefix,
+                                None,
+                                true,
+                                true,
+                                None,
+                                &format!(
+                                    "offset of={orig_freq} len={raw_len} b={blocks} wo={wo} pre={prefix}"
+                                ),
+                            );
+                        }
                     }
-                    small[raw_len - 1 - pair_idx] += 1;
-                    run_case(
-                        orig_freq,
-                        3,
-                        &small,
-                        12,
-                        0,
-                        0,
-                        None,
-                        true,
-                        false,
-                        None,
-                        &format!("asym_small of={orig_freq} len={raw_len} pair={pair_idx}"),
-                    );
+                    for blocks in [1_usize, 5, 7, 9, 13] {
+                        run_case(
+                            orig_freq,
+                            3,
+                            &taps,
+                            blocks,
+                            0,
+                            0,
+                            None,
+                            true,
+                            true,
+                            None,
+                            &format!("sym_rem of={orig_freq} len={raw_len} b={blocks}"),
+                        );
+                    }
                 }
-            }
 
-            // Extreme 4,095/4,096-tap inputs hitting +/-(2^63 - 2^32) in 4- and 8-output lanes.
-            const TAP_MAX: i64 = (1_i64 << 62) - 1;
-            const TAP_MIN: i64 = -(1_i64 << 62) + (1_i64 << 31);
-            for blocks in [4_usize, 8] {
-                for (raw_len, want_lanes) in [
-                    (
-                        4_096_usize,
-                        [
-                            9_223_363_236_466_790_400_i64,
-                            -9_223_372_032_559_808_512,
-                            9_223_363_236_466_790_400,
-                            -9_223_372_032_559_808_512,
-                        ],
-                    ),
-                    (
-                        4_095_usize,
-                        [
-                            9_221_111_438_801_637_375_i64,
-                            -9_221_120_232_747_171_840,
-                            9_221_111_438_801_637_375,
-                            -9_221_120_232_747_171_840,
-                        ],
-                    ),
-                ] {
-                    let taps = vec![TAP_MAX; raw_len];
-                    let q_len = (blocks - 1) * orig_freq + raw_len;
-                    let q_const = vec![-(1_i64 << 40) + ((1_i64 << 20) - 1); q_len];
+                // Raw-asymmetric phase whose 4-tap zero-padded table [0, 16, 16, 0] is symmetric.
+                run_case(
+                    orig_freq,
+                    3,
+                    &[0_i64, 16, 16],
+                    12,
+                    0,
+                    0,
+                    None,
+                    true,
+                    false,
+                    None,
+                    &format!("asym_pad_sym of={orig_freq}"),
+                );
+                for raw_len in [4_usize, 7, 12, 13, 25] {
+                    for pair_idx in [0_usize, raw_len / 2 - 1] {
+                        let mut taps = make_sym_taps(raw_len);
+                        taps[raw_len - 1 - pair_idx] += 1;
+                        run_case(
+                            orig_freq,
+                            3,
+                            &taps,
+                            12,
+                            0,
+                            0,
+                            None,
+                            true,
+                            false,
+                            None,
+                            &format!("asym of={orig_freq} len={raw_len} pair={pair_idx}"),
+                        );
+                        let mut small = vec![0_i64; raw_len];
+                        for k in 0..raw_len.div_ceil(2) {
+                            let v = (k as i64 + 1) * 16;
+                            small[k] = v;
+                            small[raw_len - 1 - k] = v;
+                        }
+                        small[raw_len - 1 - pair_idx] += 1;
+                        run_case(
+                            orig_freq,
+                            3,
+                            &small,
+                            12,
+                            0,
+                            0,
+                            None,
+                            true,
+                            false,
+                            None,
+                            &format!("asym_small of={orig_freq} len={raw_len} pair={pair_idx}"),
+                        );
+                    }
+                }
+
+                // Extreme 4,095/4,096-tap inputs hitting +/-(2^63 - 2^32) in 4- and 8-output lanes.
+                const TAP_MAX: i64 = (1_i64 << 62) - 1;
+                const TAP_MIN: i64 = -(1_i64 << 62) + (1_i64 << 31);
+                for blocks in [4_usize, 8] {
+                    for (raw_len, want_lanes) in [
+                        (
+                            4_096_usize,
+                            [
+                                9_223_363_236_466_790_400_i64,
+                                -9_223_372_032_559_808_512,
+                                9_223_363_236_466_790_400,
+                                -9_223_372_032_559_808_512,
+                            ],
+                        ),
+                        (
+                            4_095_usize,
+                            [
+                                9_221_111_438_801_637_375_i64,
+                                -9_221_120_232_747_171_840,
+                                9_221_111_438_801_637_375,
+                                -9_221_120_232_747_171_840,
+                            ],
+                        ),
+                    ] {
+                        let taps = vec![TAP_MAX; raw_len];
+                        let q_len = (blocks - 1) * orig_freq + raw_len;
+                        let q_const = vec![-(1_i64 << 40) + ((1_i64 << 20) - 1); q_len];
+                        run_case(
+                            orig_freq,
+                            1,
+                            &taps,
+                            blocks,
+                            0,
+                            0,
+                            Some(&q_const),
+                            true,
+                            true,
+                            Some(want_lanes),
+                            &format!("worst_const of={orig_freq} b={blocks} len={raw_len}"),
+                        );
+                    }
+                    let mut alt_taps = vec![0_i64; 4_096];
+                    for k in 0..2_048 {
+                        let v = if k % 2 == 0 { TAP_MAX } else { TAP_MIN };
+                        alt_taps[k] = v;
+                        alt_taps[4_095 - k] = v;
+                    }
+                    let q_len = (blocks - 1) * orig_freq + 4_096;
+                    let mut alt_q = vec![0_i64; q_len];
+                    for (i, slot) in alt_q.iter_mut().enumerate() {
+                        let mirror_i = i.min(4_095 - i.min(4_095));
+                        *slot = if mirror_i % 2 == 0 {
+                            1_i64 << 40
+                        } else {
+                            -(1_i64 << 40) + ((1_i64 << 20) - 1)
+                        };
+                    }
                     run_case(
                         orig_freq,
                         1,
-                        &taps,
+                        &alt_taps,
                         blocks,
                         0,
                         0,
-                        Some(&q_const),
+                        Some(&alt_q),
+                        false,
                         true,
-                        true,
-                        Some(want_lanes),
-                        &format!("worst_const of={orig_freq} b={blocks} len={raw_len}"),
+                        Some([
+                            0_i64,
+                            4_611_686_016_279_904_256,
+                            -4_611_681_618_233_395_200,
+                            9_223_372_032_559_808_512,
+                        ]),
+                        &format!("worst_alt of={orig_freq} b={blocks} len=4096"),
                     );
                 }
-                let mut alt_taps = vec![0_i64; 4_096];
-                for k in 0..2_048 {
-                    let v = if k % 2 == 0 { TAP_MAX } else { TAP_MIN };
-                    alt_taps[k] = v;
-                    alt_taps[4_095 - k] = v;
-                }
-                let q_len = (blocks - 1) * orig_freq + 4_096;
-                let mut alt_q = vec![0_i64; q_len];
-                for (i, slot) in alt_q.iter_mut().enumerate() {
-                    let mirror_i = i.min(4_095 - i.min(4_095));
-                    *slot = if mirror_i % 2 == 0 {
-                        1_i64 << 40
-                    } else {
-                        -(1_i64 << 40) + ((1_i64 << 20) - 1)
-                    };
-                }
+            }
+
+            // Symmetric general-ratio kernels keep SYM_BIT clear and trim portable pads.
+            let sym13 = make_sym_taps(13);
+            for blocks in [4_usize, 5] {
                 run_case(
-                    orig_freq,
-                    1,
-                    &alt_taps,
+                    3,
+                    2,
+                    &sym13,
                     blocks,
                     0,
                     0,
-                    Some(&alt_q),
-                    false,
+                    None,
                     true,
-                    Some([
-                        0_i64,
-                        4_611_686_016_279_904_256,
-                        -4_611_681_618_233_395_200,
-                        9_223_372_032_559_808_512,
-                    ]),
-                    &format!("worst_alt of={orig_freq} b={blocks} len=4096"),
+                    false,
+                    None,
+                    &format!("unfolded_of=3 b={blocks}"),
                 );
             }
 
+            const TAP_MAX: i64 = (1_i64 << 62) - 1;
             let over_len = MAX_RESAMPLE_KERNEL_LEN + 1;
             let over_kernel = pack_exact_kernel_limbs(
                 PolyphaseKernel {
@@ -6468,9 +6579,14 @@ mod tests {
             assert_eq!(over_kernel.phases[0].unpacked_len(), over_len);
             assert_eq!(PhaseSpan::unpadded(0, 0, 10_000).unpacked_len(), 10_000);
 
-            for (src, dst, want_s2_sym) in
-                [(48_000_usize, 24_000_usize, 32_usize), (16_000, 24_000, 32)]
-            {
+            for (src, dst, want_s1_sym, want_s2_sym) in [
+                (48_000_usize, 24_000_usize, 0_usize, 32_usize),
+                (16_000, 24_000, 0, 32),
+                (8_000, 24_000, 64, 0),
+                (12_000, 24_000, 128, 0),
+                (44_100, 24_000, 0, 0),
+                (22_050, 24_000, 0, 0),
+            ] {
                 let wide = f32::from_bits(0x3f7f_ffff);
                 let input: Vec<f32> = (0..515)
                     .map(|i| match i % 7 {
@@ -6482,20 +6598,20 @@ mod tests {
                         }
                     })
                     .collect();
-                let s2_0 = sym2_count();
+                let (s1_0, s2_0) = sym_counts();
                 let got = bandlimited_resample_exact(&input, src, dst).unwrap();
-                let s2_1 = sym2_count();
+                let (s1_1, s2_1) = sym_counts();
                 let want = super::exact_resample_scalar_ref(&input, src, dst);
                 assert_eq!(bits(&got), bits(&want), "shipped {src}->{dst}");
                 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                 if exact_limbs_supported() {
                     assert_eq!(
-                        s2_1 - s2_0,
-                        want_s2_sym,
-                        "exact stride2 sym count {src}->{dst}"
+                        (s1_1 - s1_0, s2_1 - s2_0),
+                        (want_s1_sym, want_s2_sym),
+                        "exact sym counts {src}->{dst}"
                     );
                 }
-                let _ = (s2_0, s2_1, want_s2_sym);
+                let _ = (s1_0, s2_0, s1_1, s2_1, want_s1_sym, want_s2_sym);
             }
         }
 
@@ -6663,6 +6779,32 @@ mod tests {
                     convolve_exact_strip(&[0_i64; 16], &kernel, 2, 1, 4, 2f64.powi(-102), &mut out);
                 },
             );
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        #[should_panic(
+            expected = "symmetric stride-1 phase taps must be non-empty and trimmed to raw_len"
+        )]
+        fn exact_limbs_stride1_refuses_asymmetric_sym_bit() {
+            assert!(
+                exact_limbs_supported(),
+                "symmetric stride-1 phase taps must be non-empty and trimmed to raw_len"
+            );
+            let mut kernel = pack_exact_kernel_limbs(
+                PolyphaseKernel {
+                    key: (1, 1),
+                    kernel_len: 3,
+                    taps: vec![0_i64, 16, 16],
+                    phases: vec![PhaseSpan::unpadded(0, 0, 3)],
+                    limbs: false,
+                },
+                true,
+            )
+            .unwrap();
+            kernel.phases[0].tap_len |= PhaseSpan::SYM_BIT;
+            let mut out = [0.0_f32; 4];
+            convolve_exact_strip(&[0_i64; 16], &kernel, 1, 1, 4, 2f64.powi(-102), &mut out);
         }
     }
 
