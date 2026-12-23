@@ -2539,7 +2539,12 @@ pub(crate) mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn f32_words(chunk: [u8; 16], scale: __m256, offset: __m256, divisor: __m256) -> [u8; 64] {
+    pub(super) fn f32_words(
+        chunk: [u8; 16],
+        scale: __m256,
+        offset: __m256,
+        divisor: __m256,
+    ) -> [u8; 64] {
         let [low, high] = widen(chunk);
         bytemuck::must_cast([
             _mm256_div_ps(scaled(low, scale, offset), divisor),
@@ -3780,6 +3785,35 @@ pub(crate) mod tests {
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect()
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    fn f32_words_from_scalars(chunk: [u8; 16], scale: f32, offset: f32, divisor: f32) -> [u8; 64] {
+        use core::arch::x86_64::_mm256_set1_ps;
+        avx2::f32_words(
+            chunk,
+            _mm256_set1_ps(scale),
+            _mm256_set1_ps(offset),
+            _mm256_set1_ps(divisor),
+        )
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(crate) fn avx2_f32_words_for_test(
+        chunk: [u8; 16],
+        scale: f32,
+        offset: f32,
+        divisor: f32,
+    ) -> [u8; 64] {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => f32_words_from_scalars(chunk, scale, offset, divisor),
+            _ => {
+                let _ = (chunk, scale, offset, divisor);
+                panic!("AVX2 required for avx2_f32_words_for_test");
+            }
+        }
     }
 
     #[test]
