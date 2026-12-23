@@ -10,8 +10,12 @@ use smg_worker::kv_events::{apply::convert_kv_block, batch_facts};
 use super::*;
 use crate::{
     policies::kv_index::event_monitor::recovery::{Cursor, GAP_CLEAR_THRESHOLD, RESTART_WINDOW},
-    routers::common::snapshot::test_support::kv_cache_cleared,
+    routers::{
+        common::snapshot::test_support::kv_cache_cleared, grpc::backend_client::BasicWorkerBuilder,
+    },
 };
+
+mod memory_returned;
 
 fn tokens_for(id: i64) -> Vec<u32> {
     (0..4u32).map(|i| (id as u32) * 16 + i).collect()
@@ -303,15 +307,7 @@ impl Sim {
                         .map(|block| convert_kv_block(block, seed))
                         .collect();
                     let parent = st.parent_block_hash.map(SequenceHash::from);
-                    if self
-                        .reference
-                        .apply_stored(self.worker, &blocks, parent)
-                        .is_err()
-                    {
-                        self.reference
-                            .apply_stored(self.worker, &blocks, None)
-                            .unwrap();
-                    }
+                    let _ = self.reference.apply_stored(self.worker, &blocks, parent);
                 }
                 kv_cache_event::Data::Removed(rm) => {
                     let hashes: Vec<SequenceHash> = rm
@@ -1422,17 +1418,19 @@ fn parentless_stores_are_counted_per_worker() {
             Some(3.0)
         );
         assert_eq!(sim.state.index.counters.parentless_stores, 1);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
         sim.deliver(&batch(3, None, vec![stored(Some(2), &[6])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
         );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
         sim.assert_matches_reference();
     });
 }
 
 #[test]
-fn cap_refusals_are_counted_per_worker_on_either_attempt() {
+fn cap_refusals_are_counted_per_worker_and_orphans_are_not_retried() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
     fn counter(handle: &PrometheusHandle, name: &str) -> Option<f64> {
@@ -1474,7 +1472,16 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         );
         assert_eq!(sim.state.index.counters.cap_refused_stores, 1);
         assert_eq!(sim.state.index.counters.cap_refused_blocks, 1);
-        sim.feed(&batch(3, None, vec![stored(Some(99), &[1, 2_000_001])]));
+        sim.feed(&batch(3, None, vec![stored(Some(1), &[2_000_001])]));
+        assert_eq!(
+            counter(&handle, "smg_kv_event_cap_refused_stores_total"),
+            Some(2.0)
+        );
+        assert_eq!(
+            counter(&handle, "smg_kv_event_cap_refused_blocks_total"),
+            Some(2.0)
+        );
+        sim.feed(&batch(4, None, vec![stored(Some(99), &[1, 2_000_002])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_cap_refused_stores_total"),
             Some(2.0)
@@ -1486,6 +1493,10 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
+        );
+        assert_eq!(
+            counter(&handle, "smg_kv_event_parentless_blocks_total"),
+            Some(2.0)
         );
         assert_eq!(
             sim.indexer.worker_block_count(sim.worker),
@@ -1622,6 +1633,7 @@ fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
             RankTarget {
                 worker_id: sim.worker,
                 worker_url: "grpc://w1:9000".to_string(),
+                worker: Arc::new(BasicWorkerBuilder::new("grpc://w1:9000").build()),
                 index: WorkerIndexState::default(),
             },
         ),
@@ -1630,6 +1642,7 @@ fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
             RankTarget {
                 worker_id: rank1_id,
                 worker_url: rank1_url.to_string(),
+                worker: Arc::new(BasicWorkerBuilder::new(rank1_url).build()),
                 index: WorkerIndexState::default(),
             },
         ),
@@ -1712,6 +1725,7 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
                 RankTarget {
                     worker_id: sim.worker,
                     worker_url: "grpc://w1:9000".to_string(),
+                    worker: Arc::new(BasicWorkerBuilder::new("grpc://w1:9000").build()),
                     index: WorkerIndexState::default(),
                 },
             ),
@@ -1720,6 +1734,7 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
                 RankTarget {
                     worker_id: rank1_id,
                     worker_url: rank1_url.to_string(),
+                    worker: Arc::new(BasicWorkerBuilder::new(rank1_url).build()),
                     index: WorkerIndexState::default(),
                 },
             ),

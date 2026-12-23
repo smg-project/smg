@@ -8,14 +8,17 @@ use smg_worker::identity::basic::Worker;
 
 use super::{super::request::shown, admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
-use crate::engine::decision::{Decision, Shed};
+use crate::engine::{
+    decision::{Decision, Shed},
+    in_process::pair::shed_over,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
         decision_engine::DecisionRefused,
         framework::{Canary, EncodeItems, NumberHolds, ShedOver},
-        in_process::{call::ASKS, lists::LentList, pair::shed_over, request::WorkerRule, Loaded},
+        in_process::{call::ASKS, lists::LentList, request::WorkerRule, Loaded},
         view::Phase,
         Demands, EncodeLists, PairLists, WorkerLists,
     },
@@ -44,10 +47,15 @@ fn held_miss(unplaced: Unplaced, unsent: Option<PairSide>) -> Unplaced {
     match unplaced {
         Unplaced::NoWorkers => missed(unsent),
         Unplaced::Shed {
-            reason: ShedReason::NoEndpoints | ShedReason::Saturated,
+            reason: reason @ (ShedReason::NoEndpoints | ShedReason::Saturated),
             side,
             ..
-        } => missed(side),
+        } => {
+            if reason == ShedReason::Saturated {
+                let _ = super::super::refusal::take_overload_block();
+            }
+            missed(side)
+        }
         other => other,
     }
 }
@@ -60,14 +68,18 @@ fn for_encoders(unplaced: &Unplaced, call: &Call) -> bool {
             emptied_by,
             side,
             ..
-        } => encoders_shed(reason, emptied_by, side),
+        } => encoders_shed(reason, emptied_by, side, call.shed_over.get()),
         _ => false,
     }
 }
 
-/// Read behind the shed, ahead of anything else its thread asks ([`shed_over`]).
-fn encoders_shed(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -> bool {
-    let over_encoders = || shed_over() == Some(ShedOver::Encoders);
+fn encoders_shed(
+    reason: ShedReason,
+    emptied_by: &str,
+    side: Option<PairSide>,
+    over: Option<ShedOver>,
+) -> bool {
+    let over_encoders = || over == Some(ShedOver::Encoders);
     match (reason, side) {
         (ShedReason::Saturated, _) => over_encoders(),
         (ShedReason::NoEndpoints, None) => match emptied_by {
@@ -79,18 +91,23 @@ fn encoders_shed(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -
     }
 }
 
-fn decodes_refused(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -> bool {
+fn decodes_refused(
+    reason: ShedReason,
+    emptied_by: &str,
+    side: Option<PairSide>,
+    over: Option<ShedOver>,
+) -> bool {
     reason == ShedReason::NoEndpoints
         && side.is_none()
         && emptied_by == PLACES
-        && shed_over() == Some(ShedOver::Decodes)
+        && over == Some(ShedOver::Decodes)
 }
 
 #[cfg(feature = "controller")]
 pub(crate) fn held_encode_answer(decision: Decision) -> Decision {
     let stands = matches!(
         &decision,
-        Decision::Shed(shed) if encoders_shed(shed.reason, shed.emptied_by, shed.side)
+        Decision::Shed(shed) if encoders_shed(shed.reason, shed.emptied_by, shed.side, shed_over())
     );
     if stands {
         decision
@@ -118,7 +135,9 @@ pub(crate) fn held_answer(decision: Decision) -> Decision {
 #[cfg(feature = "controller")]
 pub(crate) fn decode_alone_answer(decision: Decision) -> Decision {
     match decision {
-        Decision::Shed(shed) if decodes_refused(shed.reason, shed.emptied_by, shed.side) => {
+        Decision::Shed(shed)
+            if decodes_refused(shed.reason, shed.emptied_by, shed.side, shed_over()) =>
+        {
             missed_behind(shed, Some(PairSide::Decode))
         }
         other => other,
@@ -234,7 +253,7 @@ fn number_on(
         Ok(takers.map(|takers| {
             let headers = takers
                 .reads_headers()
-                .then(|| shown(spec, request.headers, |_| None));
+                .then(|| shown(spec, request.headers, None));
             let slice = headers.as_ref().map_or(&[][..], |h| h.as_slice());
             request.match_single(spec, takers, slice).0
         }))
@@ -367,15 +386,6 @@ fn sides_reading(
         None => bindings.names_worker_on(request.model),
         Some(at) => bindings.names_worker_at(at),
     }
-}
-
-#[cfg(feature = "follower")]
-pub(super) fn a_side_reads(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'_>,
-    taken: Option<u32>,
-) -> bool {
-    sides_reading(engine, request, taken) != [false; 2]
 }
 
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
@@ -619,6 +629,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         let lent = WorkerLists::Encode(held_to);
         let placed =
             super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, &mut call);
+        let over = call.shed_over.get();
         placed.map_err(|unplaced| match unplaced {
             Unplaced::NoWorkers if !call.past_encoder => missed(call.unsent),
             Unplaced::Shed {
@@ -626,7 +637,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
                 emptied_by,
                 side,
                 ..
-            } if decodes_refused(reason, emptied_by, side) => missed(Some(PairSide::Decode)),
+            } if decodes_refused(reason, emptied_by, side, over) => missed(Some(PairSide::Decode)),
             other => other,
         })
     }

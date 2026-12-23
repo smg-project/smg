@@ -8,14 +8,20 @@ Its gateways follow that controller and place no request by themselves while it 
 1. The mock workers, as in every cell.
 2. The leading replica, named by the first entry of `controller.replicas`.
    It reads the cell's `spec.yaml` and watches a manifest of the workers, `workers.json` in the run folder.
+   For disaggregated roles, the manifest carries each worker's `worker_type` and `bootstrap_port`, and the replica starts with `--pd-disaggregation` or `--epd-disaggregation`.
    Its file discovery reconciles the manifest at startup and on every `join`, `leave` or `replace` step.
    It reads each worker's load every 100 ms over HTTP.
-3. Each gateway of `gateways`, in order, with `--grand-central-address` and the same spec file.
+3. Each gateway of `gateways`, in order, with `--grand-central-address`, `HOSTNAME=gateway-e2e` (so its stated controller identity is `gateway-e2e-<port>`), and the same spec file.
    It is given no worker and reads no load: it follows the controller's worker list.
 
 The bed is up once the controller answers ready and each gateway lists every worker as healthy.
 The cell's first request may go out at once: no step waits for a load report.
 A `send` names its gateway with `via` (unwritten, the first), and a `metric` names a gateway, the leader or `each` gateway with `of`.
+
+## A gateway that restarts or is replaced
+
+A script can end a gateway with `kill`, restart it under the same name with `restart` (same ports, so the same `gateway-e2e-<port>` identity and immediate lease release on its first `Hello`), or replace it under a new name with `replace` (new loopback ports, so a new `gateway-e2e-<port>` identity while the old name's leases stay counted through its 10 s grace period).
+Any open requests held by that gateway are kept connected across `SIGKILL` so no client-disconnect release precedes the crash, then discarded once the process is reaped.
 
 ## A controller that fails
 

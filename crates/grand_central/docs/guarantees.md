@@ -102,7 +102,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | An incoming `Decide` frame, unknown fields included | 64 KiB |
 | A request ID | 1 to 256 bytes |
 | The headers of a request | 256, at positions 0 to 255 |
-| The credits of a decide stream | 128 |
+| The credits of a decide stream | 1,024 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
@@ -346,14 +346,22 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
-- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
-  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
-  Older peers can still follow without copies.
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies` and changed-only deltas with the request header `x-smg-rate-limit-deltas` set to `1`.
+  The leader confirms with `x-smg-rate-limit-copies` and `x-smg-rate-limit-deltas` set to `1`.
+  Older peers still follow with whole-table copies (`base_seq` zero) or without copies.
+
+- Live per-tenant deltas set `RateLimitCopy.base_seq` to the standby's installed sequence for that limit.
+  Omitted keyed tenants keep spending, zero amounts remove one, and mismatches or gaps send a whole-table copy (`base_seq` zero).
+  Deltas repeat both fallback rows in full whenever nonzero; omitting them resets both budgets to zero.
 
 - On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
   Each field is a big-endian 64-bit integer.
   Each position covers installed spending in the hello's term.
   Zero means the limit still needs its first copy.
+
+- A standby sending the request header `x-smg-rate-limit-fallbacks` set to `1` also receives fallback spending for each by-tenant limit.
+  When fallback spending is nonzero, the final page appends two rows with no fingerprint under the default budget: no-tenant then past-bound.
+  A standby without the header receives only the tenant rows.
 
 - With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
   Pointers earn no credit.
@@ -902,14 +910,15 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 ### From a spec store
 
-- `--spec-store` uses an existing directory with a lock and support for hard links.
-  It runs with a process-local lease.
+- The standalone controller CLI no longer accepts `--spec-store` and requires `--spec-file`.
+  Write RPCs (`APPLY_MODE_ENFORCE`, `APPLY_MODE_AUDIT` and `RollbackPolicySpec`) return `UNIMPLEMENTED`.
+  The library's `Controller::spec_store` still uses an existing directory with a lock and support for hard links, with a process-local lease.
 
-- Startup loads the newest file that runs, or starts with no spec in an empty store.
-  An empty store can report ready.
-  Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
+- Startup loads the newest file that runs.
+  An empty directory is refused at bind time, because write RPCs return `UNIMPLEMENTED` and no first apply can arrive.
+  Preload a generation file or use `spec_file`.
 
-- Enforce persists before publishing, and retains the newest eight files normally.
+- The store is read-only through `Controller`: no RPC persists new files to it, and files already on disk stay as preloaded.
 
 - A competing start waits up to the shutdown grace for the lock.
 
@@ -921,7 +930,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
 
-- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until the host's store runs a generation above them.
   It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
 
 - A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
@@ -935,22 +944,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The read call refuses a file over the size bound, by that bound.
 
-- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
+- A dry run takes a number above any refused file on disk; write modes and `RollbackPolicySpec` return `UNIMPLEMENTED`.
 
 - Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
 
-- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
-  The running spec applied again is no change, and is answered, as is an audit that composes it again.
+- Where a refused file holds the largest number a `u64` holds, no number is left: a dry run of a changed spec is refused as `no number is left`.
+  A dry run of the running spec is answered as no change.
 
-- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
-
-**A generation the store refuses behind its write.**
-
-- If the file cannot be removed, the apply fails as `not persisted` and says both.
-
-- The store tries to remove that file again before its next write.
-
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
+- To go on from there, stop the controller and move that file out of the store before restarting.
 
 ### Generation numbers
 
@@ -958,7 +959,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A file can claim a higher number.
   Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
-- Enforce through the store takes the next number.
+- A dry run against a preloaded store takes the next number above the highest generation on file.
 
 - Changed content under the standing number, a stale number, or an out-of-order store number is refused.
 
@@ -968,37 +969,28 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 ### The three calls
 
-- `ApplyPolicySpec` requires a mode.
-  Use `yaml` or `json` for the spec's format.
+- `ApplyPolicySpec` serves `APPLY_MODE_DRY_RUN` only, with `yaml` or `json` as the format.
+  `APPLY_MODE_ENFORCE` and `APPLY_MODE_AUDIT` return `UNIMPLEMENTED`.
+  An omitted or unknown mode returns `INVALID_ARGUMENT`.
 
-- `DRY_RUN` on either source checks the candidate under that source's rules.
-  `ENFORCE` writes only under a store.
-  `AUDIT` runs under either source, and writes only under a store.
-
-- Both can take the current `expected_digest` as a guard.
+- `DRY_RUN` checks the candidate spec against the running generation and changes nothing.
+  It can take the current `expected_digest` as a guard.
 
 - A verdict can include before and after needs, or one issue with a field path when one applies.
-
-- `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
+  Every `DRY_RUN` answer carries `read_only` true.
 
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held.
   It returns `NOT_FOUND` when none is held.
 
-- A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`.
-  A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
+- A controller with no spec source and no spec held serves neither `GetPolicySpec` nor `ApplyPolicySpec`: both return `UNIMPLEMENTED`.
+  A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, `ApplyPolicySpec` dry-run where it leads.
 
-- `RollbackPolicySpec` under a store reapplies a named retained generation using a new number.
-  A rollback to the spec that stands changes nothing.
+- `RollbackPolicySpec` returns `UNIMPLEMENTED` on every controller.
+  Edit `--spec-file` to change or roll back the policy spec.
 
-- Enforce and rollback under a file return `read_only` before the spec is validated.
-  An audit there is taken: see [An audit under a file](#an-audit-under-a-file).
+- The dry-run queue has room for up to 32 waiting.
 
-- A replica built with no source takes no audit.
-  `AUDIT` there returns `read_only` as `ENFORCE` does: it has no file whose next spec would end one.
-
-- Each dry-run and write queue has room for up to 32 waiting.
-
-- Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
+- Dry runs use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
 
 ### An audit
 
@@ -1195,7 +1187,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
-- So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
+- So it is for a controller with no spec source and for a new leader awaiting its first spec.
 
 **A file lease on slow storage.**
 
@@ -1338,8 +1330,11 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Overflow or longer names collapse to `other`, shared with a profile named `other`.
   Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
 
+- Up to 1,024 distinct plugin names per process (at most 256 bytes each) are kept for the life of the process.
+  Reloading an already-kept plugin name reuses its entry; loading a new distinct plugin name beyond either limit is refused.
+
 - A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
-  The name of a header that a key source reads is kept for the life of the process.
+  Routing-key header names stay owned by their key sources and are released when no spec or caller holds them.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.

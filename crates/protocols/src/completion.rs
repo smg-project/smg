@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, marker::PhantomData};
 
 use serde::{
     de::{self, SeqAccess, Visitor},
@@ -198,10 +198,47 @@ impl<'de> de::DeserializeSeed<'de> for NullBoolSeed {
     }
 }
 
+struct OptSeed<const SLOT: u8, T>(PhantomData<T>);
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> de::DeserializeSeed<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> Visitor<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("option")
+    }
+
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
+}
+
 macro_rules! completion_request_fields {
     (@read plain, $map:expr) => { $map.next_value() };
     (@read null_false, $map:expr) => { $map.next_value_seed(NullBoolSeed(false)) };
     (@read null_true, $map:expr) => { $map.next_value_seed(NullBoolSeed(true)) };
+    (@fast plain, $b:expr, $s:expr) => { fast_json::read_plain_field($b, $s) };
+    (@fast null_false, $b:expr, $s:expr) => { fast_json::read_bool_field($b, $s, false) };
+    (@fast null_true, $b:expr, $s:expr) => { fast_json::read_bool_field($b, $s, true) };
     (@init plain) => { None };
     (@init null_false) => { false };
     (@init null_true) => { default_true() };
@@ -247,12 +284,30 @@ macro_rules! completion_request_fields {
         const _: () = assert!(CompletionRequestField::COUNT <= u64::BITS as usize);
 
         #[inline(always)]
-        fn empty_completion_request() -> CompletionRequest {
-            CompletionRequest {
-                model: String::new(),
-                prompt: CompletionPrompt::Text(String::new()),
+        fn completion_request_with(
+            model: String,
+            prompt: CompletionPrompt,
+            max_tokens: Option<u32>,
+            temperature: Option<f32>,
+        ) -> CompletionRequest {
+            let other = Map::new();
+            let mut req = CompletionRequest {
+                model,
+                prompt,
                 $( $field: completion_request_fields!(@init $kind), )*
-                other: Map::new(),
+                other,
+            };
+            req.max_tokens = max_tokens;
+            req.temperature = temperature;
+            req
+        }
+
+        #[cfg(feature = "axum")] #[inline(never)]
+        fn fast_read_optional<'a>(f: CompletionRequestField, s: &'a str, r: &mut CompletionRequest) -> Option<&'a str> {
+            match f {
+                CompletionRequestField::Model => fast_json::read_plain_field(s, &mut r.model),
+                CompletionRequestField::Prompt => fast_json::read_plain_field(s, &mut r.prompt),
+                $( CompletionRequestField::$variant => completion_request_fields!(@fast $kind, s, &mut r.$field), )*
             }
         }
 
@@ -321,10 +376,84 @@ completion_request_fields! {
     SessionParams => session_params : plain, ReturnHiddenStates => return_hidden_states : null_false, SamplingSeed => sampling_seed : plain, Rid => rid : plain,
 }
 
+#[inline(never)]
+fn lookup_optional_or_unknown_completion_key(
+    slot: &mut Option<String>,
+    key: &str,
+) -> Option<CompletionRequestField> {
+    if let Some(field) = CompletionRequestField::optional_from_str(key) {
+        return Some(field);
+    }
+    *slot = Some(key.to_owned());
+    None
+}
+
 #[cold]
 #[inline(never)]
-fn store_unknown_completion_key(slot: &mut Option<String>, key: &str) {
-    *slot = Some(key.to_owned());
+fn lookup_optional_or_store_owned_completion_key(
+    slot: &mut Option<String>,
+    key: String,
+) -> Option<CompletionRequestField> {
+    if let Some(field) = CompletionRequestField::optional_from_str(&key) {
+        return Some(field);
+    }
+    *slot = Some(key);
+    None
+}
+
+struct FastCompletionKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for FastCompletionKeySeed<'_> {
+    type Value = Option<CompletionRequestField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FastCompletionKeySeed<'_> {
+    type Value = Option<CompletionRequestField>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        match value {
+            "model" => Ok(Some(CompletionRequestField::Model)),
+            "prompt" => Ok(Some(CompletionRequestField::Prompt)),
+            "max_tokens" => Ok(Some(CompletionRequestField::MaxTokens)),
+            "temperature" => Ok(Some(CompletionRequestField::Temperature)),
+            _ => Ok(lookup_optional_or_unknown_completion_key(self.0, value)),
+        }
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        match value.as_str() {
+            "model" => Ok(Some(CompletionRequestField::Model)),
+            "prompt" => Ok(Some(CompletionRequestField::Prompt)),
+            "max_tokens" => Ok(Some(CompletionRequestField::MaxTokens)),
+            "temperature" => Ok(Some(CompletionRequestField::Temperature)),
+            _ => Ok(lookup_optional_or_store_owned_completion_key(self.0, value)),
+        }
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
 }
 
 struct CompletionRequestKeySeed<'a>(&'a mut Option<String>);
@@ -347,7 +476,7 @@ impl<'de> Visitor<'de> for CompletionRequestKeySeed<'_> {
         if let Some(field) = CompletionRequestField::from_str(value) {
             return Ok(Some(field));
         }
-        store_unknown_completion_key(self.0, value);
+        *self.0 = Some(value.to_owned());
         Ok(None)
     }
     #[inline]
@@ -384,71 +513,848 @@ fn insert_unknown_completion_field<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-#[inline(always)]
-fn read_completion_map<'de, A: de::MapAccess<'de>>(
-    map: &mut A,
-    req: &mut CompletionRequest,
-) -> Result<(), A::Error> {
-    let mut seen: u64 = 0;
-    let mut unknown_key: Option<String> = None;
-    while let Some(field) = map.next_key_seed(CompletionRequestKeySeed(&mut unknown_key))? {
-        let Some(known) = field else {
-            insert_unknown_completion_field(&mut req.other, &mut unknown_key, map)?;
-            continue;
-        };
-        let bit = 1u64 << (known as u8);
-        if seen & bit != 0 {
-            return Err(de::Error::duplicate_field(known.name()));
-        }
-        seen |= bit;
-        match known {
-            CompletionRequestField::Model => write_fresh_field(&mut req.model, map.next_value()?),
-            CompletionRequestField::Prompt => write_fresh_field(&mut req.prompt, map.next_value()?),
-            CompletionRequestField::MaxTokens => {
-                write_fresh_field(&mut req.max_tokens, map.next_value()?);
-            }
-            CompletionRequestField::Temperature => {
-                write_fresh_field(&mut req.temperature, map.next_value()?);
-            }
-            optional => {
-                seen = finish_completion_optional(optional, map, req, seen)?;
-                break;
-            }
-        }
-    }
+#[cold]
+#[inline(never)]
+fn missing_required_completion_field<E: de::Error>(seen: u64) -> E {
     if seen & (1u64 << (CompletionRequestField::Model as u8)) == 0 {
-        return Err(de::Error::missing_field("model"));
+        de::Error::missing_field("model")
+    } else {
+        de::Error::missing_field("prompt")
     }
-    if seen & (1u64 << (CompletionRequestField::Prompt as u8)) == 0 {
-        return Err(de::Error::missing_field("prompt"));
+}
+
+struct CompletionHot {
+    model: String,
+    prompt: CompletionPrompt,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+}
+
+struct CompletionPartial {
+    model: Option<String>,
+    prompt: Option<CompletionPrompt>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+}
+
+#[cold]
+#[inline(never)]
+fn empty_completion_request_fallback() -> CompletionRequest {
+    completion_request_with(
+        String::new(),
+        CompletionPrompt::Text(String::new()),
+        None,
+        None,
+    )
+}
+
+#[inline(never)]
+fn finish_completion_in_slot<'de, A: de::MapAccess<'de>>(
+    full: &mut Option<CompletionRequest>,
+    first: Option<CompletionRequestField>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+    mut seen: u64,
+    partial: CompletionPartial,
+) -> Result<(), A::Error> {
+    const REQUIRED_MASK: u64 = (1u64 << (CompletionRequestField::Model as u8))
+        | (1u64 << (CompletionRequestField::Prompt as u8));
+
+    *full = Some(completion_request_with(
+        partial.model.unwrap_or_default(),
+        partial
+            .prompt
+            .unwrap_or_else(|| CompletionPrompt::Text(String::new())),
+        partial.max_tokens,
+        partial.temperature,
+    ));
+    let Some(req) = full.as_mut() else {
+        return Ok(());
+    };
+    if let Some(optional) = first {
+        seen = finish_completion_optional(optional, map, req, seen)?;
+    } else {
+        let key = unknown_key.take().unwrap_or_default();
+        req.other.insert(key, map.next_value()?);
+        while let Some(field) = map.next_key_seed(CompletionRequestKeySeed(unknown_key))? {
+            let Some(known) = field else {
+                let key = unknown_key.take().unwrap_or_default();
+                req.other.insert(key, map.next_value()?);
+                continue;
+            };
+            let bit = 1u64 << (known as u8);
+            if seen & bit != 0 {
+                return Err(de::Error::duplicate_field(known.name()));
+            }
+            seen |= bit;
+            seen = finish_completion_optional(known, map, req, seen)?;
+            break;
+        }
+    }
+    if seen & REQUIRED_MASK != REQUIRED_MASK {
+        return Err(missing_required_completion_field(seen));
     }
     Ok(())
 }
 
-struct CompletionRequestVisitor;
+/// In-place `Visitor` for [`CompletionRequest`]: keeps hot 4-field
+/// requests on four stack locals so `Deserialize::deserialize` writes wire
+/// defaults directly into the return slot with zero struct copies, while
+/// optional/unknown requests populate `full` in place with `Value = ()`.
+struct CompletionRequestSeed<'a> {
+    hot: &'a mut Option<CompletionHot>,
+    full: &'a mut Option<CompletionRequest>,
+}
 
-impl<'de> Visitor<'de> for CompletionRequestVisitor {
-    type Value = CompletionRequest;
+impl<'de> Visitor<'de> for CompletionRequestSeed<'_> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("struct CompletionRequest")
     }
 
     #[inline(never)]
-    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut out: Result<CompletionRequest, A::Error> = Ok(empty_completion_request());
-        if let Ok(req) = &mut out {
-            if let Err(err) = read_completion_map(&mut map, req) {
-                out = Err(err);
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen: u64 = 0;
+        let mut model: Option<String> = None;
+        let mut prompt: Option<CompletionPrompt> = None;
+        let mut max_tokens: Option<u32> = None;
+        let mut temperature: Option<f32> = None;
+        let mut unknown_key: Option<String> = None;
+
+        while let Some(field) = map.next_key_seed(FastCompletionKeySeed(&mut unknown_key))? {
+            let Some(known) = field else {
+                return finish_completion_in_slot(
+                    self.full,
+                    None,
+                    &mut unknown_key,
+                    &mut map,
+                    seen,
+                    CompletionPartial {
+                        model,
+                        prompt,
+                        max_tokens,
+                        temperature,
+                    },
+                );
+            };
+            let bit = 1u64 << (known as u8);
+            if seen & bit != 0 {
+                return Err(de::Error::duplicate_field(known.name()));
+            }
+            seen |= bit;
+            match known {
+                CompletionRequestField::Model => model = Some(map.next_value()?),
+                CompletionRequestField::Prompt => prompt = Some(map.next_value()?),
+                CompletionRequestField::MaxTokens => {
+                    max_tokens = map.next_value_seed(OptSeed::<0, u32>(PhantomData))?;
+                }
+                CompletionRequestField::Temperature => {
+                    temperature = map.next_value_seed(OptSeed::<1, f32>(PhantomData))?;
+                }
+                optional => {
+                    return finish_completion_in_slot(
+                        self.full,
+                        Some(optional),
+                        &mut unknown_key,
+                        &mut map,
+                        seen,
+                        CompletionPartial {
+                            model,
+                            prompt,
+                            max_tokens,
+                            temperature,
+                        },
+                    );
+                }
             }
         }
-        out
+        let Some(model) = model else {
+            return Err(missing_required_completion_field(0));
+        };
+        let Some(prompt) = prompt else {
+            return Err(missing_required_completion_field(
+                1u64 << (CompletionRequestField::Model as u8),
+            ));
+        };
+        *self.hot = Some(CompletionHot {
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+        });
+        Ok(())
     }
 }
 
 impl<'de> Deserialize<'de> for CompletionRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(CompletionRequestVisitor)
+        let mut hot: Option<CompletionHot> = None;
+        let mut full: Option<CompletionRequest> = None;
+        deserializer.deserialize_map(CompletionRequestSeed {
+            hot: &mut hot,
+            full: &mut full,
+        })?;
+        if let Some(h) = hot {
+            Ok(completion_request_with(
+                h.model,
+                h.prompt,
+                h.max_tokens,
+                h.temperature,
+            ))
+        } else if let Some(req) = full {
+            Ok(req)
+        } else {
+            Ok(empty_completion_request_fallback())
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) use fast_json::typed_poll_completion;
+
+#[cfg(feature = "axum")]
+mod fast_json {
+    use std::task::Poll;
+
+    use super::{CompletionRequestField as F, *};
+    use crate::{
+        rerank::fast_json::{read_str, read_str_body},
+        validated::{check, poll_stock_ready, ValidatedJson},
+    };
+
+    pub(crate) type CompletionSlot =
+        Poll<Result<ValidatedJson<CompletionRequest>, axum::response::Response>>;
+    const M_BIT: u64 = 1 << F::Model as u8;
+    const P_BIT: u64 = 1 << F::Prompt as u8;
+    const REQ: u64 = M_BIT | P_BIT;
+
+    #[inline(always)]
+    fn mark(seen: &mut u64, f: F) -> Option<()> {
+        let bit = 1 << f as u8;
+        ((*seen & bit) == 0).then_some(())?;
+        *seen |= bit;
+        Some(())
+    }
+
+    #[inline(always)]
+    fn skip_ws(s: &str) -> &str {
+        if s.as_bytes().first().is_some_and(|&c| c <= b' ') {
+            skip_ws_slow(s)
+        } else {
+            s
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_ws_slow(s: &str) -> &str {
+        s.trim_start_matches([' ', '\t', '\n', '\r'])
+    }
+
+    #[inline(always)]
+    fn scan_quoted(input: &str) -> Option<(&str, &str)> {
+        read_str_body(input.strip_prefix('"')?)
+    }
+
+    #[inline(always)]
+    fn unescape_key<'a, 'b>(input: &'a str, buf: &'b mut [u8; 32]) -> Option<(&'b str, &'a str)> {
+        let rest = input.strip_prefix('"')?;
+        let (b, mut seg, mut i, mut n, mut enc) =
+            (rest.as_bytes(), 0usize, 0usize, 0usize, [0u8; 4]);
+        let mut push = |t: &str| {
+            buf.get_mut(n..n + t.len())?.copy_from_slice(t.as_bytes());
+            n += t.len();
+            Some(())
+        };
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    push(rest.get(seg..i)?)?;
+                    return Some((std::str::from_utf8(buf.get(..n)?).ok()?, rest.get(i + 1..)?));
+                }
+                0..0x20 => return None,
+                b'\\' => {
+                    push(rest.get(seg..i)?)?;
+                    let ch = match *b.get(i + 1)? {
+                        b'u' => {
+                            let h = rest
+                                .get(i + 2..i + 6)
+                                .filter(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))?;
+                            i += 4;
+                            char::from_u32(u32::from(u16::from_str_radix(h, 16).ok()?))?
+                        }
+                        c => b"\"\\/\x08\x0c\n\r\t"[b"\"\\/bfnrt".iter().position(|&x| x == c)?]
+                            .into(),
+                    };
+                    i += 2;
+                    push(ch.encode_utf8(&mut enc))?;
+                    seg = i;
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn read_s(input: &str) -> Option<(String, &str)> {
+        let mut o = String::new();
+        read_str(input, &mut o).map(|r| (o, r))
+    }
+
+    #[inline(always)]
+    fn read_opt_num(text: &str, frac_ok: bool) -> Option<(Option<(u64, u8)>, &str)> {
+        let (bytes, first) = (text.as_bytes(), *text.as_bytes().first()?);
+        if first == b'n' {
+            return Some((None, text.strip_prefix("null")?));
+        }
+        let d = first.checked_sub(b'0')?;
+        (d < 10 && (d != 0 || !bytes.get(1).is_some_and(u8::is_ascii_digit))).then_some(())?;
+        let (mut m, mut digs, mut frac, mut dot, mut i) = (u64::from(d), 1u8, 0u8, false, 1);
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b'0'..=b'9' => {
+                    (!(frac_ok && (digs == 9 || (dot && frac == 7)))).then_some(())?;
+                    m = m.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+                    digs = digs.saturating_add(1);
+                    frac += u8::from(dot);
+                }
+                b'.' if frac_ok && !dot => dot = true,
+                b'.' | b'e' | b'E' => return None,
+                _ => break,
+            }
+            i += 1;
+        }
+        (!dot || frac != 0).then_some((Some((m, frac)), text.get(i..)?))
+    }
+
+    #[inline(always)]
+    fn read_opt_int<N: TryFrom<u64>>(text: &str) -> Option<(Option<N>, &str)> {
+        let (v, r) = read_opt_num(text, false)?;
+        Some((v.map(|(m, _)| N::try_from(m)).transpose().ok()?, r))
+    }
+
+    #[inline(always)]
+    fn read_opt_f32(text: &str) -> Option<(Option<f32>, &str)> {
+        const P10: [f64; 8] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
+        let Some((v, r)) = read_opt_num(text, true) else {
+            return resume_value(text);
+        };
+        // Equals serde_json in both builds: the gateway's `float_roundtrip` rounds once to f32,
+        // and this f64 -> f32 double rounding differs only on an f32 midpoint, which needs
+        // 10^frac >= 2^29; the `frac == 7` cap above is what holds that, not f64 exactness.
+        Some((v.map(|(m, k)| (m as f64 / P10[k as usize]) as f32), r))
+    }
+
+    #[inline(always)]
+    fn read_opt_bool(s: &str) -> Option<(Option<bool>, &str)> {
+        match s.as_bytes() {
+            [b't', b'r', b'u', b'e', ..] => Some((Some(true), s.get(4..)?)),
+            [b'f', b'a', b'l', b's', b'e', ..] => Some((Some(false), s.get(5..)?)),
+            [b'n', b'u', b'l', b'l', ..] => Some((None, s.get(4..)?)),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn read_bool_field<'a>(s: &'a str, slot: &mut bool, def: bool) -> Option<&'a str> {
+        let (val, rest) = read_opt_bool(s)?;
+        *slot = val.unwrap_or(def);
+        Some(rest)
+    }
+
+    #[inline(always)]
+    fn obj<'a, G: FnMut(String, &'a str, u8) -> Option<&'a str>>(
+        s: &'a str,
+        d: u8,
+        mut g: G,
+    ) -> Option<&'a str> {
+        let (d, mut r) = (d.checked_sub(1)?, skip_ws(s.strip_prefix('{')?));
+        if let Some(a) = r.strip_prefix('}') {
+            return Some(a);
+        }
+        loop {
+            let (k, a) = read_s(r).filter(|(k, _)| !k.starts_with("$serde_json::"))?;
+            r = g(k, skip_ws(skip_ws(a).strip_prefix(':')?), d)?;
+            if !next_item(&mut r)? {
+                return Some(r);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parse_value(s: &str, rem: u8) -> Option<(Value, &str)> {
+        match *s.as_bytes().first()? {
+            b'"' => read_s(s).map(|(v, r)| (Value::String(v), r)),
+            b't' => s.strip_prefix("true").map(|r| (Value::Bool(true), r)),
+            b'f' => s.strip_prefix("false").map(|r| (Value::Bool(false), r)),
+            b'n' => s.strip_prefix("null").map(|r| (Value::Null, r)),
+            b'0'..=b'9' => match read_opt_num(s, false) {
+                Some((Some((m, _)), r)) => Some((Value::Number(m.into()), r)),
+                _ => resume_value(s),
+            },
+            b'[' => {
+                let (d, mut r, mut v) = (rem.checked_sub(1)?, skip_ws(s.get(1..)?), Vec::new());
+                if let Some(a) = r.strip_prefix(']') {
+                    return Some((Value::Array(v), a));
+                }
+                loop {
+                    let (x, a) = parse_value(r, d)?;
+                    v.push(x);
+                    let t = skip_ws(a);
+                    let Some(n) = t.strip_prefix(',') else {
+                        return Some((Value::Array(v), t.strip_prefix(']')?));
+                    };
+                    r = skip_ws(n);
+                }
+            }
+            b'{' => {
+                let mut m = Map::new();
+                obj(s, rem, |k, rest, d| {
+                    let (x, a) = parse_value(rest, d)?;
+                    m.insert(k, x);
+                    Some(a)
+                })
+                .map(|r| (Value::Object(m), r))
+            }
+            _ => resume_value(s),
+        }
+    }
+
+    #[inline(never)]
+    fn read_stream_options(text: &str) -> Option<(Option<StreamOptions>, &str)> {
+        if let Some(r) = text.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let (mut opt, mut seen) = (StreamOptions::default(), 0u8);
+        obj(text, 126, |k, rest, d| {
+            let (bit, slot) = match k.as_str() {
+                "include_usage" => (1u8, &mut opt.include_usage),
+                "continuous_usage_stats" => (2, &mut opt.continuous_usage_stats),
+                "include_obfuscation" => (4, &mut opt.include_obfuscation),
+                _ => {
+                    let (v, a) = parse_value(rest, d)?;
+                    opt.other.insert(k, v);
+                    return Some(a);
+                }
+            };
+            (seen & bit == 0).then_some(())?;
+            seen |= bit;
+            let (v, a) = read_opt_bool(rest)?;
+            *slot = v;
+            Some(a)
+        })
+        .map(|r| (Some(opt), r))
+    }
+
+    #[inline(never)]
+    fn read_session_params(text: &str) -> Option<(Option<HashMap<String, Value>>, &str)> {
+        if let Some(r) = text.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let mut m = HashMap::new();
+        obj(text, 126, |k, rest, d| {
+            let (v, a) = parse_value(rest, d)?;
+            m.insert(k, v);
+            Some(a)
+        })
+        .map(|r| (Some(m), r))
+    }
+
+    #[inline(always)]
+    pub(super) fn read_plain_field<'a, T: Deserialize<'a> + 'static>(
+        text: &'a str,
+        slot: &mut T,
+    ) -> Option<&'a str> {
+        let any: &mut dyn std::any::Any = slot;
+        macro_rules! dispatch {
+            ($($t:ty => $e:expr;)*) => {
+                $(if let Some(s) = any.downcast_mut::<$t>() { let (v, r) = $e; write_fresh_field(s, v); return Some(r); })*
+            };
+        }
+        dispatch! {
+            Option<u32> => read_opt_int(text)?;
+            Option<u64> => read_opt_int(text)?;
+            Option<f32> => read_opt_f32(text)?;
+            Option<i32> => if text.starts_with('-') { resume_value(text)? } else { read_opt_int(text)? };
+            Option<i64> => if text.starts_with('-') { resume_value(text)? } else { read_opt_int(text)? };
+            String => read_s(text)?;
+            CompletionPrompt => if text.starts_with('"') { let (v, r) = read_s(text)?; (CompletionPrompt::Text(v), r) } else { resume_value(text)? };
+            Option<String> => text.strip_prefix("null").map_or_else(|| read_s(text).map(|(v, r)| (Some(v), r)), |r| Some((None, r)))?;
+            Option<StreamOptions> => read_stream_options(text)?;
+            Option<HashMap<String, Value>> => read_session_params(text)?;
+            T => resume_value(text)?;
+        }
+        None
+    }
+
+    #[inline(never)]
+    pub(super) fn resume_value<'de, T: Deserialize<'de>>(text: &'de str) -> Option<(T, &'de str)> {
+        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<T>();
+        let val = stream.next()?.ok()?;
+        Some((val, text.get(stream.byte_offset()..)?))
+    }
+
+    #[inline(always)]
+    fn next_item(s: &mut &str) -> Option<bool> {
+        let t = skip_ws(s);
+        if let Some(a) = t.strip_prefix(',') {
+            *s = skip_ws(a);
+            return Some(true);
+        }
+        *s = t.strip_prefix('}')?;
+        Some(false)
+    }
+
+    #[inline(always)]
+    fn finish_cold(mut s: &str, req: &mut CompletionRequest, mut seen: u64) -> Option<()> {
+        let mut key_buf = [0u8; 32];
+        loop {
+            let owned;
+            let (key, after_key) = if let Some(pair) = scan_quoted(s) {
+                pair
+            } else if let Some(pair) = unescape_key(s, &mut key_buf) {
+                pair
+            } else {
+                owned = read_s(s)?;
+                (owned.0.as_str(), owned.1)
+            };
+            let rest = skip_ws(skip_ws(after_key).strip_prefix(':')?);
+            s = if let Some(field) = F::from_str(key) {
+                mark(&mut seen, field)?;
+                fast_read_optional(field, rest, req)?
+            } else {
+                let (val, after) = parse_value(rest, 126)?;
+                req.other.insert(key.to_owned(), val);
+                after
+            };
+            if !next_item(&mut s)? {
+                break;
+            }
+        }
+        (skip_ws(s).is_empty() && (seen & REQ) == REQ).then_some(())
+    }
+
+    #[inline(always)]
+    fn skip_ws_b(b: &[u8]) -> &[u8] {
+        if b.first().is_some_and(|&c| c <= b' ') {
+            skip_ws_b_slow(b)
+        } else {
+            b
+        }
+    }
+
+    #[inline(always)]
+    fn is_end(&c: &u8) -> bool {
+        c == b',' || c == b'}' || c <= b' '
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_ws_b_slow(b: &[u8]) -> &[u8] {
+        &b[b.iter()
+            .position(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+            .unwrap_or(b.len())..]
+    }
+
+    #[inline(always)]
+    fn simd_stop16(chunk: &[u8; 16]) -> u16 {
+        let mut m = 0u16;
+        for (i, &c) in chunk.iter().enumerate() {
+            m |= u16::from((c == b'"') | (c == b'\\') | ((c as i8) < 0x20)) << i;
+        }
+        m
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_str_utf8(b: &[u8]) -> Result<usize, bool> {
+        if !(0xC2..=0xF4).contains(b.first().unwrap_or(&0)) {
+            return Err(false);
+        }
+        match std::str::from_utf8(&b[..b.len().min(4)]) {
+            Ok(_) => {}
+            Err(e) if e.valid_up_to() > 0 && e.error_len().is_none() => {}
+            Err(_) => return Err(false),
+        }
+        let mut off = 0;
+        for chunk in b.as_chunks::<16>().0 {
+            let mut m = 0u16;
+            for (i, &c) in chunk.iter().enumerate() {
+                m |= u16::from((c == b'"') | (c == b'\\') | (c < 0x20)) << i;
+            }
+            if m != 0 {
+                let i = m.trailing_zeros() as usize & 15;
+                let c = chunk[i];
+                return (c == b'"').then_some(off + i).ok_or(c == b'\\');
+            }
+            off += 16;
+        }
+        if let Some(i) = b[off..]
+            .iter()
+            .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+        {
+            let c = b[off + i];
+            return (c == b'"').then_some(off + i).ok_or(c == b'\\');
+        }
+        Err(false)
+    }
+
+    #[inline(never)]
+    fn scan_str_long(b: &[u8]) -> Result<usize, bool> {
+        let mut off = 0;
+        for chunk in b.as_chunks::<16>().0 {
+            let m = simd_stop16(chunk);
+            if m != 0 {
+                let i = m.trailing_zeros() as usize & 15;
+                let c = chunk[i];
+                if c == b'"' {
+                    return Ok(off + i);
+                }
+                if c >= 0x80 {
+                    return scan_str_utf8(&b[off + i..]).map(|k| off + i + k);
+                }
+                return Err(c == b'\\');
+            }
+            off += 16;
+        }
+        if let Some(i) = b[off..]
+            .iter()
+            .position(|&c| c == b'"' || c == b'\\' || (c as i8) < 0x20)
+        {
+            let c = b[off + i];
+            if c == b'"' {
+                return Ok(off + i);
+            }
+            if c >= 0x80 {
+                return scan_str_utf8(&b[off + i..]).map(|k| off + i + k);
+            }
+            return Err(c == b'\\');
+        }
+        Err(false)
+    }
+
+    type QStr<'a> = Option<Result<(&'a [u8], &'a [u8]), bool>>;
+
+    /// Scans a plain JSON string (after `:`) via 16-byte SIMD mask (2 inline
+    /// chunks, tail in [`scan_str_long`], non-ASCII in [`scan_str_utf8`]).
+    #[inline(always)]
+    fn scan_qstr(a: &[u8]) -> QStr<'_> {
+        let b = if let Some(b) = a.strip_prefix(b"\"") {
+            b
+        } else if a.first().is_some_and(|&c| c <= b' ') {
+            skip_ws_b_slow(a).strip_prefix(b"\"")?
+        } else {
+            return None;
+        };
+        let mut off = 0;
+        while off < 32 {
+            let Some((chunk, _)) = b[off..].split_first_chunk::<16>() else {
+                break;
+            };
+            let m = simd_stop16(chunk);
+            if m != 0 {
+                let i = m.trailing_zeros() as usize & 15;
+                let (c, j) = (chunk[i], off + i);
+                if c == b'"' {
+                    return Some(Ok((&b[..j], &b[j + 1..])));
+                }
+                if c >= 0x80 {
+                    if !(0xC2..=0xF4).contains(&c) {
+                        return Some(Err(false));
+                    }
+                    break;
+                }
+                return Some(Err(c == b'\\'));
+            }
+            off += 16;
+        }
+        Some(scan_str_long(&b[off..]).map(|k| (&b[..off + k], &b[off + k + 1..])))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_f32_slow(b: &[u8]) -> Option<(Option<f32>, &[u8])> {
+        const P10: [f64; 8] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
+        let d0 = b.first()?.wrapping_sub(b'0');
+        if d0 < 10 && b.get(1) == Some(&b'.') {
+            let (mut m, mut k, mut i) = (u64::from(d0), 0usize, 2usize);
+            while k < 7 && b.get(i).is_some_and(u8::is_ascii_digit) {
+                (m, k, i) = (m * 10 + u64::from(b[i] - b'0'), k + 1, i + 1);
+            }
+            if k != 0 && b.get(i).is_some_and(is_end) {
+                return Some((Some((m as f64 / P10[k]) as f32), &b[i..]));
+            }
+        }
+        if let Some(r) = b.strip_prefix(b"null") {
+            return Some((None, r));
+        }
+        let lim = b.len().min(32);
+        let end = b[..lim].iter().position(is_end).unwrap_or(lim);
+        let (v, rem) = resume_value::<Option<f32>>(std::str::from_utf8(b.get(..end)?).ok()?)?;
+        rem.is_empty().then_some((v, b.get(end..)?))
+    }
+
+    #[derive(Default)]
+    struct HotScan {
+        spans: [(usize, usize); 2],
+        nums: (Option<u32>, Option<f32>),
+        cold_off: usize,
+        seen: u64,
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_cold_or_stock<G: FnOnce(axum::body::Bytes) -> CompletionSlot>(
+        bytes: axum::body::Bytes,
+        o: &HotScan,
+        fallback: G,
+    ) -> CompletionSlot {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let take = |k, (a, b): (usize, usize)| {
+                (if o.seen & k != 0 { &text[a..b] } else { "" }).to_owned()
+            };
+            let mut slot = Poll::Ready(Ok(ValidatedJson(completion_request_with(
+                take(M_BIT, o.spans[0]),
+                CompletionPrompt::Text(take(P_BIT, o.spans[1])),
+                o.nums.0,
+                o.nums.1,
+            ))));
+            if let Poll::Ready(Ok(ValidatedJson(req))) = &mut slot {
+                if o.cold_off == usize::MAX
+                    || text
+                        .get(o.cold_off..)
+                        .is_some_and(|s| finish_cold(s, req, o.seen).is_some())
+                {
+                    drop(bytes);
+                    if let Err(err) = check(req) {
+                        slot = Poll::Ready(Err(err));
+                    }
+                    return slot;
+                }
+            }
+        }
+        fallback(bytes)
+    }
+
+    /// Direct JSON hot scanner for [`CompletionRequest`]: parses the four hot
+    /// fields into `out`, returning `Some(true)` on a complete hot body,
+    /// `Some(false)` to resume in [`poll_cold_or_stock`], or `None` to fall
+    /// back to `serde_json`.
+    #[inline(never)]
+    fn scan_hot(bytes: &[u8], out: &mut HotScan) -> Option<bool> {
+        const MAX_BIT: u64 = 1 << F::MaxTokens as u8;
+        const TEMP_BIT: u64 = 1 << F::Temperature as u8;
+        let base = bytes.as_ptr() as usize;
+        let span = |v: &[u8]| {
+            let o = v.as_ptr() as usize - base;
+            (o, o + v.len())
+        };
+        let bail = |out: &mut HotScan, s: &[u8], seen| {
+            (out.cold_off, out.seen) = (s.as_ptr() as usize - base, seen);
+            Some(false)
+        };
+        let mut s = skip_ws_b(if let Some(a) = bytes.strip_prefix(b"{") {
+            a
+        } else {
+            skip_ws_b_slow(bytes).strip_prefix(b"{")?
+        });
+        let mut seen = 0u64;
+        loop {
+            match *s.get(2)? {
+                b'o' if s.starts_with(b"\"model\":") => {
+                    (seen & M_BIT == 0).then_some(())?;
+                    match scan_qstr(&s[8..]) {
+                        Some(Ok((v, a))) => (seen, out.spans[0], s) = (seen | M_BIT, span(v), a),
+                        None | Some(Err(true)) => return bail(out, s, seen),
+                        Some(Err(false)) => return None,
+                    }
+                }
+                b'r' if s.starts_with(b"\"prompt\":") => {
+                    (seen & P_BIT == 0).then_some(())?;
+                    match scan_qstr(&s[9..]) {
+                        Some(Ok((v, a))) => (seen, out.spans[1], s) = (seen | P_BIT, span(v), a),
+                        None | Some(Err(true)) => return bail(out, s, seen),
+                        Some(Err(false)) => return None,
+                    }
+                }
+                b'a' if s.starts_with(b"\"max_tokens\":") => {
+                    (seen & MAX_BIT == 0).then_some(())?;
+                    seen |= MAX_BIT;
+                    let b = skip_ws_b(&s[13..]);
+                    let d0 = b.first()?.wrapping_sub(b'0');
+                    if d0 < 10 {
+                        let (mut n, mut i) = (u64::from(d0), 1usize);
+                        if d0 != 0 {
+                            while i < 10 && b.get(i).is_some_and(u8::is_ascii_digit) {
+                                (n, i) = (n * 10 + u64::from(b[i] - b'0'), i + 1);
+                            }
+                        }
+                        b.get(i).is_some_and(is_end).then_some(())?;
+                        (out.nums.0, s) = (Some(u32::try_from(n).ok()?), &b[i..]);
+                    } else {
+                        (out.nums.0, s) = (None, b.strip_prefix(b"null")?);
+                    }
+                }
+                b'e' if s.starts_with(b"\"temperature\":") => {
+                    (seen & TEMP_BIT == 0).then_some(())?;
+                    seen |= TEMP_BIT;
+                    let b = skip_ws_b(&s[14..]);
+                    let d0 = b.first()?.wrapping_sub(b'0');
+                    if d0 < 10 && b.get(1).is_some_and(is_end) {
+                        (out.nums.1, s) = (Some(f32::from(d0)), &b[1..]);
+                    } else {
+                        (out.nums.1, s) = read_f32_slow(b)?;
+                    }
+                }
+                _ => return bail(out, s, seen),
+            }
+            if let Some(a) = s.strip_prefix(b",") {
+                s = skip_ws_b(a);
+            } else if let Some(a) = s.strip_prefix(b"}") {
+                s = a;
+                break;
+            } else if let Some(a) = skip_ws_b_slow(s).strip_prefix(b",") {
+                s = skip_ws_b(a);
+            } else {
+                s = skip_ws_b_slow(s).strip_prefix(b"}")?;
+                break;
+            }
+        }
+        (out.cold_off, out.seen) = (usize::MAX, seen);
+        ((s.is_empty() || skip_ws_b_slow(s).is_empty()) && (seen & REQ) == REQ).then_some(true)
+    }
+
+    /// Direct `Poll::Ready` fill path for [`CompletionRequest`], writing the
+    /// hot 4-field request directly into the caller's return slot and outlining
+    /// cold optional/fallback paths so `poll` holds no full
+    /// [`CompletionRequest`] stack slot.
+    #[inline(always)]
+    pub(crate) fn typed_poll_completion(bytes: axum::body::Bytes) -> CompletionSlot {
+        let mut out = HotScan::default();
+        if let Some(is_hot) = scan_hot(&bytes, &mut out) {
+            let ([ms, ps], (max, temp)) = (out.spans, out.nums);
+            if !is_hot || temp.is_some_and(|v| !(0.0..=2.0).contains(&v)) {
+                return poll_cold_or_stock(bytes, &out, poll_stock_ready);
+            }
+            if let (Ok(m), Ok(p)) = (
+                std::str::from_utf8(&bytes[ms.0..ms.1]),
+                std::str::from_utf8(&bytes[ps.0..ps.1]),
+            ) {
+                let (m, p) = (m.to_owned(), CompletionPrompt::Text(p.to_owned()));
+                drop(bytes);
+                #[cfg(debug_assertions)]
+                {
+                    let req = completion_request_with(m, p, max, temp);
+                    debug_assert!(req.validate().is_ok());
+                    return Poll::Ready(Ok(ValidatedJson(req)));
+                }
+                #[cfg(not(debug_assertions))]
+                return Poll::Ready(Ok(ValidatedJson(completion_request_with(m, p, max, temp))));
+            }
+        }
+        poll_stock_ready(bytes)
     }
 }
 
@@ -1165,6 +2071,7 @@ impl<T: Serialize + ?Sized, const SLOT: u8> Serialize for InlineSome<'_, T, SLOT
 }
 
 impl Serialize for CompletionResponse {
+    #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self {
             id,
@@ -1183,7 +2090,7 @@ impl Serialize for CompletionResponse {
         s.serialize_field("model", &InlineStr::<3>(model.as_str()))?;
         s.serialize_field("choices", choices.as_slice())?;
         if let Some(usage) = usage {
-            s.serialize_field("usage", &InlineSome::<_, 5>(usage))?;
+            s.serialize_field("usage", &SomeUsageSlot::<2>(usage))?;
         } else {
             s.skip_field("usage")?;
         }

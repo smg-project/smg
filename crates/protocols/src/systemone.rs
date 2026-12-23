@@ -331,14 +331,14 @@ pub struct SystemOneUsage {
     pub other: Map<String, Value>,
 }
 
-// Single-caller `f64` slots let LLVM inline `SerializeMap::serialize_value`
-// for `noul`, `confidence`, `score`, and `probabilities` entries.
-struct InlineF64<const SLOT: u8>(f64);
+// Single-caller value slots let LLVM inline `SerializeMap::serialize_value`
+// per field without merging hot and cold monomorphizations.
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
 
-impl<const SLOT: u8> Serialize for InlineF64<SLOT> {
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
     #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_f64(self.0)
+        self.0.serialize(serializer)
     }
 }
 
@@ -349,7 +349,7 @@ impl Serialize for ProbabilitiesMap<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in self.0 {
-            write_entry(&mut map, key.as_str(), &InlineF64::<4>(*value))?;
+            write_entry(&mut map, key.as_str(), &SerSlot::<16, f64>(value))?;
         }
         map.end()
     }
@@ -365,8 +365,7 @@ fn write_entry<M: SerializeMap, V: Serialize + ?Sized>(
     map.serialize_value(value)
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 fn write_other<M: SerializeMap>(map: &mut M, other: &Map<String, Value>) -> Result<(), M::Error> {
     for (key, value) in other {
         write_entry(map, key.as_str(), value)?;
@@ -374,7 +373,204 @@ fn write_other<M: SerializeMap>(map: &mut M, other: &Map<String, Value>) -> Resu
     Ok(())
 }
 
+#[inline(never)]
+fn serialize_noul_with_other<S: Serializer>(
+    noul: f64,
+    other: &Map<String, Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(2 + other.len()))?;
+    write_entry(&mut map, "type", "noul")?;
+    write_entry(&mut map, "noul", &SerSlot::<20, f64>(&noul))?;
+    write_other(&mut map, other)?;
+    map.end()
+}
+
+#[inline(never)]
+fn serialize_choice_with_other<S: Serializer>(
+    choice: &str,
+    confidence: f64,
+    probabilities: &IndexMap<String, f64>,
+    other: &Map<String, Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(4 + other.len()))?;
+    write_entry(&mut map, "type", "choice")?;
+    write_entry(&mut map, "choice", choice)?;
+    write_entry(&mut map, "confidence", &SerSlot::<21, f64>(&confidence))?;
+    write_entry(&mut map, "probabilities", &ProbabilitiesMap(probabilities))?;
+    write_other(&mut map, other)?;
+    map.end()
+}
+
+#[inline(never)]
+fn serialize_score_with_other<S: Serializer>(
+    score: f64,
+    confidence: f64,
+    legend: &IndexMap<String, SystemOneContent>,
+    probabilities: &IndexMap<String, f64>,
+    other: &Map<String, Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(5 + other.len()))?;
+    write_entry(&mut map, "type", "score")?;
+    write_entry(&mut map, "score", &SerSlot::<22, f64>(&score))?;
+    write_entry(&mut map, "confidence", &SerSlot::<23, f64>(&confidence))?;
+    write_entry(&mut map, "legend", legend)?;
+    write_entry(&mut map, "probabilities", &ProbabilitiesMap(probabilities))?;
+    write_other(&mut map, other)?;
+    map.end()
+}
+
+#[inline(never)]
+fn serialize_usage_with_other<S: Serializer>(
+    usage: &SystemOneUsage,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let SystemOneUsage {
+        input_tokens,
+        output_tokens,
+        other,
+    } = usage;
+    let mut map = serializer.serialize_map(Some(2 + other.len()))?;
+    write_entry(&mut map, "input_tokens", input_tokens)?;
+    write_entry(&mut map, "output_tokens", output_tokens)?;
+    write_other(&mut map, other)?;
+    map.end()
+}
+
+struct PlainAnswer<'a>(&'a SystemOneAnswer);
+
+impl Serialize for PlainAnswer<'_> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            SystemOneAnswer::Noul { noul, other } => {
+                if !other.is_empty() {
+                    return serialize_noul_with_other(*noul, other, serializer);
+                }
+                let mut map = serializer.serialize_map(Some(2))?;
+                write_entry(&mut map, "type", &SerSlot::<3, str>("noul"))?;
+                write_entry(&mut map, "noul", &SerSlot::<4, f64>(noul))?;
+                map.end()
+            }
+            SystemOneAnswer::Choice {
+                choice,
+                confidence,
+                probabilities,
+                other,
+            } => {
+                if !other.is_empty() {
+                    return serialize_choice_with_other(
+                        choice.as_str(),
+                        *confidence,
+                        probabilities,
+                        other,
+                        serializer,
+                    );
+                }
+                let mut map = serializer.serialize_map(Some(4))?;
+                write_entry(&mut map, "type", &SerSlot::<5, str>("choice"))?;
+                write_entry(&mut map, "choice", &SerSlot::<6, str>(choice.as_str()))?;
+                write_entry(&mut map, "confidence", &SerSlot::<7, f64>(confidence))?;
+                write_entry(
+                    &mut map,
+                    "probabilities",
+                    &SerSlot::<8, _>(&ProbabilitiesMap(probabilities)),
+                )?;
+                map.end()
+            }
+            SystemOneAnswer::Score {
+                score,
+                confidence,
+                legend,
+                probabilities,
+                other,
+            } => {
+                if !other.is_empty() {
+                    return serialize_score_with_other(
+                        *score,
+                        *confidence,
+                        legend,
+                        probabilities,
+                        other,
+                        serializer,
+                    );
+                }
+                let mut map = serializer.serialize_map(Some(5))?;
+                write_entry(&mut map, "type", &SerSlot::<9, str>("score"))?;
+                write_entry(&mut map, "score", &SerSlot::<10, f64>(score))?;
+                write_entry(&mut map, "confidence", &SerSlot::<11, f64>(confidence))?;
+                write_entry(&mut map, "legend", &SerSlot::<12, _>(legend))?;
+                write_entry(
+                    &mut map,
+                    "probabilities",
+                    &SerSlot::<13, _>(&ProbabilitiesMap(probabilities)),
+                )?;
+                map.end()
+            }
+        }
+    }
+}
+
+struct PlainAnswersMap<'a>(&'a IndexMap<String, SystemOneAnswer>);
+
+impl Serialize for PlainAnswersMap<'_> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            write_entry(&mut map, key.as_str(), &PlainAnswer(value))?;
+        }
+        map.end()
+    }
+}
+
+struct PlainUsage<'a>(&'a SystemOneUsage);
+
+impl Serialize for PlainUsage<'_> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let SystemOneUsage {
+            input_tokens,
+            output_tokens,
+            other,
+        } = self.0;
+        if !other.is_empty() {
+            return serialize_usage_with_other(self.0, serializer);
+        }
+        let mut map = serializer.serialize_map(Some(2))?;
+        write_entry(&mut map, "input_tokens", &SerSlot::<14, u64>(input_tokens))?;
+        write_entry(
+            &mut map,
+            "output_tokens",
+            &SerSlot::<15, u64>(output_tokens),
+        )?;
+        map.end()
+    }
+}
+
+#[inline(never)]
+fn serialize_response_with_other<S: Serializer>(
+    response: &SystemOneResponse,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let SystemOneResponse {
+        model,
+        answers,
+        usage,
+        other,
+    } = response;
+    let mut map = serializer.serialize_map(Some(3 + other.len()))?;
+    write_entry(&mut map, "model", model.as_str())?;
+    write_entry(&mut map, "answers", answers)?;
+    write_entry(&mut map, "usage", usage)?;
+    write_other(&mut map, other)?;
+    map.end()
+}
+
 impl Serialize for SystemOneResponse {
+    #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self {
             model,
@@ -382,13 +578,17 @@ impl Serialize for SystemOneResponse {
             usage,
             other,
         } = self;
-        let mut map = serializer.serialize_map(Some(3 + other.len()))?;
-        write_entry(&mut map, "model", model.as_str())?;
-        write_entry(&mut map, "answers", answers)?;
-        write_entry(&mut map, "usage", usage)?;
         if !other.is_empty() {
-            write_other(&mut map, other)?;
+            return serialize_response_with_other(self, serializer);
         }
+        let mut map = serializer.serialize_map(Some(3))?;
+        write_entry(&mut map, "model", &SerSlot::<0, str>(model.as_str()))?;
+        write_entry(
+            &mut map,
+            "answers",
+            &SerSlot::<1, _>(&PlainAnswersMap(answers)),
+        )?;
+        write_entry(&mut map, "usage", &SerSlot::<2, _>(&PlainUsage(usage)))?;
         map.end()
     }
 }
@@ -400,7 +600,7 @@ impl Serialize for SystemOneAnswer {
             Self::Noul { noul, other } => {
                 let mut map = serializer.serialize_map(Some(2 + other.len()))?;
                 write_entry(&mut map, "type", "noul")?;
-                write_entry(&mut map, "noul", &InlineF64::<0>(*noul))?;
+                write_entry(&mut map, "noul", &SerSlot::<24, f64>(noul))?;
                 if !other.is_empty() {
                     write_other(&mut map, other)?;
                 }
@@ -415,7 +615,7 @@ impl Serialize for SystemOneAnswer {
                 let mut map = serializer.serialize_map(Some(4 + other.len()))?;
                 write_entry(&mut map, "type", "choice")?;
                 write_entry(&mut map, "choice", choice.as_str())?;
-                write_entry(&mut map, "confidence", &InlineF64::<1>(*confidence))?;
+                write_entry(&mut map, "confidence", &SerSlot::<25, f64>(confidence))?;
                 write_entry(&mut map, "probabilities", &ProbabilitiesMap(probabilities))?;
                 if !other.is_empty() {
                     write_other(&mut map, other)?;
@@ -431,8 +631,8 @@ impl Serialize for SystemOneAnswer {
             } => {
                 let mut map = serializer.serialize_map(Some(5 + other.len()))?;
                 write_entry(&mut map, "type", "score")?;
-                write_entry(&mut map, "score", &InlineF64::<2>(*score))?;
-                write_entry(&mut map, "confidence", &InlineF64::<3>(*confidence))?;
+                write_entry(&mut map, "score", &SerSlot::<26, f64>(score))?;
+                write_entry(&mut map, "confidence", &SerSlot::<27, f64>(confidence))?;
                 write_entry(&mut map, "legend", legend)?;
                 write_entry(&mut map, "probabilities", &ProbabilitiesMap(probabilities))?;
                 if !other.is_empty() {
@@ -459,5 +659,128 @@ impl Serialize for SystemOneUsage {
             write_other(&mut map, other)?;
         }
         map.end()
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::{SystemOneContent as C, SystemOneNoulCriteria as Nc, *};
+    use crate::decisions::fast_json::{mark, Cursor, FastJson};
+
+    #[cold]
+    #[inline(never)]
+    fn content_compound(cur: &mut Cursor<'_>, rem: usize) -> Option<C> {
+        match cur.value(rem)? {
+            Value::Object(m) => Some(C::Object(m)),
+            Value::Array(a) => Some(C::Array(a)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn read_state(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
+        mark(seen, 2)?;
+        match &mut req.state {
+            C::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_owned()?,
+            _ => req.state = content_compound(cur, 126)?,
+        }
+        Some(())
+    }
+
+    type NoulParts = (Option<Option<C>>, Option<Option<Nc>>);
+
+    #[inline(always)]
+    fn plain_noul(cur: &mut Cursor<'_>) -> Option<NoulParts> {
+        let (mut seen, mut instructions, mut criteria) = (0u8, None, None);
+        let mut more = cur.open(b'{', b'}')?;
+        while more {
+            if cur.field(r#""type""#) {
+                mark(&mut seen, 1)?;
+                cur.0 = cur.0.strip_prefix(r#""noul""#)?;
+            } else if cur.field(r#""instructions""#) {
+                instructions = Some(if cur.0.starts_with('"') {
+                    Some(C::Text(cur.seen_str(&mut seen, 2)?))
+                } else {
+                    cur.opt(&mut seen, 2, |c| content_compound(c, 124))?
+                });
+            } else if cur.field(r#""criteria""#) {
+                criteria = Some(cur.opt(&mut seen, 4, |c| c.resume(124))?);
+            } else {
+                return None;
+            }
+            more = cur.more(b'}')?;
+        }
+        ((seen & 1) == 1).then_some((instructions, criteria))
+    }
+
+    #[inline(always)]
+    fn read_qs(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
+        use SystemOneQuestion::Noul;
+        mark(seen, 4)?;
+        let mut qm = cur.open(b'{', b'}')?;
+        if qm {
+            req.questions = IndexMap::with_capacity(3);
+        }
+        while qm {
+            let (k, start) = (cur.key()?.into_owned(), cur.0);
+            if let Some((instructions, criteria)) = plain_noul(cur) {
+                req.questions.insert(
+                    k,
+                    Noul {
+                        instructions,
+                        criteria,
+                        other: Map::new(),
+                    },
+                );
+            } else {
+                req.questions.insert(k, cur.rtag::<QFields>(start)?);
+            }
+            qm = cur.more(b'}')?;
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn field_slow(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
+        let key = cur.key()?;
+        match key.as_ref() {
+            "model" => req.model = cur.seen_str(seen, 1)?,
+            "state" => read_state(cur, seen, req)?,
+            "questions" => read_qs(cur, seen, req)?,
+            _ => drop(req.other.insert(key.into_owned(), cur.value(126)?)),
+        }
+        Some(())
+    }
+
+    impl FastJson for SystemOneRequest {
+        fn wire_default() -> Self {
+            Self {
+                model: String::new(),
+                state: C::Text(String::new()),
+                questions: IndexMap::new(),
+                other: Map::new(),
+            }
+        }
+
+        #[inline(never)]
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<()> {
+            let (mut cur, mut seen) = (Cursor(text), 0u8);
+            let mut more = cur.open(b'{', b'}')?.then_some(true)?;
+            while more {
+                if cur.field(r#""model""#) {
+                    req.model = cur.seen_str(&mut seen, 1)?;
+                } else if cur.field(r#""state""#) {
+                    read_state(&mut cur, &mut seen, req)?;
+                } else if cur.field(r#""questions""#) {
+                    read_qs(&mut cur, &mut seen, req)?;
+                } else {
+                    field_slow(&mut cur, &mut seen, req)?;
+                }
+                more = cur.more(b'}')?;
+            }
+            cur.ws();
+            (cur.0.is_empty() && (seen & 7) == 7).then_some(())
+        }
     }
 }

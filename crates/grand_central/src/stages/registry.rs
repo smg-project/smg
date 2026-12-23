@@ -26,10 +26,7 @@ use crate::{
         decision::KEPT,
         framework::{Filter, Picker, Scorer},
     },
-    load::{
-        load_report_reader::LoadReportReader,
-        signals::{column_named, SignalColumn},
-    },
+    load::signals::{column_named, SignalColumn},
     policies::{
         manual::Manual,
         passthrough::Passthrough,
@@ -87,7 +84,6 @@ pub struct StageBuild<'a> {
     written: &'a Map<String, Value>,
     sent_settings: SentSettings,
     sent: &'a mut SentSlot,
-    reports: LoadReportReader,
     signals: &'a [SignalColumn],
     resolved_signal: bool,
 }
@@ -97,7 +93,6 @@ impl<'a> StageBuild<'a> {
         written: &'a Map<String, Value>,
         sent_settings: SentSettings,
         sent: &'a mut SentSlot,
-        reports: LoadReportReader,
         signals: &'a [SignalColumn],
         build: impl FnOnce(&mut Self) -> Result<Box<S>, StageError>,
         needs: impl FnOnce(&S) -> Needs,
@@ -106,7 +101,6 @@ impl<'a> StageBuild<'a> {
             written,
             sent_settings,
             sent,
-            reports,
             signals,
             resolved_signal: false,
         };
@@ -155,11 +149,6 @@ impl StageBuild<'_> {
     /// The profile's count of sends, under its `sent_ttl_ms` and its `sent_report_delay_ms`.
     pub fn dispatch_credit(&mut self) -> Arc<DispatchCredit> {
         profile_sent(self.sent, self.sent_settings)
-    }
-
-    /// Reads a row's load report at any age, as a stage reading `row.load` sees it.
-    pub fn load_report_reader(&self) -> LoadReportReader {
-        self.reports
     }
 
     /// A stage that keeps a column must set `signal_cells` in its needs, and one that keeps none
@@ -552,12 +541,6 @@ impl StageRegistry {
     #[must_use]
     pub fn answering_refusal_blocks(mut self) -> Self {
         self.answers_refusal_blocks = true;
-        self
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn answering_no_refusal_blocks(mut self) -> Self {
-        self.answers_refusal_blocks = false;
         self
     }
 

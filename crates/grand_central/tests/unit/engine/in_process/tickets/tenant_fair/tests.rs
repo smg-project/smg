@@ -317,7 +317,16 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
         });
         let landed: Vec<_> = landed.collect();
         assert_eq!(rings.len(), landed.len(), "layout {layout}: a ticket lost");
+        assert_eq!(
+            rings.ids.len(),
+            rings.len(),
+            "layout {layout}: lined id index out of sync"
+        );
         for &(to, _, id, tenant) in &landed {
+            assert!(
+                rings.ids.contains(&(to, id)),
+                "layout {layout}: ticket {id} missing from lined id index in {to}"
+            );
             let place = rings.places.get(&(to, tenant)).copied();
             let line = place.and_then(|place| rings.lines.get(&(to, place)));
             let holds = line.is_some_and(|line| line.first == id || line.rest.contains(&id));
@@ -365,4 +374,46 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
         }
     }
     assert!(of_two > 0 && by_arrival > 0, "{of_two} {by_arrival}");
+}
+
+#[test]
+fn ahead_of_tracks_lined_ids_per_band_across_leave_and_move() {
+    let mut rings = Rings::default();
+    assert_eq!(rings.ahead_of(BAND, 0), None);
+    assert_eq!(rings.ahead_of(BAND, 10), None);
+
+    rings.file(LOWER, 100, A);
+    rings.file(BAND, 10, A);
+    rings.file(BAND, 30, B);
+    rings.file(BAND, 20, A);
+    assert_eq!(rings.ids.len(), 4);
+    assert_eq!(rings.ahead_of(BAND, 0), None);
+    assert_eq!(rings.ahead_of(BAND, 10), None);
+    assert_eq!(rings.ahead_of(BAND, 15), Some(10));
+    assert_eq!(rings.ahead_of(BAND, 25), Some(20));
+    assert_eq!(rings.ahead_of(BAND, 100), Some(30));
+    assert_eq!(rings.ahead_of(LOWER, 50), None);
+    assert_eq!(rings.ahead_of(LOWER, 101), Some(100));
+
+    // Rotating the ring preserves lined IDs.
+    let place_a = rings.places[&(BAND, A)];
+    assert!(rings.back(BAND, place_a));
+    assert_eq!(rings.ahead_of(BAND, 25), Some(20));
+
+    // Removing one ID updates predecessor lookup.
+    rings.leave(BAND, 20);
+    assert_eq!(rings.ahead_of(BAND, 25), Some(10));
+    assert_eq!(rings.ids.len(), 3);
+
+    // Moving across bands updates the per-band index.
+    rings.moved(vec![(BAND, 30, LOWER)]);
+    assert_eq!(rings.ahead_of(BAND, 100), Some(10));
+    assert_eq!(rings.ahead_of(LOWER, 50), Some(30));
+    assert_eq!(rings.ahead_of(LOWER, 101), Some(100));
+
+    // Batch removal empties the index cleanly for reuse.
+    rings.leave_all(&[(BAND, 10), (LOWER, 30), (LOWER, 100)]);
+    assert!(rings.is_empty());
+    assert!(rings.ids.is_empty());
+    assert!(rings.prepare_reuse());
 }

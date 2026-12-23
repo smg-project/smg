@@ -112,21 +112,24 @@ fn calls_tag(
     tools: &[Tool],
     one_call: bool,
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     continues: bool,
 ) -> PreparedConstraint {
-    let grammar = format.grammar_for(
-        tools,
-        Options {
-            at_least_one: true,
-            reasoning_open,
-            thought_closed,
-            one_call,
-            start,
-        },
-    );
+    let options = Options {
+        at_least_one: true,
+        reasoning_open,
+        thought_closed,
+        one_call,
+        start,
+    };
+    let grammar = if model_opens_thought {
+        format.grammar_opening_the_thought(tools, options)
+    } else {
+        format.grammar_for(tools, options)
+    };
     forced_tag(
         grammar,
         compiled,
@@ -268,6 +271,7 @@ fn answer_tag(
     model: &str,
     schema: &Arc<Value>,
     reasoning_open: bool,
+    model_opens_thought: bool,
     answer_opened: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
@@ -275,6 +279,8 @@ fn answer_tag(
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
     let grammar = if answer_opened {
         format.opened_answer_grammar(schema)
+    } else if model_opens_thought {
+        format.answer_grammar_opening_the_thought(schema, start)
     } else {
         format.answer_grammar_for(schema, reasoning_open, start)
     };
@@ -645,6 +651,7 @@ pub(crate) fn constraint(
         tools,
         forced_calls(tools).as_deref(),
         reasoning_open,
+        false,
         thought_closed,
         false,
         start,
@@ -688,6 +695,7 @@ pub(crate) fn constraint_for(
     tools: &[Tool],
     kept: Option<&ForcedCalls>,
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     answer_opened: bool,
     start: GrammarStart,
@@ -710,6 +718,7 @@ pub(crate) fn constraint_for(
             compiled,
             one_call,
             reasoning_open,
+            model_opens_thought,
             thought_closed,
             start,
             vocabulary,
@@ -747,6 +756,7 @@ pub(crate) fn constraint_for(
             tools,
             one_call,
             reasoning_open,
+            model_opens_thought,
             thought_closed,
             start,
             vocabulary,
@@ -776,6 +786,7 @@ pub(crate) fn constraint_for(
                 model: asks.model().to_string(),
                 schema: Arc::new(schema.into_owned()),
                 reasoning_open,
+                model_opens_thought,
                 past_the_thought,
                 answer_opened,
                 continues,
@@ -802,6 +813,7 @@ pub(crate) fn auto_constraint(
     asks: Asks<'_>,
     tools: &[Tool],
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
@@ -813,6 +825,7 @@ pub(crate) fn auto_constraint(
             &format,
             tools,
             reasoning_open,
+            model_opens_thought,
             thought_closed,
             start,
             vocabulary,
@@ -825,27 +838,34 @@ pub(crate) fn auto_constraint(
 /// when `one_call`, in the `vocabulary` the worker's grammar compiler takes; `None` when the
 /// table has no tag for them or the worker's grammar backend has no spelling of it
 /// ([`Unspelled`]): the request asked for no constraint, so none is refused.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the table, the tools, where the prompt and the engine leave the model, the \
+              vocabulary its compiler takes"
+)]
 pub(super) fn auto_tag(
     format: &Format,
     tools: &[Tool],
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     one_call: bool,
 ) -> Option<ToolConstraint> {
-    format
-        .grammar_for(
-            tools,
-            Options {
-                at_least_one: false,
-                reasoning_open,
-                thought_closed,
-                one_call,
-                start,
-            },
-        )
-        .and_then(|grammar| structural_tag(grammar, vocabulary).ok())
+    let options = Options {
+        at_least_one: false,
+        reasoning_open,
+        thought_closed,
+        one_call,
+        start,
+    };
+    let grammar = if model_opens_thought {
+        format.grammar_opening_the_thought(tools, options)
+    } else {
+        format.grammar_for(tools, options)
+    };
+    grammar.and_then(|grammar| structural_tag(grammar, vocabulary).ok())
 }
 
 #[derive(Debug, Clone)]
@@ -971,6 +991,8 @@ pub(crate) struct AnswerTag {
     schema: Arc<Value>,
     /// The prompt leaves the model inside its thought.
     reasoning_open: bool,
+    /// The thought is open but the prompt wrote no opener: the model writes it.
+    model_opens_thought: bool,
     /// The prompt closed the thought in the model's place and its template writes nothing after
     /// the close: the thought is over where the prompt ends.
     past_the_thought: bool,
@@ -999,6 +1021,7 @@ impl AnswerTag {
             &self.model,
             &self.schema,
             reasoning_open,
+            self.model_opens_thought,
             self.answer_opened,
             start,
             vocabulary,
@@ -1034,6 +1057,7 @@ impl fmt::Debug for AnswerTag {
             .field("compiled", &self.compiled)
             .field("model", &self.model)
             .field("reasoning_open", &self.reasoning_open)
+            .field("model_opens_thought", &self.model_opens_thought)
             .field("past_the_thought", &self.past_the_thought)
             .field("answer_opened", &self.answer_opened)
             .field("continues", &self.continues)
@@ -1068,6 +1092,8 @@ pub(crate) struct AutoTag {
     pub request: AutoRequest,
     /// The prompt leaves the model inside its thought.
     pub reasoning_open: bool,
+    /// The thought is open but the prompt wrote no opener: the model writes it.
+    pub model_opens_thought: bool,
     /// The prompt closed the thought itself and wrote the template's text after it, which the tag
     /// owes nothing of ([`Format::thought_closed`]).
     pub thought_closed: bool,
@@ -1076,8 +1102,9 @@ pub(crate) struct AutoTag {
 
 /// The request an [`AutoTag`] derives for, and the tools its tag is over.
 pub(crate) enum AutoRequest {
-    /// A chat request's, over the tools its `tool_choice` leaves callable.
-    Chat(Arc<ChatCompletionRequest>),
+    /// A chat request's, over the tools its `tool_choice` leaves callable
+    /// under the model's provider profile.
+    Chat(Arc<ChatCompletionRequest>, ProviderProfile),
     /// A Messages request's, over `tools` as the template declares them.
     Messages {
         request: Arc<CreateMessageRequest>,
@@ -1094,7 +1121,9 @@ impl AutoTag {
         vocabulary: TagVocabulary,
     ) -> Result<Option<ToolConstraint>, SymphonyError> {
         let (asks, tools) = match &self.request {
-            AutoRequest::Chat(request) => (Asks::Chat(request), request.callable_tools()),
+            AutoRequest::Chat(request, provider) => {
+                (Asks::Chat(request), request.callable_tools_for(*provider))
+            }
             AutoRequest::Messages {
                 request,
                 tools,
@@ -1118,6 +1147,7 @@ impl AutoTag {
             asks,
             &tools,
             self.reasoning_open,
+            self.model_opens_thought,
             self.thought_closed,
             start,
             vocabulary,
@@ -1127,7 +1157,7 @@ impl AutoTag {
 
     fn model(&self) -> &str {
         match &self.request {
-            AutoRequest::Chat(request) => &request.model,
+            AutoRequest::Chat(request, _) => &request.model,
             AutoRequest::Messages { request, .. } => &request.model,
         }
     }
@@ -1154,6 +1184,7 @@ impl fmt::Debug for AutoTag {
         let mut tag = f.debug_struct("AutoTag");
         tag.field("model", &self.model())
             .field("reasoning_open", &self.reasoning_open)
+            .field("model_opens_thought", &self.model_opens_thought)
             .field("thought_closed", &self.thought_closed);
         if let AutoRequest::Messages {
             tools, continues, ..

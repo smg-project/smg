@@ -23,7 +23,7 @@ use crate::{
         Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::{runtime, takes_images, unstated_end, wire_number},
+    worker_host::{is_https_url, runtime, takes_images, unstated_end, wire_number},
 };
 
 const NEW_WIRE: Refused = refused("spec.wire", "a new row names its one wire");
@@ -846,6 +846,9 @@ fn over(
     // made has a size.
     facts.wire_modes = wire_modes.ok_or(NEW_WIRE)?;
     facts.role = role.ok_or(NEW_ROLE)?;
+    if facts.wire_modes != WireModes::HTTP || is_https_url(&facts.key) {
+        facts.http_version = HttpVersion::Unknown;
+    }
     fits(&facts, &facts.labels, "spec")?;
     Ok(facts)
 }

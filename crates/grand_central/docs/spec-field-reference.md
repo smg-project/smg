@@ -107,7 +107,8 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
+| `refusal` | map | See [below](#refusal); multiple explicit blocks in one profile must agree | Status 503 and no header | How a request refused on overload is answered. |
 
 ### `has-room` with a rule
 
@@ -207,7 +208,7 @@ A binding that names a sessions rule while the spec omits `view.routing_key` is 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
-| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric | Unset | Queues for limits with a `sent.` metric. |
+| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill` | Unset | Queues for limits that count sends or requests in flight. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -221,25 +222,25 @@ Limits that read only reports or signals steer placement without holding request
 |---|---|---|---|---|
 | `limit` | number, `signal.<name>` or `load.max_running` | A number from 1e-12 to 1e12 | Required | The most for one worker, in the units of `metrics`. A signal's value above 0 reads from 1e-12 to 1e12. `load.max_running` reads each worker's own running window. |
 | `metrics` | list of metrics | At least one | Required | A worker's load, measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
-| `metrics[].name` | string | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name. No name twice in one load limit | Required | The worker value this metric reads. |
+| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name. No name twice in one load limit | Required | The worker or request value this metric reads. |
 | `metrics[].multiplier` | number | Above 0, at most 1e15 | `1` | What one unit of the value counts. |
 | `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
 | `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |
 
-`load.max_running` counts requests, so its metrics should count requests too: `load.running`, `load.queued` or `sent.requests`, or `sent.in_flight` on its own.
-Summing `sent.in_flight` with `load.running` or `load.queued` counts a running or queued request twice.
+`load.max_running` counts requests, so its metrics should count requests too: `load.running`, `load.queued` or `sent.requests`, or `candidate.in_flight` on its own.
+Summing `candidate.in_flight` with `load.running` or `load.queued` counts a running or queued request twice.
 A worker that states no running window always has capacity under such a limit.
 One worker's metrics sum to at most 1e27: more is over every ceiling a role can state, so no judgment changes.
 The reader knows no unit of a metric, and takes a token metric under it unchecked.
 
-Two names in `metrics` are a load limit's own.
+Two names in `metrics` have role or host limits of their own.
 `sent.uncached_tokens` works for the `single` role in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+It also works for `prefill` and `decode` in both modes when `pd-pair` and `epd` bindings alone name the admission.
 Every other load limit refuses it.
 
-`sent.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
+`candidate.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
 Every other load limit refuses it.
-On `prefill`, `sent.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
+On `prefill`, `candidate.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
 It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
 
 A request counts from its pick until its load guard drops: for a pair, the guard of its prefill.
@@ -266,7 +267,7 @@ Requests that arrive at the same instant are each checked before any of them is 
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `limit_percent` | integer | 1 to 100; at most the `limit_percent` of the queue above | `100` | The percent of each worker's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
-| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
+| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
 | `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
 | `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 
@@ -314,11 +315,11 @@ The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
 
 ### `refusal`
 
-A rate limit and a scheduler each take the block, with the same two keys.
+A rate limit, a scheduler and the filter `has-capacity` each take the block, with the same two keys.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `status` | integer | 400 to 599 | 429 in a rate limit and in a scheduler | The status of the answer to a request that the place refuses. |
+| `status` | integer | 400 to 599 | 429 in a rate limit and in a scheduler; 503 in `has-capacity` | The status of the answer to a request that the place refuses. |
 | `headers` | map of names to texts | At most 64, and 8192 bytes of names and texts; a lowercase header name, written once, outside those below; a text of printable ASCII with no space at either end | `{}` | The headers added to that answer, as written: none is computed from a budget. |
 
 No block names a header that the answer's host writes itself:
@@ -331,8 +332,8 @@ The retry hint of a refusal stays computed, and the code in the answer's body st
 A limit in `count-only` refuses nobody, so its block answers nothing and no other limit's block is held to it.
 
 A host says on its stage registry that it answers by the block: `StageRegistry::answering_refusal_blocks`.
-Under any other host a block in an admission that a binding names is refused.
-The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, or `admissions.<name>.scheduler.refusal`.
+Under any other host a block in an admission or profile that a binding reaches is refused.
+The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, `admissions.<name>.scheduler.refusal`, or `profiles.<name>.filter[N].has-capacity.refusal`.
 The engine hands such a host the block of the place that refused, beside the refusal: [Admissions](policy-spec.md#admissions) has the rules.
 
 ### The six words of the old layout
@@ -425,7 +426,7 @@ A request may always ask for less.
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
-| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on a `single` binding | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
+| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on `single`, `pd-pair` and `epd` bindings | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
 
 ### `bindings[].overload`
 
