@@ -342,7 +342,7 @@ impl EnvFixture {
         let takes = |rq: &super::Row| (0..self.rc).all(|r| asked[r] < rq[r]);
         let before = self.tree.overflow_checks.load(SeqCst);
         let at = (f64::from(prompt), f64::from(output));
-        let cfg = (&self.terms, &asked, self.on, self.rc);
+        let cfg = (&asked, self.on, self.rc);
         let found = self.tree.fits(at, cfg, &self.rows);
         let scanned = self.rows.iter().flatten().any(|(_, rq, _)| takes(rq));
         let checked = self.tree.overflow_checks.load(SeqCst) - before;
@@ -473,4 +473,63 @@ fn a_witness_that_dominates_a_segments_owner_does_not_replace_it() {
     let other = super::EnvSeg::single((10.0, 11.0), line, (10, 0, true, 0));
     let merged = super::merge_witnesses(owner, other, &pool.rows, (pool.on, pool.rc));
     assert_eq!(merged.witnesses(), [9, 10], "the line's owner stays listed");
+}
+
+#[test]
+fn a_steep_line_merged_into_a_flat_segment_outlasts_a_later_flat_line() {
+    // Worker 1's steep rule passes through (11, 14) and is merged into worker 0's flat line.
+    // Worker 2's flat line beats that one by more than a flat line's rounding and less than the
+    // steep line's. Worker 3 covers every prompt under 11.
+    let rooms = [
+        vec![12.0, 13.999_999_999_987_267, f64::INFINITY],
+        vec![15.0, 14.000_000_000_000_002, 110_017.2],
+        vec![40.0, 13.999_999_999_999_998, f64::INFINITY],
+        vec![11.0, 20.0, f64::INFINITY],
+    ];
+    let pool = env_fixture(&[(1.0, 0.0), (0.0, 1.0), (10_000.8, 0.6)], &rooms);
+    let mut max_rq = [0.0_f64; super::RULES];
+    for (_, rq, _) in pool.rows.iter().flatten() {
+        for (dst, &val) in max_rq.iter_mut().zip(rq).take(pool.rc) {
+            *dst = dst.max(val);
+        }
+    }
+    let mut pts = [[0.0; super::RULES]; super::FRONTIER_CAP];
+    let (mut pts_len, mut exact) = (0_usize, true);
+    for seg in pool.tree.root_env() {
+        exact &= !seg.overflow;
+        for &slot in seg.witnesses() {
+            let Some((_, rq, _)) = pool.rows[slot as usize] else {
+                continue;
+            };
+            if !pts[..pts_len]
+                .iter()
+                .any(|p| super::row_dom(p, &rq, pool.on, pool.rc))
+            {
+                (pts[pts_len], pts_len) = (rq, pts_len + 1);
+            }
+        }
+    }
+    let snap = super::LevelSnap::new(pool.rc, pool.on);
+    snap.write(
+        pool.rc,
+        (true, exact, pool.on),
+        &max_rq,
+        None,
+        (&pts, pts_len),
+    );
+    let mut asked = [0.0; super::RULES];
+    for (load, term) in asked.iter_mut().zip(&pool.terms).take(pool.rc) {
+        *load = term.load_of(11, 14);
+    }
+    assert!(
+        matches!(snap.read_fits(pool.rc, &asked, pool.on), super::FitRead::Decided(true)),
+        "exact published frontier must accept (11, 14) via worker 1 (pts_len={pts_len}, exact={exact})"
+    );
+    assert!(pool.fits(11, 14).1, "worker 1 takes (11, 14)");
+    pool.agrees_with_a_scan([9, 13], [12, 15]);
+}
+
+#[test]
+fn a_segment_with_its_bound_takes_96_bytes() {
+    assert_eq!(size_of::<super::EnvSeg>(), 96);
 }

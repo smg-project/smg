@@ -727,6 +727,8 @@ struct EnvSeg {
     c: f64,
     res: f64,
     room: f64,
+    /// How far the line of a worker this segment stands for can pass the segment's own line.
+    err: f64,
     row_sig: u64,
     slots: [u32; RULES],
     slots_len: u8,
@@ -751,6 +753,7 @@ impl EnvSeg {
             c,
             res,
             room,
+            err: 0.0,
             row_sig,
             slots,
             slots_len: 1,
@@ -776,6 +779,7 @@ impl EnvSeg {
             && self.c.to_bits() == other.c.to_bits()
             && self.res.to_bits() == other.res.to_bits()
             && self.room.to_bits() == other.room.to_bits()
+            && self.err.to_bits() == other.err.to_bits()
             && self.row_sig == other.row_sig
             && self.rule == other.rule
             && self.tied == other.tied
@@ -986,6 +990,7 @@ fn merge_witnesses(
 ) -> EnvSeg {
     win.tied |= other.tied;
     win.overflow |= other.overflow;
+    win.err = win.err.max(other.err);
     let row_of = |slot: u32| {
         rows.get(slot as usize)
             .and_then(|r| *r)
@@ -1072,8 +1077,12 @@ fn combine_parallel(
     if sa.c.is_infinite() || sb.c.is_infinite() {
         return pick_parallel_winner(sa, sb).0;
     }
-    let tol = env_tol(sa, sb, eval_hi(x, hi));
+    let tol = env_tol(sa, sb, eval_hi(x, hi)) + sa.err.max(sb.err);
     let (amb_a, amb_b) = (sa.is_ambiguous(), sb.is_ambiguous());
+    if sa.err.max(sb.err) > 0.0 && (sa.c - sb.c).abs() <= 2.0 * tol {
+        let (w, other) = pick_parallel_winner(sa, sb);
+        return merge_witnesses(w, other, rows, cfg);
+    }
     if sa.rule == sb.rule && sa.rule != u8::MAX {
         if sa.room > sb.room {
             return if (!amb_a && !amb_b) || (sa.c - sb.c) > 2.0 * tol {
@@ -1163,7 +1172,19 @@ fn merge_env(
                         } else {
                             1.0
                         };
-                        let (t0, t1) = (scale * env_tol(sa, sb, x), scale * env_tol(sa, sb, hi_e));
+                        let tol = |p: f64| scale * env_tol(sa, sb, p) + sa.err.max(sb.err);
+                        let (t0, t1) = (tol(x), tol(hi_e));
+                        // `other`'s line passes `win`'s between `x0` and `x1` by at most `over`.
+                        let join = |win: EnvSeg, other: EnvSeg, (x0, x1): (f64, f64)| {
+                            let past = |p: f64| {
+                                (other.c - other.m * p) - (win.c - win.m * p)
+                                    + env_tol(win, other, p)
+                            };
+                            let over = past(x0).max(past(x1)).max(0.0);
+                            let mut seg = merge_witnesses(win, other, rows, cfg);
+                            seg.err = seg.err.max(other.err + over);
+                            seg
+                        };
                         if ya0 - yb0 > t0 && ya1 - yb1 > t1 {
                             push_seg(
                                 dst,
@@ -1184,7 +1205,7 @@ fn merge_env(
                             );
                         } else if (ya0 - yb0).abs() <= t0 && (ya1 - yb1).abs() <= t1 {
                             let (w, other) = pick_parallel_winner(sa, sb);
-                            let merged = merge_witnesses(w, other, rows, cfg);
+                            let merged = join(w, other, (x, hi_e));
                             push_seg(
                                 dst,
                                 EnvSeg {
@@ -1200,7 +1221,7 @@ fn merge_env(
                                 // A whole prompt beside the crossing can go to either line's workers.
                                 let near = |p: f64| {
                                     let gap = (steep.c - steep.m * p) - (flat.c - flat.m * p);
-                                    gap.abs() <= scale * env_tol(sa, sb, p)
+                                    gap.abs() <= tol(p)
                                 };
                                 let sides = [
                                     (x, xc, steep, flat, xc.ceil() - 1.0),
@@ -1208,7 +1229,7 @@ fn merge_env(
                                 ];
                                 for (x0, x1, own, other, at) in sides {
                                     let seg = if x0 <= at && at < x1 && near(at) {
-                                        merge_witnesses(own, other, rows, cfg)
+                                        join(own, other, (x0, x1.min(hi_e)))
                                     } else {
                                         own
                                     };
@@ -1216,14 +1237,14 @@ fn merge_env(
                                 }
                             } else if xc <= x {
                                 let w = if (ya0 - yb0).abs() <= t0 {
-                                    merge_witnesses(flat, steep, rows, cfg)
+                                    join(flat, steep, (x, hi_e))
                                 } else {
                                     flat
                                 };
                                 push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
                             } else {
                                 let w = if (ya1 - yb1).abs() <= t1 {
-                                    merge_witnesses(steep, flat, rows, cfg)
+                                    join(steep, flat, (x, hi_e))
                                 } else {
                                     steep
                                 };
@@ -1432,25 +1453,20 @@ impl EnvTree {
     fn fits(
         &self,
         (p, o): (f64, f64),
-        (terms, asked, on, rc): (&[RequestTerms; RULES], &Row, u8, usize),
+        (asked, on, rc): (&Row, u8, usize),
         rows: &[Option<(u64, Row, Row)>],
     ) -> bool {
         if self.cap == 0 || self.root_env().is_empty() {
             return false;
         }
-        let steep = (0..rc)
-            .filter(|&r| on & (1 << r) != 0 && terms[r].output > 0.0)
-            .map(|r| terms[r].prompt / terms[r].output)
-            .fold(0.0, f64::max);
-        let height = self.cap.trailing_zeros();
-        self.fits_node(1, height, (p, o, steep), (asked, on, rc), rows)
+        self.fits_node(1, self.cap.trailing_zeros(), (p, o), (asked, on, rc), rows)
     }
 
     fn fits_node(
         &self,
         node: usize,
         height: u32,
-        at @ (p, o, steep): (f64, f64, f64),
+        (p, o): (f64, f64),
         (asked, on, rc): (&Row, u8, usize),
         rows: &[Option<(u64, Row, Row)>],
     ) -> bool {
@@ -1508,9 +1524,8 @@ impl EnvTree {
                     true
                 } else {
                     let y = seg.c - seg.m * p;
-                    // A line merged away below passes this one by the steepest rule's rounding.
-                    let wide = (2.0 * y.max(0.0) + steep, 2.0 * steep);
-                    let slack = f64::from(2 * height + 4) * line_tol((seg.c, seg.m), wide, p);
+                    let own = line_tol((seg.c, seg.m), (seg.c, seg.m), p);
+                    let slack = seg.err + f64::from(2 * height + 4) * own;
                     o <= y + slack
                 };
                 need_descend |= under_bound;
@@ -1518,8 +1533,8 @@ impl EnvTree {
         }
         need_descend
             && node < self.cap
-            && (self.fits_node(2 * node, height - 1, at, (asked, on, rc), rows)
-                || self.fits_node(2 * node + 1, height - 1, at, (asked, on, rc), rows))
+            && (self.fits_node(2 * node, height - 1, (p, o), (asked, on, rc), rows)
+                || self.fits_node(2 * node + 1, height - 1, (p, o), (asked, on, rc), rows))
     }
 }
 
@@ -2087,7 +2102,7 @@ impl RequestPool {
                 lvl.env.flush(&lvl.rows, (on, rc));
                 lvl.env.fits(
                     (f64::from(part.tokens), f64::from(part.output)),
-                    (&self.rule_terms, asked, on, rc),
+                    (asked, on, rc),
                     &lvl.rows,
                 )
             }
