@@ -4875,3 +4875,215 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     expected_scores.sort_unstable();
     assert_eq!(scores(&index, &chain), expected_scores);
 }
+
+#[test]
+fn forwarded_suffix_removal_coalesces_before_splitting_at_slab_cap() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(81, p)).collect();
+    let blocks = blocks_of(&chain);
+    let fork_chain = [chain[0], chain[1], chain[2], content(82, 3)];
+    let child_x = blocks_of(&fork_chain)[3];
+
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    reference.apply_stored(w, &blocks, None).expect("ref store");
+
+    index.apply_removed(w, &[blocks[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks[1].seq_hash]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+
+    index
+        .apply_stored(w, &[child_x], Some(blocks[2].seq_hash), &mut map)
+        .expect("store divergent child");
+    reference
+        .apply_stored(w, &[child_x], Some(blocks[2].seq_hash))
+        .expect("ref store divergent child");
+
+    let run_c = map.get(blocks[2].seq_hash).expect("C mapped").run;
+    let run_d = map.get(blocks[3].seq_hash).expect("D mapped").run;
+    assert_ne!(run_c, run_d);
+    assert_eq!(index.stats().runs_free, 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let splits_before = index.splits_hole.load(Ordering::Relaxed);
+    let arena_used_before = index.arena.used();
+    let arena_free_before = index.arena.free_words();
+    let batch = [blocks[2].seq_hash, blocks[3].seq_hash];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert_eq!(index.worker_block_count(w), 2);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(scores(&index, &chain), vec![(w, 1)]);
+    assert!(map.contains_key(blocks[0].seq_hash));
+    assert!(map.contains_key(child_x.seq_hash));
+    assert!(!map.contains_key(blocks[2].seq_hash));
+    assert!(!map.contains_key(blocks[3].seq_hash));
+    assert_eq!(index.splits_hole.load(Ordering::Relaxed), splits_before);
+    assert_eq!(index.arena.used(), arena_used_before);
+    assert_eq!(index.arena.free_words(), arena_free_before);
+}
+
+#[test]
+fn forwarded_removal_coalesces_multi_hop_and_keeps_distinct_targets_separate() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+
+    let chain: Vec<ContentHash> = (0..6).map(|p| content(83, p)).collect();
+    let blocks = blocks_of(&chain);
+    let fork_chain = [
+        chain[0],
+        chain[1],
+        chain[2],
+        chain[3],
+        chain[4],
+        content(84, 5),
+    ];
+    let child_y = blocks_of(&fork_chain)[5];
+
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    reference.apply_stored(w, &blocks, None).expect("ref store");
+    index.apply_removed(w, &[blocks[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks[1].seq_hash]);
+
+    index
+        .apply_stored(w, &[child_y], Some(blocks[4].seq_hash), &mut map)
+        .expect("store child y");
+    reference
+        .apply_stored(w, &[child_y], Some(blocks[4].seq_hash))
+        .expect("ref store child y");
+
+    index.apply_removed(w, &[blocks[3].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks[3].seq_hash]);
+
+    let run_e = map.get(blocks[4].seq_hash).expect("E mapped").run;
+    let run_f = map.get(blocks[5].seq_hash).expect("F mapped").run;
+    assert_ne!(run_e, run_f);
+    assert_ne!(
+        index.slab.writer(run_e).forwards.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_ne!(
+        index.slab.writer(run_f).forwards.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_eq!(index.stats().runs_free, 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let splits_before = index.splits_hole.load(Ordering::Relaxed);
+    let batch = [blocks[4].seq_hash, blocks[5].seq_hash];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert_eq!(index.worker_block_count(w), 3);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(index.splits_hole.load(Ordering::Relaxed), splits_before);
+
+    let remaining = [blocks[0].seq_hash, blocks[2].seq_hash];
+    index.apply_removed(w, &remaining, &mut map);
+    reference.apply_removed(w, &remaining);
+
+    assert_eq!(index.worker_block_count(w), 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert!(map.contains_key(child_y.seq_hash));
+}
+
+#[test]
+fn forwards_grown_caps_at_largest_table_slots_without_exceeding_chunk() {
+    let mut arena = WordArena::new();
+    arena.cap_words = 64;
+    assert_eq!(arena.largest_table_slots(), 16);
+
+    let mut table = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("initial");
+    for i in 0..2u32 {
+        assert!(arena.forwards_push(table, 100 - i, i + 1, i));
+    }
+    let grown = arena.forwards_grown(table).expect("grow 2 -> 8");
+    arena.free_table(table);
+    table = grown;
+    assert_eq!(arena.forwards_shape(table), (8, 2));
+
+    for i in 2..8u32 {
+        assert!(arena.forwards_push(table, 100 - i, i + 1, i));
+    }
+    let grown = arena.forwards_grown(table).expect("clamp 8 -> 16");
+    arena.free_table(table);
+    table = grown;
+    assert_eq!(arena.forwards_shape(table), (16, 8));
+
+    for i in 8..15u32 {
+        assert!(arena.forwards_push(table, 100 - i, i + 1, i));
+    }
+    let grown = arena.forwards_grown(table).expect("15 records fit in 16");
+    arena.free_table(table);
+    table = grown;
+    assert_eq!(arena.forwards_shape(table), (16, 15));
+    assert!(arena.forwards_push(table, 85, 16, 15));
+    assert_eq!(arena.forwards_shape(table), (16, 16));
+
+    let used_before = arena.used();
+    assert_eq!(arena.forwards_grown(table), None);
+    assert_eq!(arena.used(), used_before);
+    let expected: Vec<(u32, u32, u32)> = (0..16u32).map(|i| (100 - i, i + 1, i)).collect();
+    assert_eq!(arena.forward_records(table), expected);
+
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(64);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..36).map(|p| content(85, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store b");
+    for step in 0..16usize {
+        let hole = 34 - 2 * step;
+        index.apply_removed(a, &[blocks[hole].seq_hash], &mut map_a);
+        assert_eq!(index.worker_block_count(a), 36 - (step + 1));
+    }
+    assert_eq!(index.stats().splits_by_hole, 16);
+    index.apply_removed(a, &[blocks[2].seq_hash], &mut map_a);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert!(map_a.is_empty());
+    assert_eq!(scores(&index, &chain), vec![(b, 36)]);
+}
+
+#[test]
+fn forwards_grown_at_word_chunk_cap_clamps_without_overflowing_chunk() {
+    let arena = WordArena::new();
+    let max_slots = arena.largest_table_slots();
+    let half = max_slots / 2;
+    let half_table = arena.alloc_forwards(half).expect("half max table");
+    for i in 0..half as u32 {
+        assert!(arena.forwards_push(half_table, max_slots as u32 - i, i + 1, i));
+    }
+    let capped = arena
+        .forwards_grown(half_table)
+        .expect("clamps to largest_table_slots without exceeding WORD_CHUNK");
+    assert_eq!(arena.forwards_shape(capped), (max_slots, half));
+    for i in half as u32..max_slots as u32 {
+        assert!(arena.forwards_push(capped, max_slots as u32 - i, i + 1, i));
+    }
+    assert_eq!(arena.forwards_shape(capped), (max_slots, max_slots));
+    assert_eq!(arena.forwards_grown(capped), None);
+}

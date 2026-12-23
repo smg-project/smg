@@ -1864,10 +1864,15 @@ impl ChainIndex {
         refs.sort_unstable_by_key(|at| at.run);
         let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
+        let mut has_forwards = false;
         while let Some((first, tail)) = rest.split_first() {
             let run = first.run;
             if run != GONE {
-                prefetch_read(std::ptr::from_ref(self.slab.run(run)));
+                let (header, writer) = self.slab.run_and_writer(run);
+                prefetch_read(std::ptr::from_ref(header));
+                if writer.forwards.load(Ordering::Acquire) != NONE {
+                    has_forwards = true;
+                }
             }
             let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
                 (tail, &[][..])
@@ -1877,6 +1882,11 @@ impl ChainIndex {
             };
             groups.push((*first, same));
             rest = next;
+        }
+        if has_forwards {
+            let mut forgot = false;
+            self.apply_removals_forwarded(worker, &refs, &mut forgot);
+            return forgot;
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
         let mut work: Vec<Removal> = Vec::new();
@@ -1894,6 +1904,40 @@ impl ChainIndex {
             }
         }
         forgot
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_removals_forwarded(&self, worker: u32, refs: &[BlockRef], forgot: &mut bool) {
+        let mut resolved: Vec<(u32, u32, u32)> = Vec::with_capacity(refs.len());
+        for &at in refs {
+            if let Some((target, generation)) = self.resolve(at) {
+                resolved.push((target.run, generation, target.offset));
+            }
+        }
+        resolved.sort_unstable();
+        let mut offsets: Vec<u32> = Vec::with_capacity(resolved.len());
+        let mut work: Vec<Removal> = Vec::new();
+        let mut freed = FreedRuns::Empty;
+        for group in resolved.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).rev() {
+            let (run, generation, _) = group[0];
+            offsets.clear();
+            offsets.extend(group.iter().map(|&(_, _, offset)| offset));
+            if self.remove_from_run(
+                worker,
+                run,
+                Some(generation),
+                &mut offsets,
+                &mut work,
+                &mut freed,
+            ) {
+                *forgot = true;
+            }
+            self.recycle(&mut freed);
+            if self.drain_forwarded(worker, &mut work, &mut freed) {
+                *forgot = true;
+            }
+        }
     }
 
     #[cold]
