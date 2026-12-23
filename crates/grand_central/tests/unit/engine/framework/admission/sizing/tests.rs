@@ -9,6 +9,15 @@ use super::{
 };
 use crate::engine::view::WorkerId;
 
+impl super::Dirty {
+    fn drain(&self, mut visit: impl FnMut(usize)) {
+        let _ = self.drain_while(|slot| {
+            visit(slot);
+            true
+        });
+    }
+}
+
 fn stub_load(id: u64) -> Arc<WorkerLoad> {
     Arc::new(WorkerLoad {
         on: Tally::default(),

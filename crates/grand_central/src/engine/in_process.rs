@@ -660,6 +660,8 @@ impl InProcess {
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
             admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
+            let wake = tickets.orders_wake();
+            admitted.share_stale_wake(Arc::new(move || wake.notify_one()));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -977,9 +979,6 @@ impl InProcess {
                     door.note_upkeep(faults);
                     if reopened {
                         door.tickets.reported(&*document, now);
-                    }
-                    if !reopened && admitted.has_stale_rooms.load(Ordering::SeqCst) {
-                        door.tickets.orders_wake().notify_one();
                     }
                 });
             }

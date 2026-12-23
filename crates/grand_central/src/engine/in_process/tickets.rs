@@ -3710,7 +3710,7 @@ impl Rooms for InForce {
             return;
         }
         if let Some(admitted) = self.spec.engine().admitted() {
-            let _ = admitted.recheck_unobservable_in_flight(room);
+            let _ = admitted.recheck_stale_bounded(room, true);
         }
     }
 

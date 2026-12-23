@@ -338,10 +338,7 @@ impl<'d> Loaded<'_, 'd> {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck() {
-            let (reopened, more) = admitted.recheck_stale_bounded(limits);
-            if more {
-                self.object.tickets.orders_wake().notify_one();
-            }
+            let (reopened, more) = admitted.recheck_stale_bounded(limits, true);
             if !more && (reopened | admitted.takes_owed()) {
                 self.object.tickets.reported(self.document, now);
             } else if admitted.takes_owed() {

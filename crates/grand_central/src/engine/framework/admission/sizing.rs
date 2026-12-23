@@ -158,12 +158,6 @@ impl Dirty {
             }
         }
     }
-    pub(super) fn drain(&self, mut visit: impl FnMut(usize)) {
-        let _ = self.drain_while(|slot| {
-            visit(slot);
-            true
-        });
-    }
     pub(super) fn drain_while(&self, mut visit: impl FnMut(usize) -> bool) -> bool {
         if self.inline.drain_while(0, &mut visit) {
             return true;
@@ -261,10 +255,11 @@ impl Sizing {
         }
     }
     fn drain_dirty(&self, g: &Inner) {
-        self.dirty.drain(|slot| {
+        let _ = self.dirty.drain_while(|slot| {
             if let Some((load, _)) = g.members.get(slot).and_then(Option::as_ref) {
                 self.refresh_load(u32::try_from(slot).unwrap_or(NO_SLOT), load);
             }
+            true
         });
     }
     pub(super) fn members(&self) -> Members<'_> {

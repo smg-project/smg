@@ -713,7 +713,7 @@ fn stale_rollback_reconcile_pending_stale_releases_stale_rooms_lock_before_reche
         admitted.rollback_unbook(Key::Seed(40 + i as u64), FIRST);
     }
 
-    let (_, more) = admitted.recheck_stale_bounded(&room);
+    let (_, more) = admitted.recheck_stale_bounded(&room, true);
     assert!(
         more,
         "second dirty member must queue room for background drain"
@@ -726,12 +726,14 @@ fn stale_rollback_reconcile_pending_stale_releases_stale_rooms_lock_before_reche
     let adm_cb = Arc::clone(&admitted);
     let _hook = on_worker_load(move |_| {
         saw_cb.store(true, SeqCst);
-        if adm_cb.stale_rooms.is_locked() {
+        if adm_cb.stale.rooms.is_locked() {
             locked_cb.store(true, SeqCst);
         }
     });
 
+    assert!(admitted.has_stale_rooms());
     assert!(admitted.reconcile_pending_stale());
+    assert!(!admitted.has_stale_rooms());
     assert!(
         saw_load.load(SeqCst),
         "reconcile_pending_stale must recheck the remaining dirty member"

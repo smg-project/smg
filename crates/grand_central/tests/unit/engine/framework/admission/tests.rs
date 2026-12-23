@@ -66,6 +66,10 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
+    pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
+        self.recheck_stale(load_limits, usize::MAX, false).0
+    }
+
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,

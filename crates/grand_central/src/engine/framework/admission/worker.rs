@@ -715,7 +715,7 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false).0;
+                return self.stabilize(false);
             }
         }
         if publish && self.load.room_lock.is_some() {
@@ -793,7 +793,7 @@ impl Since {
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
                 drop(guard);
-                return self.stabilize(false).0;
+                return self.stabilize(false);
             }
             let raised = self.store_rooms(&rooms);
             self.mark_sizing_dirty();
@@ -870,7 +870,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true).0
+        self.stabilize(true)
     }
 
     /// Rechecks an unobservable `candidate.in_flight` member (no `WorkerRuntime`
@@ -881,11 +881,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false).0;
+        let cleared = self.stabilize(false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false).0;
+            return self.stabilize(false);
         }
         if cleared {
             return true;
@@ -901,7 +901,11 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    pub(super) fn stabilize(&self, notify_resized: bool) -> (bool, bool) {
+    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        self.stabilize_checked(notify_resized).0
+    }
+
+    pub(super) fn stabilize_checked(&self, notify_resized: bool) -> (bool, bool) {
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
