@@ -473,6 +473,14 @@ fn reading_an_interactions_request_through_the_entry_check() {
         r#"{"model":"m","input":"Tell me a short joke."}"#,
     )
     .expect("the body is accepted");
+    let late_esc: &'static str =
+        Box::leak(format!(r#"{{"model":"m","input":"{}\n"}}"#, "a".repeat(4096)).into_boxed_str());
+    entry_check_allocations::<openai_protocol::interactions::InteractionsRequest>(
+        "interactions-4k-late-esc",
+        3,
+        late_esc,
+    )
+    .expect("the 4k late-escape body is accepted");
 }
 
 #[cfg(feature = "axum")]
@@ -506,6 +514,12 @@ fn reading_a_realtime_session_request_through_the_entry_check() {
         r#"{"type":"realtime","model":"m"}"#,
     )
     .expect("the body is accepted");
+    entry_check_allocations::<openai_protocol::realtime_session::RealtimeSessionCreateRequest>(
+        "realtime-session-reversed",
+        3,
+        r#"{"model":"m","type":"realtime"}"#,
+    )
+    .expect("the reversed-order body is accepted");
 }
 
 #[cfg(feature = "axum")]
@@ -636,7 +650,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 45);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 27);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -654,8 +668,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 55),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 62),
+        ("responses-parts-all-variants", LEADING_TYPE, 51),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 52),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");

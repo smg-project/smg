@@ -725,7 +725,9 @@ mod fast_json {
 
     pub(crate) type CompletionSlot =
         Poll<Result<ValidatedJson<CompletionRequest>, axum::response::Response>>;
-    const REQ: u64 = (1 << F::Model as u8) | (1 << F::Prompt as u8);
+    const M_BIT: u64 = 1 << F::Model as u8;
+    const P_BIT: u64 = 1 << F::Prompt as u8;
+    const REQ: u64 = M_BIT | P_BIT;
 
     #[inline(always)]
     fn mark(seen: &mut u64, f: F) -> Option<()> {
@@ -1006,29 +1008,7 @@ mod fast_json {
     }
 
     #[inline(always)]
-    fn init_slot<'s>(
-        slot: &'s mut CompletionSlot,
-        [m, p]: [Option<&str>; 2],
-        (max, temp): (Option<u32>, Option<f32>),
-    ) -> Option<&'s mut CompletionRequest> {
-        let p = CompletionPrompt::Text(p.unwrap_or_default().to_owned());
-        let req = completion_request_with(m.unwrap_or_default().to_owned(), p, max, temp);
-        write_fresh_field(slot, Poll::Ready(Ok(ValidatedJson(req))));
-        let Poll::Ready(Ok(ValidatedJson(r))) = slot else {
-            return None;
-        };
-        Some(r)
-    }
-
-    #[inline(never)]
-    fn finish_cold(
-        mut s: &str,
-        slot: &mut CompletionSlot,
-        mut seen: u64,
-        raw: [Option<&str>; 2],
-        nums: (Option<u32>, Option<f32>),
-    ) -> Option<bool> {
-        let req = init_slot(slot, raw, nums)?;
+    fn finish_cold(mut s: &str, req: &mut CompletionRequest, mut seen: u64) -> Option<()> {
         let mut key_buf = [0u8; 32];
         loop {
             let owned;
@@ -1053,72 +1033,327 @@ mod fast_json {
                 break;
             }
         }
-        (skip_ws(s).is_empty() && (seen & REQ) == REQ).then_some(true)
+        (skip_ws(s).is_empty() && (seen & REQ) == REQ).then_some(())
     }
 
     #[inline(always)]
-    fn match_quoted<'a>(t: &'a str, p: &str) -> Option<(&'a str, &'a str)> {
-        scan_quoted(skip_ws(t.strip_prefix(p)?))
+    fn skip_ws_b(b: &[u8]) -> &[u8] {
+        if b.first().is_some_and(|&c| c <= b' ') {
+            skip_ws_b_slow(b)
+        } else {
+            b
+        }
     }
 
-    /// Direct JSON parser for [`CompletionRequest`]. Writes directly into
-    /// `slot` and returns `Some(needs_full_check)` on success, or `None` to
-    /// fall back to `serde_json` (`finish_cold` may partially fill `slot`, so
-    /// the caller discards it on `None`).
+    #[inline(always)]
+    fn is_end(&c: &u8) -> bool {
+        c == b',' || c == b'}' || c <= b' '
+    }
+
+    #[cold]
     #[inline(never)]
-    fn try_fill_slot(text: &str, slot: &mut CompletionSlot) -> Option<bool> {
-        let t = if text.starts_with('{') && text.ends_with('}') {
-            text
-        } else {
-            text.trim_matches([' ', '\t', '\n', '\r'])
-        };
-        let mut s = skip_ws(t.ends_with('}').then_some(t.strip_prefix('{')?)?);
-        let (mut seen, mut raw, mut nums) = (0u64, [None; 2], (None, None));
-        loop {
-            if let Some((r, a)) = match_quoted(s, r#""model":"#) {
-                mark(&mut seen, F::Model)?;
-                (raw[0], s) = (Some(r), a);
-            } else if let Some((r, a)) = match_quoted(s, r#""prompt":"#) {
-                mark(&mut seen, F::Prompt)?;
-                (raw[1], s) = (Some(r), a);
-            } else if let Some(rest) = s.strip_prefix(r#""max_tokens":"#) {
-                mark(&mut seen, F::MaxTokens)?;
-                (nums.0, s) = read_opt_int(skip_ws(rest))?;
-            } else if let Some(rest) = s.strip_prefix(r#""temperature":"#) {
-                mark(&mut seen, F::Temperature)?;
-                (nums.1, s) = read_opt_f32(skip_ws(rest))?;
-            } else {
-                return finish_cold(s, slot, seen, raw, nums);
+    fn skip_ws_b_slow(b: &[u8]) -> &[u8] {
+        &b[b.iter()
+            .position(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+            .unwrap_or(b.len())..]
+    }
+
+    #[inline(always)]
+    fn simd_stop16(chunk: &[u8; 16]) -> u16 {
+        let mut m = 0u16;
+        for (i, &c) in chunk.iter().enumerate() {
+            m |= u16::from((c == b'"') | (c == b'\\') | ((c as i8) < 0x20)) << i;
+        }
+        m
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_str_utf8(b: &[u8]) -> Result<usize, bool> {
+        if !(0xC2..=0xF4).contains(b.first().unwrap_or(&0)) {
+            return Err(false);
+        }
+        match std::str::from_utf8(&b[..b.len().min(4)]) {
+            Ok(_) => {}
+            Err(e) if e.valid_up_to() > 0 && e.error_len().is_none() => {}
+            Err(_) => return Err(false),
+        }
+        let mut off = 0;
+        for chunk in b.as_chunks::<16>().0 {
+            let mut m = 0u16;
+            for (i, &c) in chunk.iter().enumerate() {
+                m |= u16::from((c == b'"') | (c == b'\\') | (c < 0x20)) << i;
             }
-            if !next_item(&mut s)? {
+            if m != 0 {
+                let i = m.trailing_zeros() as usize & 15;
+                let c = chunk[i];
+                return (c == b'"').then_some(off + i).ok_or(c == b'\\');
+            }
+            off += 16;
+        }
+        if let Some(i) = b[off..]
+            .iter()
+            .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+        {
+            let c = b[off + i];
+            return (c == b'"').then_some(off + i).ok_or(c == b'\\');
+        }
+        Err(false)
+    }
+
+    #[inline(never)]
+    fn scan_str_long(b: &[u8]) -> Result<usize, bool> {
+        let mut off = 0;
+        for chunk in b.as_chunks::<16>().0 {
+            let m = simd_stop16(chunk);
+            if m != 0 {
+                let i = m.trailing_zeros() as usize & 15;
+                let c = chunk[i];
+                if c == b'"' {
+                    return Ok(off + i);
+                }
+                if c >= 0x80 {
+                    return scan_str_utf8(&b[off + i..]).map(|k| off + i + k);
+                }
+                return Err(c == b'\\');
+            }
+            off += 16;
+        }
+        if let Some(i) = b[off..]
+            .iter()
+            .position(|&c| c == b'"' || c == b'\\' || (c as i8) < 0x20)
+        {
+            let c = b[off + i];
+            if c == b'"' {
+                return Ok(off + i);
+            }
+            if c >= 0x80 {
+                return scan_str_utf8(&b[off + i..]).map(|k| off + i + k);
+            }
+            return Err(c == b'\\');
+        }
+        Err(false)
+    }
+
+    type QStr<'a> = Option<Result<(&'a [u8], &'a [u8]), bool>>;
+
+    /// Scans a plain JSON string (after `:`) via 16-byte SIMD mask (2 inline
+    /// chunks, tail in [`scan_str_long`], non-ASCII in [`scan_str_utf8`]).
+    #[inline(always)]
+    fn scan_qstr(a: &[u8]) -> QStr<'_> {
+        let b = if let Some(b) = a.strip_prefix(b"\"") {
+            b
+        } else if a.first().is_some_and(|&c| c <= b' ') {
+            skip_ws_b_slow(a).strip_prefix(b"\"")?
+        } else {
+            return None;
+        };
+        let mut off = 0;
+        while off < 32 {
+            let Some((chunk, _)) = b[off..].split_first_chunk::<16>() else {
+                break;
+            };
+            let m = simd_stop16(chunk);
+            if m != 0 {
+                let i = m.trailing_zeros() as usize & 15;
+                let (c, j) = (chunk[i], off + i);
+                if c == b'"' {
+                    return Some(Ok((&b[..j], &b[j + 1..])));
+                }
+                if c >= 0x80 {
+                    if !(0xC2..=0xF4).contains(&c) {
+                        return Some(Err(false));
+                    }
+                    break;
+                }
+                return Some(Err(c == b'\\'));
+            }
+            off += 16;
+        }
+        Some(scan_str_long(&b[off..]).map(|k| (&b[..off + k], &b[off + k + 1..])))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_f32_slow(b: &[u8]) -> Option<(Option<f32>, &[u8])> {
+        const P10: [f64; 8] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
+        let d0 = b.first()?.wrapping_sub(b'0');
+        if d0 < 10 && b.get(1) == Some(&b'.') {
+            let (mut m, mut k, mut i) = (u64::from(d0), 0usize, 2usize);
+            while k < 7 && b.get(i).is_some_and(u8::is_ascii_digit) {
+                (m, k, i) = (m * 10 + u64::from(b[i] - b'0'), k + 1, i + 1);
+            }
+            if k != 0 && b.get(i).is_some_and(is_end) {
+                return Some((Some((m as f64 / P10[k]) as f32), &b[i..]));
+            }
+        }
+        if let Some(r) = b.strip_prefix(b"null") {
+            return Some((None, r));
+        }
+        let lim = b.len().min(32);
+        let end = b[..lim].iter().position(is_end).unwrap_or(lim);
+        let (v, rem) = resume_value::<Option<f32>>(std::str::from_utf8(b.get(..end)?).ok()?)?;
+        rem.is_empty().then_some((v, b.get(end..)?))
+    }
+
+    #[derive(Default)]
+    struct HotScan {
+        spans: [(usize, usize); 2],
+        nums: (Option<u32>, Option<f32>),
+        cold_off: usize,
+        seen: u64,
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_cold_or_stock<G: FnOnce(axum::body::Bytes) -> CompletionSlot>(
+        bytes: axum::body::Bytes,
+        o: &HotScan,
+        fallback: G,
+    ) -> CompletionSlot {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let take = |k, (a, b): (usize, usize)| {
+                (if o.seen & k != 0 { &text[a..b] } else { "" }).to_owned()
+            };
+            let mut slot = Poll::Ready(Ok(ValidatedJson(completion_request_with(
+                take(M_BIT, o.spans[0]),
+                CompletionPrompt::Text(take(P_BIT, o.spans[1])),
+                o.nums.0,
+                o.nums.1,
+            ))));
+            if let Poll::Ready(Ok(ValidatedJson(req))) = &mut slot {
+                if o.cold_off == usize::MAX
+                    || text
+                        .get(o.cold_off..)
+                        .is_some_and(|s| finish_cold(s, req, o.seen).is_some())
+                {
+                    drop(bytes);
+                    if let Err(err) = check(req) {
+                        slot = Poll::Ready(Err(err));
+                    }
+                    return slot;
+                }
+            }
+        }
+        fallback(bytes)
+    }
+
+    /// Direct JSON hot scanner for [`CompletionRequest`]: parses the four hot
+    /// fields into `out`, returning `Some(true)` on a complete hot body,
+    /// `Some(false)` to resume in [`poll_cold_or_stock`], or `None` to fall
+    /// back to `serde_json`.
+    #[inline(never)]
+    fn scan_hot(bytes: &[u8], out: &mut HotScan) -> Option<bool> {
+        const MAX_BIT: u64 = 1 << F::MaxTokens as u8;
+        const TEMP_BIT: u64 = 1 << F::Temperature as u8;
+        let base = bytes.as_ptr() as usize;
+        let span = |v: &[u8]| {
+            let o = v.as_ptr() as usize - base;
+            (o, o + v.len())
+        };
+        let bail = |out: &mut HotScan, s: &[u8], seen| {
+            (out.cold_off, out.seen) = (s.as_ptr() as usize - base, seen);
+            Some(false)
+        };
+        let mut s = skip_ws_b(if let Some(a) = bytes.strip_prefix(b"{") {
+            a
+        } else {
+            skip_ws_b_slow(bytes).strip_prefix(b"{")?
+        });
+        let mut seen = 0u64;
+        loop {
+            match *s.get(2)? {
+                b'o' if s.starts_with(b"\"model\":") => {
+                    (seen & M_BIT == 0).then_some(())?;
+                    match scan_qstr(&s[8..]) {
+                        Some(Ok((v, a))) => (seen, out.spans[0], s) = (seen | M_BIT, span(v), a),
+                        None | Some(Err(true)) => return bail(out, s, seen),
+                        Some(Err(false)) => return None,
+                    }
+                }
+                b'r' if s.starts_with(b"\"prompt\":") => {
+                    (seen & P_BIT == 0).then_some(())?;
+                    match scan_qstr(&s[9..]) {
+                        Some(Ok((v, a))) => (seen, out.spans[1], s) = (seen | P_BIT, span(v), a),
+                        None | Some(Err(true)) => return bail(out, s, seen),
+                        Some(Err(false)) => return None,
+                    }
+                }
+                b'a' if s.starts_with(b"\"max_tokens\":") => {
+                    (seen & MAX_BIT == 0).then_some(())?;
+                    seen |= MAX_BIT;
+                    let b = skip_ws_b(&s[13..]);
+                    let d0 = b.first()?.wrapping_sub(b'0');
+                    if d0 < 10 {
+                        let (mut n, mut i) = (u64::from(d0), 1usize);
+                        if d0 != 0 {
+                            while i < 10 && b.get(i).is_some_and(u8::is_ascii_digit) {
+                                (n, i) = (n * 10 + u64::from(b[i] - b'0'), i + 1);
+                            }
+                        }
+                        b.get(i).is_some_and(is_end).then_some(())?;
+                        (out.nums.0, s) = (Some(u32::try_from(n).ok()?), &b[i..]);
+                    } else {
+                        (out.nums.0, s) = (None, b.strip_prefix(b"null")?);
+                    }
+                }
+                b'e' if s.starts_with(b"\"temperature\":") => {
+                    (seen & TEMP_BIT == 0).then_some(())?;
+                    seen |= TEMP_BIT;
+                    let b = skip_ws_b(&s[14..]);
+                    let d0 = b.first()?.wrapping_sub(b'0');
+                    if d0 < 10 && b.get(1).is_some_and(is_end) {
+                        (out.nums.1, s) = (Some(f32::from(d0)), &b[1..]);
+                    } else {
+                        (out.nums.1, s) = read_f32_slow(b)?;
+                    }
+                }
+                _ => return bail(out, s, seen),
+            }
+            if let Some(a) = s.strip_prefix(b",") {
+                s = skip_ws_b(a);
+            } else if let Some(a) = s.strip_prefix(b"}") {
+                s = a;
+                break;
+            } else if let Some(a) = skip_ws_b_slow(s).strip_prefix(b",") {
+                s = skip_ws_b(a);
+            } else {
+                s = skip_ws_b_slow(s).strip_prefix(b"}")?;
                 break;
             }
         }
-        (skip_ws(s).is_empty() && (seen & REQ) == REQ).then_some(())?;
-        init_slot(slot, raw, nums)?;
-        Some(nums.1.is_some_and(|v| !(0.0..=2.0).contains(&v)))
+        (out.cold_off, out.seen) = (usize::MAX, seen);
+        ((s.is_empty() || skip_ws_b_slow(s).is_empty()) && (seen & REQ) == REQ).then_some(true)
     }
 
-    /// Direct `Poll::Ready` fill path for [`CompletionRequest`], falling back
-    /// to stock `serde_json` on syntax, UTF-8, or recursion-depth rejections.
+    /// Direct `Poll::Ready` fill path for [`CompletionRequest`], writing the
+    /// hot 4-field request directly into the caller's return slot and outlining
+    /// cold optional/fallback paths so `poll` holds no full
+    /// [`CompletionRequest`] stack slot.
     #[inline(always)]
     pub(crate) fn typed_poll_completion(bytes: axum::body::Bytes) -> CompletionSlot {
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return poll_stock_ready(bytes);
-        };
-        let mut slot = Poll::Pending;
-        if let Some(full) = try_fill_slot(text, &mut slot) {
-            drop(bytes);
-            if let Poll::Ready(Ok(ValidatedJson(req))) = &mut slot {
-                if !full {
-                    debug_assert!(req.validate().is_ok());
-                } else if let Err(err) = check(req) {
-                    slot = Poll::Ready(Err(err));
-                }
+        let mut out = HotScan::default();
+        if let Some(is_hot) = scan_hot(&bytes, &mut out) {
+            let ([ms, ps], (max, temp)) = (out.spans, out.nums);
+            if !is_hot || temp.is_some_and(|v| !(0.0..=2.0).contains(&v)) {
+                return poll_cold_or_stock(bytes, &out, poll_stock_ready);
             }
-            return slot;
+            if let (Ok(m), Ok(p)) = (
+                std::str::from_utf8(&bytes[ms.0..ms.1]),
+                std::str::from_utf8(&bytes[ps.0..ps.1]),
+            ) {
+                let (m, p) = (m.to_owned(), CompletionPrompt::Text(p.to_owned()));
+                drop(bytes);
+                #[cfg(debug_assertions)]
+                {
+                    let req = completion_request_with(m, p, max, temp);
+                    debug_assert!(req.validate().is_ok());
+                    return Poll::Ready(Ok(ValidatedJson(req)));
+                }
+                #[cfg(not(debug_assertions))]
+                return Poll::Ready(Ok(ValidatedJson(completion_request_with(m, p, max, temp))));
+            }
         }
-        drop(slot);
         poll_stock_ready(bytes)
     }
 }

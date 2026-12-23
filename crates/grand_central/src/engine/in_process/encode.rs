@@ -12,8 +12,8 @@ use smg_worker::load::state::LoadSnapshot;
 
 pub(super) use self::decision::decided;
 use self::decision::{
-    asked_of_its_admission, asked_sizing, asks_its_admission, decide, decided_keeping,
-    decided_unfiled, left_to_its_pair, sized_unleased, Entry, SizedRoad,
+    asked_of_its_admission, asked_sizing, asks_its_admission, charge_unleased, decide,
+    decided_keeping, decided_unfiled, left_to_its_pair, sized_unleased, Entry, SizedRoad,
 };
 use super::{
     hold::Step,
@@ -34,8 +34,8 @@ use crate::engine::{
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
     framework::{
-        written, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, Scratch,
-        UNWRITTEN_ROOM,
+        limits::Charged, written, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools,
+        Scratch, UNWRITTEN_ROOM,
     },
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
@@ -185,12 +185,6 @@ impl EncodeLists<'_> {
         placed: &mut EncodePlaced,
         (load_limits, road): SizedRoad<'_>,
     ) -> Decision {
-        if let Some(refused) =
-            super::admitted::charged_first(engine, &request.facts, None, None, now)
-        {
-            placed.clear();
-            return refused;
-        }
         // Under `enforce` the step reads as taken from the start.
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
@@ -341,7 +335,12 @@ impl EncodeLists<'_> {
                 "a made request states no hint, places or mask of its own"
             );
             placed.clear();
-            pair.decide_over(engine, (prefill, decode), loads, now, request, None, into);
+            let enc = engine
+                .document
+                .load_limits_encoders
+                .then_some(self.encoders);
+            let sides = ((prefill, decode), enc);
+            pair.decide_over(engine, sides, loads, now, request, None, into);
             return;
         }
         let mut names;
@@ -752,14 +751,24 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             if asks_its_admission(self, lists, &request.facts) {
+                let word = match charge_unleased(self, lists, request, &items, asker, now) {
+                    Ok(word) => word,
+                    Err(refused) => {
+                        placed.clear();
+                        return refused;
+                    }
+                };
                 let sized = self.document.sizes_encode;
                 if let Some((limits, road)) = sized
                     .then(|| sized_unleased(self, lists, (request, &items), loads, now))
                     .flatten()
                 {
                     let (any, by) = (self.document.any_shadow, (self, limits, road, now));
-                    let room = sides.filter(|_| any).map(|s| (s, lends));
-                    let d = super::hold::sized_unleased(by, request, (true, asker), |o, r, f| {
+                    let (room, at) = (
+                        sides.filter(|_| any).map(|s| (s, lends)),
+                        (true, asker, word),
+                    );
+                    let d = super::hold::sized_unleased(by, request, at, |o, r, f| {
                         let (mut d, step) = (undecided(), StepBy(f));
                         decide(
                             o, lists, r, items, loads, placed, now, token_key, sends_to, encoder,
@@ -778,7 +787,8 @@ impl Loaded<'_, '_> {
                         .map(|said| (said, lends));
                     let calls = (token_key, sends_to, encoder, counted);
                     let (by, of) = ((self, lists, loads, now), (request, items, placed, room));
-                    return decided_keeping(by, of, calls, asker);
+                    let word = word.unwrap_or(Charged::NONE);
+                    return decided_keeping(by, of, calls, (asker, word));
                 }
                 let copy = items;
                 let asked = (&copy, Entry::Unleased);
