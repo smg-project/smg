@@ -2942,7 +2942,7 @@ fn relay_transcription_stream(
         clippy::disallowed_methods,
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
-    tokio::spawn(async move {
+    tokio::spawn(placement::scope_relay_outcome(async move {
         let mut stream = stream;
         let mut stream_failed = false;
         let mut client_disconnected = false;
@@ -2992,7 +2992,7 @@ fn relay_transcription_stream(
             return;
         }
         outcome.answered(effective_status, start);
-    });
+    }));
     // The load guard rides in the body's own stream: released when
     // the body is dropped, at its end or when the client leaves.
     let body = Body::from_stream(GuardedStream::new(ReceiverStream::new(rx), load_guard));

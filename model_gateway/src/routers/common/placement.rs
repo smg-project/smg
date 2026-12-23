@@ -1776,12 +1776,12 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
 }
 
 enum RelayOutcome {
-    Pending,
-    Deferred(&'static str, &'static str),
+    Pending(Option<DeferredOutcome>),
     Committed,
     Preempted,
 }
 
+#[derive(Clone, Copy)]
 enum DeferredOutcome {
     Duration(Duration),
     Error(&'static str, &'static str),
@@ -1825,32 +1825,18 @@ pub(crate) fn note_router_request(
     });
 }
 
-/// Holds a terminal duration until the watch picks the answer. `true`: held, caller must not
-/// record it; `false`: no watched route, caller records it.
+/// Single-slot deferral (`true`: held/preempted; `false`: unwatched/committed, caller records).
 pub(crate) fn defer_router_duration(duration: Duration) -> bool {
     defer_outcome(DeferredOutcome::Duration(duration))
 }
 
-/// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
-/// it; `false`: no watched route, caller records it.
+/// Single-slot deferral (`true`: held/preempted; `false`: unwatched/committed, caller records).
 pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
-    if defer_outcome(DeferredOutcome::Error(error_type, reason)) {
-        return true;
-    }
-    RELAY_OUTCOME
-        .try_with(|slot| match &mut *slot.lock() {
-            RelayOutcome::Committed => false,
-            RelayOutcome::Preempted => true,
-            state @ (RelayOutcome::Pending | RelayOutcome::Deferred(..)) => {
-                *state = RelayOutcome::Deferred(error_type, reason);
-                true
-            }
-        })
-        .unwrap_or(false)
+    defer_outcome(DeferredOutcome::Error(error_type, reason))
 }
 
 fn defer_outcome(outcome: DeferredOutcome) -> bool {
-    WATCHED_ROUTE
+    let held = WATCHED_ROUTE
         .try_with(|route| {
             let Some(mut r) = route.take() else {
                 return false;
@@ -1859,11 +1845,21 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
             route.set(Some(r));
             true
         })
+        .unwrap_or(false);
+    held || RELAY_OUTCOME
+        .try_with(|slot| match &mut *slot.lock() {
+            RelayOutcome::Committed => false,
+            RelayOutcome::Preempted => true,
+            RelayOutcome::Pending(deferred) => {
+                *deferred = Some(outcome);
+                true
+            }
+        })
         .unwrap_or(false)
 }
 
 impl WatchedRoute {
-    fn emit(&self, outcome: DeferredOutcome) {
+    fn emit(self, outcome: DeferredOutcome) {
         match outcome {
             DeferredOutcome::Duration(d) => Metrics::record_router_duration(
                 self.router_type,
@@ -1888,15 +1884,15 @@ impl WatchedRoute {
 
 fn emit_deferred_outcome() {
     if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        let relay = route
-            .relay
-            .take()
-            .map(|slot| std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed));
+        if let Some(slot) = route.relay.take() {
+            if let RelayOutcome::Pending(Some(outcome)) =
+                std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed)
+            {
+                route.deferred = Some(outcome);
+            }
+        }
         if let Some(outcome) = route.deferred.take() {
             route.emit(outcome);
-        }
-        if let Some(RelayOutcome::Deferred(kind, reason)) = relay {
-            route.emit(DeferredOutcome::Error(kind, reason));
         }
     }
 }
@@ -1917,7 +1913,7 @@ pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = 
     let slot = WATCHED_ROUTE
         .try_with(|route| {
             let mut r = route.take()?;
-            let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending));
+            let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending(None)));
             let slot = Arc::clone(r.relay.get_or_insert_with(init));
             route.set(Some(r));
             Some(slot)
@@ -1993,10 +1989,7 @@ impl<T> Watched for Result<Response, T> {
     }
 
     fn into_answer(self) -> Result<Response, Self> {
-        match self {
-            Ok(answer) => Ok(answer),
-            Err(other) => Err(Err(other)),
-        }
+        self.map_err(Err)
     }
 }
 
@@ -2044,22 +2037,15 @@ fn prepend_frame(response: Response, first: Result<Frame<Bytes>, axum::Error>) -
     response.map(|inner| Body::new(PrependedBody { first, inner }))
 }
 
-struct PendingKeepAlive {
-    deadline: TokioInstant,
-    frame: Bytes,
-    sleep: Option<Pin<Box<Sleep>>>,
-}
+struct PendingKeepAlive(TokioInstant, Bytes, Option<Pin<Box<Sleep>>>);
 
 impl PendingKeepAlive {
     fn poll_expired(&mut self, cx: &mut std::task::Context<'_>) -> Option<Bytes> {
         let sleep = self
-            .sleep
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.deadline)));
-        sleep
-            .as_mut()
-            .poll(cx)
-            .is_ready()
-            .then(|| self.frame.clone())
+            .2
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.0)));
+        let ready = sleep.as_mut().poll(cx).is_ready();
+        ready.then(|| self.1.clone())
     }
 }
 
@@ -2070,12 +2056,8 @@ struct PendingFirstFrame {
 
 impl PendingFirstFrame {
     fn new(response: Response, wait: Preemptible) -> Self {
-        let keep_alive =
-            sse_keepalive::pending_for(&response).map(|(interval, frame)| PendingKeepAlive {
-                deadline: TokioInstant::now() + interval,
-                frame,
-                sleep: None,
-            });
+        let keep_alive = sse_keepalive::pending_for(&response)
+            .map(|(interval, frame)| PendingKeepAlive(TokioInstant::now() + interval, frame, None));
         Self {
             pending: Some((response, wait)),
             keep_alive,
@@ -2215,9 +2197,8 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
                     match pending.poll(cx) {
                         Poll::Ready(answer) => Poll::Ready(Watched::from_answer(answer)),
                         Poll::Pending => {
-                            self.set(Watch::FirstFrame {
-                                pending: Box::new(pending),
-                            });
+                            let pending = Box::new(pending);
+                            self.set(Watch::FirstFrame { pending });
                             Poll::Pending
                         }
                     }

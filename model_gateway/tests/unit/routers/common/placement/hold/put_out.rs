@@ -1758,6 +1758,21 @@ fn a_stream_relay_reset_racing_preemption_records_only_the_winning_router_error(
                 .await
                 .expect("send upstream reset");
             until("relay queues SSE error event", || wake.woken()).await;
+            let before_commit = err_handle.render();
+            assert!(
+                before_commit.lines().any(|line| {
+                    line.starts_with("smg_worker_errors_total{") && line.ends_with(" 1")
+                }),
+                "relay must have accounted the upstream reset before commit:\n{before_commit}"
+            );
+            assert!(
+                !before_commit.contains("smg_router_request_errors_total{"),
+                "relay router error must stay held until PendingFirstFrame commits:\n{before_commit}"
+            );
+            assert!(
+                !before_commit.contains("smg_router_request_duration_seconds"),
+                "head duration must stay held until PendingFirstFrame commits:\n{before_commit}"
+            );
 
             let (answer, _) = poll_noting(delivered.as_mut());
             let Poll::Ready(ok) = answer else {
@@ -1792,6 +1807,10 @@ fn a_stream_relay_reset_racing_preemption_records_only_the_winning_router_error(
         "{rows:?}"
     );
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    assert!(
+        !page.contains("smg_router_request_duration_seconds"),
+        "pre-first-byte relay error must replace head duration in the single outcome slot:\n{page}"
+    );
 
     // Case 3: first byte commits normally, then a mid-stream reset still records backend_error.
     let mid_recorder = PrometheusBuilder::new().build_recorder();
@@ -1812,17 +1831,32 @@ fn a_stream_relay_reset_racing_preemption_records_only_the_winning_router_error(
                 .await
                 .expect("send first SSE chunk");
             until("first SSE frame wakes watch", || wake.woken()).await;
+            let before_commit = mid_handle.render();
+            assert!(
+                !before_commit.contains("smg_router_request_errors_total{"),
+                "no router error before first-frame commit:\n{before_commit}"
+            );
+            assert!(
+                !before_commit.contains("smg_router_request_duration_seconds"),
+                "head duration must stay held until PendingFirstFrame commits:\n{before_commit}"
+            );
 
             let (answer, _) = poll_noting(delivered.as_mut());
             let Poll::Ready(ok) = answer else {
                 panic!("first frame must commit PendingFirstFrame");
             };
             assert_eq!(ok.status(), StatusCode::OK);
+            let committed = mid_handle.render();
             assert!(
-                !mid_handle
-                    .render()
-                    .contains("smg_router_request_errors_total{"),
-                "committed stream has no error before mid-stream reset"
+                !committed.contains("smg_router_request_errors_total{"),
+                "committed stream has no error before mid-stream reset:\n{committed}"
+            );
+            assert!(
+                committed.lines().any(|line| {
+                    line.starts_with("smg_router_request_duration_seconds_count{")
+                        && line.ends_with(" 1")
+                }),
+                "first-frame commit must emit the single-slot head duration:\n{committed}"
             );
 
             tx.send(Err(refused_err().await))
@@ -1863,6 +1897,12 @@ fn a_stream_relay_reset_racing_preemption_records_only_the_winning_router_error(
         "{rows:?}"
     );
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    let durations: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_duration_seconds_count{"))
+        .collect();
+    assert_eq!(durations.len(), 1, "{durations:?}\n{page}");
+    assert!(durations[0].ends_with(" 1"), "{durations:?}");
 
     // Case 4: preemption finalizes first, and a late scoped relay error after preemption
     // still suppresses the duplicate router error while keeping worker accounting separate.
@@ -1935,4 +1975,318 @@ fn a_stream_relay_reset_racing_preemption_records_only_the_winning_router_error(
         .collect();
     assert_eq!(worker_rows.len(), 1, "{worker_rows:?}\n{page}");
     assert!(worker_rows[0].ends_with(" 1"), "{worker_rows:?}");
+}
+
+#[test]
+fn a_scoped_relay_duration_is_held_until_commit_and_suppressed_on_preemption() {
+    use std::rc::Rc;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
+    type RelayTask = Pin<Box<dyn Future<Output = ()>>>;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    let run_case = |preempt: bool| {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let (registry, policies) = with_the_right();
+                let relay_task: Rc<RefCell<Option<RelayTask>>> = Rc::new(RefCell::new(None));
+                let worker = RefCell::new(None);
+                let work = {
+                    let registry = Arc::clone(&registry);
+                    let policies = policies.clone();
+                    let relay_task = Rc::clone(&relay_task);
+                    let worker = &worker;
+                    async move {
+                        Metrics::record_router_request(
+                            metrics_labels::ROUTER_HTTP,
+                            metrics_labels::BACKEND_REGULAR,
+                            metrics_labels::CONNECTION_HTTP,
+                            "m",
+                            metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
+                            "true",
+                        );
+                        let hold = RequestHold::default();
+                        let placed = ask_as(&registry, &policies, ("", UNDER), &hold)
+                            .expect("the load limit has room");
+                        *relay_task.borrow_mut() = Some(Box::pin(scope_relay_outcome(async {
+                            Metrics::record_router_duration(
+                                metrics_labels::ROUTER_HTTP,
+                                metrics_labels::BACKEND_REGULAR,
+                                metrics_labels::CONNECTION_HTTP,
+                                "m",
+                                metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
+                                Duration::from_millis(12),
+                            );
+                        })));
+                        let (frames, response) = stream_over(placed);
+                        *worker.borrow_mut() = Some(frames);
+                        response
+                    }
+                };
+                let mut watch = pin!(watched(&policies, work));
+                let (parked, wake) = poll_noting(watch.as_mut());
+                assert!(parked.is_pending());
+
+                let relay = relay_task.borrow_mut().take().expect("relay task captured");
+                relay.await;
+                assert!(
+                    !handle
+                        .render()
+                        .contains("smg_router_request_duration_seconds"),
+                    "scoped relay duration must stay held while PendingFirstFrame is pending:\n{}",
+                    handle.render()
+                );
+
+                if preempt {
+                    let turning = arrival(&registry, &policies);
+                    until("the put-out's own wake", || wake.woken()).await;
+                    let (answer, _) = poll_noting(watch.as_mut());
+                    let Poll::Ready(refusal) = answer else {
+                        panic!("preemption must resolve watch");
+                    };
+                    assert_put_out(&refusal);
+                    placed_at_its_turn(turning, &registry, &policies).await;
+                } else {
+                    let frames = worker.borrow_mut().take().expect("worker stream");
+                    frames
+                        .send(Ok(Bytes::from_static(b"data: ok\n\n")))
+                        .await
+                        .expect("send first frame");
+                    until("first frame wakes watch", || wake.woken()).await;
+                    let (answer, _) = poll_noting(watch.as_mut());
+                    let Poll::Ready(ok) = answer else {
+                        panic!("first frame must commit watch");
+                    };
+                    assert_eq!(ok.status(), StatusCode::OK);
+                }
+            });
+        });
+        handle.render()
+    };
+
+    let preempted_page = run_case(true);
+    let err_rows: Vec<&str> = preempted_page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(err_rows.len(), 1, "{err_rows:?}\n{preempted_page}");
+    assert!(
+        err_rows[0].contains(r#"reason="overload_shed""#),
+        "{err_rows:?}"
+    );
+    assert!(
+        !preempted_page.contains("smg_router_request_duration_seconds"),
+        "preempted stream must suppress deferred relay duration:\n{preempted_page}"
+    );
+
+    let committed_page = run_case(false);
+    let dur_rows: Vec<&str> = committed_page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_duration_seconds_count{"))
+        .collect();
+    assert_eq!(dur_rows.len(), 1, "{dur_rows:?}\n{committed_page}");
+    assert!(dur_rows[0].ends_with(" 1"), "{dur_rows:?}");
+    assert!(
+        !committed_page.contains("smg_router_request_errors_total{"),
+        "committed stream must record no router error:\n{committed_page}"
+    );
+}
+
+#[test]
+fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_shed() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use tokio::sync::Notify;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::grpc::common::responses::{build_sse_response_driven, driven_channel, ReadingEnd},
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    // Case 1: preemption drops DrivenBody while reading awaits an error probe; DrivenBody::drop
+    // spawns reading, which then accounts its engine error. Only overload_shed must be recorded.
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    ::metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let (registry, policies) = with_the_right();
+            let probe = Arc::new(Notify::new());
+            let done = Arc::new(Notify::new());
+            let work = {
+                let registry = Arc::clone(&registry);
+                let policies = policies.clone();
+                let probe = Arc::clone(&probe);
+                let done = Arc::clone(&done);
+                async move {
+                    Metrics::record_router_request(
+                        metrics_labels::ROUTER_GRPC,
+                        metrics_labels::BACKEND_REGULAR,
+                        metrics_labels::CONNECTION_GRPC,
+                        "m",
+                        metrics_labels::ENDPOINT_CHAT,
+                        "true",
+                    );
+                    let hold = RequestHold::default();
+                    let placed = ask_as(&registry, &policies, ("", UNDER), &hold)
+                        .expect("the load limit has room");
+                    let (tx, rx) = driven_channel();
+                    let reading = async move {
+                        let _keep_open = tx;
+                        probe.notified().await;
+                        Metrics::record_router_error(
+                            metrics_labels::ROUTER_GRPC,
+                            metrics_labels::BACKEND_REGULAR,
+                            metrics_labels::CONNECTION_GRPC,
+                            "m",
+                            metrics_labels::ENDPOINT_CHAT,
+                            "engine_error",
+                            "engine_error",
+                        );
+                        done.notify_one();
+                        ReadingEnd::Failed
+                    };
+                    let response =
+                        build_sse_response_driven(Box::pin(reading), rx, placed.guard(None));
+                    Metrics::record_router_duration(
+                        metrics_labels::ROUTER_GRPC,
+                        metrics_labels::BACKEND_REGULAR,
+                        metrics_labels::CONNECTION_GRPC,
+                        "m",
+                        metrics_labels::ENDPOINT_CHAT,
+                        Duration::from_millis(10),
+                    );
+                    response
+                }
+            };
+            let mut victim = pin!(watched(&policies, work));
+            let (parked, wake) = poll_noting(victim.as_mut());
+            assert!(parked.is_pending());
+
+            let turning = arrival(&registry, &policies);
+            until("the put-out's own wake", || wake.woken()).await;
+            let (answer, _) = poll_noting(victim.as_mut());
+            let Poll::Ready(refusal) = answer else {
+                panic!("preemption must resolve DrivenBody stream");
+            };
+            assert_put_out(&refusal);
+            placed_at_its_turn(turning, &registry, &policies).await;
+
+            probe.notify_one();
+            done.notified().await;
+        });
+    });
+    let page = handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "preempted DrivenBody stream must record only 1 router error:\n{page}"
+    );
+    assert!(rows[0].contains(r#"error_type="unavailable""#), "{rows:?}");
+    assert!(rows[0].contains(r#"reason="overload_shed""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    assert!(
+        !page.contains("smg_router_request_duration_seconds"),
+        "preempted DrivenBody stream must not emit deferred duration:\n{page}"
+    );
+
+    // Case 2: first frame commits, then DrivenBody drops and its spawned reading records a
+    // post-commit error normally.
+    let mid_recorder = PrometheusBuilder::new().build_recorder();
+    let mid_handle = mid_recorder.handle();
+    ::metrics::with_local_recorder(&mid_recorder, || {
+        runtime.block_on(async {
+            let (registry, policies) = with_the_right();
+            let probe = Arc::new(Notify::new());
+            let done = Arc::new(Notify::new());
+            let work = {
+                let registry = Arc::clone(&registry);
+                let policies = policies.clone();
+                let probe = Arc::clone(&probe);
+                let done = Arc::clone(&done);
+                async move {
+                    Metrics::record_router_request(
+                        metrics_labels::ROUTER_GRPC,
+                        metrics_labels::BACKEND_REGULAR,
+                        metrics_labels::CONNECTION_GRPC,
+                        "m",
+                        metrics_labels::ENDPOINT_CHAT,
+                        "true",
+                    );
+                    let hold = RequestHold::default();
+                    let placed = ask_as(&registry, &policies, ("", UNDER), &hold)
+                        .expect("the load limit has room");
+                    let (tx, rx) = driven_channel();
+                    let reading = async move {
+                        tx.send(Ok(Bytes::from_static(b"data: ok\n\n")))
+                            .await
+                            .expect("first frame queued");
+                        probe.notified().await;
+                        Metrics::record_router_error(
+                            metrics_labels::ROUTER_GRPC,
+                            metrics_labels::BACKEND_REGULAR,
+                            metrics_labels::CONNECTION_GRPC,
+                            "m",
+                            metrics_labels::ENDPOINT_CHAT,
+                            "engine_error",
+                            "engine_error",
+                        );
+                        done.notify_one();
+                        ReadingEnd::Failed
+                    };
+                    let response =
+                        build_sse_response_driven(Box::pin(reading), rx, placed.guard(None));
+                    Metrics::record_router_duration(
+                        metrics_labels::ROUTER_GRPC,
+                        metrics_labels::BACKEND_REGULAR,
+                        metrics_labels::CONNECTION_GRPC,
+                        "m",
+                        metrics_labels::ENDPOINT_CHAT,
+                        Duration::from_millis(10),
+                    );
+                    response
+                }
+            };
+            let mut delivered = pin!(watched(&policies, work));
+            let (answer, _) = poll_noting(delivered.as_mut());
+            let Poll::Ready(ok) = answer else {
+                panic!("ready first frame must commit DrivenBody");
+            };
+            assert_eq!(ok.status(), StatusCode::OK);
+            drop(ok);
+
+            probe.notify_one();
+            done.notified().await;
+        });
+    });
+    let page = mid_handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{page}");
+    assert!(rows[0].contains(r#"error_type="engine_error""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    let durations: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_duration_seconds_count{"))
+        .collect();
+    assert_eq!(durations.len(), 1, "{durations:?}\n{page}");
+    assert!(durations[0].ends_with(" 1"), "{durations:?}");
 }

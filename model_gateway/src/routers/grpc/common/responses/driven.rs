@@ -16,6 +16,7 @@ use super::streaming::build_sse_response_from_stream;
 use crate::{
     middleware::edge_body::BodyFailure,
     routers::common::{
+        placement::scope_relay_outcome,
         sse::{SseReceiver, SseSender},
         stream::GuardedStream,
     },
@@ -56,7 +57,7 @@ pub(crate) struct DrivenBody {
 impl DrivenBody {
     pub(crate) fn new(reading: Reading, rx: SseReceiver) -> Self {
         Self {
-            reading: Some(reading),
+            reading: Some(Box::pin(scope_relay_outcome(reading))),
             rx,
             failure: BodyFailure::default(),
             first_frame_out: false,
