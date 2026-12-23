@@ -720,9 +720,11 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let live = self.load.live_worker.is_some();
             let panicked = live && self.load.load_panicked.load(SeqCst);
+            let turn = self.load.restating.load(SeqCst);
             let newly_set = self.crossed();
-            if (newly_set != 0 || (live && !panicked && self.load.load_panicked.load(SeqCst)))
-                && (live || self.has_sends())
+            let turn_moved = || turn & 1 != 0 || self.load.restating.load(SeqCst) != turn;
+            if (newly_set != 0 && (live || self.has_sends() || turn_moved()))
+                || (live && !panicked && self.load.load_panicked.load(SeqCst))
             {
                 return self.stabilize(false);
             }
@@ -911,13 +913,16 @@ impl Since {
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
+            let mut turn_moved = false;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
+                let turn = self.load.restating.load(SeqCst);
                 recrossed = self.crossed_with_pending(Some(&mut pending));
+                turn_moved = turn & 1 != 0 || self.load.restating.load(SeqCst) != turn;
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            if !(live || turn_moved) || (recrossed == 0 && step.added == 0) {
                 break;
             }
         }

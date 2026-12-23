@@ -42,8 +42,8 @@ use crate::{
     engine::{
         decision::Pair,
         framework::admission::{
-            booked::{Measure, Under},
-            DeferredDrops, RequestTerms, NOT_READY,
+            booked::{Key as BookingKey, Measure, Under},
+            edges, DeferredDrops, RequestTerms, NOT_READY,
         },
     },
     load::signals::SignalColumn,
@@ -602,9 +602,14 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
         let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
         let prefill = panicking_worker(0, Some(2), Arc::clone(&masks[0]));
         let decode = panicking_worker(1, Some(2), Arc::clone(&masks[1]));
-        let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+        let prefill_list: Arc<[Arc<dyn Worker>]> = if panic_bit == PANIC_STATUS {
+            let backup = panicking_worker(2, Some(2), Arc::new(AtomicU8::new(0)));
+            Arc::from([Arc::clone(&prefill), backup])
+        } else {
+            Arc::from([Arc::clone(&prefill)])
+        };
         let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
-        let prefill_ids = [worker_id(&*prefill)];
+        let prefill_ids: Vec<WorkerId> = prefill_list.iter().map(|w| worker_id(&**w)).collect();
         let decode_ids = [worker_id(&*decode)];
 
         let mut admitted = Admitted::new(1);
@@ -684,6 +689,14 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
         assert!(
             load_limits.open(),
             "bit={panic_bit}: restated_of must still restate decode and publish latch"
+        );
+        let prefill_member = admitted
+            .member_of(&load_limits, 0, (prefill_ids[0], 0))
+            .expect("prefill member");
+        assert_eq!(
+            prefill_member.load.over.load(SeqCst) & NOT_READY != 0,
+            panic_bit == PANIC_STATUS,
+            "bit={panic_bit}: PANIC_STATUS after healthy == false must preserve NOT_READY"
         );
         assert_restating_even(&admitted, &load_limits, 0, &prefill_ids);
         assert_restating_even(&admitted, &load_limits, 1, &decode_ids);
@@ -5395,5 +5408,656 @@ async fn explicit_withdrawal_during_restate_panic_widens_local_running_window_to
         monitor.stop().await;
     }
 
+    server.abort_all();
+}
+
+#[tokio::test]
+async fn withdrawal_widening_with_status_panic_preserves_not_ready_and_fault_accounting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .label("max_running_requests", "2")
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].max_running_requests = 1;
+    initial_report.loads[0].values = vec![NamedValue {
+        name: "sig".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let sig = SignalColumn::new("sig", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(std::slice::from_ref(&sig));
+    let rule_window = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    let rule_signal = LoadLimitRule {
+        signals: Box::from([(sig, 1.0)]),
+        ..load_limit(&[], 5.0, None)
+    };
+    admitted.admit(
+        "win_adm",
+        (i32::MIN, -1),
+        vec![rule_window],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "sig_adm",
+        (i32::MIN, -1),
+        vec![rule_signal],
+        COUNT_ONLY,
+        [1],
+    );
+    let win_lim = admitted.load_limits(0, MODEL).expect("win_adm");
+    let sig_lim = admitted.load_limits(1, MODEL).expect("sig_adm");
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let _guard = Placed::from(Arc::clone(&worker)).guard(None);
+
+    admitted.staffed(&win_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    admitted.staffed(&sig_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+    assert!(!win_lim.open());
+
+    worker.set_status(WorkerStatus::NotReady);
+    mask.store(PANIC_STATUS, SeqCst);
+    assert_eq!(
+        admitted.reported(&withdrawn, &clock, t0 + Duration::from_millis(90)),
+        1,
+        "status() panic after observing healthy == false must retain fault accounting"
+    );
+
+    let member = admitted
+        .member_of(&win_lim, 0, (ids[0], 1))
+        .expect("win_adm member");
+    assert_ne!(
+        member.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "secondary status() panic must preserve NOT_READY on unhealthy worker"
+    );
+    assert!(
+        !win_lim.open(),
+        "withdrawal widening must not reopen admission for an unhealthy worker"
+    );
+    assert!(
+        !win_lim.book(Part::default(), FIRST),
+        "unhealthy worker must remain unbookable after withdrawal widening"
+    );
+
+    mask.store(0, SeqCst);
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_millis(101)),
+        (false, 0)
+    );
+    assert!(!win_lim.open());
+    assert!(!win_lim.book(Part::default(), FIRST));
+
+    worker.set_status(WorkerStatus::Ready);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_millis(102)).1, 0);
+    assert!(win_lim.open());
+    assert!(win_lim.book(Part::default(), FIRST));
+    win_lim.unbook(FIRST);
+
+    monitor.stop().await;
+    server.abort_all();
+}
+
+#[tokio::test]
+async fn sweep_recovery_load_panic_on_trailing_unbounded_rule_closes_finite_rule_after_withdrawal_widening(
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].max_running_requests = 1;
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let mut admitted = Admitted::new(1);
+    let rule_fixed = load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None);
+    let rule_window = LoadLimitRule {
+        index: 1,
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    admitted.admit(
+        "pair_rules",
+        (i32::MIN, -1),
+        vec![rule_fixed, rule_window],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("pair_rules");
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let _guard = Placed::from(Arc::clone(&worker)).guard(None);
+
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+    assert!(!limits.open());
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(
+        admitted.reported(&withdrawn, &clock, t0 + Duration::from_millis(90)),
+        1
+    );
+    assert!(
+        limits.open(),
+        "early withdrawal widening must clear window 1 mark"
+    );
+
+    mask.store(0, SeqCst);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(true));
+    let hook_reads = Arc::clone(&reads);
+    let hook_armed = Arc::clone(&armed);
+    let _load_hook = on_worker_load(move |_| {
+        if hook_armed.load(SeqCst) && hook_reads.fetch_add(1, SeqCst) >= 1 {
+            panic_any("trailing infinite rule load panic during recovery sweep");
+        }
+    });
+
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_millis(102)).1, 0);
+    assert!(
+        reads.load(SeqCst) >= 2,
+        "sweep must read fixed rule then panic on trailing unbounded rule"
+    );
+    assert!(
+        !limits.open(),
+        "load panic on trailing unbounded rule during swept() must close finite rule"
+    );
+    assert!(
+        !limits.book(Part::default(), FIRST),
+        "admission must not remain bookable after load panic during swept()"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(true)
+    );
+
+    armed.store(false, SeqCst);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(2)).1, 0);
+    assert!(limits.open());
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+
+    monitor.stop().await;
+    server.abort_all();
+}
+
+#[tokio::test]
+async fn metadata_panic_preserves_pending_local_rebind_for_subsequent_withdrawal_restoration() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .label("max_running_requests", "2")
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].max_running_requests = 8;
+    initial_report.loads[0].values = vec![NamedValue {
+        name: "sig".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+    let mut no_win_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    no_win_report.sampled_at = Some(t0 + Duration::from_millis(50));
+    no_win_report.loads[0].dp_rank = 1;
+    no_win_report.loads[0].max_running_requests = 0;
+    no_win_report.loads[0].values = vec![NamedValue {
+        name: "sig".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let p_reg = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), no_win_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let sig = SignalColumn::new("sig", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(std::slice::from_ref(&sig));
+    let rule_window = || LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    let rule_signal = LoadLimitRule {
+        signals: Box::from([(sig, 1.0)]),
+        ..load_limit(&[], 5.0, None)
+    };
+    admitted.admit(
+        "win_adm",
+        (i32::MIN, -1),
+        vec![rule_window()],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "sig_adm",
+        (i32::MIN, -1),
+        vec![rule_signal],
+        COUNT_ONLY,
+        [1],
+    );
+    let win_lim = admitted.load_limits(0, MODEL).expect("win_adm");
+    let sig_lim = admitted.load_limits(1, MODEL).expect("sig_adm");
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let _guard1 = Placed::from(Arc::clone(&worker)).guard(None);
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.admission.to_owned(), u.used, u.ceiling, u.workers)));
+        out
+    };
+
+    admitted.staffed(&win_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    admitted.staffed(&sig_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+    assert!(win_lim.open());
+
+    mask.store(PANIC_METADATA, SeqCst);
+    assert_eq!(
+        admitted.reported(&p_reg, &clock, t0 + Duration::from_millis(50)),
+        1
+    );
+    assert!(!win_lim.open());
+    assert!(!win_lim.book(Part::default(), FIRST));
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(
+        admitted.reported(&withdrawn, &clock, t0 + Duration::from_millis(90)),
+        1
+    );
+
+    mask.store(0, SeqCst);
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_millis(101)),
+        (false, 0)
+    );
+    assert!(
+        win_lim.open(),
+        "subsequent withdrawal with readable metadata must restore local registration ceiling 2"
+    );
+    assert!(
+        win_lim.book(Part::default(), FIRST),
+        "1/2 live guards must be bookable after metadata recovers across withdrawal"
+    );
+    win_lim.unbook(FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&win_lim, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+    assert_eq!(
+        uses_of(&admitted),
+        [
+            ("win_adm".to_owned(), 1.0, 2.0, 1),
+            ("sig_adm".to_owned(), 0.0, 0.0, 0),
+        ]
+    );
+
+    let guard2 = Placed::from(Arc::clone(&worker)).guard(None);
+    admitted.sent(ids[0], 1, Part::default());
+    assert!(
+        !win_lim.open(),
+        "2/2 live guards must trip restored ceiling 2"
+    );
+    assert!(!win_lim.book(Part::default(), FIRST));
+    drop(guard2);
+
+    let mut never_admitted = Admitted::new(1);
+    never_admitted.admit(
+        "never_applied_adm",
+        (i32::MIN, -1),
+        vec![rule_window()],
+        COUNT_ONLY,
+        [0],
+    );
+    let never_lim = never_admitted
+        .load_limits(0, MODEL)
+        .expect("never_applied_adm");
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    never_admitted.staffed(&never_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert!(!never_lim.open());
+    assert_eq!(
+        never_admitted.reported(&withdrawn, &clock, t0 + Duration::from_millis(90)),
+        1
+    );
+    assert!(
+        !never_lim.open(),
+        "never-applied local rule must remain uncounted across withdrawal with readable metadata"
+    );
+    assert_eq!(
+        uses_of(&never_admitted),
+        [("never_applied_adm".to_owned(), 0.0, 0.0, 0)]
+    );
+
+    monitor.stop().await;
+    server.abort_all();
+}
+
+#[tokio::test]
+async fn unsent_pick_paused_across_withdrawal_widening_does_not_restore_stale_overload_mark() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].max_running_requests = 1;
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    admitted.admit("sent_win", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("sent_win");
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+    assert!(limits.open());
+
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_faults = Arc::new(AtomicUsize::new(0));
+    let h_ran = Arc::clone(&hook_ran);
+    let h_faults = Arc::clone(&hook_faults);
+    let h_mask = Arc::clone(&mask);
+    let h_admitted = Arc::clone(&admitted);
+    let h_clock = Arc::clone(&clock);
+    let h_withdrawn = Arc::clone(&withdrawn);
+    super::at_the_crossing(move || {
+        h_ran.store(true, SeqCst);
+        h_mask.store(PANIC_ROUTING_STATE, SeqCst);
+        let faults = h_admitted.reported(&h_withdrawn, &h_clock, t0 + Duration::from_millis(90));
+        h_faults.store(faults as usize, SeqCst);
+    });
+
+    let target = Target {
+        id: ids[0],
+        dp_rank: 1,
+        ..Target::default()
+    };
+    assert!(admitted.record(
+        BookingKey::Seed(1),
+        &limits,
+        Part::default(),
+        FIRST,
+        &target
+    ));
+
+    assert!(hook_ran.load(SeqCst), "unsent pick must pause at crossed()");
+    assert_eq!(hook_faults.load(SeqCst), 1);
+    assert!(
+        limits.open(),
+        "unsent pick resuming after withdrawal widening must not leave stale overload mark"
+    );
+    assert!(
+        limits.book(Part::default(), FIRST),
+        "widened unbounded sent.requests rule must stay bookable after unsent pick resumes"
+    );
+    limits.unbook(FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+
+    mask.store(0, SeqCst);
+    monitor.stop().await;
+    server.abort_all();
+}
+
+#[tokio::test]
+async fn withdrawal_fallback_to_unbounded_warns_once_and_does_not_duplicate_on_sweep() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].max_running_requests = 1;
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    admitted.admit("win_adm", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("win_adm");
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let _guard = Placed::from(Arc::clone(&worker)).guard(None);
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+
+    let of_window = |line: &&str| line.contains("states no running window");
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let fallback_log = edges::tests::logged(|| {
+        assert_eq!(
+            admitted.reported(&withdrawn, &clock, t0 + Duration::from_millis(90)),
+            1
+        );
+    });
+    assert_eq!(
+        fallback_log.lines().filter(of_window).count(),
+        1,
+        "withdrawal fallback to unbounded must emit once-per-worker warning: {fallback_log}"
+    );
+
+    mask.store(0, SeqCst);
+    let sweep_log = edges::tests::logged(|| {
+        assert_eq!(admitted.swept(&clock, t0 + Duration::from_millis(102)).1, 0);
+    });
+    assert_eq!(
+        sweep_log.lines().filter(of_window).count(),
+        0,
+        "recovery sweep must not duplicate warning already emitted on fallback: {sweep_log}"
+    );
+
+    monitor.stop().await;
     server.abort_all();
 }
