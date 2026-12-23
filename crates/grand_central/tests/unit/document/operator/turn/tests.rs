@@ -19,10 +19,6 @@ impl SerialTurn {
     pub(crate) fn available(&self) -> usize {
         self.waiting + 1 - self.let_in()
     }
-
-    pub(crate) fn is_held(&self) -> bool {
-        self.turn.try_lock().is_err()
-    }
 }
 
 #[test]

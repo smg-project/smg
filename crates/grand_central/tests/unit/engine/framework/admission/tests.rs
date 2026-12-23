@@ -42,7 +42,7 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
-mod index;
+pub(super) mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
@@ -72,7 +72,7 @@ impl super::Held {
         key: super::Key,
         wake: Option<&super::InFlightWake>,
     ) -> Arc<dyn Worker> {
-        self.stand_as_with(new, key, wake, None)
+        self.stand_as_with(new, key, wake, None).0
     }
 
     fn join(
@@ -82,11 +82,62 @@ impl super::Held {
         key: super::Key,
         wake: Option<&super::InFlightWake>,
     ) {
-        self.join_with(load_limits, pool, key, wake, None);
+        let _ = self.join_with(load_limits, pool, key, wake, (None, None));
     }
 }
 
 impl Admitted {
+    pub(crate) fn staffed_into_pools(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pools: &[Option<super::PoolJoin<'_>>],
+        loads: Option<&Arc<LoadSnapshot>>,
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut super::DeferredDrops,
+        hooks: (impl FnMut(usize) -> bool, impl FnMut(usize)),
+    ) -> (bool, u64) {
+        self.staffed_into_pools_with(
+            load_limits,
+            (pools, 0),
+            loads,
+            (clock, now),
+            deferred,
+            hooks,
+        )
+    }
+
+    pub(crate) fn staffed_into(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>, bool),
+        loads: Option<&LoadSnapshot>,
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut super::DeferredDrops,
+    ) -> (bool, u64) {
+        let cut_id = listed.2.map_or(0, |cut| {
+            let h = cut.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+            });
+            if h == 0 {
+                1
+            } else {
+                h
+            }
+        });
+        let list = (listed.0, None, listed.1, listed.2, cut_id);
+        let unique = u8::from(listed.3) << pool;
+        let loads = loads.map(|l| Arc::new(l.clone()));
+        self.staffed_into_pools_with(
+            load_limits,
+            (&[Some((pool, list))], unique),
+            loads.as_ref(),
+            (clock, now),
+            deferred,
+            (|_| true, |_| {}),
+        )
+    }
+
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -113,6 +164,28 @@ impl Admitted {
         self.swept_into(clock, now, &mut deferred);
         let faults = deferred.faults();
         (deferred, faults)
+    }
+
+    pub(crate) fn staffed_published(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        list: super::JoinList<'_>,
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let mut deferred = super::DeferredDrops::default();
+        let loads = loads.map(|l| Arc::new(l.clone()));
+        self.staffed_into_pools(
+            load_limits,
+            &[Some((pool, list))],
+            loads.as_ref(),
+            (clock, now),
+            &mut deferred,
+            (|_| true, |_| {}),
+        )
+        .0
     }
 
     pub(crate) fn untold_counts(&self) -> usize {
@@ -3815,7 +3888,7 @@ fn unpublished_rebind_retains_dirty_key_when_replaced_object_stays_named() {
     );
 
     // Simulate a committed-but-unpublished rebind to already-named A2 with (id_a, 0) left dirty.
-    let old = {
+    let (old, _) = {
         let mut kept = admitted.kept.lock();
         let super::Kept {
             workers,

@@ -901,7 +901,7 @@ fn assert_restore_defers_sync_dropped_unbound_worker(
     );
     assert_eq!(faults, 0);
     assert_eq!(
-        deferred.0.len(),
+        deferred.workers.len(),
         2,
         "replaced worker and unbound peer should be deferred"
     );
@@ -1117,7 +1117,7 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
     );
     assert_eq!(faults, 0);
     assert_eq!(
-        deferred.0.len(),
+        deferred.workers.len(),
         6,
         "expected 4 replaced temps plus 2 unbound peers pinned once (none from unrelated lists)"
     );
@@ -1675,7 +1675,7 @@ fn join_and_sweep_do_not_pin_unbound_workers_from_live_lists() {
         &mut join_deferred,
     );
     assert_eq!(
-        join_deferred.0.len(),
+        join_deferred.workers.len(),
         0,
         "unrelated join must not pin unbound workers from other live lists"
     );
@@ -1683,7 +1683,7 @@ fn join_and_sweep_do_not_pin_unbound_workers_from_live_lists() {
     let (sweep_deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert_eq!(faults, 0);
     assert_eq!(
-        sweep_deferred.0.len(),
+        sweep_deferred.workers.len(),
         0,
         "steady sweep must not pin unbound workers from live lists"
     );
