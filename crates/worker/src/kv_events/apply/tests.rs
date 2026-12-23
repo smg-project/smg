@@ -2430,3 +2430,85 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+#[test]
+fn stale_twin_parent_and_descendants_decline_without_rerooting_with_and_without_run_reuse() {
+    let store_many = |id, blocks: Vec<KvBlock>, p, tier| KvCacheEvent {
+        event_id: id,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks,
+            parent_block_hash: p,
+            tier,
+            ..Default::default()
+        })),
+    };
+    let store = |id, h, t: &[u32], p, tier| store_many(id, vec![block(h, t)], p, tier);
+    let remove = |id, h| KvCacheEvent {
+        event_id: id,
+        data: Some(kv_cache_event::Data::Removed(removed_event(h))),
+    };
+    let (a, b, x, z, w, v) = (
+        [101, 102],
+        [201, 202],
+        [301, 302],
+        [401, 402],
+        [501, 502],
+        [601, 602],
+    );
+    let (x_c, z_c, w_c, v_c) = (
+        compute_content_hash(&x),
+        compute_content_hash(&z),
+        compute_content_hash(&w),
+        compute_content_hash(&v),
+    );
+    for reuse_run in [false, true] {
+        let indexer = KvIndex::chain();
+        let w0 = indexer.intern_worker("w0").unwrap();
+        let w1 = indexer.intern_worker("w1").unwrap();
+        let (mut wb0, mut wb1) = (WorkerIndexState::default(), WorkerIndexState::default());
+        apply_event(&store(1, 10, &a, None, None), w0, &indexer, &mut wb0);
+        apply_event(&store(2, 11, &a, None, None), w0, &indexer, &mut wb0);
+        apply_event(&remove(3, 10), w0, &indexer, &mut wb0);
+        assert_eq!(indexer.chain.stats().runs_live, 0);
+        assert_eq!(indexer.chain.stats().runs_free, 1);
+        if reuse_run {
+            apply_event(&store(4, 30, &b, None, None), w1, &indexer, &mut wb1);
+            assert_eq!(indexer.chain.stats().runs_free, 0);
+        }
+        for (idx, (id, tier)) in [(5, None), (6, Some(KvCacheTier::Host as i32))]
+            .into_iter()
+            .enumerate()
+        {
+            apply_event(&store(id, 20, &x, Some(11), tier), w0, &indexer, &mut wb0);
+            assert!(!routable(&indexer, w0, &[x_c]));
+            assert_eq!(wb0.counters.parentless_stores, (idx + 1) as u64);
+            assert_eq!(wb0.counters.parentless_blocks, (idx + 1) as u64);
+            assert!(!wb0.blocks.contains_key(SequenceHash::from(11i64)));
+            assert!(wb0.copies.is_empty());
+        }
+
+        apply_event(
+            &store_many(7, vec![block(21, &z), block(22, &w)], Some(20), None),
+            w0,
+            &indexer,
+            &mut wb0,
+        );
+        assert!(!routable(&indexer, w0, &[z_c]));
+        assert!(!routable(&indexer, w0, &[w_c]));
+        assert_eq!(wb0.counters.parentless_stores, 3);
+        assert_eq!(wb0.counters.parentless_blocks, 4);
+        assert!(wb0.copies.is_empty());
+
+        apply_event(&store(8, 23, &v, Some(22), None), w0, &indexer, &mut wb0);
+        assert!(!routable(&indexer, w0, &[v_c]));
+        assert_eq!(wb0.counters.parentless_stores, 4);
+        assert_eq!(wb0.counters.parentless_blocks, 5);
+        assert!(wb0.copies.is_empty());
+
+        apply_event(&store(9, 20, &x, None, None), w0, &indexer, &mut wb0);
+        apply_event(&store(10, 21, &z, Some(20), None), w0, &indexer, &mut wb0);
+        assert_eq!(overlap(&indexer, w0, &[x_c, z_c]), 2);
+        assert!(!routable(&indexer, w0, &[z_c]));
+        assert_eq!(wb0.counters.parentless_stores, 4);
+    }
+}

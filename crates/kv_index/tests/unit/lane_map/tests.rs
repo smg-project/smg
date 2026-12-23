@@ -216,6 +216,7 @@ fn iter_gives_back_the_keys_and_places_their_places() {
 fn assert_table_invariants(map: &ChainBlockMap) {
     let val_len = match &map.vals {
         Vals::Compact(v) => v.len(),
+        Vals::CompactGen(v) => v.len(),
         Vals::Wide(v) => v.len(),
     };
     assert_eq!(map.keys.len(), val_len);
@@ -224,6 +225,7 @@ fn assert_table_invariants(map: &ChainBlockMap) {
     assert_eq!(map.is_empty(), occupied == 0);
     assert_eq!(map.iter().count(), occupied);
     assert_eq!(map.places().count(), occupied);
+    assert_eq!(map.places_tracked().count(), occupied);
 }
 
 fn keys_at_home(map: &ChainBlockMap, target_home: usize, count: usize) -> Vec<SequenceHash> {
@@ -1078,4 +1080,323 @@ fn sequential_keys_spread_across_home_slots() {
             assert_eq!(map.get(SequenceHash(key)), Some(at(key)));
         }
     }
+}
+
+#[test]
+fn tracked_compact_to_compact_gen_to_wide_preserves_generations_zero_and_grow() {
+    let mut map = ChainBlockMap::default();
+    let k0 = SequenceHash(map.key(0));
+    let k1 = SequenceHash(map.key(1));
+    let k2 = SequenceHash(map.key(2));
+    let k3 = SequenceHash(map.key(3));
+    let k_wide = SequenceHash(map.key(4));
+
+    assert_eq!(map.get_tracked(k0), None);
+    assert_eq!(map.remove_tracked(k0), None);
+
+    let g0 = TrackedRef {
+        at: BlockRef {
+            run: MAX_COMPACT_RUN,
+            offset: OFFSET_MASK,
+        },
+        generation: 0,
+    };
+    let g0_b = TrackedRef {
+        at: BlockRef { run: 7, offset: 9 },
+        generation: 0,
+    };
+    assert_eq!(map.insert_tracked(k0, g0), None);
+    assert_eq!(map.insert_tracked(k1, g0_b), None);
+    assert!(matches!(map.vals, Vals::Compact(_)));
+    assert_eq!(map.get_tracked(k0), Some(g0));
+    assert_eq!(map.get_tracked(k1), Some(g0_b));
+
+    let g1 = TrackedRef {
+        at: BlockRef {
+            run: MAX_COMPACT_RUN,
+            offset: 4_090,
+        },
+        generation: 1,
+    };
+    let g_max = TrackedRef {
+        at: BlockRef {
+            run: 42,
+            offset: OFFSET_MASK,
+        },
+        generation: u32::MAX,
+    };
+    assert_eq!(map.insert_tracked(k2, g1), None);
+    assert!(matches!(map.vals, Vals::CompactGen(_)));
+    assert_eq!(map.insert_tracked(k3, g_max), None);
+    assert!(matches!(map.vals, Vals::CompactGen(_)));
+    assert_eq!(map.get_tracked(k0), Some(g0));
+    assert_eq!(map.get_tracked(k1), Some(g0_b));
+    assert_eq!(map.get_tracked(k2), Some(g1));
+    assert_eq!(map.get_tracked(k3), Some(g_max));
+
+    for i in 10..40u64 {
+        let k = SequenceHash(map.key(i * 13));
+        let entry = TrackedRef {
+            at: BlockRef {
+                run: 100 + i as u32,
+                offset: i as u32,
+            },
+            generation: (i as u32) * 7,
+        };
+        assert_eq!(map.insert_tracked(k, entry), None);
+    }
+    assert!(matches!(map.vals, Vals::CompactGen(_)));
+    assert!(map.capacity() >= 64);
+    assert_eq!(map.get_tracked(k0), Some(g0));
+    assert_eq!(map.get_tracked(k1), Some(g0_b));
+    assert_eq!(map.get_tracked(k2), Some(g1));
+    assert_eq!(map.get_tracked(k3), Some(g_max));
+    assert_table_invariants(&map);
+
+    let wide_entry = TrackedRef {
+        at: BlockRef {
+            run: MAX_COMPACT_RUN + 1,
+            offset: OFFSET_MASK + 1,
+        },
+        generation: 0xDEAD_BEEF,
+    };
+    assert_eq!(map.insert_tracked(k_wide, wide_entry), None);
+    assert!(matches!(map.vals, Vals::Wide(_)));
+    assert_eq!(map.get_tracked(k0), Some(g0));
+    assert_eq!(map.get_tracked(k1), Some(g0_b));
+    assert_eq!(map.get_tracked(k2), Some(g1));
+    assert_eq!(map.get_tracked(k3), Some(g_max));
+    assert_eq!(map.get_tracked(k_wide), Some(wide_entry));
+    assert_eq!(map.remove_tracked(k3), Some(g_max));
+    assert_eq!(map.remove_tracked(k0), Some(g0));
+    assert_table_invariants(&map);
+
+    let mut direct_wide = ChainBlockMap::default();
+    let kw = SequenceHash(direct_wide.key(5));
+    assert_eq!(direct_wide.insert_tracked(kw, wide_entry), None);
+    assert!(matches!(direct_wide.vals, Vals::Wide(_)));
+    assert_eq!(direct_wide.get_tracked(kw), Some(wide_entry));
+}
+
+#[test]
+fn tracked_batches_and_places_preserve_generations_across_all_modes() {
+    let mut map = ChainBlockMap::default();
+    let k0 = SequenceHash(map.key(0));
+    let mut keys: Vec<SequenceHash> = (1..=15u64).map(|i| SequenceHash(map.key(i))).collect();
+    keys.insert(3, k0);
+
+    let gen0 = TrackedRef {
+        at: BlockRef { run: 11, offset: 0 },
+        generation: 0,
+    };
+    let mut moved = Vec::new();
+    map.insert_run_tracked(keys.iter().copied(), gen0, |o, n| moved.push((o, n)));
+    assert!(matches!(map.vals, Vals::Compact(_)));
+    assert!(moved.is_empty());
+
+    let gen1 = TrackedRef {
+        at: BlockRef { run: 11, offset: 0 },
+        generation: 1,
+    };
+    map.insert_run_tracked(keys.iter().copied(), gen1, |o, n| moved.push((o, n)));
+    assert!(matches!(map.vals, Vals::CompactGen(_)));
+    assert_eq!(moved.len(), keys.len());
+    for (i, &(old, new)) in moved.iter().enumerate() {
+        assert_eq!(
+            old,
+            TrackedRef {
+                at: BlockRef {
+                    run: 11,
+                    offset: i as u32
+                },
+                generation: 0
+            }
+        );
+        assert_eq!(
+            new,
+            TrackedRef {
+                at: BlockRef {
+                    run: 11,
+                    offset: i as u32
+                },
+                generation: 1
+            }
+        );
+    }
+
+    moved.clear();
+    map.insert_run_tracked(keys.iter().copied(), gen1, |o, n| moved.push((o, n)));
+    assert!(moved.is_empty());
+
+    let places: Vec<TrackedRef> = map.places_tracked().collect();
+    assert_eq!(places.len(), keys.len());
+    assert_eq!(places[0], map.get_tracked(k0).unwrap());
+    assert!(places.iter().all(|p| p.generation == 1 && p.at.run == 11));
+    assert_eq!(
+        places.iter().map(|p| p.at).collect::<Vec<_>>(),
+        map.iter().map(|(_, at)| at).collect::<Vec<_>>()
+    );
+
+    let mut removed = Vec::new();
+    map.remove_all_tracked(&keys[..6], |entry| removed.push(entry));
+    assert_eq!(removed.len(), 6);
+    for (i, &entry) in removed.iter().enumerate() {
+        assert_eq!(
+            entry,
+            TrackedRef {
+                at: BlockRef {
+                    run: 11,
+                    offset: i as u32
+                },
+                generation: 1
+            }
+        );
+    }
+    assert_eq!(
+        map.remove_tracked(keys[6]),
+        Some(TrackedRef {
+            at: BlockRef { run: 11, offset: 6 },
+            generation: 1,
+        })
+    );
+    assert_table_invariants(&map);
+
+    let wide_first = TrackedRef {
+        at: BlockRef {
+            run: 11,
+            offset: OFFSET_MASK - 1,
+        },
+        generation: u32::MAX,
+    };
+    moved.clear();
+    map.insert_run_tracked(keys[7..].iter().copied(), wide_first, |o, n| {
+        moved.push((o, n));
+    });
+    assert!(matches!(map.vals, Vals::Wide(_)));
+    assert_eq!(moved.len(), keys.len() - 7);
+    for (i, &(old, new)) in moved.iter().enumerate() {
+        assert_eq!(old.generation, 1);
+        assert_eq!(new.generation, u32::MAX);
+        assert_eq!(new.at.offset, OFFSET_MASK - 1 + i as u32);
+    }
+    let mut wide_removed = Vec::new();
+    map.remove_all_tracked(&keys[7..], |entry| wide_removed.push(entry));
+    assert_eq!(wide_removed.len(), keys.len() - 7);
+    assert!(wide_removed.iter().all(|e| e.generation == u32::MAX));
+    assert!(map.is_empty());
+    assert_table_invariants(&map);
+}
+
+#[test]
+fn randomized_tracked_operations_across_compact_gen_and_wide() {
+    let mut rng = Rng(20261222);
+    let mut table = ChainBlockMap::default();
+    let mut model: FxHashMap<SequenceHash, TrackedRef> = FxHashMap::default();
+    let k0 = SequenceHash(table.key(0));
+    let draw_key = |r: &mut Rng| {
+        let n = r.next() % 512;
+        if n < 16 {
+            k0
+        } else {
+            SequenceHash(n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        }
+    };
+    for step in 0..20_000u64 {
+        let gen_val = if step < 4_000 {
+            0
+        } else if rng.next().is_multiple_of(5) {
+            u32::MAX
+        } else {
+            (rng.next() % 17) as u32
+        };
+        let wide = step >= 12_000 && rng.next().is_multiple_of(4);
+        let draw_entry = |r: &mut Rng| TrackedRef {
+            at: if wide {
+                BlockRef {
+                    run: MAX_COMPACT_RUN + 1 + (r.next() % 100) as u32,
+                    offset: OFFSET_MASK + 1 + (r.next() % 100) as u32,
+                }
+            } else {
+                at(r.next())
+            },
+            generation: gen_val,
+        };
+        match rng.next() % 10 {
+            0..=3 => {
+                let k = draw_key(&mut rng);
+                let v = draw_entry(&mut rng);
+                assert_eq!(
+                    table.insert_tracked(k, v),
+                    model.insert(k, v),
+                    "step {step}"
+                );
+            }
+            4..=5 => {
+                let k = draw_key(&mut rng);
+                assert_eq!(table.remove_tracked(k), model.remove(&k), "step {step}");
+            }
+            6 => {
+                let keys: Vec<SequenceHash> =
+                    (0..(rng.next() % 24)).map(|_| draw_key(&mut rng)).collect();
+                let mut got = Vec::new();
+                table.remove_all_tracked(&keys, |r| got.push(r));
+                let expected: Vec<TrackedRef> =
+                    keys.iter().filter_map(|k| model.remove(k)).collect();
+                assert_eq!(got, expected, "step {step}");
+            }
+            7 => {
+                let keys: Vec<SequenceHash> =
+                    (0..(rng.next() % 16)).map(|_| draw_key(&mut rng)).collect();
+                let first = draw_entry(&mut rng);
+                let mut got_moved = Vec::new();
+                table.insert_run_tracked(keys.iter().copied(), first, |o, n| {
+                    got_moved.push((o, n));
+                });
+                let mut exp_moved = Vec::new();
+                for (idx, &k) in keys.iter().enumerate() {
+                    let v = TrackedRef {
+                        at: BlockRef {
+                            run: first.at.run,
+                            offset: first.at.offset + idx as u32,
+                        },
+                        generation: first.generation,
+                    };
+                    if let Some(old) = model.insert(k, v) {
+                        if old != v {
+                            exp_moved.push((old, v));
+                        }
+                    }
+                }
+                assert_eq!(got_moved, exp_moved, "step {step}");
+            }
+            _ => {
+                let k = draw_key(&mut rng);
+                assert_eq!(table.get_tracked(k), model.get(&k).copied(), "step {step}");
+            }
+        }
+        assert_eq!(table.len(), model.len(), "step {step}");
+    }
+    assert_table_invariants(&table);
+    let mut got_places: Vec<(u32, u32, u32)> = table
+        .places_tracked()
+        .map(|e| (e.at.run, e.at.offset, e.generation))
+        .collect();
+    got_places.sort_unstable();
+    let mut exp_places: Vec<(u32, u32, u32)> = model
+        .values()
+        .map(|e| (e.at.run, e.at.offset, e.generation))
+        .collect();
+    exp_places.sort_unstable();
+    assert_eq!(got_places, exp_places);
+}
+
+#[test]
+fn stale_parent_flag_defaults_false_and_resets_on_default() {
+    let mut map = ChainBlockMap::default();
+    assert!(!map.saw_stale_parent());
+    map.mark_stale_parent();
+    assert!(map.saw_stale_parent());
+    let fresh = std::mem::take(&mut map);
+    assert!(fresh.saw_stale_parent());
+    assert!(!map.saw_stale_parent());
 }

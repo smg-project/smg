@@ -56,7 +56,7 @@
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
 //! one header word if the pair fits a chunk, else two: 16 bytes/block full, about
 //! 22 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
-//! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
+//! table per branching run, against a 12-byte compact (16 with generations, 20 wide) lane-map slot.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
 //! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
 //!
@@ -143,10 +143,11 @@ thread_local! {
 
 enum Hop {
     Next(BlockRef, u32),
-    Here(u32),
+    Here,
     Gone,
 }
 
+use crate::lane_map::TrackedRef;
 pub use crate::lane_map::{BlockRef, ChainBlockMap};
 
 /// Memory and shape counters, as the replay harness reports them and the gateway exports them.
@@ -288,13 +289,13 @@ enum InRun<'b> {
     Done,
     Continue(&'b [StoredBlock]),
     ContinueAt(&'b [StoredBlock], usize),
-    MoveTo(u32, u32),
     AtCap,
 }
 
 #[derive(Clone, Copy)]
 struct Placed {
     run: u32,
+    generation: u32,
     offset: u32,
     start: usize,
     count: usize,
@@ -376,7 +377,7 @@ fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
 
 struct Removal {
     run: u32,
-    generation: Option<u32>,
+    generation: u32,
     offsets: Vec<u32>,
 }
 
@@ -631,7 +632,7 @@ impl ChainIndex {
 
     /// A split publishes its shorter length and its forwarding record in two steps, so a reader at
     /// or past the length without a record waits for the lock once and reads again.
-    fn hop(&self, at: BlockRef, expected: Option<u32>) -> Hop {
+    fn hop(&self, at: BlockRef, expected: u32) -> Hop {
         let mut waited = false;
         loop {
             if at.run == GONE {
@@ -640,9 +641,7 @@ impl ChainIndex {
             let (run, writer) = self.slab.run_and_writer(at.run);
             let (window, version) = run.snapshot_full(writer);
             let generation = (version >> 32) as u32;
-            if expected.is_some_and(|wanted| wanted != generation)
-                || (!is_root(at.run) && window.len == 0)
-            {
+            if generation != expected || (!is_root(at.run) && window.len == 0) {
                 return Hop::Gone;
             }
             let hop = self.arena.forwards_find(window.forwards, at.offset);
@@ -658,38 +657,37 @@ impl ChainIndex {
                     drop(writer.meta.lock());
                     waited = true;
                 }
-                None => return Hop::Here(generation),
+                None => return Hop::Here,
             }
         }
     }
 
-    fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
-        let mut expected: Option<u32> = None;
+    fn resolve(&self, mut at: BlockRef, mut expected: u32) -> Option<(BlockRef, u32)> {
         loop {
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
                     at = next;
-                    expected = Some(generation);
+                    expected = generation;
                 }
-                Hop::Here(generation) => return Some((at, generation)),
+                Hop::Here => return Some((at, expected)),
                 Hop::Gone => return None,
             }
         }
     }
 
-    fn forwards_to(&self, from: BlockRef, to: BlockRef) -> bool {
-        let mut at = from;
-        let mut expected: Option<u32> = None;
+    fn forwards_to(&self, from: TrackedRef, to: TrackedRef) -> bool {
+        let mut at = from.at;
+        let mut expected = from.generation;
         loop {
-            if at == to {
+            if at == to.at && expected == to.generation {
                 return true;
             }
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
                     at = next;
-                    expected = Some(generation);
+                    expected = generation;
                 }
-                Hop::Here(_) | Hop::Gone => return false,
+                Hop::Here | Hop::Gone => return false,
             }
         }
     }
@@ -1041,7 +1039,7 @@ impl ChainIndex {
         }
     }
 
-    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
+    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<(), AtCap> {
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let len = run.len();
         debug_assert!(at > 0 && at < len, "split inside the run: 0 < {at} < {len}");
@@ -1159,7 +1157,7 @@ impl ChainIndex {
             suffix_id,
             generation,
         );
-        Ok(suffix_id)
+        Ok(())
     }
 
     /// `NONE` where its table has a free slot, else a grown copy for `add_forward` to publish;
@@ -1228,7 +1226,9 @@ impl ChainIndex {
         }
     }
 
-    /// Store `blocks` for `worker` after `parent` (position 0 when `None`).
+    /// Store `blocks` for `worker` after `parent` (position 0 when `None`). Returns
+    /// [`ApplyError::ParentBlockNotFound`] when `parent` is absent from `map` or resolves to a
+    /// dead or recycled run, dropping that stale hash and any conflicting placements of `blocks`.
     pub fn apply_stored(
         &self,
         worker: u32,
@@ -1245,9 +1245,14 @@ impl ChainIndex {
                 if map.is_empty() {
                     return Err(ApplyError::WorkerNotTracked);
                 }
-                match map.get(hash) {
-                    Some(at) => Some((hash, at)),
-                    None => return Err(ApplyError::ParentBlockNotFound),
+                match map.get_tracked(hash) {
+                    Some(tracked) => Some((hash, tracked)),
+                    None => {
+                        if map.saw_stale_parent() {
+                            return self.reject_stale_parent(worker, blocks, map);
+                        }
+                        return Err(ApplyError::ParentBlockNotFound);
+                    }
                 }
             }
         };
@@ -1255,7 +1260,7 @@ impl ChainIndex {
             match self.store_walk(worker, blocks, origin, map) {
                 Walk::Done => return Ok(()),
                 Walk::Restart => {}
-                Walk::NoParent => return Err(ApplyError::ParentBlockNotFound),
+                Walk::NoParent => return self.reject_stale_parent(worker, blocks, map),
                 Walk::AtCap(placed) => {
                     self.cap_refusals.fetch_add(1, Ordering::Relaxed);
                     return Err(ApplyError::ArenaCapReached { placed });
@@ -1268,7 +1273,7 @@ impl ChainIndex {
         &self,
         worker: u32,
         blocks: &[StoredBlock],
-        origin: Option<(SequenceHash, BlockRef)>,
+        origin: Option<(SequenceHash, TrackedRef)>,
         map: &mut ChainBlockMap,
     ) -> Walk {
         let mut pending = PendingRuns::Empty;
@@ -1298,18 +1303,21 @@ impl ChainIndex {
         pending: &[Placed],
         map: &mut ChainBlockMap,
     ) -> bool {
-        let mut moved: Vec<BlockRef> = Vec::new();
+        let mut moved: Vec<TrackedRef> = Vec::new();
         for placed in pending {
-            let first = BlockRef {
-                run: placed.run,
-                offset: placed.offset,
+            let first = TrackedRef {
+                at: BlockRef {
+                    run: placed.run,
+                    offset: placed.offset,
+                },
+                generation: placed.generation,
             };
             let range = &blocks[placed.start..placed.start + placed.count];
             if placed.conflicts > 0 {
                 self.engine_conflicts
                     .fetch_add(placed.conflicts, Ordering::Relaxed);
             }
-            map.insert_run(
+            map.insert_run_tracked(
                 range.iter().map(|stored| stored.seq_hash),
                 first,
                 |old, new| {
@@ -1333,7 +1341,7 @@ impl ChainIndex {
         &self,
         worker: u32,
         blocks: &[StoredBlock],
-        origin: Option<(SequenceHash, BlockRef)>,
+        origin: Option<(SequenceHash, TrackedRef)>,
         map: &mut ChainBlockMap,
         pending: &mut PendingRuns,
     ) -> Walk {
@@ -1342,12 +1350,13 @@ impl ChainIndex {
                 let root = self.root_for(blocks[0].content_hash.0);
                 (root, 0usize, self.slab.run(root).generation())
             }
-            Some((hash, at)) => {
-                let Some((at, generation)) = self.resolve(at) else {
+            Some((hash, tracked)) => {
+                let Some((at, generation)) = self.resolve(tracked.at, tracked.generation) else {
                     map.remove(hash);
+                    map.mark_stale_parent();
                     return Walk::NoParent;
                 };
-                map.insert(hash, at);
+                map.insert_tracked(hash, TrackedRef { at, generation });
                 (at.run, at.offset as usize + 1, generation)
             }
         };
@@ -1441,6 +1450,7 @@ impl ChainIndex {
                         Claim::Inserted => {
                             pending.push(Placed {
                                 run: new_id,
+                                generation: self.slab.run(new_id).generation(),
                                 offset: 0,
                                 start: block_start,
                                 count: remaining.len(),
@@ -1469,6 +1479,7 @@ impl ChainIndex {
                 Plan::Skip(matched, conflicts) => {
                     pending.push(Placed {
                         run: run_id,
+                        generation: expected,
                         offset: offset as u32,
                         start: block_start,
                         count: matched,
@@ -1535,7 +1546,6 @@ impl ChainIndex {
                             );
                             next
                         }
-                        InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
                         InRun::AtCap => Err(AtCap),
                     };
                     drop(meta);
@@ -1658,14 +1668,11 @@ impl ChainIndex {
         let current = self.holding_of(state, worker);
         let held = current.held(len);
         if held < offset {
-            let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
+            if self.split_locked(run_id, meta, offset).is_err() {
                 return InRun::AtCap;
-            };
-            self.count_split(SplitCause::MidRunStore);
-            if suffix == GONE {
-                return InRun::Continue(remaining);
             }
-            return InRun::MoveTo(suffix, self.slab.run(suffix).generation());
+            self.count_split(SplitCause::MidRunStore);
+            return InRun::Continue(remaining);
         }
         let base = run.base.load(Ordering::Relaxed) + offset as u32;
         let data = run.block.load(Ordering::Relaxed) + base;
@@ -1688,6 +1695,7 @@ impl ChainIndex {
         }
         pending.push(Placed {
             run: run_id,
+            generation: run.generation(),
             offset: offset as u32,
             start: block_start,
             count: matched,
@@ -1724,6 +1732,10 @@ impl ChainIndex {
             return Ok(Some(found));
         }
         let len = run.len();
+        debug_assert!(
+            is_root(run_id) || offset > 0,
+            "no child hangs off offset zero of a non-root run"
+        );
         debug_assert!(
             offset <= len,
             "a child hangs off the run: {offset} <= {len}"
@@ -1780,6 +1792,7 @@ impl ChainIndex {
         };
         pending.push(Placed {
             run: target,
+            generation: self.slab.run(target).generation(),
             offset: first as u32,
             start: block_start,
             count: remaining.len(),
@@ -1848,46 +1861,78 @@ impl ChainIndex {
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
-        map.remove_all(hashes, |at| refs.push(at));
+        let mut refs: Vec<TrackedRef> = Vec::with_capacity(hashes.len());
+        map.remove_all_tracked(hashes, |entry| refs.push(entry));
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn reject_stale_parent(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        map: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        let mut stale: Vec<TrackedRef> = Vec::new();
+        for block in blocks {
+            if let Some(old) = map.remove_tracked(block.seq_hash) {
+                stale.push(old);
+            }
+        }
+        if self.apply_removals(worker, stale) {
+            self.apply_cleared(worker, map);
+            self.cap_refusals.fetch_add(1, Ordering::Relaxed);
+            return Err(ApplyError::ArenaCapReached { placed: 0 });
+        }
+        Err(ApplyError::ParentBlockNotFound)
+    }
+
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
     /// block of the worker.
-    fn apply_removals(&self, worker: u32, mut refs: Vec<BlockRef>) -> bool {
+    fn apply_removals(&self, worker: u32, mut refs: Vec<TrackedRef>) -> bool {
         if refs.is_empty() {
             return false;
         }
-        refs.sort_unstable_by_key(|at| at.run);
-        let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
+        refs.sort_unstable_by_key(|&entry| run_gen_key(entry));
+        let mut groups: InlineTwo<(u64, u32, &[TrackedRef])> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
         while let Some((first, tail)) = rest.split_first() {
-            let run = first.run;
+            let key = run_gen_key(*first);
+            let run = first.at.run;
             if run != GONE {
                 prefetch_read(std::ptr::from_ref(self.slab.run(run)));
             }
-            let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
+            let (same, next) = if tail.last().is_none_or(|&entry| run_gen_key(entry) == key) {
                 (tail, &[][..])
             } else {
-                let count = tail.iter().take_while(|at| at.run == run).count();
+                let count = tail
+                    .iter()
+                    .take_while(|&&entry| run_gen_key(entry) == key)
+                    .count();
                 tail.split_at(count)
             };
-            groups.push((*first, same));
+            groups.push((key, first.at.offset, same));
             rest = next;
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
         let mut work: Vec<Removal> = Vec::new();
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
-        for &(first, same) in groups.as_slice().iter().rev() {
+        for &(key, first_offset, same) in groups.as_slice().iter().rev() {
             offsets.clear();
-            offsets.push(first.offset);
-            offsets.extend(same.iter().map(|at| at.offset));
-            forgot |=
-                self.remove_from_run(worker, first.run, None, &mut offsets, &mut work, &mut freed);
+            offsets.push(first_offset);
+            offsets.extend(same.iter().map(|entry| entry.at.offset));
+            forgot |= self.remove_from_run(
+                worker,
+                (key >> 32) as u32,
+                key as u32,
+                &mut offsets,
+                &mut work,
+                &mut freed,
+            );
             self.recycle(&mut freed);
             if !work.is_empty() {
                 forgot |= self.drain_forwarded(worker, &mut work, &mut freed);
@@ -1918,7 +1963,7 @@ impl ChainIndex {
         &self,
         worker: u32,
         run_id: u32,
-        generation: Option<u32>,
+        generation: u32,
         offsets: &mut Vec<u32>,
         work: &mut Vec<Removal>,
         freed: &mut FreedRuns,
@@ -1928,7 +1973,7 @@ impl ChainIndex {
         }
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let mut meta = writer.meta.lock();
-        if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
+        if meta.dead || generation != run.generation() {
             return false;
         }
         let forwards = writer.forwards.load(Ordering::Relaxed);
@@ -2036,12 +2081,9 @@ impl ChainIndex {
         // shadow the live run that reused the id, and a direct visit must not outlive its run.
         let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
         let mut work: Vec<(u32, u32)> = Vec::new();
-        for at in map.places() {
-            if at.run != GONE {
-                let generation = self.slab.run(at.run).generation();
-                if seen.insert((at.run, generation)) {
-                    work.push((at.run, generation));
-                }
+        for entry in map.places_tracked() {
+            if entry.at.run != GONE && seen.insert((entry.at.run, entry.generation)) {
+                work.push((entry.at.run, entry.generation));
             }
         }
         drop(map);
@@ -2228,6 +2270,11 @@ impl ChainIndex {
     }
 }
 
+#[inline]
+fn run_gen_key(entry: TrackedRef) -> u64 {
+    (u64::from(entry.at.run) << 32) + u64::from(entry.generation)
+}
+
 #[cold]
 #[inline(never)]
 fn reforward(arena: &WordArena, forwards: u32, offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
@@ -2249,7 +2296,7 @@ fn reforward(arena: &WordArena, forwards: u32, offsets: &mut Vec<u32>, work: &mu
             .into_iter()
             .map(|((run, generation), offsets)| Removal {
                 run,
-                generation: Some(generation),
+                generation,
                 offsets,
             }),
     );

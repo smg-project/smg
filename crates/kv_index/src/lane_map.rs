@@ -2,8 +2,8 @@
 //! keeps them for the chain index, and the place a block lives ([`BlockRef`]).
 //!
 //! Parallel `keys: Box<[u64]>` (`0` = vacant; `zero` holds `mixed == 0`) and `vals` packing
-//! `(run, offset)` into `u32` (widening to `BlockRef` past compact bounds), linear probing,
-//! doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
+//! `(run, offset)` into `u32` (`u64` with non-zero generation, wide past compact bounds), linear
+//! probing, doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
 
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
@@ -14,6 +14,12 @@ pub struct BlockRef {
     pub offset: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedRef {
+    pub(crate) at: BlockRef,
+    pub(crate) generation: u32,
+}
+
 const MIN_SLOTS: usize = 16;
 const AHEAD: usize = 8;
 const OFFSET_BITS: u32 = 12;
@@ -21,36 +27,61 @@ const OFFSET_MASK: u32 = (1 << OFFSET_BITS) - 1;
 
 enum Vals {
     Compact(Box<[u32]>),
-    Wide(Box<[BlockRef]>),
+    CompactGen(Box<[u64]>),
+    Wide(Box<[TrackedRef]>),
 }
 
 trait Val: Copy + Eq {
-    fn unpack(self) -> BlockRef;
+    fn unpack(self) -> TrackedRef;
     fn step(self, i: u32) -> Self;
 }
 
 impl Val for u32 {
-    fn unpack(self) -> BlockRef {
+    fn unpack(self) -> TrackedRef {
         let (run, offset) = (self >> OFFSET_BITS, self & OFFSET_MASK);
-        BlockRef { run, offset }
+        TrackedRef {
+            at: BlockRef { run, offset },
+            generation: 0,
+        }
     }
     fn step(self, i: u32) -> Self {
         self + i
     }
 }
 
-impl Val for BlockRef {
-    fn unpack(self) -> BlockRef {
+impl Val for u64 {
+    fn unpack(self) -> TrackedRef {
+        let low = self as u32;
+        TrackedRef {
+            at: BlockRef {
+                run: low >> OFFSET_BITS,
+                offset: low & OFFSET_MASK,
+            },
+            generation: (self >> 32) as u32,
+        }
+    }
+    fn step(self, i: u32) -> Self {
+        self + u64::from(i)
+    }
+}
+
+impl Val for TrackedRef {
+    fn unpack(self) -> TrackedRef {
         self
     }
     fn step(self, i: u32) -> Self {
-        let (run, offset) = (self.run, self.offset + i);
-        BlockRef { run, offset }
+        Self {
+            at: BlockRef {
+                run: self.at.run,
+                offset: self.at.offset + i,
+            },
+            generation: self.generation,
+        }
     }
 }
 
 type Slots<'a, V> = (&'a mut [u64], &'a mut [V]);
-type State<'a> = (&'a mut Option<BlockRef>, &'a mut usize, u32, u64);
+type State<'a> = (&'a mut Option<TrackedRef>, &'a mut usize, u32, u64);
 
 #[cold]
 #[inline(never)]
@@ -66,15 +97,26 @@ const fn pack_ref(at: BlockRef) -> u32 {
     (at.run << OFFSET_BITS) + at.offset
 }
 
+fn pack_gen(entry: TrackedRef) -> u64 {
+    (u64::from(entry.generation) << 32) + u64::from(pack_ref(entry.at))
+}
+
+#[cold]
+#[inline(never)]
+fn widen_gen(old: &[u32]) -> Vals {
+    Vals::CompactGen(old.iter().map(|&p| u64::from(p)).collect())
+}
+
 /// One worker's blocks by engine hash: where each lives in the chain index.
 pub struct ChainBlockMap {
     /// Mixed words ([`Self::mixed`]), `0` when vacant; the mix is a bijection, so [`Self::key`]
     /// recovers keys and only the key in `zero` mixes to `0`.
     keys: Box<[u64]>,
     vals: Vals,
-    zero: Option<BlockRef>,
+    zero: Option<TrackedRef>,
     len: usize,
     shift: u32,
+    stale_parent_seen: bool,
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
@@ -88,6 +130,7 @@ impl Default for ChainBlockMap {
             zero: None,
             len: 0,
             shift: 64,
+            stale_parent_seen: false,
             key_xor: keyed::drawn_word(),
         }
     }
@@ -118,9 +161,19 @@ impl ChainBlockMap {
         self.len == 0
     }
 
-    /// Slots allocated (12 bytes compact, 16 bytes wide).
+    /// Slots allocated (12 bytes compact, 16 with generations, 20 wide).
     pub fn capacity(&self) -> usize {
         self.keys.len()
+    }
+
+    #[inline]
+    pub(crate) fn mark_stale_parent(&mut self) {
+        self.stale_parent_seen = true;
+    }
+
+    #[inline]
+    pub(crate) fn saw_stale_parent(&self) -> bool {
+        self.stale_parent_seen
     }
 
     #[inline]
@@ -175,6 +228,11 @@ impl ChainBlockMap {
 
     #[inline]
     pub fn get(&self, key: SequenceHash) -> Option<BlockRef> {
+        self.get_tracked(key).map(|entry| entry.at)
+    }
+
+    #[inline]
+    pub(crate) fn get_tracked(&self, key: SequenceHash) -> Option<TrackedRef> {
         if self.len == 0 {
             return None;
         }
@@ -184,19 +242,33 @@ impl ChainBlockMap {
         }
     }
 
-    fn val_at(&self, index: usize) -> BlockRef {
+    fn val_at(&self, index: usize) -> TrackedRef {
         match &self.vals {
             Vals::Compact(vals) => vals[index].unpack(),
+            Vals::CompactGen(vals) => vals[index].unpack(),
             Vals::Wide(vals) => vals[index],
+        }
+    }
+
+    #[inline]
+    fn ensure_vals(&mut self, run: u32, max_offset: u64, generation: u32) {
+        if !fits_compact(run, max_offset) {
+            self.widen();
+        } else if generation != 0 {
+            if let Vals::Compact(old) = &self.vals {
+                self.vals = widen_gen(old);
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
     fn widen(&mut self) {
-        if let Vals::Compact(old) = &self.vals {
-            self.vals = Vals::Wide(old.iter().map(|&p| p.unpack()).collect());
-        }
+        self.vals = match &self.vals {
+            Vals::Compact(old) => Vals::Wide(old.iter().map(|&p| p.unpack()).collect()),
+            Vals::CompactGen(old) => Vals::Wide(old.iter().map(|&p| p.unpack()).collect()),
+            Vals::Wide(_) => return,
+        };
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -218,6 +290,7 @@ impl ChainBlockMap {
         self.shift = 64 - capacity.trailing_zeros();
         match &mut self.vals {
             Vals::Compact(v) => Self::rehash(&old_k, v, 0, &mut self.keys, self.shift),
+            Vals::CompactGen(v) => Self::rehash(&old_k, v, 0, &mut self.keys, self.shift),
             Vals::Wide(v) => Self::rehash(&old_k, v, 0u32.unpack(), &mut self.keys, self.shift),
         }
     }
@@ -236,23 +309,35 @@ impl ChainBlockMap {
     }
 
     /// Insert or replace; the previous location when the key was present.
+    #[cfg(test)]
     #[inline]
-    pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
-        if !fits_compact(at.run, u64::from(at.offset)) {
-            self.widen();
-        }
+    pub(crate) fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
+        self.insert_tracked(key, TrackedRef { at, generation: 0 })
+            .map(|entry| entry.at)
+    }
+
+    #[inline]
+    pub(crate) fn insert_tracked(
+        &mut self,
+        key: SequenceHash,
+        entry: TrackedRef,
+    ) -> Option<TrackedRef> {
+        self.ensure_vals(entry.at.run, u64::from(entry.at.offset), entry.generation);
         self.reserve(1);
         let mixed = self.mixed(key.0);
         if mixed == 0 {
             self.len += usize::from(self.zero.is_none());
-            return self.zero.replace(at);
+            return self.zero.replace(entry);
         }
         let (k, s, n) = (&mut self.keys, self.shift, &mut self.len);
         match &mut self.vals {
             Vals::Compact(v) => {
-                Self::put(k, &mut v[..k.len()], s, mixed, pack_ref(at), n).map(Val::unpack)
+                Self::put(k, &mut v[..k.len()], s, mixed, pack_ref(entry.at), n).map(Val::unpack)
             }
-            Vals::Wide(v) => cold(|| Self::put(k, &mut v[..k.len()], s, mixed, at, n)),
+            Vals::CompactGen(v) => {
+                Self::put(k, &mut v[..k.len()], s, mixed, pack_gen(entry), n).map(Val::unpack)
+            }
+            Vals::Wide(v) => cold(|| Self::put(k, &mut v[..k.len()], s, mixed, entry, n)),
         }
     }
 
@@ -274,6 +359,11 @@ impl ChainBlockMap {
     /// Remove `key`; its location when it was present.
     #[inline]
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
+        self.remove_tracked(key).map(|entry| entry.at)
+    }
+
+    #[inline]
+    pub(crate) fn remove_tracked(&mut self, key: SequenceHash) -> Option<TrackedRef> {
         if self.len == 0 {
             return None;
         }
@@ -286,6 +376,7 @@ impl ChainBlockMap {
         let (k, s) = (&mut self.keys, self.shift);
         match &mut self.vals {
             Vals::Compact(v) => Some(Self::remove_at(k, &mut v[..k.len()], s, hole).unpack()),
+            Vals::CompactGen(v) => Some(Self::remove_at(k, &mut v[..k.len()], s, hole).unpack()),
             Vals::Wide(v) => Some(cold(|| Self::remove_at(k, &mut v[..k.len()], s, hole))),
         }
     }
@@ -335,7 +426,20 @@ impl ChainBlockMap {
         mixed
     }
 
-    pub(crate) fn remove_all(&mut self, keys: &[SequenceHash], on_removed: impl FnMut(BlockRef)) {
+    #[cfg(test)]
+    pub(crate) fn remove_all(
+        &mut self,
+        keys: &[SequenceHash],
+        mut on_removed: impl FnMut(BlockRef),
+    ) {
+        self.remove_all_tracked(keys, |entry| on_removed(entry.at));
+    }
+
+    pub(crate) fn remove_all_tracked(
+        &mut self,
+        keys: &[SequenceHash],
+        on_removed: impl FnMut(TrackedRef),
+    ) {
         if self.len == 0 {
             return;
         }
@@ -343,6 +447,7 @@ impl ChainBlockMap {
         let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
         match &mut self.vals {
             Vals::Compact(v) => Self::remove_all_in((k, v), st, keys, on_removed),
+            Vals::CompactGen(v) => Self::remove_all_in((k, v), st, keys, on_removed),
             Vals::Wide(v) => cold(|| Self::remove_all_in((k, v), st, keys, on_removed)),
         }
     }
@@ -352,7 +457,7 @@ impl ChainBlockMap {
         (k, vals): Slots<'_, V>,
         (zero, len, s, xor): State<'_>,
         keys: &[SequenceHash],
-        mut on_removed: impl FnMut(BlockRef),
+        mut on_removed: impl FnMut(TrackedRef),
     ) {
         let v = &mut vals[..k.len()];
         let mut ring = [0u64; AHEAD];
@@ -385,26 +490,46 @@ impl ChainBlockMap {
         }
     }
 
-    /// A changed `BlockRef` need not be a move (a split forwards places), so the caller filters
-    /// with `forwards_to`.
+    #[cfg(test)]
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash>,
         first: BlockRef,
-        on_moved: impl FnMut(BlockRef, BlockRef),
+        mut on_moved: impl FnMut(BlockRef, BlockRef),
+    ) {
+        self.insert_run_tracked(
+            keys,
+            TrackedRef {
+                at: first,
+                generation: 0,
+            },
+            |old, new| on_moved(old.at, new.at),
+        );
+    }
+
+    /// A changed place need not be a move (a split forwards places), so the caller filters with
+    /// `forwards_to`.
+    pub(crate) fn insert_run_tracked(
+        &mut self,
+        keys: impl ExactSizeIterator<Item = SequenceHash>,
+        first: TrackedRef,
+        on_moved: impl FnMut(TrackedRef, TrackedRef),
     ) {
         let count = keys.len();
         if count == 0 {
             return;
         }
-        if !fits_compact(first.run, u64::from(first.offset) + (count - 1) as u64) {
-            self.widen();
-        }
+        self.ensure_vals(
+            first.at.run,
+            u64::from(first.at.offset) + (count - 1) as u64,
+            first.generation,
+        );
         self.reserve(count);
         let k = &mut self.keys;
         let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
         match &mut self.vals {
-            Vals::Compact(v) => Self::insert_run_in((k, v), st, keys, pack_ref(first), on_moved),
+            Vals::Compact(v) => Self::insert_run_in((k, v), st, keys, pack_ref(first.at), on_moved),
+            Vals::CompactGen(v) => Self::insert_run_in((k, v), st, keys, pack_gen(first), on_moved),
             Vals::Wide(v) => cold(|| Self::insert_run_in((k, v), st, keys, first, on_moved)),
         }
     }
@@ -415,7 +540,7 @@ impl ChainBlockMap {
         (zero, len, s, xor): State<'_>,
         mut ahead: impl ExactSizeIterator<Item = SequenceHash>,
         base: V,
-        mut on_moved: impl FnMut(BlockRef, BlockRef),
+        mut on_moved: impl FnMut(TrackedRef, TrackedRef),
     ) {
         let count = ahead.len();
         let v = &mut vals[..k.len()];
@@ -453,13 +578,21 @@ impl ChainBlockMap {
         let slot = self.keys.iter().enumerate().filter(|&(_, &k)| k != 0);
         self.zero
             .into_iter()
-            .map(|v| (0u64, v))
-            .chain(slot.map(|(i, &k)| (k, self.val_at(i))))
+            .map(|v| (0u64, v.at))
+            .chain(slot.map(|(i, &k)| (k, self.val_at(i).at)))
             .map(|(k, v)| (SequenceHash(self.key(k)), v))
     }
 
+    #[cfg(test)]
     pub(crate) fn places(&self) -> impl Iterator<Item = BlockRef> + '_ {
-        self.iter().map(|(_, v)| v)
+        self.places_tracked().map(|entry| entry.at)
+    }
+
+    pub(crate) fn places_tracked(&self) -> impl Iterator<Item = TrackedRef> + '_ {
+        let slot = self.keys.iter().enumerate().filter(|&(_, &k)| k != 0);
+        self.zero
+            .into_iter()
+            .chain(slot.map(|(i, _)| self.val_at(i)))
     }
 }
 

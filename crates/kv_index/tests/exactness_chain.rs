@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kv_index::{
-    ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash, ShardedChainIndex,
-    StoredBlock,
+    chain_prefix_hash, ApplyError, ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer,
+    SequenceHash, ShardedChainIndex, StoredBlock,
 };
 use rustc_hash::FxHashMap;
 
@@ -14,6 +14,95 @@ use common::{blocks_of, content, Rng};
 struct Held {
     worker: u32,
     contents: Vec<ContentHash>,
+}
+
+type Place = (usize, ContentHash, SequenceHash);
+
+#[derive(Default)]
+struct TwinState {
+    by_hash: FxHashMap<SequenceHash, Place>,
+    by_place: FxHashMap<Place, BTreeSet<SequenceHash>>,
+    invalidated: BTreeSet<SequenceHash>,
+    saw_stale_rejection: bool,
+}
+
+impl TwinState {
+    fn detach(&mut self, hash: SequenceHash) {
+        let Some(old_place) = self.by_hash.remove(&hash) else {
+            return;
+        };
+        if let Some(names) = self.by_place.get_mut(&old_place) {
+            names.remove(&hash);
+            if names.is_empty() {
+                self.by_place.remove(&old_place);
+            } else {
+                self.invalidated.extend(names.iter().copied());
+            }
+        }
+    }
+
+    fn record_stored(
+        &mut self,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        accepted: bool,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        let (start, mut prev_prefix) = match parent {
+            Some(p) => {
+                let &(pos, _, prefix) = self.by_hash.get(&p).expect("reference accepted parent");
+                (pos + 1, Some(prefix))
+            }
+            None => (0, None),
+        };
+        for (offset, block) in blocks.iter().enumerate() {
+            let prefix = match prev_prefix {
+                Some(prev) => chain_prefix_hash(prev, block.content_hash),
+                None => SequenceHash(block.content_hash.0),
+            };
+            let place = (start + offset, block.content_hash, prefix);
+            prev_prefix = Some(prefix);
+            let same_place = self.by_hash.get(&block.seq_hash) == Some(&place);
+            if !same_place {
+                self.detach(block.seq_hash);
+                self.by_hash.insert(block.seq_hash, place);
+                self.by_place
+                    .entry(place)
+                    .or_default()
+                    .insert(block.seq_hash);
+            }
+            if accepted {
+                self.invalidated.remove(&block.seq_hash);
+            } else {
+                if same_place {
+                    if let Some(names) = self.by_place.get(&place) {
+                        self.invalidated.extend(names.iter().copied());
+                    }
+                }
+                self.invalidated.insert(block.seq_hash);
+            }
+        }
+    }
+
+    fn note_evicted_on_rejected_store(&mut self, blocks: &[StoredBlock]) {
+        for block in blocks {
+            if let Some(&place) = self.by_hash.get(&block.seq_hash) {
+                if let Some(names) = self.by_place.get(&place) {
+                    self.invalidated.extend(names.iter().copied());
+                }
+                self.invalidated.insert(block.seq_hash);
+            }
+        }
+    }
+
+    fn record_removed(&mut self, hashes: &[SequenceHash]) {
+        for &hash in hashes {
+            self.detach(hash);
+            self.invalidated.remove(&hash);
+        }
+    }
 }
 
 struct Harness {
@@ -29,6 +118,9 @@ struct Harness {
     events: usize,
     stored_blocks: usize,
     holes: usize,
+    allow_stale_parent: bool,
+    stale_rejections: usize,
+    twins: FxHashMap<u32, TwinState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,6 +159,9 @@ impl Harness {
             events: 0,
             stored_blocks: 0,
             holes: 0,
+            allow_stale_parent: false,
+            stale_rejections: 0,
+            twins: FxHashMap::default(),
         };
         for _ in 0..workers {
             harness.add_worker();
@@ -130,23 +225,62 @@ impl Harness {
         } else {
             Some(blocks[start - 1].seq_hash)
         };
-        let map = self.maps.get_mut(&worker).expect("worker map");
-        let produced = self
-            .production
-            .apply_stored(worker, &blocks[start..], parent, map);
-        let referenced = self
-            .reference
-            .apply_stored(worker, &blocks[start..], parent);
-        assert_eq!(
-            produced.is_ok(),
-            referenced.is_ok(),
-            "store outcome differs: production {produced:?}, reference {referenced:?}"
-        );
-        if produced.is_ok() {
+        let ok = self.apply_stored_checked(worker, &blocks[start..], parent);
+        if ok {
             self.stored_blocks += blocks.len() - start;
             self.held.push(Held { worker, contents });
         }
         self.events += 1;
+    }
+
+    fn is_stale_parent(&self, worker: u32, parent: Option<SequenceHash>) -> bool {
+        let Some(p) = parent else {
+            return false;
+        };
+        self.twins
+            .get(&worker)
+            .is_some_and(|state| state.invalidated.contains(&p))
+    }
+
+    fn apply_stored_checked(
+        &mut self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+    ) -> bool {
+        let parent_invalidated = self.is_stale_parent(worker, parent);
+        let map = self.maps.get_mut(&worker).expect("worker map");
+        let produced = self.production.apply_stored(worker, blocks, parent, map);
+        let referenced = self.reference.apply_stored(worker, blocks, parent);
+        let conservative_stale_rejection = self.allow_stale_parent
+            && referenced.is_ok()
+            && match produced {
+                Err(ApplyError::ParentBlockNotFound) => parent_invalidated,
+                Err(ApplyError::WorkerNotTracked) => parent_invalidated && map.is_empty(),
+                _ => false,
+            };
+        if conservative_stale_rejection {
+            self.stale_rejections += 1;
+            let state = self.twins.entry(worker).or_default();
+            state.saw_stale_rejection = true;
+            state.record_stored(blocks, parent, false);
+            return false;
+        }
+        assert_eq!(
+            produced.is_ok(),
+            referenced.is_ok(),
+            "store outcome differs after {} events: production {produced:?}, reference {referenced:?}",
+            self.events
+        );
+        if self.allow_stale_parent {
+            let state = self.twins.entry(worker).or_default();
+            if produced.is_ok() {
+                state.record_stored(blocks, parent, true);
+            } else if state.saw_stale_rejection {
+                state.note_evicted_on_rejected_store(blocks);
+            }
+        }
+        produced.is_ok()
     }
 
     fn pick_held(&mut self) -> Option<usize> {
@@ -166,6 +300,11 @@ impl Harness {
         let map = self.maps.get_mut(&worker).expect("worker map");
         self.production.apply_removed(worker, hashes, map);
         self.reference.apply_removed(worker, hashes);
+        if self.allow_stale_parent {
+            if let Some(state) = self.twins.get_mut(&worker) {
+                state.record_removed(hashes);
+            }
+        }
         self.events += 1;
     }
 
@@ -249,6 +388,7 @@ impl Harness {
         let map = self.maps.get_mut(&worker).expect("worker map");
         self.production.apply_cleared(worker, map);
         self.reference.apply_cleared(worker);
+        self.twins.remove(&worker);
         self.held.retain(|h| h.worker != worker);
         self.events += 1;
     }
@@ -262,6 +402,7 @@ impl Harness {
         let map = self.maps.remove(&worker).expect("worker map");
         self.production.remove_worker(worker, map);
         self.reference.remove_worker(worker);
+        self.twins.remove(&worker);
         self.held.retain(|h| h.worker != worker);
         self.add_worker();
         self.events += 1;
@@ -273,24 +414,18 @@ impl Harness {
         blocks: &[StoredBlock],
         parent: Option<SequenceHash>,
     ) -> bool {
-        let map = self.maps.get_mut(&worker).expect("worker map");
-        let produced = self.production.apply_stored(worker, blocks, parent, map);
-        let referenced = self.reference.apply_stored(worker, blocks, parent);
-        assert_eq!(
-            produced.is_ok(),
-            referenced.is_ok(),
-            "store outcome differs after {} events: production {produced:?}, reference {referenced:?}",
-            self.events
-        );
+        let ok = self.apply_stored_checked(worker, blocks, parent);
         self.events += 1;
-        if produced.is_ok() {
+        if ok {
             self.stored_blocks += blocks.len();
         }
-        produced.is_ok()
+        ok
     }
 
-    /// The engine names a parent whether or not the index holds it; where it does not, both
-    /// indexers reject the store, and the gateway's fallback files the tail without a parent.
+    /// The engine names a parent whether or not the index holds it; where neither indexer holds
+    /// it, both reject and the harness sometimes retries the tail at root. A twin-invalidated
+    /// parent skips the root retry so conservative production rejections stay declined instead of
+    /// rerooting blocks the reference accepted under that parent.
     fn store_tail_under_named_parent(&mut self) {
         let Some(index) = self.pick_held() else {
             return;
@@ -307,7 +442,8 @@ impl Harness {
         let blocks = blocks_of(&contents);
         let cut = self.rng.range(1, blocks.len() - 1);
         let parent = Some(blocks[cut - 1].seq_hash);
-        if !self.store_blocks(worker, &blocks[cut..], parent) && self.rng.chance(3, 4) {
+        let stale = self.allow_stale_parent && self.is_stale_parent(worker, parent);
+        if !self.store_blocks(worker, &blocks[cut..], parent) && self.rng.chance(3, 4) && !stale {
             self.store_blocks(worker, &blocks[cut..], None);
         }
     }
@@ -773,6 +909,513 @@ fn holes_heal_independently() {
     assert_eq!(production.debug_blocks(), reference.blocks());
 }
 
+fn twins_for(blocks: &[StoredBlock]) -> Vec<StoredBlock> {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(i, block)| StoredBlock {
+            seq_hash: SequenceHash(block.seq_hash.0 ^ (0x5151 << (i + 8))),
+            content_hash: block.content_hash,
+        })
+        .collect()
+}
+
+fn sorted_scores(index: &ChainIndex, query: &[ContentHash]) -> BTreeMap<u32, u32> {
+    index
+        .find_matches(query, false)
+        .scores
+        .into_iter()
+        .collect()
+}
+
+/// A diverging store under a stale twin past the worker's holding splits the run and must link the
+/// new branch onto the prefix at the split offset, not onto offset 0 of the suffix.
+#[test]
+fn diverging_mid_run_store_under_stale_twin_stays_reachable_and_unlinks_suffix() {
+    let production = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = production.intern_worker("w0").unwrap();
+    let w1 = production.intern_worker("w1").unwrap();
+    let w2 = production.intern_worker("w2").unwrap();
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(41, p)).collect();
+    let blocks = blocks_of(&chain);
+    production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+    reference.apply_stored(w0, &blocks, None).unwrap();
+    production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+    reference.apply_stored(w1, &blocks, None).unwrap();
+
+    let twins = twins_for(&blocks[4..6]);
+    production
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .unwrap();
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    production.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(42, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    production
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .unwrap();
+    assert_eq!(production.stats().splits_by_mid_run_store, 1);
+
+    production
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+        .unwrap();
+
+    let expected = reference.find_matches(&diverged);
+    assert_eq!(expected.get(&w0), Some(&6));
+    assert_eq!(expected.get(&w1), Some(&7));
+    assert_eq!(sorted_scores(&production, &diverged), expected);
+
+    let mut kept = Vec::new();
+    production.deepest_into(&diverged, |c| c.0, &[u64::MAX], 8, |_| 0, &mut kept);
+    let deepest: BTreeMap<u32, u32> = kept.into_iter().collect();
+    assert_eq!(deepest, expected);
+
+    production
+        .apply_stored(w2, &diverged_blocks, None, &mut m2)
+        .unwrap();
+    reference.apply_stored(w2, &diverged_blocks, None).unwrap();
+    assert_eq!(production.entry_count(), 9);
+    assert_eq!(production.stats().runs_live, 3);
+    assert_eq!(
+        sorted_scores(&production, &diverged),
+        reference.find_matches(&diverged)
+    );
+
+    let died_before = production.stats().runs_died;
+    let suffix_hashes = [blocks[6].seq_hash, blocks[7].seq_hash];
+    production.apply_removed(w0, &suffix_hashes, &mut m0);
+    reference.apply_removed(w0, &suffix_hashes);
+    let stats = production.stats();
+    assert_eq!(stats.runs_died, died_before + 1);
+    assert_eq!(stats.runs_live, 2);
+    assert_eq!(stats.blocks_live, 7);
+    assert_eq!(production.entry_count(), 7);
+    assert_eq!(
+        sorted_scores(&production, &chain),
+        reference.find_matches(&chain)
+    );
+    assert_eq!(
+        sorted_scores(&production, &diverged),
+        reference.find_matches(&diverged)
+    );
+}
+
+/// Removing the suffix's only holder after a diverging mid-run store must unlink the suffix run
+/// instead of keeping it pinned by an orphaned offset-0 child.
+#[test]
+fn removing_suffix_holders_unlinks_suffix_after_diverging_mid_run_store() {
+    let production = ChainIndex::with_max_workers(8);
+    let w0 = production.intern_worker("w0").unwrap();
+    let w1 = production.intern_worker("w1").unwrap();
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(47, p)).collect();
+    let blocks = blocks_of(&chain);
+    production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+    production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+
+    let twins = twins_for(&blocks[4..6]);
+    production
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    production.apply_removed(w1, &removed, &mut m1);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(48, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    production
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .unwrap();
+
+    let died_before = production.stats().runs_died;
+    production.apply_removed(w0, &[blocks[6].seq_hash, blocks[7].seq_hash], &mut m0);
+    let stats = production.stats();
+    assert_eq!(stats.runs_died, died_before + 1);
+    assert_eq!(stats.runs_live, 2);
+    assert_eq!(stats.blocks_live, 7);
+    assert_eq!(production.entry_count(), 7);
+}
+
+/// When a sibling child already hangs off the split offset, a diverging mid-run store under a
+/// stale twin joins that existing sibling instead of creating a duplicate run.
+#[test]
+fn diverging_mid_run_store_joins_existing_sibling_at_split_offset() {
+    let production = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = production.intern_worker("w0").unwrap();
+    let w1 = production.intern_worker("w1").unwrap();
+    let w2 = production.intern_worker("w2").unwrap();
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(43, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(44, 6));
+    let diverged_blocks = blocks_of(&diverged);
+
+    production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+    reference.apply_stored(w0, &blocks, None).unwrap();
+    production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+    reference.apply_stored(w1, &blocks, None).unwrap();
+    production
+        .apply_stored(w2, &diverged_blocks, None, &mut m2)
+        .unwrap();
+    reference.apply_stored(w2, &diverged_blocks, None).unwrap();
+
+    let twins = twins_for(&blocks[4..6]);
+    production
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .unwrap();
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    production.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    production
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .unwrap();
+    production
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+        .unwrap();
+    reference
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+        .unwrap();
+
+    assert_eq!(production.entry_count(), 9);
+    assert_eq!(production.stats().runs_live, 3);
+    assert_eq!(
+        sorted_scores(&production, &diverged),
+        reference.find_matches(&diverged)
+    );
+
+    let suffix_hashes = [blocks[6].seq_hash, blocks[7].seq_hash];
+    production.apply_removed(w0, &suffix_hashes, &mut m0);
+    reference.apply_removed(w0, &suffix_hashes);
+    assert_eq!(production.stats().runs_live, 2);
+    assert_eq!(production.entry_count(), 7);
+}
+
+/// A non-diverging store under a stale twin past the worker's holding still descends into the
+/// newly split suffix without creating a duplicate run, both for an exact suffix match and when
+/// diverging later inside the suffix.
+#[test]
+fn matching_mid_run_store_under_stale_twin_descends_into_suffix() {
+    for diverge_in_suffix in [false, true] {
+        let production = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let w0 = production.intern_worker("w0").unwrap();
+        let w1 = production.intern_worker("w1").unwrap();
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+        let chain: Vec<ContentHash> = (0..8).map(|p| content(45, p)).collect();
+        let blocks = blocks_of(&chain);
+        production.apply_stored(w0, &blocks, None, &mut m0).unwrap();
+        reference.apply_stored(w0, &blocks, None).unwrap();
+        production.apply_stored(w1, &blocks, None, &mut m1).unwrap();
+        reference.apply_stored(w1, &blocks, None).unwrap();
+
+        let twins = twins_for(&blocks[4..6]);
+        production
+            .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+            .unwrap();
+        reference
+            .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+            .unwrap();
+        let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+        production.apply_removed(w1, &removed, &mut m1);
+        reference.apply_removed(w1, &removed);
+
+        let mut query = chain[..7].to_vec();
+        query.push(if diverge_in_suffix {
+            content(46, 7)
+        } else {
+            chain[7]
+        });
+        let tail_blocks = blocks_of(&query);
+        production
+            .apply_stored(w1, &tail_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+            .unwrap();
+        reference
+            .apply_stored(w1, &tail_blocks[6..], Some(twins[1].seq_hash))
+            .unwrap();
+        production
+            .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+            .unwrap();
+        reference
+            .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+            .unwrap();
+
+        assert_eq!(production.stats().splits_by_mid_run_store, 1);
+        assert_eq!(
+            production.stats().runs_live,
+            if diverge_in_suffix { 3 } else { 2 }
+        );
+        assert_eq!(
+            production.entry_count(),
+            if diverge_in_suffix { 9 } else { 8 }
+        );
+        assert_eq!(
+            sorted_scores(&production, &query),
+            reference.find_matches(&query)
+        );
+        assert_eq!(
+            sorted_scores(&production, &chain),
+            reference.find_matches(&chain)
+        );
+    }
+}
+
+#[test]
+fn stale_twin_store_into_recycled_run_is_rejected_without_splitting_or_phantoms() {
+    for recycled_len in [2usize, 1usize] {
+        let production = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let w0 = production.intern_worker("w0").unwrap();
+        let w1 = production.intern_worker("w1").unwrap();
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+        let a_chain = [content(51, 0)];
+        let a_blocks = blocks_of(&a_chain);
+        let a_twins = twins_for(&a_blocks);
+        production
+            .apply_stored(w0, &a_blocks, None, &mut m0)
+            .unwrap();
+        production
+            .apply_stored(w0, &a_twins, None, &mut m0)
+            .unwrap();
+        let stale_ref = m0.get(a_twins[0].seq_hash).expect("stale twin mapped");
+        production.apply_removed(w0, &[a_blocks[0].seq_hash], &mut m0);
+        assert_eq!(production.stats().runs_live, 0);
+        assert_eq!(production.stats().runs_free, 1);
+
+        let b_chain: Vec<ContentHash> = (0..recycled_len).map(|p| content(52, p)).collect();
+        let b_blocks = blocks_of(&b_chain);
+        production
+            .apply_stored(w1, &b_blocks, None, &mut m1)
+            .unwrap();
+        reference.apply_stored(w1, &b_blocks, None).unwrap();
+        assert_eq!(production.stats().runs_free, 0);
+        assert_eq!(m1.get(b_blocks[0].seq_hash), Some(stale_ref));
+
+        let x_block = blocks_of(&[content(53, 0)])[0];
+        let err = production.apply_stored(w0, &[x_block], Some(a_twins[0].seq_hash), &mut m0);
+        assert!(
+            matches!(err, Err(ApplyError::ParentBlockNotFound)),
+            "recycled_len={recycled_len}: expected ParentBlockNotFound, got {err:?}"
+        );
+        assert!(!production.is_held(&m0, a_twins[0].seq_hash));
+        let err2 = production.apply_stored(w0, &[x_block], Some(a_twins[0].seq_hash), &mut m0);
+        assert!(
+            matches!(err2, Err(ApplyError::WorkerNotTracked)),
+            "recycled_len={recycled_len}: expected WorkerNotTracked, got {err2:?}"
+        );
+        assert_eq!(production.stats().splits_by_mid_run_store, 0);
+        assert_eq!(production.stats().runs_live, 1);
+
+        production
+            .apply_stored(w0, &b_blocks[..1], None, &mut m0)
+            .unwrap();
+        reference.apply_stored(w0, &b_blocks[..1], None).unwrap();
+
+        let probe = [b_chain[0], x_block.content_hash];
+        let scores = sorted_scores(&production, &probe);
+        assert_eq!(scores.get(&w0), Some(&1));
+        assert_eq!(scores, reference.find_matches(&probe));
+        assert_eq!(
+            sorted_scores(&production, &b_chain),
+            reference.find_matches(&b_chain)
+        );
+        assert_eq!(production.debug_blocks(), reference.blocks());
+    }
+}
+
+#[test]
+fn stale_parent_rejection_invalidates_conflicting_old_placements_with_and_without_run_reuse() {
+    for reuse_run in [false, true] {
+        let production = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let w0 = production.intern_worker("w0").unwrap();
+        let w1 = production.intern_worker("w1").unwrap();
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+        let x = StoredBlock {
+            seq_hash: SequenceHash(20),
+            content_hash: content(71, 0),
+        };
+        let z = StoredBlock {
+            seq_hash: SequenceHash(30),
+            content_hash: content(72, 0),
+        };
+        let a_10 = StoredBlock {
+            seq_hash: SequenceHash(10),
+            content_hash: content(73, 0),
+        };
+        let a_11 = StoredBlock {
+            seq_hash: SequenceHash(11),
+            content_hash: content(73, 0),
+        };
+        let b = StoredBlock {
+            seq_hash: SequenceHash(40),
+            content_hash: content(74, 0),
+        };
+
+        for block in [x, z, a_10, a_11] {
+            production
+                .apply_stored(w0, &[block], None, &mut m0)
+                .unwrap();
+            reference.apply_stored(w0, &[block], None).unwrap();
+        }
+        let stale_ref = m0.get(a_10.seq_hash).expect("stale twin mapped");
+        production.apply_removed(w0, &[a_11.seq_hash], &mut m0);
+        reference.apply_removed(w0, &[a_11.seq_hash]);
+        if reuse_run {
+            production.apply_stored(w1, &[b], None, &mut m1).unwrap();
+            reference.apply_stored(w1, &[b], None).unwrap();
+            assert_eq!(m1.get(b.seq_hash), Some(stale_ref));
+        }
+
+        let err = production.apply_stored(w0, &[x], Some(a_10.seq_hash), &mut m0);
+        reference
+            .apply_stored(w0, &[x], Some(a_10.seq_hash))
+            .unwrap();
+        assert!(matches!(err, Err(ApplyError::ParentBlockNotFound)));
+        assert!(!production.is_held(&m0, a_10.seq_hash));
+        assert!(!production.is_held(&m0, x.seq_hash));
+        assert_eq!(reference.find_matches(&[x.content_hash]).get(&w0), None);
+        assert_eq!(
+            sorted_scores(&production, &[x.content_hash]),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            sorted_scores(&production, &[z.content_hash]),
+            reference.find_matches(&[z.content_hash])
+        );
+        assert!(production.debug_blocks().is_subset(&reference.blocks()));
+
+        let y = StoredBlock {
+            seq_hash: SequenceHash(21),
+            content_hash: content(75, 0),
+        };
+        production.apply_stored(w0, &[x], None, &mut m0).unwrap();
+        reference.apply_stored(w0, &[x], None).unwrap();
+        let err_y = production.apply_stored(w0, &[y], Some(a_10.seq_hash), &mut m0);
+        reference
+            .apply_stored(w0, &[y], Some(a_10.seq_hash))
+            .unwrap();
+        assert!(matches!(err_y, Err(ApplyError::ParentBlockNotFound)));
+        let err_desc = production.apply_stored(w0, &[x], Some(y.seq_hash), &mut m0);
+        reference.apply_stored(w0, &[x], Some(y.seq_hash)).unwrap();
+        assert!(matches!(err_desc, Err(ApplyError::ParentBlockNotFound)));
+        assert!(!production.is_held(&m0, x.seq_hash));
+        assert_eq!(reference.find_matches(&[x.content_hash]).get(&w0), None);
+        assert_eq!(
+            sorted_scores(&production, &[x.content_hash]),
+            BTreeMap::new()
+        );
+        assert!(production.debug_blocks().is_subset(&reference.blocks()));
+    }
+}
+
+#[test]
+fn stale_twin_removal_after_same_worker_reuses_run_keeps_live_blocks() {
+    let production = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = production.intern_worker("w0").unwrap();
+    let mut m0 = ChainBlockMap::default();
+
+    let a_blocks = blocks_of(&[content(61, 0)]);
+    let a_twins = twins_for(&a_blocks);
+    production
+        .apply_stored(w0, &a_blocks, None, &mut m0)
+        .unwrap();
+    production
+        .apply_stored(w0, &a_twins, None, &mut m0)
+        .unwrap();
+    let stale_ref = m0.get(a_twins[0].seq_hash).expect("stale twin mapped");
+    production.apply_removed(w0, &[a_blocks[0].seq_hash], &mut m0);
+    assert_eq!(production.stats().runs_free, 1);
+
+    let b_chain = [content(62, 0)];
+    let b_blocks = blocks_of(&b_chain);
+    production
+        .apply_stored(w0, &b_blocks, None, &mut m0)
+        .unwrap();
+    reference.apply_stored(w0, &b_blocks, None).unwrap();
+    assert_eq!(production.stats().runs_free, 0);
+    assert_eq!(m0.get(b_blocks[0].seq_hash), Some(stale_ref));
+
+    production.apply_removed(w0, &[a_twins[0].seq_hash], &mut m0);
+    assert!(!production.is_held(&m0, a_twins[0].seq_hash));
+    assert!(production.is_held(&m0, b_blocks[0].seq_hash));
+    assert_eq!(production.worker_block_count(w0), 1);
+    assert_eq!(
+        sorted_scores(&production, &b_chain),
+        reference.find_matches(&b_chain)
+    );
+    assert_eq!(production.debug_blocks(), reference.blocks());
+
+    let production2 = ChainIndex::with_max_workers(8);
+    let mut reference2 = ReferenceIndexer::new();
+    let w = production2.intern_worker("w0").unwrap();
+    let mut m = ChainBlockMap::default();
+    let c_blocks = blocks_of(&[content(63, 0)]);
+    let c_twins = twins_for(&c_blocks);
+    production2
+        .apply_stored(w, &c_blocks, None, &mut m)
+        .unwrap();
+    production2.apply_stored(w, &c_twins, None, &mut m).unwrap();
+    let stale_ref2 = m.get(c_twins[0].seq_hash).expect("stale twin mapped");
+    production2.apply_removed(w, &[c_blocks[0].seq_hash], &mut m);
+    let d_chain = [content(64, 0), content(64, 1)];
+    let d_blocks = blocks_of(&d_chain);
+    production2
+        .apply_stored(w, &d_blocks, None, &mut m)
+        .unwrap();
+    reference2.apply_stored(w, &d_blocks, None).unwrap();
+    assert_eq!(m.get(d_blocks[0].seq_hash), Some(stale_ref2));
+
+    production2.apply_removed(w, &[c_twins[0].seq_hash, d_blocks[1].seq_hash], &mut m);
+    reference2.apply_removed(w, &[d_blocks[1].seq_hash]);
+    assert!(!production2.is_held(&m, c_twins[0].seq_hash));
+    assert!(!production2.is_held(&m, d_blocks[1].seq_hash));
+    assert!(production2.is_held(&m, d_blocks[0].seq_hash));
+    assert_eq!(production2.worker_block_count(w), 1);
+    assert_eq!(
+        sorted_scores(&production2, &d_chain),
+        reference2.find_matches(&d_chain)
+    );
+    assert_eq!(production2.debug_blocks(), reference2.blocks());
+}
+
 #[test]
 fn wild_event_sequences_match_the_reference_at_every_step() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
@@ -823,6 +1466,7 @@ fn twins_never_panic_and_never_overstate_the_reference() {
     let base = env_or("KV_INDEX_EXACTNESS_SEED", 20261006);
     for seed in 0..seeds {
         let mut harness = Harness::new(base.wrapping_add(seed.wrapping_mul(0x51f1)), 6);
+        harness.allow_stale_parent = true;
         let mut twin_names = Vec::new();
         let label = format!("twins seed {seed}");
         while harness.events < events {
@@ -872,6 +1516,32 @@ fn twins_never_panic_and_never_overstate_the_reference() {
             "{label}: the corpus produced no twin"
         );
     }
+}
+
+#[test]
+fn twins_seed_527845653396326320_accepts_conservative_stale_parent_rejection() {
+    let mut harness = Harness::new(527_845_653_396_326_320, 6);
+    harness.allow_stale_parent = true;
+    let mut twin_names = Vec::new();
+    while harness.events < 64 {
+        let before = harness.events;
+        harness.step_wild(true, &mut twin_names);
+        if harness.events == before {
+            continue;
+        }
+        let produced = harness.production.debug_blocks();
+        let expected = harness.reference.blocks();
+        assert!(
+            produced.is_subset(&expected),
+            "phantom blocks after {} events",
+            harness.events
+        );
+    }
+    assert!(
+        harness.stale_rejections > 0,
+        "the seed no longer reaches a stale-parent rejection"
+    );
+    assert!(harness.production.stats().engine_conflicts > 0);
 }
 
 /// Reduced from `KV_INDEX_EXACTNESS_SEED=424242`: `a` stores a block and a twin, removes the
