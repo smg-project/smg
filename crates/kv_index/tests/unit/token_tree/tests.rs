@@ -191,18 +191,20 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
         assert!(got.is_subset(&expected));
     }
 
-    let map = NodeTenants::new();
+    let mut map = NodeTenants::new();
     let t1 = intern_tenant("nt-tok-1");
     let t2 = intern_tenant("nt-tok-2");
     let t3 = intern_tenant("nt-tok-3");
 
     assert!(map.is_empty());
+    let mut keys = Vec::new();
+    map.for_each_key_mut(|k| keys.push(k.to_string()));
+    assert!(keys.is_empty());
     assert!(!map.contains_key(&t1));
     assert!(map.get(&t1).is_none());
     assert!(!map.touch_existing(&t1, 5));
     let empty_iter = map.iter();
     assert_eq!(empty_iter.size_hint(), (0, Some(0)));
-    assert_eq!(empty_iter.len(), 0);
     assert!(map.iter().next().is_none());
     assert!(map.first_key().is_none());
     assert!(map.touch_first(5).is_none());
@@ -241,12 +243,14 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
     assert_eq!(map.get(&t1), Some(20));
     let mut inline_iter = map.iter();
     assert_eq!(inline_iter.size_hint(), (1, Some(1)));
-    assert_eq!(inline_iter.len(), 1);
     assert_eq!(
         inline_iter.next().as_ref().map(|e| e.key().as_ref()),
         Some("nt-tok-1")
     );
     assert_eq!(inline_iter.size_hint(), (0, Some(0)));
+    map.for_each_key_mut(|k| keys.push(k.to_string()));
+    assert_eq!(keys, ["nt-tok-1"]);
+    keys.clear();
     assert_eq!(
         map.first_key().as_deref().map(AsRef::as_ref),
         Some("nt-tok-1")
@@ -302,9 +306,11 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
     assert!(map.contains_key(&first));
     let mut many_iter = map.iter();
     assert_eq!(many_iter.size_hint(), (3, Some(3)));
-    assert_eq!(many_iter.len(), 3);
     assert!(many_iter.next().is_some());
     assert_eq!(many_iter.size_hint(), (2, Some(2)));
+    map.for_each_key_mut(|k| keys.push(k.to_string()));
+    keys.sort();
+    assert_eq!(keys, ["nt-tok-1", "nt-tok-2", "nt-tok-3"]);
     let touched = map.touch_first(99).expect("many touch");
     assert_eq!(map.get(&touched), Some(99));
     let cloned_many = map.clone();

@@ -1727,3 +1727,31 @@ fn string_tree_from_snapshot_lookups_update_lru_order_past_imported_and_max_epoc
         assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
     }
 }
+
+#[test]
+fn string_tree_merge_snapshot_with_extreme_root_epoch_preserves_ordinary_lru() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let local_snap = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("alpha", &[("t1", 10)], 0),
+            snap_node("bravo", &[("t1", 11)], 0),
+        ],
+    };
+    let tree = Tree::from_snapshot(&local_snap);
+
+    let remote_snap = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", u64::MAX)], 1),
+            snap_node("alpha", &[("t1", 1)], 0),
+        ],
+    };
+    tree.merge_snapshot(&remote_snap);
+
+    let one_leaf = 5 + STRING_NODE_WEIGHT;
+    assert_eq!(tree.total_char_size(), 2 * one_leaf);
+    tree.evict_tenant_by_size(one_leaf);
+
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+}

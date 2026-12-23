@@ -777,7 +777,10 @@ impl Tree {
                         // so lock-free walkers never see a truncated text still reachable through
                         // the stale edge.
                         let mut matched_node_text_write = matched_node.text.write();
-                        let tenant_map = matched_node.tenant_last_access_time.clone();
+                        let mut tenant_map = matched_node.tenant_last_access_time.clone();
+                        // The prefix node counts one node weight more per cloned tenant, before any
+                        // walker can reach it.
+                        tenant_map.for_each_key_mut(|k| self.add_tenant_chars(k, NODE_WEIGHT));
                         let last_tenant = matched_node.last_tenant.read().clone();
                         let new_node = Arc::new(Node {
                             text: RwLock::new(matched_text),
@@ -788,11 +791,6 @@ impl Tree {
                             last_tenant: RwLock::new(last_tenant),
                             path_hash: AtomicU64::new(0),
                         });
-                        // The prefix node counts one node weight more per cloned tenant, before any
-                        // walker can reach it.
-                        for entry in &new_node.tenant_last_access_time {
-                            self.add_tenant_chars(entry.key(), NODE_WEIGHT);
-                        }
                         // Populate the split node's child link before exposing it via
                         // `matched_node.parent`, so upward readers never see a half-linked split.
                         new_node
@@ -1142,9 +1140,8 @@ impl Tree {
         // tenant so it never enters the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            match_node
-                .tenant_last_access_time
-                .touch_existing(&tenant, epoch);
+            let m = &match_node.tenant_last_access_time;
+            m.touch_existing(&tenant, epoch);
         }
 
         PrefixMatchResult {
@@ -2188,30 +2185,36 @@ fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {
 const MAX_IMPORTED_EPOCH: u64 = 1 << 62;
 
 fn sync_restored_epochs(nodes: &[SnapshotNode], root: &NodeRef) {
-    let epochs = nodes.iter().flat_map(|n| &n.tenants);
-    let max_epoch = epochs.clone().map(|&(_, e)| e).max().unwrap_or(0);
-    if max_epoch < MAX_IMPORTED_EPOCH {
-        EPOCH_COUNTER.fetch_max(max_epoch + 1, Ordering::Relaxed);
-        return;
-    }
-    let mut ranks: Vec<u64> = epochs.map(|&(_, e)| e).collect();
-    ranks.sort_unstable();
-    ranks.dedup();
-    let base = EPOCH_COUNTER.fetch_add(ranks.len() as u64, Ordering::Relaxed);
-    let mut stack = vec![Arc::clone(root)];
-    while let Some(node) = stack.pop() {
-        let m = &node.tenant_last_access_time;
-        for e in m {
-            let rank = ranks.binary_search(e.value()).unwrap_or(0) as u64;
-            m.insert(e.key().clone(), base + rank);
+    let (mut max_ordinary, mut ranks) = (0u64, Vec::new());
+    for &(_, e) in nodes.iter().flat_map(|n| &n.tenants) {
+        if e < MAX_IMPORTED_EPOCH {
+            max_ordinary = max_ordinary.max(e);
+        } else {
+            ranks.push(e);
         }
-        stack.extend(node.children.iter().map(|c| Arc::clone(c.value())));
+    }
+    EPOCH_COUNTER.fetch_max(max_ordinary + 1, Ordering::Relaxed);
+    if !ranks.is_empty() {
+        ranks.sort_unstable();
+        ranks.dedup();
+        let base = EPOCH_COUNTER.fetch_add(ranks.len() as u64, Ordering::Relaxed);
+        let mut stack = vec![Arc::clone(root)];
+        while let Some(node) = stack.pop() {
+            let m = &node.tenant_last_access_time;
+            for e in m {
+                if let Ok(rank) = ranks.binary_search(e.value()) {
+                    m.insert(e.key().clone(), base + rank as u64);
+                }
+            }
+            stack.extend(node.children.iter().map(|c| Arc::clone(c.value())));
+        }
     }
 }
 
 impl Tree {
     /// The snapshot must be in pre-order (parent before children) with `child_count` giving the
-    /// structure.
+    /// structure. Moves the shared epoch counter past every restored stamp; stamps at or above
+    /// 2^62 are renumbered, in order, to fresh epochs so the counter keeps its headroom.
     pub fn from_snapshot(snapshot: &TreeSnapshot) -> Self {
         let tree = Tree::new();
         if snapshot.nodes.is_empty() {
@@ -2582,20 +2585,17 @@ impl Tree {
                             };
 
                             let mut local_child_text_write = local_child.text.write();
+                            let mut tenant_map = local_child.tenant_last_access_time.clone();
+                            tenant_map.for_each_key_mut(|k| self.add_tenant_chars(k, NODE_WEIGHT));
                             let split_node = Arc::new(Node {
                                 children: new_children_map(),
                                 text: RwLock::new(split_text),
-                                tenant_last_access_time: local_child
-                                    .tenant_last_access_time
-                                    .clone(),
+                                tenant_last_access_time: tenant_map,
                                 parent: RwLock::new(Some(Arc::downgrade(&local))),
                                 parent_ptr: AtomicUsize::new(Arc::as_ptr(&local) as usize),
                                 last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
                                 path_hash: AtomicU64::new(0),
                             });
-                            for t in &split_node.tenant_last_access_time {
-                                self.add_tenant_chars(t.key(), NODE_WEIGHT);
-                            }
                             self.merge_remote_tenants(&split_node, &remote_node.tenants, || shared);
 
                             split_node

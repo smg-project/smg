@@ -203,30 +203,8 @@ impl TenantEntry {
     }
 }
 
-pub(super) enum TenantsIter {
-    Inline(std::option::IntoIter<TenantEntry>),
-    Many(std::vec::IntoIter<TenantEntry>),
-}
-
-impl Iterator for TenantsIter {
-    type Item = TenantEntry;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Inline(it) => it.next(),
-            Self::Many(it) => it.next(),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            Self::Inline(it) => it.size_hint(),
-            Self::Many(it) => it.size_hint(),
-        }
-    }
-}
-
-impl ExactSizeIterator for TenantsIter {}
+pub(super) type TenantsIter =
+    std::iter::Chain<std::option::IntoIter<TenantEntry>, std::vec::IntoIter<TenantEntry>>;
 
 impl IntoIterator for &NodeTenants {
     type Item = TenantEntry;
@@ -280,11 +258,10 @@ impl NodeTenants {
 
     #[inline]
     pub(super) fn touch_existing(&self, key: &TenantKey, ts: u64) -> bool {
-        if let Some(v) = self.0.read().get(key) {
+        self.0.read().get(key).is_some_and(|v| {
             v.fetch_max(ts, Ordering::Relaxed);
-            return true;
-        }
-        false
+            true
+        })
     }
 
     pub(super) fn insert(&self, key: TenantKey, val: u64) -> Option<u64> {
@@ -334,9 +311,7 @@ impl NodeTenants {
             Many(map) => {
                 let (k, v) = map.get_key_value(key)?;
                 let e = pred(k, &v.load(Ordering::Relaxed)).then(|| map.remove_entry(key))??;
-                if map.is_empty() {
-                    *guard = Inline(None);
-                }
+                map.is_empty().then(|| *guard = Inline(None));
                 e
             }
         };
@@ -349,13 +324,11 @@ impl NodeTenants {
 
     #[inline]
     pub(super) fn matched_tenants(&self) -> Vec<TenantId> {
+        let id = |k: &TenantKey| Arc::clone(k);
         match &*self.0.read() {
             Inline(None) => Vec::new(),
-            Inline(Some((k, _))) => vec![Arc::clone(k)],
-            Many(m) => {
-                let ks = m.keys().take(MATCHED_TENANTS_CAP);
-                ks.map(|k| Arc::clone(k)).collect()
-            }
+            Inline(Some((k, _))) => vec![id(k)],
+            Many(m) => m.keys().take(MATCHED_TENANTS_CAP).map(id).collect(),
         }
     }
 
@@ -371,11 +344,18 @@ impl NodeTenants {
     }
 
     pub(super) fn iter(&self) -> TenantsIter {
-        let f =
-            |(k, v): (&TenantKey, &AtomicU64)| TenantEntry(k.clone(), v.load(Ordering::Relaxed));
-        match &*self.0.read() {
-            Inline(s) => TenantsIter::Inline(s.as_ref().map(|(k, v)| f((k, v))).into_iter()),
-            Many(m) => TenantsIter::Many(m.iter().map(f).collect::<Vec<_>>().into_iter()),
+        let f = |p: (&TenantKey, &AtomicU64)| TenantEntry(p.0.clone(), p.1.load(Ordering::Relaxed));
+        let (one, many) = match &*self.0.read() {
+            Inline(s) => (s.as_ref().map(|(k, v)| f((k, v))), Vec::new()),
+            Many(m) => (None, m.iter().map(f).collect()),
+        };
+        one.into_iter().chain(many)
+    }
+
+    pub(super) fn for_each_key_mut(&mut self, mut f: impl FnMut(&TenantKey)) {
+        match self.0.get_mut() {
+            Inline(s) => s.iter().for_each(|(k, _)| f(k)),
+            Many(m) => m.keys().for_each(f),
         }
     }
 

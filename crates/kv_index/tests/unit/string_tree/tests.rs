@@ -228,7 +228,11 @@ fn test_from_snapshot_advances_or_rebases_epochs_for_subsequent_lookups() {
             .value(),
     );
     let bound_ts = bound.tenant_last_access_time.get("t1").expect("bound ts");
-    assert!(bound_ts < MAX_IMPORTED_EPOCH);
+    assert_eq!(
+        boundary_tree.root.tenant_last_access_time.get("t1"),
+        Some(1)
+    );
+    assert!(bound_ts > 1 && bound_ts < MAX_IMPORTED_EPOCH);
     assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < MAX_IMPORTED_EPOCH);
 
     let _ = get_epoch();
@@ -285,7 +289,7 @@ fn test_from_snapshot_advances_or_rebases_epochs_for_subsequent_lookups() {
     let live = Tree::new();
     live.insert_text("live-hit", "t1");
     let live_node = Arc::clone(live.root.children.get(&'l').expect("l").value());
-    let high = EPOCH_COUNTER.load(Ordering::Relaxed) + 50_000;
+    let high = EPOCH_COUNTER.load(Ordering::Relaxed) + (1 << 40);
     live_node
         .tenant_last_access_time
         .insert(intern_tenant("t1"), high);
@@ -306,6 +310,99 @@ fn test_from_snapshot_advances_or_rebases_epochs_for_subsequent_lookups() {
         .insert(intern_tenant("t1"), high + 5);
     live.merge_tree(&newer_remote);
     assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(high + 5));
+}
+
+#[test]
+fn test_merge_snapshot_mixed_epochs_preserves_ordinary_and_rebases_oversized() {
+    let local_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), 10)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "bravo".into(),
+                tenants: vec![("t1".into(), 11)],
+                child_count: 0,
+            },
+        ],
+    };
+    let local = Tree::from_snapshot(&local_snap);
+
+    let remote_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), u64::MAX)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 0,
+            },
+        ],
+    };
+    local.merge_snapshot(&remote_snap);
+
+    let alpha = Arc::clone(local.root.children.get(&'a').expect("a").value());
+    let bravo = Arc::clone(local.root.children.get(&'b').expect("b").value());
+    assert_eq!(alpha.tenant_last_access_time.get("t1"), Some(10));
+    assert_eq!(bravo.tenant_last_access_time.get("t1"), Some(11));
+    let root_ts = local.root.tenant_last_access_time.get("t1").expect("root");
+    assert!((12..MAX_IMPORTED_EPOCH).contains(&root_ts));
+    local.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(local.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(local.prefix_match_tenant("bravo", "t1"), "bravo");
+
+    let ord = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000;
+    let mixed = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 4,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), ord)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "bravo".into(),
+                tenants: vec![("t1".into(), MAX_IMPORTED_EPOCH)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "gamma".into(),
+                tenants: vec![("t1".into(), u64::MAX)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "delta".into(),
+                tenants: vec![("t1".into(), 5)],
+                child_count: 0,
+            },
+        ],
+    });
+    let ma = Arc::clone(mixed.root.children.get(&'a').expect("a").value());
+    let mb = Arc::clone(mixed.root.children.get(&'b').expect("b").value());
+    let mg = Arc::clone(mixed.root.children.get(&'g').expect("g").value());
+    let md = Arc::clone(mixed.root.children.get(&'d').expect("d").value());
+    assert_eq!(md.tenant_last_access_time.get("t1"), Some(5));
+    assert_eq!(ma.tenant_last_access_time.get("t1"), Some(ord));
+    let ts_b = mb.tenant_last_access_time.get("t1").expect("b");
+    let ts_g = mg.tenant_last_access_time.get("t1").expect("g");
+    let clock = EPOCH_COUNTER.load(Ordering::Relaxed);
+    assert!(ord < ts_b && ts_b < ts_g && ts_g < clock && clock < MAX_IMPORTED_EPOCH);
+    assert_eq!(mixed.prefix_match_tenant("gamma", "t1"), "gamma");
+    assert!(mg.tenant_last_access_time.get("t1").expect("g2") > ts_g);
 }
 
 #[test]
