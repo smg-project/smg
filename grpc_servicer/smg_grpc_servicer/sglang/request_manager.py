@@ -45,7 +45,7 @@ from sglang.srt.utils.network import get_zmq_socket
 
 from smg_grpc_servicer.sglang.compat import SchedulerOutputAdapter, get_disaggregation_types
 from smg_grpc_servicer.sglang.utils import grammar_abort, scheduler_abort
-from smg_grpc_servicer.trace_context import trace_headers
+from smg_grpc_servicer.trace_context import skip_request_trace, trace_headers
 
 DisaggregationMode, _ = get_disaggregation_types()
 
@@ -1522,15 +1522,17 @@ class GrpcRequestManager:
         # Create and register request state
         # TODO: support log_request
         time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
+        trace_request = False
         if self.enable_trace:
             # The request's trace starts from the Router's W3C context in the
             # call's metadata, as the tokenizer manager starts it from an HTTP
             # request's headers: the engine's spans for the request become
             # children of the Router's span.
             metadata = grpc_context.invocation_metadata() if grpc_context is not None else ()
-            time_stats.init_trace_ctx(
-                obj.rid, getattr(obj, "bootstrap_room", None), trace_headers(metadata)
-            )
+            headers = trace_headers(metadata)
+            trace_request = not skip_request_trace(headers)
+            if trace_request:
+                time_stats.init_trace_ctx(obj.rid, getattr(obj, "bootstrap_room", None), headers)
         state = GrpcReqState(
             request_id=obj.rid,
             grpc_context=grpc_context,
@@ -1548,7 +1550,7 @@ class GrpcRequestManager:
 
         self.rid_to_state[obj.rid] = state
         time_stats.set_created_time()
-        if self.enable_trace:
+        if trace_request:
             # The Router tokenized upstream: the tokenize slice the stats open
             # with ends at once. The scheduler takes the stats over on its copy
             # of the request, as it does behind the tokenizer manager, so its

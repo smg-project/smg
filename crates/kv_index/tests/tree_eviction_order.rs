@@ -569,6 +569,30 @@ fn string_tree_match_prefix_with_counts_promotes_older_leaf_past_eviction() {
 }
 
 #[test]
+fn string_tree_fresh_threads_sample_and_promote_older_leaf_past_eviction() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w1");
+    let one_leaf = tree.total_char_size();
+    tree.insert_text("bravo", "w1");
+    let bravo_ts = string_leaf_epoch(&tree, "bravo", "w1").expect("bravo");
+    thread::scope(|scope| {
+        for _ in 0..32 {
+            scope.spawn(|| {
+                assert_eq!(tree.match_prefix_with_counts("alpha").tenant.as_ref(), "w1");
+            });
+        }
+    });
+    assert!(
+        string_leaf_epoch(&tree, "alpha", "w1").expect("alpha") > bravo_ts,
+        "one match on each of 32 fresh threads must promote older leaf past newer sibling"
+    );
+    tree.evict_tenant_by_size(one_leaf);
+    assert_eq!(tree.prefix_match_tenant("alpha", "w1"), "alpha");
+    assert_eq!(tree.prefix_match_tenant("bravo", "w1"), "");
+}
+
+#[test]
 fn string_tree_radix_trait_and_legacy_match_promote_older_leaf_past_eviction() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let tenant: TenantId = Arc::from("tenant1");

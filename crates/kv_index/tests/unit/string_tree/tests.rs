@@ -5909,31 +5909,6 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
         assert_eq!(evict_tree.prefix_match_tenant("bravo", "w1"), "");
     }
 
-    let fresh_tree = Tree::new();
-    fresh_tree.insert_text("alpha", "w1");
-    let fresh_one_leaf = fresh_tree.total_char_size();
-    fresh_tree.insert_text("bravo", "w1");
-    let fresh_alpha = path_nodes(&fresh_tree, "alpha").pop().expect("alpha");
-    let fresh_bravo = path_nodes(&fresh_tree, "bravo").pop().expect("bravo");
-    let fresh_bravo_ts = *fresh_bravo.tenant_last_access_time.get(&w1).expect("w1");
-    thread::scope(|scope| {
-        for _ in 0..32 {
-            scope.spawn(|| {
-                assert_eq!(
-                    fresh_tree.match_prefix_with_counts("alpha").tenant.as_ref(),
-                    "w1"
-                );
-            });
-        }
-    });
-    assert!(
-        *fresh_alpha.tenant_last_access_time.get(&w1).expect("w1") > fresh_bravo_ts,
-        "one match on each of 32 fresh threads must promote older leaf past newer sibling"
-    );
-    fresh_tree.evict_tenant_by_size(fresh_one_leaf);
-    assert_eq!(fresh_tree.prefix_match_tenant("alpha", "w1"), "alpha");
-    assert_eq!(fresh_tree.prefix_match_tenant("bravo", "w1"), "");
-
     other_tree.evict_tenant_by_size(0);
     assert!(bravo.tenant_last_access_time.is_empty());
     for _ in 0..256 {
@@ -5998,13 +5973,7 @@ fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf(
         while !entered.load(Ordering::Acquire) {
             thread::yield_now();
         }
-        for _ in 0..100_000 {
-            if done.load(Ordering::Acquire) {
-                break;
-            }
-            thread::yield_now();
-        }
-        let completed_while_locked = done.load(Ordering::Acquire);
+        let completed_while_locked = wait_until(|| done.load(Ordering::Acquire));
         drop(count_guard);
         assert!(
             completed_while_locked,
@@ -6200,3 +6169,6 @@ fn full_match_restarts_when_ancestor_is_evicted_and_split_during_select() {
         reachable_chars(&hash_tree, "w1")
     );
 }
+
+#[path = "internal_invariants.rs"]
+mod internal_invariants;
