@@ -1508,7 +1508,10 @@ mod tests {
                             let (reasoning_open, thought_closed) =
                                 reasoning_decision(ctx, SERVED, &prompt, |_| true);
                             Auto {
-                                request: AutoRequest::Chat(Arc::clone(&chat)),
+                                request: AutoRequest::Chat(
+                                    Arc::clone(&chat),
+                                    ProviderProfile::for_model(SERVED),
+                                ),
                                 reasoning_open,
                                 thought_closed,
                             }

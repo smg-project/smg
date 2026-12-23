@@ -3623,6 +3623,41 @@ fn a_first_tail_eviction_keeps_the_prefix_at_the_end_of_the_arena() {
 }
 
 #[test]
+fn a_second_tail_eviction_promotes_the_inline_partial_inside_one_version_step() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store b");
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let tail_a: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(a, &tail_a, &mut map_a);
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    let version_before = run.version.load(Ordering::Relaxed);
+    let tail_b: Vec<SequenceHash> = blocks[6..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(b, &tail_b, &mut map_b);
+    let partials = run.partials.load(Ordering::Relaxed);
+    assert_ne!(partials, NONE);
+    assert!(!is_inline_partial(partials));
+    assert_eq!(
+        run.version.load(Ordering::Relaxed) - version_before,
+        2,
+        "full-to-partial promotion stays inside the enclosing version step"
+    );
+    assert_eq!(index.stats().partial_entries, 2);
+    assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 6)]);
+}
+
+#[test]
 fn inline_partial_lifecycle_encoding_split_and_walk_invariants() {
     for &(worker, cutoff) in &[
         (0u32, 1u32),
@@ -3717,6 +3752,7 @@ fn inline_partial_lifecycle_encoding_split_and_walk_invariants() {
 
     index.apply_removed(b, &[blocks[11].seq_hash, blocks[10].seq_hash], &mut map_b);
     let words_before_second = index.arena.used();
+    let v3 = index.slab.run(run_id).version.load(Ordering::Relaxed);
     index
         .apply_stored(c, &blocks[..4], None, &mut map_c)
         .expect("second prefix allocates table");
@@ -3724,6 +3760,11 @@ fn inline_partial_lifecycle_encoding_split_and_walk_invariants() {
         index.arena.used() - words_before_second,
         4,
         "second prefix allocates a 2-slot (4-word) table"
+    );
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v3,
+        2,
+        "the promoted table is published inside one version step"
     );
     assert!(!is_inline_partial(
         index.slab.run(run_id).partials.load(Ordering::Relaxed)
@@ -3946,6 +3987,17 @@ fn nested_begin_update_panics_in_debug() {
     let run = Run::blank();
     run.begin_update();
     run.begin_update();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "`None` drops an inline word only")]
+fn drop_partial_none_rejects_table_in_debug() {
+    let index = ChainIndex::with_max_workers(8);
+    let table = index.arena.alloc_partials(MIN_TABLE_SLOTS).expect("table");
+    let run = Run::blank();
+    run.partials.store(table, Ordering::Relaxed);
+    index.drop_partial(&run, table, None);
 }
 
 #[test]
@@ -5294,3 +5346,6 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     expected_scores.sort_unstable();
     assert_eq!(scores(&index, &chain), expected_scores);
 }
+
+mod arena_and_slab_invariants;
+mod internal_invariants;

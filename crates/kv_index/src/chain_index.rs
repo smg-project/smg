@@ -1046,6 +1046,10 @@ impl ChainIndex {
     fn drop_partial(&self, run: &Run, partials: u32, slot: Option<usize>) {
         match slot {
             None => {
+                debug_assert!(
+                    is_inline_partial(partials),
+                    "`None` drops an inline word only"
+                );
                 run.begin_update();
                 run.partials.store(NONE, Ordering::Relaxed);
                 run.end_update();
