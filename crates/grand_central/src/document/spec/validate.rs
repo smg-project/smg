@@ -134,9 +134,7 @@ fn check_header_outside(
     stock: &[&str],
     denied: &[&str],
 ) -> Result<(), SpecError> {
-    let token =
-        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || !name.bytes().all(token) {
+    if !super::RefusalSpec::is_header_name(name) {
         return Err(SpecError::BadField {
             path,
             value: name.to_string(),
