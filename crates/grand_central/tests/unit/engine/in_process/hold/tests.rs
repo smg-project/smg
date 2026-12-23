@@ -1983,3 +1983,63 @@ fn a_scheduler_without_mode_holds_when_load_limit_is_full() {
     );
     drop(first);
 }
+
+#[tokio::test]
+async fn missing_reports_do_not_block_scheduler_while_local_limit_still_enforces() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        ],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut first = place(None).expect("first request must be picked without waiting for a report");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(waiting)) = place(None).map(|_| ()) else {
+        panic!("local sent.requests limit must still hold before any report arrives");
+    };
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    assert_eq!(engine.turn(waiting).await, Turn::Now);
+    let mut second = place(Some(waiting)).expect("turned request places once local room frees");
+    second.sent(Side::Single);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+
+    let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    load.loads[0].num_running_reqs = 4;
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(list[0].url().to_owned(), load)]);
+    engine.reported(&snapshot, Instant::now());
+    assert!(
+        matches!(place(None).map(|_| ()), Err(Unplaced::Held(_))),
+        "reported load at ceiling must hold"
+    );
+
+    list[0].set_status(WorkerStatus::NotReady);
+    let unready_engine = hosted(&document);
+    let unready_members = PublishedList::new(Arc::clone(&list));
+    let unready = unready_engine.place(&request(
+        -100,
+        0,
+        None,
+        WorkerLists::Single(unready_members.lent()),
+    ));
+    assert!(
+        matches!(unready.map(|_| ()), Err(Unplaced::Held(_))),
+        "not-ready worker with no report must still hold"
+    );
+}

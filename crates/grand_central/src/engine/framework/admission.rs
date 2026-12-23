@@ -100,8 +100,8 @@ const fn uncounted_bit(rule: usize) -> u64 {
 const NOT_READY: u64 = uncounted_bit(put_out::RULES);
 const UNCOUNTED: u64 =
     NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
-/// The engine holds no load record of the worker: the overload veto leaves
-/// out the load limits that read one ([`LoadLimits::report_rules`]).
+/// The engine holds no load record of the worker: the overload veto and queue
+/// room checks leave out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
@@ -851,6 +851,14 @@ impl LoadLimits {
         } else {
             self.queue_pools
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn queue_word(&self, mut word: u64) -> u64 {
+        if word & UNREPORTED != 0 {
+            word &= !self.report_rules;
+        }
+        word & self.queue_rules
     }
 
     pub(crate) fn hears_no_report(&self) -> bool {
@@ -1993,7 +2001,10 @@ impl Held {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
-                    if rule.reads_report() && report.is_none() {
+                    if rule.reads_report()
+                        && report.is_none()
+                        && !(load_limits.hears_no_report() && load_limits.needs_reports_to_hold())
+                    {
                         is |= UNREPORTED;
                     }
                     continue;
@@ -2147,7 +2158,7 @@ impl Held {
                     .any(|((rule, _), part)| finite_in_flight(rule, part));
             }
             if sized_pool && !reads_full && freed_sized_room {
-                let over = load.over.load(SeqCst) & load_limits.queue_rules;
+                let over = load_limits.queue_word(load.over.load(SeqCst));
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
@@ -3856,7 +3867,7 @@ impl Admitted {
                         continue;
                     }
                 }
-                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                if since.load_limits.queue_word(over) & UNCOUNTED == 0 && over & RETIRED == 0 {
                     since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }

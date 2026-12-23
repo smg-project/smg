@@ -652,7 +652,7 @@ On `single` or `prefill`, `candidate.in_flight` counts that work, and no report 
 A failed poll leaves the last sample and its original time intact.
 A load record counts at any age, and a signal's value through its own `max_age_ms`.
 A limit on sends alone needs neither.
-A worker with no load record, joining or withdrawn, is vetoed only by limits that read no report.
+A worker with no load record, joining or withdrawn, is vetoed and held only by limits that read no report.
 
 **A worker starts idle until its first report.**
 At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.

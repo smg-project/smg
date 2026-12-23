@@ -98,14 +98,17 @@ fn judged(bed: &Bed) -> [u64; 2] {
     judged
 }
 
-fn counted(bed: &Bed) -> u32 {
-    let mut workers = 0;
+fn counted(bed: &Bed) -> (f64, u32) {
+    let (mut used, mut workers) = (0.0, 0);
     bed.store.deciding(|world| {
         let admitted = world.spec().engine().admitted();
         let admitted = admitted.expect("an admission that is on");
-        admitted.uses(|load_limit| workers = load_limit.workers);
+        admitted.uses(|load_limit| {
+            used = load_limit.used;
+            workers = load_limit.workers;
+        });
     });
-    workers
+    (used, workers)
 }
 
 #[tokio::test]
@@ -130,15 +133,15 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let mut first = frame(1, 101);
     first.holds_requests = true;
     let answer = bed.ask(first).await;
-    assert!(matches!(outcome(&answer), Outcome::Queue(_)), "{answer:?}");
-    assert_eq!((judged(&bed), counted(&bed)), ([0, 1], 0));
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    assert_eq!((judged(&bed), counted(&bed).1), ([1, 0], 0));
 
     let reports =
         ["w0", "w1", "w2"].map(|name| (format!("http://{name}:8000"), one_rank_load(0, 0.1, 10.0)));
     bed.loads
         .send_replace(LoadSnapshot::from_loads_for_test(reports.into()));
     let started = Instant::now();
-    while counted(&bed) < 3 {
+    while counted(&bed).1 < 3 {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the task told no publication in 20 s"
@@ -147,7 +150,28 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     }
     let answer = bed.ask(frame(2, 102)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
-    assert_eq!(judged(&bed), [1, 1]);
+    assert_eq!(judged(&bed), [2, 0]);
+
+    let full = ["w0", "w1", "w2"].map(|name| {
+        let mut load = one_rank_load(0, 0.1, 10.0);
+        load.loads[0].num_running_reqs = 4;
+        (format!("http://{name}:8000"), load)
+    });
+    bed.loads
+        .send_replace(LoadSnapshot::from_loads_for_test(full.into()));
+    let started = Instant::now();
+    while counted(&bed).0 < 12.0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the task told no full publication in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut third = frame(3, 103);
+    third.holds_requests = true;
+    let answer = bed.ask(third).await;
+    assert!(matches!(outcome(&answer), Outcome::Queue(_)), "{answer:?}");
+    assert_eq!(judged(&bed), [2, 1]);
 
     stop.send_replace(true);
     timeout(Duration::from_secs(20), task.join_next())

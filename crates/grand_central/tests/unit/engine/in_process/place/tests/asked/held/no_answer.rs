@@ -342,17 +342,15 @@ async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker
     let host = Host::of(holds(limited(reading())), 2, &peer);
     let request = host.request();
     let (own, said) = placed_and_said(&host, &request);
-    let own = own.map(drop);
-    let Err(Unplaced::Held(ticket)) = own else {
-        panic!("the load limit counts no worker: {own:?}");
-    };
+    let own = own.expect("missing reports do not block a ready worker");
+    assert_eq!(answers(&host), 1, "the admission judged the request");
     assert_eq!(said.matches("counts no worker").count(), 1, "{said}");
     let rows = load_limit_rows(&host);
     let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 0")];
     assert_eq!(rows, shown, "the load limit as it stands");
-    host.engine.give_up(ticket, ReleaseReason::ClientGone);
+    drop(own);
 }
 
 #[tokio::test(start_paused = true)]

@@ -390,18 +390,21 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
-        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+        let mut gained = false;
+        let (had_word, has_word) = (self.queue_word(was), self.queue_word(is));
+        if self.enforced_queue_pools() & (1 << pool) != 0 && had_word != has_word {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
-                let free_at = |word| has_room(word & self.queue_rules, level);
-                let (had, has) = (free_at(was), free_at(is));
+                let (had, has) = (has_room(had_word, level), has_room(has_word, level));
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    gained |= has;
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        gained
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -460,15 +463,16 @@ impl<'a> PendingFree<'a> {
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
-        let queue_rules = self.load_limits.queue_rules;
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
-            || (mid ^ next) & queue_rules == 0
-        {
+        let (had_word, has_word) = (
+            self.load_limits.queue_word(mid),
+            self.load_limits.queue_word(next),
+        );
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0 || had_word == has_word {
             return;
         }
         for level in 0..self.load_limits.hold.entries.levels() {
-            let had = has_room(mid & queue_rules, level);
-            let has = has_room(next & queue_rules, level);
+            let had = has_room(had_word, level);
+            let has = has_room(has_word, level);
             let delta = i32::from(has) - i32::from(had);
             if delta != 0 {
                 self.deltas[level] += delta;
@@ -483,14 +487,15 @@ impl<'a> PendingFree<'a> {
     /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
-        let queue_rules = self.load_limits.queue_rules;
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
-            && (was ^ is) & queue_rules != 0
-        {
+        let (had_word, has_word) = (
+            self.load_limits.queue_word(was),
+            self.load_limits.queue_word(is),
+        );
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 && had_word != has_word {
             let levels = self.load_limits.hold.entries.levels();
             for (level, deferred) in self.deltas.iter_mut().enumerate().take(levels) {
-                let had = has_room(was & queue_rules, level);
-                let has = has_room(is & queue_rules, level);
+                let had = has_room(had_word, level);
+                let has = has_room(has_word, level);
                 let delta = i32::from(has) - i32::from(had);
                 if delta < 0 {
                     let cancel = (*deferred).min(-delta);
@@ -1081,11 +1086,12 @@ impl Since {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
+                        let gained = self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
                         }
+                        cleared |= gained;
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.

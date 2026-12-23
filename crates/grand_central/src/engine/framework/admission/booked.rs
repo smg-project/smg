@@ -344,7 +344,7 @@ impl LoadLimits {
         rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        if !has_room(self.queue_word(load.over.load(SeqCst)), level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -407,7 +407,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.queue_word(load.over.load(SeqCst)), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -447,7 +447,7 @@ impl LoadLimits {
             }));
         };
         for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.queue_word(member.over.load(SeqCst)), level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
