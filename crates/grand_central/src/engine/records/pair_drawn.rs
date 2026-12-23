@@ -108,35 +108,69 @@ impl PoolRecords {
                 Singly::standing(decodes, decode_workers, decode_live),
             )
         };
-        let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
-            prefill_singly.write_as::<RESTS>(fixed, row);
-            prefill_stamp(row);
-        };
-        let mut write_decode = |fixed: &Candidate, row: &mut Candidate| {
-            decode_singly.write_as::<RESTS>(fixed, row);
-            decode_stamp(row);
-        };
         let mut fallback = PairFallback::NoRetry;
-        let decided = engine.decide_pair_drawn(
-            drawn,
-            facts,
-            &unsaid,
-            (
-                &prefills.fixed,
-                &mut prefill_rows[..prefills.len()],
-                &mut write_prefill,
-            ),
-            (
-                &decodes.fixed,
-                &mut decode_rows[..decodes.len()],
-                &mut write_decode,
-            ),
-            refused_places,
-            cx,
-            scratch,
-            room,
-            &mut fallback,
-        );
+        let prefill_fast = prefill_singly.fast_pair_parts::<RESTS>();
+        let decode_fast = decode_singly.fast_pair_parts::<RESTS>();
+        let decided = if let (Some((pt, po)), Some((dt, do_))) = (prefill_fast, decode_fast) {
+            let (prefill_singly, decode_singly) = (&prefill_singly, &decode_singly);
+            let mut write_prefill = move |fixed: &Candidate, row: &mut Candidate| {
+                prefill_singly.write_fast_pair::<RESTS>(pt, po, fixed, row);
+                prefill_stamp(row);
+            };
+            let mut write_decode = move |fixed: &Candidate, row: &mut Candidate| {
+                decode_singly.write_fast_pair::<RESTS>(dt, do_, fixed, row);
+                decode_stamp(row);
+            };
+            engine.decide_pair_drawn(
+                drawn,
+                facts,
+                &unsaid,
+                (
+                    &prefills.fixed,
+                    &mut prefill_rows[..prefills.len()],
+                    &mut write_prefill,
+                ),
+                (
+                    &decodes.fixed,
+                    &mut decode_rows[..decodes.len()],
+                    &mut write_decode,
+                ),
+                refused_places,
+                cx,
+                scratch,
+                room,
+                &mut fallback,
+            )
+        } else {
+            let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
+                prefill_singly.write_as::<RESTS>(fixed, row);
+                prefill_stamp(row);
+            };
+            let mut write_decode = |fixed: &Candidate, row: &mut Candidate| {
+                decode_singly.write_as::<RESTS>(fixed, row);
+                decode_stamp(row);
+            };
+            engine.decide_pair_drawn(
+                drawn,
+                facts,
+                &unsaid,
+                (
+                    &prefills.fixed,
+                    &mut prefill_rows[..prefills.len()],
+                    &mut write_prefill,
+                ),
+                (
+                    &decodes.fixed,
+                    &mut decode_rows[..decodes.len()],
+                    &mut write_decode,
+                ),
+                refused_places,
+                cx,
+                scratch,
+                room,
+                &mut fallback,
+            )
+        };
         if !decided {
             return Err(fallback);
         }

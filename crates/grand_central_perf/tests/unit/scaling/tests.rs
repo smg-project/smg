@@ -147,8 +147,7 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     assert_eq!(growth.per_candidate_under, Some(1.02));
     assert_eq!(growth.bound.len(), 1);
     assert_eq!(growth.allow.len(), 12);
-    assert_eq!(growth.growth.len(), 39);
-    assert!(!growth.growth.iter().any(|entry| entry.cell == "admitted"));
+    assert_eq!(growth.growth.len(), 40);
     for entry in &growth.growth {
         let cell = table
             .cell(&entry.cell)
@@ -244,7 +243,7 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
         growth
             .bound_for("cache-aware-held")
             .map(|bound| bound.under),
-        Some(1.13)
+        Some(1.12)
     );
     for flat_cell in [
         "pick-best-sample",
@@ -593,13 +592,13 @@ fn exact_two_percent_growth_through_per_decision_at_custom_counted_lengths() {
 }
 
 #[test]
-fn cache_aware_held_passes_at_1_12_and_fails_past_1_13() {
+fn cache_aware_held_passes_at_1_11_and_fails_past_1_12() {
     let growth = Growth::builtin().unwrap();
     let judge = |large: &[f64]| {
         let head: &[(&str, &[f64])] = &[
             (
                 "cache-aware-held/64/valgrind_instructions_per_decision",
-                &[52_000.0, 52_000.0],
+                &[33_842.0, 33_842.0],
             ),
             (
                 "cache-aware-held/512/valgrind_instructions_per_decision",
@@ -609,9 +608,9 @@ fn cache_aware_held_passes_at_1_12_and_fails_past_1_13() {
         Scaling::of(&results(&[], head)).judge(&growth)
     };
 
-    let within = judge(&[58_364.8, 58_364.8]);
+    let within = judge(&[37_602.0, 37_602.0]);
     assert_eq!(within[0].verdict, GrowthVerdict::Within);
-    assert_eq!(within[0].under, 1.13);
+    assert_eq!(within[0].under, 1.12);
     assert_eq!(within[0].allowed, None);
     let md = growth_markdown(&within);
     assert!(
@@ -620,22 +619,22 @@ fn cache_aware_held_passes_at_1_12_and_fails_past_1_13() {
     );
     assert!(
         md.contains(
-            "| cache-aware-held | flat | 52,000.0 | 58,364.8 | 1.1224 | 0.0000 | <= 1.13 | within |"
+            "| cache-aware-held | flat | 33,842.0 | 37,602.0 | 1.1111 | 0.0000 | <= 1.12 | within |"
         ),
         "{md}"
     );
 
-    let exact = judge(&[58_760.0, 58_760.0]);
+    let exact = judge(&[37_903.04, 37_903.04]);
     assert_eq!(exact[0].verdict, GrowthVerdict::Within);
 
-    let suspect = judge(&[58_364.8, 59_800.0]);
+    let suspect = judge(&[37_602.0, 38_500.0]);
     assert_eq!(suspect[0].verdict, GrowthVerdict::Suspect);
 
-    let over = judge(&[59_000.0, 59_000.0]);
+    let over = judge(&[38_000.0, 38_000.0]);
     assert_eq!(over[0].verdict, GrowthVerdict::Over);
     assert!(
         over[0].failure_line().contains(
-            "- `cache-aware-held` (flat, 512/64): 64 workers 52,000.0, 512 workers 59,000.0, ratio 1.1346 over bound 1.13"
+            "- `cache-aware-held` (flat, 512/64): 64 workers 33,842.0, 512 workers 38,000.0, ratio 1.1229 over bound 1.12"
         ),
         "{}",
         over[0].failure_line()
@@ -1109,9 +1108,9 @@ fn user_instructions_only_head_lists_builtin_512_over_8_rules_as_not_judged() {
         ("plain/8/user_instructions_per_decision", &[2_300.0]),
         ("plain/64/user_instructions_per_decision", &[2_310.0]),
         ("plain/512/user_instructions_per_decision", &[2_320.0]),
-        ("ticket/8/user_instructions_per_decision", &[4_350.0]),
-        ("ticket/64/user_instructions_per_decision", &[4_355.0]),
-        ("ticket/512/user_instructions_per_decision", &[4_360.0]),
+        ("admitted/8/user_instructions_per_decision", &[7_000.0]),
+        ("admitted/64/user_instructions_per_decision", &[7_010.0]),
+        ("admitted/512/user_instructions_per_decision", &[7_020.0]),
     ];
     let rows = Scaling::of(&results(&[], head)).judge(&growth);
     assert!(!rows.iter().any(GrowthRow::fails), "{rows:?}");
@@ -1132,7 +1131,7 @@ fn user_instructions_only_head_lists_builtin_512_over_8_rules_as_not_judged() {
         "{md}"
     );
     assert!(
-        md.contains("`ticket` (512/8, valgrind_instructions_per_decision):"),
+        md.contains("`admitted` (512/8, valgrind_instructions_per_decision):"),
         "{md}"
     );
     assert!(!md.contains("`rate-limit`"), "{md}");

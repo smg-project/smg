@@ -53,6 +53,7 @@ use crate::{
         error::{WorkerError, WorkerResult},
         metadata::WorkerKeyCheck,
     },
+    load::state::LoadKey,
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -1120,6 +1121,7 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
+    pub(crate) load_key: LoadKey,
     /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
     /// and replaced on registration.
     #[cfg(feature = "workflow")]
@@ -1136,6 +1138,7 @@ impl Clone for BasicWorker {
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
+            load_key: self.load_key.clone(),
             runtime: ArcSwap::from(self.runtime.load_full()),
             engine_activity: ArcSwap::from(self.engine_activity.load_full()),
             circuit_breaker: ArcSwap::from(self.circuit_breaker.load_full()),
@@ -1177,6 +1180,12 @@ impl fmt::Debug for BasicWorker {
 }
 
 impl BasicWorker {
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
+    }
+
     /// Keep the live KV state across a metadata update.
     pub fn share_kv_engine_state(&mut self, previous: &BasicWorker) {
         self.kv_engine_id = Arc::clone(&previous.kv_engine_id);

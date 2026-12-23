@@ -118,14 +118,24 @@ fn ordinary_draws_read_only_drawn_workers_from_snapshot_without_caching_or_conve
             "seed {seed}: each draw must read its two drawn workers directly from LoadSnapshot"
         );
     }
-    let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
-    let singly = Singly::new(&pool, &workers, &live);
+    let now = Instant::now();
+    let stamped = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let singly = Singly::new(&pool, &workers, &stamped);
     let mut row = Candidate::default();
     singly.write(&pool.fixed()[0], &mut row);
     let age = row.load.map(|load| load.report_age_ms);
     assert!(
         age.is_some_and(|age| age >= 20),
-        "unconverted drawn row keeps report_age_ms stamp: {age:?}"
+        "unconverted drawn row keeps report_age_ms stamp when stamping is enabled: {age:?}"
+    );
+    let front = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
+    let singly = Singly::new(&pool, &workers, &front);
+    let mut front_row = Candidate::default();
+    singly.write(&pool.fixed()[0], &mut front_row);
+    assert_eq!(front_row.load.map(|load| load.report_age_ms), Some(0));
+    assert_eq!(
+        front_row.load_sampled_at_micros, row.load_sampled_at_micros,
+        "stock-stage drawn row still carries the sample instant"
     );
 }
 

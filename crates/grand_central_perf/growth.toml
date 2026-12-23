@@ -53,8 +53,8 @@ full_pass = [
 
 [[bound]]
 cell = "cache-aware-held"
-under = 1.13
-note = "scoring saturates under the holder cap: a decision scores capped named holders read by key beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
+under = 1.12
+note = "scoring saturates under the holder cap: a decision scores capped named holders beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
 
 [[allow]]
 cell = "pair"
@@ -120,13 +120,12 @@ note = "n - 1 overloaded workers force full-pool scans during placement"
 #
 # Excluded flat pull-request cells (all remain gated at 512/64 above):
 # - Sampling / holder-cap cells whose constant cap exceeds 8 workers (8 workers scores
-#   fewer rows than 64 and 512): `cache-aware-held` (512/64 bounded at 1.13, #13260),
+#   fewer rows than 64 and 512): `cache-aware-held` (512/64 bounded at 1.12, #13260),
 #   `cache-aware`, `cache-aware-no-holder`, `compose-least-load-sample`,
 #   `compose-prefix-least-load-sample`, `pick-best-sample`.
-# - Below `DRAW_FROM = 16`, these cells take the small-pool path at 8 workers and draw
-#   identically at 64 and 512: `pick-random`, `pick-passthrough`, `pick-best`,
-#   `pick-round-robin`, `shadow-twin`, `canary-half`, `admitted` (admission verdicts
-#   convert the 8-worker list once in warm-up, while 64 and 512 draw by key).
+# - Below `DRAW_FROM = 16`, these cells take the shorter small-pool path at 8 workers
+#   and draw identically at 64 and 512: `pick-random`, `pick-passthrough`, `pick-best`,
+#   `pick-round-robin`, `shadow-twin`, `canary-half`.
 # - Known scaling offenders in `[[allow]]` above (`#11332`, `#11302`, `#12016`) and
 #   nightly `sessions-million`.
 
@@ -188,6 +187,13 @@ under = 1.02
 
 [[growth]]
 cell = "pair-decode-later"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "admitted"
 metric = "valgrind_instructions_per_decision"
 from = 8
 to = 512
