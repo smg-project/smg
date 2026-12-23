@@ -391,7 +391,6 @@ It refuses a spec with a written `scheduler`, at its start and when the controll
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Reach a worker over ZMQ | The gateway refuses `--grand-central-address` beside ZMQ settings, and the controller refuses ZMQ workers. That wire is host-local to one gateway. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |

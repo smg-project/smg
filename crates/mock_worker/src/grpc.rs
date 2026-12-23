@@ -1517,9 +1517,19 @@ impl MockScheduler {
             .iter()
             .map(|&(index, _)| RankLoadSource::of(self, index))
             .collect();
-        let streams = ranks
+        let req = request.publisher_incarnation;
+        let subs: Vec<_> = ranks
             .into_iter()
-            .map(|(_, rank)| rank.engine.subscribe_kv(request.start_sequence_number));
+            .map(|(_, r)| r.engine.subscribe_kv_checked(request.start_sequence_number))
+            .collect();
+        if req != 0
+            && (!subs.iter().any(|(_, inc, _)| *inc == req)
+                || (subs.len() > 1 && subs.iter().any(|(_, inc, u)| *inc != req && *u)))
+        {
+            let msg = format!("mock-worker: incarnation {req} stale; resubscribe from zero");
+            return Err(Status::out_of_range(msg));
+        }
+        let streams = subs.into_iter().map(|(stream, _, _)| stream);
         Ok(with_load_records(
             sources,
             request.load_records_before_first_batch,
@@ -3461,6 +3471,7 @@ mod tests {
                 load_records_before_first_batch: false,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }))
             .await
             .expect("subscribed")
@@ -4060,6 +4071,7 @@ mod tests {
                 load_records_before_first_batch: true,
                 loads_only,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }))
         };
         let refused = subscribe(false).await.err().expect("no KV events");
@@ -4082,6 +4094,7 @@ mod tests {
                 load_records_before_first_batch: true,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }))
             .await
             .expect("subscribed")
@@ -5026,6 +5039,408 @@ mod tests {
             .await
             .expect("the answer is sent once the worker is resumed");
         assert_eq!(ids, [vec![], vec![7, 8, 9]]);
+    }
+
+    #[tokio::test]
+    async fn multi_rank_worker_isolates_kv_incarnation_per_dp_rank() {
+        let (service, _stop) = scheduler_with_ranks(2, 65_191);
+        let subscribe = |incarnation: u64| {
+            service.subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: incarnation,
+            }))
+        };
+        let run_on = |id: &str, rank: i32, base: u32| {
+            let mut req = generate_request(id, Some(rank), 2);
+            req.tokenized = Some(ts::TokenizedInput {
+                input_ids: (base..base + 64).collect(),
+                ..Default::default()
+            });
+            async {
+                let _frames: Vec<_> = service
+                    .generate(Request::new(req))
+                    .await
+                    .expect("accepted")
+                    .into_inner()
+                    .collect()
+                    .await;
+            }
+        };
+        async fn next_kv(stream: &mut KvEventStream, expected_rank: i32) -> common::KvEventBatch {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let batch = stream.next().await.expect("open").expect("batch");
+                    if batch.load.as_ref().is_some_and(|load| load.load_only) {
+                        continue;
+                    }
+                    if batch.dp_rank == Some(expected_rank) {
+                        return batch;
+                    }
+                }
+            })
+            .await
+            .expect("kv batch arrived")
+        }
+
+        let mut first = subscribe(0).await.expect("initial subscribe").into_inner();
+        run_on("dp-inc-r1-a", 1, 100).await;
+        let r1_before = next_kv(&mut first, 1).await;
+        let r1_inc = r1_before.publisher_incarnation;
+        assert_ne!(r1_inc, 0);
+        drop(first);
+
+        let mut live = subscribe(r1_inc)
+            .await
+            .expect("reconnect with rank 1 incarnation should not return OUT_OF_RANGE")
+            .into_inner();
+        let _replayed_r1 = next_kv(&mut live, 1).await;
+        run_on("dp-inc-r0-a", 0, 200).await;
+        let r0_before = next_kv(&mut live, 0).await;
+        let r0_inc = r0_before.publisher_incarnation;
+        assert_ne!(r0_inc, 0);
+
+        service.ranks[1].engine.restart_publisher().await;
+        run_on("dp-inc-r0-b", 0, 300).await;
+        let r0_after = next_kv(&mut live, 0).await;
+        assert_eq!(
+            r0_after.publisher_incarnation, r0_inc,
+            "restarting rank 1 must leave rank 0's incarnation intact on an open stream"
+        );
+        assert_eq!(r0_after.sequence_number, r0_before.sequence_number + 1);
+        run_on("dp-inc-r1-b", 1, 400).await;
+        let r1_after = next_kv(&mut live, 1).await;
+        assert_ne!(r1_after.publisher_incarnation, 0);
+        assert_ne!(r1_after.publisher_incarnation, r1_inc);
+        assert_eq!(r1_after.sequence_number, 1);
+
+        let rejected = subscribe(r1_inc)
+            .await
+            .err()
+            .expect("stale rank 1 incarnation must be rejected after restart");
+        assert_eq!(rejected.code(), Code::OutOfRange);
+        let still_valid = subscribe(r0_inc)
+            .await
+            .expect("unaffected rank 0 incarnation must still be accepted");
+        drop(still_valid);
+
+        service.ranks[0].engine.restart_publisher().await;
+        run_on("dp-inc-r0-c", 0, 500).await;
+        let r0_restarted = next_kv(&mut live, 0).await;
+        assert_ne!(r0_restarted.publisher_incarnation, 0);
+        assert_ne!(r0_restarted.publisher_incarnation, r0_inc);
+        assert_eq!(r0_restarted.sequence_number, 1);
+
+        service.ranks[1].engine.restart_publisher().await;
+        run_on("dp-inc-r0-d", 0, 600).await;
+        let r0_after_r1_restart = next_kv(&mut live, 0).await;
+        assert_eq!(
+            r0_after_r1_restart.publisher_incarnation, r0_restarted.publisher_incarnation,
+            "sequential whole-worker restart must not rotate rank 0 again when rank 1 restarts"
+        );
+        assert_eq!(r0_after_r1_restart.sequence_number, 2);
+        drop(live);
+
+        for stale in [r0_inc, r1_after.publisher_incarnation] {
+            let err = subscribe(stale)
+                .await
+                .err()
+                .expect("stale incarnation must be rejected after whole-worker restart");
+            assert_eq!(err.code(), Code::OutOfRange);
+        }
+    }
+
+    #[tokio::test]
+    async fn three_rank_resume_emits_seq_zero_incarnation_for_restarted_rank() {
+        let (service, _stop) = scheduler_with_ranks(3, 65_192);
+        let subscribe = |incarnation: u64| {
+            service.subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: true,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: incarnation,
+            }))
+        };
+        let run_on = |id: &str, rank: i32, base: u32| {
+            let mut req = generate_request(id, Some(rank), 2);
+            req.tokenized = Some(ts::TokenizedInput {
+                input_ids: (base..base + 64).collect(),
+                ..Default::default()
+            });
+            async {
+                let _frames: Vec<_> = service
+                    .generate(Request::new(req))
+                    .await
+                    .expect("accepted")
+                    .into_inner()
+                    .collect()
+                    .await;
+            }
+        };
+        async fn next_non_load(
+            stream: &mut KvEventStream,
+            wait: Duration,
+        ) -> Option<common::KvEventBatch> {
+            tokio::time::timeout(wait, async {
+                loop {
+                    let batch = stream.next().await?.ok()?;
+                    if !batch.load.as_ref().is_some_and(|load| load.load_only) {
+                        return Some(batch);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        let mut first = subscribe(0).await.expect("initial subscribe").into_inner();
+        run_on("r1-a", 1, 100).await;
+        let r1_before = next_non_load(&mut first, Duration::from_secs(5))
+            .await
+            .expect("rank 1 initial batch");
+        assert_eq!(r1_before.dp_rank, Some(1));
+        let r1_inc = r1_before.publisher_incarnation;
+        assert_ne!(r1_inc, 0);
+
+        run_on("r2-a", 2, 200).await;
+        let r2_before = next_non_load(&mut first, Duration::from_secs(5))
+            .await
+            .expect("rank 2 initial batch");
+        assert_eq!(r2_before.dp_rank, Some(2));
+        let r2_inc = r2_before.publisher_incarnation;
+        assert_ne!(r2_inc, 0);
+        drop(first);
+
+        let mut r1_pub = service.ranks[1].engine.subscribe_published();
+        service.ranks[1].engine.reset();
+        let cleared = tokio::time::timeout(Duration::from_secs(5), r1_pub.next())
+            .await
+            .expect("rank 1 reset published in time")
+            .expect("published stream open");
+        assert!(
+            cleared
+                .batch
+                .events
+                .iter()
+                .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))),
+            "rank 1 reset must emit a Cleared batch into replay before restart"
+        );
+        drop(r1_pub);
+
+        service.ranks[1].engine.restart_publisher().await;
+
+        let mut resumed = subscribe(r2_inc)
+            .await
+            .expect("reconnect with unchanged rank 2 incarnation must succeed")
+            .into_inner();
+        let (mut r1_notice, mut r2_replay) = (None, None);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while r1_notice.is_none() || r2_replay.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(batch) = next_non_load(&mut resumed, left).await else {
+                break;
+            };
+            match batch.dp_rank {
+                Some(1) => r1_notice = Some(batch),
+                Some(2) => r2_replay = Some(batch),
+                other => panic!("unexpected non-load batch from silent rank {other:?}: {batch:?}"),
+            }
+        }
+        let r1_notice = r1_notice.expect(
+            "restarted rank 1 must emit a non-load seq-0 batch with its new incarnation on reconnect",
+        );
+        let r2_replay = r2_replay.expect("rank 2 replay must arrive on reconnect");
+        assert_eq!(r1_notice.sequence_number, 0);
+        assert!(r1_notice.events.is_empty());
+        assert!(!r1_notice.load.as_ref().is_some_and(|load| load.load_only));
+        assert_ne!(r1_notice.publisher_incarnation, 0);
+        assert_ne!(r1_notice.publisher_incarnation, r1_inc);
+        assert_eq!(r2_replay.sequence_number, 1);
+        assert_eq!(r2_replay.publisher_incarnation, r2_inc);
+        assert!(!r2_replay.events.is_empty());
+
+        run_on("r1-b", 1, 300).await;
+        let r1_next = next_non_load(&mut resumed, Duration::from_secs(5))
+            .await
+            .expect("rank 1 post-restart live batch");
+        assert_eq!(r1_next.dp_rank, Some(1));
+        assert_eq!(r1_next.sequence_number, 1);
+        assert_eq!(
+            r1_next.publisher_incarnation,
+            r1_notice.publisher_incarnation
+        );
+        assert!(!r1_next.events.is_empty());
+        drop(resumed);
+
+        let mut resumed_again = subscribe(r2_inc)
+            .await
+            .expect("second reconnect with rank 2 incarnation must succeed")
+            .into_inner();
+        let (mut r1_replayed, mut r2_replayed) = (None, None);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while r1_replayed.is_none() || r2_replayed.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(batch) = next_non_load(&mut resumed_again, left).await else {
+                break;
+            };
+            match batch.dp_rank {
+                Some(1) => r1_replayed = Some(batch),
+                Some(2) => r2_replayed = Some(batch),
+                other => panic!("unexpected non-load batch from silent rank {other:?}: {batch:?}"),
+            }
+        }
+        let r1_replayed = r1_replayed.expect("rank 1 non-empty replay");
+        assert_eq!(r1_replayed.sequence_number, 1);
+        assert_eq!(
+            r1_replayed.publisher_incarnation,
+            r1_notice.publisher_incarnation
+        );
+        assert!(r2_replayed.is_some());
+    }
+
+    #[tokio::test]
+    async fn three_rank_zero_replay_rejects_tagged_resume_after_restarted_sibling_clears() {
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 3,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    kv_replay_capacity: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_193,
+        );
+        let subscribe = |incarnation: u64| {
+            service.subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: true,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: incarnation,
+            }))
+        };
+        let run_on = |id: &str, rank: i32, base: u32| {
+            let mut req = generate_request(id, Some(rank), 2);
+            req.tokenized = Some(ts::TokenizedInput {
+                input_ids: (base..base + 64).collect(),
+                ..Default::default()
+            });
+            async {
+                let _frames: Vec<_> = service
+                    .generate(Request::new(req))
+                    .await
+                    .expect("accepted")
+                    .into_inner()
+                    .collect()
+                    .await;
+            }
+        };
+        async fn next_non_load(
+            stream: &mut KvEventStream,
+            wait: Duration,
+        ) -> Option<common::KvEventBatch> {
+            tokio::time::timeout(wait, async {
+                loop {
+                    let batch = stream.next().await?.ok()?;
+                    if !batch.load.as_ref().is_some_and(|load| load.load_only) {
+                        return Some(batch);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        let mut first = subscribe(0).await.expect("initial subscribe").into_inner();
+        run_on("z0-r1-a", 1, 100).await;
+        let r1_before = next_non_load(&mut first, Duration::from_secs(5))
+            .await
+            .expect("rank 1 initial batch");
+        assert_eq!(r1_before.dp_rank, Some(1));
+        let r1_inc = r1_before.publisher_incarnation;
+        assert_ne!(r1_inc, 0);
+
+        run_on("z0-r2-a", 2, 200).await;
+        let r2_before = next_non_load(&mut first, Duration::from_secs(5))
+            .await
+            .expect("rank 2 initial batch");
+        assert_eq!(r2_before.dp_rank, Some(2));
+        let r2_inc = r2_before.publisher_incarnation;
+        assert_ne!(r2_inc, 0);
+        drop(first);
+
+        service.ranks[1].engine.restart_publisher().await;
+
+        let mut before_clear = subscribe(r2_inc)
+            .await
+            .expect("restarted rank 1 still has pending notice before clear")
+            .into_inner();
+        let notice = next_non_load(&mut before_clear, Duration::from_secs(5))
+            .await
+            .expect("pending seq-0 notice from restarted rank 1");
+        assert_eq!((notice.dp_rank, notice.sequence_number), (Some(1), 0));
+        let r1_inc_new = notice.publisher_incarnation;
+        assert_ne!(r1_inc_new, 0);
+        assert_ne!(r1_inc_new, r1_inc);
+        drop(before_clear);
+
+        let mut r1_pub = service.ranks[1].engine.subscribe_published();
+        service.ranks[1].engine.reset();
+        let cleared = tokio::time::timeout(Duration::from_secs(5), r1_pub.next())
+            .await
+            .expect("rank 1 reset published in time")
+            .expect("published stream open");
+        assert!(
+            cleared
+                .batch
+                .events
+                .iter()
+                .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))),
+            "rank 1 reset must emit a Cleared batch"
+        );
+        drop(r1_pub);
+
+        let rejected = subscribe(r2_inc)
+            .await
+            .err()
+            .expect("tagged multi-rank resume must be rejected when restarted sibling lost notice and replay");
+        assert_eq!(rejected.code(), Code::OutOfRange);
+
+        let stale = subscribe(r1_inc)
+            .await
+            .err()
+            .expect("stale rank 1 incarnation must be rejected");
+        assert_eq!(stale.code(), Code::OutOfRange);
+
+        let own = subscribe(r1_inc_new).await.expect(
+            "restarted rank 1's own new incarnation remains valid when siblings did not restart",
+        );
+        drop(own);
+
+        let mut resynced = subscribe(0)
+            .await
+            .expect("untagged resync from zero must succeed")
+            .into_inner();
+        run_on("z0-r1-b", 1, 300).await;
+        let r1_after = next_non_load(&mut resynced, Duration::from_secs(5))
+            .await
+            .expect("rank 1 post-resync live batch");
+        assert_eq!(
+            (
+                r1_after.dp_rank,
+                r1_after.sequence_number,
+                r1_after.publisher_incarnation
+            ),
+            (Some(1), 2, r1_inc_new)
+        );
     }
 
     #[tokio::test(start_paused = true)]

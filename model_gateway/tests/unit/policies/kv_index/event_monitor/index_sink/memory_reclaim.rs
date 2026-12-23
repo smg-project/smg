@@ -277,6 +277,7 @@ fn gap_replay_evictions_reclaim_runs_and_reuse_arena_memory() {
             applied: gap_seq - 1,
             replay_pending: true,
             degraded: false,
+            publisher_incarnation: 0,
         });
         assert_eq!(sink.cursor(id, 0), pending_cursor);
 
@@ -392,6 +393,7 @@ fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
             applied: 14,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -468,6 +470,7 @@ fn snapshot_resync_reclaims_pre_resync_memory_across_repeated_restarts() {
                 applied: through,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
     }
