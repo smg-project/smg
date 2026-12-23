@@ -19,11 +19,12 @@ use smg_worker::{
     },
     metrics::writers::Metrics,
 };
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use super::{
     admission::{self, RankTarget, WorkerStreamState},
-    port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+    port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, ResyncWatch},
     KvBlockSize, KvEventMonitor,
 };
 use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
@@ -49,6 +50,7 @@ struct Row {
     /// a caller that sees `removed` waits here for the purge. Lock order: `purge`, then `state`.
     purge: Mutex<()>,
     refused_members: Mutex<Vec<String>>,
+    resync_tx: watch::Sender<u64>,
 }
 
 struct ClearRowOnDrop<'a> {
@@ -121,6 +123,10 @@ impl KvEventSink for OpenRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.sink.resync(id, rank, reason);
+    }
+
+    fn take_resync(&self, id: RowId) -> Option<ResyncWatch> {
+        self.sink.take_resync(id)
     }
 
     fn cursor(&self, id: RowId, rank: u16) -> Option<KvCursor> {
@@ -327,6 +333,7 @@ impl IndexSink {
             state: Mutex::new(state),
             purge: Mutex::new(()),
             refused_members: Mutex::new(Vec::new()),
+            resync_tx: watch::channel(0).0,
         });
         let mut replaced = Vec::new();
         if let (Some(engine_key), Some(pending_id)) = (row.engine_key.as_deref(), pending_id) {
@@ -401,12 +408,10 @@ impl IndexSink {
                 index: WorkerIndexState::default(),
             },
         );
-        let outcome = if seen {
-            MemberEnroll::Resync
-        } else {
-            MemberEnroll::Attached
-        };
-        (outcome, old)
+        if seen {
+            row.resync_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+        (MemberEnroll::Attached, old)
     }
 
     pub(super) fn enroll_member_with_worker(
@@ -439,7 +444,7 @@ impl IndexSink {
         };
         let (outcome, replaced) =
             Self::attach_target(&row, &mut row.state.lock(), worker_url, dp_rank, worker);
-        if matches!(outcome, MemberEnroll::Attached | MemberEnroll::Resync) {
+        if outcome == MemberEnroll::Attached {
             row.refused_members.lock().retain(|u| u != worker_url);
         }
         if let Some(old) = replaced {
@@ -448,15 +453,9 @@ impl IndexSink {
         outcome
     }
 
-    /// Returns `true` if batches for this rank already arrived on the open stream before it joined.
     #[cfg(test)]
-    pub(super) fn enroll_member(
-        &self,
-        engine_key: &str,
-        worker_url: &str,
-        rank: Option<usize>,
-    ) -> bool {
-        self.enroll_member_checked(engine_key, worker_url, rank) == MemberEnroll::Resync
+    pub(super) fn resync_requested(&self, id: RowId) -> u64 {
+        self.row(id).map_or(0, |row| *row.resync_tx.borrow())
     }
 
     /// Drains queued members refused for capacity when `engine_key`'s carrier opened; a failed
@@ -624,6 +623,38 @@ impl KvEventSink for IndexSink {
             &row.worker_url,
             reason,
         );
+    }
+
+    fn take_resync(&self, id: RowId) -> Option<ResyncWatch> {
+        let row = self.row(id)?;
+        let mut state = row.state.lock();
+        if state.removed {
+            return None;
+        }
+        let target_count = state.targets.as_ref()?.len();
+        let requested = *row.resync_tx.borrow();
+        let resynced = state.resync_applied != requested;
+        if resynced {
+            state.resync_applied = requested;
+            info!(
+                worker_url = %Endpoint::redacted_str(&row.worker_url),
+                model_id = %row.model_id,
+                targets = target_count,
+                revision = requested,
+                "Applying in-place KV event row resync"
+            );
+            KvEventMonitor::reset_worker_in_place(
+                &row.index,
+                row.worker_id,
+                &mut state,
+                &row.worker_url,
+            );
+        }
+        Some(ResyncWatch {
+            changes: row.resync_tx.subscribe(),
+            applied: state.resync_applied,
+            resynced,
+        })
     }
 
     fn cursor(&self, id: RowId, rank: u16) -> Option<KvCursor> {

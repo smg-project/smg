@@ -30,6 +30,7 @@ struct Harness {
     stored_blocks: usize,
     holes: usize,
     stale_parent_rejections: usize,
+    dropped_stale: BTreeSet<(u32, SequenceHash)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,6 +70,7 @@ impl Harness {
             stored_blocks: 0,
             holes: 0,
             stale_parent_rejections: 0,
+            dropped_stale: BTreeSet::new(),
         };
         for _ in 0..workers {
             harness.add_worker();
@@ -145,6 +147,9 @@ impl Harness {
             "store outcome differs: production {produced:?}, reference {referenced:?}"
         );
         if produced.is_ok() {
+            for block in &blocks[start..] {
+                self.dropped_stale.remove(&(worker, block.seq_hash));
+            }
             self.stored_blocks += blocks.len() - start;
             self.held.push(Held { worker, contents });
         }
@@ -168,6 +173,9 @@ impl Harness {
         let map = self.maps.get_mut(&worker).expect("worker map");
         self.production.apply_removed(worker, hashes, map);
         self.reference.apply_removed(worker, hashes);
+        for &hash in hashes {
+            self.dropped_stale.remove(&(worker, hash));
+        }
         self.events += 1;
     }
 
@@ -252,6 +260,7 @@ impl Harness {
         self.production.apply_cleared(worker, map);
         self.reference.apply_cleared(worker);
         self.held.retain(|h| h.worker != worker);
+        self.dropped_stale.retain(|&(w, _)| w != worker);
         self.events += 1;
     }
 
@@ -265,6 +274,7 @@ impl Harness {
         self.production.remove_worker(worker, map);
         self.reference.remove_worker(worker);
         self.held.retain(|h| h.worker != worker);
+        self.dropped_stale.retain(|&(w, _)| w != worker);
         self.add_worker();
         self.events += 1;
     }
@@ -280,16 +290,22 @@ impl Harness {
         let had_stale_parent = allow_stale_parent
             && parent
                 .is_some_and(|p| map.contains_key(p) && !self.production.is_held(worker, map, p));
+        let was_dropped = allow_stale_parent
+            && parent
+                .is_some_and(|p| !map.contains_key(p) && self.dropped_stale.contains(&(worker, p)));
         let produced = self.production.apply_stored(worker, blocks, parent, map);
-        if allow_stale_parent
-            && parent.is_some()
-            && matches!(
-                produced,
-                Err(ApplyError::ParentBlockNotFound | ApplyError::WorkerNotTracked)
-            )
-        {
+        if had_stale_parent || was_dropped {
+            assert!(
+                matches!(
+                    produced,
+                    Err(ApplyError::ParentBlockNotFound | ApplyError::WorkerNotTracked)
+                ),
+                "stale parent accepted after {} events: {produced:?}",
+                self.events
+            );
             if had_stale_parent {
                 self.stale_parent_rejections += 1;
+                self.dropped_stale.extend(parent.map(|p| (worker, p)));
             }
             self.events += 1;
             return false;
@@ -303,6 +319,9 @@ impl Harness {
         );
         self.events += 1;
         if produced.is_ok() {
+            for block in blocks {
+                self.dropped_stale.remove(&(worker, block.seq_hash));
+            }
             self.stored_blocks += blocks.len();
         }
         produced.is_ok()

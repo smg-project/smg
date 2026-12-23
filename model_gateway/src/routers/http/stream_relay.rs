@@ -17,7 +17,7 @@ use super::{
     usage::StreamUsageObserver,
 };
 use crate::routers::common::{
-    placement::RequestEnd,
+    placement::{scope_relay_outcome, RequestEnd},
     sse::SSE_CHANNEL_BUFFER,
     sse_rechunk::{FlushTimer, NoopObserver, SseRechunker},
     stream::GuardedStream,
@@ -131,7 +131,7 @@ where
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
     tokio::spawn(
-        async move {
+        scope_relay_outcome(async move {
             let mut stream = std::pin::pin!(stream);
             let mut relayed: u64 = 0;
             let mut sent_tail = SentTail::default();
@@ -276,7 +276,7 @@ where
             if owes_success && source.worker().circuit_breaker_state() == CircuitState::Closed {
                 source.worker().record_outcome(status.as_u16());
             }
-        }
+        })
         .instrument(span),
     );
 
