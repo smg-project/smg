@@ -188,7 +188,7 @@ def model_info_from_config(
         ),
         "engine_reasoning_parser": engine_reasoning_parser(vllm_config),
         "constrained_decoding_start": constrained_decoding_start(vllm_config),
-        "structural_tag_vocabulary": tag_vocabulary(vllm_config),
+        "structural_tag_vocabulary": tag_vocabulary(vllm_config, pins_xgrammar=True),
         # Whether a Mooncake connector runs in the engine at all, off the raw
         # `kv_transfer_config` (the top-level connector or any child a wrapper
         # lists): the servicer withholds a PD decode side's KV-transfer rejection

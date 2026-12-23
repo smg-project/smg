@@ -969,8 +969,10 @@ the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
 the distribution's metadata at start-up without importing it; `current` for a
-later one; absent for another backend. A router sends a strict tool's grammar
-under `auto` to a `current` worker alone. It spells an `older` worker's
+later one; absent for another backend. The deprecated Python servicer does not
+pin xgrammar under `auto`, so it reports `current` under `xgrammar` alone. A
+router sends a strict tool's grammar under `tool_choice: "auto"` to a `current`
+worker alone. It spells an `older` worker's
 structural tags without `optional`, `plus` and `star`, the same language,
 instead of a compile-time refusal per request; a `token` node stays as derived, so a table
 that writes single-token markers still meets the older compiler's refusal.

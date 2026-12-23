@@ -723,20 +723,24 @@ impl Format {
     }
 
     /// Whether a model held to `tag`, which owes no call, can write any answer it could write
-    /// without one: not where the close of a thought or an answer starts a call, nor where the
-    /// answer is a choice beside a list of calls, which one that opens like the list must be, nor
-    /// behind a message header, which an engine may ask for right after the prompt's own.
+    /// without one. It cannot where the tag starts a call at text the table reads as none there (a
+    /// thought's close, a marker that counts in a message's header alone), where an answer that
+    /// opens like the list of calls must be one, or behind other fixed text.
     pub fn leaves_the_answer_free(&self, tag: &Grammar) -> bool {
         match tag {
             Grammar::Sequence(elements) => {
                 elements.iter().all(|tag| self.leaves_the_answer_free(tag))
             }
-            Grammar::TriggeredTags { triggers, .. } => !(0..self.states())
-                .filter_map(|state| self.close_of(state))
-                .any(|(close, _)| triggers.iter().any(|trigger| trigger == close)),
-            Grammar::Or(_) => false,
+            Grammar::TriggeredTags { triggers, .. } => triggers.iter().all(|trigger| {
+                self.transitions().any(|(source, on, target)| {
+                    Some(source) == self.answer_state()
+                        && self.is_call_state(target)
+                        && self.terminal_text(on) == trigger
+                })
+            }),
             Grammar::ConstString(text) => text.trim().is_empty(),
-            _ => true,
+            Grammar::AnyText { .. } | Grammar::Optional(_) | Grammar::Tag(_) => true,
+            _ => false,
         }
     }
 
@@ -2450,7 +2454,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_whose_optional_calls_bind_an_answer_or_a_free_tools_arguments() {
+    fn the_tables_whose_strict_tools_take_no_grammar_under_auto() {
         let tools = weather_tools();
         let names = |which: &dyn Fn(&Format) -> bool| -> Vec<&str> {
             formats::Table::ALL
@@ -2459,42 +2463,48 @@ mod tests {
                 .map(|table| table.name())
                 .collect()
         };
-        for (start, reasoning_open, writes_a_header) in [
-            (GrammarStart::Unknown, false, false),
-            (GrammarStart::Unknown, true, false),
-            (GrammarStart::Either, true, false),
-            (GrammarStart::FirstToken, false, false),
-            (GrammarStart::FirstToken, true, true),
-            (GrammarStart::AfterReasoning, false, true),
+        for (start, reasoning_open) in [
+            (GrammarStart::Unknown, false),
+            (GrammarStart::Unknown, true),
+            (GrammarStart::Either, true),
+            (GrammarStart::FirstToken, false),
+            (GrammarStart::FirstToken, true),
+            (GrammarStart::AfterReasoning, false),
+            (GrammarStart::AfterReasoning, true),
         ] {
             let options = Options {
                 reasoning_open,
-                one_call: true,
+                one_call: false,
                 start,
                 ..Options::default()
             };
-            let mut bind_the_answer = names(&|format| {
+            let mut without_a_tag = names(&|format| {
                 format
                     .grammar_for(&tools, options)
-                    .is_some_and(|tag| !format.leaves_the_answer_free(&tag))
+                    .is_none_or(|tag| !format.leaves_the_answer_free(&tag))
             });
-            bind_the_answer.sort_unstable();
-            let mut expected = vec![
-                "deepseek_v3",
-                "deepseek_v3.1",
-                "json",
-                "kimi",
-                "kimi_k2",
-                "kimi_k3",
-                "llama4",
-                "sarashina",
-                "xlam",
-            ];
-            if writes_a_header {
-                expected.extend(["beam", "gpt_oss", "muse_spark"]);
-                expected.sort_unstable();
-            }
-            assert_eq!(bind_the_answer, expected, "{start:?} {reasoning_open}");
+            without_a_tag.sort_unstable();
+            assert_eq!(
+                without_a_tag,
+                [
+                    "beam",
+                    "deepseek_v3",
+                    "deepseek_v3.1",
+                    "gpt_oss",
+                    "inkling",
+                    "inkling2",
+                    "json",
+                    "kimi",
+                    "kimi_k2",
+                    "kimi_k3",
+                    "llama4",
+                    "muse_spark",
+                    "plain",
+                    "sarashina",
+                    "xlam",
+                ],
+                "{start:?} {reasoning_open}"
+            );
         }
         assert_eq!(
             names(&|format| !format.frees_arguments()),

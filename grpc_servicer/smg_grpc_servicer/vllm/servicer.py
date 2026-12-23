@@ -1163,9 +1163,12 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if "cache_partition_fields" in info.DESCRIPTOR.fields_by_name:
             info.cache_partition_fields = "cache_salt"
         # The vocabulary of structural-tag nodes the engine's grammar backend
-        # takes, as the Rust launcher reports it.
+        # takes. Unlike the Rust servicer, this one does not pin xgrammar, so it
+        # reports no current one under `auto`.
         if "structural_tag_vocabulary" in info.DESCRIPTOR.fields_by_name:
-            info.structural_tag_vocabulary = tag_vocabulary(self.engine.vllm_config)
+            info.structural_tag_vocabulary = tag_vocabulary(
+                self.engine.vllm_config, pins_xgrammar=False
+            )
         ec_config = getattr(self.engine.vllm_config, "ec_transfer_config", None)
         if "supports_ec_transfer" in info.DESCRIPTOR.fields_by_name:
             info.supports_ec_transfer = ec_config is not None

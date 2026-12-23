@@ -803,14 +803,12 @@ pub(crate) fn constraint_for(
 }
 
 /// The tag of the calls a request's model may make under `auto`, for a worker whose engine takes
-/// a grammar on every turn ([`ConstrainedDecoding::Always`]) or a strict tool the model may call:
-/// the table's grammar for the request's callable `tools` with no call required, at most one when
-/// parallel calls are off, and `reasoning_open` when the prompt leaves the model inside its
-/// thought. No call is owed, so nothing is refused: `Ok(None)` when no table reads the response ([`reading`]), the
-/// request takes no tag for its calls ([`Asks::auto_calls`]), the table has none for them, or
-/// the worker's grammar backend has no spelling of it ([`auto_tag`]). A thought and an answer
-/// alone are not constrained today. `thought_closed` as for [`constraint_for`]; `only_strict` as
-/// for [`auto_tag`].
+/// a grammar on every turn ([`ConstrainedDecoding::Always`]) or for a strict tool: the table's
+/// grammar for the callable `tools`, at most one call when parallel calls are off, with
+/// `reasoning_open` when the prompt leaves the model inside its thought. No call is owed, so none
+/// is refused: `Ok(None)` when no table reads the response ([`reading`]), the request takes no tag
+/// for its calls ([`Asks::auto_calls`]), or [`auto_tag`] has none. A thought and an answer alone
+/// are not constrained today. `thought_closed` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model"
@@ -843,12 +841,11 @@ pub(crate) fn auto_constraint(
     }))
 }
 
-/// The tag of the calls `format` lets a model make under `auto`: no call required, one at most
-/// when `one_call`, in the `vocabulary` the worker's grammar compiler takes; `None` when the
-/// table has no tag for them or the worker's grammar backend has no spelling of it
-/// ([`Unspelled`]): no call is owed, so none is refused. `None` too when `only_strict` and the tag
-/// would hold more than the strict tools' calls: the model's answer
-/// ([`Format::leaves_the_answer_free`]) or another tool's arguments ([`Format::frees_arguments`]).
+/// The tag of the calls `format` lets a model make under `auto`, one at most when `one_call`, in
+/// the `vocabulary` the worker's grammar compiler takes. `None` when the table has no tag for them,
+/// the worker's grammar backend no spelling of it ([`Unspelled`]), or, with `only_strict`, the tag
+/// would hold more than the strict tools' calls: the answer ([`Format::leaves_the_answer_free`]) or
+/// another tool's arguments ([`Format::frees_arguments`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the tools, where the prompt and the engine leave the model, the \

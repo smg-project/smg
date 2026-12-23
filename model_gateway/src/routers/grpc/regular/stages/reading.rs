@@ -337,7 +337,7 @@ pub(crate) fn decide(
         .parser_resolver
         .names_for(ctx.state.parser_names.as_ref(), model);
     let mut decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
-    decoding.strict_tools &= asks.may_call_a_strict_tool(declared);
+    decoding.strict_tools = decoding.strict_tools && asks.may_call_a_strict_tool(declared);
     let decided = symphony::worker_constraint(
         decoding,
         prepared,

@@ -224,17 +224,20 @@ def constrained_decoding_start(vllm_config: Any) -> str:
     return CONSTRAINED_DECODING_FIRST_TOKEN
 
 
-def tag_vocabulary(vllm_config: Any) -> str:
+def tag_vocabulary(vllm_config: Any, *, pins_xgrammar: bool) -> str:
     """The ``structural_tag_vocabulary`` label for vLLM's configured backend; ""
     without a tokenizer or for a diffusion model, where vLLM takes no
-    structured output whatever the backend."""
+    structured output whatever the backend. ``auto`` runs a tag on xgrammar
+    where the servicer pins it (``pins_xgrammar``); without the pin an engine
+    may keep the backend of its first request, so ``auto`` is unresolved."""
     model_config = getattr(vllm_config, "model_config", None)
     if getattr(model_config, "skip_tokenizer_init", False) or getattr(
         model_config, "is_diffusion", False
     ):
         return ""
     backend = EngineConfigView(vllm_config).structured_outputs.backend
-    return structural_tag_vocabulary(str(backend or "auto"))
+    backend = str(backend or "auto")
+    return structural_tag_vocabulary(backend if pins_xgrammar or backend != "auto" else "")
 
 
 def server_facts(vllm_config: Any) -> dict[str, Any]:

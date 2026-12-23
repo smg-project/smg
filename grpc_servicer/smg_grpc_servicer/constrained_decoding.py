@@ -80,7 +80,7 @@ STRUCTURAL_TAG_VOCABULARY_CURRENT = "current"
 # writes (its 0.1.33 added the optional, plus, star and token-level formats).
 XGRAMMAR_CURRENT_VOCABULARY_SINCE = (0, 1, 33)
 # The resolved grammar backends xgrammar's vocabulary applies to: xgrammar by
-# name, vLLM's `auto` (xgrammar for a structural tag), and a backend the
+# name, vLLM's `auto` (xgrammar where the servicer pins it), and a backend the
 # launcher could not resolve (the engines default to xgrammar where one runs).
 _XGRAMMAR_BACKENDS = ("xgrammar", "auto", "")
 
