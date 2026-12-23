@@ -411,6 +411,8 @@ pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charge
         admitted.charged(key, charged);
     }
 }
+/// Call after `charged` records a turn's word, so a sweep or hold drop of a ticket left in the
+/// file cannot untrue the estimate that word holds; with no pick, a put-back's claim is untrued.
 pub(super) fn finish_turn(own: Loaded<'_, '_>, d: &Decision, l: Option<&Made<'_, '_>>, n: Instant) {
     if let Some(t) = l.and_then(Made::ticket) {
         own.tickets
