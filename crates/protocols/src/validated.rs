@@ -9274,6 +9274,7 @@ mod pool_tests {
             b"\xff\xfe",
             b"{\"model\":\"m\",\"text\":\"a\xffb\"}",
             b"{\"model\":\"m\",\"text\":\"\xc3\xa9\xff\"}",
+            b"{\"model\":\"m\",\"text\":\"\xc3\xa9xy\xff\"}",
             b"{\"model\":\"m\",\"text\":\"a\x01b\"}",
             b"{\"model\":\"m\",\"text\":\"abcdefg\x01hij\"}",
             br#"{"model":"m","text":"hi","sampling_params":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[1,2,3]]}"#,
