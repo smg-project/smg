@@ -175,7 +175,10 @@ fn held_value(
     let (options, loose) = root.options_loosely(property);
     if let (Some(kind), Some(_)) = (declared, loose) {
         let string = kind == "string";
-        return Some(typed(string, if string { text() } else { whole() }));
+        let value = typed(string, if string { text() } else { whole() });
+        let nullable = property.get("nullable") == Some(&Value::Bool(true));
+        let null = nullable.then(|| typed(false, json(Kind::Null.any_schema())));
+        return one_of([Some(value), null].into_iter().flatten().collect());
     }
     let mut strings = Vec::new();
     let mut values = Vec::new();
@@ -345,6 +348,16 @@ mod tests {
             value!({"type": "object", "oneOf": [{"required": ["a"]}, {"required": ["b"]}]});
         let mixed = value!({"enum": ["c", 1]});
         let boolean = value!({"type": "boolean", "enum": [true]});
+        let integer =
+            value!({"type": "integer", "anyOf": [{"type": "integer"}, {"type": "string"}]});
+        let date = value!({"type": "string", "nullable": true,
+            "anyOf": [{"format": "date"}, {"format": "date-time"}]});
+        let text = value!({"type": "any_text", "excludes": [
+            "</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"",
+            "</｜DSML｜ calls>",
+        ]});
         for (property, expected) in [
             (
                 value!({"type": "string", "const": "c"}),
@@ -360,6 +373,11 @@ mod tests {
             (units, json(with_unit)),
             (mixed.clone(), or(&[typed(true, word("c")), json(mixed)])),
             (boolean.clone(), json(boolean)),
+            (integer.clone(), json(integer)),
+            (
+                date,
+                or(&[typed(true, text), json(value!({"type": "null"}))]),
+            ),
             (either.clone(), json(either)),
             (
                 value!({"$ref": "#/properties/id"}),
