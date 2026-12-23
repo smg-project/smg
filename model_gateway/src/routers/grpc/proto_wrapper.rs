@@ -752,7 +752,7 @@ struct FrameCounts {
 
 #[derive(Clone, Copy, Default)]
 struct ChoiceTokens {
-    chunk_tokens: Option<u32>,
+    chunk_tokens: u32,
     chunk_reported: u32,
     completed: Option<u32>,
     cached: u32,
@@ -761,10 +761,10 @@ struct ChoiceTokens {
 impl ChoiceTokens {
     #[inline(always)]
     fn output(self, is_delta: bool) -> u32 {
-        match (is_delta, self.chunk_tokens, self.completed) {
-            (true, Some(n), _) | (true, None, Some(n)) | (false, _, Some(n)) => n,
-            (false, chunk, None) => chunk.unwrap_or(0).max(self.chunk_reported),
-            (true, None, None) => 0,
+        match (is_delta, self.completed) {
+            (true, c) => self.chunk_tokens.max(c.unwrap_or(0)),
+            (false, Some(n)) => n,
+            (false, None) => self.chunk_tokens.max(self.chunk_reported),
         }
     }
 }
@@ -777,7 +777,7 @@ struct CountedEnd {
     choice0: ChoiceTokens,
     extra_choices: Vec<ChoiceTokens>,
     overflow_completed: u32,
-    overflow_cached: u32,
+    completed_cached: u32,
     is_delta: bool,
     side: Side,
     ttft_stated: bool,
@@ -811,28 +811,31 @@ impl CountedEnd {
     fn record_frame(&mut self, f: FrameCounts, err: bool) {
         self.is_delta = f.is_delta;
         self.tokens_in = self.tokens_in.max(f.prompt);
+        let update_cached = !err || f.prompt != 0 || f.cached != 0;
+        if f.chunk_reported.is_none() && update_cached {
+            self.completed_cached = self.completed_cached.max(f.cached);
+        }
         let Some(c) = self.choice_mut(f.index) else {
             if f.chunk_reported.is_none() {
                 self.overflow_completed = self.overflow_completed.saturating_add(f.tokens);
-                self.overflow_cached = self.overflow_cached.max(f.cached);
             }
             return;
         };
-        if !err || f.prompt != 0 || f.cached != 0 {
-            c.cached = f.cached;
-        }
         if let Some(reported) = f.chunk_reported {
-            c.chunk_tokens = Some(c.chunk_tokens.unwrap_or(0).saturating_add(f.tokens));
+            c.cached = f.cached;
+            c.chunk_tokens = c.chunk_tokens.saturating_add(f.tokens);
             c.chunk_reported = c.chunk_reported.max(reported);
-        } else if !err || f.tokens != 0 {
-            let n = if err {
-                f.tokens
-                    .max(c.chunk_tokens.unwrap_or(0))
-                    .max(c.chunk_reported)
-            } else {
-                c.completed.unwrap_or(0).saturating_add(f.tokens)
-            };
-            c.completed = Some(n);
+        } else {
+            if update_cached {
+                c.cached = 0;
+            }
+            if !err || f.tokens != 0 {
+                c.completed = Some(if err {
+                    f.tokens.max(c.chunk_tokens).max(c.chunk_reported)
+                } else {
+                    c.completed.unwrap_or(0).saturating_add(f.tokens)
+                });
+            }
         }
     }
 
@@ -850,7 +853,7 @@ impl CountedEnd {
         if self.side == Side::Decode {
             return self.tokens_cached;
         }
-        let first = self.choice0.cached.max(self.overflow_cached);
+        let first = self.choice0.cached.max(self.completed_cached);
         self.extra_choices
             .iter()
             .fold(first, |m, c| m.max(c.cached))
@@ -870,8 +873,7 @@ impl ReportedStream {
                 if let Some(f) = response.frame_counts() {
                     self.record_frame_of(f, true);
                 }
-                let status = tonic::Status::internal(ENGINE_ERROR_MESSAGE);
-                self.ended(Some(Some(&status)));
+                self.ended(Some(Some(&tonic::Status::internal(ENGINE_ERROR_MESSAGE))));
             }
             Some(Ok(response)) => {
                 if let Some(from) = self.end.ttft_from {
@@ -895,13 +897,11 @@ impl ReportedStream {
 
     #[inline(always)]
     fn record_frame_of(&mut self, f: FrameCounts, err: bool) {
-        if self.end.side == Side::Prefill {
-            if !err || f.prompt != 0 || f.cached != 0 {
-                self.note_prefill_cached(f.index, f.cached, f.chunk_reported.is_none());
-            }
-            return;
+        if self.end.side != Side::Prefill {
+            self.end.record_frame(f, err);
+        } else if !err || f.prompt != 0 || f.cached != 0 {
+            self.note_prefill_cached(f.index, f.cached, f.chunk_reported.is_none());
         }
-        self.end.record_frame(f, err);
     }
 
     #[inline(never)]
@@ -965,10 +965,11 @@ impl ReportedStream {
     /// drop the stream unread.
     #[inline(never)]
     fn note_prefill_cached(&mut self, index: u32, cached: u32, is_complete: bool) {
+        if is_complete {
+            self.end.completed_cached = self.end.completed_cached.max(cached);
+        }
         if let Some(c) = self.end.choice_mut(index) {
-            c.cached = cached;
-        } else if is_complete {
-            self.end.overflow_cached = self.end.overflow_cached.max(cached);
+            c.cached = if is_complete { 0 } else { cached };
         }
         let cached = self.end.tokens_cached();
         if cached != self.end.tokens_cached {
@@ -1500,7 +1501,7 @@ impl ProtoStream {
         &mut self,
     ) -> Option<&Result<ProtoGenerateResponse, tonic::Status>> {
         if !self.holds_item_ahead() {
-            let first = self.next_untracked().await;
+            let first = self.next_inner(false).await;
             let read_at = Instant::now();
             let inner = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
             *self = Self::Ahead(Box::new(AheadStream {
@@ -1513,6 +1514,14 @@ impl ProtoStream {
             return None;
         };
         ahead.first.as_ref()
+    }
+
+    pub(crate) async fn first_failure_ahead(&mut self) -> Option<tonic::Status> {
+        match self.first_item_ahead().await {
+            Some(Err(status)) => Some(status.clone()),
+            Some(Ok(r)) if r.engine_error() => Some(tonic::Status::internal(ENGINE_ERROR_MESSAGE)),
+            _ => None,
+        }
     }
 
     pub(crate) fn holds_item_ahead(&self) -> bool {
@@ -1706,17 +1715,16 @@ impl ProtoStream {
     fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
         if let Some(reported) = self.reported() {
             let (tokens_in, tokens_out, tokens_cached) = counted();
-            reported.end.tokens_in = tokens_in;
-            reported.end.is_delta = false;
-            reported.end.choice0 = ChoiceTokens {
-                completed: Some(tokens_out),
-                ..Default::default()
+            reported.end = CountedEnd {
+                handle: std::mem::take(&mut reported.end.handle),
+                tokens_in,
+                tokens_cached: reported.end.tokens_cached,
+                side: reported.end.side,
+                ..CountedEnd::default()
             };
-            reported.end.extra_choices.clear();
-            reported.end.overflow_completed = 0;
-            reported.end.overflow_cached = 0;
+            reported.end.choice0.completed = Some(tokens_out);
             if reported.end.side == Side::Single {
-                reported.end.choice0.cached = tokens_cached;
+                reported.end.completed_cached = tokens_cached;
             }
             reported.met(None, None, false);
         }
@@ -1868,10 +1876,7 @@ impl ProtoStream {
         self.next_inner(true).await
     }
 
-    async fn next_inner(
-        &mut self,
-        reject: bool,
-    ) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
+    async fn next_inner(&mut self, reject: bool) -> FanoutItem {
         let item = match self {
             Self::Sglang(stream) => stream
                 .next()
@@ -1930,11 +1935,8 @@ impl ProtoStream {
                     let (item, read_ahead) = Box::pin(reported.inner.next_untracked_timed()).await;
                     (item, read_ahead, reported.inner.holds_ahead())
                 } else {
-                    (
-                        Box::pin(reported.inner.next_inner(false)).await,
-                        None,
-                        false,
-                    )
+                    let item = Box::pin(reported.inner.next_inner(false)).await;
+                    (item, None, false)
                 };
                 reported.met(item.as_ref(), read_ahead, more_ahead);
                 return item.map(reject_engine_error);

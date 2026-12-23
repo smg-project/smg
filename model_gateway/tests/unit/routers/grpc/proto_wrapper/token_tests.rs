@@ -1541,3 +1541,164 @@ async fn complete_frames_past_the_choice_cap_still_accumulate_counts() {
     drop(guard);
     assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 9 cached 4"]);
 }
+
+#[tokio::test]
+async fn repeated_index_zero_finalized_completes_keep_max_cached_tokens_alongside_chunk_retraction()
+{
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_complete(0, 10, 2, 4)),
+        Ok(sglang_complete(0, 10, 3, 1)),
+    ]);
+    stream.report_through(end);
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 10 out 5 cached 4"]);
+
+    let gateway = limited_in("uncached_tokens_per_minute", 10);
+    let first = asked(&gateway, 10).expect("room for 10");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_complete(0, 10, 2, 4)),
+        Ok(sglang_complete(0, 10, 3, 1)),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert!(asked(&gateway, 4).is_ok(), "6 of 10 uncached spent");
+    assert_eq!(refused_for(&gateway, 1).await, "uncached_tokens");
+
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 1, 1, 6)),
+        Ok(sglang_chunk(0, 10, 1, 2, 3)),
+        Ok(sglang_complete(0, 10, 2, 4)),
+        Ok(sglang_complete(0, 10, 3, 1)),
+    ]);
+    stream.report_through(end);
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 10 out 5 cached 4"]);
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let mut prefill = ahead_sequence(vec![
+        Ok(sglang_complete(0, 10, 0, 4)),
+        Ok(sglang_complete(0, 10, 0, 1)),
+    ]);
+    let mut decode = ahead_sequence(vec![Ok(sglang_complete(0, 10, 2, 7))]);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    while prefill.next().await.is_some() {}
+    while decode.next().await.is_some() {}
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode Ok 200 in 10 out 2 cached 4"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_delta_chunk_before_an_error_complete_charges_the_completes_tokens() {
+    let vllm_error = |index: u32, prompt: u32, completion: u32| {
+        frame(&vllm::GenerateComplete {
+            finish_reason: "error".to_owned(),
+            ..completed(index, prompt, completion)
+        })
+    };
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) =
+        scripted_stream(vec![chunk_of_ids(0, Vec::new()), vllm_error(0, 7, 3)], "0").await;
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 7 out 3"]);
+
+    let gateway = limited_in("output_tokens_per_minute", 2);
+    let first = asked(&gateway, 7).expect("room");
+    let guard = first.guard(None);
+    let (mut stream, _server) =
+        scripted_stream(vec![chunk_of_ids(0, Vec::new()), vllm_error(0, 7, 3)], "0").await;
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(refused_for(&gateway, 1).await, "output_tokens");
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) =
+        scripted_stream(vec![chunk(0, "ab"), vllm_error(0, 10, 5)], "0").await;
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    for complete_tokens in [1, 3] {
+        let (heard, guard, end) = heard_request();
+        read_through(
+            end,
+            vec![
+                chunk(0, "ab"),
+                chunk(0, "c"),
+                frame(&completed(0, 7, complete_tokens)),
+            ],
+            "0",
+        )
+        .await;
+        drop(guard);
+        assert_eq!(
+            ends(&heard),
+            ["completed Ok 200 in 7 out 3"],
+            "complete_tokens={complete_tokens}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_engine_error_complete_read_ahead_still_charges_gathered_tokens() {
+    let vllm_error = frame(&vllm::GenerateComplete {
+        finish_reason: "error".to_owned(),
+        ..completed(0, 10, 5)
+    });
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) = scripted_stream(vec![vllm_error.clone()], "0").await;
+    assert!(
+        !matches!(stream.first_item_ahead().await, Some(Ok(r)) if r.is_output()),
+        "an engine error is not output handoff"
+    );
+    stream.report_through(end);
+    let Some(Err(err)) = stream.next().await else {
+        panic!("an error item");
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(err.message(), super::ENGINE_ERROR_MESSAGE);
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let (mut prefill, _prefill) = scripted_stream(vec![frame(&hit(0, 10, 1, 4))], "0").await;
+    let (mut decode, _decode) = scripted_stream(vec![vllm_error.clone()], "0").await;
+    assert!(!matches!(decode.first_item_ahead().await, Some(Ok(r)) if r.is_output()));
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+    let mut decode = decode.tracked_decode_side(worker, None);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    assert!(matches!(prefill.next().await, Some(Ok(_))));
+    assert!(matches!(decode.next().await, Some(Err(_))));
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode ServerError 500 in 10 out 5 cached 4"
+    );
+
+    let (mut untracked, _server) = scripted_stream(vec![vllm_error], "0").await;
+    assert!(untracked.first_item_ahead().await.is_some());
+    let Some(Err(err)) = untracked.next().await else {
+        panic!("untracked ahead still rejects engine error");
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(err.message(), super::ENGINE_ERROR_MESSAGE);
+}

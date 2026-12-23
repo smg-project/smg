@@ -2263,8 +2263,8 @@ async fn dispatch_pd_sides(
 
 async fn prefill_failed_ahead(prefill: Option<&mut ProtoStream>) -> tonic::Status {
     if let Some(prefill) = prefill {
-        if let Some(Err(status)) = prefill.first_item_ahead().await {
-            return status.clone();
+        if let Some(status) = prefill.first_failure_ahead().await {
+            return status;
         }
     }
     std::future::pending().await

@@ -437,7 +437,8 @@ Its answers may hold 400,000 tokens.
   A pair whose decode never went is given up at its prefill's last word.
 
 - **Such an end undoes an estimate.**
-  No count confirmed the part that the decision charged as cached, so each limit moves it to its uncached budget, whether or not the unclean end carried counts or a prompt count.
+  A retry settles against a wholly uncached body, so an unclean end confirms no cached part, even one its counts state.
+  Each limit moves the part that the decision charged as cached to its uncached budget, whether or not the end carried counts or a prompt count.
   The charge then stands as with no estimate.
   A request that is given nothing back keeps the cached charge as well.
 
