@@ -277,18 +277,20 @@ async fn a_stale_controller_digest_is_refused_by_dry_run() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_file_controller_refuses_enforce_and_rollback_with_unimplemented() -> Result<()> {
+async fn a_file_controller_serves_dry_run_while_writes_and_rollback_exit_two() -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     let path = file.path().to_str().context("spec path")?;
     fs::write(path, FIRST)?;
     leader(file.path(), async |control| {
-        spec(control, &["apply", path, "--dry-run"], 0).await?;
-        for args in [&["apply", path, "--unguarded"][..], &["rollback", "1"]] {
-            let (_, refused) = spec(control, args, 1).await?;
-            assert!(
-                refused.contains("not implemented") && refused.contains("--spec-file"),
-                "{refused}"
-            );
+        let (_, preview) = spec(control, &["apply", path, "--dry-run"], 0).await?;
+        assert!(preview.contains("dry-run generation="), "{preview}");
+        for args in [
+            &["rollback", "1"][..],
+            &["apply", path],
+            &["apply", path, "--unguarded"],
+            &["apply", "--dry-run", "--unguarded", path],
+        ] {
+            spec(control, args, 2).await?;
         }
         assert_eq!(spec(control, &["get"], 0).await?.0, FIRST);
         Ok(())
@@ -401,7 +403,7 @@ async fn spec_rejects_invalid_principals_before_reading_files() -> Result<()> {
     let https = "https://127.0.0.1:1";
     for (name, url, args) in [
         ("op\nerator", http, &["get"][..]),
-        ("", http, &["rollback", "1"]),
+        ("", http, &["apply", "policy.yaml", "--dry-run"]),
         ("op\terator", http, &["apply", "policy.yaml", "--dry-run"]),
         ("ops team", http, &["get"]),
         ("op\rerator", http, &["get"]),
@@ -434,7 +436,7 @@ async fn spec_after_gateway_options_shows_the_required_order() -> Result<()> {
 }
 
 #[tokio::test]
-async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() -> Result<()> {
+async fn spec_rejects_writes_rollback_and_gateway_arguments_before_dialing() -> Result<()> {
     let url = "http://127.0.0.1:1";
     let (help, _) = command(url, "operator", &["--help"], 0).await?;
     for word in [
@@ -444,29 +446,37 @@ async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() ->
         "--ca-cert",
         "get",
         "apply",
-        "rollback",
     ] {
         assert!(help.contains(word), "{help}");
     }
+    assert!(!help.contains("rollback"), "{help}");
+    assert!(!help.contains("roll back"), "{help}");
     let (help, _) = command(url, "operator", &["apply", "--help"], 0).await?;
-    for flag in ["--dry-run", "--expected-digest", "--unguarded"] {
+    for flag in ["--dry-run", "--expected-digest"] {
         assert!(help.contains(flag), "{help}");
     }
-    for args in [
-        &["apply", "policy.yaml"][..],
-        &["apply", "policy.yaml", "--expected-digest", ""],
-        &[
-            "apply",
-            "policy.yaml",
-            "--unguarded",
+    assert!(!help.contains("--unguarded"), "{help}");
+    for (args, expected) in [
+        (&["rollback", "1"][..], "rollback"),
+        (&["rollback", "0"], "rollback"),
+        (&["apply", "policy.yaml"], "--dry-run"),
+        (
+            &["apply", "policy.yaml", "--expected-digest", "sha256:abc"],
+            "--dry-run",
+        ),
+        (&["apply", "policy.yaml", "--unguarded"], "--unguarded"),
+        (
+            &["apply", "--dry-run", "--unguarded", "policy.yaml"],
+            "unexpected argument '--unguarded'",
+        ),
+        (
+            &["apply", "policy.yaml", "--dry-run", "--expected-digest", ""],
             "--expected-digest",
-            "old",
-        ],
-        &["apply", "policy.yaml", "--dry-run", "--unguarded"],
-        &["rollback", "0"],
-        &["--prefill", "http://example.com", "get"],
+        ),
+        (&["--prefill", "http://example.com", "get"], "--prefill"),
     ] {
-        command(url, "operator", args, 2).await?;
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert!(error.contains(expected), "{args:?}: {error}");
     }
     for (controller, args) in [
         (url, &["--ca-cert", "root.pem", "get"][..]),
