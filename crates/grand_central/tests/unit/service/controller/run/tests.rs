@@ -12,12 +12,11 @@ use tokio::{runtime::Handle, sync::oneshot};
 
 use super::{bind, color_for, set, truthy, Cli, OverloadThresholds};
 use crate::{
-    document::{spec::SpecError, PolicySpec},
+    document::{operator::test_support::LEAST_LOAD, spec::SpecError, PolicySpec},
     engine::{Candidate, Constraints, Filter, RequestFacts},
     service::{
         controller::{
-            spec_store::SpecStore, Config, ConfigError, Controller, ElectionConfig, Error,
-            LeasePlace, Scope, SpecRejected, StoreRefused,
+            Config, ConfigError, Controller, ElectionConfig, Error, LeasePlace, Scope, SpecRejected,
         },
         elector::ElectionSettings,
     },
@@ -1261,89 +1260,124 @@ fn the_spec_file_is_a_required_flag() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_spec_store_call_that_binds_later_leaves_its_series() {
+#[tokio::test]
+async fn a_second_spec_file_is_refused() {
     let dir = tempfile::tempdir().expect("a directory");
-    let document =
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
-    std::fs::write(dir.path().join("00000000000000000001.yaml"), document).expect("the file");
-    let holder = SpecStore::open(dir.path().to_owned()).expect("the holder");
+    let first = plain_file(dir.path());
+    let second = dir.path().join("other.yaml");
+    std::fs::write(&second, LEAST_LOAD).expect("the second file");
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let mut controller = Controller::bind_with(config, StageRegistry::builtin())
         .await
         .expect("the controller binds");
-    let call = controller.spec_store(dir.path().to_owned());
-    let dropped = tokio::time::timeout(Duration::from_millis(200), call).await;
-    assert!(dropped.is_err(), "the call waits on the held directory");
-    drop(holder);
-    let bound = async {
-        while !controller.metrics.spec_bound() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), bound)
+    assert!(!controller.metrics.spec_bound());
+    controller
+        .spec_file(first)
         .await
-        .expect("the task binds the store with its series");
-    assert!(controller.shared.generations.bound());
-    match controller.spec_store(dir.path().to_owned()).await {
-        Err(Error::SpecStore {
-            source: StoreRefused::SecondSource,
-            ..
-        }) => {}
-        other => panic!("a second source: {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn a_spec_store_starts_on_its_newest_generation() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let document =
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
-    let store = dir.path().join("store");
-    std::fs::create_dir(&store).expect("the directory");
-    for name in ["00000000000000000003.yaml", "00000000000000000004.yaml"] {
-        std::fs::write(store.join(name), document).expect("the file");
-    }
-    let start = |path: PathBuf| async move {
-        let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        let mut controller = Controller::bind_with(config, StageRegistry::builtin()).await?;
-        controller.spec_store(path).await?;
-        Ok::<_, Error>(controller)
-    };
-
-    let mut controller = start(store.clone()).await.expect("the store starts");
-    assert_eq!(controller.store().snapshot().spec().generation(), 4);
-    let file = store.join("00000000000000000004.yaml");
-    match controller.spec_file(file.clone()).await {
+        .expect("the first spec file");
+    assert!(controller.metrics.spec_bound());
+    assert_eq!(controller.store().snapshot().spec().generation(), 1);
+    match controller.spec_file(second).await {
         Err(Error::SpecFile {
             source: SpecRejected::SecondSource,
             ..
         }) => {}
         other => panic!("a second source: {other:?}"),
     }
-    match controller.spec_store(store.clone()).await {
-        Err(Error::SpecStore {
-            source: StoreRefused::SecondSource,
-            ..
-        }) => {}
-        other => panic!("a second source: {other:?}"),
-    }
-    drop(controller);
+    assert_eq!(controller.store().snapshot().spec().generation(), 1);
+    assert_eq!(
+        controller
+            .shared
+            .generations
+            .document(0)
+            .expect("held")
+            .document,
+        PLAIN_YAML.as_bytes()
+    );
+}
 
-    match start(file).await {
-        Err(
-            refused @ Error::SpecStore {
-                source: StoreRefused::NotADirectory,
+#[tokio::test]
+async fn a_cancelled_spec_file_cannot_overwrite_a_later_bind() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    struct Done(mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let first = plain_file(dir.path());
+    let second = dir.path().join("other.yaml");
+    std::fs::write(&second, LEAST_LOAD).expect("the second file");
+    let expected_digest = serde_yaml::from_str::<PolicySpec>(LEAST_LOAD)
+        .expect("valid second spec")
+        .digest()
+        .expect("second digest");
+    let lease = dir.path().join("lease");
+    let shared = ["--lease-file", lease.to_str().expect("a path in UTF-8")];
+
+    for (shared_lease, extra) in [(false, &[][..]), (true, &shared[..])] {
+        let mut args = EPHEMERAL.to_vec();
+        args.extend_from_slice(extra);
+        let config = parse(&args).config().expect("the flags are in order");
+        let mut controller = Controller::bind_with(config, StageRegistry::builtin())
+            .await
+            .expect("the controller binds");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let mut cancelled = Box::pin(controller.spec_file_with(&first, move || {
+                entered_tx.send(()).expect("entered");
+                release_rx.recv().expect("released");
+                Done(done_tx)
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                cancelled.as_mut().poll(&mut cx).is_pending(),
+                "the blocked read is still in flight"
+            );
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the blocking task started");
+        }
+        controller
+            .spec_file(&second)
+            .await
+            .expect("the later bind succeeds");
+        release_tx.send(()).expect("release cancelled task");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("detached blocking task exited");
+        assert_eq!(
+            controller.shared.generations.applied_or_file_digest(),
+            Some(expected_digest),
+            "detached task overwrote the later bind (shared_lease={shared_lease})"
+        );
+        if !shared_lease {
+            assert_eq!(controller.store().snapshot().spec().generation(), 1);
+            assert_eq!(
+                controller
+                    .shared
+                    .generations
+                    .document(0)
+                    .expect("held")
+                    .document,
+                LEAST_LOAD.as_bytes()
+            );
+        }
+        match controller.spec_file(&first).await {
+            Err(Error::SpecFile {
+                source: SpecRejected::SecondSource,
                 ..
-            },
-        ) => assert!(
-            refused
-                .to_string()
-                .ends_with(": the path leads to no directory"),
-            "{refused}"
-        ),
-        Err(other) => panic!("a file was refused as {other}"),
-        Ok(_) => panic!("a file is no directory"),
+            }) => {}
+            other => panic!("a second source: {other:?}"),
+        }
     }
 }
 
@@ -1355,35 +1389,13 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
     let first =
         "  - match:\n      model: chat/*\n    profile: p\n    overload:\n      enabled: false\n";
     let differs = format!("{head}{first}  - profile: p\n");
-    let store = dir.path().join("store");
-    std::fs::create_dir(&store).expect("the directory");
-    std::fs::write(store.join("00000000000000000004.yaml"), &differs).expect("the file");
     let file = dir.path().join("spec.yaml");
     std::fs::write(&file, &differs).expect("the file");
-    let start_store = |path: PathBuf| async move {
-        let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        let mut controller = Controller::bind_with(config, StageRegistry::builtin()).await?;
-        controller.spec_store(path).await?;
-        Ok::<_, Error>(controller)
-    };
     let start_file = |path: PathBuf| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         bind(config, StageRegistry::builtin(), None, &[], path)
     };
 
-    match start_store(store.clone()).await {
-        Err(
-            refused @ Error::SpecStore {
-                source: StoreRefused::Rejected { generation: 4, .. },
-                ..
-            },
-        ) => assert_eq!(
-            refused.to_string(),
-            format!("the spec store {}: generation 4: {WORDS}", store.display())
-        ),
-        Err(other) => panic!("the store was refused as {other}"),
-        Ok(_) => panic!("the store's newest generation does not run"),
-    }
     match start_file(file.clone()).await {
         Err(
             refused @ Error::SpecFile {
@@ -1474,37 +1486,6 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
 }
 
 #[tokio::test]
-async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let store = dir.path().join("store");
-    std::fs::create_dir(&store).expect("the directory");
-    let lease = dir.path().join("lease");
-    let flags = ["--lease-file", lease.to_str().expect("a path in UTF-8")];
-    let mut args = EPHEMERAL.to_vec();
-    args.extend_from_slice(&flags);
-    let config = parse(&args).config().expect("the flags are in order");
-    assert!(matches!(config.election.lease, LeasePlace::File(_)));
-
-    let mut controller = Controller::bind_with(config, StageRegistry::builtin())
-        .await
-        .expect("binds");
-    match controller.spec_store(store.clone()).await {
-        Err(refused @ Error::SpecStore {
-            source: StoreRefused::BesideASharedLease,
-            ..
-        }) => assert_eq!(
-            refused.to_string(),
-            format!(
-                "the spec store {}: another replica can take this controller's lease, and a standby follows a file's generations alone in this build: keep the lease in the process, or hand the spec as a file",
-                store.display()
-            )
-        ),
-        Err(other) => panic!("refused as {other}"),
-        Ok(()) => panic!("a shared lease takes no spec store"),
-    }
-}
-
-#[tokio::test]
 async fn a_spec_file_is_applied_at_the_start_under_a_lease_in_the_process_alone() {
     let dir = tempfile::tempdir().expect("a directory");
     let document =
@@ -1573,45 +1554,4 @@ fn a_start_with_spec_store_is_refused() {
         told.contains("--spec-file") && !told.contains("--spec-store"),
         "{told}"
     );
-}
-
-#[tokio::test]
-async fn an_empty_spec_store_is_refused_at_bind_with_guidance() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-    let mut controller = Controller::bind_with(config, StageRegistry::builtin())
-        .await
-        .expect("the controller binds");
-    for setup in [false, true] {
-        if setup {
-            std::fs::write(dir.path().join("notes.txt"), "not a generation").expect("notes");
-        }
-        match controller.spec_store(dir.path().to_owned()).await {
-            Err(
-                refused @ Error::SpecStore {
-                    source: StoreRefused::Empty,
-                    ..
-                },
-            ) => {
-                let told = refused.to_string();
-                assert!(
-                    told.contains("preload") && told.contains("spec_file"),
-                    "{told}"
-                );
-            }
-            other => panic!("an empty store must be refused with Empty: {other:?}"),
-        }
-        assert!(!controller.shared.generations.bound());
-        assert!(!controller.metrics.spec_bound());
-    }
-    let file = dir.path().join("policy.yaml");
-    std::fs::write(
-        &file,
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    pick: random\n",
-    )
-    .expect("the spec file");
-    controller
-        .spec_file(file)
-        .await
-        .expect("controller remains usable with spec_file after empty store refusal");
 }

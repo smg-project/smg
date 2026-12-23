@@ -764,33 +764,6 @@ bindings:
         seq_picked, 2,
         "cache-aware sequence warmup-slice skips externally busy thin worker"
     );
-
-    let kv = KvPressureParams {
-        ceiling: Some(0.82),
-        ..KvPressureParams::default()
-    };
-    let params = WarmupSliceParams {
-        share: Some(1.0),
-        divert_every: Some(0),
-        blocks: Some(8),
-        ..WarmupSliceParams::default()
-    };
-    let stage = WarmupSlice::new(&params, Gates::of(None, Some(&kv), Some(16)));
-    let mut kv_pool = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
-    kv_pool[2].0.load = Some(LoadRow {
-        active_kv_permille: 900,
-        kv_usage_permille: 900,
-        ..LoadRow::default()
-    });
-    let kv_rows = rows(&kv_pool);
-    let kv_col = column(&kv_pool);
-    let kv_req = RequestFacts {
-        affinity: &kv_col,
-        ..facts(16)
-    };
-    let mut out = [0.0; 3];
-    stage.score_with(&kv_req, &kv_rows, &[0, 1, 2], &mut out, |_| None);
-    assert_eq!(out, [0.0, 0.0, 1.0], "score_with honors its load reader");
 }
 
 #[test]
@@ -808,11 +781,11 @@ fn warmup_slice_skips_load_reads_when_kv_and_backend_queue_are_off() {
         affinity: &miss_col,
         ..facts(16)
     };
+    LOAD_READS.set(0);
     let mut out = [0.0; 3];
-    stage.score_with(&miss_req, &miss_rows, &[0, 1, 2], &mut out, |_| {
-        panic!("warmup-slice should not read loads when KV gate and backend_queue are off")
-    });
+    stage.score(&miss_req, &miss_rows, &[0, 1, 2], &mut out);
     assert_eq!(out, [0.0, 0.0, 1.0]);
+    assert_eq!(LOAD_READS.get(), 0, "a miss reads no load with both off");
 
     let hit_pool = [sized(0, 4, 12, 64), sized(1, 4, 0, 64), sized(2, 0, 0, 0)];
     let (hit_rows, hit_col) = (rows(&hit_pool), column(&hit_pool));
@@ -821,8 +794,7 @@ fn warmup_slice_skips_load_reads_when_kv_and_backend_queue_are_off() {
         now_micros: 1_000,
         ..facts(16)
     };
-    stage.score_with(&hit_req, &hit_rows, &[0, 1, 2], &mut out, |_| {
-        panic!("warmup-slice divert should not read loads when KV gate and backend_queue are off")
-    });
+    stage.score(&hit_req, &hit_rows, &[0, 1, 2], &mut out);
     assert_eq!(out, [0.0, 0.0, 1.0]);
+    assert_eq!(LOAD_READS.get(), 0, "a divert reads no load with both off");
 }

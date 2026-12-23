@@ -1,6 +1,8 @@
 //! The `cache_aware` policy's composition and its affinity stages (`prefix-affinity`,
 //! `warmup-slice`, `kv-pressure`); the affinity score is a rank, not a share.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -23,11 +25,7 @@ use crate::{
         warm_up::WarmUpRule,
     },
     policies::standard_filters,
-    stages::{
-        lifecycle::Lifecycle,
-        pickers::tempered_key,
-        scorers::{ReadsLoad, DEFAULT_MEAN_PREFILL_TOKENS},
-    },
+    stages::{lifecycle::Lifecycle, pickers::tempered_key, scorers::DEFAULT_MEAN_PREFILL_TOKENS},
     tracking::lease::Membership,
     Draw,
 };
@@ -83,6 +81,20 @@ pub(crate) const DEFAULT_WARMUP_BLOCKS: u64 = 1024;
 pub(crate) const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
 
 pub(crate) const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
+
+#[cfg(test)]
+thread_local! {
+    static LOAD_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+// Every read of a row's load in this file goes through here, so the test that a stage reads no
+// load it does not declare sees each one.
+#[inline(always)]
+fn read_load(candidate: &Candidate) -> Option<&LoadRow> {
+    #[cfg(test)]
+    LOAD_READS.set(LOAD_READS.get() + 1);
+    candidate.load.as_ref()
+}
 
 /// The gates the affinity stages of one profile share: the spill gate of `prefix-affinity`, the
 /// per-worker KV gate of `kv-pressure`, and the block size a held prefix is priced by.
@@ -144,18 +156,14 @@ impl Gates {
     }
 
     /// Minimum reported active KV when any row crosses `kv_ceiling` or `kv_spread`.
-    fn kv_min(
-        &self,
-        candidates: &[Candidate],
-        kept: &[u32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    ) -> Option<f32> {
+    fn kv_min(&self, candidates: &[Candidate], kept: &[u32]) -> Option<f32> {
         if !self.kv_configured() {
             return None;
         }
         let mut bounds: Option<(f32, f32)> = None;
         for &i in kept {
-            let Some(load) = load(&candidates[i as usize]).filter(|row| !row.kv_unmeasured) else {
+            let Some(load) = read_load(&candidates[i as usize]).filter(|row| !row.kv_unmeasured)
+            else {
                 continue;
             };
             let usage = load.active_kv();
@@ -294,12 +302,11 @@ struct Pass<'a> {
     draw: Draw,
     min_kv: Option<f32>,
     backend_queue: bool,
-    load: &'a dyn Fn(&Candidate) -> Option<&LoadRow>,
 }
 
 impl Pass<'_> {
     fn requests(&self, c: &Candidate) -> u32 {
-        let rep = self.backend_queue.then(|| (self.load)(c)).flatten();
+        let rep = self.backend_queue.then(|| read_load(c)).flatten();
         effective_load(self.backend_queue, self.facts.in_flight(c), rep)
     }
 
@@ -562,15 +569,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         candidates: &[Candidate],
         kept: &[u32],
         drawn: Option<AffinityRows<'_>>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> QueueGate {
         let (mut queue, mut sum) = (QueueGate::default(), 0u64);
-        queue.min_kv = self.gates.kv_min(candidates, kept, &load);
+        queue.min_kv = self.gates.kv_min(candidates, kept);
         if self.backend_queue && !kept.is_empty() {
             let drawn = usize::from(drawn.map_or(0, |rows| rows.drawn_count)).min(kept.len());
             let base_rows = if drawn == 0 { kept.len() } else { drawn };
             for (idx, c) in kept.iter().map(|&i| &candidates[i as usize]).enumerate() {
-                let eff = queue.note(&self.gates, c.in_flight, load(c), 0.0);
+                let eff = queue.note(&self.gates, c.in_flight, read_load(c), 0.0);
                 sum += if idx < base_rows { u64::from(eff) } else { 0 };
             }
             queue.mean = queue.reported.then(|| sum as f32 / base_rows as f32);
@@ -580,10 +586,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
 
     /// Each row's match rides the row's slot, bit for bit, to the pass that scores; returns the
     /// band and the count of rows written the ceiling.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the scoring inputs plus separate readers for affinity and age-limited loads"
-    )]
     #[inline(always)]
     fn rank<R: FnMut(u32) -> AffinityFacts>(
         &self,
@@ -592,7 +594,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         feed: Feed<'_>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
         reads: impl FnOnce() -> R,
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
@@ -600,14 +601,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let (mut in_flight, mut most) = (0u64, 0u32);
         let mut queue = QueueGate::default();
         let (mut sum, use_queue) = (0u64, self.backend_queue);
-        queue.min_kv = self.gates.kv_min(candidates, kept, &load);
+        queue.min_kv = self.gates.kv_min(candidates, kept);
         let reads_load = use_queue || queue.min_kv.is_some();
         let mut count = |row: u32| {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             in_flight += u64::from(local);
             most = most.max(local);
-            let report = reads_load.then(|| load(candidate)).flatten();
+            let report = reads_load.then(|| read_load(candidate)).flatten();
             sum += u64::from(queue.note(&self.gates, local, report.filter(|_| use_queue), 0.0));
             self.gates.kv_over(queue.min_kv, || report)
         };
@@ -648,7 +649,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             0.0
         };
         if queue.mean.is_some() || queue.min_kv.is_some() {
-            return self.score_loaded(facts, candidates, kept, out, best, avg, None, queue, load);
+            return self.score_loaded(facts, candidates, kept, out, best, avg, None, queue);
         }
         // A held prefix only widens the margin: where the most loaded row is not over the gate at
         // no held prefix, no row is over it at any.
@@ -702,7 +703,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         (TieBand(0.0), ceilings)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "scoring inputs and load reader")]
+    #[expect(clippy::too_many_arguments, reason = "inputs and first-pass results")]
     #[inline(never)]
     fn score_loaded(
         &self,
@@ -714,7 +715,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         avg: f32,
         tree: Option<f32>,
         mut queue: QueueGate,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
         let (priced, gates, mut ceilings) = (self.priced(facts), &self.gates, 0u32);
         let hit_of = |o: f32| if best > 0 { o.to_bits() } else { 0 };
@@ -724,12 +724,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         if matches!(queue.min, Some((_, eff)) if gates.over(eff as f32, avg, 0.0)) {
             queue.min = None;
             for (idx, c) in kept.iter().map(|&i| &candidates[i as usize]).enumerate() {
-                queue.note(gates, c.in_flight, load(c), margin(price(hit_of(out[idx]))));
+                let margin_tokens = margin(price(hit_of(out[idx])));
+                queue.note(gates, c.in_flight, read_load(c), margin_tokens);
             }
         }
         for (o, &i) in out.iter_mut().zip(kept) {
             let (c, matched) = (&candidates[i as usize], hit_of(*o));
-            let (report, held, deepest) = (load(c), price(matched), matched > 0 && matched == best);
+            let (report, held) = (read_load(c), price(matched));
+            let deepest = matched > 0 && matched == best;
             let eff = effective_load(queue.mean.is_some(), c.in_flight, report) as f32;
             let over = queue.blocked(gates, report, held) || gates.over(eff, avg, margin(held));
             ceilings += u32::from(!over && deepest);
@@ -751,17 +753,17 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
-        let queue = self.queue_gate(candidates, kept, Some(named), &load);
+        let queue = self.queue_gate(candidates, kept, Some(named));
         let whole = self.gates.whole(facts);
         let mut best = 0;
         let mut low = u32::MAX;
         if !named.holders.is_empty() {
-            let kv_over = |i: usize| self.gates.kv_over(queue.min_kv, || load(&candidates[i]));
+            let kv_over = |c: &Candidate| self.gates.kv_over(queue.min_kv, || read_load(c));
             for (o, &i) in out.iter_mut().zip(kept) {
                 let matched = self.matched(named.entry(i), whole);
-                let matched = if kv_over(i as usize) { 0 } else { matched };
+                let over = kv_over(&candidates[i as usize]);
+                let matched = if over { 0 } else { matched };
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
                 if TEMPERED && matched > 0 {
@@ -781,7 +783,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             0.0
         };
         if queue.mean.is_some() || queue.min_kv.is_some() {
-            return self.score_loaded(facts, candidates, kept, out, best, avg, None, queue, load);
+            return self.score_loaded(facts, candidates, kept, out, best, avg, None, queue);
         }
         let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
         let mut ceilings = 0u32;
@@ -846,10 +848,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         (tree.matched, price)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the drawn scoring inputs plus the tree match shared by its holders"
-    )]
     #[inline(never)]
     fn rank_tree<const FRONT: bool>(
         &self,
@@ -859,10 +857,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         tree: TreeMatch,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
-        let queue = self.queue_gate(candidates, kept, Some(named), &load);
+        let queue = self.queue_gate(candidates, kept, Some(named));
         let avg = spill_mean(queue.mean.or(named.mean_in_flight), facts, candidates, kept);
         let queue_price = if facts.phase == Phase::Decode {
             0.0
@@ -883,7 +880,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 *o = f32::from_bits(if holds { units } else { 0 });
             }
             let price = Some(queue_price);
-            return self.score_loaded(facts, candidates, kept, out, units, avg, price, queue, load);
+            return self.score_loaded(facts, candidates, kept, out, units, avg, price, queue);
         }
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
@@ -910,7 +907,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
         let feed = facts.feed();
@@ -920,10 +916,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let whole = self.gates.whole(facts);
         let mut least: Option<u32> = None;
         let drawn = facts.named_alone().filter(|named| named.drawn());
-        let mut queue = self.queue_gate(candidates, kept, drawn, &load);
+        let mut queue = self.queue_gate(candidates, kept, drawn);
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
-            let report = load(candidate);
+            let report = read_load(candidate);
             if self.gates.kv_over(queue.min_kv, || report) {
                 *o = f32::from_bits(0);
                 continue;
@@ -963,7 +959,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             } else {
                 f64::from(slot & !SPARED)
             };
-            match (least, load(candidate)) {
+            match (least, read_load(candidate)) {
                 (Some(least), Some(row)) if slot & SPARED == 0 => {
                     let backlog = f64::from(row.waiting_uncached_tokens) - f64::from(least);
                     undecayed / (1.0 + decay * (backlog / block / request))
@@ -1011,14 +1007,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 let stands = if slot > 0 { standing(slot, c) } else { 0.0 };
                 let holds = slot > 0 && (stands == lead || (self.proportional && stands < lead));
                 let margin_tokens = if priced && holds { tokens(slot) } else { 0.0 };
-                queue.note(gates, c.in_flight, load(c), margin_tokens);
+                queue.note(gates, c.in_flight, read_load(c), margin_tokens);
             }
         }
         let (mut ceilings, mut deepest) = (0u32, 0u32);
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let in_flight = facts.in_flight(candidate);
-            let report = load(candidate);
+            let report = read_load(candidate);
             let count = effective_load(queue.mean.is_some(), in_flight, report) as f32;
             let slot = o.to_bits();
             let matched = slot & !SPARED;
@@ -1083,20 +1079,11 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
-        let (band, ceilings) = self.rank(
-            facts,
-            candidates,
-            kept,
-            out,
-            Feed::Named(named),
-            load,
-            || {
-                let mut walk = named.walk();
-                move |i: u32| walk.entry(i)
-            },
-        );
+        let (band, ceilings) = self.rank(facts, candidates, kept, out, Feed::Named(named), || {
+            let mut walk = named.walk();
+            move |i: u32| walk.entry(i)
+        });
         (band, if FRONT { ceilings } else { 0 })
     }
 
@@ -1108,14 +1095,11 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
         match named.tree {
-            Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree, load),
-            None if named.drawn() => {
-                self.rank_drawn::<FRONT>(facts, candidates, kept, out, named, load)
-            }
-            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named, load),
+            Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree),
+            None if named.drawn() => self.rank_drawn::<FRONT>(facts, candidates, kept, out, named),
+            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named),
         }
     }
 
@@ -1129,12 +1113,11 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
         let (band, ceilings) = if self.decays() {
-            self.rank_decayed(facts, candidates, kept, out, load)
+            self.rank_decayed(facts, candidates, kept, out)
         } else {
-            self.rank_rows::<true>(facts, candidates, kept, out, named, load)
+            self.rank_rows::<true>(facts, candidates, kept, out, named)
         };
         let said = if self.proportional {
             ScoreFront::Unsaid
@@ -1216,8 +1199,9 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
             && judged.is_some_and(|(best, mean)| {
                 best == depth
                     && candidates.get(row as usize).is_some_and(|candidate| {
-                        let (local, rep) = (facts.in_flight(candidate), candidate.load.as_ref());
-                        let load = effective_load(self.backend_queue, local, rep) as f32;
+                        let local = facts.in_flight(candidate);
+                        let report = self.backend_queue.then(|| read_load(candidate)).flatten();
+                        let load = effective_load(self.backend_queue, local, report) as f32;
                         self.gates.over(load, mean, 0.0) && !self.gates.over(load, mean, price)
                     })
             });
@@ -1233,13 +1217,32 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
-        kept: &[u32],
+        _: &[u32],
         asked: &[u32],
         out: &mut [f32],
     ) -> (TieBand, ScoreFront) {
-        self.score_front_with(facts, candidates, kept, asked, out, |c| c.load.as_ref())
+        if let Some(named) = facts.named_alone() {
+            return self.front_named(facts, candidates, asked, out, named);
+        }
+        let column = facts.affinity;
+        let (band, ceilings) = if self.decays() {
+            self.rank_decayed(facts, candidates, asked, out)
+        } else {
+            self.rank(facts, candidates, asked, out, Feed::Column(column), || {
+                |i: u32| column[i as usize]
+            })
+        };
+        let said = if self.proportional {
+            ScoreFront::Unsaid
+        } else if ceilings as usize == out.len() {
+            ScoreFront::Alike
+        } else {
+            ScoreFront::At(ceilings)
+        };
+        (band, said)
     }
 
+    #[inline(never)]
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -1247,7 +1250,19 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
+        if self.decays() {
+            return self.rank_decayed(facts, candidates, kept, out).0;
+        }
+        if let Some(named) = facts.named_alone() {
+            return self
+                .rank_rows::<false>(facts, candidates, kept, out, named)
+                .0;
+        }
+        let column = facts.affinity;
+        self.rank(facts, candidates, kept, out, Feed::Column(column), || {
+            |i: u32| column[i as usize]
+        })
+        .0
     }
 
     fn needs(&self) -> Needs {
@@ -1264,74 +1279,6 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
             loads: self.backend_queue || self.gates.kv_configured() || self.decays(),
             ..Needs::default()
         }
-    }
-}
-
-impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
-    fn score_front_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        _: &[u32],
-        asked: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> (TieBand, ScoreFront) {
-        if let Some(named) = facts.named_alone() {
-            return self.front_named(facts, candidates, asked, out, named, load);
-        }
-        let column = facts.affinity;
-        let (band, ceilings) = if self.decays() {
-            self.rank_decayed(facts, candidates, asked, out, load)
-        } else {
-            self.rank(
-                facts,
-                candidates,
-                asked,
-                out,
-                Feed::Column(column),
-                load,
-                || |i: u32| column[i as usize],
-            )
-        };
-        let said = if self.proportional {
-            ScoreFront::Unsaid
-        } else if ceilings as usize == out.len() {
-            ScoreFront::Alike
-        } else {
-            ScoreFront::At(ceilings)
-        };
-        (band, said)
-    }
-
-    #[inline(never)]
-    fn score_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> TieBand {
-        if self.decays() {
-            return self.rank_decayed(facts, candidates, kept, out, load).0;
-        }
-        if let Some(named) = facts.named_alone() {
-            return self
-                .rank_rows::<false>(facts, candidates, kept, out, named, load)
-                .0;
-        }
-        let column = facts.affinity;
-        self.rank(
-            facts,
-            candidates,
-            kept,
-            out,
-            Feed::Column(column),
-            load,
-            || |i: u32| column[i as usize],
-        )
-        .0
     }
 }
 
@@ -1459,7 +1406,6 @@ impl WarmupSlice {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-        load: &dyn Fn(&Candidate) -> Option<&LoadRow>,
     ) -> TieBand {
         if named.warming.is_empty() {
             return neutral(out);
@@ -1469,12 +1415,11 @@ impl WarmupSlice {
             thin: named.thin,
         };
         if named.drawn() {
-            return self.turn::<true>(facts, candidates, kept, out, Feed::Named(named), warm, load);
+            return self.turn::<true>(facts, candidates, kept, out, Feed::Named(named), warm);
         }
-        self.turn::<false>(facts, candidates, kept, out, Feed::Named(named), warm, load)
+        self.turn::<false>(facts, candidates, kept, out, Feed::Named(named), warm)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "scoring inputs and load reader")]
     #[inline(always)]
     fn turn<const DRAWN: bool>(
         &self,
@@ -1484,14 +1429,14 @@ impl WarmupSlice {
         out: &mut [f32],
         feed: Feed<'_>,
         warm: Warm<'_>,
-        load: &dyn Fn(&Candidate) -> Option<&LoadRow>,
     ) -> TieBand {
         let request_blocks = self.gates.request_blocks(facts);
-        let min_kv = self.gates.kv_min(candidates, kept, load);
+        let min_kv = self.gates.kv_min(candidates, kept);
+        let kv_over = |c: &Candidate| self.gates.kv_over(min_kv, || read_load(c));
         let mut reads = feed.reads();
         let best = kept
             .iter()
-            .filter(|&&i| !self.gates.kv_over(min_kv, || load(&candidates[i as usize])))
+            .filter(|&&i| !kv_over(&candidates[i as usize]))
             .map(|&i| feed.read::<DRAWN>(&mut reads, i).overlap_blocks)
             .max()
             .unwrap_or(0);
@@ -1508,7 +1453,6 @@ impl WarmupSlice {
             draw: Draw::new(facts.seed ^ 0x77a7_2d5e_6f1c_3b09),
             min_kv,
             backend_queue: self.backend_queue,
-            load,
         };
         let slot = if thin_overlap {
             self.slice::<DRAWN>(&mut pass)
@@ -1591,7 +1535,7 @@ impl WarmupSlice {
         let (mut min_load, mut pick, mut tied) = (u32::MAX, None, 0usize);
         for (slot, &i) in pass.kept.iter().enumerate() {
             let c = &pass.candidates[i as usize];
-            if self.gates.kv_over(pass.min_kv, || (pass.load)(c)) {
+            if self.gates.kv_over(pass.min_kv, || read_load(c)) {
                 continue;
             }
             let load = pass.requests(c);
@@ -1624,9 +1568,9 @@ impl WarmupSlice {
             warm,
             best,
             request_blocks,
+            min_kv,
             ..
         } = *pass;
-        let (min_kv, read_load) = (pass.min_kv, pass.load);
         let shallow = best as f32 / request_blocks as f32 <= DIVERT_SHALLOW_SHARE;
         if shallow {
             self.shallow_seen.store(true, Ordering::Relaxed);
@@ -1720,49 +1664,11 @@ impl Scorer for WarmupSlice {
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
-        kept: &[u32],
-        asked: &[u32],
-        out: &mut [f32],
-    ) -> (TieBand, ScoreFront) {
-        self.score_front_with(facts, candidates, kept, asked, out, |c| c.load.as_ref())
-    }
-
-    fn score(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-    ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
-    }
-
-    fn needs(&self) -> Needs {
-        Needs {
-            affinity: true,
-            events: true,
-            loads: true,
-            prompt_size: true,
-            ..Needs::default()
-        }
-    }
-
-    fn warm_up_rule(&self) -> Option<WarmUpRule> {
-        Some(self.rule())
-    }
-}
-
-impl ReadsLoad for WarmupSlice {
-    fn score_front_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
         _: &[u32],
         asked: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
-        let band = self.score_with(facts, candidates, asked, out, load);
+        let band = self.score(facts, candidates, asked, out);
         if facts.named_alone().is_some() {
             return (band, ScoreFront::Unsaid);
         }
@@ -1780,13 +1686,12 @@ impl ReadsLoad for WarmupSlice {
         )
     }
 
-    fn score_with(
+    fn score(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         // The classic policy warms only on its cache events, and the index's blocks would make a
         // request without token ids a miss on every row.
@@ -1796,7 +1701,7 @@ impl ReadsLoad for WarmupSlice {
             return neutral(out);
         }
         if let Some(named) = facts.named_alone() {
-            return self.score_named(facts, candidates, kept, out, named, &load);
+            return self.score_named(facts, candidates, kept, out, named);
         }
         if facts.affinity.is_empty() {
             return neutral(out);
@@ -1807,8 +1712,21 @@ impl ReadsLoad for WarmupSlice {
         let Some(warm) = self.ruled(column) else {
             return neutral(out);
         };
-        let feed = Feed::Column(column);
-        self.turn::<false>(facts, candidates, kept, out, feed, warm, &load)
+        self.turn::<false>(facts, candidates, kept, out, Feed::Column(column), warm)
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            affinity: true,
+            events: true,
+            loads: true,
+            prompt_size: true,
+            ..Needs::default()
+        }
+    }
+
+    fn warm_up_rule(&self) -> Option<WarmUpRule> {
+        Some(self.rule())
     }
 }
 

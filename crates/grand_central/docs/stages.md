@@ -548,9 +548,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 These rules hold for the reports:
 
 - A standalone controller's decision is given its load monitor's newest snapshot, and a send ends at a report there too.
-
-- Such a controller gives none yet to a document that holds a stage that keeps reports.
-  There no report ends a send: the other events of the list above do.
+  Under a document that holds a stage that keeps reports, a decision reads the snapshot kept after those stages hear its new reports.
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 
