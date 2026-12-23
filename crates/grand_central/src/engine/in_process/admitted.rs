@@ -35,6 +35,7 @@ use crate::{
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
         },
+        refused_places::RefusedSet,
         view::{Phase, RequestFacts, WireModes},
         HeldDecision,
     },
@@ -42,7 +43,7 @@ use crate::{
 };
 
 /// `None` where no binding of the model names an admission that is on.
-pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool, Option<Arc<RefusedSet>>)>;
 
 #[cold]
 #[inline(never)]
@@ -106,6 +107,7 @@ impl PoolMembers {
 
     /// The load limits are found once per list and pool, for the model of its first ask; a request
     /// of another model reads `None`.
+    #[inline]
     fn load_limits(
         &self,
         own: Loaded<'_, '_>,
@@ -113,13 +115,13 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-    ) -> Option<(&Arc<LoadLimits>, bool)> {
+    ) -> Option<(&Arc<LoadLimits>, bool, Option<&RefusedSet>)> {
         let (named, word) = match self.load_limits.get(pool)?.get() {
             Some(found) => found,
             None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
         };
-        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
-        Some((load_limits, *every))
+        let (load_limits, every, refused) = word.as_ref().filter(|_| str_eq(named, model))?;
+        Some((load_limits, *every, refused.as_deref()))
     }
 
     #[cold]
@@ -182,10 +184,16 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let (woke, faults) =
-            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let (woke, faults, refused) = admitted.staffed_into_refused(
+            &load_limits,
+            pool,
+            list,
+            loads,
+            (&own.clock, now),
+            drops,
+        );
         own.note_upkeep(faults);
-        (Some((load_limits, every && catches)), woke)
+        (Some((load_limits, every && catches, refused)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -198,7 +206,7 @@ impl PoolMembers {
             return true;
         };
         word.as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.sized())
+            .is_some_and(|(load_limits, _, _)| load_limits.sized())
     }
 
     /// A yes stands for good, since one list may stand in two pools and be asked first in each.
@@ -207,7 +215,7 @@ impl PoolMembers {
     fn keep_encoders_load_limit(&self, found: &LoadLimitsWord) {
         let load_limited = found
             .as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.reads_encoders());
+            .is_some_and(|(load_limits, _, _)| load_limits.reads_encoders());
         if load_limited {
             self.encoders_load_limit.store(LOAD_LIMITED, Relaxed);
         } else {
@@ -261,6 +269,12 @@ const fn road<const N: usize>() -> u8 {
     }
 }
 
+pub(super) enum DrawnVerdicts<'m> {
+    None,
+    Refused(&'m RefusedSet),
+    Fallback,
+}
+
 impl<'d> Loaded<'_, 'd> {
     #[inline]
     pub(super) fn holding_limits<'m>(
@@ -272,6 +286,46 @@ impl<'d> Loaded<'_, 'd> {
     ) -> Option<&'m Arc<LoadLimits>> {
         let (_, limits) = self.worker_limits(facts, pools, loads, now)?;
         limits.holds(facts.priority).then_some(limits)
+    }
+
+    #[inline]
+    pub(super) fn drawn_verdicts<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &'m PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> DrawnVerdicts<'m> {
+        let engine = self.document.spec.engine();
+        let Some(admitted) = engine.admitted() else {
+            return DrawnVerdicts::None;
+        };
+        let Some((limits, every, refused)) = members.load_limits(
+            self,
+            (facts.model, facts.phase),
+            0,
+            loads.map(|l| &**l),
+            now,
+        ) else {
+            return DrawnVerdicts::None;
+        };
+        if !every {
+            let Some(at) = engine.binding_position_of(facts, facts.phase) else {
+                return DrawnVerdicts::None;
+            };
+            if admitted.of_binding(at).is_none() {
+                return DrawnVerdicts::None;
+            }
+        }
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
+            self.object.tickets.reported(self.document, now);
+        }
+        if limits.none_vetoed_single() {
+            return DrawnVerdicts::None;
+        }
+        refused.map_or(DrawnVerdicts::Fallback, DrawnVerdicts::Refused)
     }
 
     #[inline]
@@ -324,7 +378,9 @@ impl<'d> Loaded<'_, 'd> {
             if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
                 break;
             }
-            let word = members.load_limits(self, place, pool, loads, now);
+            let word = members
+                .load_limits(self, place, pool, loads, now)
+                .map(|(l, e, _)| (l, e));
             found = found.or(word);
         }
         let (limits, every) = found?;

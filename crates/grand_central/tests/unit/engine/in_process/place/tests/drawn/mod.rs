@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 
-use smg_worker::{load::state::LoadSnapshot, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    worker::WorkerLoadResponse,
+};
 use tokio::task::AbortHandle;
 
 use super::{
@@ -249,7 +252,7 @@ fn held_over(
     for seed in 0..64u64 {
         let now = Instant::now();
         let mut facts = made.bare(plain, seed).facts;
-        let target = loaded.place_drawn(own, profile, &mut facts, now);
+        let target = loaded.place_drawn(own, profile, &mut facts, now, false);
         let mut whole = None;
         loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
         let (bare, _) = whole.expect("the decision");
@@ -623,6 +626,17 @@ fn a_report_only_load_limit_draws_unleased_and_enforces_verdicts() {
         let placement = engine.place(&req).expect("steers on all overloaded");
         assert!(!placement.leased());
         assert_eq!(lifted.get(), LiftedVeto::Overload);
+
+        let all_ok: HashMap<_, _> = (0..n)
+            .map(|i| (list[i].url().to_owned(), one_rank_load(0, 0.2, 1_000.0)))
+            .collect();
+        engine.reported(&snapshot_of(&all_ok), Instant::now());
+        let lifted = Cell::new(LiftedVeto::None);
+        let mut req = stated(&members, Prompt::NONE);
+        req.lifted_veto_kept = Some(&lifted);
+        let placement = engine.place(&req).expect("recovered places cleanly");
+        assert!(!placement.leased());
+        assert_eq!(lifted.get(), LiftedVeto::None);
     }
 
     let shed_engine = hosted(engine_of(&report_only_spec(true)));
@@ -684,36 +698,43 @@ fn a_report_only_load_limit_reload_to_send_reading_counts_only_after_push() {
         .expect("gen 2 places");
     assert!(post.leased());
     post.sent(Side::Single);
-    drop(pre);
-    engine.upkeep(Instant::now());
     let used = |e: &InProcess| {
         let mut total = 0.0;
         e.admission_load_limits(|u| total += u.used);
         total
     };
-    assert_eq!(used(engine), 1.0, "only gen 2 send counts");
+    engine.upkeep(Instant::now());
+    assert_eq!(
+        used(engine),
+        1.0,
+        "live gen 1 report-only send is excluded before drop"
+    );
+    drop(pre);
+    engine.upkeep(Instant::now());
+    assert_eq!(used(engine), 1.0, "only gen 2 send counts after drop");
     post.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
     engine.upkeep(Instant::now());
     assert_eq!(used(engine), 0.0, "gen 2 end clears its send");
 }
 
 #[test]
-fn a_row_verdicts_cache_tracks_membership_change() {
+fn a_report_only_veto_counter_tracks_membership_leave_and_sweep() {
     let engine = hosted(engine_of(&report_only_spec(false)));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list_a = pool(8);
+    let bad = worker_id(list_a[1].as_ref());
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(
+        list_a
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .map(|(_, w)| Arc::clone(w))
+            .collect::<Vec<_>>(),
+    );
     let members_a = PublishedList::new(Arc::clone(&list_a));
     let _ = engine
         .place(&stated(&members_a, Prompt::NONE))
-        .expect("warms cache");
-
-    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(list_a[..6].to_vec());
-    let members_b = PublishedList::new(Arc::clone(&list_b));
-    let _ = engine
-        .place(&stated(&members_b, Prompt::NONE))
-        .expect("changes senders");
-
-    let bad = worker_id(list_a[1].as_ref());
+        .expect("joins list_a");
     let reports: HashMap<_, _> = (0..8)
         .map(|i| {
             let kv = if i == 1 { 0.95 } else { 0.2 };
@@ -721,16 +742,236 @@ fn a_row_verdicts_cache_tracks_membership_change() {
         })
         .collect();
     engine.reported(&snapshot_of(&reports), Instant::now());
+    engine.admitted_swept(Instant::now());
     for _ in 0..48 {
         let placed = engine
             .place(&stated(&members_a, Prompt::NONE))
-            .expect("places");
-        assert_ne!(
-            placed.id(),
-            bad,
-            "stale senders cache still enforces verdict"
+            .expect("places after sweep");
+        assert_ne!(placed.id(), bad, "sweep preserves report veto");
+    }
+
+    drop(members_a);
+    drop(list_a);
+    let members_b = PublishedList::new(Arc::clone(&list_b));
+    let _ = engine
+        .place(&stated(&members_b, Prompt::NONE))
+        .expect("joins list_b");
+    engine.admitted_swept(Instant::now());
+    let loaded = engine.loaded();
+    let own_b = loaded.members_of(members_b.lent());
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    use crate::engine::in_process::admitted::DrawnVerdicts;
+
+    assert!(
+        matches!(
+            loaded.drawn_verdicts(&facts, own_b, None, Instant::now()),
+            DrawnVerdicts::None
+        ),
+        "retiring the overloaded worker restores the zero-veto fast path"
+    );
+}
+
+#[test]
+fn a_report_only_small_pool_veto_matches_ordinary_decision_without_bias() {
+    for (size, vetoed, seeds) in [
+        (3usize, vec![0usize], 2_000u64),
+        (8, vec![3, 7], 512),
+        (8, vec![0, 1, 2, 3, 4, 5, 6], 128),
+        (8, vec![0, 1, 2, 3, 4, 5, 6, 7], 64),
+        (16, vec![0, 3, 7], 256),
+        (64, vec![0, 3, 17, 42], 128),
+    ] {
+        let engine = hosted(engine_of(&report_only_spec(false)));
+        assert_eq!(first_under(engine), SingleFirst::Drawn);
+        let list = pool(size);
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
+        let _ = engine
+            .place(&stated(&members, Prompt::NONE))
+            .expect("joins admission");
+        let vetoed_set: BTreeSet<usize> = vetoed.into_iter().collect();
+        let reports: HashMap<_, _> = (0..size)
+            .map(|i| {
+                let kv = if vetoed_set.contains(&i) { 0.95 } else { 0.2 };
+                (list[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+            })
+            .collect();
+        engine.reported(&snapshot_of(&reports), Instant::now());
+
+        let loaded = engine.loaded();
+        let spec = &loaded.document.spec;
+        let own = loaded.members_of(members.lent());
+        let (profile, _) = own.alone(spec, MODEL).expect("list profile");
+        let request = stated(&members, Prompt::NONE);
+        let call = Call::default();
+        let made = Made::asked(loaded, &request, &call);
+        let plain = made.plain().expect("plain request");
+        let mut picks_of_row1 = 0u64;
+        for seed in 0..seeds {
+            let now = Instant::now();
+            let mut facts = made.bare(plain, seed).facts;
+            let drawn = loaded.place_drawn(own, profile, &mut facts, now, false);
+            let mut whole = None;
+            loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
+            let (bare, _) = whole.expect("ordinary decision");
+            let ordinary = picked(&bare.decision).and_then(|pick| {
+                let first = pick.targets.first().ok_or(Unplaced::NoWorkers)?;
+                Ok((*first, pick.trace.lifted))
+            });
+            assert_eq!(
+                drawn, ordinary,
+                "size={size} vetoed={vetoed_set:?} seed={seed}"
+            );
+            if vetoed_set.len() < size {
+                if let Ok((target, _)) = drawn {
+                    assert!(
+                        !vetoed_set.contains(&(target.position as usize)),
+                        "vetoed row picked"
+                    );
+                    if size == 3 && target.position == 1 {
+                        picks_of_row1 += 1;
+                    }
+                }
+            }
+        }
+        if size == 3 {
+            assert!(
+                (920..=1_080).contains(&picks_of_row1),
+                "3-worker tied veto split skewed: row 1 picked {picks_of_row1} of {seeds}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_passed_request_under_report_only_drawn_skips_local_verdicts() {
+    let engine = hosted(engine_of(&report_only_spec(true)));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    for size in [8usize, 16] {
+        let list = pool(size);
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
+        let _ = engine
+            .place(&stated(&members, Prompt::NONE))
+            .expect("unreported joins");
+        let all_over: HashMap<_, _> = (0..size)
+            .map(|i| (list[i].url().to_owned(), one_rank_load(0, 0.95, 1_000.0)))
+            .collect();
+        engine.reported(&snapshot_of(&all_over), Instant::now());
+
+        let err = engine
+            .place(&stated(&members, Prompt::NONE))
+            .expect_err("unpassed sheds");
+        assert!(matches!(
+            err,
+            Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            }
+        ));
+
+        let passed = PlaceRequest {
+            passed: true,
+            ..stated(&members, Prompt::NONE)
+        };
+        assert!(
+            engine.place(&passed).is_ok(),
+            "size={size}: passed request must bypass local report verdicts"
+        );
+        let admits = |_: &dyn Worker| true;
+        let passed_ruled = PlaceRequest {
+            passed: true,
+            admits: Some(&admits),
+            ..stated(&members, Prompt::NONE)
+        };
+        assert!(
+            engine.place(&passed_ruled).is_ok(),
+            "size={size}: passed ruled request must bypass local report verdicts"
         );
     }
+}
+
+#[test]
+fn a_report_only_load_limit_reading_request_tokens_stays_off_drawn_fast_path() {
+    use crate::document::spec::Admission;
+
+    let mut document = stock();
+    let admission: Admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "single": [{
+                "limit": 100,
+                "metrics": [
+                    { "name": "load.queued" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }
+    }))
+    .expect("valid admission");
+    document.admissions.insert("req".to_owned(), admission);
+    document.bindings[0].admission = Some("req".to_owned());
+    document
+        .profiles
+        .get_mut("power_of_two")
+        .expect("preset profile")
+        .filter = vec![
+        "healthy".into(),
+        serde_json::from_value(
+            serde_json::json!({ "has-capacity": { "refuse_when_all_overloaded": true } }),
+        )
+        .expect("filter"),
+    ];
+    let engine = hosted(engine_of(&document));
+    assert_ne!(
+        first_under(engine),
+        SingleFirst::Drawn,
+        "request-reading load limits must evaluate RequestVerdicts"
+    );
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect("unreported");
+    let reports: HashMap<_, _> = (0..4)
+        .map(|i| {
+            (
+                list[i].url().to_owned(),
+                one_rank_load_reqs_only(50, 0.2, 1_000.0),
+            )
+        })
+        .collect();
+    engine.reported(&snapshot_of(&reports), Instant::now());
+    let small = vec![1u32; 20];
+    assert!(engine
+        .place(&stated(
+            &members,
+            Prompt {
+                tokens: Some(&small),
+                ..Prompt::NONE
+            }
+        ))
+        .is_ok());
+    let large = vec![1u32; 60];
+    assert!(matches!(
+        engine.place(&stated(
+            &members,
+            Prompt {
+                tokens: Some(&large),
+                ..Prompt::NONE
+            }
+        )),
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
 }
 
 #[derive(Debug)]
@@ -835,7 +1076,7 @@ fn a_seed_reading_scorer_matches_the_ordinary_draw_across_pool_sizes() {
                 .expect("fast draw succeeds");
                 assert_eq!(direct.seed, seed, "entry seed restored by pick_drawn");
                 let mut facts = made.bare(plain, seed).facts;
-                let drawn = loaded.place_drawn(own, profile, &mut facts, now);
+                let drawn = loaded.place_drawn(own, profile, &mut facts, now, false);
                 assert_eq!(facts.seed, seed, "entry seed restored");
                 assert_eq!(
                     drawn,

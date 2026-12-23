@@ -241,11 +241,6 @@ impl Engine {
         stated: &impl Stated,
     ) {
         let since = since_decision_micros;
-        let admitted = if self.tells_load_limits() {
-            self.admitted.as_deref()
-        } else {
-            None
-        };
         if self.ends_by_holding() {
             let held = stated.holding();
             let told = (self.generation, held);
@@ -256,7 +251,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = admitted {
+            if let Some(admitted) = &self.admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, Some(held));
             }
         } else {
@@ -268,7 +263,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = admitted {
+            if let Some(admitted) = &self.admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, None);
             }
         }
@@ -391,7 +386,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_by_holding(&self) -> bool {
-        matches!(self.tells, Tells::EndedHolding | Tells::LoadLimitsHolding)
+        self.tells == Tells::LoadLimitsHolding
     }
 
     #[cfg(feature = "in-process")]
@@ -479,12 +474,10 @@ impl Engine {
         for credit in &self.sent_credits {
             credit.sent_from(self.generation, sent, present, holding);
         }
-        if self.tells_load_limits() {
-            if holding {
-                self.lines_sent(sent, Some(sent.held()));
-            } else {
-                self.lines_sent(sent, None);
-            }
+        if holding {
+            self.lines_sent(sent, Some(sent.held()));
+        } else {
+            self.lines_sent(sent, None);
         }
     }
 

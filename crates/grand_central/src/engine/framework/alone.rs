@@ -757,7 +757,8 @@ impl Engine {
         #[cfg(feature = "in-process")]
         let admitted = self.admitted_at(place.at)
             && !self.admitted.as_ref().is_some_and(|a| {
-                a.of_binding(place.at).is_some()
+                a.of_binding(place.at)
+                    .is_some_and(|of| !a.reads_request_of(of))
                     && a.limits_of(place.at).is_empty()
                     && !a.reads_sends()
             });

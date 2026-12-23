@@ -35,6 +35,21 @@ impl RefusedSet {
         self.set(place, false)
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn is_refused(&self, place: usize) -> bool {
+        place < self.places as usize
+            && self.words[place / 64].load(Ordering::Acquire) & (1 << (place % 64)) != 0
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn first_word(&self) -> u64 {
+        self.words
+            .first()
+            .map_or(0, |word| word.load(Ordering::Acquire))
+    }
+
     fn set(&self, place: usize, refused: bool) -> bool {
         if place >= self.places as usize {
             return false;
@@ -121,7 +136,8 @@ impl super::RefusedPlaces for RefusedSet {
     }
 }
 
-fn nth_set_bit(mut word: u64, mut rank: u32) -> usize {
+#[inline(always)]
+pub(crate) fn nth_set_bit(mut word: u64, mut rank: u32) -> usize {
     let mut at = 0;
     for width in [32, 16, 8, 4, 2, 1] {
         let low = (word & ((1 << width) - 1)).count_ones();

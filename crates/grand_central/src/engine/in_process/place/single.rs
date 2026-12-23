@@ -559,7 +559,7 @@ fn drawn_unruled<'a>(
         } else {
             return Ok(None);
         };
-        let first = engine.place_drawn(members, profile, &mut facts, now);
+        let first = engine.place_drawn(members, profile, &mut facts, now, request.passed);
         counted.set(Some(facts.now_micros));
         Ok(Some((first, profile, now)))
     });
@@ -634,7 +634,8 @@ fn drawn_under_rule<'a>(
             prompt_tokens: plain.prompt_tokens,
             ..RequestFacts::default()
         };
-        let first = engine.place_drawn_ruled(members, profile, &mut facts, now, &takes);
+        let first =
+            engine.place_drawn_ruled(members, profile, &mut facts, now, request.passed, &takes);
         let Some(target) = first else {
             sent.set(Some(false));
             return Ok(None);

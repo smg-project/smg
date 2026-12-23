@@ -404,7 +404,8 @@ impl LoadLimits {
         self.moved_counted(pool, was, is);
     }
 
-    pub(super) fn moved_over(&self, was: u64, is: u64) {
+    pub(super) fn moved_over(&self, pool: usize, was: u64, is: u64) {
+        self.moved_report_vetoed(pool, was, is);
         if !self.takes_ends {
             return;
         }
@@ -840,7 +841,7 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
-        load_limits.moved_over(was, was | marks);
+        load_limits.moved_over(self.pool, was, was | marks);
         self.mark_sizing_dirty();
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
@@ -1042,7 +1043,7 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    load_limits.moved_over(was, next);
+                    load_limits.moved_over(self.pool, was, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1078,7 +1079,7 @@ impl Since {
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    self.load_limits.moved_over(was, next);
+                    self.load_limits.moved_over(self.pool, was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
@@ -1105,7 +1106,7 @@ impl Since {
             sizing.unregister(self.sizing_slot, &self.load);
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.load_limits.moved_over(was, was | RETIRED);
+        self.load_limits.moved_over(self.pool, was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }

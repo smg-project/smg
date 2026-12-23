@@ -6,6 +6,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly}
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
+    refused_places::RefusedSet,
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
@@ -32,6 +33,7 @@ pub(crate) fn pick_drawn(
             &pool.fixed,
             rows,
             |fixed, row| singly.write(fixed, row),
+            (),
             scratch,
         );
         pool.paid(&singly);
@@ -39,6 +41,43 @@ pub(crate) fn pick_drawn(
     })
 }
 
+pub(crate) fn pick_drawn_refused(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    refused: &RefusedSet,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::standing(pool, workers, live);
+        let target = engine.pick_drawn(
+            profile,
+            facts,
+            &pool.fixed,
+            rows,
+            |fixed, row| {
+                singly.write(fixed, row);
+                row.health.overloaded = refused.is_refused(fixed.position as usize);
+            },
+            refused,
+            scratch,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pool, profile, workers, live snapshot, facts, optional report-refusal bitmap, and route rule"
+)]
 pub(crate) fn pick_drawn_ruled(
     engine: &Engine,
     pool: &PoolRecords,
@@ -46,6 +85,7 @@ pub(crate) fn pick_drawn_ruled(
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
     facts: &RequestFacts<'_>,
+    refused: Option<&RefusedSet>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -61,6 +101,9 @@ pub(crate) fn pick_drawn_ruled(
             let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
             if taken {
                 singly.write(fixed, row);
+                if let Some(set) = refused {
+                    row.health.overloaded = set.is_refused(fixed.position as usize);
+                }
             }
             taken
         };

@@ -240,11 +240,11 @@ Higher bands skip the queue and still use both worker verdicts.
   Who holds a prompt, the record of sent prompts and the session pins are the engine's, and stand.
 
 - **A push can still start a load limit with no send.**
-  The spec before stated no load limit: a first load limit, or a load limit stated again behind a spec with none.
+  The spec before stated no send-reading load limit: a first `sent.` load limit, one behind a spec with report-only load limits alone, or a load limit stated again behind a spec with none.
   Or the push lifts the tally's `sent_ttl_ms`.
 
-- **A load limit that a push states anew beside load limits that stood** reads a tally that stood, with its sends.
-  It is new under another admission's name, under another role, or with its first `sent.` metric.
+- **A load limit that a push states anew beside send-reading load limits that stood** reads a tally that stood, with its sends.
+  It is new under another admission's name or under another role.
 
 - **Such a load limit can start with no send too.**
   It does where no tally of the spec before stands under its `sent_ttl_ms` and `sent_report_delay_ms`, and the push leaves none with no time limit behind.
