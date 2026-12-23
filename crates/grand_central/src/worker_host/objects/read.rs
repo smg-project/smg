@@ -125,16 +125,14 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn draining_control_rows(&self) -> Vec<(WorkerId, Option<u32>, usize)> {
+    pub(crate) fn draining_control_rows(&self) -> Vec<(WorkerId, Option<u32>, bool)> {
         let (_turn, held) = (self.turn.lock(), self.held.read());
-        held.objects
-            .iter()
-            .filter(|(_, (_, l))| {
-                l.object.status() == ObjectStatus::Draining
-                    && l.remainder.maker == crate::store::Registrant::Control
-            })
-            .map(|(&id, (_, l))| (id, l.remainder.drain_settle_secs, l.count.0.load()))
-            .collect()
+        let rows = held.objects.iter().filter_map(|(&id, (_, l))| {
+            let ok = l.object.status() == ObjectStatus::Draining
+                && l.remainder.maker == crate::store::Registrant::Control;
+            ok.then(|| (id, l.remainder.drain_settle_secs, l.count.0.load() > 0))
+        });
+        rows.collect()
     }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows

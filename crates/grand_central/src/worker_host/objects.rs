@@ -387,7 +387,7 @@ pub struct Objects<G> {
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
     #[cfg(feature = "controller")]
-    idle: Arc<host_count::IdleWake>,
+    pub(crate) idle: Arc<host_count::IdleWake>,
 }
 
 impl<G> fmt::Debug for Objects<G> {

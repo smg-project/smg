@@ -60,6 +60,10 @@ mod turn;
 const URL: &str = "grpc://10.0.0.5:8000";
 const TERM: u64 = 7;
 
+pub(super) fn on_load_read(id: WorkerId, load: usize) {
+    drain::on_load_read(id, load);
+}
+
 fn operator() -> Principal {
     told("operator-a")
 }

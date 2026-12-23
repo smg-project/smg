@@ -611,10 +611,9 @@ impl Shared {
     }
 
     pub(crate) async fn run_drains(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        let (door, led) = (Arc::clone(&self.door), self.role.clone());
         let by = Principal::replica(&self.controller_id);
-        let led = self.role.clone();
-        Arc::clone(&self.door)
-            .run_drains(by, move || self.writes_under(Instant::now()), led, stop)
+        door.run_drains(by, move || self.writes_under(Instant::now()), led, stop)
             .await;
     }
 }

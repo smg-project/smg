@@ -136,6 +136,21 @@ impl<G: Generation> Objects<G> {
         self.take_decided(store, &mut before, term)
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn remove_idle_under(
+        &self,
+        store: &MemoryStore,
+        (id, rev, term): (WorkerId, u64, u64),
+    ) -> Option<MembershipChange> {
+        let _turn = self.turn.lock();
+        let mut before = self.row_before(id).filter(|b| b.revision == rev)?;
+        let _booking = self.idle.booking.write();
+        if self.load_of(id) != 0 {
+            return None;
+        }
+        self.take_decided(store, &mut before, Some(term))
+    }
+
     fn guarded(&self, id: WorkerId, revision: u64) -> Option<WorkerRow> {
         let row = self.row(id)?;
         (row.revision == revision).then_some(row)

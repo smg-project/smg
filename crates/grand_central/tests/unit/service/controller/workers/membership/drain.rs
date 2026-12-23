@@ -17,6 +17,7 @@ use crate::{
     },
     store::Hand,
     tests::logs::CapturedLogs,
+    worker_host::{Members, Objects},
 };
 
 fn drain_request(row: &proto::WorkerRow) -> proto::DeregisterWorkerRequest {
@@ -1303,4 +1304,371 @@ async fn temporary_fence_closure_preserves_drain_deadline_and_counted_state() {
     );
 
     runner.stop().await;
+}
+
+type LoadReadHook = Box<dyn FnMut(WorkerId, usize)>;
+
+thread_local! {
+    static LOAD_READS: RefCell<usize> = const { RefCell::new(0) };
+    static LOAD_READ_HOOK: RefCell<Option<LoadReadHook>> = RefCell::new(None);
+}
+
+pub(super) fn on_load_read(id: WorkerId, load: usize) {
+    LOAD_READS.with(|reads| *reads.borrow_mut() += 1);
+    let hook = LOAD_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook(id, load);
+        LOAD_READ_HOOK.with(|slot| {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = Some(hook);
+            }
+        });
+    }
+}
+
+struct ClearLoadReadHook;
+
+impl Drop for ClearLoadReadHook {
+    fn drop(&mut self) {
+        LOAD_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn with_load_read_hook(hook: impl FnMut(WorkerId, usize) + 'static) -> ClearLoadReadHook {
+    LOAD_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    ClearLoadReadHook
+}
+
+fn take_load_reads() -> usize {
+    LOAD_READS.with(|reads| std::mem::replace(&mut *reads.borrow_mut(), 0))
+}
+
+fn restore_hello_lease(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    gateway: GatewayId,
+    lease_id: u64,
+    lease_term: u64,
+    worker_id: u64,
+    now: Instant,
+) -> u32 {
+    let assertion = proto::LeaseAssertion {
+        lease: Some(proto::Lease {
+            id: lease_id,
+            kind: proto::LeaseKind::Credit as i32,
+            side: proto::Side::Single as i32,
+            term: lease_term,
+            ..Default::default()
+        }),
+        worker_id,
+        dispatched: true,
+        ..Default::default()
+    };
+    let hello = proto::Hello {
+        lease_count: 1,
+        ..Default::default()
+    };
+    let mut pages = hello_pages::Pages::counted(&hello, PAGED_FROM)
+        .expect("valid hello")
+        .expect("paged hello");
+    pages
+        .page(&proto::HelloPage {
+            leases: vec![assertion],
+            last: true,
+            ..Default::default()
+        })
+        .expect("valid page");
+    let listed = |id, rank| objects.lists_rank(id, rank);
+    let hand = Hand::new(gateway);
+    let mut restored = 0;
+    for step in pages.steps() {
+        restored += hello_pages::restore(store, &hand, listed, step, now);
+    }
+    restored
+}
+
+fn complete_lease_for(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, lease: LeaseId) {
+    let outcome = Outcome {
+        side: Side::Single,
+        served: worker,
+        status: 200,
+        class: TransportClass::Ok,
+        ttft_micros: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        duration_micros: 0,
+        tokens_cached: 0,
+    };
+    assert!(store.completed(gateway, lease, &outcome));
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_second_restore_and_retained_handle_prevent_premature_idle_removal() {
+    let (store, door) = door();
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(10),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let id = WorkerId(row.id);
+    door.deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+
+    // Capture a retained count handle before an in-place rebuild replaces Laid.
+    let retained = door.objects.count_of(id).expect("count handle");
+    let patch = proto::PatchWorkerRequest {
+        worker_id: row.id,
+        labels: [("tier".to_owned(), "gold".to_owned())].into(),
+        revision: row.revision,
+        ..Default::default()
+    };
+    door.patch(&operator(), under(TERM), &patch)
+        .expect("rebuilt");
+
+    let now = time::Instant::now().into_std();
+    let lease_one = (TERM << LeaseId::MINTED_UNDER) | 1;
+    let lease_two = (TERM << LeaseId::MINTED_UNDER) | 2;
+    assert_eq!(
+        restore_hello_lease(
+            &store,
+            &door.objects,
+            GatewayId(1),
+            lease_one,
+            TERM,
+            row.id,
+            now
+        ),
+        1
+    );
+    complete_lease_for(&store, GatewayId(1), id, LeaseId(lease_one));
+    assert_eq!(door.active_leases(id), 0);
+
+    // Gateway 2 restores a second lease between the final zero-load check and removal.
+    let hook_store = Arc::clone(&store);
+    let hook_objects = Arc::clone(&door.objects);
+    let zero_reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&zero_reads);
+    {
+        let _guard = with_load_read_hook(move |seen_id, load| {
+            if seen_id == id && load == 0 && seen_reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                assert_eq!(
+                    restore_hello_lease(
+                        &hook_store,
+                        &hook_objects,
+                        GatewayId(2),
+                        lease_two,
+                        TERM,
+                        row.id,
+                        now,
+                    ),
+                    1
+                );
+            }
+        });
+        door.sweep_drains(&Principal::replica("controller-0"), &under(TERM), now);
+    }
+    assert!(
+        zero_reads.load(Ordering::SeqCst) >= 2,
+        "final idle check hook ran"
+    );
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "concurrent second gateway restore must abort early idle removal before deadline"
+    );
+    assert_eq!(door.active_leases(id), 1);
+
+    // Completing Gateway 2's lease while a retained handle books before removal also aborts.
+    complete_lease_for(&store, GatewayId(2), id, LeaseId(lease_two));
+    assert_eq!(door.active_leases(id), 0);
+    let retained_hook = Arc::clone(&retained);
+    let retained_reads = Arc::new(AtomicUsize::new(0));
+    let seen_retained = Arc::clone(&retained_reads);
+    {
+        let _guard = with_load_read_hook(move |seen_id, load| {
+            if seen_id == id && load == 0 && seen_retained.fetch_add(1, Ordering::SeqCst) == 1 {
+                retained_hook.booked();
+            }
+        });
+        door.sweep_drains(
+            &Principal::replica("controller-0"),
+            &under(TERM),
+            now + Duration::from_secs(5),
+        );
+    }
+    assert!(
+        retained_reads.load(Ordering::SeqCst) >= 2,
+        "retained handle hook ran"
+    );
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "booking via retained handle from before rebuild must abort early idle removal"
+    );
+    assert_eq!(door.active_leases(id), 1);
+
+    // Once the retained booking frees, verify an in-flight booking lock also fences removal.
+    retained.freed();
+    let obj_id = door.objects.object(id).expect("object id");
+    let worker_obj = door
+        .objects
+        .registry()
+        .get(&obj_id)
+        .expect("standing object");
+    let door = Arc::new(door);
+    thread::scope(|scope| {
+        let guard = door.objects.idle.booking.read();
+        let door_ref = Arc::clone(&door);
+        let sweeper = scope.spawn(move || {
+            door_ref.sweep_drains(
+                &Principal::replica("controller-0"),
+                &under(TERM),
+                now + Duration::from_secs(5),
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while door.objects.idle.booking.try_read().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "remove_idle_under did not block on booking.write() while booking.read() was held"
+            );
+            thread::yield_now();
+        }
+        worker_obj.increment_load();
+        drop(guard);
+        sweeper.join().expect("sweeper finished");
+    });
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "in-flight booking under booking.read() must abort remove_idle_under"
+    );
+
+    worker_obj.decrement_load();
+    door.sweep_drains(
+        &Principal::replica("controller-0"),
+        &under(TERM),
+        now + Duration::from_secs(5),
+    );
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "draining worker removes once the final concurrent booking finishes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_term_booking_notification_does_not_bypass_new_term_drain_window_after_reelection() {
+    let (store, door) = door();
+    let door = Arc::new(door);
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(10),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let id = WorkerId(row.id);
+    door.deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+
+    let now = time::Instant::now().into_std();
+    let old_lease = (TERM << LeaseId::MINTED_UNDER) | 1;
+    assert_eq!(
+        restore_hello_lease(
+            &store,
+            &door.objects,
+            GatewayId(1),
+            old_lease,
+            TERM,
+            row.id,
+            now
+        ),
+        1
+    );
+    assert_eq!(door.active_leases(id), 1);
+
+    // Old-term lease is released by finish_term before any sweep consumes idle.booked.
+    assert!(
+        store.finish_term(|| false),
+        "finish_term released old leases"
+    );
+    assert_eq!(door.active_leases(id), 0);
+
+    let next_term = TERM + 1;
+    MemoryStore::set_term(store.as_ref(), next_term);
+    let term = Arc::new(AtomicU64::new(next_term));
+    let runner = DrainRunner::start(&door, &term);
+    settle_task().await;
+
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "stale old-term booking notification must not mark new-term zero-load drain as counted"
+    );
+
+    time::advance(Duration::from_secs(9)).await;
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "new-term drain must keep waiting until its full drain window elapses"
+    );
+
+    time::advance(Duration::from_secs(1)).await;
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "new-term drain removes once its full drain window elapses"
+    );
+
+    runner.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_many_idle_workers_reads_load_in_constant_time_per_rpc() {
+    let (_store, door) = door();
+    let count = 20_usize;
+    let mut rows = Vec::with_capacity(count);
+    for i in 0..count {
+        let url = format!("grpc://10.0.0.{}:8000", 10 + i);
+        let spec = proto::WorkerSpec {
+            drain_settle_secs: Some(60),
+            ..unchecked(&url)
+        };
+        rows.push(row_of(
+            &door
+                .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+                .expect("registered"),
+        ));
+    }
+
+    let mut per_rpc = Vec::with_capacity(count);
+    for row in &rows {
+        let _ = take_load_reads();
+        door.deregister(&operator(), under(TERM), &drain_request(row))
+            .expect("draining");
+        per_rpc.push(take_load_reads());
+    }
+
+    let max_reads = *per_rpc.iter().max().expect("non-empty");
+    let total_reads: usize = per_rpc.iter().sum();
+    assert!(
+        max_reads <= 3,
+        "each idle drain RPC must do O(1) load reads (<= 3), got per_rpc={per_rpc:?} (total={total_reads})"
+    );
+    assert_eq!(
+        per_rpc[count - 1],
+        per_rpc[0],
+        "the last idle drain RPC must read the same constant number of loads as the first"
+    );
+    assert_eq!(door.objects.idle.uncounted.load(Ordering::SeqCst), count);
+    assert_eq!(door.objects.idle.armed.load(Ordering::SeqCst), 0);
 }
