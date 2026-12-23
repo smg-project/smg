@@ -106,6 +106,7 @@ fn the_kv_series_read_as_the_worker_crates_own_writes() {
             sequence: 1,
             clears: false,
             snapshot: None,
+            publisher_incarnation: 0,
         },
         &mut |lane| {
             let mut map = std::mem::take(lane.map());
@@ -120,6 +121,7 @@ fn the_kv_series_read_as_the_worker_crates_own_writes() {
             sequence: 5,
             clears: false,
             snapshot: None,
+            publisher_incarnation: 0,
         },
         &mut |_| {},
     );
@@ -130,6 +132,7 @@ fn the_kv_series_read_as_the_worker_crates_own_writes() {
             sequence: 5,
             clears: false,
             snapshot: None,
+            publisher_incarnation: 0,
         },
         &mut |_| {},
     );
@@ -233,6 +236,7 @@ fn dp_ranks_export_per_rank_index_gauges_and_rank_zero_stream_counters() {
                 sequence: seq,
                 clears: false,
                 snapshot: None,
+                publisher_incarnation: 0,
             },
             &mut |lane| {
                 if seq == 1 {

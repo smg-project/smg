@@ -365,6 +365,7 @@ fn hybrid_group_views_recover_across_gap_replay_and_duplicate_skip() {
             applied: 2,
             replay_pending: true,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(rig.indexed_blocks(0), 4);
@@ -393,6 +394,7 @@ fn hybrid_group_views_recover_across_gap_replay_and_duplicate_skip() {
             applied: 3,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -439,6 +441,7 @@ fn hybrid_group_views_recover_across_gap_replay_and_duplicate_skip() {
             applied: 4,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -494,6 +497,7 @@ fn hybrid_group_views_clear_completely_across_publisher_restarts() {
             applied: 0,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(rig.raw_overlaps(&old_h), BTreeMap::new());
@@ -565,6 +569,7 @@ fn hybrid_group_views_clear_completely_across_publisher_restarts() {
             applied: 2,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(rig.raw_overlaps(&mid5_h), BTreeMap::new());
@@ -640,6 +645,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
             applied: 40,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(
@@ -700,6 +706,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
             applied: 71,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(rig.tables.resyncs(ResyncReason::Snapshot), 2);
@@ -736,6 +743,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
             applied: 72,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(rig.capped_overlap(row, &repl_h), Cap { depth: 4, by: None });
@@ -935,6 +943,7 @@ fn lora_and_cache_salt_namespaces_stay_isolated_across_gap_replay_duplicates_and
             applied: 0,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(rig.raw_overlaps(&h_a), BTreeMap::new());
@@ -1027,6 +1036,7 @@ fn single_dp_rank_restart_preserves_sibling_ranks_lora_and_salted_namespaces() {
             applied: 0,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(
@@ -1035,6 +1045,7 @@ fn single_dp_rank_restart_preserves_sibling_ranks_lora_and_salted_namespaces() {
             applied: 3,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!((rig.indexed_blocks(0), rig.indexed_blocks(1)), (1, 7));
@@ -1067,6 +1078,7 @@ fn single_dp_rank_restart_preserves_sibling_ranks_lora_and_salted_namespaces() {
             applied: 2,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!((rig.indexed_blocks(0), rig.indexed_blocks(1)), (1, 8));

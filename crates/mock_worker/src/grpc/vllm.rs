@@ -1769,16 +1769,20 @@ mod tests {
         }
         let expected = [0, 64, 16, 64, 16, 16, 16, 16, 32, 64, 0, 64, 0, 64, 0].map(Some);
         assert_eq!(cached, expected);
-        let stored = loop {
-            let batch = events.next().await.expect("an item").expect("a batch");
-            let stored = batch.events.into_iter().find_map(|event| match event.data {
-                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
-                _ => None,
-            });
-            if let Some(stored) = stored {
-                break stored;
+        let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let batch = events.next().await.expect("an item").expect("a batch");
+                let stored = batch.events.into_iter().find_map(|event| match event.data {
+                    Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                    _ => None,
+                });
+                if let Some(stored) = stored {
+                    break stored;
+                }
             }
-        };
+        })
+        .await
+        .expect("a stored batch in time");
         assert_eq!(stored.blocks[1].token_ids, [9; 16]);
     }
 
