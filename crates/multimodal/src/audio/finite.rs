@@ -29,44 +29,24 @@ thread_local! {
 #[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2")))]
 fn all_finite_f32_exact_block_compiled(block: &[f32]) -> bool {
     const EXP_MASK: u32 = 0x7f80_0000;
-    let mut acc0 = [0_u32; 8];
-    let mut acc1 = [0_u32; 8];
-    let mut acc2 = [0_u32; 8];
-    let mut acc3 = [0_u32; 8];
-    let (quads, rest) = block.as_chunks::<32>();
-    for quad in quads {
-        let [b0, b1, b2, b3]: [[u32; 8]; 4] = bytemuck::must_cast(*quad);
-        for i in 0..8 {
-            acc0[i] = acc0[i].max(b0[i] & EXP_MASK);
-            acc1[i] = acc1[i].max(b1[i] & EXP_MASK);
-            acc2[i] = acc2[i].max(b2[i] & EXP_MASK);
-            acc3[i] = acc3[i].max(b3[i] & EXP_MASK);
-        }
-    }
-    let (vecs, rem) = rest.as_chunks::<8>();
+    let mut max_exp = [0_u32; 8];
+    let (vecs, rem) = block.as_chunks::<8>();
     for vec in vecs {
         let bits: [u32; 8] = bytemuck::must_cast(*vec);
-        for i in 0..8 {
-            acc0[i] = acc0[i].max(bits[i] & EXP_MASK);
+        for (m, b) in max_exp.iter_mut().zip(bits) {
+            *m = (*m).max(b & EXP_MASK);
         }
     }
-    for i in 0..8 {
-        if acc0[i].max(acc1[i]).max(acc2[i].max(acc3[i])) == EXP_MASK {
-            return false;
-        }
-    }
-    all_finite_f32_scalar(rem)
+    !max_exp.into_iter().any(|m| m == EXP_MASK) && all_finite_f32_scalar(rem)
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2")))]
 fn all_finite_f32_compiled_avx2(samples: &[f32]) -> bool {
-    #[cfg(test)]
-    if samples.len() >= 8 {
-        AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
-    }
     if samples.len() < 8 {
         return all_finite_f32_scalar(samples);
     }
+    #[cfg(test)]
+    AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
     const EARLY_EXIT_BLOCK: usize = 4_096;
 
     // Switch to exact bitwise scanning after any finite-block sum overflow so worst-case
