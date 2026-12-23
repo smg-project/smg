@@ -370,7 +370,7 @@ impl AppliedSpec {
             // Before the keep, else the count its own admission reads takes over the one a kept
             // profile reads, and the check below drops the variant.
             spec.engine.share_admitted(&self.engine);
-            spec.keep_from(self);
+            spec.engine.keep_from(&self.engine, |_| true, false);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
             let same = kept.len() == own.len()
                 && kept
@@ -401,7 +401,7 @@ impl AppliedSpec {
             });
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
-        self.engine.keep_from(&standing.engine, same);
+        self.engine.keep_from(&standing.engine, same, true);
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.

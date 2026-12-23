@@ -243,6 +243,7 @@ fn snapshot_chunk(sequence: u64) -> BatchFacts {
         snapshot: Some(SnapshotChunk {
             unknown_before: false,
         }),
+        publisher_incarnation: 0,
     }
 }
 
@@ -253,6 +254,7 @@ fn assert_cursor(store: &Kept, id: WorkerId, rank: u16, applied: u64) {
             applied,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }

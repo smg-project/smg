@@ -131,8 +131,11 @@ This holds there in this build:
   A request that states none is charged one request and no token.
 
 - A limit of tokens trues a request up at its lease's end, so the pick of a request that it charges takes a lease.
-  A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
+  An end that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
   A pair settles at its decode's end.
+
+- An end that is not `TransportClass::Ok` refunds no input and confirms no cached estimate: it takes the output and any prompt overrun.
+  A handle dropped with counts and no report ends `TransportClass::Cancelled`.
 
 - Under such a spec a placement that holds a lease asks its host for the request's end.
   `Placement::owes_events` answers `true`, and the handle of `RequestEnd::of` is not empty.
@@ -847,6 +850,12 @@ stages.scorer_with("least-pending", |build| {
 
 - A plugin's scorer or picker that forwards names such a part.
   Behind a spec that builds it anew, the plugin still hears the end of a lease it heard issued: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps).
+
+- A host stage wrapping a plugin's scorer or picker must visit that inner stage and its forwarded events in `Lifecycle::forwards_to`.
+  The default visits `lasting_part` with `EventSet::ALL`, which skips a quiet adapter's fallback when sizing sends and hides narrower forwarding on reload.
+
+- Use `Forwarding::stage` for a single child or interchangeable siblings whose visit order does not matter.
+  Use `Forwarding::slot` with a stable slot id when siblings play distinct roles, so swapping their forwarded events triggers a rebuild regardless of traversal order.
 
 - A scorer of your own has a place for a pick's overlap too: `Scorer::states_overlap` and `Scorer::said`.
   Both have a default that says nothing, and no entry of the engine asks them now.

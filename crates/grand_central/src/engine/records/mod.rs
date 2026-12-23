@@ -8,14 +8,14 @@ pub(crate) mod with_shadow;
 
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     mem,
     num::NonZeroU64,
     ptr,
     rc::Rc,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::LoadSnapshot,
+    load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -53,7 +53,7 @@ use super::{
 use crate::{
     document::spec::AppliedSpec,
     load::{
-        load_report::{sampled_row, signal_values_with_freshness},
+        load_report::{load_row_of, load_row_regular, sampled_row, signal_values_with_freshness},
         ReportSignals, SignalCells, SignalColumn,
     },
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
@@ -78,6 +78,8 @@ pub fn worker_rank(worker: &dyn Worker) -> u16 {
 #[derive(Debug)]
 pub struct DecisionClock {
     origin: Instant,
+    /// Packed timestamp from `smg_worker`'s load-clock anchor to `origin`, or `i64::MIN`.
+    origin_packed: i64,
     pools: AtomicU64,
 }
 
@@ -88,8 +90,10 @@ impl DecisionClock {
     pub fn new() -> Self {
         let now = Instant::now();
         let history = Duration::from_millis(u64::from(LOAD_REPORT_CLOCK_HISTORY_MS));
+        let origin = now.checked_sub(history).unwrap_or(now);
         Self {
-            origin: now.checked_sub(history).unwrap_or(now),
+            origin,
+            origin_packed: load_clock_packed(origin).unwrap_or(i64::MIN),
             pools: AtomicU64::new(0),
         }
     }
@@ -102,6 +106,7 @@ impl DecisionClock {
     pub(crate) fn from_origin(origin: Instant) -> Self {
         Self {
             origin,
+            origin_packed: load_clock_packed(origin).unwrap_or(i64::MIN),
             pools: AtomicU64::new(0),
         }
     }
@@ -110,6 +115,23 @@ impl DecisionClock {
     #[must_use]
     pub fn micros(&self, at: Instant) -> u64 {
         u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
+    }
+
+    #[inline(always)]
+    fn micros_from_origin(origin_packed: i64, oldest_packed: i64) -> Option<u64> {
+        if oldest_packed == i64::MIN {
+            return None;
+        }
+        let diff = oldest_packed.checked_sub(origin_packed)?;
+        Some(if diff <= 0 { 0 } else { (diff as u64) >> 10 })
+    }
+
+    #[inline(always)]
+    fn micros_from_anchor(&self, oldest_packed: i64) -> Option<u64> {
+        if self.origin_packed == i64::MIN {
+            return None;
+        }
+        Self::micros_from_origin(self.origin_packed, oldest_packed)
     }
 
     #[inline]
@@ -430,13 +452,20 @@ impl<'a> Live<'a> {
                     self.stamp(row);
                 }
             }
+        } else if AGED {
+            self.stamp_states(rows, states);
         } else {
             for (row, state) in rows.iter_mut().zip(states) {
                 Self::state_as(state.as_ref(), row);
-                if AGED {
-                    self.stamp(row);
-                }
             }
+        }
+    }
+
+    #[inline(never)]
+    fn stamp_states(&self, rows: &mut [Candidate], states: &[Arc<WorkerRuntime>]) {
+        for (row, state) in rows.iter_mut().zip(states) {
+            Self::state_as(state.as_ref(), row);
+            self.stamp(row);
         }
     }
 
@@ -446,9 +475,9 @@ impl<'a> Live<'a> {
     }
 
     /// Writes `row`'s report age ([`Self::stamp`]) where the decision
-    /// stamps one ([`Self::stamps`]), asked once a record: for a record
-    /// copied from the list's rows of its snapshot by a draw or by
-    /// [`PoolRecords::read`] ([`Singly::write_as`]).
+    /// stamps one ([`Self::stamps`]), asked once a record: for a record a
+    /// draw writes ([`Singly::write_as`]) and for one [`PoolRecords::read`]
+    /// copies from the list's rows of its snapshot.
     #[inline]
     fn age(&self, row: &mut Candidate) {
         if self.stamps() {
@@ -459,10 +488,16 @@ impl<'a> Live<'a> {
     #[inline]
     fn stamp(&self, row: &mut Candidate) {
         if let Some(load) = &mut row.load {
-            let micros = self.now_micros.saturating_sub(row.load_sampled_at_micros);
-            load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
+            load.report_age_ms = report_age_ms(self.now_micros, row.load_sampled_at_micros);
         }
     }
+}
+
+#[inline(always)]
+fn report_age_ms(now_micros: u64, sampled_at_micros: u64) -> u32 {
+    let max_micros = u64::from(u32::MAX) * 1_000;
+    let micros = now_micros.saturating_sub(sampled_at_micros).min(max_micros);
+    (micros / 1_000) as u32
 }
 
 #[inline(always)]
@@ -488,13 +523,57 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
-/// Writes `worker`'s report into `row` and returns whether it found one.
-/// One lookup takes the current report or the last one kept after a failed
-/// fetch, with its publication number ([`LoadSnapshot::scored_and_window`]). A
-/// decode worker's row takes its decode position too. The decision sets its
-/// age ([`Live::age`]).
-#[inline]
-fn report_into(
+#[inline(always)]
+fn apply_scored_row(scored: &ScoredRow, sampled_at_micros: u64, row: &mut Candidate) {
+    if row.role == Role::Decode {
+        row.decode_slot = scored.decode_slot;
+    }
+    row.load = Some(load_row_of(
+        &scored.summary,
+        row.role,
+        scored.summary.source.into(),
+    ));
+    row.load_sampled_at_micros = sampled_at_micros;
+    row.load_publication = scored.publication.get();
+}
+
+#[inline(always)]
+fn apply_scored_row_regular<const STAMPS: bool>(
+    scored: &ScoredRow,
+    sampled_at_micros: u64,
+    now_micros: u64,
+    row: &mut Candidate,
+) {
+    let report_age_ms = if STAMPS {
+        report_age_ms(now_micros, sampled_at_micros)
+    } else {
+        0
+    };
+    row.load = Some(load_row_regular(&scored.summary, report_age_ms));
+    row.load_sampled_at_micros = sampled_at_micros;
+    row.load_publication = scored.publication.get();
+}
+
+/// Writes `worker`'s snapshot running window into `row` when one is stated, keeping the
+/// registration window already in `row` otherwise.
+#[inline(never)]
+fn apply_window(
+    scored: Option<&ScoredRow>,
+    worker: &dyn Worker,
+    loads: &LoadSnapshot,
+    row: &mut Candidate,
+) {
+    if let Some(window) = scored
+        .and_then(|s| (s.summary.max_running > 0).then_some(s.summary.max_running))
+        .or_else(|| loads.scored_and_window(worker).1)
+    {
+        row.running_window = window;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn report_into_slow(
     worker: &Arc<dyn Worker>,
     loads: &LoadSnapshot,
     clock: &DecisionClock,
@@ -513,6 +592,30 @@ fn report_into(
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = sample.publication;
+    true
+}
+
+/// Writes `worker`'s report into `row` and returns whether it found one.
+/// One lookup takes the current report or the last one kept after a failed
+/// fetch, with its publication number ([`LoadSnapshot::scored_row_for`]). A
+/// decode worker's row takes its decode position too. The decision sets its
+/// age ([`Live::age`]).
+#[inline]
+fn report_into(
+    worker: &Arc<dyn Worker>,
+    loads: &LoadSnapshot,
+    clock: &DecisionClock,
+    row: &mut Candidate,
+) -> bool {
+    let Some(scored) = loads.scored_row_for(worker.as_ref()) else {
+        apply_window(None, worker.as_ref(), loads, row);
+        return false;
+    };
+    let Some(sampled_at_micros) = clock.micros_from_anchor(scored.oldest_packed) else {
+        return report_into_slow(worker, loads, clock, row);
+    };
+    apply_scored_row(scored, sampled_at_micros, row);
+    apply_window(Some(scored), worker.as_ref(), loads, row);
     true
 }
 
@@ -660,6 +763,7 @@ type Held = Guard<Option<Arc<Reported>>>;
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     regular: bool,
+    has_capacity_limits: bool,
     ids: Box<[WorkerId]>,
     demand_facts: Option<Box<[DemandFacts]>>,
     least: LeastStated,
@@ -672,7 +776,9 @@ pub struct PoolRecords {
     generation: u64,
     signals: Arc<[SignalColumn]>,
     reported: ArcSwapOption<Reported>,
-    converting: Mutex<LookUps>,
+    /// Pointer of the snapshot stored in `reported`, so unconverted draws skip `ArcSwap::load`.
+    reported_snapshot: AtomicUsize,
+    converting: Mutex<()>,
     conversions: AtomicU64,
     serial: NonZeroU64,
     summary: Option<Arc<PoolRoutingSummary>>,
@@ -757,8 +863,9 @@ impl PoolRecords {
                 }
             })
             .collect();
+        let has_capacity_limits = spec.engine().has_capacity_limits();
         // Only a `has-capacity` with limits reads the window: a spec with none pays nothing here.
-        if spec.engine().has_capacity_limits() {
+        if has_capacity_limits {
             for (row, worker) in fixed.iter_mut().zip(workers) {
                 row.running_window = worker.metadata().running_window.map_or(0, u32::from);
             }
@@ -798,6 +905,7 @@ impl PoolRecords {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
+            has_capacity_limits,
             fixed,
             ids,
             demand_facts,
@@ -815,7 +923,8 @@ impl PoolRecords {
                 Arc::default()
             },
             reported: ArcSwapOption::empty(),
-            converting: Mutex::new(LookUps::default()),
+            reported_snapshot: AtomicUsize::new(0),
+            converting: Mutex::new(()),
             conversions: AtomicU64::new(0),
             serial: serial(),
             summary: None,
@@ -1140,7 +1249,7 @@ impl PoolRecords {
     }
 
     /// How many times the list's reports were converted so far: once for each load snapshot a
-    /// decision wrote every record under ([`Self::write`]) or the list's draws paid for.
+    /// decision wrote every record under ([`Self::write`], a widened draw, or signal cells).
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.conversions.load(Ordering::Relaxed)
@@ -1230,7 +1339,7 @@ impl PoolRecords {
                 let r = if let Some(r) = held.as_deref().filter(|r| r.is_of(loads)) {
                     r
                 } else {
-                    converted = self.convert(workers, loads, live, &held, self.fixed.len() as u32);
+                    converted = self.convert(workers, loads, live, &held);
                     let Some(r) = converted.as_deref() else {
                         let rows = kept.taken();
                         rows.clear();
@@ -1374,8 +1483,7 @@ impl PoolRecords {
                 let reported = match held.as_deref().filter(|reported| reported.is_of(loads)) {
                     Some(reported) => Some(reported),
                     None => {
-                        converted =
-                            self.convert(workers, loads, live, &held, self.fixed.len() as u32);
+                        converted = self.convert(workers, loads, live, &held);
                         converted.as_deref()
                     }
                 };
@@ -1587,7 +1695,6 @@ impl PoolRecords {
         loads: &Arc<LoadSnapshot>,
         live: &Live<'_>,
         held: &Held,
-        looked_up: u32,
     ) -> Option<Arc<Reported>> {
         if held
             .as_deref()
@@ -1595,7 +1702,7 @@ impl PoolRecords {
         {
             return None;
         }
-        let mut claim = self.converting.try_lock()?;
+        let claim = self.converting.try_lock()?;
         let again = self.reported.load();
         if let Some(reported) = again.as_ref().filter(|reported| reported.is_of(loads)) {
             return Some(Arc::clone(reported));
@@ -1607,17 +1714,38 @@ impl PoolRecords {
         {
             return None;
         }
-        if !claim.paid(loads, looked_up, self.fixed.len()) {
-            return None;
-        }
         let mut all = true;
+        let scored_table = loads.scored_rows();
         let rows = self
             .fixed
             .iter()
             .zip(workers)
-            .map(|(fixed, worker)| {
+            .enumerate()
+            .map(|(at, (fixed, worker))| {
                 let mut row = *fixed;
-                all &= report_into(worker, loads, live.clock, &mut row);
+                let scored = match self.states.get(at) {
+                    Some(state) if state.load_key().slot().is_some() => {
+                        scored_table.get_arc(state.load_key(), worker)
+                    }
+                    _ => loads.scored_row_for(worker.as_ref()),
+                };
+                if let Some(scored) = scored {
+                    if let Some(sampled_at_micros) =
+                        live.clock.micros_from_anchor(scored.oldest_packed)
+                    {
+                        apply_scored_row(scored, sampled_at_micros, &mut row);
+                        if self.has_capacity_limits {
+                            apply_window(Some(scored), worker.as_ref(), loads, &mut row);
+                        }
+                    } else {
+                        all &= report_into_slow(worker, loads, live.clock, &mut row);
+                    }
+                } else {
+                    if self.has_capacity_limits {
+                        apply_window(None, worker.as_ref(), loads, &mut row);
+                    }
+                    all = false;
+                }
                 row
             })
             .collect();
@@ -1634,18 +1762,11 @@ impl PoolRecords {
             serial: serial(),
         });
         self.reported.store(Some(Arc::clone(&converted)));
+        self.reported_snapshot
+            .store(Arc::as_ptr(loads) as usize, Ordering::Release);
         self.conversions.fetch_add(1, Ordering::Relaxed);
         drop(claim);
         Some(converted)
-    }
-
-    #[inline(always)]
-    fn paid(&self, singly: &Singly<'_>) {
-        let (workers, live, looked_up) = (singly.workers, singly.live, singly.looked_up());
-        if let (Some(loads), true) = (live.loads, looked_up > 0) {
-            let held = self.reported.load();
-            let _ = self.convert(workers, loads, live, &held, looked_up);
-        }
     }
 
     /// The record [`Self::write`] would write at `position` for one decision, `None` past the end
@@ -1657,14 +1778,92 @@ impl PoolRecords {
         live: &Live<'_>,
         position: u32,
     ) -> Option<Candidate> {
-        let fixed = self.fixed.get(position as usize)?;
-        workers.get(position as usize)?;
-        let mut row = *fixed;
-        let singly = Singly::of_one(self, workers, live);
+        let at = position as usize;
+        let fixed = self.fixed.get(at)?;
+        let worker = workers.get(at)?;
+        if let Some(loads) = live.loads {
+            return self.read_with_loads(fixed, worker, live, loads);
+        }
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
         if live.rest {
-            singly.write_as::<true>(fixed, &mut row);
+            let mut row = *fixed;
+            row.health = Health {
+                healthy: true,
+                ..Health::default()
+            };
+            return Some(row);
+        }
+        let (health, in_flight) = object_stated(worker.as_ref());
+        if live.verdicts.is_some() || live.counts_sessions() {
+            return read_extra_fields(fixed, worker, live, health, in_flight);
+        }
+        let mut row = *fixed;
+        row.health = health;
+        row.in_flight = in_flight;
+        Some(row)
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches PoolRecords::read sret layout for a tail call"
+    )]
+    fn read_with_loads(
+        &self,
+        fixed: &Candidate,
+        worker: &Arc<dyn Worker>,
+        live: &Live<'_>,
+        loads: &Arc<LoadSnapshot>,
+    ) -> Option<Candidate> {
+        let at = fixed.position as usize;
+        let mut row;
+        let from_reported =
+            if self.reported_snapshot.load(Ordering::Acquire) == Arc::as_ptr(loads) as usize {
+                let held = self.reported.load();
+                if let Some(src) = held
+                    .as_deref()
+                    .filter(|reported| reported.is_of(loads))
+                    .and_then(|reported| reported.rows.get(at))
+                {
+                    row = *src;
+                    true
+                } else {
+                    row = *fixed;
+                    false
+                }
+            } else {
+                row = *fixed;
+                false
+            };
+        if live.rest {
+            live.object_as::<true>(None, worker.as_ref(), &mut row);
         } else {
-            singly.write_as::<false>(fixed, &mut row);
+            live.object_as::<false>(None, worker.as_ref(), &mut row);
+        }
+        if from_reported {
+            live.age(&mut row);
+        } else {
+            let scored = match self.states.get(at) {
+                Some(handle) if handle.load_key().slot().is_some() => {
+                    loads.scored_rows().get_arc(handle.load_key(), worker)
+                }
+                _ => loads.scored_row_for(worker.as_ref()),
+            };
+            if let Some(scored) = scored {
+                if let Some(sampled_at_micros) = live.clock.micros_from_anchor(scored.oldest_packed)
+                {
+                    apply_scored_row(scored, sampled_at_micros, &mut row);
+                    if self.has_capacity_limits {
+                        apply_window(Some(scored), worker.as_ref(), loads, &mut row);
+                    }
+                    live.stamp(&mut row);
+                } else if report_into_slow(worker, loads, live.clock, &mut row) {
+                    live.stamp(&mut row);
+                }
+            } else if self.has_capacity_limits {
+                apply_window(None, worker.as_ref(), loads, &mut row);
+            }
         }
         Some(row)
     }
@@ -1707,14 +1906,48 @@ impl PoolRecords {
         {
             return Some(HeldCells(Cells::Listed(held)));
         }
-        let paid = self.fixed.len() as u32;
-        if let Some(converted) = self.convert(workers, loads, live, &held, paid) {
+        if let Some(converted) = self.convert(workers, loads, live, &held) {
             return Some(HeldCells(Cells::Converted(converted)));
         }
         let mut own = CELLS.with(Cell::take);
         self.write_cells(workers, loads, live.clock, &mut own);
         Some(HeldCells(Cells::Own(own)))
     }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches PoolRecords::read sret layout for a tail call"
+)]
+fn read_extra_fields(
+    fixed: &Candidate,
+    worker: &Arc<dyn Worker>,
+    live: &Live<'_>,
+    mut health: Health,
+    in_flight: u32,
+) -> Option<Candidate> {
+    if let Some(overloaded) = live
+        .verdicts
+        .and_then(|v| v.overloaded(live.role, (fixed.id, fixed.dp_rank)))
+    {
+        health.overloaded = overloaded;
+    }
+    let session_in_flight = match live.counted_key {
+        Some(key) => u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX),
+        None => fixed.session_in_flight,
+    };
+    let active_sessions = if live.row.sessions() {
+        u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX)
+    } else {
+        fixed.active_sessions
+    };
+    let mut row = *fixed;
+    row.health = health;
+    row.in_flight = in_flight;
+    row.session_in_flight = session_in_flight;
+    row.active_sessions = active_sessions;
+    Some(row)
 }
 
 /// A pushed report counts only the rows it holds, so its own count cannot say a rank is still to
@@ -1758,39 +1991,24 @@ thread_local! {
     static CELLS: Cell<SignalCells> = Cell::new(SignalCells::default());
 }
 
-/// The first draw under a new snapshot must not convert the whole list, or one request would pay
-/// for every worker; the draw whose look-ups reach the list's length converts.
-#[derive(Debug, Default)]
-struct LookUps {
-    snapshot: Weak<LoadSnapshot>,
-    records: u32,
-}
-
-impl LookUps {
-    fn paid(&mut self, loads: &Arc<LoadSnapshot>, records: u32, list: usize) -> bool {
-        if !ptr::eq(self.snapshot.as_ptr(), Arc::as_ptr(loads)) {
-            *self = Self {
-                snapshot: Arc::downgrade(loads),
-                records: 0,
-            };
-        }
-        self.records = self.records.saturating_add(records);
-        self.records as usize >= list
-    }
-}
-
 struct Singly<'a> {
+    records: &'a PoolRecords,
     workers: &'a [Arc<dyn Worker>],
     live: &'a Live<'a>,
-    states: Option<&'a [Arc<WorkerRuntime>]>,
+    handles: &'a [Arc<WorkerRuntime>],
+    scored_table: Option<ScoredRowTable<'a>>,
     held: Option<Held>,
-    looked_up: Cell<u32>,
+    converted: OnceCell<Arc<Reported>>,
+    has_reported: Cell<bool>,
+    use_runtime: bool,
+    simple: bool,
 }
 
 impl<'a> Singly<'a> {
+    #[inline(always)]
     fn new(records: &'a PoolRecords, workers: &'a [Arc<dyn Worker>], live: &'a Live<'a>) -> Self {
-        let states = if live.rest { None } else { records.counted() };
-        Self::with(states, records, workers, live)
+        let use_runtime = !live.rest && records.counted().is_some();
+        Self::with(use_runtime, records, workers, live)
     }
 
     #[inline(always)]
@@ -1800,17 +2018,8 @@ impl<'a> Singly<'a> {
         live: &'a Live<'a>,
     ) -> Self {
         debug_assert!(records.states.is_empty() || records.summary.is_some());
-        let states = (!live.rest && !records.states.is_empty()).then_some(&*records.states);
-        Self::with(states, records, workers, live)
-    }
-
-    #[inline(always)]
-    fn of_one(
-        records: &'a PoolRecords,
-        workers: &'a [Arc<dyn Worker>],
-        live: &'a Live<'a>,
-    ) -> Self {
-        Self::with(None, records, workers, live)
+        let use_runtime = !live.rest && !records.states.is_empty();
+        Self::with(use_runtime, records, workers, live)
     }
 
     fn rested(
@@ -1819,33 +2028,274 @@ impl<'a> Singly<'a> {
         live: &'a Live<'a>,
     ) -> Self {
         debug_assert!(live.rest, "the caller asked: the decision's records rest");
-        Self::with(None, records, workers, live)
+        Self::with(false, records, workers, live)
     }
 
     #[inline(always)]
     fn with(
-        states: Option<&'a [Arc<WorkerRuntime>]>,
+        use_runtime: bool,
         records: &'a PoolRecords,
         workers: &'a [Arc<dyn Worker>],
         live: &'a Live<'a>,
     ) -> Self {
-        let held = live.loads.and_then(|loads| {
-            let held = records.reported.load();
-            held.as_deref()
-                .is_some_and(|reported| reported.is_of(loads))
-                .then_some(held)
-        });
+        let (held, scored_table) = match live.loads {
+            Some(loads) => {
+                let held = (records.reported_snapshot.load(Ordering::Acquire)
+                    == Arc::as_ptr(loads) as usize)
+                    .then(|| records.reported.load())
+                    .and_then(|held| {
+                        held.as_deref()
+                            .is_some_and(|reported| reported.is_of(loads))
+                            .then_some(held)
+                    });
+                let scored_table = held.is_none().then(|| loads.scored_rows());
+                (held, scored_table)
+            }
+            None => (None, None),
+        };
+        let has_reported = Cell::new(held.is_some());
         Self {
+            records,
             workers,
             live,
-            states,
+            handles: &records.states,
+            scored_table,
             held,
-            looked_up: Cell::new(0),
+            converted: OnceCell::new(),
+            has_reported,
+            use_runtime,
+            simple: !live.counts_sessions() && live.verdicts.is_none(),
         }
     }
 
-    fn looked_up(&self) -> u32 {
-        self.looked_up.get()
+    #[inline(always)]
+    fn held_simple_rows(&self) -> Option<&[Candidate]> {
+        if !self.live.rest && self.simple && !self.live.stamps() {
+            self.held
+                .as_deref()
+                .and_then(|held| held.as_deref())
+                .map(|reported| reported.rows.as_ref())
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn write_held_simple(&self, reported: &[Candidate], fixed: &Candidate, row: &mut Candidate) {
+        let at = fixed.position as usize;
+        let (Some(src), Some(state)) = (reported.get(at), self.handles.get(at)) else {
+            *row = *fixed;
+            return;
+        };
+        *row = *src;
+        Live::state_as(state.as_ref(), row);
+    }
+
+    #[inline(always)]
+    fn write_held_object_simple(
+        &self,
+        reported: &[Candidate],
+        fixed: &Candidate,
+        row: &mut Candidate,
+    ) {
+        let at = fixed.position as usize;
+        let (Some(src), Some(worker)) = (reported.get(at), self.workers.get(at)) else {
+            *row = *fixed;
+            return;
+        };
+        *row = *src;
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
+        (row.health, row.in_flight) = object_stated(worker.as_ref());
+    }
+
+    #[inline(always)]
+    fn fast_regular_parts(&self) -> Option<(ScoredRowTable<'a>, i64)> {
+        let origin = self.live.clock.origin_packed;
+        if !self.live.rest
+            && self.use_runtime
+            && !self.live.counts_sessions()
+            && self.records.regular
+            && !self.records.has_capacity_limits
+            && self.handles.len() == self.workers.len()
+            && origin != i64::MIN
+        {
+            self.scored_table.map(|table| (table, origin))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn fast_pair_parts<const REST: bool>(&self) -> Option<(ScoredRowTable<'a>, i64)> {
+        let origin = self.live.clock.origin_packed;
+        if (REST || (self.use_runtime && self.simple))
+            && !self.live.stamps()
+            && !self.records.has_capacity_limits
+            && self.handles.len() == self.workers.len()
+            && origin != i64::MIN
+        {
+            self.scored_table.map(|table| (table, origin))
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_whole(&self) {
+        if self.has_reported.get() {
+            return;
+        }
+        let Some(loads) = self.live.loads else {
+            return;
+        };
+        let held = self.records.reported.load();
+        let reported = match held.as_ref().filter(|reported| reported.is_of(loads)) {
+            Some(reported) => Some(Arc::clone(reported)),
+            None => self.records.convert(self.workers, loads, self.live, &held),
+        };
+        if let Some(reported) = reported {
+            if self.converted.set(reported).is_ok() {
+                self.has_reported.set(true);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_slow_report(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) {
+        if let Some(loads) = self.live.loads {
+            if report_into_slow(worker, loads, self.live.clock, row) {
+                self.live.age(row);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write_fast_regular<const CAN_WIDEN: bool, const STAMPS: bool, const VERDICTS: bool>(
+        &self,
+        table: ScoredRowTable<'a>,
+        origin_packed: i64,
+        fixed: &Candidate,
+        row: &mut Candidate,
+    ) {
+        if CAN_WIDEN && self.has_reported.get() {
+            let at = fixed.position as usize;
+            let Some(worker) = self.workers.get(at) else {
+                *row = *fixed;
+                return;
+            };
+            self.write_reported::<false>(at, fixed, worker, row);
+            return;
+        }
+        let at = fixed.position as usize;
+        let (Some(worker), Some(state)) = (self.workers.get(at), self.handles.get(at)) else {
+            *row = *fixed;
+            return;
+        };
+        let state = state.as_ref();
+        let key = state.load_key();
+        let in_flight = state.load();
+        *row = *fixed;
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
+        row.health = Health {
+            healthy: true,
+            ..Health::default()
+        };
+        row.in_flight = u32::try_from(in_flight).unwrap_or(u32::MAX);
+        if VERDICTS {
+            if let Some(overloaded) = self
+                .live
+                .verdicts
+                .and_then(|v| v.overloaded(self.live.role, (row.id, row.dp_rank)))
+            {
+                row.health.overloaded = overloaded;
+            }
+        }
+        let scored = if key.slot().is_some() {
+            table.get_arc(key, worker)
+        } else {
+            self.live
+                .loads
+                .and_then(|loads| loads.scored_row_for(worker.as_ref()))
+        };
+        if let Some(scored) = scored {
+            if let Some(sampled_at_micros) =
+                DecisionClock::micros_from_origin(origin_packed, scored.oldest_packed)
+            {
+                apply_scored_row_regular::<STAMPS>(
+                    scored,
+                    sampled_at_micros,
+                    self.live.now_micros,
+                    row,
+                );
+            } else {
+                self.apply_slow_report(worker, row);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write_fast_regular_once<const STAMPS: bool>(
+        &self,
+        table: ScoredRowTable<'a>,
+        origin_packed: i64,
+        fixed: &Candidate,
+        row: &mut Candidate,
+        written: &mut [u32],
+        mark: u32,
+    ) {
+        if let Some(slot) = written.get_mut(fixed.position as usize) {
+            if *slot == mark {
+                return;
+            }
+            *slot = mark;
+        }
+        self.write_fast_regular::<true, STAMPS, false>(table, origin_packed, fixed, row);
+    }
+
+    #[inline(always)]
+    fn write_fast_pair<const REST: bool>(
+        &self,
+        table: ScoredRowTable<'a>,
+        origin_packed: i64,
+        fixed: &Candidate,
+        row: &mut Candidate,
+    ) {
+        let at = fixed.position as usize;
+        let (Some(worker), Some(state)) = (self.workers.get(at), self.handles.get(at)) else {
+            *row = *fixed;
+            return;
+        };
+        let state = state.as_ref();
+        let key = state.load_key();
+        *row = *fixed;
+        if REST {
+            row.health = Health {
+                healthy: true,
+                ..Health::default()
+            };
+        } else {
+            Live::state_as(state, row);
+        }
+        let scored = if key.slot().is_some() {
+            table.get_arc(key, worker)
+        } else {
+            self.live
+                .loads
+                .and_then(|loads| loads.scored_row_for(worker.as_ref()))
+        };
+        if let Some(scored) = scored {
+            if let Some(sampled_at_micros) =
+                DecisionClock::micros_from_origin(origin_packed, scored.oldest_packed)
+            {
+                apply_scored_row(scored, sampled_at_micros, row);
+            } else {
+                self.apply_slow_report(worker, row);
+            }
+        }
     }
 
     #[inline]
@@ -1869,43 +2319,94 @@ impl<'a> Singly<'a> {
     }
 
     #[inline(always)]
+    fn write_live<const REST: bool>(
+        &self,
+        at: usize,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+    ) {
+        if REST {
+            self.live.object_as::<true>(None, worker.as_ref(), row);
+        } else if self.use_runtime {
+            if let Some(state) = self.handles.get(at) {
+                if self.simple {
+                    Live::state_as(state.as_ref(), row);
+                } else {
+                    self.live
+                        .object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
+                }
+            } else {
+                self.live.object_as::<false>(None, worker.as_ref(), row);
+            }
+        } else {
+            self.live.object_as::<false>(None, worker.as_ref(), row);
+        }
+    }
+
+    #[inline(always)]
+    fn write_reported<const REST: bool>(
+        &self,
+        at: usize,
+        fixed: &Candidate,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+    ) {
+        let reported = match self.held.as_deref().and_then(|held| held.as_deref()) {
+            Some(reported) => reported.rows.get(at),
+            None => self
+                .converted
+                .get()
+                .and_then(|reported| reported.rows.get(at)),
+        };
+        if let Some(reported) = reported {
+            *row = *reported;
+            self.write_live::<REST>(at, worker, row);
+            self.live.age(row);
+        } else {
+            *row = *fixed;
+            self.write_live::<REST>(at, worker, row);
+        }
+    }
+
+    #[inline(always)]
     fn write_as<const REST: bool>(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;
         let Some(worker) = self.workers.get(at) else {
             *row = *fixed;
             return;
         };
-        let reported = self
-            .held
-            .as_deref()
-            .and_then(|held| held.as_deref())
-            .and_then(|reported| reported.rows.get(at));
-        let state = if REST { None } else { self.state_at(at) };
-        match reported {
-            Some(reported) => {
-                *row = *reported;
-                self.live.object_as::<REST>(state, worker.as_ref(), row);
-                self.live.age(row);
-            }
-            None => {
-                *row = *fixed;
-                if self.live.loads.is_none() {
-                    self.live.object_as::<REST>(state, worker.as_ref(), row);
-                    return;
-                }
-                self.looked_up.set(self.looked_up.get() + 1);
-                match state {
-                    Some(state) => self.live.write_counted(state, worker, row),
-                    None => self.live.write::<REST>(worker, row),
-                };
-            }
+        let Some(loads) = self.live.loads else {
+            *row = *fixed;
+            self.write_live::<REST>(at, worker, row);
+            return;
+        };
+        if self.has_reported.get() {
+            self.write_reported::<REST>(at, fixed, worker, row);
+            return;
         }
-    }
-
-    #[inline(always)]
-    fn state_at(&self, at: usize) -> Option<&'a WorkerRuntime> {
-        let states = self.states?;
-        states.get(at).map(|state| state.as_ref())
+        *row = *fixed;
+        self.write_live::<REST>(at, worker, row);
+        let scored = match (self.scored_table, self.handles.get(at)) {
+            (Some(table), Some(h)) if h.load_key().slot().is_some() => {
+                table.get_arc(h.load_key(), worker)
+            }
+            _ => loads.scored_row_for(worker.as_ref()),
+        };
+        if let Some(scored) = scored {
+            if let Some(sampled_at_micros) =
+                self.live.clock.micros_from_anchor(scored.oldest_packed)
+            {
+                apply_scored_row(scored, sampled_at_micros, row);
+                if self.records.has_capacity_limits {
+                    apply_window(Some(scored), worker.as_ref(), loads, row);
+                }
+                self.live.age(row);
+            } else {
+                self.apply_slow_report(worker, row);
+            }
+        } else if self.records.has_capacity_limits {
+            apply_window(None, worker.as_ref(), loads, row);
+        }
     }
 }
 
