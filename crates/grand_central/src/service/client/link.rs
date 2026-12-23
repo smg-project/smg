@@ -134,7 +134,18 @@ impl SpecPushes {
 impl Link {
     /// Readers wait without a bound, so the link's own keepalive ends a session gone silent.
     pub async fn connect(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
+        Self::connect_with_grpc_tls(endpoint, gateway_id, false).await
+    }
+
+    /// Like [`Link::connect`], advertising `x-smg-grpc-tls: 1` on `Decide` (and every later
+    /// [`Link::redial`]) when `dials_grpc_tls` is true.
+    pub async fn connect_with_grpc_tls(
+        endpoint: Endpoint,
+        gateway_id: &str,
+        dials_grpc_tls: bool,
+    ) -> Result<Self, Error> {
         let link = Self::idle();
+        link.state_grpc_tls(dials_grpc_tls);
         link.redial(endpoint, gateway_id).await?;
         Ok(link)
     }
@@ -151,7 +162,8 @@ impl Link {
         self.shared.state_breaker_settings(settings);
     }
 
-    pub(crate) fn state_grpc_tls(&self, enabled: bool) {
+    /// Sets whether later dials advertise `x-smg-grpc-tls: 1` on their `Decide` stream.
+    pub fn state_grpc_tls(&self, enabled: bool) {
         self.shared.state_grpc_tls(enabled);
     }
 

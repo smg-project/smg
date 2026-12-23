@@ -880,7 +880,7 @@ It builds the protocol and the clients, and no part of the controller.
   If loading that source fails, the gateway fetches the worker's bundle via `GetTokenizer`.
 
 - The gateway has no gRPC TLS connector yet, so `--ca-cert-paths` reaches followed HTTP workers alone.
-  Followed `grpcs://` rows stay out of local fallback, and the controller withholds them from decisions.
+  Followed `grpcs://` rows stay out of local fallback, and the controller withholds them unless the `Decide` stream sends `x-smg-grpc-tls: 1`.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.

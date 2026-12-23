@@ -710,6 +710,9 @@ impl Client {
 
     /// State a hard demand only where [`Client::welcome`] chose protocol 2 or later, as an older
     /// controller would decide among the workers the demand rules out.
+    /// Its `Decide` stream never advertises `x-smg-grpc-tls: 1`, so the controller withholds
+    /// `grpcs://` workers; use [`Link::connect_with_grpc_tls`] or [`Link::state_grpc_tls`] to opt
+    /// in.
     pub async fn decide(&mut self, mut request: DecideRequest) -> Result<Answer, Error> {
         let cut = fit(&mut request)?;
         let wait = self.wait;

@@ -305,6 +305,8 @@ A record made of a worker object states one protocol and no zone.
 The asking gateway's reach, its wires and its standing vetoes are stated to the engine as places of the list.
 A deciding thread keeps, in a bounded table of its own, which of a gateway's vetoes are on a list's workers, so a frame reads no veto on a worker of another list.
 Where the gateway dials a worker of that list, and its frame hints a subset of 0 or states wires that no worker the gateway dials shares, the controller sheds the frame itself, with no endpoint under `subset-hint` or `wires`, and the engine is asked for no decision.
+A `Decide` stream without `x-smg-grpc-tls: 1` also has `grpcs://` workers withheld as undialed.
+When none remain, the controller sheds under `wires` even if no wires were stated.
 The store keeps one engine object for its life and puts each document it applies in force on it, by `InProcess::apply`, the call of a host that keeps one engine (section 8.1, step 6).
 The session pins, the record of sent prompts and the stages of a profile whose name and text did not change stand, with what they hold, under the rules of section 5.1, and the members that stand are told to the stages built new alone.
 A decision runs under the document of the world it read: the list's value it asks, its lease, the stages told that issue and its shadow's count are that document's, whatever document is applied meanwhile.

@@ -345,17 +345,18 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
-        if AGAIN
-            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
-            && facts.named.is_some_and(|named| named.asks_again())
-        {
+        let draws = drawn.is_some_and(|drawn| {
+            !drawn.claims()
+                && cx
+                    .places
+                    .is_none_or(|places| engine.draws_places(drawn, places.len()))
+        });
+        if AGAIN && !draws && facts.named.is_some_and(|named| named.asks_again()) {
             scratch.forget_draw();
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; `Engine::decide_drawn` asks no such test
-            // of its own.
-            if cx.places.is_none() {
+            if draws {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
@@ -430,7 +431,10 @@ fn by_canary_as<const VETOED: bool>(
                     facts
                 };
                 if !drawn.claims() {
-                    if cx.places.is_none() {
+                    if cx
+                        .places
+                        .is_none_or(|places| engine.draws_places(drawn, places.len()))
+                    {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let mut write = |fixed: &Candidate, row: &mut Candidate| {

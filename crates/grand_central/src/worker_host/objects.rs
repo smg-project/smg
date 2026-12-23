@@ -353,6 +353,7 @@ pub struct Objects<G> {
     http2_probe_slot: OnceLock<Arc<LazyHttpClient>>,
     breaker: Option<CircuitBreakerConfig>,
     host_local_unchecked: bool,
+    follow_grpc_tls: bool,
     /// Zero, which names no controller's gateway, until a watcher tells one.
     own_gateway: AtomicU64,
     following: AtomicBool,
@@ -395,6 +396,14 @@ impl<G> Objects<G> {
         self
     }
 
+    /// Opt a following host into dialing `grpcs://` workers over TLS; enable only when the host's
+    /// inference path also dials that connector.
+    #[must_use]
+    pub fn with_followed_grpc_tls(mut self, enabled: bool) -> Self {
+        self.follow_grpc_tls = enabled;
+        self
+    }
+
     /// Without this no object states a threshold; with it a row's own stand, and `defaults` fill
     /// the signals it names none for unless it states an external runtime or overload is off.
     #[must_use]
@@ -432,6 +441,7 @@ impl<G: Generation> Objects<G> {
             http2_probe_slot: OnceLock::new(),
             breaker: None,
             host_local_unchecked: false,
+            follow_grpc_tls: false,
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
             following: AtomicBool::new(false),
             model_aliases: HashMap::new(),
@@ -530,8 +540,8 @@ impl<G: Generation> Objects<G> {
     }
 
     fn dials_grpc_wire(&self, row: &WorkerRow) -> bool {
-        !needs_grpc_tls(&row.facts.key, row.facts.wire_modes)
-            || self.row_connector(row).is_some_and(|c| c.supports_tls())
+        !needs_grpc_tls(dial_address(&row.facts), row.facts.wire_modes)
+            || (self.follow_grpc_tls && self.row_connector(row).is_some_and(|c| c.supports_tls()))
     }
 
     fn dials_row(&self, row: &WorkerRow) -> bool {
@@ -539,9 +549,10 @@ impl<G: Generation> Objects<G> {
             && (!self.following.load(Acquire) || self.dials_grpc_wire(row))
     }
 
-    #[cfg(any(test, feature = "follower"))]
-    pub(crate) fn supports_grpc_tls(&self) -> bool {
-        self.connector.as_ref().is_some_and(|c| c.supports_tls())
+    /// Whether this follower's connector and inference path are enabled to dial `grpcs://` workers.
+    #[must_use]
+    pub fn supports_grpc_tls(&self) -> bool {
+        self.follow_grpc_tls && self.connector.as_ref().is_some_and(|c| c.supports_tls())
     }
 
     /// Read after a load of the store's world, a no says every row a holder's write took out of
@@ -858,9 +869,7 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
         let held = self.held.read();
-        held.objects
-            .get(&row)
-            .map(|(_, laid)| Reach::of(&laid.remainder))
+        held.objects.get(&row).map(|(_, laid)| laid.stated.reach)
     }
 
     #[cfg(feature = "in-process")]
@@ -872,7 +881,7 @@ impl<G: Generation> Objects<G> {
         let held = self.held.read();
         let row = *held.by_object.get(&place_of(object))?;
         let (_, laid) = held.objects.get(&row)?;
-        Some((row, Reach::of(&laid.remainder)))
+        Some((row, laid.stated.reach))
     }
 
     #[cfg(feature = "follower")]
@@ -1575,7 +1584,7 @@ impl Objects<Members> {
 #[cfg(feature = "in-process")]
 impl<G: Generation> Objects<G> {
     pub(super) fn stated_of(&self, row: &RowRemainder, worker: &dyn Worker) -> Stated {
-        let reach = Reach::of(row).with_tls(needs_grpc_tls(worker.url(), row.wire_modes));
+        let reach = Reach::of(row).with_tls(needs_grpc_tls(worker.base_url(), row.wire_modes));
         if TypeId::of::<G>() != TypeId::of::<Members>() {
             return Stated {
                 facts: FixedFacts::default(),

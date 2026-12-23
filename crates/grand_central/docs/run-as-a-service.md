@@ -153,7 +153,7 @@ What else changes on the gateway:
   A worker that a call registers states its health check settings in that call.
 - Followed HTTPS workers trust `--ca-cert-paths` beside the host's trust store, with no client certificate or API key.
   Followed gateways without gRPC TLS support cannot dial `grpcs://` workers yet.
-  They skip `grpcs://` rows locally, and the controller withholds them from decisions.
+  They skip `grpcs://` rows locally, and the controller withholds them unless `Decide` states `x-smg-grpc-tls: 1`.
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
   Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.

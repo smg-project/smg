@@ -532,6 +532,23 @@ pub trait Picker: Lifecycle + Debug {
         false
     }
 
+    /// Whether [`Picker::draw_first_places`] draws over `places` precomputed positions.
+    fn draws_places(&self, _places: usize) -> bool {
+        false
+    }
+
+    /// [`Picker::draw_first`] restricted to the ascending candidate positions in `places`.
+    fn draw_first_places(
+        &self,
+        _candidates: &[Candidate],
+        _places: &[u32],
+        _keep: &mut dyn FnMut(&Candidate) -> bool,
+        _kept: &mut Vec<u32>,
+        _draw: &mut Draw,
+    ) -> bool {
+        false
+    }
+
     /// [`Picker::draw_first`] over the `open` places by rank, or by position where the view cannot
     /// narrow them: the retries it took, lost ranks included, or `None` to run the whole pass.
     #[cfg(feature = "in-process")]
@@ -4233,11 +4250,16 @@ fn run_drawn(
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
-    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
-        buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
+    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| match cx.places {
+        None => buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw),
+        Some(places) => {
+            places::debug_assert_ascending(places);
+            profile
+                .picker
+                .draw_first_places(candidates, places, ask, &mut buf.kept, &mut draw)
+        }
     };
     let drew = match rows {
-        _ if places::stated(cx) => false,
         Some(tests) if tests.masked(cx) => {
             draw_by(&mut |c| tests.keeps(facts, c, cx) && !cx.masks(c.position))
         }
@@ -4711,11 +4733,7 @@ fn run_drawn_written<const AGAIN: bool>(
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
     debug_assert_named(facts, fixed);
-    if draws_four_alike(engine, at, profile, facts, fixed.len()) {
-        debug_assert!(
-            !places::stated(cx),
-            "a request held to places is asked no draw over rows written when asked"
-        );
+    if !places::stated(cx) && draws_four_alike(engine, at, profile, facts, fixed.len()) {
         return run_drawn_written_four_alike(index, profile, facts, pool, fixed, rows, write, buf);
     }
     #[cfg(debug_assertions)]
@@ -4739,7 +4757,8 @@ fn run_drawn_written<const AGAIN: bool>(
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     debug_assert!(
-        !places::stated(cx),
+        cx.places
+            .is_none_or(|places| profile.picker.draws_places(places.len())),
         "a request held to places is asked no draw over rows written when asked"
     );
     let drew = if let Some(left) = left {
@@ -4748,6 +4767,15 @@ fn run_drawn_written<const AGAIN: bool>(
     } else {
         let (written, kept) = (&mut buf.before_soft, &mut buf.kept);
         let picker = &*profile.picker;
+        let draw_over = |ask: &mut dyn FnMut(&Candidate) -> bool,
+                         kept: &mut Vec<u32>,
+                         draw: &mut Draw| match cx.places {
+            None => picker.draw_first(facts, pool, fixed, ask, kept, draw),
+            Some(places) => {
+                places::debug_assert_ascending(places);
+                picker.draw_first_places(fixed, places, ask, kept, draw)
+            }
+        };
         let asked = tests.map(|tests| tests.asked(facts, cx));
         match asked {
             Some(asked) if asked == RowTests::none() && !masked && fixed.len() >= 2 => {
@@ -4760,7 +4788,7 @@ fn run_drawn_written<const AGAIN: bool>(
                     write_ref(fixed, row);
                     true
                 };
-                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+                draw_over(&mut ask, kept, &mut draw)
             }
             Some(asked) if !masked && !asked.tests_tried() => {
                 let rows_ref = &mut *rows;
@@ -4790,7 +4818,7 @@ fn run_drawn_written<const AGAIN: bool>(
                         false
                     }
                 };
-                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+                draw_over(&mut ask, kept, &mut draw)
             }
             _ => {
                 let rows_ref = &mut *rows;
@@ -4826,7 +4854,7 @@ fn run_drawn_written<const AGAIN: bool>(
                         false
                     }
                 };
-                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+                draw_over(&mut ask, kept, &mut draw)
             }
         }
     };
@@ -9104,6 +9132,13 @@ impl Engine {
     #[cfg(feature = "in-process")]
     pub(crate) fn folds(&self, drawn: Drawn) -> bool {
         self.row_tests[usize::from(drawn.index)].is_some()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn draws_places(&self, drawn: Drawn, places: usize) -> bool {
+        self.profiles[usize::from(drawn.index)]
+            .picker
+            .draws_places(places)
     }
 
     /// The host asks it of no request held to places; it asks `decide` for those, as a debug build

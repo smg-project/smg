@@ -866,6 +866,11 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
             let asked = gw_engine
                 .place_asked(&plain_link, &plain_objects, &req, Duration::from_secs(5))
                 .await;
+            assert!(
+                asked.by_host().is_none(),
+                "expected controller decision for named model, got {:?}",
+                asked.by_host()
+            );
             let (placed, gave_up) = asked.place_saying(&req);
             assert_eq!(gave_up, None, "controller must exclude grpcs:// directly");
             let placed = placed.expect("placed on plain worker");
@@ -884,12 +889,9 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
 
         let all_workers = Arc::clone(plain_registry.global_generation().members());
         let all_cell = ListCell::default();
-        for (idx, model) in [UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, "", ""]
-            .iter()
-            .enumerate()
-        {
+        for idx in 0..4 {
             let mut req = PlaceRequest::of(
-                model,
+                UNKNOWN_MODEL_ID,
                 WorkerLists::Single(LentList::of(&all_workers, &all_cell)),
             );
             let id = format!("plain-wildcard-{idx}");
@@ -897,10 +899,15 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
             let asked = gw_engine
                 .place_asked(&plain_link, &plain_objects, &req, Duration::from_secs(5))
                 .await;
+            assert!(
+                asked.by_host().is_none(),
+                "expected controller decision for wildcard model, got {:?}",
+                asked.by_host()
+            );
             let (placed, gave_up) = asked.place_saying(&req);
             assert_eq!(
                 gave_up, None,
-                "controller must exclude grpcs:// on wildcard model {model:?}"
+                "controller must exclude grpcs:// on wildcard model"
             );
             let placed = placed.expect("wildcard placed on plain worker");
             assert_eq!(
@@ -935,6 +942,11 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
             )
             .await;
         assert!(
+            asked.by_host().is_none(),
+            "expected controller shed for tls-only model, got {:?}",
+            asked.by_host()
+        );
+        assert!(
             asked.shed_no_endpoints(),
             "controller must shed tls-only model for non-TLS follower"
         );
@@ -957,10 +969,76 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
         let tls_cfg = GrpcTlsConfig::from_pem(&[authority.pem.as_bytes().to_vec()], None)
             .expect("follower tls config");
         let tls_connector: Arc<dyn EngineConnector> = Arc::new(GrpcConnector::with_tls(tls_cfg));
+
+        // A follower with a TLS connector but without inference opt-in must not register grpcs://
+        // workers or advertise x-smg-grpc-tls: 1.
+        let gated_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gated_store = Arc::new(MemoryStore::new());
+        let gated_objects = Arc::new(
+            Objects::new(Arc::clone(&gated_registry)).with_connector(Arc::clone(&tls_connector)),
+        );
+        assert!(!gated_objects.supports_grpc_tls());
+        let gated_settings =
+            WorkerFollowerSettings::of(gw_addr.to_string(), None, "gw-gated-tls".to_owned());
+        let gated_keeper = LinkKeeper::start(
+            gated_settings,
+            Arc::clone(&gated_store),
+            Arc::clone(&gated_objects),
+            || {},
+        );
+        let gated_synced = until(SERVED, || {
+            (gated_keeper.has_first_snapshot() && gated_registry.get_by_url(&plain_url).is_some())
+                .then_some(())
+        })
+        .await;
+        assert!(gated_synced.is_some(), "gated follower synced plain worker");
+        assert!(
+            gated_registry.get_by_url(&tls_only_url).is_none(),
+            "gated follower without inference opt-in must not register grpcs:// worker"
+        );
+        let gated_spec =
+            AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("round_robin preset"))
+                .expect("gated gw spec");
+        let (gated_engine, gated_task) = InProcess::start(
+            gated_spec,
+            WorkerData::of(Arc::clone(&gated_registry) as _, None, None),
+        );
+        #[expect(clippy::disallowed_methods, reason = "aborted at test end")]
+        let gated_task = tokio::spawn(gated_task);
+        let gated_empty = gated_registry.get_by_model("tls-only");
+        let gated_cell = ListCell::default();
+        let mut gated_req = PlaceRequest::of(
+            "tls-only",
+            WorkerLists::Single(LentList::of(&gated_empty, &gated_cell)),
+        );
+        gated_req.request_id = Some("gated-tls-only");
+        let asked = gated_engine
+            .place_asked(
+                gated_keeper.link(),
+                &gated_objects,
+                &gated_req,
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            asked.by_host().is_none(),
+            "expected controller shed for gated follower, got {:?}",
+            asked.by_host()
+        );
+        assert!(
+            asked.shed_no_endpoints(),
+            "controller must withhold grpcs:// workers from follower without inference opt-in"
+        );
+        gated_task.abort();
+        gated_keeper.stop().await;
+
         let tls_registry = Arc::new(WorkerRegistry::<Members>::new());
         let tls_store = Arc::new(MemoryStore::new());
-        let tls_objects =
-            Arc::new(Objects::new(Arc::clone(&tls_registry)).with_connector(tls_connector));
+        let tls_objects = Arc::new(
+            Objects::new(Arc::clone(&tls_registry))
+                .with_connector(tls_connector)
+                .with_followed_grpc_tls(true),
+        );
         let tls_settings =
             WorkerFollowerSettings::of(gw_addr.to_string(), None, "gw-with-tls".to_owned());
         let tls_keeper = LinkKeeper::start(
@@ -1002,6 +1080,11 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
                 Duration::from_secs(5),
             )
             .await;
+        assert!(
+            asked.by_host().is_none(),
+            "expected controller decision for TLS-capable follower, got {:?}",
+            asked.by_host()
+        );
         let (placed, gave_up) = asked.place_saying(&tls_req);
         assert_eq!(gave_up, None);
         let placed = placed.expect("TLS-capable follower must place on grpcs:// worker");
@@ -1013,6 +1096,150 @@ async fn a_non_tls_follower_excludes_grpcs_workers_from_decisions_and_local_fall
         tls_task.abort();
         tls_keeper.stop().await;
 
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, checks);
+    served?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_public_tls_follower_using_link_and_watcher_receives_grpcs_workers_across_redials(
+) -> Result<(), Box<dyn Error>> {
+    use smg_grpc_client::{engine_port::GrpcConnector, GrpcTlsConfig};
+    use smg_worker::{connection::engine::EngineConnector, registry::WorkerRegistry};
+    use tonic::transport::Endpoint;
+
+    use crate::{
+        engine::{InProcess, LentList, ListCell, PlaceRequest, WorkerData, WorkerLists},
+        service::{client::Link, controller::Scope, watcher::Watcher},
+        worker_host::{Members, Objects},
+    };
+
+    let authority = Authority::mint("public-tls-follower");
+    let (tls_only_url, _counts, _engine) = start_grpcs_engine(&authority, "tls-only", false).await;
+
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[tls_only_url.as_str()])?;
+    let mut config = valid();
+    let dial = ClientTls::for_test(None, &[&authority.pem]);
+    let settings = DiscoverySettings::new(file.settings(), None, None)?;
+    config.discovery = Some(settings.dialing_with(dial));
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let spec = AppliedSpec::validate_in(
+        &PolicySpec::preset("round_robin").expect("round_robin preset"),
+        &StageRegistry::builtin(),
+        &[],
+    )?;
+    controller.store().apply(spec)?;
+    let objects = controller.workers.holder();
+    let gw_addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway listener");
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let checks = async {
+        let ready = until(SERVED, || {
+            objects
+                .read_row_under(&tls_only_url)
+                .is_some_and(|row| row.status == WorkerStatus::Ready)
+                .then_some(())
+        })
+        .await;
+        assert!(ready.is_some(), "tls-only worker reached Ready");
+
+        let tls_cfg = GrpcTlsConfig::from_pem(&[authority.pem.as_bytes().to_vec()], None)
+            .expect("follower tls config");
+        let tls_connector: Arc<dyn EngineConnector> = Arc::new(GrpcConnector::with_tls(tls_cfg));
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let store = Arc::new(MemoryStore::new());
+        let follower_objects = Arc::new(
+            Objects::new(Arc::clone(&registry))
+                .with_connector(tls_connector)
+                .with_followed_grpc_tls(true),
+        );
+        assert!(follower_objects.supports_grpc_tls());
+
+        let endpoint = Endpoint::from_shared(format!("http://{gw_addr}")).expect("gw endpoint");
+        let plain_link = Link::connect(endpoint.clone(), "gw-public-plain")
+            .await
+            .expect("plain link");
+        let link = Link::connect_with_grpc_tls(
+            endpoint.clone(),
+            "gw-public-tls",
+            follower_objects.supports_grpc_tls(),
+        )
+        .await
+        .expect("public tls link");
+        let mut watcher = Watcher::new(Arc::clone(&store), Arc::clone(&follower_objects));
+        let mut watch = watcher.open_on(&link).await.expect("open watch");
+        while watch.watcher().snapshots() == 0 {
+            assert!(watch.next().await.expect("watch event"));
+        }
+        drop(watch);
+
+        assert!(
+            registry.get_by_url(&tls_only_url).is_some(),
+            "TLS-capable public follower must register grpcs:// worker"
+        );
+        let gw_spec =
+            AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("round_robin preset"))
+                .expect("gw spec");
+        let (gw_engine, gw_task) = InProcess::start(
+            gw_spec,
+            WorkerData::of(Arc::clone(&registry) as _, None, None),
+        );
+        #[expect(clippy::disallowed_methods, reason = "aborted at test end")]
+        let gw_task = tokio::spawn(gw_task);
+
+        let workers = registry.get_by_model("tls-only");
+        let cell = ListCell::default();
+        let mut req = PlaceRequest::of(
+            "tls-only",
+            WorkerLists::Single(LentList::of(&workers, &cell)),
+        );
+        req.request_id = Some("public-plain-shed");
+        let plain_asked = gw_engine
+            .place_asked(&plain_link, &follower_objects, &req, Duration::from_secs(5))
+            .await;
+        assert!(plain_asked.by_host().is_none());
+        assert!(
+            plain_asked.shed_no_endpoints(),
+            "Link::connect without TLS capability must still be shed on tls-only"
+        );
+
+        for (phase, redial) in [("initial", false), ("after-redial", true)] {
+            if redial {
+                link.redial(endpoint.clone(), "gw-public-tls")
+                    .await
+                    .expect("redial retains TLS capability");
+            }
+            let id = format!("public-tls-{phase}");
+            let mut tls_req = PlaceRequest::of(
+                "tls-only",
+                WorkerLists::Single(LentList::of(&workers, &cell)),
+            );
+            tls_req.request_id = Some(&id);
+            let asked = gw_engine
+                .place_asked(&link, &follower_objects, &tls_req, Duration::from_secs(5))
+                .await;
+            assert!(
+                asked.by_host().is_none(),
+                "expected controller decision ({phase}), got {:?}",
+                asked.by_host()
+            );
+            let (placed, gave_up) = asked.place_saying(&tls_req);
+            assert_eq!(gave_up, None);
+            let placed = placed.expect("public TLS follower must place on grpcs:// worker");
+            assert_eq!(placed.worker.url(), tls_only_url);
+        }
+
+        gw_task.abort();
         let _ = stop.send(());
     };
     let (served, ()) = tokio::join!(serve, checks);

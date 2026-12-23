@@ -45,7 +45,11 @@ fn assert_held_as_written<'a>(
             .engine()
             .decide(&facts, &pool_facts, written, cx, &mut scratch);
 
-        assert!(!held.trace().drew_first(), "{at}, seed {seed}: no draw's");
+        assert_eq!(
+            held.trace().drew_first(),
+            whole.trace().drew_first(),
+            "{at}, seed {seed}: draw matches whole"
+        );
         assert_eq!(
             targets(&held),
             targets(&whole),
@@ -591,5 +595,156 @@ fn a_request_a_canary_leaves_held_to_places_reads_the_rows_at_its_places_alone()
             );
         });
         assert!(decided.join().is_ok(), "{size} workers");
+    }
+}
+
+#[test]
+fn power_of_two_draws_bounded_records_from_precomputed_places_on_mixed_tls_pool() {
+    use crate::{engine::framework::DRAW_BOUND, policies::power_of_two::PowerOfTwoMetric};
+
+    const TOTAL: usize = 512;
+    const TLS_POS: u32 = 0;
+
+    let expected_places: Vec<u32> = (1..TOTAL as u32).collect();
+    #[cfg(feature = "controller")]
+    {
+        use crate::{
+            engine::view::WireModes,
+            store::{GatewayId, Reachability},
+            worker_host::reach::{ListReach, Projected, Reach},
+        };
+
+        let reach = ListReach::new((0..TOTAL).map(|i| Reach {
+            wires: WireModes::GRPC,
+            from: Reachability::Any,
+            tls: i == TLS_POS as usize,
+        }));
+        let mut hold = None;
+        let Projected::Narrowed(projected, undialed) =
+            reach.project(GatewayId(1), None, None, false, &mut hold)
+        else {
+            panic!("expected narrowed non-TLS slice");
+        };
+        assert_eq!(undialed, 1);
+        assert_eq!(projected, expected_places.as_slice());
+    }
+    let plain_places = expected_places.as_slice();
+
+    let docs = [
+        (
+            "power_of_two",
+            PolicySpec::preset("power_of_two").expect("preset"),
+        ),
+        (
+            "power_of_two_count_first",
+            PolicySpec::power_of_two(PowerOfTwoMetric::Requests).expect("count-first preset"),
+        ),
+    ];
+
+    for (name, document) in docs {
+        let (drawing, writing) = (applied_of(document.clone()), applied_of(document));
+        let clock = DecisionClock::new();
+        let workers = fleet(TOTAL);
+        let drawn_pool = PoolRecords::new(&workers, &drawing, &clock);
+        let written_pool = PoolRecords::new(&workers, &writing, &clock);
+        let cx = Constraints {
+            places: Some(plain_places),
+            ..Constraints::default()
+        };
+        let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+        for seed in 0..32u64 {
+            let now = Instant::now();
+            let req = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                ..single()
+            };
+            let live = Live::at(drawing.engine(), &clock, now, None, None);
+            let mut facts = req;
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let got = decide(
+                drawing.engine(),
+                &drawn_pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+            );
+            let read = RECORDS_WRITTEN.with(Cell::get);
+            assert!(
+                got.trace().drew_first(),
+                "{name} seed {seed}: must draw directly from eligible places"
+            );
+            assert_eq!(
+                read, 2,
+                "{name} seed {seed}: healthy 511/512 pool must read only 2 records, read {read}"
+            );
+            let picked = targets(&got);
+            assert_eq!(picked.len(), 2, "{name} seed {seed}: pick and alternate");
+            assert!(
+                picked.iter().all(|&(pos, _)| pos != TLS_POS),
+                "{name} seed {seed}: must never select TLS worker: {picked:?}"
+            );
+
+            let live = Live::at(writing.engine(), &clock, now, None, None);
+            let mut facts = req;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = written_pool.write(&workers, &live, &mut rows);
+            let whole = writing
+                .engine()
+                .decide(&facts, &pool_facts, written, &cx, &mut scratch);
+            assert_eq!(
+                targets(&got),
+                targets(&whole),
+                "{name} seed {seed}: drawn targets must match whole write"
+            );
+        }
+
+        let (mixed, loads) = mixed_fleet(TOTAL);
+        let drawn_mixed = PoolRecords::new(&mixed, &drawing, &clock);
+        let written_mixed = PoolRecords::new(&mixed, &writing, &clock);
+        for seed in 0..32u64 {
+            let now = Instant::now();
+            let req = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                ..single()
+            };
+            let live = Live::at(drawing.engine(), &clock, now, Some(&loads), None);
+            let mut facts = req;
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let got = decide(
+                drawing.engine(),
+                &drawn_mixed,
+                &mixed,
+                &live,
+                &mut facts,
+                &cx,
+            );
+            let read = RECORDS_WRITTEN.with(Cell::get);
+            assert!(
+                got.trace().drew_first(),
+                "{name} mixed seed {seed}: must stay on bounded draw"
+            );
+            assert!(
+                read <= 2 + DRAW_BOUND,
+                "{name} mixed seed {seed}: bounded reads exceeded ({read})"
+            );
+            assert!(
+                targets(&got).iter().all(|&(pos, _)| pos != TLS_POS),
+                "{name} mixed seed {seed}: must never select TLS worker"
+            );
+
+            let live = Live::at(writing.engine(), &clock, now, Some(&loads), None);
+            let mut facts = req;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = written_mixed.write(&mixed, &live, &mut rows);
+            let whole = writing
+                .engine()
+                .decide(&facts, &pool_facts, written, &cx, &mut scratch);
+            assert_eq!(
+                targets(&got),
+                targets(&whole),
+                "{name} mixed seed {seed}: drawn targets must match whole write"
+            );
+        }
     }
 }
