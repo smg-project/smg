@@ -1254,15 +1254,15 @@ impl PoolRecords {
     ) -> KeptPrep {
         debug_assert_eq!(workers.len(), self.fixed.len());
         let (held, converted);
-        kept.decays = false;
+        let mut decay = None;
         let (source, serial, reported) = match live.loads {
             Some(loads) => {
                 held = self.reported.load();
-                let r = if let Some(r) = held.as_deref().filter(|r| r.is_of(loads)) {
+                let r = if let Some(r) = held.as_ref().filter(|r| r.is_of(loads)) {
                     r
                 } else {
                     converted = self.convert(workers, loads, live, &held, self.fixed.len() as u32);
-                    let Some(r) = converted.as_deref() else {
+                    let Some(r) = converted.as_ref() else {
                         let rows = kept.taken();
                         rows.clear();
                         rows.extend_from_slice(&self.fixed);
@@ -1270,7 +1270,7 @@ impl PoolRecords {
                     };
                     r
                 };
-                kept.decays = !r.prefill_decay.is_empty();
+                decay = (!r.prefill_decay.is_empty()).then(|| Arc::clone(r));
                 (&*r.rows, r.serial, r.all)
             }
             None => (&*self.fixed, self.serial, self.fixed.is_empty()),
@@ -1281,12 +1281,14 @@ impl PoolRecords {
             sessions: live.row.sessions(),
         };
         if keep && kept.stands == of && kept.rows.len() == workers.len() {
+            kept.decay = decay;
             return KeptPrep::Standing(reported);
         }
         let rows = kept.taken();
         rows.clear();
         rows.extend_from_slice(source);
         kept.stands = if keep { of } else { Standing::default() };
+        kept.decay = decay;
         KeptPrep::Copied(reported)
     }
 
@@ -1300,8 +1302,8 @@ impl PoolRecords {
         prep: KeptPrep,
     ) -> (&'a mut [Candidate], bool) {
         if let KeptPrep::Standing(reported) = prep {
-            if live.rest && kept.rested && !kept.decays && (live.loads.is_none() || !live.stamps())
-            {
+            let plain = kept.decay.is_none() && (live.loads.is_none() || !live.stamps());
+            if live.rest && kept.rested && plain {
                 return (kept.rows.as_mut_slice(), reported);
             }
         }
@@ -1357,27 +1359,10 @@ impl PoolRecords {
                 }),
             }
         }
-        if kept.decays {
-            self.rebase_reported(workers, live, rows);
+        if let Some(r) = kept.decay.take() {
+            r.rebase(rows, live.now);
         }
         (rows.as_mut_slice(), reported)
-    }
-
-    fn rebase_reported(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        live: &Live<'_>,
-        rows: &mut [Candidate],
-    ) {
-        let Some(loads) = live.loads else { return };
-        if let Some(r) = self.reported.load().as_deref().filter(|r| r.is_of(loads)) {
-            return r.rebase(rows, live.now);
-        }
-        for (r, w) in rows.iter_mut().zip(workers) {
-            if let (Some(l), Some(p)) = (&mut r.load, loads.running_prefill_for(w.as_ref())) {
-                l.running_prefill_tokens = p.tokens_at(live.now);
-            }
-        }
     }
 
     /// [`Self::write`] into `rows`, where `stands` says which rows they
@@ -1575,14 +1560,13 @@ impl PoolRecords {
         if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
             return self.write_over::<true, false>(workers, live, rows, stands);
         }
-        let source = match live.loads {
-            Some(loads) => self
-                .reported
-                .load()
+        let held = live.loads.map(|_| self.reported.load());
+        let source = match (live.loads, held.as_ref()) {
+            (Some(loads), Some(h)) => h
                 .as_deref()
                 .filter(|reported| reported.is_of(loads))
                 .map(|reported| (reported.serial, reported.all)),
-            None => Some((self.serial, self.fixed.is_empty())),
+            _ => Some((self.serial, self.fixed.is_empty())),
         };
         let standing = |source| Standing {
             source: Some(source),
@@ -1629,7 +1613,15 @@ impl PoolRecords {
                 }
             }
         }
-        self.rebase_reported(workers, live, rows);
+        if let Some(r) = held.as_deref().and_then(Option::as_deref) {
+            if !r.prefill_decay.is_empty() {
+                for &place in places {
+                    if let Some(row) = rows.get_mut(place as usize) {
+                        r.rebase_one(row, live.now);
+                    }
+                }
+            }
+        }
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 
@@ -2030,7 +2022,7 @@ pub(crate) struct KeptRows {
     rows: Vec<Candidate>,
     stands: Standing,
     rested: bool,
-    decays: bool,
+    decay: Option<Arc<Reported>>,
 }
 
 #[cfg(feature = "in-process")]
@@ -2045,6 +2037,7 @@ impl KeptRows {
     pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
         self.stands = Standing::default();
         self.rested = false;
+        self.decay = None;
         &mut self.rows
     }
 }

@@ -657,3 +657,259 @@ async fn aged_pushed_running_prefill_decays_to_match_rebased_poll_across_cached_
     ll.score(&RequestFacts::default(), pair_rows, &[0, 1], &mut scores);
     assert_eq!(scores, [1.0, 1.0], "aged push and rebased poll must tie");
 }
+
+fn decaying_snapshot(
+    workers: &[Arc<dyn Worker>],
+    specs: &[(f64, Option<f64>)],
+    sampled_at: Instant,
+) -> Arc<LoadSnapshot> {
+    use smg_worker::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    LoadSnapshot::from_loads_for_test(
+        workers
+            .iter()
+            .zip(specs)
+            .map(|(w, &(tokens, rate))| {
+                (
+                    w.url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        source: LoadReportSource::Events,
+                        sampled_at: Some(sampled_at),
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            num_running_reqs: 1,
+                            estimated_running_prefill_tokens: Some(tokens),
+                            estimated_prefill_token_rate: rate,
+                            sampled_at: Some(sampled_at),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn write_held_rebases_only_held_places_without_url_lookups() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    const PLACES: [u32; 2] = [1, 4];
+    const OTHER_PLACES: [u32; 2] = [0, 3];
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let plain = fleet(6);
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = plain
+        .iter()
+        .map(|w| counting_url_reads(Arc::clone(w), Arc::clone(&url_reads)))
+        .collect();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t0 + Duration::from_secs(2);
+    let loads0 = decaying_snapshot(
+        &plain,
+        &[
+            (10_000.0, Some(10_000.0)),
+            (10_000.0, Some(10_000.0)),
+            (5_000.0, None),
+            (8_000.0, Some(4_000.0)),
+            (10_000.0, Some(10_000.0)),
+            (10_000.0, Some(10_000.0)),
+        ],
+        t0,
+    );
+    let loads1 = decaying_snapshot(
+        &plain,
+        &[
+            (9_000.0, Some(1_000.0)),
+            (9_000.0, Some(1_000.0)),
+            (9_000.0, None),
+            (9_000.0, Some(1_000.0)),
+            (9_000.0, Some(1_000.0)),
+            (9_000.0, Some(1_000.0)),
+        ],
+        t2,
+    );
+
+    for with_summary in [false, true] {
+        let pool = if with_summary {
+            pool_records(&workers, &spec, &clock)
+        } else {
+            PoolRecords::new(&workers, &spec, &clock)
+        };
+        let (mut rows, mut stands) = (Vec::new(), Standing::default());
+        let live0 = Live::at(spec.engine(), &clock, t0, Some(&loads0), None);
+        let (written0, _) = pool.write_held(&workers, &live0, &mut rows, &mut stands, &PLACES);
+        assert_eq!(pool.conversions(), 1);
+        assert_eq!(written0[0].load.expect("w0").running_prefill_tokens, 10_000);
+        assert_eq!(written0[1].load.expect("w1").running_prefill_tokens, 10_000);
+
+        url_reads.store(0, Ordering::Relaxed);
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let live1 = Live::at(spec.engine(), &clock, t1, Some(&loads0), None);
+        let (written1, _) = pool.write_held(&workers, &live1, &mut rows, &mut stands, &PLACES);
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "summary={with_summary}"
+        );
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 2, "summary={with_summary}");
+        assert_eq!(written1[1].load.expect("w1").running_prefill_tokens, 0);
+        assert_eq!(written1[4].load.expect("w4").running_prefill_tokens, 0);
+        assert_eq!(
+            written1[0].load.expect("w0").running_prefill_tokens,
+            10_000,
+            "summary={with_summary}: non-held place 0 must not be rebased"
+        );
+        assert_eq!(
+            written1[3].load.expect("w3").running_prefill_tokens,
+            8_000,
+            "summary={with_summary}: non-held place 3 must not be rebased"
+        );
+        assert_eq!(
+            written1[5].load.expect("w5").running_prefill_tokens,
+            10_000,
+            "summary={with_summary}: non-held place 5 must not be rebased"
+        );
+
+        url_reads.store(0, Ordering::Relaxed);
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let (written_other, _) =
+            pool.write_held(&workers, &live1, &mut rows, &mut stands, &OTHER_PLACES);
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "summary={with_summary}"
+        );
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 2, "summary={with_summary}");
+        assert_eq!(written_other[0].load.expect("w0").running_prefill_tokens, 0);
+        assert_eq!(
+            written_other[3].load.expect("w3").running_prefill_tokens,
+            4_000
+        );
+        assert_eq!(
+            written_other[5].load.expect("w5").running_prefill_tokens,
+            10_000,
+            "summary={with_summary}: untouched place 5 must keep t0 value"
+        );
+
+        let mut other = Vec::new();
+        let live2 = Live::at(spec.engine(), &clock, t2, Some(&loads1), None);
+        let _ = pool.write(&plain, &live2, &mut other);
+        assert_eq!(pool.conversions(), 2);
+        let (written_after, _) = pool.write_held(&workers, &live1, &mut rows, &mut stands, &PLACES);
+        assert_eq!(written_after[1].load.expect("w1").running_prefill_tokens, 0);
+        assert_eq!(written_after[4].load.expect("w4").running_prefill_tokens, 0);
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn prepare_and_finish_kept_carry_decay_across_concurrent_convert_without_url_lookups() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let plain = fleet(3);
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = plain
+        .iter()
+        .map(|w| counting_url_reads(Arc::clone(w), Arc::clone(&url_reads)))
+        .collect();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t0 + Duration::from_secs(2);
+    let loads0 = decaying_snapshot(
+        &plain,
+        &[
+            (10_000.0, Some(10_000.0)),
+            (5_000.0, None),
+            (6_000.0, Some(3_000.0)),
+        ],
+        t0,
+    );
+    let loads1 = decaying_snapshot(
+        &plain,
+        &[
+            (9_000.0, Some(1_000.0)),
+            (9_000.0, None),
+            (9_000.0, Some(1_000.0)),
+        ],
+        t2,
+    );
+
+    {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let mut scratch = Vec::new();
+        let live0 = Live::at(spec.engine(), &clock, t0, Some(&loads0), None);
+        let _ = pool.write(&plain, &live0, &mut scratch);
+        assert_eq!(pool.conversions(), 1);
+
+        let mut kept = KeptRows::default();
+        let live1 = Live::at(spec.engine(), &clock, t1, Some(&loads0), None);
+        url_reads.store(0, Ordering::Relaxed);
+        let prep = pool.prepare_kept((&workers, &live1), (&mut kept, false, true));
+        assert!(matches!(prep, KeptPrep::Copied(true)));
+
+        let live2 = Live::at(spec.engine(), &clock, t2, Some(&loads1), None);
+        let _ = pool.write(&plain, &live2, &mut scratch);
+        assert_eq!(pool.conversions(), 2);
+
+        let (written, reported) = pool.finish_kept((&workers, &live1), &mut kept, prep);
+        assert!(reported);
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "finish_kept must rebase from carried Reported without URL lookups"
+        );
+        assert_eq!(written[0].load.expect("w0").running_prefill_tokens, 0);
+        assert_eq!(written[1].load.expect("w1").running_prefill_tokens, 5_000);
+        assert_eq!(written[2].load.expect("w2").running_prefill_tokens, 3_000);
+    }
+
+    {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let mut kept = KeptRows::default();
+        let live0 = Live {
+            rest: true,
+            ..Live::at(spec.engine(), &clock, t0, Some(&loads0), None)
+        };
+        let prep0 = pool.prepare_kept((&workers, &live0), (&mut kept, false, true));
+        let (w0, _) = pool.finish_kept((&workers, &live0), &mut kept, prep0);
+        assert_eq!(w0[0].load.expect("w0").running_prefill_tokens, 10_000);
+        assert_eq!(pool.conversions(), 1);
+
+        let live1 = Live {
+            rest: true,
+            ..Live::at(spec.engine(), &clock, t1, Some(&loads0), None)
+        };
+        url_reads.store(0, Ordering::Relaxed);
+        let prep1 = pool.prepare_kept((&workers, &live1), (&mut kept, false, true));
+        assert!(matches!(prep1, KeptPrep::Standing(true)));
+
+        let mut scratch = Vec::new();
+        let live2 = Live::at(spec.engine(), &clock, t2, Some(&loads1), None);
+        let _ = pool.write(&plain, &live2, &mut scratch);
+        assert_eq!(pool.conversions(), 2);
+
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let (written, reported) = pool.finish_kept((&workers, &live1), &mut kept, prep1);
+        assert!(reported);
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "standing finish_kept must rebase from carried Reported without URL lookups"
+        );
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0);
+        assert_eq!(written[0].load.expect("w0").running_prefill_tokens, 0);
+        assert_eq!(written[1].load.expect("w1").running_prefill_tokens, 5_000);
+        assert_eq!(written[2].load.expect("w2").running_prefill_tokens, 3_000);
+    }
+}

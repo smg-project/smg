@@ -1505,13 +1505,6 @@ impl LoadSnapshot {
         })
     }
 
-    #[inline]
-    pub fn running_prefill_for(&self, worker: &dyn Worker) -> Option<RunningPrefill<'_>> {
-        let e = self.entries.get(worker.url())?;
-        e.matches_worker(worker)
-            .then_some(e.sample.as_ref()?.running_prefill()?)
-    }
-
     /// `worker`'s scored `(publication, published_at, complete_ranks)` for O(1) credit checks.
     #[inline]
     pub fn scored_coverage_for(&self, worker: &dyn Worker) -> Option<ScoredCoverage> {
@@ -6276,7 +6269,9 @@ mod tests {
         start_idle(&state, &worker);
         let start_snap = state.snapshot();
         let start_prefill = start_snap
-            .running_prefill_for(worker.as_ref())
+            .entries
+            .get(worker.url())
+            .and_then(|e| e.sample.as_ref()?.running_prefill())
             .expect("starting record must precompute running prefill");
         assert!(start_prefill.decay().is_none());
         assert_eq!(start_prefill.tokens_at(Instant::now()), 0);
