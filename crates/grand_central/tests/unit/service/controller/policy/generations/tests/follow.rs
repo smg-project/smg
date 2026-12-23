@@ -981,3 +981,105 @@ impl Standby {
         u8::from(self.door.file_differs(synced))
     }
 }
+
+#[test]
+fn a_file_is_held_to_the_base_of_the_audit_its_replica_follows() {
+    const AUDITED: &str = "\
+apiVersion: smg.policy/v1
+generation: 2
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+  audit/default:
+    filter: [healthy]
+    pick: random
+bindings:
+  - profile: default
+    shadow: audit/default
+";
+    let spec: PolicySpec = serde_yaml::from_str(AUDITED).expect("valid audit fixture");
+    let digest = spec.digest().expect("digest").to_string();
+    let told = proto::GenerationEvent {
+        status: Some(proto::SpecStatus {
+            generation: 2,
+            digest: digest.clone(),
+            applied_unix_micros: 1_700_000_000_000_000,
+            mode: proto::ApplyMode::Audit.into(),
+            ..proto::SpecStatus::default()
+        }),
+        document: Some(proto::SpecPush {
+            generation: 2,
+            digest,
+            document: AUDITED.as_bytes().to_vec(),
+            format: Format::Yaml.as_str().to_owned(),
+            needs: None,
+        }),
+    };
+    let written = format!("{LEAST_LOAD}bindings:\n  - profile: default\n");
+    let files: [(Vec<u8>, bool, &str); 6] = [
+        (LEAST_LOAD.into(), true, "the base, under no line"),
+        (
+            written.into(),
+            true,
+            "the base, its one binding written out",
+        ),
+        (
+            with_line(LEAST_LOAD, 1),
+            true,
+            "the base, under a lower number",
+        ),
+        (
+            with_line(LEAST_LOAD, 2),
+            false,
+            "the base, under the audit's own",
+        ),
+        (
+            with_line(LEAST_LOAD, 9),
+            false,
+            "the base, under a higher number",
+        ),
+        (RANDOM.into(), false, "another document"),
+    ];
+    for (file, stood, what) in files {
+        let (store, door) = generations_under(election().fence());
+        door.defer(file.clone(), Format::Yaml)
+            .expect("a file that runs");
+        assert!(!door.source_stood(), "passed, never applied: {what}");
+        followed(&door, &told).expect("above no generation");
+        synced(&door, 9);
+        assert_eq!(door.source_stood(), stood, "at the entry: {what}");
+        assert_eq!(differs(&door), !stood, "file_differs at the entry: {what}");
+        assert_eq!(standing(&store).0, 2);
+        assert!(door.status().expect("a source").audit, "a standby says it");
+        assert_eq!(
+            wire::spec_status(door.status().expect("a source")).mode,
+            proto::ApplyMode::Audit as i32
+        );
+        assert_eq!(
+            door.read(0).expect("held").mode,
+            proto::ApplyMode::Audit as i32
+        );
+        assert_eq!(
+            door.standing_sent()
+                .expect("held")
+                .status
+                .expect("status")
+                .mode,
+            proto::ApplyMode::Audit as i32
+        );
+
+        let (store, door) = generations_under(election().fence());
+        followed(&door, &told).expect("above no generation");
+        synced(&door, 9);
+        door.shown(None, Format::Yaml);
+        assert!(!door.source_stood(), "a file no look could read");
+        let before = (door.status(), door.apply_counts());
+        door.shown(Some(file.as_slice()), Format::Yaml);
+        assert_eq!(door.source_stood(), stood, "at a showing: {what}");
+        assert_eq!(differs(&door), !stood, "file_differs at a showing: {what}");
+        assert_eq!((door.status(), door.apply_counts()), before, "{what}");
+        assert_eq!(standing(&store).0, 2, "a hand applies nothing");
+    }
+}

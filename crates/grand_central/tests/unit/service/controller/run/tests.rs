@@ -12,7 +12,7 @@ use tokio::{runtime::Handle, sync::oneshot};
 
 use super::{bind, color_for, set, truthy, Cli, OverloadThresholds};
 use crate::{
-    document::{spec::SpecError, PolicySpec},
+    document::{operator::test_support::LEAST_LOAD, spec::SpecError, PolicySpec},
     engine::{Candidate, Constraints, Filter, RequestFacts},
     service::{
         controller::{
@@ -1265,7 +1265,7 @@ async fn a_second_spec_file_is_refused() {
     let dir = tempfile::tempdir().expect("a directory");
     let first = plain_file(dir.path());
     let second = dir.path().join("other.yaml");
-    std::fs::write(&second, PLAIN_YAML).expect("the second file");
+    std::fs::write(&second, LEAST_LOAD).expect("the second file");
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let mut controller = Controller::bind_with(config, StageRegistry::builtin())
         .await
@@ -1285,6 +1285,100 @@ async fn a_second_spec_file_is_refused() {
         other => panic!("a second source: {other:?}"),
     }
     assert_eq!(controller.store().snapshot().spec().generation(), 1);
+    assert_eq!(
+        controller
+            .shared
+            .generations
+            .document(0)
+            .expect("held")
+            .document,
+        PLAIN_YAML.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_spec_file_cannot_overwrite_a_later_bind() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    struct Done(mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let first = plain_file(dir.path());
+    let second = dir.path().join("other.yaml");
+    std::fs::write(&second, LEAST_LOAD).expect("the second file");
+    let expected_digest = serde_yaml::from_str::<PolicySpec>(LEAST_LOAD)
+        .expect("valid second spec")
+        .digest()
+        .expect("second digest");
+    let lease = dir.path().join("lease");
+    let shared = ["--lease-file", lease.to_str().expect("a path in UTF-8")];
+
+    for (shared_lease, extra) in [(false, &[][..]), (true, &shared[..])] {
+        let mut args = EPHEMERAL.to_vec();
+        args.extend_from_slice(extra);
+        let config = parse(&args).config().expect("the flags are in order");
+        let mut controller = Controller::bind_with(config, StageRegistry::builtin())
+            .await
+            .expect("the controller binds");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let mut cancelled = Box::pin(controller.spec_file_with(&first, move || {
+                entered_tx.send(()).expect("entered");
+                release_rx.recv().expect("released");
+                Done(done_tx)
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                cancelled.as_mut().poll(&mut cx).is_pending(),
+                "the blocked read is still in flight"
+            );
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the blocking task started");
+        }
+        controller
+            .spec_file(&second)
+            .await
+            .expect("the later bind succeeds");
+        release_tx.send(()).expect("release cancelled task");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("detached blocking task exited");
+        assert_eq!(
+            controller.shared.generations.applied_or_file_digest(),
+            Some(expected_digest),
+            "detached task overwrote the later bind (shared_lease={shared_lease})"
+        );
+        if !shared_lease {
+            assert_eq!(controller.store().snapshot().spec().generation(), 1);
+            assert_eq!(
+                controller
+                    .shared
+                    .generations
+                    .document(0)
+                    .expect("held")
+                    .document,
+                LEAST_LOAD.as_bytes()
+            );
+        }
+        match controller.spec_file(&first).await {
+            Err(Error::SpecFile {
+                source: SpecRejected::SecondSource,
+                ..
+            }) => {}
+            other => panic!("a second source: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

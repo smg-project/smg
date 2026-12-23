@@ -975,18 +975,15 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   They hold no comment and no layout of the standing spec's.
 
 - The status says `AUDIT` while the audit stands.
-  Under a store an `ENFORCE` ends it.
   A second `AUDIT` replaces it and holds nothing of the first.
 
 - The same audit sent again changes nothing, whether its spec writes no `generation`, the standing one or the next.
 
-- Under a store, a rollback to an audited generation runs it again as an audit, and a start reads the mark off the newest file.
-
 - No spec handed to a host's door writes a profile under `audit/`.
   A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 
-- A spec store of an older build can hold a spec whose binding names a profile under `audit/` as its shadow.
-  This build answers `AUDIT` for it until another spec is enforced, and the next audit replaces that shadow.
+- A standby following an older leader's audit reports `AUDIT` on reads and snapshots, and holds the audit's base file as stood.
+  A take-over keeps that audit until the file changes or is rewritten without a generation line.
 
 - A gateway that follows is pushed the composed spec.
   One that refuses it keeps its spec, and the audit then runs at the controller alone.

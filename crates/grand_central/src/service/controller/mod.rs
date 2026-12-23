@@ -550,6 +550,14 @@ impl Controller {
     /// Takes the spec file at `path` as the spec source; refused when unreadable, invalid against
     /// [`Self::stage_registry`] or a second source.
     pub async fn spec_file(&mut self, path: impl Into<PathBuf>) -> Result<(), Error> {
+        self.spec_file_with(path, || ()).await
+    }
+
+    async fn spec_file_with<G>(
+        &mut self,
+        path: impl Into<PathBuf>,
+        before: impl FnOnce() -> G + Send + 'static,
+    ) -> Result<(), Error> {
         let path = path.into();
         if self.spec_file.is_some() {
             return Err(Error::SpecFile {
@@ -558,16 +566,26 @@ impl Controller {
             });
         }
         let generations = Arc::clone(&self.shared.generations);
-        // Under a shared lease a watch may publish only in the term that read the bytes.
+        // Stage the read off-thread so cancelling the future cannot commit past a later bind.
         let read = {
-            let (path, generations) = (path.clone(), Arc::clone(&generations));
-            tokio::task::spawn_blocking(move || SpecFile::start(path, generations))
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = before();
+                SpecFile::stage(path)
+            })
         };
-        match read.await {
-            Ok(Ok(file)) => self.spec_file = Some(file),
+        let staged = match read.await {
+            Ok(Ok(staged)) => staged,
             Ok(Err(source)) => return Err(Error::SpecFile { path, source }),
             Err(join) => return Err(Error::Task(join.to_string())),
-        }
+        };
+        let file = staged
+            .commit(Arc::clone(&generations))
+            .map_err(|source| Error::SpecFile {
+                path: path.clone(),
+                source,
+            })?;
+        self.spec_file = Some(file);
         info!(
             controller_id = %self.config.controller_id,
             path = %path.display(),

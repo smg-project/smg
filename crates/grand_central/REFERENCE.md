@@ -396,10 +396,6 @@ Each refusal that prints "is not in this build" has an item here.
 - An exact rate limit across a change of leader.
   A standby keeps the sampled spending and can miss charges made since the last sample.
 
-- A spec store with more than one controller.
-  A standby gets its documents from a file only.
-  A controller's start refuses a spec store beside a lease that another replica can take, and prints "a standby follows a file's generations alone in this build".
-
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.
   It says its circuit breaker's veto where another worker stands, and lifts it once a told status puts that breaker on trial.

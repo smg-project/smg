@@ -24,8 +24,8 @@ pub(crate) use crate::document::operator::{
 use crate::{
     document::{
         operator::{
-            above, over_bound, spec_file::Door, Checked, DocumentManager, DryRun, EnforceRefused,
-            Entered, FollowerTurn, Held, Line, Preparing, SerialTurn,
+            above, audit, over_bound, spec_file::Door, Checked, DocumentManager, DryRun,
+            EnforceRefused, Entered, FollowerTurn, Held, Line, Preparing, SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -54,8 +54,14 @@ enum Handed {
     Undigested,
 }
 
-fn stood((handed, line): (Digest, u64), (generation, standing): (u64, Digest)) -> bool {
-    handed == standing && (line == 0 || line == generation)
+/// A base of a higher number is the newer word and has not stood: a take applies it.
+fn stood(
+    (handed, line): (Digest, u64),
+    (generation, standing): (u64, Digest),
+    base: Option<audit::Base>,
+) -> bool {
+    (handed == standing && (line == 0 || line == generation))
+        || base.is_some_and(|base| base.is(handed) && line < generation)
 }
 
 fn file_of(checked: Result<&Checked, &SpecRejected>) -> Option<(Digest, u64)> {
@@ -280,7 +286,7 @@ impl Generations {
                 }
             },
             |generation, digest| {
-                self.stands(generation, digest);
+                self.stands(generation, digest, None);
                 tell_sessions(&self.entered, generation);
             },
         )
@@ -439,8 +445,9 @@ impl Generations {
             .as_ref()
             .and_then(|checked| file_of(checked.as_ref()));
         let passed = checked.and_then(Result::ok);
-        self.observing(|number, standing, _| {
-            let stands = |handed| standing.is_some_and(|digest| stood(handed, (number, digest)));
+        self.observing(|number, standing, base| {
+            let stands =
+                |handed| standing.is_some_and(|digest| stood(handed, (number, digest), base));
             *self.handed.lock() = match passed {
                 Some(Checked { next: None, .. }) => Handed::Stood,
                 Some(Checked { digest, line, .. }) if stands((digest, line)) => Handed::Stood,
@@ -448,7 +455,7 @@ impl Generations {
                 None => Handed::Undigested,
             };
             *self.file.lock() = file;
-            self.compare_file(number, standing);
+            self.compare_file(number, standing, base);
         });
     }
 
@@ -479,8 +486,8 @@ impl Generations {
             return false;
         }
         let (mut differs, led) = (false, self.led());
-        self.observing(|number, standing, _| {
-            differs = self.differing_file(number, standing, led).is_some();
+        self.observing(|number, standing, base| {
+            differs = self.differing_file(number, standing, base, led).is_some();
         });
         differs
     }
@@ -489,6 +496,7 @@ impl Generations {
         &self,
         number: u64,
         standing: Option<Digest>,
+        base: Option<audit::Base>,
         led: u64,
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
@@ -496,11 +504,11 @@ impl Generations {
         // A cut under the term this replica led is no successor's either: silent.
         let lost = self.lost.load(Ordering::Relaxed);
         let leaders = (lost == 0 || lost < led) && led < self.synced_term.load(Ordering::Relaxed);
-        (leaders && !stood(file, (number, standing))).then_some(file)
+        (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
     pub(crate) fn compare_now(&self) {
-        self.observing(|number, standing, _| self.compare_file(number, standing));
+        self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
     pub(crate) fn compares_at_syncs(
@@ -537,7 +545,7 @@ impl Generations {
     }
 
     /// The caller holds the lock of the bytes held.
-    fn compare_file(&self, number: u64, standing: Option<Digest>) {
+    fn compare_file(&self, number: u64, standing: Option<Digest>, base: Option<audit::Base>) {
         let led = self.led();
         let synced = self
             .lag
@@ -547,7 +555,7 @@ impl Generations {
             return;
         }
         let differing = self
-            .differing_file(number, standing, led)
+            .differing_file(number, standing, base, led)
             .map(|(digest, line)| (digest, line, number, led));
         let mut warned = self.warned.lock();
         let new = differing.filter(|differing| *warned != Some(*differing));
@@ -571,18 +579,18 @@ impl Generations {
     }
 
     /// The caller holds the lock of the bytes held.
-    fn stands(&self, generation: u64, digest: Digest) {
+    fn stands(&self, generation: u64, digest: Digest, base: Option<audit::Base>) {
         let mut handed = self.handed.lock();
         let fits = matches!(
             *handed,
             Handed::Unstood { digest: held, line }
-                if stood((held, line), (generation, digest))
+                if stood((held, line), (generation, digest), base)
         );
         if fits {
             *handed = Handed::Stood;
         }
         drop(handed);
-        self.compare_file(generation, Some(digest));
+        self.compare_file(generation, Some(digest), base);
     }
 
     /// The bytes are compared, never the digests: a digest is its build's.
@@ -655,12 +663,14 @@ impl Generations {
             }));
         }
         let rule = Line::Record(number);
-        let (digest, next) = match self.pass((standing, None), &push.document, format, rule) {
+        let (digest, next, audit) = match self.pass((standing, None), &push.document, format, rule)
+        {
             Ok(Checked {
                 digest,
                 next: Some(next),
+                audit,
                 ..
-            }) => (digest, next),
+            }) => (digest, next, audit),
             Ok(Checked { next: None, .. }) => return Ok(following(turn, None, true)),
             Err(rejected) => {
                 warn!(
@@ -690,7 +700,7 @@ impl Generations {
             document: push.document.clone(),
             format,
             applied,
-            audit: None,
+            audit,
         };
         Ok(following(turn, Some((next, kept)), false))
     }
@@ -778,7 +788,8 @@ impl Following<'_> {
         let establishes = change.is_some() || confirms;
         let landed = match (change, at) {
             (Some((next, kept)), at) => {
-                let stands = |generation, digest| door.stands(generation, digest);
+                let base = kept.audit;
+                let stands = |generation, digest| door.stands(generation, digest, base);
                 turn.enter(at, next, kept, stands).map_err(|stale| {
                     warn!(
                         generation = number,
