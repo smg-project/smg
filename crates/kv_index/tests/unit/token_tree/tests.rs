@@ -7,6 +7,9 @@ use std::{
 
 use super::*;
 
+#[path = "internal_invariants.rs"]
+mod internal_invariants;
+
 type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
 
 thread_local! {
@@ -10120,7 +10123,11 @@ fn seqlock_odd_version_retries_until_split_completes() {
     let key = page_key_of(&full, PAGE_SIZE);
     child.set_parent(&root, key);
     let root_ptr = Arc::as_ptr(&root) as usize;
-    assert_eq!(child.snapshot_span(), (0, root_ptr));
+    let initial = child.snapshot_span();
+    assert_eq!(
+        (initial.base, initial.parent_ptr, initial.version),
+        (0, root_ptr, 0)
+    );
     assert_eq!(child.token_len(), 2 * PAGE_SIZE);
     assert_eq!(child.tokens_slice(), &full[..]);
 
@@ -10137,22 +10144,26 @@ fn seqlock_odd_version_retries_until_split_completes() {
     let snap = thread::scope(|scope| {
         let mut release = FinishOnDrop(&child, true);
         let retries_reader = Arc::clone(&retries);
-        let reader = scope.spawn(|| {
+        let (retry_tx, retry_rx) = mpsc::channel();
+        let (child_ref, finished_ref) = (&child, &finished);
+        let reader = scope.spawn(move || {
             with_on_snapshot_retry_hook(
                 move || {
-                    retries_reader.fetch_add(1, Ordering::Release);
+                    if retries_reader.fetch_add(1, Ordering::Release) + 1 == 65 {
+                        let _ = retry_tx.send(());
+                    }
                 },
                 || {
-                    let res = child.snapshot_span();
-                    finished.store(true, Ordering::Release);
+                    let res = child_ref.snapshot_span();
+                    finished_ref.store(true, Ordering::Release);
                     res
                 },
             )
         });
-        while retries.load(Ordering::Acquire) < 65 {
-            assert!(!finished.load(Ordering::Acquire));
-            thread::yield_now();
-        }
+        assert!(
+            retry_rx.recv().is_ok(),
+            "snapshot reader exited before 65 retries"
+        );
         assert!(!finished.load(Ordering::Acquire));
         child.set_parent(&intermediate, page_key_of(&full[PAGE_SIZE..], PAGE_SIZE));
         child.version.fetch_add(1, Ordering::Release);
@@ -10161,9 +10172,16 @@ fn seqlock_odd_version_retries_until_split_completes() {
     });
 
     assert!(retries.load(Ordering::Acquire) >= 65);
-    assert_eq!(snap, (PAGE_SIZE, inter_ptr));
+    assert_eq!(
+        (snap.base, snap.parent_ptr, snap.version),
+        (PAGE_SIZE, inter_ptr, 2)
+    );
     assert_eq!(child.version.load(Ordering::Acquire), 2);
-    assert_eq!(child.snapshot_span(), (PAGE_SIZE, inter_ptr));
+    let after = child.snapshot_span();
+    assert_eq!(
+        (after.base, after.parent_ptr, after.version),
+        (PAGE_SIZE, inter_ptr, 2)
+    );
     assert_eq!(child.token_len(), PAGE_SIZE);
     assert_eq!(child.tokens_slice(), &full[PAGE_SIZE..]);
 }
@@ -10730,48 +10748,96 @@ fn full_mru_hit_stamps_split_prefix_before_eviction() {
 }
 
 #[test]
-fn holds_full_hit_edge_matches_lfu_and_mru_only() {
-    for (policy, expected) in [
-        (EvictionPolicy::Lru, false),
-        (EvictionPolicy::Lfu, true),
-        (EvictionPolicy::Mru, true),
-        (EvictionPolicy::Fifo, false),
-        (EvictionPolicy::Filo, false),
-        (EvictionPolicy::Priority, false),
-    ] {
-        assert_eq!(
-            TokenTree::with_policy(policy).holds_full_hit_edge(),
-            expected,
-            "policy {policy:?}"
-        );
-    }
-
-    let p = make_tokens(250_001, 1);
-    let mut pq = p.clone();
-    pq.extend_from_slice(&make_tokens(250_101, 1));
+fn full_lru_hit_stamps_split_prefix_before_eviction() {
     for fused in [false, true] {
-        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lru));
-        tree.insert_tokens(&pq, "a");
-        let snaps = Arc::new(AtomicUsize::new(0));
+        let tree = Arc::new(TokenTree::with_config(1, EvictionPolicy::Lru));
+        tree.insert_tokens(&[1, 2], "a");
+        tree.insert_tokens(&[3], "b");
+
+        let fired = Arc::new(AtomicUsize::new(0));
         let hook_tree = Arc::clone(&tree);
-        let hook_snaps = Arc::clone(&snaps);
-        let p_hook = p.clone();
+        let hook_fired = Arc::clone(&fired);
         let res = with_after_snapshot_hook(
             move || {
-                if hook_snaps.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&p_hook, "b");
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.insert_tokens(&[1], "c");
+                    hook_tree.remove_tenant_all(&tenant("c"));
                 }
             },
             || {
                 if fused {
-                    tree.match_and_insert_with(&pq, |_| None)
+                    tree.match_and_insert_with(&[1, 2], |_| None)
                 } else {
-                    tree.match_prefix_with_counts(&pq)
+                    tree.match_prefix_with_counts(&[1, 2])
                 }
             },
         );
-        assert_eq!(snaps.load(Ordering::Acquire), 1);
-        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
+        assert!(fired.load(Ordering::Acquire) >= 3);
+        assert_eq!(res.matched_token_count, 2);
+        assert_eq!(hit_counts(&path_nodes(&tree, &[1, 2])), vec![0, 0]);
+
+        tree.evict_tenant(&tenant("a"), 1);
+        tree.evict_tenant_by_size(1);
+        assert_eq!(
+            tree.match_prefix_with_counts(&[1]).matched_token_count,
+            1,
+            "fused={fused}: split prefix [1] must keep fresh LRU timestamp over [3]"
+        );
+        assert_eq!(
+            tree.match_prefix_with_counts(&[3]).matched_token_count,
+            0,
+            "fused={fused}: older [3] must evict before refreshed [1]"
+        );
+    }
+}
+
+#[test]
+fn stale_partial_hit_retry_preserves_replacement_lru_timestamp() {
+    for clear_last_tenant in [false, true] {
+        let tree = Arc::new(TokenTree::with_config(1, EvictionPolicy::Lru));
+        tree.insert_tokens(&[1, 2], "A");
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_fired = Arc::clone(&fired);
+        let res = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.remove_tenant_all(&tenant("A"));
+                    hook_tree.insert_tokens(&[9], "B");
+                    hook_tree.insert_tokens(&[1; 8], "B");
+                    let key = page_key_of(&[1], 1);
+                    let node = Arc::clone(
+                        hook_tree
+                            .root
+                            .children
+                            .get(&key)
+                            .expect("replacement node")
+                            .value(),
+                    );
+                    *node.last_tenant.write() = if clear_last_tenant {
+                        None
+                    } else {
+                        Some(intern_tenant("B"))
+                    };
+                }
+            },
+            || tree.match_and_insert(&[1; 8], "B"),
+        );
+        assert!(fired.load(Ordering::Acquire) >= 2);
+        assert_eq!(res.matched_token_count, 8);
+
+        tree.evict_tenant_by_size(8);
+        assert_eq!(
+            tree.match_prefix_with_counts(&[1; 8]).matched_token_count,
+            8,
+            "clear_last_tenant={clear_last_tenant}: retry must not backdate replacement [1; 8]"
+        );
+        assert_eq!(
+            tree.match_prefix_with_counts(&[9]).matched_token_count,
+            0,
+            "clear_last_tenant={clear_last_tenant}: older [9] must evict before [1; 8]"
+        );
     }
 }
 
@@ -10937,13 +11003,34 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
     tree_purge.insert_tokens(&six[..2 * PAGE_SIZE], "t2");
     tree_purge.insert_tokens(&six[..3 * PAGE_SIZE], "t2");
     tree_purge.remove_tenant_all(&tenant("t1"));
-    assert_eq!(orig_purge_weak.strong_count(), 0);
-    assert_eq!(unique_buf_capacity(&tree_purge.root), (2, 3 * PAGE_SIZE));
+    assert_eq!(orig_purge_weak.strong_count(), 1);
+    let (purge_bufs, purge_cap) = unique_buf_capacity(&tree_purge.root);
+    assert_eq!((purge_bufs, purge_cap), (2, 8 * PAGE_SIZE));
     assert_eq!(tree_purge.total_token_size(), 3 * PAGE_SIZE);
+    assert!(purge_cap < 4 * tree_purge.total_token_size());
     assert_eq!(
         tree_purge
             .match_prefix_with_counts(&six)
             .matched_token_count,
         3 * PAGE_SIZE
     );
+
+    let sixteen = make_tokens(30_000, 16);
+    let tree_nested16 = TokenTree::new();
+    tree_nested16.insert_tokens(&sixteen, "t1");
+    for p in [7usize, 14, 3, 6, 10, 13] {
+        tree_nested16.insert_tokens(&sixteen[..p * PAGE_SIZE], "t1");
+    }
+    let (n16_bufs, n16_cap) = unique_buf_capacity(&tree_nested16.root);
+    assert_eq!((n16_bufs, n16_cap), (3, 26 * PAGE_SIZE));
+    assert!(n16_cap < 2 * sixteen.len());
+
+    let seven = make_tokens(40_000, 7);
+    let tree_nested7 = TokenTree::new();
+    for p in [7usize, 3, 6, 1, 2, 4, 5] {
+        tree_nested7.insert_tokens(&seven[..p * PAGE_SIZE], "t1");
+    }
+    let (n7_bufs, n7_cap) = unique_buf_capacity(&tree_nested7.root);
+    assert_eq!((n7_bufs, n7_cap), (3, 11 * PAGE_SIZE));
+    assert!(n7_cap < 2 * seven.len());
 }
