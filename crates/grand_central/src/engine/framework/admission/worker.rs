@@ -822,24 +822,31 @@ impl Since {
     fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
-        let mut marks = 0;
-        let rules = load_limits.readings(&self.load);
-        for (at, (rule, stated)) in rules.enumerate() {
-            if rule.pool != self.pool || !rule.reads_sends() {
-                continue;
-            }
-            // Read the stated part first. A restate drains the tally before publishing it.
-            let turn = self.load.restating.load(SeqCst);
-            let (held, cap) = stated.read();
-            #[cfg(test)]
-            super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held, stated);
-            for level in 0..entries.levels() {
-                if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                    marks |= over_bit(at, level);
+        let marks = loop {
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            let mut marks = 0;
+            let rules = load_limits.readings(&self.load);
+            for (at, (rule, stated)) in rules.enumerate() {
+                if rule.pool != self.pool || !rule.reads_sends() {
+                    continue;
+                }
+                // Read the stated part first. A restate drains the tally before publishing it.
+                let turn = self.load.restating.load(SeqCst);
+                let (held, cap) = stated.read();
+                #[cfg(test)]
+                super::tests::run_the_crossing_step();
+                let (held, added) = rule.live(&self.load, turn, held, stated);
+                for level in 0..entries.levels() {
+                    if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
+                        marks |= over_bit(at, level);
+                    }
                 }
             }
-        }
+            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                continue;
+            }
+            break marks;
+        };
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
@@ -928,7 +935,9 @@ impl Since {
             }
         }
         let flushed = pending.flush();
-        if flushed || net_cleared != 0 {
+        if flushed
+            || (net_cleared != 0 && self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0)
+        {
             self.load_limits.latched();
             self.load_limits.owe();
             return true;
@@ -1029,11 +1038,10 @@ impl Since {
                 }
             }
             if next == was {
-                if self.load.load_panicked.load(SeqCst) {
-                    let now = self.load.over.load(SeqCst);
-                    if now != was {
-                        continue;
-                    }
+                if self.load.load_panicked.load(SeqCst)
+                    && (!panicked_before || self.load.over.load(SeqCst) != was)
+                {
+                    continue;
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();

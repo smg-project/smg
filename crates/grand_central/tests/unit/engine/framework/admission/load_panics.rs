@@ -2598,3 +2598,641 @@ fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentr
         "next failure episode still warns after recovery during payload drop: {second_log}"
     );
 }
+
+#[test]
+fn a_later_unbound_running_window_panic_in_judged_closes_earlier_finite_in_flight_limit() {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let banded = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 80,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let pick_cases = [
+        (COUNT_ONLY, 1, over_bit(0, 0), over_bit(1, 0)),
+        (
+            banded,
+            2,
+            over_bit(0, 0) | over_bit(0, 1),
+            over_bit(1, 0) | over_bit(1, 1),
+        ),
+        (
+            measure::sizing(COUNT_ONLY),
+            1,
+            over_bit(0, 0),
+            over_bit(1, 0),
+        ),
+    ];
+    for (hold, levels, rule0_bits, rule1_bits) in pick_cases {
+        let (room, member, start) = single(hold, vec![live(0, 10.0), unbound_running_window(1)], 0);
+        for _ in 0..10 {
+            room.admitted.sent(room.ids[0], 0, Part::default());
+        }
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 1 {
+                panic_any("unbound running-window rule panics in judged after pick");
+            }
+        });
+        assert!(room.pick(1, 0, Part::default()));
+
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(member.load.load_panicked.load(SeqCst));
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(
+            word & rule0_bits,
+            rule0_bits,
+            "earlier finite candidate.in_flight rule must close on first panicking crossing after pick"
+        );
+        assert_eq!(word & rule1_bits, 0);
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!((0..levels).all(|level| !room.load_limits.open_at(level)));
+
+        room.admitted.unbook(Key::Seed(1), FIRST);
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+    }
+
+    let mut request_rule = live(0, 1000.0);
+    request_rule.terms.in_flight = 100.0;
+    request_rule.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let (room, member, start) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![request_rule, unbound_running_window(1)],
+        0,
+    );
+    for _ in 0..10 {
+        room.admitted.sent(room.ids[0], 0, Part::default());
+    }
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 1 {
+            panic_any("unbound running-window rule panics in judged with request room");
+        }
+    });
+    assert!(room.pick(1, 0, Part::default()));
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(1, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true)
+    );
+    assert!(!room.admitted.takes_owed());
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    drop(_hook);
+
+    for hold in [COUNT_ONLY, measure::sizing(COUNT_ONLY)] {
+        let (room, member, start) = single(hold, vec![live(0, 10.0), unbound_running_window(1)], 0);
+        for _ in 0..9 {
+            room.admitted.sent(room.ids[0], 0, Part::default());
+        }
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 1 {
+                panic_any("unbound running-window rule panics in judged after send");
+            }
+        });
+        room.admitted.sent(room.ids[0], 0, Part::default());
+
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_ne!(
+            member.load.over.load(SeqCst) & over_bit(0, 0),
+            0,
+            "earlier finite candidate.in_flight rule must close on panicking crossing after send"
+        );
+        assert_eq!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!(!room.load_limits.open());
+
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!(room.load_limits.open());
+    }
+
+    for hold in [COUNT_ONLY, measure::sizing(COUNT_ONLY)] {
+        let (room, member, start) = single(hold, vec![live(0, 10.0), unbound_running_window(1)], 0);
+        for _ in 0..10 {
+            room.admitted.sent(room.ids[0], 0, Part::default());
+        }
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 1 {
+                panic_any("unbound running-window rule panics in judged after observer increment");
+            }
+        });
+        let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_ne!(
+            member.load.over.load(SeqCst) & over_bit(0, 0),
+            0,
+            "earlier finite candidate.in_flight rule must close on panicking observer increment"
+        );
+        assert_eq!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!(!room.load_limits.open());
+
+        drop(guard);
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!(room.load_limits.open());
+    }
+}
+
+#[test]
+fn a_later_unbound_running_window_panic_on_decrement_recheck_closes_earlier_finite_limit() {
+    let banded = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 80,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let open_cases = [
+        (COUNT_ONLY, 1, over_bit(0, 0), over_bit(1, 0)),
+        (
+            banded,
+            2,
+            over_bit(0, 0) | over_bit(0, 1),
+            over_bit(1, 0) | over_bit(1, 1),
+        ),
+        (
+            measure::sizing(COUNT_ONLY),
+            1,
+            over_bit(0, 0),
+            over_bit(1, 0),
+        ),
+    ];
+    for (hold, levels, rule0_bits, rule1_bits) in open_cases {
+        let (room, member, start) = single(hold, vec![live(0, 10.0), unbound_running_window(1)], 0);
+        let g1 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        assert_eq!(member.load.over.load(SeqCst), 0);
+
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 1 {
+                panic_any("unbound running-window rule panics on decrement recheck");
+            }
+        });
+        drop(g1);
+
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(member.load.load_panicked.load(SeqCst));
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(
+            word & rule0_bits,
+            rule0_bits,
+            "decrement recheck panic on later unbound rule must close earlier finite rule"
+        );
+        assert_eq!(word & rule1_bits, 0);
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!((0..levels).all(|level| !room.load_limits.open_at(level)));
+
+        drop(g2);
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+    }
+
+    for hold in [COUNT_ONLY, measure::sizing(COUNT_ONLY)] {
+        let (room, member, start) = single(hold, vec![live(0, 2.0), unbound_running_window(1)], 0);
+        for _ in 0..2 {
+            room.admitted.sent(room.ids[0], 0, Part::default());
+        }
+        let g1 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+        assert!(!room.load_limits.open());
+
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 3 {
+                panic_any("unbound running-window rule panics in stabilize recross on guard drop");
+            }
+        });
+        drop(g1);
+
+        assert_eq!(calls.load(SeqCst), 4);
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_ne!(
+            member.load.over.load(SeqCst) & over_bit(0, 0),
+            0,
+            "recross panic after clear must re-close finite rule and cancel deferred free"
+        );
+        assert_eq!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!(!room.load_limits.open());
+
+        drop(g2);
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!(room.load_limits.open());
+    }
+}
+
+#[test]
+fn a_later_unbound_running_window_panic_in_unpicked_and_moved_by_closes_earlier_finite_limit() {
+    let banded = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 80,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let unpicked_cases = [
+        (COUNT_ONLY, 1, over_bit(0, 0), over_bit(1, 0)),
+        (
+            banded,
+            2,
+            over_bit(0, 0) | over_bit(0, 1),
+            over_bit(1, 0) | over_bit(1, 1),
+        ),
+        (
+            measure::sizing(COUNT_ONLY),
+            1,
+            over_bit(0, 0),
+            over_bit(1, 0),
+        ),
+    ];
+    for (hold, levels, rule0_bits, rule1_bits) in unpicked_cases {
+        let (room, member, start) = single(hold, vec![live(0, 10.0), unbound_running_window(1)], 0);
+        assert!(room.pick(1, 0, Part::default()));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 1 {
+                panic_any("unbound running-window rule panics in unpicked");
+            }
+        });
+        room.admitted.unbook(Key::Seed(1), FIRST);
+
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(member.load.load_panicked.load(SeqCst));
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(
+            word & rule0_bits,
+            rule0_bits,
+            "unpicked panic on later unbound rule must close earlier finite rule"
+        );
+        assert_eq!(word & rule1_bits, 0);
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!((0..levels).all(|level| !room.load_limits.open_at(level)));
+
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+    }
+
+    let (room, member, start) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![live(0, 2.0), unbound_running_window(1)],
+        0,
+    );
+    for _ in 0..2 {
+        room.admitted.sent(room.ids[0], 0, Part::default());
+    }
+    assert!(room.pick(10, 0, Part::default()));
+    assert!(room.pick(11, 0, Part::default()));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 3 {
+            panic_any("unbound running-window rule panics in unpicked recross");
+        }
+    });
+    room.admitted.unbook(Key::Seed(11), FIRST);
+    assert_eq!(calls.load(SeqCst), 4);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+    assert!(!room.admitted.takes_owed());
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+    room.admitted.unbook(Key::Seed(10), FIRST);
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    drop(_hook);
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let (room, member, start) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![requests, live(1, 10.0), unbound_running_window(2)],
+        0,
+    );
+    assert!(room.pick(1, 0, Part::default()));
+    assert_eq!(member.load.over.load(SeqCst), over_bit(0, 0));
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 1 {
+            panic_any("unbound running-window rule panics as sent.requests clears in unpicked");
+        }
+    });
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst), over_bit(1, 0));
+    assert!(
+        !room.admitted.takes_owed(),
+        "clearing sent.requests while panic closes candidate.in_flight must not owe a wake"
+    );
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    drop(_hook);
+
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    for (booked_tokens, was_over) in [(20, false), (100, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+        let (room, member, start) = single(
+            measure::sizing(COUNT_ONLY),
+            vec![tokens, live(1, 10.0), unbound_running_window(2)],
+            0,
+        );
+        assert!(room.pick(1, 0, of(booked_tokens)));
+        assert_eq!(
+            member.load.over.load(SeqCst) & over_bit(0, 0) != 0,
+            was_over
+        );
+        room.load_limits.waits(true);
+        let _ = room.admitted.takes_owed();
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == 1 {
+                panic_any("unbound running-window rule panics in moved_by");
+            }
+        });
+        assert!(room.admitted.sent_booked(
+            (0, Key::Seed(1)),
+            FIRST,
+            (room.ids[0], 0),
+            (of(10), None),
+        ));
+
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_eq!(
+            member.load.over.load(SeqCst),
+            over_bit(1, 0),
+            "moved_by panic on later unbound rule must close finite candidate.in_flight rule"
+        );
+        assert!(room.overloaded(0));
+        assert!(!room.admitted.takes_owed());
+        room.load_limits.waits(false);
+        assert!(!room.load_limits.open());
+
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!(room.load_limits.open());
+    }
+}
+
+#[test]
+fn sized_pool_suppresses_resized_on_panic_forced_unchanged_verdict_and_wakes_on_healthy_unchanged()
+{
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    let (room, member, start) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![tokens, live(1, 2.0), unbound_running_window(2)],
+        0,
+    );
+
+    assert!(room.pick(1, 0, of(80)));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(40), None),));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(
+        room.admitted.takes_owed(),
+        "healthy unchanged verdict on a sized pool must still signal resized()"
+    );
+    room.load_limits.waits(false);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+
+    assert!(room.pick(2, 0, of(40)));
+    assert!(room.pick(3, 0, of(10)));
+    assert_eq!(member.load.over.load(SeqCst), over_bit(1, 0));
+    assert!(!room.load_limits.open());
+
+    room.load_limits.waits(true);
+    let _ = room.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 1 {
+            panic_any("unbound running-window rule forces unchanged closed verdict on sized pool");
+        }
+    });
+    room.admitted.unbook(Key::Seed(3), FIRST);
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst), over_bit(1, 0));
+    assert!(
+        !room.admitted.takes_owed(),
+        "panic-forced unchanged verdict in unpicked must suppress resized() on sized pool"
+    );
+
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(2)), FIRST, (room.ids[0], 0), (of(10), None),));
+    assert_eq!(calls.load(SeqCst), 2);
+    assert_eq!(member.load.over.load(SeqCst), over_bit(1, 0));
+    assert!(
+        !room.admitted.takes_owed(),
+        "latched panic unchanged verdict in moved_by must suppress resized() on sized pool"
+    );
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(room.load_limits.open());
+    drop(_hook);
+
+    let tally2 = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens2 = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally2));
+    let (non_finite, nf_member, _) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![tokens2, unbound_running_window(1)],
+        0,
+    );
+    assert!(non_finite.pick(1, 0, of(80)));
+    non_finite.load_limits.waits(true);
+    let _ = non_finite.admitted.takes_owed();
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n == 0 {
+            panic_any("unbound-only running-window panic does not close finite sent.tokens rule");
+        }
+    });
+    assert!(non_finite.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        FIRST,
+        (non_finite.ids[0], 0),
+        (of(40), None),
+    ));
+    assert_eq!(calls.load(SeqCst), 1);
+    assert!(nf_member.load.load_panicked.load(SeqCst));
+    assert_eq!(nf_member.load.over.load(SeqCst), 0);
+    assert!(
+        non_finite.admitted.takes_owed(),
+        "sized pool with no finite candidate.in_flight rule must still signal resized() when only an unbound rule panics"
+    );
+    non_finite.load_limits.waits(false);
+    assert!(non_finite.load_limits.open());
+}
