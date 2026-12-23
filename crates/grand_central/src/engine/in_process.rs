@@ -808,7 +808,8 @@ impl InProcess {
         self.told(self.document.load().spec.engine(), change);
     }
 
-    /// Caller holds `telling`. Unlike [`Self::on_membership`], this skips the session table.
+    /// Caller holds `telling`. Unlike `Self::on_membership` and `Self::on_membership_revised`,
+    /// this skips the session table.
     fn told(&self, engine: &Engine, change: &Membership<'_>) {
         self.hears(engine, change, |engine, now| {
             self.word_caught(|| engine.membership_stages_at(change, now));
