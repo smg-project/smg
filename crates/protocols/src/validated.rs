@@ -9910,7 +9910,8 @@ mod pool_tests {
             raw: &[u8],
             expect_fallback: usize,
             expect_reparse: Option<usize>,
-        ) where
+        ) -> usize
+        where
             T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
         {
             use crate::interactions::direct_json::REPARSE_CALLS;
@@ -9921,7 +9922,7 @@ mod pool_tests {
                 .body(Body::from(bytes.clone()))
                 .expect("request builds");
             STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-            REPARSE_CALLS.with(|c| c.set(0));
+            REPARSE_CALLS.with(|c| c.set((0, 0)));
             let direct = ValidatedJson::<T>::from_request(req, &()).await;
             assert_eq!(
                 STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
@@ -9929,9 +9930,10 @@ mod pool_tests {
                 "single-frame fallback count raw={:?}",
                 String::from_utf8_lossy(raw)
             );
+            let (calls, last_off) = REPARSE_CALLS.with(std::cell::Cell::get);
             if let Some(exp) = expect_reparse {
                 assert_eq!(
-                    REPARSE_CALLS.with(std::cell::Cell::get),
+                    calls,
                     exp,
                     "single-frame in-place reparse count raw={:?}",
                     String::from_utf8_lossy(raw)
@@ -10004,7 +10006,7 @@ mod pool_tests {
                     .body(Body::new(PendingPair(steps)))
                     .expect("pending request builds");
                 STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-                REPARSE_CALLS.with(|c| c.set(0));
+                REPARSE_CALLS.with(|c| c.set((0, 0)));
                 let pending = ValidatedJson::<T>::from_request(preq, &()).await;
                 assert_eq!(
                     STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
@@ -10014,7 +10016,7 @@ mod pool_tests {
                 );
                 if let Some(exp) = expect_reparse {
                     assert_eq!(
-                        REPARSE_CALLS.with(std::cell::Cell::get),
+                        REPARSE_CALLS.with(std::cell::Cell::get).0,
                         exp,
                         "pending-frame in-place reparse count raw={:?}",
                         String::from_utf8_lossy(raw)
@@ -10037,6 +10039,7 @@ mod pool_tests {
                     ),
                 }
             }
+            last_off
         }
 
         let flat_130_items = format!(
@@ -10133,11 +10136,50 @@ mod pool_tests {
             Some(0),
         )
         .await;
-        check_parity_with_reparse::<InteractionsRequest>(
+        let suffix_off = check_parity_with_reparse::<InteractionsRequest>(
             format!(r#"{{"model":"m","input":"{pad_4k}","stream":false,"tools":{flat_20_tools}}}"#)
                 .as_bytes(),
             0,
             Some(1),
+        )
+        .await;
+        assert!(
+            suffix_off >= 256,
+            "4k prefix must take suffix resume, got {suffix_off}"
+        );
+        let full_off = check_parity_with_reparse::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"{}","tools":{flat_20_tools},"system_instruction":"{}"}}"#,
+                "a".repeat(300),
+                "b".repeat(32768)
+            )
+            .as_bytes(),
+            0,
+            Some(1),
+        )
+        .await;
+        assert_eq!(
+            full_off, 0,
+            "short prefix with huge tail must restart at offset 0"
+        );
+        for pad in [123usize, 124, 125] {
+            check_parity_with_reparse::<InteractionsRequest>(
+                format!(r#"{{"model":"m","input":"{}\n"}}"#, "a".repeat(pad)).as_bytes(),
+                0,
+                Some(0),
+            )
+            .await;
+        }
+        let embedded_json = r#"{\"k\":\"v\",\"n\":1,\"ok\":true},"#.repeat(130);
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{embedded_json}"}}"#).as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity::<crate::completion::CompletionRequest>(
+            format!(r#"{{"model":"m","prompt":"{embedded_json}"}}"#).as_bytes(),
+            0,
         )
         .await;
         check_parity_with_reparse::<InteractionsRequest>(

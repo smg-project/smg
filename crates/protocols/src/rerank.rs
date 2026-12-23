@@ -363,25 +363,45 @@ pub(crate) mod fast_json {
         Some((stream.next()?.ok()?, start.get(stream.byte_offset()..)?))
     }
 
+    #[inline(always)]
+    fn swar_scan(b: &[u8]) -> usize {
+        let mut n = 0;
+        #[cfg(target_endian = "little")]
+        for &c in b.get(..128).unwrap_or(b).as_chunks::<8>().0 {
+            let w = u64::from_le_bytes(c);
+            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v;
+            let m = ((w.wrapping_sub(0x2020_2020_2020_2020) & !w)
+                | z(w ^ 0x2222_2222_2222_2222)
+                | z(w ^ 0x5C5C_5C5C_5C5C_5C5C))
+                & 0x8080_8080_8080_8080;
+            if m != 0 {
+                return n + (m.trailing_zeros() >> 3) as usize;
+            }
+            n += 8;
+        }
+        if n == 128 && b.len() >= 192 {
+            return 128 + scan_plain_long(&b[128..]);
+        }
+        while n < b.len() && b[n] >= 0x20 && b[n] != b'"' && b[n] != b'\\' {
+            n += 1;
+        }
+        n
+    }
+
     #[inline(never)]
     pub(crate) fn scan_plain_long(b: &[u8]) -> usize {
         let f = |s, &c: &u8| s + u8::from(c < 0x20) + u8::from(c == b'"') + u8::from(c == b'\\');
-        let (ch, _) = b.as_chunks::<32>();
-        let i = 32
-            * ch.iter()
-                .position(|k| k.iter().fold(0, f) != 0)
-                .unwrap_or(ch.len());
-        i + b[i..]
-            .iter()
-            .take_while(|&&c| c >= 0x20 && c != b'"' && c != b'\\')
-            .count()
+        let ch = b.as_chunks::<32>().0;
+        let i = 32 * ch.iter().take_while(|k| k.iter().fold(0, f) == 0).count();
+        i + swar_scan(&b[i..])
     }
 
+    #[cold]
+    #[inline(never)]
     fn unescape_json_str(start: &str) -> Option<(String, &str)> {
         unescape_str_from(start.strip_prefix('"')?, 0)
     }
 
-    #[cold]
     #[inline(never)]
     pub(crate) fn unescape_str_from(body: &str, mut i: usize) -> Option<(String, &str)> {
         fn hex4(b: &[u8]) -> Option<u16> {
@@ -390,12 +410,16 @@ pub(crate) mod fast_json {
             })
         }
         let bytes = body.as_bytes();
-        let mut out = String::with_capacity(i.max(32));
+        let mut out = String::with_capacity(i.saturating_add(4).max(32));
         out.push_str(body.get(..i)?);
         while i < bytes.len() {
-            let seg = i;
-            i += scan_plain_long(&bytes[i..]);
-            out.push_str(body.get(seg..i)?);
+            let n = swar_scan(&bytes[i..]);
+            match n {
+                0 => {}
+                1 if bytes[i] < 0x80 => out.push(bytes[i] as char),
+                _ => out.push_str(&body[i..i + n]),
+            }
+            i += n;
             match *bytes.get(i)? {
                 b'"' => return Some((out, body.get(i + 1..)?)),
                 b'\\' => {

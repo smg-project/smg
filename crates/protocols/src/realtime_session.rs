@@ -219,11 +219,8 @@ macro_rules! realtime_session_optional_fields {
         }
 
         #[cfg(feature = "axum")]
-        #[inline(always)]
-        fn read_realtime_optional<'a>(
-            f: RealtimeSessionField, r: &mut RealtimeSessionCreateRequest,
-            e: Option<usize>, v: &'a str, ok: &mut bool,
-        ) -> dj::Step<'a> {
+        fn read_realtime_optional<'a>(f: RealtimeSessionField, r: &mut RealtimeSessionCreateRequest,
+            e: Option<usize>, v: &'a str, ok: &mut bool) -> dj::Step<'a> {
             use RealtimeSessionField as F;
             if matches!(f, F::Instructions) { return dj::opt_str(v, &mut r.instructions); }
             match f {
@@ -259,7 +256,6 @@ realtime_session_optional_fields! {
 pub(crate) fn typed_poll_realtime_session(
     bytes: bytes::Bytes,
 ) -> dj::DirectPoll<RealtimeSessionCreateRequest> {
-    use wire_default_realtime_session as wd;
     use RealtimeSessionCreateRequest as R;
     use RealtimeSessionField as F;
     #[inline(never)]
@@ -286,7 +282,7 @@ pub(crate) fn typed_poll_realtime_session(
     dj::poll_pair(
         bytes,
         ("\"type\"", "\"model\"", Some("\"realtime\"")),
-        wd,
+        wire_default_realtime_session,
         |r, _, d| R::deserialize(d).map(|v| *r = v),
         cold,
         (

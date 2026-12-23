@@ -473,6 +473,14 @@ fn reading_an_interactions_request_through_the_entry_check() {
         r#"{"model":"m","input":"Tell me a short joke."}"#,
     )
     .expect("the body is accepted");
+    let late_esc: &'static str =
+        Box::leak(format!(r#"{{"model":"m","input":"{}\n"}}"#, "a".repeat(4096)).into_boxed_str());
+    entry_check_allocations::<openai_protocol::interactions::InteractionsRequest>(
+        "interactions-4k-late-esc",
+        3,
+        late_esc,
+    )
+    .expect("the 4k late-escape body is accepted");
 }
 
 #[cfg(feature = "axum")]
