@@ -39,6 +39,7 @@ mod decode_calls;
 mod encodes;
 mod ends;
 mod frames;
+mod half_snapshot;
 mod held_lists;
 mod pairs;
 mod placed_by_host;
@@ -228,6 +229,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 
@@ -1433,6 +1435,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 

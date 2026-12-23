@@ -175,6 +175,7 @@ pub(crate) struct Carried {
     pub(crate) waited: Duration,
     pub(crate) held_tokens: u32,
     /// `None` with no ticket: the document that lent the load limits that list it charged it.
+    /// `Some(UNCHARGED)` marks a request no document charged, so its put-back gives nothing back.
     pub(crate) under: Option<u64>,
 }
 
