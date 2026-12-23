@@ -684,7 +684,7 @@ async fn fill_for_capacity_race() -> CapacityRace {
     let policy = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 2");
     let (old_store, old_follower) = standby();
     let mut leader = Leader::leading();
-    if let Some(gap) = Instant::now().checked_duration_since(stream_now()) {
+    if let Some(gap) = leader.at.checked_duration_since(stream_now()) {
         tokio::time::advance(gap).await;
     }
     let t0 = stream_now();
