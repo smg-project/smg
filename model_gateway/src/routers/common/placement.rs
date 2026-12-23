@@ -14,9 +14,11 @@ use std::{
 };
 
 use axum::{
+    body::{Body, Bytes},
     http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use rand::RngExt;
 pub(crate) use smg_external_router::error::{
     HOLD_FULL_CODE, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
@@ -32,7 +34,8 @@ use smg_grand_central::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
+        Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -48,12 +51,13 @@ use smg_worker::{
     registry::RoutingSnapshot,
     runtime::PoolRoutingSummary,
 };
+use tokio::time::{Instant as TokioInstant, Sleep};
 use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
 use crate::{
     middleware::{
-        edge_body::BodyDuties, scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down,
+        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
         ReportedRefusal,
     },
     observability::{
@@ -65,8 +69,10 @@ use crate::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
-        PrefillImagePrefix, SelectWorkerInfo, UnderController, WorkerRole,
+        policy_reads_hash_ring,
+        selection_tag::{self, PickClass},
+        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -606,6 +612,17 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     }
 }
 
+#[inline(never)]
+fn observe_selection(worker: &Arc<dyn Worker>, class: SelectionClass) {
+    let pick = PickClass {
+        selection: BY_ENGINE,
+        outcome: class.outcome.as_str(),
+    };
+    Metrics::record_worker_cache_aware_policy_branch(BY_ENGINE, class.branch.as_str());
+    Metrics::record_selection_decision(pick);
+    selection_tag::note(worker, pick);
+}
+
 #[inline]
 fn count_key_read(read: KeyRead) {
     if read != KeyRead::NONE {
@@ -655,14 +672,23 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
-            placed_of::<COUNTED>(
-                policies,
-                model_id,
-                cache_trace::observe(snapshot.pool(pool)),
+            let seen = cache_trace::observe(snapshot.pool(pool));
+            let place = move || {
                 consenting(engine, move || match held {
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
-                }),
+                })
+            };
+            let (answer, selection) = if COUNTED {
+                InProcess::with_selection(place)
+            } else {
+                (place(), None)
+            };
+            placed_of::<COUNTED>(
+                policies,
+                model_id,
+                seen,
+                answer,
                 |miss| {
                     let empty = drawn_list(snapshot, pool, wire).is_empty();
                     let details = keep_miss(
@@ -678,7 +704,12 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     SingleMiss::from_held_call(miss, details, lost)
                 },
             )
-            .inspect(|_| count_fallback(request.lifted_veto()))
+            .inspect(|placed| {
+                count_fallback(request.lifted_veto());
+                if let Some(class) = selection {
+                    observe_selection(placed.worker(), class);
+                }
+            })
         }
     };
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
@@ -1776,6 +1807,13 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+enum RelayOutcome {
+    Pending(Option<DeferredOutcome>),
+    Committed,
+    Preempted,
+}
+
+#[derive(Clone, Copy)]
 enum DeferredOutcome {
     Duration(Duration),
     Error(&'static str, &'static str),
@@ -1788,11 +1826,13 @@ struct WatchedRoute {
     model: Arc<str>,
     endpoint: &'static str,
     deferred: Option<DeferredOutcome>,
+    relay: Option<Arc<parking_lot::Mutex<RelayOutcome>>>,
 }
 
 tokio::task_local! {
     static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
     static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
+    static RELAY_OUTCOME: Arc<parking_lot::Mutex<RelayOutcome>>;
 }
 
 /// Notes the labels of the request this task routes, so the preemption watch can count a put-out
@@ -1812,24 +1852,23 @@ pub(crate) fn note_router_request(
             model: intern_model_label(model_id),
             endpoint,
             deferred: None,
+            relay: None,
         }));
     });
 }
 
-/// Holds a terminal duration until the watch picks the answer. `true`: held, caller must not
-/// record it; `false`: no watched route, caller records it.
+/// Single-slot deferral (`true`: held/preempted; `false`: unwatched/committed, caller records).
 pub(crate) fn defer_router_duration(duration: Duration) -> bool {
     defer_outcome(DeferredOutcome::Duration(duration))
 }
 
-/// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
-/// it; `false`: no watched route, caller records it.
+/// Single-slot deferral (`true`: held/preempted; `false`: unwatched/committed, caller records).
 pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
     defer_outcome(DeferredOutcome::Error(error_type, reason))
 }
 
 fn defer_outcome(outcome: DeferredOutcome) -> bool {
-    WATCHED_ROUTE
+    let held = WATCHED_ROUTE
         .try_with(|route| {
             let Some(mut r) = route.take() else {
                 return false;
@@ -1837,6 +1876,16 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
             r.deferred = Some(outcome);
             route.set(Some(r));
             true
+        })
+        .unwrap_or(false);
+    held || RELAY_OUTCOME
+        .try_with(|slot| match &mut *slot.lock() {
+            RelayOutcome::Committed => false,
+            RelayOutcome::Preempted => true,
+            RelayOutcome::Pending(deferred) => {
+                *deferred = Some(outcome);
+                true
+            }
         })
         .unwrap_or(false)
 }
@@ -1867,6 +1916,12 @@ impl WatchedRoute {
 
 fn emit_deferred_outcome() {
     if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(slot) = route.relay.take() {
+            let prev = std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed);
+            if let RelayOutcome::Pending(Some(outcome)) = prev {
+                route.deferred = Some(outcome);
+            }
+        }
         if let Some(outcome) = route.deferred.take() {
             route.emit(outcome);
         }
@@ -1875,10 +1930,38 @@ fn emit_deferred_outcome() {
 
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(slot) = &route.relay {
+            *slot.lock() = RelayOutcome::Preempted;
+        }
         route.emit(DeferredOutcome::Error(
             error_type_for_response(answer),
             error_reason_for_response(answer),
         ));
+    }
+}
+
+pub(crate) struct RelaySlot(Arc<parking_lot::Mutex<RelayOutcome>>);
+
+pub(crate) fn relay_slot() -> Option<RelaySlot> {
+    WATCHED_ROUTE
+        .try_with(|route| {
+            let mut r = route.take()?;
+            let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending(None)));
+            let slot = Arc::clone(r.relay.get_or_insert_with(init));
+            route.set(Some(r));
+            Some(RelaySlot(slot))
+        })
+        .ok()?
+}
+
+pub(crate) fn in_relay_slot<F: Future>(slot: RelaySlot, f: F) -> impl Future<Output = F::Output> {
+    RELAY_OUTCOME.scope(slot.0, f)
+}
+
+pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    match relay_slot() {
+        Some(slot) => futures_util::future::Either::Right(in_relay_slot(slot, future)),
+        None => futures_util::future::Either::Left(future),
     }
 }
 
@@ -1924,9 +2007,9 @@ pub(crate) fn watched_result<T>(
     Either::Right(watch(work))
 }
 
-trait Watched {
+trait Watched: Sized {
     fn from_answer(answer: Response) -> Self;
-    fn answer_mut(&mut self) -> Option<&mut Response>;
+    fn into_answer(self) -> Result<Response, Self>;
 }
 
 impl Watched for Response {
@@ -1934,8 +2017,8 @@ impl Watched for Response {
         answer
     }
 
-    fn answer_mut(&mut self) -> Option<&mut Response> {
-        Some(self)
+    fn into_answer(self) -> Result<Response, Self> {
+        Ok(self)
     }
 }
 
@@ -1944,9 +2027,154 @@ impl<T> Watched for Result<Response, T> {
         Ok(answer)
     }
 
-    fn answer_mut(&mut self) -> Option<&mut Response> {
-        self.as_mut().ok()
+    fn into_answer(self) -> Result<Response, Self> {
+        self.map_err(Err)
     }
+}
+
+struct PrependedBody {
+    first: Option<Result<Frame<Bytes>, axum::Error>>,
+    inner: Body,
+}
+
+impl HttpBody for PrependedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(first) = this.first.take() {
+            return std::task::Poll::Ready(Some(first));
+        }
+        Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = self.inner.size_hint();
+        if let Some(Ok(frame)) = &self.first {
+            let len = frame.data_ref().map_or(0, |d| d.len() as u64);
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(len));
+            }
+            hint.set_lower(hint.lower().saturating_add(len));
+        }
+        hint
+    }
+}
+
+fn prepend_frame(response: Response, first: Result<Frame<Bytes>, axum::Error>) -> Response {
+    let first = Some(first);
+    response.map(|inner| Body::new(PrependedBody { first, inner }))
+}
+
+struct PendingKeepAlive {
+    deadline: TokioInstant,
+    frame: Bytes,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl PendingKeepAlive {
+    fn poll_expired(&mut self, cx: &mut std::task::Context<'_>) -> Option<Bytes> {
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.deadline)));
+        let ready = sleep.as_mut().poll(cx).is_ready();
+        ready.then(|| self.frame.clone())
+    }
+}
+
+struct PendingFirstFrame {
+    pending: Option<(Response, Preemptible)>,
+    keep_alive: Option<PendingKeepAlive>,
+}
+
+impl PendingFirstFrame {
+    fn new(response: Response, wait: Preemptible) -> Self {
+        let keep_alive =
+            sse_keepalive::pending_for(&response).map(|(interval, frame)| PendingKeepAlive {
+                deadline: TokioInstant::now() + interval,
+                frame,
+                sleep: None,
+            });
+        Self {
+            pending: Some((response, wait)),
+            keep_alive,
+        }
+    }
+
+    fn preempted(response: Response, wait: Preemptible, refusal: Response) -> Response {
+        drop((response, wait));
+        record_preempted_error(&refusal);
+        refusal
+    }
+
+    fn commit(
+        response: Response,
+        wait: Preemptible,
+        wrap: impl FnOnce(Response) -> Response,
+        cx: &mut std::task::Context<'_>,
+    ) -> Response {
+        if wait.commit() {
+            emit_deferred_outcome();
+            return wrap(response);
+        }
+        let refusal =
+            poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
+        Self::preempted(response, wait, refusal)
+    }
+
+    /// Races a body's first non-empty frame against preemption and SSE keep-alive before the head
+    /// leaves, so a preempted stream returns 503 instead of closing an empty 200 response.
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
+        use std::task::Poll;
+
+        let pending = self.pending.take();
+        #[expect(clippy::expect_used, reason = "polled only until Ready")]
+        let (mut response, wait) = pending.expect("PendingFirstFrame polled after completion");
+        let mut keep_alive = self.keep_alive.take();
+        if let Some(refusal) = poll_preemptible(&wait, cx) {
+            return Poll::Ready(Self::preempted(response, wait, refusal));
+        }
+        if response.body().is_end_stream() {
+            return Poll::Ready(Self::commit(response, wait, |r| r, cx));
+        }
+        loop {
+            match Pin::new(response.body_mut()).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
+                Poll::Ready(first) => {
+                    let wrap = |r: Response| match first {
+                        Some(first) => prepend_frame(r, first),
+                        None => r.map(|_| Body::empty()),
+                    };
+                    return Poll::Ready(Self::commit(response, wait, wrap, cx));
+                }
+                Poll::Pending => {
+                    if let Some(refusal) = poll_preemptible(&wait, cx) {
+                        return Poll::Ready(Self::preempted(response, wait, refusal));
+                    }
+                    if let Some(frame) = keep_alive.as_mut().and_then(|ka| ka.poll_expired(cx)) {
+                        let wrap = |r| prepend_frame(r, Ok(Frame::data(frame)));
+                        return Poll::Ready(Self::commit(response, wait, wrap, cx));
+                    }
+                    self.pending = Some((response, wait));
+                    self.keep_alive = keep_alive;
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn await_first_frame(response: Response, wait: Preemptible) -> Response {
+    let mut pending = PendingFirstFrame::new(response, wait);
+    std::future::poll_fn(|cx| pending.poll(cx)).await
 }
 
 /// Holds the work once and polls it in place: an async block would keep the work beside the copy it
@@ -1958,34 +2186,65 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
     };
 
     pin_project_lite::pin_project! {
-        struct Watch<W> {
-            #[pin]
-            work: W,
+        #[project = WatchProj]
+        enum Watch<W> {
+            Work {
+                #[pin]
+                work: W,
+            },
+            FirstFrame {
+                pending: Box<PendingFirstFrame>,
+            },
+            Done,
         }
     }
 
     impl<W: Future<Output: Watched>> Future for Watch<W> {
         type Output = W::Output;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let polled = self.project().work.poll(cx);
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let work = match self.as_mut().project() {
+                WatchProj::Work { work } => work,
+                WatchProj::FirstFrame { pending } => {
+                    let answer = std::task::ready!(pending.poll(cx));
+                    self.set(Watch::Done);
+                    return Poll::Ready(Watched::from_answer(answer));
+                }
+                #[expect(clippy::unreachable, reason = "Future::poll is not called after Ready")]
+                WatchProj::Done => unreachable!("Watch polled after completion"),
+            };
+            let polled = work.poll(cx);
             let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
             let put_out = match &wait {
                 Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
                 None => Poll::Pending,
             };
             match (put_out, polled) {
-                (Poll::Ready(put_out), _) => {
+                (Poll::Ready(put_out), polled) => {
+                    self.set(Watch::Done);
+                    drop((polled, wait));
                     let answer = preemption_answer(put_out);
                     record_preempted_error(&answer);
                     Poll::Ready(Watched::from_answer(answer))
                 }
-                (Poll::Pending, Poll::Ready(mut ended)) => {
-                    if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
-                        attach_preemptible(answer, wait);
+                (Poll::Pending, Poll::Ready(ended)) => {
+                    self.set(Watch::Done);
+                    let (answer, wait) = match (wait, ended.into_answer()) {
+                        (Some(wait), Ok(answer)) => (answer, wait),
+                        (_, res) => {
+                            emit_deferred_outcome();
+                            return Poll::Ready(res.map_or_else(|e| e, Watched::from_answer));
+                        }
+                    };
+                    let mut pending = PendingFirstFrame::new(answer, wait);
+                    match pending.poll(cx) {
+                        Poll::Ready(answer) => Poll::Ready(Watched::from_answer(answer)),
+                        Poll::Pending => {
+                            let pending = Box::new(pending);
+                            self.set(Watch::FirstFrame { pending });
+                            Poll::Pending
+                        }
                     }
-                    emit_deferred_outcome();
-                    Poll::Ready(ended)
                 }
                 (Poll::Pending, Poll::Pending) => {
                     PUT_OUT
@@ -1999,7 +2258,7 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
 
     WATCHED_ROUTE.scope(
         Cell::new(None),
-        PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work }),
+        PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch::Work { work }),
     )
 }
 
@@ -2020,10 +2279,6 @@ pub(crate) fn restore_preemptible(wait: Preemptible) -> Result<(), Preemptible> 
         kept.set(slot.take());
     });
     slot.map_or(Ok(()), Err)
-}
-
-pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
-    BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
 }
 
 pub(crate) fn poll_preemptible(

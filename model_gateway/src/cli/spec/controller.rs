@@ -155,7 +155,7 @@ fn verdict(result: ApplyResult, dry_run: bool) -> Result<()> {
         writeln!(err, "{}", one_line(&issue.message))?;
     }
     if result.read_only && !dry_run {
-        bail!("controller is read-only, edit --spec-file or use a controller with --spec-store");
+        bail!("controller is read-only; edit --spec-file to change the policy spec");
     }
     ensure!(result.accepted, "controller refused the spec");
     let label = if dry_run { "dry-run" } else { "current" };

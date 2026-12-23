@@ -554,7 +554,7 @@ gateway                                           controller (leader)
   A worker that a control call registered is gone until it is registered again.
   A synced standby that takes the lead holds the records and their statuses, and holds no watch.
 
-- A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
+- A controller that holds no document decides nothing: it has no source, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
   A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
