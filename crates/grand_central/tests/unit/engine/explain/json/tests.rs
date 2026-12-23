@@ -345,7 +345,7 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
         assert_eq!(names, wanted, "a decision's outcome and its trace");
         let mut wire = wire_names(&proto::Decision::default());
         wire.sort_unstable();
-        let contract = ["leases", "outcome", "trace", "would_refuse"];
+        let contract = ["leases", "outcome", "refusal", "trace", "would_refuse"];
         assert_eq!(wire, contract, "a decision");
         let trace = &decision["trace"];
         match outcome {

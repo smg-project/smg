@@ -360,7 +360,7 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 ## The load limits
 
 **A load limit is read on each worker of one pool by itself.**
-An admission lists up to six limits across its roles.
+An admission lists up to six load limits across its roles, or none when it states a rate limit.
 Each limit gives the measurements (`metrics`) and the bound (`limit`) for one worker.
 The filter `has-capacity` uses all of that worker's limits.
 The scheduler uses only those that count sends.
@@ -1854,7 +1854,7 @@ The gateway's own rate limiter stays: [The SMG gateway](#the-smg-gateway) says h
 
 ## What an operator sees
 
-Each series is new, and the maintainer's to grant.
+Every series below is on main, and [the metrics page](metrics.md#admissions) documents the admission series and their labels.
 The engine keeps the counts and a scrape reads them, as it reads the shadow counts.
 `admission` is the admission's name.
 A spec lists at most 16, so no label is folded.
@@ -2759,7 +2759,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
 ## Out of scope
 
 - Pausing a request at its worker and resuming it.
-  `admission.eviction` stays reserved.
+  Eviction is a queue's `can_preempt` and `preemptible`; the spec has no `admission.eviction` field.
 
 - A rate limit in a spec.
   [A note](#where-a-rate-limit-fits) says where it fits.

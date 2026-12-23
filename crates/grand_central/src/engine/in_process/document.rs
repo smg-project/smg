@@ -895,6 +895,8 @@ impl InProcess {
             object: self,
             document,
             reserved: None,
+            #[cfg(feature = "controller")]
+            list_revision: None,
         }
     }
 }

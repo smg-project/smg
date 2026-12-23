@@ -537,7 +537,7 @@ fn charge_telling(
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
     hold::would_refuse_begins(asker);
     let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros, told)?;
-    Some(limited_at(own, facts, no_room, late, at))
+    Some(limited_at(own, facts, no_room, late, asker, at))
 }
 
 #[inline(never)]
@@ -632,7 +632,7 @@ fn charge_at(
             Some(no_room) => no_room,
         },
     };
-    Err(limited_at(own, facts, no_room, late, at))
+    Err(limited_at(own, facts, no_room, late, asker, at))
 }
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
@@ -712,7 +712,7 @@ pub(super) fn charge_looking<'d>(
     let now_micros = own.clock.micros(now);
     if enforces {
         if let Some(no_room) = limits::look_ahead(list, tenant, body_tokens, now_micros) {
-            return Err(limited_at(own, facts, no_room, late, at));
+            return Err(limited_at(own, facts, no_room, late, None, at));
         }
     }
     Ok(Looked::Owed(Owed {
@@ -746,7 +746,7 @@ pub(super) fn charge_owed(
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
             Ok(word.holding(held.cached()))
         }
-        Err(no_room) => Err(limited_at(own, facts, no_room, late, owed.at)),
+        Err(no_room) => Err(limited_at(own, facts, no_room, late, None, owed.at)),
     }
 }
 
@@ -775,10 +775,13 @@ fn limited_at(
     facts: &RequestFacts<'_>,
     no_room: NoRoom,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     at: u32,
 ) -> Decision {
     if let Some(made) = late {
         made.refused_for(own, at, no_room.amount);
+    } else if asker.is_some() {
+        super::refusal::note_asked_limit(own, at, no_room.amount);
     }
     limited(no_room, facts.seed, own.document.spec.generation())
 }
@@ -1119,7 +1122,7 @@ impl InProcess {
     }
     /// Runs spec admission (rate limits and load-limit holds) without worker selection.
     pub fn admit(&'static self, req: &PlaceRequest<'_>) -> Result<AdmissionGuard, Unplaced> {
-        use super::{call::Call, place::picked_own, task::LoadsRead, WorkerLists::Single};
+        use super::{call::Call, place::picked_own, WorkerLists::Single};
         use crate::engine::{decision, framework, view::Role};
         let (doc, ok) = (self.in_force(), || Ok(AdmissionGuard::default()));
         let (engine, a) = (doc.spec.engine(), doc.spec.engine().admitted());
@@ -1159,7 +1162,7 @@ impl InProcess {
         let Some(l) = l else { return done() };
         let (m, n) = (own.members_of(ws), l.number());
         if !m.provider_staffed(n) {
-            let read = LoadsRead::Kept(own.loads.newest_if(own.document.reads_loads));
+            let read = own.loads_read(&made);
             let (r, at) = (m.records(&doc.spec, &own.clock), (&own.clock, now));
             let joins = [Some((0, (&m.workers, Some(m.live()), r.ids(), None, 0)))];
             let mut wake = StaffWake(own, now, admission::DeferredDrops::default());
