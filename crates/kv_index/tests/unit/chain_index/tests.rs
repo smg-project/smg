@@ -6382,3 +6382,135 @@ fn write_held_placements_skips_unheld_prefix_before_held_twin_suffix() {
     assert!(mw.is_tracked());
     assert_eq!(index.stats().engine_conflicts, 1);
 }
+
+#[test]
+fn tracked_fully_evicted_root_frees_slab_slot_before_deeper_suffix_split() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+
+    let abcd: Vec<ContentHash> = (0..4).map(|p| content(163, p)).collect();
+    let b_abcd = blocks_of(&abcd);
+    let x = blocks_of(&[content(164, 0)]);
+    let twin_a = StoredBlock {
+        seq_hash: SequenceHash(0x9301),
+        content_hash: abcd[0],
+    };
+
+    index
+        .apply_stored(w, &b_abcd, None, &mut map)
+        .expect("store abcd");
+    reference
+        .apply_stored(w, &b_abcd, None)
+        .expect("ref store abcd");
+    index
+        .apply_stored(w, &[twin_a], None, &mut map)
+        .expect("twin a");
+    reference
+        .apply_stored(w, &[twin_a], None)
+        .expect("ref twin a");
+    assert!(map.is_tracked());
+
+    index.apply_removed(w, &[b_abcd[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[b_abcd[1].seq_hash]);
+    index.apply_stored(w, &x, None, &mut map).expect("store x");
+    reference.apply_stored(w, &x, None).expect("ref store x");
+    assert_eq!(index.stats().runs_free, 0);
+
+    let cd_run = index
+        .resolve(map.get(b_abcd[2].seq_hash).expect("c"), None)
+        .expect("cd resolved")
+        .0
+        .run;
+    let x_run = map.get(x[0].seq_hash).expect("x").run;
+    assert_eq!(index.slab.run(cd_run).start(), 2);
+    assert_eq!(index.slab.run(x_run).start(), 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let batch = [b_abcd[2].seq_hash, x[0].seq_hash];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert!(map.is_tracked());
+    assert_eq!(scores(&index, &abcd), vec![(w, 1)]);
+    assert_eq!(index.worker_block_count(w), 2);
+    assert!(index.is_held(&map, b_abcd[0].seq_hash));
+    assert!(index.is_held(&map, b_abcd[3].seq_hash));
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn tracked_fully_evicted_chain_and_partial_run_free_slab_slots_before_splits() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+
+    let abcd: Vec<ContentHash> = (0..4).map(|p| content(165, p)).collect();
+    let efgh: Vec<ContentHash> = (0..4).map(|p| content(166, p)).collect();
+    let ijkl: Vec<ContentHash> = (0..4).map(|p| content(167, p)).collect();
+    let xy: Vec<ContentHash> = (0..2).map(|p| content(168, p)).collect();
+    let b_abcd = blocks_of(&abcd);
+    let b_efgh = blocks_of(&efgh);
+    let b_ijkl = blocks_of(&ijkl);
+    let b_xy = blocks_of(&xy);
+
+    for blocks in [&b_abcd, &b_efgh, &b_ijkl, &b_xy] {
+        index
+            .apply_stored(w, blocks, None, &mut map)
+            .expect("store");
+        reference.apply_stored(w, blocks, None).expect("ref store");
+    }
+    let (_, seg) = build_segmented_chain(&index, w, &mut map, 169, &[2, 2]);
+    let seg_contents: Vec<ContentHash> = seg.iter().map(|b| b.content_hash).collect();
+    reference.apply_stored(w, &seg, None).expect("ref seg");
+    let twin = StoredBlock {
+        seq_hash: SequenceHash(0x9302),
+        content_hash: abcd[0],
+    };
+    index
+        .apply_stored(w, &[twin], None, &mut map)
+        .expect("twin");
+    reference.apply_stored(w, &[twin], None).expect("ref twin");
+    assert!(map.is_tracked());
+
+    let prep = [
+        b_abcd[1].seq_hash,
+        b_efgh[1].seq_hash,
+        b_ijkl[1].seq_hash,
+        b_xy[1].seq_hash,
+    ];
+    index.apply_removed(w, &prep, &mut map);
+    reference.apply_removed(w, &prep);
+    assert_eq!(index.stats().runs_free, 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let batch = [
+        b_abcd[2].seq_hash,
+        b_efgh[2].seq_hash,
+        b_ijkl[2].seq_hash,
+        b_xy[0].seq_hash,
+        seg[1].seq_hash,
+        seg[0].seq_hash,
+        seg[3].seq_hash,
+        seg[2].seq_hash,
+    ];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert!(map.is_tracked());
+    assert_eq!(scores(&index, &abcd), vec![(w, 1)]);
+    assert_eq!(scores(&index, &efgh), vec![(w, 1)]);
+    assert_eq!(scores(&index, &ijkl), vec![(w, 1)]);
+    assert_eq!(scores(&index, &xy), vec![]);
+    assert_eq!(scores(&index, &seg_contents), vec![]);
+    assert_eq!(index.worker_block_count(w), 6);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}

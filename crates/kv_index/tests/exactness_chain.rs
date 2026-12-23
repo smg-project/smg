@@ -30,6 +30,7 @@ struct Harness {
     stored_blocks: usize,
     holes: usize,
     stale_parent_rejections: usize,
+    twin_removals_hit: usize,
     dropped_stale: BTreeSet<(u32, SequenceHash)>,
 }
 
@@ -70,6 +71,7 @@ impl Harness {
             stored_blocks: 0,
             holes: 0,
             stale_parent_rejections: 0,
+            twin_removals_hit: 0,
             dropped_stale: BTreeSet::new(),
         };
         for _ in 0..workers {
@@ -375,7 +377,7 @@ impl Harness {
         self.store_blocks(worker, &blocks[from..to], parent, allow_stale_parent);
     }
 
-    fn store_twins(&mut self, salt: u64) -> Vec<SequenceHash> {
+    fn store_twins(&mut self, salt: u64) -> Vec<(u32, SequenceHash)> {
         let Some(index) = self.pick_held() else {
             return Vec::new();
         };
@@ -393,7 +395,7 @@ impl Harness {
             .collect();
         let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
         if self.store_blocks(worker, &twins, parent, true) {
-            twins.iter().map(|b| b.seq_hash).collect()
+            twins.iter().map(|b| (worker, b.seq_hash)).collect()
         } else {
             Vec::new()
         }
@@ -409,9 +411,7 @@ impl Harness {
             890..=949 => {
                 if twins {
                     let salt = self.rng.next();
-                    let worker = self.held.last().map_or(0, |h| h.worker);
-                    let names = self.store_twins(salt);
-                    twin_names.extend(names.into_iter().map(|n| (worker, n)));
+                    twin_names.extend(self.store_twins(salt));
                 } else {
                     self.remove_middle();
                 }
@@ -420,7 +420,10 @@ impl Harness {
                 if !twin_names.is_empty() && self.rng.chance(1, 2) {
                     let at = self.rng.below(twin_names.len());
                     let (worker, name) = twin_names.swap_remove(at);
-                    if self.maps.contains_key(&worker) {
+                    if let Some(map) = self.maps.get(&worker) {
+                        if map.contains_key(name) {
+                            self.twin_removals_hit += 1;
+                        }
                         self.remove(worker, &[name]);
                     }
                 } else {
@@ -932,6 +935,15 @@ fn twins_replay_seed_106771_rejects_stale_twin_parent_consistently() {
     assert!(
         harness.stale_parent_rejections > 0,
         "twins regression seed 106771: expected stale-parent rejection"
+    );
+}
+
+#[test]
+fn twins_replay_seed_58356_removes_twins_from_owning_worker() {
+    let harness = run_twins_seed(58356, 6, "twins regression seed 58356");
+    assert!(
+        harness.twin_removals_hit > 0,
+        "twins regression seed 58356: expected twin removal on owning worker"
     );
 }
 

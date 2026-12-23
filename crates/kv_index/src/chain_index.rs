@@ -2004,26 +2004,27 @@ impl ChainIndex {
                 .or_default()
                 .push(at.offset);
         }
-        let mut resolved: FxHashMap<(u32, u32), (usize, Vec<u32>)> = FxHashMap::default();
+        let mut resolved: FxHashMap<(u32, u32), (usize, usize, Vec<u32>)> = FxHashMap::default();
         let mut forwarded: Vec<Removal> = Vec::new();
         while !pending.is_empty() {
             for (key @ (run_id, expected), mut run_offsets) in std::mem::take(&mut pending) {
-                if let Some((_, prior)) = resolved.remove(&key) {
+                if let Some((_, _, prior)) = resolved.remove(&key) {
                     run_offsets.extend(prior);
                 }
-                let (run, writer) = self.slab.run_and_writer(run_id);
+                let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
                 let meta = writer.meta.lock();
                 if expected != run.generation() {
                     continue;
                 }
-                let start = run.start();
+                let state = RunState::read(run, coverage);
+                let (start, held) = (run.start(), self.holding_of(state, worker).held(state.len));
                 let forwards = writer.forwards.load(Ordering::Relaxed);
                 if forwards != NONE {
                     reforward(&self.arena, forwards, &mut run_offsets, &mut forwarded);
                 }
                 drop(meta);
                 if !run_offsets.is_empty() {
-                    resolved.insert(key, (start, run_offsets));
+                    resolved.insert(key, (start, held, run_offsets));
                 }
                 for (target, more) in forwarded
                     .drain(..)
@@ -2033,14 +2034,22 @@ impl ChainIndex {
                 }
             }
         }
-        let mut groups: Vec<_> = resolved.into_iter().collect();
-        groups.sort_unstable_by_key(|&((run, generation), (start, _))| {
-            std::cmp::Reverse((start, run, generation))
-        });
-        let mut work: Vec<Removal> = Vec::new();
-        let mut freed = FreedRuns::Empty;
-        let mut forgot = false;
-        for ((run_id, generation), (_, mut offsets)) in groups {
+        let mut groups: Vec<_> = resolved
+            .into_iter()
+            .map(|((run, generation), (start, held, mut offsets))| {
+                offsets.sort_unstable();
+                let covered = offsets
+                    .iter()
+                    .fold(0usize, |n, &o| n + usize::from(o as usize == n));
+                (
+                    (covered < held, std::cmp::Reverse((start, run, generation))),
+                    offsets,
+                )
+            })
+            .collect();
+        groups.sort_unstable_by_key(|(order, _)| *order);
+        let (mut work, mut freed, mut forgot) = (Vec::new(), FreedRuns::Empty, false);
+        for ((_, std::cmp::Reverse((_, run_id, generation))), mut offsets) in groups {
             let args = (worker, run_id, Some(generation));
             forgot |=
                 self.remove_run_group(args.0, args.1, args.2, &mut offsets, &mut work, &mut freed);
