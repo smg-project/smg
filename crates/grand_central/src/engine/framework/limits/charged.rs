@@ -1,5 +1,5 @@
 use super::{bit, Ended, Limit, Parted, KINDS, LIMITS, LIMIT_BITS, REFUNDABLE};
-use crate::document::spec::RateLimitBy;
+use crate::document::spec::{RateLimitBy, MAX_ADMISSIONS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,9 +46,10 @@ pub(crate) struct Charged {
     tenant: u64,
     tokens: u32,
     cached: u16,
+    /// Low `LIMIT_BITS` bits hold the admission index; high bits hold overflow (`first`) or refund (`turned`) marks.
     admission: u8,
     /// One bit per token limit by position in the admission's list ([`LIMITS`]).
-    /// The high bits encode [`Again`]. A record with no limit bits has no other marks.
+    /// High bits hold [`Again`] or, when `turned`, the `carried_since` rank (`1..=15`).
     pub(super) marks: u8,
 }
 
@@ -70,9 +71,10 @@ impl Charged {
         tenant: u64,
         tokens: u32,
     ) -> Self {
+        let mask = of_tokens(limits);
         Self::of(
             admission,
-            charged & of_tokens(limits, tenant),
+            (charged & mask, (charged >> LIMIT_BITS) & mask),
             tenant,
             tokens,
         )
@@ -87,7 +89,7 @@ impl Charged {
         tokens: u32,
         gives: bool,
     ) -> Self {
-        let word = Self::of(admission, of_tokens(limits, tenant), tenant, tokens);
+        let word = Self::of(admission, (of_tokens(limits), 0), tenant, tokens);
         let again = match tokens {
             _ if !word.any() => Again::No,
             0 => Again::Unsized,
@@ -109,26 +111,30 @@ impl Charged {
         tenant: u64,
         tokens: u32,
     ) -> Self {
-        let (active, m) = (of_tokens(limits, tenant), prev.marks & LIMITS);
+        let overflow = u8::from(prev.marks & !LIMITS == 0) * (prev.admission >> LIMIT_BITS);
+        let (active, m) = (of_tokens(limits), prev.marks & LIMITS & !overflow);
         let mut gives = 0;
         if tokens != 0 && m != 0 && tokens == prev.tokens && under != u64::MAX {
             let m = m & active;
             for (p, l) in limits.iter().take(LIMIT_BITS).enumerate() {
-                let by = l.by != RateLimitBy::Tenant || (tenant != 0 && tenant == prev.tenant);
+                let by = l.by != RateLimitBy::Tenant || tenant == prev.tenant;
                 if m & bit(p) != 0 && by && l.carried_since().iter().any(|&s| s <= under) {
                     gives |= bit(p);
                 }
             }
         }
-        let word = Self::of(admission, active, tenant, tokens);
+        let word = Self::of(admission, (active, 0), tenant, tokens);
         if gives == 0 || !word.any() {
             return Self::again(limits, admission, tenant, tokens, false);
         }
-        let (stamps, len) = carried_stamps(limits);
+        let (stamps, len) = carried_stamps(limits, gives);
         let rank = stamps[..len].partition_point(|&s| s <= under);
+        if gives == active && rank == len {
+            return Self::again(limits, admission, tenant, tokens, true);
+        }
         Self {
             admission: word.admission | (gives << LIMIT_BITS),
-            marks: word.marks | (((rank - 1) as u8) << LIMIT_BITS),
+            marks: word.marks | ((rank as u8) << LIMIT_BITS),
             ..word
         }
     }
@@ -141,18 +147,15 @@ impl Charged {
         }
     }
 
-    fn of(admission: usize, limits: u8, tenant: u64, tokens: u32) -> Self {
-        let Ok(admission) = u8::try_from(admission) else {
-            return Self::NONE;
-        };
-        if limits == 0 || admission > LIMITS {
+    fn of(admission: usize, (limits, overflow): (u8, u8), tenant: u64, tokens: u32) -> Self {
+        if admission >= MAX_ADMISSIONS || limits == 0 {
             return Self::NONE;
         }
         Self {
             tenant,
             tokens,
             cached: 0,
-            admission,
+            admission: (admission as u8) | (overflow << LIMIT_BITS),
             marks: limits,
         }
     }
@@ -165,8 +168,12 @@ impl Charged {
         (self.admission & LIMITS) as usize
     }
 
-    const fn is_again(&self) -> bool {
-        (self.admission >> LIMIT_BITS) != 0 || (self.marks & !LIMITS) != 0
+    fn settle_one(&self, limit: &Limit, place: usize, end: impl super::End, now: u64, again: bool) {
+        if !again && (self.admission >> LIMIT_BITS) & bit(place) != 0 {
+            limit.true_up_overflow(end, now);
+        } else {
+            limit.true_up(self.tenant, end, now, again);
+        }
     }
 
     pub(crate) const fn cached(&self) -> u32 {
@@ -179,16 +186,16 @@ impl Charged {
 
     /// Only valid for the three rebuilt forms. `Again::No` has no bit to test.
     pub(super) const fn is(&self, again: Again) -> bool {
-        let g = self.admission >> LIMIT_BITS != 0;
-        (!g && self.marks & again as u8 != 0) || (g && matches!(again, Again::Sized))
+        let t = self.marks & !LIMITS != 0 && self.admission >> LIMIT_BITS != 0;
+        (!t && self.marks & again as u8 != 0) || (t && matches!(again, Again::Sized))
     }
 }
 
-fn carried_stamps(limits: &[Limit]) -> ([u64; LIMIT_BITS * REFUNDABLE.len()], usize) {
+fn carried_stamps(limits: &[Limit], mask: u8) -> ([u64; LIMIT_BITS * REFUNDABLE.len()], usize) {
     let (mut stamps, mut len) = ([u64::MAX; LIMIT_BITS * REFUNDABLE.len()], 0);
-    for l in limits.iter().take(LIMIT_BITS) {
+    for (p, l) in limits.iter().take(LIMIT_BITS).enumerate() {
         for s in l.carried_since() {
-            if s != u64::MAX && !stamps[..len].contains(&s) {
+            if mask & bit(p) != 0 && s != u64::MAX && !stamps[..len].contains(&s) {
                 stamps[len] = s;
                 len += 1;
             }
@@ -199,16 +206,16 @@ fn carried_stamps(limits: &[Limit]) -> ([u64; LIMIT_BITS * REFUNDABLE.len()], us
 }
 
 fn refund_rule(c: Charged, limits: &[Limit]) -> (u8, u64) {
-    let g = c.admission >> LIMIT_BITS;
-    if g == 0 {
+    let (g, r) = (c.admission >> LIMIT_BITS, (c.marks >> LIMIT_BITS) as usize);
+    if g == 0 || r == 0 {
         return (u8::from(!c.is(Again::Taking)) * LIMITS, u64::MAX);
     }
-    let ((stamps, len), i) = (carried_stamps(limits), (c.marks >> LIMIT_BITS) as usize);
-    stamps[..len].get(i).map_or((0, 0), |&cut| (g, cut))
+    let (stamps, len) = carried_stamps(limits, g);
+    stamps[..len].get(r - 1).map_or((0, 0), |&cut| (g, cut))
 }
 
 fn settle_ended(limits: &[Limit], c: Charged, end: Ended, now: u64) {
-    let (again, (gives, cut)) = (c.is_again(), refund_rule(c, limits));
+    let (again, (gives, cut)) = (c.marks & !LIMITS != 0, refund_rule(c, limits));
     for (p, l) in limits.iter().enumerate() {
         if c.marks & bit(p) != 0 {
             let (mut deltas, carried) = (end.deltas, l.carried_since());
@@ -217,14 +224,13 @@ fn settle_ended(limits: &[Limit], c: Charged, end: Ended, now: u64) {
                     deltas[a as usize - 1] = deltas[a as usize - 1].max(0.0);
                 }
             }
-            l.true_up(c.tenant, &Ended { deltas, ..end }, now, again);
+            c.settle_one(l, p, &Ended { deltas, ..end }, now, again);
         }
     }
 }
 
-fn of_tokens(limits: &[Limit], tenant: u64) -> u8 {
-    let trues =
-        |limit: &Limit| limit.counts_tokens() && (tenant != 0 || limit.by != RateLimitBy::Tenant);
+fn of_tokens(limits: &[Limit]) -> u8 {
+    let trues = Limit::counts_tokens;
     let places = limits.iter().enumerate().filter(|(_, limit)| trues(limit));
     places.fold(0, |word, (place, _)| word | bit(place))
 }
@@ -266,11 +272,11 @@ pub(crate) fn true_up(
         true_up_by_kind(limits, charged, settled, delta, counts, now);
         return;
     }
-    let (again, (gives, cut)) = (charged.is_again(), refund_rule(charged, limits));
+    let (again, (gives, cut)) = (charged.marks & !LIMITS != 0, refund_rule(charged, limits));
     for (place, limit) in limits.iter().enumerate() {
         let ok = delta >= 0.0 || (gives & bit(place) != 0 && limit.carried_since()[0] <= cut);
         if charged.marks & bit(place) != 0 && ok {
-            limit.true_up(charged.tenant, delta, now, again);
+            charged.settle_one(limit, place, delta, now, again);
         }
     }
 }

@@ -116,11 +116,12 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     let (_dir, _elector, _standing, control) = stored(true);
     for document in [LEAST_LOAD, RANDOM] {
         let ran = control
-            .apply_policy_spec(apply(proto::ApplyMode::Enforce, document, "yaml", ""))
-            .await
-            .expect("a verdict")
-            .into_inner();
-        assert!(ran.accepted, "{ran:?}");
+            .shared
+            .generations
+            .enforce("", document.into(), Format::Yaml)
+            .expect("no guard")
+            .ran;
+        assert!(ran.is_ok(), "{ran:?}");
     }
     let url = "grpc://operator-name:s3cret-word@10.0.0.5:8000";
     let spec = proto::WorkerSpec {
