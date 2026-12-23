@@ -867,3 +867,63 @@ fn rgb_pack_threshold_and_compose_offset_match_scalar_at_511_and_512_pixels() {
         }
     }
 }
+
+#[test]
+fn outside_fill_uses_blank_slot_256_not_palette_entry_255_on_both_roads_and_gates() {
+    let mut pal = palette(255);
+    pal.extend_from_slice(&[0x10, 0x90, 0xE0]);
+
+    let cases: [(&str, u16, u16, u16, u16, u16, u16); 4] = [
+        ("in-place <512", 16, 14, 0, 2, 16, 10),
+        ("in-place >=512", 32, 20, 0, 2, 32, 16),
+        ("composed <512", 16, 14, 2, 2, 10, 10),
+        ("composed >=512", 40, 20, 3, 2, 32, 16),
+    ];
+
+    for (name, sw, sh, left, top, fw, fh) in cases {
+        let bytes = encoded(
+            sw,
+            sh,
+            &pal,
+            &[frame(left, top, fw, fh, &(0..=u8::MAX).collect::<Vec<_>>())],
+        );
+        for policy in POLICIES {
+            let got = gif_by_palette_indices(&bytes, policy)
+                .unwrap_or_else(|e| panic!("{name} {policy:?} decode failed: {e}"))
+                .unwrap_or_else(|| panic!("{name} {policy:?} expected indexed decode"));
+            let want_outside: &[u8] = match policy {
+                TransparencyPolicy::KeepAlpha => &[0, 0, 0, 0],
+                TransparencyPolicy::DropAlpha => &[0, 0, 0],
+                TransparencyPolicy::CompositeOverWhite => &[255, 255, 255],
+            };
+            let stride = want_outside.len();
+            let raw = got.as_bytes();
+            let (sw_u, sh_u) = (usize::from(sw), usize::from(sh));
+            let (l_u, t_u, r_u, b_u) = (
+                usize::from(left),
+                usize::from(top),
+                usize::from(left + fw),
+                usize::from(top + fh),
+            );
+            for y in 0..sh_u {
+                for x in 0..sw_u {
+                    if y < t_u || y >= b_u || x < l_u || x >= r_u {
+                        let off = (y * sw_u + x) * stride;
+                        assert_eq!(
+                            &raw[off..off + stride],
+                            want_outside,
+                            "{name} {policy:?} outside pixel ({x},{y}) must equal policy blank, not palette[255]"
+                        );
+                    }
+                }
+            }
+            let want = apply_transparency(
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Gif)
+                    .unwrap_or_else(|e| panic!("{name} {policy:?} ref decode failed: {e}")),
+                &bytes,
+                policy,
+            );
+            assert_same_image(&got, &want, &format!("{name} {policy:?}"));
+        }
+    }
+}
