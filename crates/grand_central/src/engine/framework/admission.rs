@@ -2404,14 +2404,11 @@ impl Held {
         rule: &LoadLimitRule,
         held: &mut (f64, f64, u32),
     ) {
-        if rule.reads_report() && self.report.is_none() {
-            return;
-        }
-        for member in self
-            .of
-            .iter()
-            .filter(|member| member.since.stands_in(limits, rule.pool))
-        {
+        let needs_report = rule.reads_report();
+        for member in self.of.iter().filter(|member| {
+            member.since.stands_in(limits, rule.pool)
+                && (!needs_report || member.since.load.over.load(Relaxed) & UNREPORTED == 0)
+        }) {
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -2547,7 +2544,7 @@ struct Kept {
     parked: ParkedMap,
     /// Keys whose last report read or restate failed, with any unread request snapshot;
     /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
-    /// when a pass that reread and restated it ends, so an unwind keeps it (rebind/retire remove it).
+    /// after a pass rereads and restates it (retire removes it; sweep rebind inserts `None`).
     retry: RetryMap,
     share_changed: bool,
 }
@@ -3492,7 +3489,7 @@ impl Admitted {
                     if !held.holds(worker) {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
-                        // object. A sweep reads no report: a later snapshot must supply it.
+                        // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
                         let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
                         retry.remove(&key);
@@ -3856,7 +3853,11 @@ impl Admitted {
                             by_url,
                             expiries,
                         );
-                        retry.remove(key);
+                        if is_sweep {
+                            retry.insert(*key, None);
+                        } else {
+                            retry.remove(key);
+                        }
                         if woke {
                             **deferred_reopened = true;
                         }
