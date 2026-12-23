@@ -159,6 +159,7 @@ struct StreamRelayMode {
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
     /// frame from the client, which did not ask for it.
     keeps_frame: bool,
+    upload_waited: bool,
 }
 
 struct TypedAttempt<'a, T> {
@@ -1311,6 +1312,7 @@ impl Router {
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
             keeps_frame: false,
+            upload_waited: false,
         }
     }
 
@@ -2164,6 +2166,7 @@ impl Router {
             usage,
             samples,
             keeps_frame,
+            upload_waited,
         } = mode;
         let status = res.status();
 
@@ -2188,9 +2191,14 @@ impl Router {
             };
             let rechunker = chat_wire.filter(|_| upstream_sse).and_then(Wire::rechunker);
             let end = placement::RequestEnd::of(&load_guard);
+            let usage_end = if upload_waited {
+                placement::RequestEnd::default()
+            } else {
+                end.clone()
+            };
             let callers = self.policy_registry.callers();
             let read = status.is_success()
-                && (keeps_frame || usage.is_some() || usage::end_takes(&end, callers));
+                && (keeps_frame || usage.is_some() || usage::end_takes(&usage_end, callers));
             let cached = usage::CachedPart::Stated;
             let route = source.route();
             let usage = read
@@ -2198,11 +2206,12 @@ impl Router {
                     StreamUsageObserver::for_stream(
                         usage,
                         route,
-                        &end,
+                        &usage_end,
                         callers,
                         cached,
                         keeps_frame,
                     )
+                    .map(|observer| observer.with_samples(samples))
                 })
                 .flatten();
             let mut response = relay_streaming_body(
@@ -2241,8 +2250,13 @@ impl Router {
                         // its handle behind the two readers' tests: an
                         // answer nobody reads asks it nothing.
                         let callers = self.policy_registry.callers();
-                        if usage.is_some() || callers.reads_usage() {
-                            let end = placement::RequestEnd::of(&load_guard);
+                        let state_end = !upload_waited && callers.reads_usage();
+                        if usage.is_some() || state_end {
+                            let end = if state_end {
+                                placement::RequestEnd::of(&load_guard)
+                            } else {
+                                placement::RequestEnd::default()
+                            };
                             let (route, cached) = (source.route(), usage::CachedPart::Stated);
                             let usage = usage.as_ref();
                             usage::read_whole(route, &body, usage, &end, callers, samples, cached);
@@ -2374,6 +2388,7 @@ impl Router {
                 usage,
                 samples: None,
                 keeps_frame: false,
+                upload_waited: progress.client_waited(),
             },
             source,
             load_guard,
@@ -8142,6 +8157,7 @@ mod tests {
                     usage: None,
                     samples: None,
                     keeps_frame: false,
+                    upload_waited: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),

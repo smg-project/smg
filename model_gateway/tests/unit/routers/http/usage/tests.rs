@@ -870,13 +870,14 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
         br#"{"text":"a","meta_info":{"prompt_tokens":7,"completion_tokens":9,"cached_tokens":4}}"#;
     let two: &[u8] = br#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
     let chat: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
-    let cases: [(&[u8], Option<u32>, &str); 6] = [
-        (one, Some(1), "completed Ok 200 in 7 out 9"),
+    let cases: [(&[u8], Option<u32>, &str); 7] = [
+        (one, Some(1), "completed Ok 200 in 7 out 9 cached 4"),
         (two, Some(1), "completed Ok 200 in 14 out 13"),
         (two, Some(2), "completed Ok 200 in 7 out 13"),
         (two, Some(3), "completed Ok 200"),
         (chat, Some(1), "completed Ok 200"),
-        (one, None, "completed Ok 200"),
+        (one, None, "completed Ok 200 in 7 out 9 cached 4"),
+        (two, None, "completed Ok 200"),
     ];
     for (body, samples, word) in cases {
         let (heard, guard, end) = heard_request();
@@ -1205,13 +1206,22 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
     fn readers(frame: &str) -> [Option<ReportedUsage>; 3] {
         let ended = |scan: FrameScan| {
             let mut latest = None;
-            if let Some((placed, prompt, completion)) = scan.end() {
-                SseUsageTracker::sample_ended(&mut latest, placed, prompt, completion);
+            let mut multi = false;
+            if let Some((placed, prompt, completion, cached)) = scan.end() {
+                SseUsageTracker::sample_ended(
+                    &mut latest,
+                    &mut multi,
+                    placed,
+                    prompt,
+                    completion,
+                    cached,
+                );
             }
             latest
         };
         let mut parsed = None;
-        SseUsageTracker::generate_frame(&mut parsed, frame.as_bytes());
+        let mut multi = false;
+        SseUsageTracker::generate_frame(&mut parsed, &mut multi, frame.as_bytes());
         let mut bytewise = FrameScan::default();
         for byte in frame.as_bytes() {
             bytewise.feed(std::slice::from_ref(byte));
@@ -1227,6 +1237,11 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
         GENERATE_LAST,
         GENERATE_FIRST,
         GENERATE_SECOND,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":0}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":null}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":99}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":"bad"}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
         r#" { "meta_info" : { "finish_reason" : "null" , "prompt_tokens" : 0 , "completion_tokens" : 9 } } "#,
         r#"{"index":null,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
@@ -1535,4 +1550,333 @@ fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone()
     ] {
         assert!(!asks_frame(route, limited.callers()), "{route}");
     }
+}
+
+#[test]
+fn generate_preserves_cached_tokens_for_json_and_unindexed_sse() {
+    use smg_grand_central::{
+        engine::{Candidate, RequestFacts, Scorer, WorkerId},
+        stages::{LatencyFeedback, Lifecycle},
+        tracking::{Lease, Outcome, Side, TransportClass},
+    };
+
+    let cold_json = br#"{"text":"a","meta_info":{"prompt_tokens":512,"completion_tokens":3,"cached_tokens":0}}"#;
+    let warm_json = br#"{"text":"b","meta_info":{"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}"#;
+    let cold_sse = generate_stream(&[
+        GENERATE_RUNNING,
+        r#"{"text":"a","meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":512,"completion_tokens":3,"cached_tokens":0}}"#,
+    ]);
+    let warm_sse = generate_stream(&[
+        GENERATE_RUNNING,
+        r#"{"text":"b","meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}"#,
+    ]);
+
+    let parse_sse = |stream: &str| {
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(stream.as_bytes());
+        tracker.reported()
+    };
+
+    let cases: [(&str, Option<ReportedUsage>, Option<ReportedUsage>); 3] = [
+        (
+            "json samples=Some(1)",
+            generate_usage(Some(1), cold_json),
+            generate_usage(Some(1), warm_json),
+        ),
+        (
+            "json samples=None",
+            generate_usage(None, cold_json),
+            generate_usage(None, warm_json),
+        ),
+        ("unindexed sse", parse_sse(&cold_sse), parse_sse(&warm_sse)),
+    ];
+
+    for (label, cold, warm) in cases {
+        let cold = cold.unwrap_or_else(|| panic!("{label}: cold usage missing"));
+        let warm = warm.unwrap_or_else(|| panic!("{label}: warm usage missing"));
+
+        let scorer = LatencyFeedback::new(LatencyFeedback::DEFAULT_ALPHA, 3_000, 0);
+        let mut c0 = Candidate::default();
+        c0.position = 0;
+        c0.id = WorkerId(1);
+        c0.health.healthy = true;
+        let mut c1 = Candidate::default();
+        c1.position = 1;
+        c1.id = WorkerId(2);
+        c1.health.healthy = true;
+        let pool = [c0, c1];
+
+        let outcome_for = |id: WorkerId, dur: u32, u: ReportedUsage| {
+            let mut o = Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, id);
+            o.duration_micros = dur;
+            o.tokens_in = u.input_tokens as u32;
+            o.tokens_out = u.output_tokens as u32;
+            o.tokens_cached = u.cached_tokens.unwrap_or(0) as u32;
+            o
+        };
+        let mut lease = Lease::default();
+        lease.issued_micros = 1_000_000;
+        lease.tokens = 512;
+        scorer.on_completed(&lease, &outcome_for(WorkerId(1), 48_000, cold));
+        scorer.on_completed(&lease, &outcome_for(WorkerId(2), 96_000, warm));
+
+        let mut out = [0.0f32; 2];
+        let mut facts = RequestFacts::default();
+        facts.now_micros = 1_200_000;
+        scorer.score(&facts, &pool, &[0, 1], &mut out);
+        assert_eq!(
+            out[0], 1.0,
+            "{label}: faster 48 ms worker must score 1.0, got {out:?}"
+        );
+        assert!(
+            (out[1] - 0.675).abs() < 1e-6,
+            "{label}: slower 96 ms cached worker must score 0.675, got {out:?}"
+        );
+        assert_eq!(cold.cached_tokens, Some(0), "{label}: cold cached_tokens");
+        assert_eq!(
+            warm.cached_tokens,
+            Some(4_608),
+            "{label}: warm cached_tokens"
+        );
+    }
+
+    let indexed_cached = generate_stream(&[
+        r#"{"text":"a","index":0,"meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}"#,
+    ]);
+    assert_eq!(
+        parse_sse(&indexed_cached).and_then(|u| u.cached_tokens),
+        None,
+        "indexed /generate SSE drops prompt and cached counts"
+    );
+
+    let big_text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
+    let over_bound = generate_stream(&[&format!(
+        r#"{{"text":"{big_text}","meta_info":{{"finish_reason":{{"type":"stop"}},"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}}}"#
+    )]);
+    assert_eq!(
+        parse_sse(&over_bound),
+        Some(ReportedUsage {
+            input_tokens: 5_120,
+            output_tokens: 3,
+            cached_tokens: Some(4_608),
+            cache_write_tokens: None,
+        }),
+        "over-the-bound unindexed /generate SSE preserves cached_tokens"
+    );
+}
+
+#[test]
+fn responses_usage_accepts_classic_format_for_json_and_sse() {
+    let classic_json = br#"{
+        "id": "resp-classic",
+        "usage": {
+            "prompt_tokens": 200,
+            "completion_tokens": 45,
+            "total_tokens": 245,
+            "prompt_tokens_details": {"cached_tokens": 150}
+        }
+    }"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, classic_json),
+        Some(ReportedUsage {
+            input_tokens: 200,
+            output_tokens: 45,
+            cached_tokens: Some(150),
+            cache_write_tokens: None,
+        })
+    );
+
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        RESPONSES_ROUTE,
+        classic_json,
+        None,
+        &end,
+        limited.callers(),
+        Some(1),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200 in 200 out 45 cached 150"
+    );
+
+    for event_type in [ResponseEvent::COMPLETED, ResponseEvent::INCOMPLETE] {
+        let payload = format!(
+            "event: {event_type}\ndata: {{\"type\":\"{event_type}\",\"response\":{{\"id\":\"r1\",\"usage\":{{\"prompt_tokens\":40,\"completion_tokens\":9,\"prompt_tokens_details\":{{\"cached_tokens\":32}}}}}}}}\n\n"
+        );
+        let mut tracker = SseUsageTracker::new(RESPONSES_ROUTE);
+        tracker.feed(payload.as_bytes());
+        assert_eq!(
+            tracker.finish_clean(),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 40,
+                output_tokens: 9,
+                cached_tokens: Some(32),
+                cache_write_tokens: None,
+            }),
+            "{event_type}"
+        );
+    }
+
+    let invalid_modern =
+        br#"{"usage":{"input_tokens":"bad","prompt_tokens":20,"completion_tokens":5}}"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, invalid_modern),
+        None
+    );
+
+    let classic_wrong_details = br#"{"usage":{"prompt_tokens":20,"completion_tokens":5,"input_tokens_details":{"cached_tokens":10}}}"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, classic_wrong_details),
+        Some(ReportedUsage {
+            input_tokens: 20,
+            output_tokens: 5,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn multi_sequence_http_usage_tracks_sequences_and_guards_feedback_only_ends() {
+    use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+    let feedback_doc: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":["latency-feedback"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let feedback_spec = AppliedSpec::validate(&feedback_doc).expect("valid spec");
+    let feedback = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    feedback.callers().read_spec(&feedback_spec);
+    assert!(feedback.callers().reads_usage() && !feedback.callers().limits_tokens());
+
+    let multi_chat = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"a"}},{"index":1,"message":{"role":"assistant","content":"b"}}],"usage":{"prompt_tokens":256,"completion_tokens":128}}"#;
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        CHAT_COMPLETIONS_ROUTE,
+        multi_chat,
+        None,
+        &end,
+        feedback.callers(),
+        None,
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "feedback-only multi-choice chat skips stating summed tokens"
+    );
+
+    let multi_gen = br#"[{"meta_info":{"prompt_tokens":256,"completion_tokens":64}},{"meta_info":{"prompt_tokens":256,"completion_tokens":64}}]"#;
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        GENERATE_ROUTE,
+        multi_gen,
+        None,
+        &end,
+        feedback.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "feedback-only multi-sample /generate skips stating summed tokens"
+    );
+
+    let multi_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":128}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        CHAT_COMPLETIONS_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("observer for feedback-only stream");
+    observer.feed(multi_sse.as_bytes());
+    assert!(observer.tracker.multi_sequence);
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "feedback-only multi-choice SSE chat skips stating summed tokens"
+    );
+
+    // Single-sequence SSE still states tokens on feedback-only HTTP, while with_samples(Some(4))
+    // marks the stream multi-sequence even before any delta chunk arrives.
+    let single_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":64}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        CHAT_COMPLETIONS_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("observer")
+    .with_samples(Some(1));
+    observer.feed(single_sse.as_bytes());
+    assert!(!observer.tracker.multi_sequence);
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 256 out 64");
+
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        CHAT_COMPLETIONS_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("observer")
+    .with_samples(Some(4));
+    observer.feed(single_sse.as_bytes());
+    assert!(observer.tracker.multi_sequence);
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200");
+
+    // Under token limits, tokens are still stated for multi-sequence responses.
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        CHAT_COMPLETIONS_ROUTE,
+        multi_chat,
+        None,
+        &end,
+        limited.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 256 out 128");
 }

@@ -21,6 +21,7 @@ pub(crate) struct StreamProgress {
     /// Wait start in milliseconds since `started`, or `NOT_WAITING` when no wait is active.
     waiting_since_ms: AtomicU64,
     wait_started: Notify,
+    client_waited: AtomicBool,
     body_complete: AtomicBool,
     limit_exceeded: AtomicBool,
     inbound_error: AtomicBool,
@@ -32,6 +33,7 @@ impl StreamProgress {
             started: Instant::now(),
             waiting_since_ms: AtomicU64::new(NOT_WAITING),
             wait_started: Notify::new(),
+            client_waited: AtomicBool::new(false),
             body_complete: AtomicBool::new(false),
             limit_exceeded: AtomicBool::new(false),
             inbound_error: AtomicBool::new(false),
@@ -39,6 +41,7 @@ impl StreamProgress {
     }
 
     fn client_pending(&self) {
+        self.client_waited.store(true, Ordering::Relaxed);
         if self.waiting_since_ms.load(Ordering::Relaxed) != NOT_WAITING {
             return;
         }
@@ -72,6 +75,10 @@ impl StreamProgress {
     /// Treat non-limit inbound stream errors as client aborts, never as worker failures.
     pub(crate) fn inbound_error(&self) -> bool {
         self.inbound_error.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn client_waited(&self) -> bool {
+        self.client_waited.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn stalled(&self, idle: Option<Duration>) {

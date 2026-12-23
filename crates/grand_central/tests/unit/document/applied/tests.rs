@@ -1576,13 +1576,17 @@ fn a_generation_reads_usage_where_a_reachable_profile_uses_latency_feedback() {
         assert!(overridable.reads_usage() && !overridable.limits_tokens());
     }
 
-    let limited = valid(
-        r#"{"apiVersion":"smg.policy/v1","generation":1,
+    let limited_doc = doc(r#"{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{"p":{"pick":"round-robin"}},
             "admissions":{"a":{"rate_limits":[{"by":"admission","tokens_per_minute":9000}]}},
-            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"a"}]}"#,
-    );
-    assert!(limited.reads_usage() && limited.limits_tokens());
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"a"}]}"#);
+    #[cfg(feature = "in-process")]
+    {
+        let limited = AppliedSpec::validate(&limited_doc).expect("valid spec");
+        assert!(limited.reads_usage() && limited.limits_tokens());
+    }
+    #[cfg(not(feature = "in-process"))]
+    assert!(AppliedSpec::validate(&limited_doc).is_err());
 }
 
 #[test]

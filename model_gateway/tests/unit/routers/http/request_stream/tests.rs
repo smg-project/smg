@@ -231,3 +231,27 @@ async fn stalled_none_disables_watchdog() {
         .await
         .expect_err("a disabled watchdog must never fire");
 }
+
+#[test]
+fn client_waited_tracks_pending_polls_only() {
+    let progress = Arc::new(StreamProgress::new());
+    let mut ready = CappedBodyStream::new(
+        scripted([chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(matches!(poll_once(&mut ready), Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(poll_once(&mut ready), Poll::Ready(None)));
+    assert!(!progress.client_waited());
+
+    let progress = Arc::new(StreamProgress::new());
+    let mut delayed = CappedBodyStream::new(
+        scripted([Poll::Pending, chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(poll_once(&mut delayed).is_pending());
+    assert!(progress.client_waited());
+    assert!(matches!(poll_once(&mut delayed), Poll::Ready(Some(Ok(_)))));
+    assert!(progress.client_waited());
+}

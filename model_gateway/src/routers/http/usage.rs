@@ -11,6 +11,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 
+#[cfg(test)]
 use super::tenant_rate_limit::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
@@ -20,12 +21,21 @@ use crate::{
 #[derive(Deserialize)]
 struct UsageOnly {
     usage: Option<Usage>,
+    #[serde(default)]
+    choices: ChoicesMeta,
 }
 
 #[derive(Deserialize)]
 struct StreamChunk {
     usage: Option<Usage>,
-    choices: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    choices: ChoicesMeta,
+}
+
+#[derive(Deserialize)]
+struct ChoiceCheck {
+    #[serde(default)]
+    choices: ChoicesMeta,
 }
 
 pub(crate) const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
@@ -180,7 +190,15 @@ pub(crate) fn read_whole(
 ) {
     let stated = end_reads(route, end, callers);
     if target.is_some() || stated {
-        read_for(route, body, target, end, stated.then_some(cached), samples);
+        read_for(
+            route,
+            body,
+            target,
+            end,
+            stated.then_some(cached),
+            callers.limits_tokens(),
+            samples,
+        );
     }
 }
 
@@ -191,15 +209,17 @@ fn read_for(
     target: Option<&TenantUsageTarget>,
     end: &RequestEnd,
     stated: Option<CachedPart>,
+    limits_tokens: bool,
     samples: Option<u32>,
 ) {
-    let reported = match target {
+    let (reported, multi) = match target {
         // A target reads by its own route.
-        Some(target) => extract_buffered_usage(target.route, body),
-        None if route == GENERATE_ROUTE => generate_usage(samples, body),
-        None => extract_buffered_usage(route, body),
+        Some(target) => extract_buffered_usage_and_multi(target.route, body, samples),
+        None if route == GENERATE_ROUTE => generate_usage_with_multi(samples, body)
+            .map_or((None, false), |(usage, multi)| (Some(usage), multi)),
+        None => extract_buffered_usage_and_multi(route, body, samples),
     };
-    if let (Some(cached), Some(usage)) = (stated, reported) {
+    if let (Some(cached), Some(usage)) = (stated.filter(|_| !multi || limits_tokens), reported) {
         usage.state(end, cached);
     }
     if let Some(target) = target {
@@ -208,15 +228,54 @@ fn read_for(
 }
 
 /// Every entry of a prompt repeats its count and the reader counts each prompt once; `samples` is
-/// `None` where nobody read the request.
+/// `None` where nobody read the request, in which case a single-object answer infers one sample
+/// while an array stays uncounted.
+fn generate_usage_with_multi(samples: Option<u32>, body: &[u8]) -> Option<(ReportedUsage, bool)> {
+    let counts = generate_counts(body)?;
+    let samples = match samples {
+        Some(samples) => samples,
+        None if !counts.is_array => 1,
+        None => return None,
+    };
+    let samples = u64::from(samples.max(1));
+    if !counts.entries.is_multiple_of(samples) {
+        return None;
+    }
+    let input_tokens = u32::try_from(counts.prompt_tokens.div_ceil(samples)).ok()?;
+    let output_tokens = u32::try_from(counts.completion_tokens).ok()?;
+    let cached_tokens = counts
+        .cached_tokens
+        .map(|cached| (cached / samples).min(u64::from(input_tokens)));
+    Some((
+        ReportedUsage {
+            input_tokens: u64::from(input_tokens),
+            output_tokens: u64::from(output_tokens),
+            cached_tokens,
+            cache_write_tokens: None,
+        },
+        counts.entries > 1,
+    ))
+}
+
+#[cfg(test)]
 fn generate_usage(samples: Option<u32>, body: &[u8]) -> Option<ReportedUsage> {
-    let usage = usage_from_body(GENERATE_ROUTE, samples?, body)?;
-    Some(ReportedUsage {
-        input_tokens: u64::from(usage.actual_input_tokens),
-        output_tokens: u64::from(usage.completion_tokens),
-        cached_tokens: None,
-        cache_write_tokens: None,
-    })
+    generate_usage_with_multi(samples, body).map(|(usage, _)| usage)
+}
+
+fn extract_buffered_usage_and_multi(
+    route: &str,
+    body: &[u8],
+    samples: Option<u32>,
+) -> (Option<ReportedUsage>, bool) {
+    if !reads_usage(route) {
+        return (None, false);
+    }
+    let Some((counts, choices)) = body_usage_and_choices(body) else {
+        return (None, false);
+    };
+    let multi = matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE)
+        && (samples.is_some_and(|n| n > 1) || choices.is_multi());
+    (parse_route_usage(route, &counts), multi)
 }
 
 pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<ReportedUsage> {
@@ -227,15 +286,22 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
     parse_route_usage(route, &body_usage(body)?)
 }
 
+fn body_usage_and_choices(body: &[u8]) -> Option<(UsageCounts, ChoicesMeta)> {
+    let parsed = serde_json::from_slice::<UsageOnly>(body).ok()?;
+    Some((parsed.usage?.0?, parsed.choices))
+}
+
 pub(crate) fn body_usage(body: &[u8]) -> Option<UsageCounts> {
-    serde_json::from_slice::<UsageOnly>(body).ok()?.usage?.0
+    body_usage_and_choices(body).map(|(counts, _)| counts)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct GenerateCounts {
     pub(crate) entries: u64,
+    pub(crate) is_array: bool,
     pub(crate) prompt_tokens: u64,
     pub(crate) completion_tokens: u64,
+    pub(crate) cached_tokens: Option<u64>,
 }
 
 pub(crate) fn generate_counts(body: &[u8]) -> Option<GenerateCounts> {
@@ -254,6 +320,18 @@ fn parse_route_usage(route: &str, usage: &UsageCounts) -> Option<ReportedUsage> 
             usage.completion_tokens,
             usage.prompt_cached,
         ),
+        RESPONSES_ROUTE
+            if matches!(
+                (usage.input_tokens, usage.output_tokens),
+                (Count::Missing, Count::Missing)
+            ) =>
+        {
+            parse_openai_usage(
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.prompt_cached,
+            )
+        }
         RESPONSES_ROUTE => {
             parse_openai_usage(usage.input_tokens, usage.output_tokens, usage.input_cached)
         }
@@ -353,6 +431,7 @@ enum UsageKey {
     TotalThoughtTokens,
     TotalToolUseTokens,
     MetaInfo,
+    Index,
     #[serde(other)]
     Other,
 }
@@ -451,10 +530,63 @@ impl Take for Usage {
                 UsageKey::TotalOutputTokens => counts.total_output_tokens = keys.value()?,
                 UsageKey::TotalThoughtTokens => counts.total_thought_tokens = keys.value()?,
                 UsageKey::TotalToolUseTokens => counts.total_tool_use_tokens = keys.value()?,
-                UsageKey::CachedTokens | UsageKey::MetaInfo | UsageKey::Other => keys.skip()?,
+                UsageKey::CachedTokens | UsageKey::MetaInfo | UsageKey::Index | UsageKey::Other => {
+                    keys.skip()?;
+                }
             }
         }
         Ok(Self(Some(counts)))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChoicesMeta {
+    count: u32,
+    max_index: u32,
+}
+
+impl ChoicesMeta {
+    fn is_multi(self) -> bool {
+        self.count > 1 || self.max_index > 0
+    }
+}
+
+impl<'de> Deserialize<'de> for ChoicesMeta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        whole().deserialize(deserializer)
+    }
+}
+
+impl Take for ChoicesMeta {
+    const OTHER: Self = Self {
+        count: 0,
+        max_index: 0,
+    };
+
+    fn array<'de, A: SeqAccess<'de>>(mut items: A) -> Result<Self, A::Error> {
+        let mut meta = Self::OTHER;
+        while let Some(ChoiceEntry(idx)) = items.next_element_seed(whole())? {
+            meta.count = meta.count.saturating_add(1);
+            meta.max_index = meta.max_index.max(idx);
+        }
+        Ok(meta)
+    }
+}
+
+struct ChoiceEntry(u32);
+
+impl Take for ChoiceEntry {
+    const OTHER: Self = Self(0);
+
+    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
+        let mut idx = 0;
+        while let Some(key) = keys.next()? {
+            match key {
+                UsageKey::Index => idx = keys.value::<Count>()?.as_u32().unwrap_or(0),
+                _ => keys.skip()?,
+            }
+        }
+        Ok(Self(idx))
     }
 }
 
@@ -471,7 +603,10 @@ impl Take for GenerateAnswer {
     }
 
     fn array<'de, A: SeqAccess<'de>>(mut items: A) -> Result<Self, A::Error> {
-        let mut sums = Some(GenerateCounts::default());
+        let mut sums = Some(GenerateCounts {
+            is_array: true,
+            ..GenerateCounts::default()
+        });
         while let Some(Entry(counts)) = items.next_element_seed(whole())? {
             sums = sums.zip(counts).map(|(sums, counts)| sums.add(counts));
         }
@@ -480,16 +615,23 @@ impl Take for GenerateAnswer {
 }
 
 impl GenerateCounts {
-    fn add(self, (prompt, completion): (u32, u32)) -> Self {
+    fn add(self, (prompt, completion, cached): (u32, u32, Option<u64>)) -> Self {
+        let cached_tokens = if self.entries == 0 {
+            cached
+        } else {
+            self.cached_tokens.zip(cached).map(|(a, b)| a + b)
+        };
         Self {
             entries: self.entries + 1,
+            is_array: self.is_array,
             prompt_tokens: self.prompt_tokens + u64::from(prompt),
             completion_tokens: self.completion_tokens + u64::from(completion),
+            cached_tokens,
         }
     }
 }
 
-struct Entry(Option<(u32, u32)>);
+struct Entry(Option<(u32, u32, Option<u64>)>);
 
 impl Take for Entry {
     const OTHER: Self = Self(None);
@@ -506,21 +648,30 @@ impl Take for Entry {
     }
 }
 
-struct MetaInfo(Option<(u32, u32)>);
+struct MetaInfo(Option<(u32, u32, Option<u64>)>);
 
 impl Take for MetaInfo {
     const OTHER: Self = Self(None);
 
     fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
-        let (mut prompt, mut completion) = (Count::Missing, Count::Missing);
+        let (mut prompt, mut completion, mut cached) =
+            (Count::Missing, Count::Missing, Count::Missing);
         while let Some(key) = keys.next()? {
             match key {
                 UsageKey::PromptTokens => prompt = keys.value()?,
                 UsageKey::CompletionTokens => completion = keys.value()?,
+                UsageKey::CachedTokens => cached = keys.value()?,
                 _ => keys.skip()?,
             }
         }
-        Ok(Self(prompt.as_u32().zip(completion.as_u32())))
+        let Some((prompt, completion)) = prompt.as_u32().zip(completion.as_u32()) else {
+            return Ok(Self(None));
+        };
+        let cached = match cached {
+            Count::Number(n) => Some(n.min(u64::from(prompt))),
+            Count::Missing | Count::Invalid => None,
+        };
+        Ok(Self(Some((prompt, completion, cached))))
     }
 }
 
@@ -604,6 +755,7 @@ pub(crate) struct SseUsageTracker {
     after_cr: bool,
     frame: Option<Box<FrameScan>>,
     latest: Option<ReportedUsage>,
+    multi_sequence: bool,
     messages: MessagesStreamState,
 }
 
@@ -698,6 +850,7 @@ impl SseUsageTracker {
             after_cr: false,
             frame: None,
             latest: None,
+            multi_sequence: false,
             messages: MessagesStreamState::default(),
         }
     }
@@ -910,10 +1063,17 @@ impl SseUsageTracker {
         if self.skip_event {
             self.skip_event = false;
             self.event_data.clear();
-            if let Some((placed, prompt, completion)) =
+            if let Some((placed, prompt, completion, cached)) =
                 self.frame.take().and_then(|scan| scan.end())
             {
-                Self::sample_ended(&mut self.latest, placed, prompt, completion);
+                Self::sample_ended(
+                    &mut self.latest,
+                    &mut self.multi_sequence,
+                    placed,
+                    prompt,
+                    completion,
+                    cached,
+                );
             }
             return false;
         }
@@ -925,6 +1085,7 @@ impl SseUsageTracker {
         Self::process_event(
             self.route,
             &mut self.latest,
+            &mut self.multi_sequence,
             &mut self.messages,
             data,
             &mut alone,
@@ -936,6 +1097,7 @@ impl SseUsageTracker {
     fn process_event(
         route: &'static str,
         latest: &mut Option<ReportedUsage>,
+        multi_sequence: &mut bool,
         messages: &mut MessagesStreamState,
         data: &[u8],
         alone: &mut bool,
@@ -946,17 +1108,22 @@ impl SseUsageTracker {
         let has_usage = memchr::memmem::find(data, b"usage").is_some();
         match route {
             CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => {
+                if !*multi_sequence && !has_usage && has_nonfirst_choice_hint(data) {
+                    *multi_sequence |= serde_json::from_slice::<ChoiceCheck>(data)
+                        .is_ok_and(|chunk| chunk.choices.is_multi());
+                }
                 if !has_usage {
                     return;
                 }
                 let Ok(frame) = serde_json::from_slice::<StreamChunk>(data) else {
                     return;
                 };
+                *multi_sequence |= frame.choices.is_multi();
                 if let Some(Usage(Some(usage))) = frame.usage {
                     if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
-                    *alone = frame.choices.is_none_or(|held| held.is_empty());
+                    *alone = frame.choices.count == 0;
                 }
             }
             RESPONSES_ROUTE => {
@@ -1015,7 +1182,7 @@ impl SseUsageTracker {
                     _ => {}
                 }
             }
-            GENERATE_ROUTE => Self::generate_frame(latest, data),
+            GENERATE_ROUTE => Self::generate_frame(latest, multi_sequence, data),
             _ => {}
         }
     }
@@ -1023,7 +1190,7 @@ impl SseUsageTracker {
     /// A sample's last frame carries a finish reason and its counts are the sample's; a batch or
     /// multi-sample stream reports the sum of outputs and no prompt, since each sample repeats the
     /// prompt count.
-    fn generate_frame(latest: &mut Option<ReportedUsage>, data: &[u8]) {
+    fn generate_frame(latest: &mut Option<ReportedUsage>, multi_sequence: &mut bool, data: &[u8]) {
         #[derive(Deserialize)]
         struct Frame {
             index: Option<serde::de::IgnoredAny>,
@@ -1034,6 +1201,7 @@ impl SseUsageTracker {
             finish_reason: Option<serde::de::IgnoredAny>,
             prompt_tokens: u64,
             completion_tokens: u64,
+            cached_tokens: Option<u64>,
         }
         if memchr::memmem::rfind(data, b"\"finish_reason\":null").is_some() {
             return;
@@ -1044,25 +1212,60 @@ impl SseUsageTracker {
         if meta_info.finish_reason.is_none() {
             return;
         }
-        let (prompt, completion) = (meta_info.prompt_tokens, meta_info.completion_tokens);
-        Self::sample_ended(latest, index.is_some(), prompt, completion);
+        let (prompt, completion, cached) = (
+            meta_info.prompt_tokens,
+            meta_info.completion_tokens,
+            meta_info.cached_tokens,
+        );
+        Self::sample_ended(
+            latest,
+            multi_sequence,
+            index.is_some(),
+            prompt,
+            completion,
+            cached,
+        );
     }
 
     fn sample_ended(
         latest: &mut Option<ReportedUsage>,
+        multi_sequence: &mut bool,
         placed: bool,
         prompt: u64,
         completion: u64,
+        cached: Option<u64>,
     ) {
         let alone = !placed && latest.is_none();
+        *multi_sequence |= !alone;
         let outputs = latest.map_or(0, |ended| ended.output_tokens);
         *latest = Some(ReportedUsage {
             input_tokens: if alone { prompt } else { 0 },
             output_tokens: outputs.saturating_add(completion),
-            cached_tokens: None,
+            cached_tokens: if alone {
+                cached.map(|cached| cached.min(prompt))
+            } else {
+                None
+            },
             cache_write_tokens: None,
         });
     }
+}
+
+fn has_nonfirst_choice_hint(mut data: &[u8]) -> bool {
+    while let Some(pos) = memchr::memmem::find(data, b"\"index\"") {
+        data = &data[pos + b"\"index\"".len()..];
+        let mut rest = data.iter().copied().skip_while(u8::is_ascii_whitespace);
+        if rest.next() != Some(b':') {
+            continue;
+        }
+        let mut rest = rest.skip_while(u8::is_ascii_whitespace);
+        match (rest.next(), rest.next()) {
+            (Some(b'0'), next) if !next.is_some_and(|b| b.is_ascii_digit()) => continue,
+            (Some(_), _) => return true,
+            (None, _) => return false,
+        }
+    }
+    false
 }
 
 const INDEX: u8 = 1;
@@ -1070,6 +1273,7 @@ const META_INFO: u8 = 1 << 1;
 const FINISH_REASON: u8 = 1 << 2;
 const PROMPT_TOKENS: u8 = 1 << 3;
 const COMPLETION_TOKENS: u8 = 1 << 4;
+const CACHED_TOKENS: u8 = 1 << 5;
 
 /// The scan checks no JSON grammar, so a malformed frame may state counts where the parse states
 /// none.
@@ -1092,6 +1296,7 @@ struct FrameScan {
     finished: bool,
     prompt: Option<u64>,
     completion: Option<u64>,
+    cached: Option<u64>,
     /// A frame holding `"finish_reason":null` is a running one.
     tail: usize,
     broken: bool,
@@ -1166,6 +1371,7 @@ impl FrameScan {
             (2, b"finish_reason") => FINISH_REASON,
             (2, b"prompt_tokens") => PROMPT_TOKENS,
             (2, b"completion_tokens") => COMPLETION_TOKENS,
+            (2, b"cached_tokens") => CACHED_TOKENS,
             _ => 0,
         };
         self.broken |= (self.seen & self.key) != 0;
@@ -1191,10 +1397,11 @@ impl FrameScan {
                 return;
             }
             self.count = None;
-            if self.key == PROMPT_TOKENS {
-                self.prompt = Some(count);
-            } else {
-                self.completion = Some(count);
+            match self.key {
+                PROMPT_TOKENS => self.prompt = Some(count),
+                COMPLETION_TOKENS => self.completion = Some(count),
+                CACHED_TOKENS => self.cached = Some(count),
+                _ => {}
             }
             self.key = 0;
             self.broken |= matches!(byte, b'.' | b'e' | b'E');
@@ -1242,7 +1449,8 @@ impl FrameScan {
                 self.meta = byte == b'{';
                 self.broken |= !self.meta;
             }
-            PROMPT_TOKENS | COMPLETION_TOKENS => {
+            CACHED_TOKENS if byte == b'n' => {}
+            PROMPT_TOKENS | COMPLETION_TOKENS | CACHED_TOKENS => {
                 self.count = byte.is_ascii_digit().then(|| u64::from(byte - b'0'));
                 self.broken |= self.count.is_none();
                 return;
@@ -1252,11 +1460,11 @@ impl FrameScan {
         self.key = 0;
     }
 
-    fn end(&self) -> Option<(bool, u64, u64)> {
+    fn end(&self) -> Option<(bool, u64, u64, Option<u64>)> {
         if self.broken || !self.closed || !self.finished {
             return None;
         }
-        Some((self.placed, self.prompt?, self.completion?))
+        Some((self.placed, self.prompt?, self.completion?, self.cached))
     }
 }
 
@@ -1264,6 +1472,7 @@ pub(crate) struct StreamUsageObserver {
     target: Option<TenantUsageTarget>,
     tracker: SseUsageTracker,
     states: Option<CachedPart>,
+    limits_tokens: bool,
     /// `Some` where the gateway asked the worker for its usage frame, which is kept
     /// from the client ([`Self::read`]): the open event's bytes, which wait for its end.
     held: Option<Vec<u8>>,
@@ -1276,6 +1485,7 @@ impl StreamUsageObserver {
             target: Some(target),
             tracker,
             states: None,
+            limits_tokens: false,
             held: None,
         }
     }
@@ -1292,7 +1502,12 @@ impl StreamUsageObserver {
         if target.is_none() && states.is_none() {
             return None;
         }
-        Some(Self::reading(target, route, states))
+        Some(Self::reading(
+            target,
+            route,
+            states,
+            callers.limits_tokens(),
+        ))
     }
 
     #[inline(never)]
@@ -1300,16 +1515,19 @@ impl StreamUsageObserver {
         target: Option<TenantUsageTarget>,
         route: &'static str,
         states: Option<CachedPart>,
+        limits_tokens: bool,
     ) -> Self {
         match target {
             Some(target) => Self {
                 states,
+                limits_tokens,
                 ..Self::new(target)
             },
             None => Self {
                 target: None,
                 tracker: SseUsageTracker::new(route),
                 states,
+                limits_tokens,
                 held: None,
             },
         }
@@ -1328,9 +1546,14 @@ impl StreamUsageObserver {
             return Self::for_readers(target, route, end, callers, cached);
         }
         let states = end_reads(route, end, callers).then_some(cached);
-        let mut observer = Self::reading(target, route, states);
+        let mut observer = Self::reading(target, route, states, callers.limits_tokens());
         observer.held = Some(Vec::new());
         Some(observer)
+    }
+
+    pub(crate) fn with_samples(mut self, samples: Option<u32>) -> Self {
+        self.tracker.multi_sequence |= samples.is_some_and(|n| n > 1);
+        self
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
@@ -1401,7 +1624,10 @@ impl StreamUsageObserver {
     /// Nothing is stated for a stream that reported no usage: zero stays the word for a count
     /// nobody stated.
     pub(crate) fn state(&self, end: &RequestEnd) {
-        let Some(cached) = self.states else {
+        let Some(cached) = self
+            .states
+            .filter(|_| !self.tracker.multi_sequence || self.limits_tokens)
+        else {
             return;
         };
         if let Some(usage) = self.tracker.reported() {
