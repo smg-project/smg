@@ -416,24 +416,19 @@ fn stale_rollback_epoch_prevents_old_reconciler_clearing_newer_rollback() {
 
     let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let (resume_tx, resume_rx) = mpsc::channel::<()>();
-    let paused = Arc::new(AtomicBool::new(false));
-    let paused_cb = Arc::clone(&paused);
-    let w0_url = url_of("ep", 0);
     let rec_admitted = Arc::clone(&admitted);
     let rec_room = Arc::clone(&room);
     let reconciler = thread::spawn(move || {
-        let _hook = on_worker_load(move |w| {
-            if w.url() == w0_url && !paused_cb.swap(true, SeqCst) {
-                let _ = entered_tx.send(());
-                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
-            }
+        look::at_before_clear_stale(move || {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(5));
         });
         rec_admitted.recheck_unobservable_in_flight(&rec_room)
     });
 
     entered_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("reconciler enters w0 rejudge after snapshotting generation");
+        .expect("reconciler pauses before clear_unobservable_stale after snapshotting generation");
 
     let _ = admitted.swept(&clock, t0 + Duration::from_secs(1));
     assert!(!room.needs_unobservable_recheck());

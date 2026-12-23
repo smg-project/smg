@@ -456,3 +456,88 @@ fn a_request_that_names_its_profile_states_the_named_profiles_places() {
     assert_eq!((label, ring.asked()), ("turns", [2, 0]), "another profile");
     assert_eq!(engine.faults(), 0, "no fault");
 }
+
+#[test]
+fn a_canary_with_a_ring_of_its_own_walks_the_lent_ring_beside_a_request_match() {
+    let mut document = two_forms(by_header());
+    let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
+    let mut fallback = document.bindings[0].clone();
+    fallback.canary = None;
+    document.bindings[0].matcher.prompt_tokens =
+        serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
+    document.bindings.push(fallback);
+    let engine = lender_of(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ring = ByForm::of(&list[1], &list[0]);
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let taken = [("x-smg-routing-key", "conv-1"), (BY_HEADER, "1")];
+    let long: Vec<u32> = (0..128).collect();
+    let short: Vec<u32> = (0..16).collect();
+    let placed = |ids: &[u32], canary: bool| {
+        let headers: &dyn HeaderRead = if canary { &taken } else { &keyed };
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(ids),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        went(&list, engine.place(&request))
+    };
+    assert_eq!(placed(&long, false), (1, own.as_str()), "long baseline");
+    assert_eq!(placed(&long, true), (0, NEXT), "long canary");
+    assert_eq!(placed(&short, true), (1, own.as_str()), "short fallback");
+    assert_eq!(engine.faults(), 0, "no fault");
+}
+
+#[test]
+fn a_canary_with_a_ring_of_its_own_beside_a_shadow_and_request_match_skips_the_shadow() {
+    let mut document = ring_canary("least_load", "consistent_hashing", by_header());
+    let turns = PolicySpec::preset("round_robin")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    document.profiles.insert("zz-shade".into(), turns);
+    let mut fallback = document.bindings[0].clone();
+    fallback.canary = None;
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("zz-shade".into()));
+    document.bindings[0].matcher.prompt_tokens =
+        serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
+    document.bindings.push(fallback);
+    let engine = lender_of(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    for _ in 0..8 {
+        list[1].increment_load();
+    }
+    let ring = ByForm::of(&list[1], &list[0]);
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let taken = [("x-smg-routing-key", "conv-1"), (BY_HEADER, "1")];
+    let long: Vec<u32> = (0..128).collect();
+    let placed = |canary: bool| {
+        let headers: &dyn HeaderRead = if canary { &taken } else { &keyed };
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&long),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        went(&list, engine.place(&request))
+    };
+    assert_eq!(placed(true), (1, NEXT), "canary walks ring");
+    assert_eq!(engine.shadow_kinds(0), [0; 4], "canary skips shadow");
+    assert_eq!(placed(false), (0, "live"), "baseline picks idle");
+    let kinds = engine.shadow_kinds(0);
+    assert_eq!(kinds[0] + kinds[1], 1, "baseline runs shadow: {kinds:?}");
+    assert_eq!(engine.faults(), 0, "no fault");
+}

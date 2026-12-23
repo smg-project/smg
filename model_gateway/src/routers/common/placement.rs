@@ -153,6 +153,8 @@ pub(crate) struct PlacementInputs<'a> {
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
+    pub paid_admission: Option<&'a Arc<str>>,
+    pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
 }
 
 #[derive(Default)]
@@ -765,6 +767,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -780,15 +783,25 @@ fn with_single_request<const REALTIME: bool, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
+    if inputs.paid_admission.is_some() || inputs.paid_admission_kept.is_some() {
+        request.paid_admission = Some(&paid);
+    }
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    if !REALTIME && engine.issues_session_ids() {
+    let answer = if !REALTIME && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
         let answer = with(&mut request);
-        return says(answer, &issued);
+        says(answer, &issued)
+    } else {
+        with(&mut request)
+    };
+    if let Some(kept) = inputs.paid_admission_kept {
+        if let Some(name) = paid.into_inner() {
+            let _ = kept.set(name);
+        }
     }
-    with(&mut request)
+    answer
 }
 
 fn no_id<R>(answer: R, _: &IssuedSession<'_>) -> R {
@@ -1217,8 +1230,22 @@ fn single_ask<'k, const REALTIME: bool>(
             })),
         )
     };
+    let ask_inputs = PlacementInputs {
+        paid_admission: None,
+        paid_admission_kept: None,
+        ..*inputs
+    };
     let ask = with_single_request::<REALTIME, _>(
-        engine, model_id, snapshot, pool, ring, wire, inputs, stated, asks, no_id,
+        engine,
+        model_id,
+        snapshot,
+        pool,
+        ring,
+        wire,
+        &ask_inputs,
+        stated,
+        asks,
+        no_id,
     );
     Box::pin(async move {
         let asked = ask.await;
@@ -2699,6 +2726,39 @@ pub(crate) fn report_refusal(
     }
 }
 
+enum RefusalCounts {
+    LiveState,
+    RoleLengths,
+    Candidates(usize),
+}
+
+/// A missing role is known from membership alone. Keep the usual throttle and marker
+/// without reading the health of every worker on the other side.
+pub(crate) fn report_role_refusal(
+    registry: &WorkerRegistry,
+    site: RefusalSite<'_>,
+    request_id: Option<&str>,
+    model_id: &str,
+    refusal: Response,
+) -> Response {
+    match Refusal::of(&refusal) {
+        Some(kind) if refusal.extensions().get::<ReportedRefusal>().is_none() => {
+            kind.under(|throttle| {
+                report_refusal_with_counts(
+                    throttle,
+                    registry,
+                    site,
+                    request_id,
+                    model_id,
+                    RefusalCounts::RoleLengths,
+                    refusal,
+                )
+            })
+        }
+        _ => refusal,
+    }
+}
+
 pub(crate) fn report_candidate_overload_shed(
     registry: &WorkerRegistry,
     site: RefusalSite<'_>,
@@ -2717,7 +2777,7 @@ pub(crate) fn report_candidate_overload_shed(
                     site,
                     None,
                     model_id,
-                    Some(candidates),
+                    RefusalCounts::Candidates(candidates),
                     refusal,
                 )
             })
@@ -2735,7 +2795,13 @@ pub(crate) fn report_refusal_under(
     refusal: Response,
 ) -> Response {
     report_refusal_with_counts(
-        throttle, registry, site, request_id, model_id, None, refusal,
+        throttle,
+        registry,
+        site,
+        request_id,
+        model_id,
+        RefusalCounts::LiveState,
+        refusal,
     )
 }
 
@@ -2745,7 +2811,7 @@ fn report_refusal_with_counts(
     site: RefusalSite<'_>,
     request_id: Option<&str>,
     model_id: &str,
-    candidate_count: Option<usize>,
+    counts: RefusalCounts,
     mut refusal: Response,
 ) -> Response {
     let Some(kind) = Refusal::of(&refusal) else {
@@ -2780,15 +2846,17 @@ fn report_refusal_with_counts(
         let reason = refusal_reason(&refusal);
         // The model is the caller's text: as a string field it is written quoted, so a line break
         // in it never starts a line of its own.
-        if matches!(kind, Refusal::OverloadShed) {
-            let pool = match candidate_count {
-                Some(candidates) => {
+        if matches!(kind, Refusal::OverloadShed) || matches!(counts, RefusalCounts::RoleLengths) {
+            let pool = match counts {
+                RefusalCounts::Candidates(candidates) => {
                     let role = site.pools.first().map_or("regular", |(role, _)| *role);
                     ShedPoolState {
                         roles: vec![(role, candidates)],
                     }
                 }
-                None => ShedPoolState::of(&snapshot, site.pools),
+                RefusalCounts::LiveState | RefusalCounts::RoleLengths => {
+                    ShedPoolState::of(&snapshot, site.pools)
+                }
             };
             warn!(
                 function = site.function,
@@ -3466,6 +3534,7 @@ fn with_pair_request<'e, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3503,6 +3572,9 @@ fn with_pair_request<'e, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
+    if inputs.paid_admission.is_some() {
+        request.paid_admission = Some(&paid);
+    }
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
@@ -4228,6 +4300,20 @@ fn pair_pass(
     let nobody_open = |role: WorkerRole, verdict: PlacementFailure| {
         PairMiss::NobodyOpen(Box::new(PairFailure { role, verdict }))
     };
+    let record = |pair: &Pair| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_PREFILL,
+            pair.prefill.connection_mode().as_metric_label(),
+            model_id,
+            prefill_policy.name(),
+        );
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_DECODE,
+            pair.decode.connection_mode().as_metric_label(),
+            model_id,
+            decode_policy.name(),
+        );
+    };
 
     if let Some(failure) = unpairable(policies, model_id, pairs) {
         return Err(PairMiss::Final(failure));
@@ -4250,7 +4336,7 @@ fn pair_pass(
             inputs,
             &admitted,
         ) {
-            return pair.map_err(PairMiss::Final);
+            return pair.map_err(PairMiss::Final).inspect(record);
         }
         debug!(role = ?WorkerRole::Prefill, "No available PD pair");
         return Err(nobody_open(
@@ -4292,7 +4378,7 @@ fn pair_pass(
             inputs,
             &admitted,
         ) {
-            return pair.map_err(PairMiss::Final);
+            return pair.map_err(PairMiss::Final).inspect(record);
         }
         debug!(?role, "No available PD pair");
         return Err(nobody_open(
@@ -4351,7 +4437,7 @@ fn pair_pass(
                 inputs,
                 &admitted,
             ) {
-                return pair.map_err(PairMiss::Final);
+                return pair.map_err(PairMiss::Final).inspect(record);
             }
         }
         return Err(declined(WorkerRole::Prefill, prefill_policy.name()));
@@ -4404,31 +4490,19 @@ fn pair_pass(
         );
     }
     let runtime = selected_prefill.metadata().spec.runtime_type;
-    Metrics::record_worker_selection(
-        metrics_labels::WORKER_PREFILL,
-        selected_prefill.connection_mode().as_metric_label(),
-        model_id,
-        prefill_policy.name(),
-    );
-    if !lift_decode {
-        Metrics::record_worker_selection(
-            metrics_labels::WORKER_DECODE,
-            selected_decode.connection_mode().as_metric_label(),
-            model_id,
-            decode_policy.name(),
-        );
-    }
-
-    debug!(
-        prefill = %selected_prefill.redacted_url(),
-        decode = %selected_decode.redacted_url(),
-        "Selected PD pair"
-    );
-    Ok(Pair {
+    let pair = Pair {
         prefill: selected_prefill,
         decode: selected_decode,
         runtime,
-    })
+    };
+    record(&pair);
+
+    debug!(
+        prefill = %pair.prefill.redacted_url(),
+        decode = %pair.decode.redacted_url(),
+        "Selected PD pair"
+    );
+    Ok(pair)
 }
 
 /// Each candidate's gate is read once: a room taken between two reads of the same worker could
