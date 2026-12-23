@@ -392,11 +392,11 @@ impl LoadLimits {
     /// Apply the transition that actually won the exchange, even if another writer followed.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
-        let (had_word, has_word) = (self.queue_word(was), self.queue_word(is));
-        if self.enforced_queue_pools() & (1 << pool) != 0 && had_word != has_word {
+        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
-                let (had, has) = (has_room(had_word, level), has_room(has_word, level));
+                let free_at = |word| has_room(word & self.queue_rules, level);
+                let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
                     gained |= has;
@@ -431,7 +431,9 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY
+                    | uncounted_bit(at)
+                    | if rule.reads_report() { UNREPORTED } else { 0 };
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -463,16 +465,15 @@ impl<'a> PendingFree<'a> {
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
-        let (had_word, has_word) = (
-            self.load_limits.queue_word(mid),
-            self.load_limits.queue_word(next),
-        );
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0 || had_word == has_word {
+        let queue_rules = self.load_limits.queue_rules;
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
+            || (mid ^ next) & queue_rules == 0
+        {
             return;
         }
         for level in 0..self.load_limits.hold.entries.levels() {
-            let had = has_room(had_word, level);
-            let has = has_room(has_word, level);
+            let had = has_room(mid & queue_rules, level);
+            let has = has_room(next & queue_rules, level);
             let delta = i32::from(has) - i32::from(had);
             if delta != 0 {
                 self.deltas[level] += delta;
@@ -487,15 +488,14 @@ impl<'a> PendingFree<'a> {
     /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
-        let (had_word, has_word) = (
-            self.load_limits.queue_word(was),
-            self.load_limits.queue_word(is),
-        );
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 && had_word != has_word {
+        let queue_rules = self.load_limits.queue_rules;
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
+            && (was ^ is) & queue_rules != 0
+        {
             let levels = self.load_limits.hold.entries.levels();
             for (level, deferred) in self.deltas.iter_mut().enumerate().take(levels) {
-                let had = has_room(had_word, level);
-                let has = has_room(has_word, level);
+                let had = has_room(was & queue_rules, level);
+                let has = has_room(is & queue_rules, level);
                 let delta = i32::from(has) - i32::from(had);
                 if delta < 0 {
                     let cancel = (*deferred).min(-delta);

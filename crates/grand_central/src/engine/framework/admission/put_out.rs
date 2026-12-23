@@ -764,8 +764,10 @@ impl LoadLimits {
         off: (i64, i64, i64),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
-        let word = self.queue_word(load.over.load(SeqCst));
         let turn = load.restating.load(SeqCst);
+        #[cfg(test)]
+        super::tests::look::run_the_reopen_step();
+        let word = load.over.load(SeqCst) & self.queue_rules;
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
         }

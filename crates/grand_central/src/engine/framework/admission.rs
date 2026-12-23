@@ -100,8 +100,8 @@ const fn uncounted_bit(rule: usize) -> u64 {
 const NOT_READY: u64 = uncounted_bit(put_out::RULES);
 const UNCOUNTED: u64 =
     NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
-/// The engine holds no load record of the worker: the overload veto and queue
-/// room checks leave out the load limits that read one ([`LoadLimits::report_rules`]).
+/// The engine holds no load record of the worker: report-only limits do not
+/// veto it ([`LoadLimits::report_rules`]), and report-reading limits count no worker.
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
@@ -261,15 +261,19 @@ impl LoadLimitRule {
         &self,
         id: WorkerId,
         ranks: (u16, u16),
-        (window, report): (Option<u32>, Option<&(StatedReport, u64)>),
+        (window, report, idle_missing): (Option<u32>, Option<&(StatedReport, u64)>, bool),
         cells: &[SignalCell],
         now_micros: u64,
         stated_out: &Stated,
     ) -> Option<(f64, f64, f64)> {
+        let absent = report.is_none() && idle_missing;
         let mut used = 0.0;
         if self.loads {
-            let (stated, _) = report?;
-            used = self.terms.report_sum(&stated.row)?;
+            if let Some((stated, _)) = report {
+                used = self.terms.report_sum(&stated.row)?;
+            } else if !absent {
+                return None;
+            }
         }
         let reported = used;
         let mut sends = 0.0;
@@ -320,7 +324,7 @@ impl LoadLimitRule {
             }
         }
         let (used, bound, reported) = if !self.signals.is_empty() || self.capacity.is_some() {
-            self.by_own((used, reported), cells, now_micros, window)?
+            self.by_own((used, reported), cells, now_micros, window, absent)?
         } else {
             (used, self.bound, reported)
         };
@@ -337,19 +341,23 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         window: Option<u32>,
+        absent: bool,
     ) -> Option<(f64, f64, f64)> {
         let facts = RequestFacts {
             now_micros,
             ..RequestFacts::default()
         };
-        for (signal, coefficient) in &*self.signals {
-            let value = signal.among(cells, signal.oldest(&facts))?;
-            let value = if value < 0.0 { 0.0 } else { value };
-            used += value * coefficient;
-            reported += value * coefficient;
+        if !absent {
+            for (signal, coefficient) in &*self.signals {
+                let value = signal.among(cells, signal.oldest(&facts))?;
+                let value = if value < 0.0 { 0.0 } else { value };
+                used += value * coefficient;
+                reported += value * coefficient;
+            }
         }
         let capacity = match &self.capacity {
             None => return Some((used, self.bound, reported)),
+            Some(OwnLimit::Signal(_)) if absent => return Some((used, f64::INFINITY, reported)),
             Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
             Some(OwnLimit::RunningWindow) => {
                 let bound = |window| percent_of(f64::from(window), self.rest);
@@ -682,7 +690,7 @@ impl LoadLimits {
             if rule.reads_request() {
                 request_pools |= pool;
             }
-            if rule.reads_report() {
+            if rule.reads_report() && !rule.reads_sends() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
             if !rule.reads_sends() {
@@ -851,14 +859,6 @@ impl LoadLimits {
         } else {
             self.queue_pools
         }
-    }
-
-    #[inline(always)]
-    pub(super) fn queue_word(&self, mut word: u64) -> u64 {
-        if word & UNREPORTED != 0 {
-            word &= !self.report_rules;
-        }
-        word & self.queue_rules
     }
 
     pub(crate) fn hears_no_report(&self) -> bool {
@@ -1925,7 +1925,9 @@ impl Held {
             m.load_limits.limits().any(|(r, _)| {
                 r.pool == m.pool
                     && matches!(r.capacity, Some(OwnLimit::RunningWindow))
-                    && (!r.loads || report.is_some())
+                    && (!r.loads
+                        || report.is_some()
+                        || (r.reads_sends() && !m.load_limits.counts_nothing(r)))
             })
         });
         let window = if needs_window {
@@ -1988,28 +1990,30 @@ impl Held {
                 if at < prev_parts.len() {
                     prev_parts[at] = part.map(|(u, c, _)| (u, c));
                 }
+                let idle_missing = rule.reads_sends() && !load_limits.counts_nothing(rule);
                 *part = rule.part(
                     id,
                     ranks,
-                    (window, report.as_ref()),
+                    (window, report.as_ref(), idle_missing),
                     cells,
                     now_micros,
                     stated,
                 );
+                if rule.reads_report() && report.is_none() {
+                    is |= UNREPORTED;
+                }
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
-                    if rule.reads_report()
-                        && report.is_none()
-                        && !(load_limits.hears_no_report() && load_limits.needs_reports_to_hold())
-                    {
-                        is |= UNREPORTED;
-                    }
                     continue;
                 };
-                if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
+                if ready
+                    && !(rule.reads_report() && report.is_none())
+                    && rule.unbound(cap)
+                    && member.warned & (1 << at) == 0
+                {
                     to_warn |= 1 << at;
                 }
                 if rule.reads_sends() {
@@ -2158,7 +2162,7 @@ impl Held {
                     .any(|((rule, _), part)| finite_in_flight(rule, part));
             }
             if sized_pool && !reads_full && freed_sized_room {
-                let over = load_limits.queue_word(load.over.load(SeqCst));
+                let over = load.over.load(SeqCst) & load_limits.queue_rules;
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
@@ -2316,6 +2320,9 @@ impl Held {
         rule: &LoadLimitRule,
         held: &mut (f64, f64, u32),
     ) {
+        if rule.reads_report() && self.report.is_none() {
+            return;
+        }
         for member in self
             .of
             .iter()
@@ -3867,7 +3874,7 @@ impl Admitted {
                         continue;
                     }
                 }
-                if since.load_limits.queue_word(over) & UNCOUNTED == 0 && over & RETIRED == 0 {
+                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }

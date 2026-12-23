@@ -51,7 +51,7 @@ impl LoadLimits {
                 %model,
                 %role,
                 load_limit,
-                "an admission's load limit counts no worker: no worker has capacity under it"
+                "an admission's load limit counts no worker: it measures no capacity"
             ),
             Edge::Idle => warn!(
                 %admission,

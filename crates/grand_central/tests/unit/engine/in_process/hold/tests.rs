@@ -2043,3 +2043,119 @@ async fn missing_reports_do_not_block_scheduler_while_local_limit_still_enforces
         "not-ready worker with no report must still hold"
     );
 }
+
+#[tokio::test]
+async fn a_lone_mixed_limit_enforces_local_sends_and_in_flight_before_reports() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    let mixed_sends = json!({
+        "single": [
+            { "limit": 1, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let mut doc = stock("round_robin");
+    let profile = doc.profiles.values_mut().next().expect("preset profile");
+    profile.filter = vec![
+        FilterSpec::Name("healthy".into()),
+        FilterSpec::Name("has-capacity".into()),
+    ];
+    profile.pick = serde_json::from_value(json!("passthrough")).expect("passthrough pick");
+    let document = holding(doc, 1, mixed_sends, 4);
+
+    // 1-worker pool: lone mixed limit allows first request and holds second until first ends.
+    let engine = hosted(&document);
+    let one = pool(1);
+    let one_members = PublishedList::new(Arc::clone(&one));
+    let place_one = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(one_members.lent()),
+        ))
+    };
+    let mut first = place_one(None).expect("first request passes without a report");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(waiting)) = place_one(None).map(|_| ()) else {
+        panic!("second request must be held by lone mixed limit before any report arrives");
+    };
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    assert_eq!(engine.turn(waiting).await, Turn::Now);
+    let mut second = place_one(Some(waiting)).expect("turned request places once first send ends");
+    second.sent(Side::Single);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+
+    // 2-worker pool with has-capacity + passthrough: second request must veto w0 and pick w1,
+    // then third request must hold.
+    let two_engine = hosted(&document);
+    let two = pool(2);
+    let two_members = PublishedList::new(Arc::clone(&two));
+    let place_two = |ticket: Option<Ticket>| {
+        two_engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(two_members.lent()),
+        ))
+    };
+    let mut p0 = place_two(None).expect("first picks w0");
+    let w0_picked = p0.worker.url().to_owned();
+    p0.sent(Side::Single);
+    let mut p1 = place_two(None).expect("second picks the remaining idle worker");
+    let w1_picked = p1.worker.url().to_owned();
+    assert_ne!(
+        w0_picked, w1_picked,
+        "has-capacity must veto the locally saturated unreported worker"
+    );
+    p1.sent(Side::Single);
+    assert!(
+        matches!(place_two(None).map(|_| ()), Err(Unplaced::Held(_))),
+        "third request must hold once both unreported workers hit local limit"
+    );
+    p0.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop((p0, p1));
+
+    // Once a real report arrives at ceiling, it holds too.
+    let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    load.loads[0].num_running_reqs = 1;
+    let snap = LoadSnapshot::from_loads_for_test(vec![(one[0].url().to_owned(), load)]);
+    engine.reported(&snap, Instant::now());
+    assert!(
+        matches!(place_one(None).map(|_| ()), Err(Unplaced::Held(_))),
+        "reported load at ceiling must hold"
+    );
+
+    // Lone mixed load.running + candidate.in_flight limit enforces live guards before reports.
+    let mixed_in_flight = json!({
+        "single": [
+            {
+                "limit": 1,
+                "metrics": [{ "name": "load.running" }, { "name": "candidate.in_flight" }],
+            },
+        ],
+    });
+    let in_flight_doc = holding(stock("round_robin"), 2, mixed_in_flight, 4);
+    let in_flight_engine = in_flight::counting_hosted(&in_flight_doc);
+    let if_pool = pool(1);
+    let if_members = PublishedList::new(Arc::clone(&if_pool));
+    let place_if = |ticket: Option<Ticket>| {
+        in_flight_engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(if_members.lent()),
+        ))
+    };
+    let placed = place_if(None).expect("first in-flight request passes without a report");
+    let guard = in_flight::placed_guard(placed);
+    let Err(Unplaced::Held(if_wait)) = place_if(None).map(|_| ()) else {
+        panic!("lone mixed candidate.in_flight limit must hold while guard is live");
+    };
+    drop(guard);
+    assert_eq!(in_flight_engine.turn(if_wait).await, Turn::Now);
+    let after = place_if(Some(if_wait)).expect("turned request places once guard drops");
+    drop(after);
+}

@@ -276,7 +276,7 @@ The judge refuses a spec for a reason the crate cannot know, such as a field no 
   That one is asked first, and the new one of a spec it took.
 
 - The SMG gateway's catalog carries one.
-  It refuses an admission under `enforce` whose hold that gateway cannot keep.
+  It refuses an admission with a written `scheduler` whose hold that gateway cannot keep.
   It says the two calls of the section above too, and the validator asks them behind its judge.
 
 - A judge on a table its host hands the gateway stays, and is asked ahead of the gateway's and of those two calls.

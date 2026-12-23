@@ -344,7 +344,12 @@ async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker
     let (own, said) = placed_and_said(&host, &request);
     let own = own.expect("missing reports do not block a ready worker");
     assert_eq!(answers(&host), 1, "the admission judged the request");
-    assert_eq!(said.matches("counts no worker").count(), 1, "{said}");
+    assert_eq!(
+        said.matches("counts no worker: it measures no capacity")
+            .count(),
+        1,
+        "{said}"
+    );
     let rows = load_limit_rows(&host);
     let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;

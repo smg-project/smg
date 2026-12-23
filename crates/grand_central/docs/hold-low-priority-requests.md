@@ -529,7 +529,8 @@ Some rules of a load limit:
 - Encoder limits steer selection without holding tickets.
 
 A failed HTTP poll preserves the previous report.
-A successful response omitting a virtual worker's rank withdraws its report: until the rank reports again, it adds no measured capacity and only limits that read no report veto it.
+A successful response omitting a virtual worker's rank withdraws its report.
+Until the rank reports again, it adds no measured capacity, treats absent report metrics as zero, and still enforces local sends.
 Only a limit that also counts sends can hold a request.
 No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
 

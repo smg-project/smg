@@ -495,7 +495,7 @@ The scheduler uses only those that count sends.
   That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
 
 - **The load limit reads that worker low by each such send.**
-  Under `enforce` the worker can then take as many requests past its ceiling, and a held band's request can pass by them.
+  With a written `scheduler` the worker can then take as many requests past its ceiling, and a held band's request can pass by them.
 
 - **It reads low until the request ends**, or until a report sampled at or after the send states it.
 
@@ -652,7 +652,7 @@ On `single` or `prefill`, `candidate.in_flight` counts that work, and no report 
 A failed poll leaves the last sample and its original time intact.
 A load record counts at any age, and a signal's value through its own `max_age_ms`.
 A limit on sends alone needs neither.
-A worker with no load record, joining or withdrawn, is vetoed and held only by limits that read no report.
+A worker with no load record, joining or withdrawn, treats absent report metrics as zero and is vetoed and held by local sends wherever a ceiling is known.
 
 **A worker starts idle until its first report.**
 At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.
@@ -918,7 +918,7 @@ Decision 57 gave the block these three parts.
 - **What the engine keeps of a queue.**
   One queue is the hold itself: the one that states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
   Such a queue states no `can_preempt`, and no put-out reaches its requests.
-  Its `preemptible` is `never`, or no queue over it states `can_preempt` under `enforce`.
+  Its `preemptible` is `never`, or no queue over it states `can_preempt`.
   Every other queue is an entry of the hold, with its own words.
   A queue's `limit_percent` asks no entry: it is a level of the queue's bands.
 
@@ -1537,7 +1537,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - Where the first ask ended with nothing decided, the ticket keeps none, and the gateway asks its controller again.
   So it is where the controller said it was busy, or where the link had no credit or no session.
 
-- A gateway knows a held band by its own spec: the admission that every binding of the request's model names, under `enforce`.
+- A gateway knows a held band by its own spec: the scheduled admission that every binding of the request's model names.
   Where only some of them name it, the gateway's own engine decides the request, as it decides an ask that cannot leave.
 
 - The gateway's own ticket waits its band's longest wait at most.
@@ -1860,7 +1860,7 @@ A spec lists at most 16, so no label is folded.
 
 - `band-full` is a request shed at its queue's `size` while the hold had room.
   `full` counts the admission's cap, a request that found both caps reached, and one of a host that holds none.
-  The row is written under `enforce`, where a queue is an entry of the hold.
+  The row is written for a written `scheduler`, where a queue is an entry of the hold.
 
 - `aged` is a starved ticket's turn that an ask took up, in the place of `turn`.
   One that no ask takes up ends `abandoned`, and the close counts one that stands as `closed`.
@@ -1962,11 +1962,11 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
-| A push states a load limit behind a spec with none, or lifts `sent_ttl_ms`. | The load limit can start with no send. Under `enforce` each worker can then take requests up to its ceiling beside those sends, until they end or the worker reports. |
-| A push states a load limit anew, under settings that no tally of the spec before has. | It can start with no send too, where the push leaves no tally with no time limit behind. Until those sends end, an `enforce` load limit admits beside them. |
+| A push states a load limit behind a spec with none, or lifts `sent_ttl_ms`. | The load limit can start with no send. With a `scheduler` each worker can then take requests up to its ceiling beside those sends, until they end or the worker reports. |
+| A push states a load limit anew, under settings that no tally of the spec before has. | It can start with no send too, where the push leaves no tally with no time limit behind. Until those sends end, a scheduled load limit admits beside them. |
 | A push changes a load limit's delay beside a tally that keeps the old one and that no load limit reads. | The load limit's tally goes on with its sends. Each profile that reads the other tally is built anew, though nothing of it changed: its stages lose what they hold. |
 | A push raises a load limit's `sent_report_delay_ms`. | No tally keeps the sends the old delay let go, in place or as a copy. The load limit reads low by them until they end or a later report. |
-| A push changes the floor or the delay under a load limit of `sent.uncached_tokens`, with no time limit. | The metric starts with no send. Until those sends end, an `enforce` load limit admits beside them. |
+| A push changes the floor or the delay under a load limit of `sent.uncached_tokens`, with no time limit. | The metric starts with no send. Until those sends end, a scheduled load limit admits beside them. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep each queue's `timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A load limit holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
@@ -1985,7 +1985,7 @@ Log lines come at an edge, and none at a request:
   The table under this list names every cell that pays, and a later change takes them back.
 
 - **With an admission on**, the bar is time, with one caller.
-  Under `enforce` a held band's request with room pays under 1 microsecond for the admission.
+  With a written `scheduler` a held band's request with room pays under 1 microsecond for the admission.
   One that takes a ticket pays under 5 microseconds for its ticket and its turn together.
 
 - **At 96 callers**, the bar is a rate: at least 1,000,000 decisions a second for requests with room, and at least 30,000 turns a second for tickets.

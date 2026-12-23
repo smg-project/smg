@@ -498,9 +498,9 @@ Its `/readiness` answers 503 until its controller's first count, 12 seconds behi
 The gateway case [`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto) measures the part, half a budget at each of two gateways, and not that wait: [What works where](what-works-where.md) has the row.
 No gateway case measures a load limit's part there yet.
 
-Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
+With a written `scheduler` the engine holds a request of a held band that finds no worker with capacity.
 A pool on its road has none, or a ticket of its model waits ahead.
-The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
+The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does; any other host refuses a written `scheduler`.
 
 A held request waits on a ticket for its queue's `timeout_ms` at most.
 The queue with the higher priority goes first, then the earlier arrival under `fifo`, the default.
@@ -525,7 +525,7 @@ A queue may say `can_preempt: true`.
 A request of its bands that would wait then puts one placed request of a lower queue out, as far as that queue's `preemptible` reaches.
 A queue's `preemptible` is `never`, `before_first_byte` or `always`: how far a put-out reaches into its own requests.
 
-The standalone service takes `enforce` too.
+The standalone service takes a written `scheduler` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
 It holds an encode request of an `epd` binding the same way, with an item or with none: the request takes a ticket, and no encoder until its turn.
@@ -542,8 +542,8 @@ A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
 
-The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
-With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.
+The gateway's start refuses a written `scheduler` beside its priority scheduler, and refuses a pushed spec that states one too.
+With no controller it also refuses the admission at which the caps of the written schedulers sum to `--max-concurrent-requests` or more.
 Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
 It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
@@ -829,7 +829,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Except for a starved ticket, no lower queue goes where no ticket of the highest waiting queue fits.
   A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
 
-- `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
+- `can_preempt` acts only on a request whose host waits for that word.
   An SMG gateway waits for it: the hold's guide says [which requests it never puts out](hold-low-priority-requests.md#which-requests-it-holds).
 
 - A queue's `preemptible` says how far a put-out reaches into its own requests: `never` where it writes none.
@@ -2106,7 +2106,7 @@ Its queued answer goes back before the request is placed, and its pin leaves at 
 A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `sessions.<name>.issue_session_id`.
 It states its own id of the request under that header on every response, so the issued id would not reach the client.
 It refuses the spec at its start and where its controller pushes it.
-A spec that holds another fault too is refused for this rule first, behind an `enforce` admission that the gateway cannot hold.
+A spec that holds another fault too is refused for this rule first, behind an admission with a `scheduler` that the gateway cannot hold.
 A rule that names another header ahead of that one is taken.
 
 The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.

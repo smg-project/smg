@@ -209,7 +209,7 @@ Higher bands skip the queue and still use both worker verdicts.
   Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
   The tally that goes on keeps none of them, and neither does a copy.
 
-- **The load limit reads low by those sends**, and under `enforce` a worker can take as many requests past its ceiling.
+- **The load limit reads low by those sends**, so a worker can take as many requests past its ceiling.
   They were made between a report's sample less the new delay and that sample less the old one.
 
 - **The low read lasts until they end**, or to a report sampled at least the difference in delays later.
@@ -248,7 +248,7 @@ Higher bands skip the queue and still use both worker verdicts.
 
 - **Such a load limit reads low by each send made ahead of the push**, until that send ends or to its worker's next report.
   That report is sampled at least `sent_report_delay_ms` behind the oldest of them.
-  Until then, under `enforce`, a worker can fill to its ceiling beside them.
+  Until then a worker can fill to its ceiling beside them.
 
 - **Nobody knows which of those sends ended**: no end is told under no load limit or a time limit, and none reaches the load limit's copy.
   Kept, a send whose end was missed would count until a report, or for good with none.

@@ -196,7 +196,7 @@ fn each_turn_is_written_at_its_level_in_its_own_words() {
     let wants = [
         (
             "WARN",
-            "an admission's load limit counts no worker: no worker has capacity under it",
+            "an admission's load limit counts no worker: it measures no capacity",
         ),
         ("INFO", "an admission's load limit counts a worker again"),
     ];
