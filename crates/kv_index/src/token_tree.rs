@@ -807,7 +807,6 @@ fn next_timestamp() -> u64 {
 struct SpanSnapshot {
     base: usize,
     parent_ptr: usize,
-    version: u32,
 }
 
 struct Node {
@@ -919,12 +918,9 @@ impl Node {
         fence(Ordering::Acquire);
         let version = v & !1;
         if self.version.load(Ordering::Relaxed) == version {
-            #[cfg(test)]
-            tests::after_snapshot_hook();
             Some(SpanSnapshot {
                 base: base as usize,
                 parent_ptr,
-                version,
             })
         } else {
             None
@@ -980,12 +976,6 @@ impl Node {
 
     fn token_span(&self) -> TokenSpan {
         self.token_span_at(self.base.load(Ordering::Acquire))
-    }
-
-    fn hold_edge(&self, key: TokenPageKey, child: &NodeRef) -> Option<impl Sized + '_> {
-        self.children
-            .get(&key)
-            .filter(|entry| Arc::ptr_eq(entry.value(), child))
     }
 
     fn set_parent(&self, parent: &NodeRef, key: TokenPageKey) {
@@ -1143,12 +1133,6 @@ struct ReplayStep {
     node: NodeRef,
     stamped: Option<TenantKey>,
     key: TokenPageKey,
-}
-
-enum HeldHit<T> {
-    Retry,
-    Empty,
-    Hit(T),
 }
 
 enum ReplayOwned {
@@ -1713,10 +1697,6 @@ impl TokenTree {
         let suffix_base = old_base + common_len as u32;
         let child_tokens = &child.buf[old_base as usize..child.end as usize];
         let suffix_page_key = page_key_of(&child_tokens[common_len..], page_size);
-        // Publish an odd version before cloning tenants so concurrent non-LFU full hits that stamp
-        // `child` after the clone observe the changed version and retry through the new prefix.
-        child.version.fetch_add(1, Ordering::Relaxed);
-        fence(Ordering::Release);
         let tenant_map = child.tenant_last_access_time.clone();
         let last_tenant = child.last_tenant.read().clone();
 
@@ -1754,6 +1734,8 @@ impl TokenTree {
         intermediate_node
             .children
             .insert(suffix_page_key, Arc::clone(child));
+        child.version.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::Release);
         child.base.store(suffix_base, Ordering::Release);
         child.set_parent(&intermediate_node, suffix_page_key);
         child.version.fetch_add(1, Ordering::Release);
@@ -1763,37 +1745,14 @@ impl TokenTree {
 
     #[cold]
     #[inline(never)]
-    fn touch_held_full_hit(
-        parent: &Node,
-        page_key: TokenPageKey,
-        child: &NodeRef,
-        ts: u64,
-    ) -> HeldHit<TenantKey> {
-        let Some(_edge) = parent.hold_edge(page_key, child) else {
-            return HeldHit::Retry;
-        };
-        match child.touch_any_tenant(ts, true) {
-            Some(t) => HeldHit::Hit(t),
-            None => HeldHit::Empty,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn touch_held_partial_hit(
-        parent: &Node,
-        page_key: TokenPageKey,
-        child: &NodeRef,
+    fn touch_partial_hit(
+        child: &Node,
         ts: u64,
         track_lfu: bool,
-    ) -> HeldHit<(TenantKey, Vec<TenantId>)> {
-        let Some(_edge) = parent.hold_edge(page_key, child) else {
-            return HeldHit::Retry;
-        };
-        match child.touch_any_tenant(ts, track_lfu) {
-            Some(t) => HeldHit::Hit((t, child.matched_tenants())),
-            None => HeldHit::Empty,
-        }
+    ) -> Option<(TenantKey, Vec<TenantId>)> {
+        let _leaf = ExtendRef::lock(child);
+        let tenant = child.touch_any_tenant(ts, track_lfu)?;
+        Some((tenant, child.matched_tenants()))
     }
 
     /// Matches `tokens` against the tree and returns the tenant to route to with the matched and
@@ -1828,7 +1787,6 @@ impl TokenTree {
 
         enum MatchStep {
             Done,
-            Retry,
             Continue {
                 next: NodeRef,
                 advance: usize,
@@ -1845,32 +1803,18 @@ impl TokenTree {
 
             let step = match current.children.get(&page_key) {
                 None => MatchStep::Done,
-                Some(child_ref) => 'probe: {
-                    let child = Arc::clone(child_ref.value());
-                    drop(child_ref);
-
-                    let snap = child.snapshot_span();
-                    if !is_parent_ptr(snap.parent_ptr, &current) {
-                        std::hint::spin_loop();
-                        break 'probe MatchStep::Retry;
-                    }
-                    let child_tokens = child.slice(snap.base);
+                Some(child_ref) => {
+                    let child = child_ref.value();
+                    let child_tokens = child.slice_acquired();
 
                     let match_len = common_page_prefix(remaining, child_tokens, page_size);
 
                     if match_len == 0 {
                         MatchStep::Done
                     } else if match_len < child_tokens.len() {
-                        match Self::touch_held_partial_hit(
-                            &current,
-                            page_key,
-                            &child,
-                            next_timestamp(),
-                            track_lfu,
-                        ) {
-                            HeldHit::Retry => break 'probe MatchStep::Retry,
-                            HeldHit::Empty => MatchStep::Done,
-                            HeldHit::Hit((tenant, holders)) => {
+                        match Self::touch_partial_hit(child, next_timestamp(), track_lfu) {
+                            None => MatchStep::Done,
+                            Some((tenant, holders)) => {
                                 partial_tenants = Some(holders);
                                 MatchStep::PartialMatch {
                                     matched: match_len,
@@ -1879,26 +1823,13 @@ impl TokenTree {
                             }
                         }
                     } else {
-                        let ts = next_timestamp();
-                        let tenant = if track_lfu {
-                            match Self::touch_held_full_hit(&current, page_key, &child, ts) {
-                                HeldHit::Retry => break 'probe MatchStep::Retry,
-                                HeldHit::Empty => None,
-                                HeldHit::Hit(t) => Some(t),
-                            }
-                        } else {
-                            let t = child.touch_any_tenant(ts, false);
-                            if child.version.load(Ordering::Acquire) != snap.version {
-                                break 'probe MatchStep::Retry;
-                            }
-                            t
-                        };
+                        let tenant = child.touch_any_tenant(next_timestamp(), track_lfu);
 
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
                             MatchStep::Continue {
-                                next: child,
+                                next: Arc::clone(child),
                                 advance: match_len,
                                 tenant,
                             }
@@ -1909,7 +1840,6 @@ impl TokenTree {
 
             match step {
                 MatchStep::Done => break,
-                MatchStep::Retry => continue,
                 MatchStep::PartialMatch { matched, tenant } => {
                     matched_tokens += matched;
                     if let Some(t) = tenant {
@@ -2044,7 +1974,6 @@ impl TokenTree {
 
         enum MatchStep {
             Stop,
-            Retry,
             Continue {
                 next: NodeRef,
                 advance: usize,
@@ -2069,35 +1998,18 @@ impl TokenTree {
 
             let step = match current_node.children.get(&page_key) {
                 None => MatchStep::Stop,
-                Some(child_ref) => 'probe: {
-                    let child = Arc::clone(child_ref.value());
-                    drop(child_ref);
-
-                    let snap = child.snapshot_span();
-                    if !is_parent_ptr(snap.parent_ptr, current_node) {
-                        std::hint::spin_loop();
-                        break 'probe MatchStep::Retry;
-                    }
-                    let child_tokens = child.slice(snap.base);
+                Some(child_ref) => {
+                    let child = child_ref.value();
+                    let child_tokens = child.slice_acquired();
                     let match_len = common_page_prefix(remaining, child_tokens, page_size);
 
                     if match_len == 0 {
                         MatchStep::Stop
                     } else if match_len < child_tokens.len() {
                         if !match_frozen {
-                            match Self::touch_held_partial_hit(
-                                current_node,
-                                page_key,
-                                &child,
-                                ts,
-                                track_lfu,
-                            ) {
-                                HeldHit::Retry => break 'probe MatchStep::Retry,
-                                HeldHit::Empty => {}
-                                HeldHit::Hit(hit) => {
-                                    matched_tokens += match_len;
-                                    partial = Some(hit);
-                                }
+                            if let Some(hit) = Self::touch_partial_hit(child, ts, track_lfu) {
+                                matched_tokens += match_len;
+                                partial = Some(hit);
                             }
                             match_frozen = true;
                         }
@@ -2105,21 +2017,7 @@ impl TokenTree {
                     } else {
                         let mut tenant = None;
                         if !match_frozen {
-                            let touched = if track_lfu {
-                                match Self::touch_held_full_hit(current_node, page_key, &child, ts)
-                                {
-                                    HeldHit::Retry => break 'probe MatchStep::Retry,
-                                    HeldHit::Empty => None,
-                                    HeldHit::Hit(t) => Some(t),
-                                }
-                            } else {
-                                let t = child.touch_any_tenant(ts, false);
-                                if child.version.load(Ordering::Acquire) != snap.version {
-                                    break 'probe MatchStep::Retry;
-                                }
-                                t
-                            };
-                            match touched {
+                            match child.touch_any_tenant(ts, track_lfu) {
                                 None => match_frozen = true,
                                 Some(t) => {
                                     matched_tokens += match_len;
@@ -2128,7 +2026,7 @@ impl TokenTree {
                             }
                         }
                         MatchStep::Continue {
-                            next: child,
+                            next: Arc::clone(child),
                             advance: match_len,
                             tenant,
                         }
@@ -2138,7 +2036,6 @@ impl TokenTree {
 
             match step {
                 MatchStep::Stop => break,
-                MatchStep::Retry => continue,
                 MatchStep::Continue {
                     next,
                     advance,

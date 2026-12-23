@@ -13,7 +13,6 @@ mod internal_invariants;
 type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
 
 thread_local! {
-    static AFTER_SNAPSHOT_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     static ON_SNAPSHOT_RETRY_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }
 
@@ -47,16 +46,8 @@ fn with_hook<T>(
     f()
 }
 
-pub(super) fn after_snapshot_hook() {
-    run_hook(&AFTER_SNAPSHOT_HOOK);
-}
-
 pub(super) fn on_snapshot_retry_hook() {
     run_hook(&ON_SNAPSHOT_RETRY_HOOK);
-}
-
-fn with_after_snapshot_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
-    with_hook(&AFTER_SNAPSHOT_HOOK, hook, f)
 }
 
 fn with_on_snapshot_retry_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
@@ -3284,27 +3275,42 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
             .insert(stale_key.clone(), 1);
         *intermediate.last_tenant.write() = Some(stale_key);
 
+        let started = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
         let result = thread::scope(|scope| {
+            let Entry::Occupied(mut root_entry) = tree.root.children.entry(p1_key) else {
+                panic!("root must hold child");
+            };
             let _write_guard = child.write_lock.lock();
             child.version.fetch_add(1, Ordering::Relaxed);
             fence(Ordering::Release);
-            let full_ref = &full;
-            let reader = scope.spawn(|| {
-                if fused {
-                    tree.match_and_insert_with(full_ref, |_| Some("stale-w"))
+            let (tree_ref, full_ref, started_ref, finished_ref) =
+                (&tree, &full, &started, &finished);
+            let reader = scope.spawn(move || {
+                started_ref.store(true, Ordering::Release);
+                let res = if fused {
+                    tree_ref.match_and_insert_with(full_ref, |_| Some("stale-w"))
                 } else {
-                    tree.match_prefix_with_counts(full_ref)
-                }
+                    tree_ref.match_prefix_with_counts(full_ref)
+                };
+                finished_ref.store(true, Ordering::Release);
+                res
             });
-            while Arc::strong_count(&child) < 3 {
+            while !started.load(Ordering::Acquire) {
+                assert!(!finished.load(Ordering::Acquire));
                 thread::yield_now();
             }
+            for _ in 0..64 {
+                thread::yield_now();
+            }
+            assert!(!finished.load(Ordering::Acquire));
             intermediate.children.insert(p2_key, Arc::clone(&child));
             child.base.store(PAGE_SIZE as u32, Ordering::Release);
             child.set_parent(&intermediate, p2_key);
             child.version.fetch_add(1, Ordering::Release);
-            tree.root.children.insert(p1_key, Arc::clone(&intermediate));
+            root_entry.insert(Arc::clone(&intermediate));
             drop(_write_guard);
+            drop(root_entry);
             reader.join().unwrap()
         });
         assert_eq!(result.matched_token_count, full.len());
@@ -10124,10 +10130,8 @@ fn seqlock_odd_version_retries_until_split_completes() {
     child.set_parent(&root, key);
     let root_ptr = Arc::as_ptr(&root) as usize;
     let initial = child.snapshot_span();
-    assert_eq!(
-        (initial.base, initial.parent_ptr, initial.version),
-        (0, root_ptr, 0)
-    );
+    assert_eq!((initial.base, initial.parent_ptr), (0, root_ptr));
+    assert_eq!(child.version.load(Ordering::Acquire), 0);
     assert_eq!(child.token_len(), 2 * PAGE_SIZE);
     assert_eq!(child.tokens_slice(), &full[..]);
 
@@ -10172,16 +10176,10 @@ fn seqlock_odd_version_retries_until_split_completes() {
     });
 
     assert!(retries.load(Ordering::Acquire) >= 65);
-    assert_eq!(
-        (snap.base, snap.parent_ptr, snap.version),
-        (PAGE_SIZE, inter_ptr, 2)
-    );
+    assert_eq!((snap.base, snap.parent_ptr), (PAGE_SIZE, inter_ptr));
     assert_eq!(child.version.load(Ordering::Acquire), 2);
     let after = child.snapshot_span();
-    assert_eq!(
-        (after.base, after.parent_ptr, after.version),
-        (PAGE_SIZE, inter_ptr, 2)
-    );
+    assert_eq!((after.base, after.parent_ptr), (PAGE_SIZE, inter_ptr));
     assert_eq!(child.token_len(), PAGE_SIZE);
     assert_eq!(child.tokens_slice(), &full[PAGE_SIZE..]);
 }
@@ -10418,34 +10416,234 @@ fn concurrent_seqlock_reads_beside_splits_and_removals() {
 }
 
 #[test]
-fn prefix_lookup_after_split_and_suffix_eviction_retries_without_resurrecting() {
-    let full = make_tokens(88_000, 2);
-    let prefix = &full[..PAGE_SIZE];
-    let p1_key = page_key_of(&full, PAGE_SIZE);
-    let p2_key = page_key_of(&full[PAGE_SIZE..], PAGE_SIZE);
+fn full_hit_holds_parent_edge_through_timestamp_update() {
+    use dashmap::try_result::TryResult;
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
-    {
-        let tree = TokenTree::new();
-        let tail = make_tokens(99_000, 1);
-        let mut extended = full.clone();
-        extended.extend_from_slice(&tail);
-        tree.insert_tokens(&full, "t1");
-        tree.insert_tokens(&extended, "t1");
-        let mut diverged = prefix.to_vec();
-        diverged.extend_from_slice(&tail);
-        assert_eq!(
-            tree.match_prefix_with_counts(&diverged).matched_token_count,
-            PAGE_SIZE
-        );
-        assert_eq!(
-            tree.match_and_insert_with(&diverged, |_| None)
-                .matched_token_count,
-            PAGE_SIZE
-        );
+    for policy in [EvictionPolicy::Lru, EvictionPolicy::Lfu] {
+        for fused in [false, true] {
+            let tree = TokenTree::with_config(1, policy);
+            tree.insert_tokens(&[1, 2], "A");
+            tree.insert_tokens(&[3], "A");
+            let p1_key = page_key_of(&[1], 1);
+            let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
+
+            let matcher_done = AtomicBool::new(false);
+            let split_started = AtomicBool::new(false);
+            let split_done = AtomicBool::new(false);
+            let res = thread::scope(|scope| {
+                let a_stamp = n12
+                    .tenant_last_access_time
+                    .get_mut("A")
+                    .expect("A owns [1,2]");
+                let (tree_ref, m_done) = (&tree, &matcher_done);
+                let matcher = scope.spawn(move || {
+                    let _done = SetOnDrop(m_done);
+                    if fused {
+                        tree_ref.match_and_insert_with(&[1, 2], |_| None)
+                    } else {
+                        tree_ref.match_prefix_with_counts(&[1, 2])
+                    }
+                });
+                while !matches!(tree.root.children.try_get_mut(&p1_key), TryResult::Locked) {
+                    assert!(
+                        !matcher_done.load(Ordering::Acquire),
+                        "policy={policy:?} fused={fused}: matcher exited without holding parent edge"
+                    );
+                    thread::yield_now();
+                }
+
+                let (started_ref, done_ref) = (&split_started, &split_done);
+                let splitter = scope.spawn(move || {
+                    let _done = SetOnDrop(done_ref);
+                    started_ref.store(true, Ordering::Release);
+                    tree_ref.insert_tokens(&[1], "B");
+                });
+                while !split_started.load(Ordering::Acquire) {
+                    assert!(!split_done.load(Ordering::Acquire));
+                    thread::yield_now();
+                }
+                for _ in 0..64 {
+                    thread::yield_now();
+                }
+                assert!(
+                    !split_done.load(Ordering::Acquire),
+                    "policy={policy:?} fused={fused}: split bypassed matcher's held parent edge"
+                );
+                assert_eq!(n12.token_len(), 2);
+
+                drop(a_stamp);
+                let matched = matcher.join().unwrap();
+                splitter.join().unwrap();
+                matched
+            });
+
+            assert_eq!(res.matched_token_count, 2);
+            assert_eq!(res.tenant.as_ref(), "A");
+            tree.remove_tenant_all(&tenant("B"));
+            let nodes = path_nodes(&tree, &[1, 2]);
+            assert_eq!(nodes.len(), 2);
+            if policy == EvictionPolicy::Lfu {
+                assert_eq!(hit_counts(&nodes), vec![3, 2]);
+            } else {
+                let ts1 = *nodes[0].tenant_last_access_time.get("A").expect("A on [1]");
+                let ts2 = *nodes[1].tenant_last_access_time.get("A").expect("A on [2]");
+                let n3 = path_nodes(&tree, &[3]).remove(0);
+                let ts3 = *n3.tenant_last_access_time.get("A").expect("A on [3]");
+                assert_eq!(ts1, ts2);
+                assert!(ts1 > ts3);
+                tree.evict_tenant_by_size(1);
+                assert_eq!(tree.match_prefix_with_counts(&[3]).matched_token_count, 0);
+                assert_eq!(tree.match_prefix_with_counts(&[1]).matched_token_count, 1);
+            }
+        }
     }
 
     for fused in [false, true] {
-        let tree = Arc::new(TokenTree::new());
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+        tree.insert_tokens(&[1, 2], "A");
+        tree.insert_tokens(&[3], "A");
+        tree.insert_tokens(&[1], "B");
+        tree.remove_tenant_all(&tenant("B"));
+        tree.evict_tenant_by_size(1);
+        let res = if fused {
+            tree.match_and_insert_with(&[1, 2], |_| None)
+        } else {
+            tree.match_prefix_with_counts(&[1, 2])
+        };
+        assert_eq!(res.matched_token_count, 0);
+        assert_eq!(tree.match_prefix_with_counts(&[3]).matched_token_count, 1);
+    }
+}
+
+#[test]
+fn partial_hit_holds_leaf_guard_across_touch_and_matched_tenants() {
+    use dashmap::try_result::TryResult;
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    for fused in [false, true] {
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+        tree.insert_tokens(&[1, 2], "A");
+        let p1_key = page_key_of(&[1], 1);
+        let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
+
+        let done = AtomicBool::new(false);
+        let res = thread::scope(|scope| {
+            let evict = EvictGuard::lock(&n12);
+            let (tree_ref, done_ref) = (&tree, &done);
+            let matcher = scope.spawn(move || {
+                let _done = SetOnDrop(done_ref);
+                if fused {
+                    tree_ref.match_and_insert_with(&[1], |_| None)
+                } else {
+                    tree_ref.match_prefix_with_counts(&[1])
+                }
+            });
+            while !matches!(tree.root.children.try_get_mut(&p1_key), TryResult::Locked) {
+                assert!(
+                    !done.load(Ordering::Acquire),
+                    "fused={fused}: partial matcher bypassed EvictGuard"
+                );
+                thread::yield_now();
+            }
+            assert!(
+                !done.load(Ordering::Acquire),
+                "fused={fused}: partial matcher bypassed EvictGuard"
+            );
+            n12.tenant_last_access_time.remove("A");
+            drop(evict);
+            matcher.join().unwrap()
+        });
+        assert_eq!(res.matched_token_count, 0);
+        assert!(res.matched_tenants.is_empty());
+
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+        tree.insert_tokens(&[1, 2], "A");
+        let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
+
+        let matcher_done = AtomicBool::new(false);
+        let purger_done = AtomicBool::new(false);
+        let res = thread::scope(|scope| {
+            let last_guard = n12.last_tenant.write();
+            let (tree_ref, m_done) = (&tree, &matcher_done);
+            let matcher = scope.spawn(move || {
+                let _done = SetOnDrop(m_done);
+                if fused {
+                    tree_ref.match_and_insert_with(&[1], |_| None)
+                } else {
+                    tree_ref.match_prefix_with_counts(&[1])
+                }
+            });
+            let mut spins = 0u32;
+            while n12.leaf_state.load(Ordering::Acquire) == 0 {
+                spins += 1;
+                assert!(
+                    !matcher_done.load(Ordering::Acquire) && spins < 1_000_000,
+                    "fused={fused}: partial matcher exited or stalled without acquiring ExtendRef"
+                );
+                thread::yield_now();
+            }
+            let done_ref = &purger_done;
+            let purger = scope.spawn(move || {
+                let _done = SetOnDrop(done_ref);
+                tree_ref.remove_tenant_all(&tenant("A"));
+            });
+            while n12.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING == 0 {
+                assert!(
+                    !purger_done.load(Ordering::Acquire),
+                    "fused={fused}: purger exited without blocking on ExtendRef"
+                );
+                thread::yield_now();
+            }
+            assert!(!purger_done.load(Ordering::Acquire));
+            drop(last_guard);
+            let matched = matcher.join().unwrap();
+            purger.join().unwrap();
+            matched
+        });
+        assert_eq!(res.matched_token_count, 1);
+        assert_eq!(res.tenant.as_ref(), "A");
+        assert_eq!(res.matched_tenants, vec![tenant("A")]);
+        assert_eq!(tree.total_token_size(), 0);
+    }
+}
+
+#[test]
+fn touch_any_tenant_never_resurrects_or_backdates_timestamp() {
+    let full = make_tokens(88_000, 2);
+    let prefix = &full[..PAGE_SIZE];
+    let tail = make_tokens(99_000, 1);
+    let mut extended = full.clone();
+    extended.extend_from_slice(&tail);
+    let mut diverged = prefix.to_vec();
+    diverged.extend_from_slice(&tail);
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&full, "t1");
+    tree.insert_tokens(&extended, "t1");
+    assert_eq!(
+        tree.match_prefix_with_counts(&diverged).matched_token_count,
+        PAGE_SIZE
+    );
+    assert_eq!(
+        tree.match_and_insert_with(&diverged, |_| None)
+            .matched_token_count,
+        PAGE_SIZE
+    );
+
+    let p1_key = page_key_of(&full, PAGE_SIZE);
+    for fused in [false, true] {
+        let tree = TokenTree::new();
         let a = intern_tenant(if fused {
             "no-resurrect-fused-a"
         } else {
@@ -10460,384 +10658,42 @@ fn prefix_lookup_after_split_and_suffix_eviction_retries_without_resurrecting() 
         tree.insert_tokens(&full, b.as_ref());
         let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
         *child.last_tenant.write() = Some(TenantKey::clone(&a));
-
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_fired = Arc::clone(&fired);
-        let hook_child = Arc::clone(&child);
-        let hook_a = TenantKey::clone(&a);
-        let result = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_child.tenant_last_access_time.remove(&hook_a);
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&full, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&full)
-                }
-            },
-        );
-        assert_eq!(fired.load(Ordering::Acquire), 1);
+        child.tenant_last_access_time.remove(&a);
+        let result = if fused {
+            tree.match_and_insert_with(&full, |_| None)
+        } else {
+            tree.match_prefix_with_counts(&full)
+        };
         assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
         assert_eq!(result.tenant.as_ref(), b.as_ref());
         assert!(!child.tenant_last_access_time.contains_key(&a));
     }
 
-    for (idx, (fused, query)) in [
-        (false, prefix),
-        (false, full.as_slice()),
-        (true, prefix),
-        (true, full.as_slice()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let tree = Arc::new(TokenTree::new());
-        let a = intern_tenant(&format!("split-evict-retry-{idx}"));
-        tree.insert_tokens(&full, a.as_ref());
-        let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
-        *child.last_tenant.write() = Some(TenantKey::clone(&a));
-
-        let intermediate = Arc::new(Node::new(prefix));
-        intermediate.set_parent(&tree.root, p1_key);
-        intermediate.touch_tenant(&a, 20, false);
-
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_fired = Arc::clone(&fired);
-        let hook_tree = Arc::clone(&tree);
-        let hook_child = Arc::clone(&child);
-        let hook_inter = Arc::clone(&intermediate);
-        let hook_a = TenantKey::clone(&a);
-        let result = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_child.version.fetch_add(1, Ordering::Relaxed);
-                    fence(Ordering::Release);
-                    hook_child.base.store(PAGE_SIZE as u32, Ordering::Release);
-                    hook_child.set_parent(&hook_inter, p2_key);
-                    hook_child.version.fetch_add(1, Ordering::Release);
-                    hook_tree
-                        .root
-                        .children
-                        .insert(p1_key, Arc::clone(&hook_inter));
-                    hook_child.tenant_last_access_time.remove(&hook_a);
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(query, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(query)
-                }
-            },
-        );
-        assert_eq!(fired.load(Ordering::Acquire), 2);
-        assert_eq!(result.matched_token_count, PAGE_SIZE);
-        assert_eq!(result.tenant.as_ref(), a.as_ref());
-        assert!(child.tenant_last_access_time.is_empty());
-    }
-}
-
-#[test]
-fn partial_hit_revalidates_parent_after_sampling_tenant_and_holders() {
-    let p = make_tokens(91_000, 1);
-    let q = make_tokens(92_000, 1);
-    let r = make_tokens(93_000, 1);
-    let s = make_tokens(94_000, 1);
-    let mut pq = p.clone();
-    pq.extend_from_slice(&q);
-    let mut pr = p.clone();
-    pr.extend_from_slice(&r);
-    let mut ps = p.clone();
-    ps.extend_from_slice(&s);
-
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::new());
-        tree.insert_tokens(&pq, "a");
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let pq_hook = pq.clone();
-        let pr_hook = pr.clone();
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&pr_hook, "b");
-                    hook_tree.insert_tokens(&pq_hook, "c");
-                    hook_tree.remove_tenant_all(&tenant("a"));
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&pr, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&pr)
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 2);
-        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
-        assert_eq!(res.tenant.as_ref(), "b");
-        assert_eq!(res.matched_tenants, vec![tenant("b")]);
-    }
-
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::new());
-        tree.insert_tokens(&pq, "a");
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let pr_hook = pr.clone();
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&pr_hook, "b");
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&ps, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&ps)
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 2);
-        assert_eq!(res.matched_token_count, PAGE_SIZE);
-        assert!(res.matched_tenants.contains(&tenant("a")));
-        assert!(res.matched_tenants.contains(&tenant("b")));
-    }
-
-    let mut pqr = pq.clone();
-    pqr.extend_from_slice(&r);
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
-        tree.insert_tokens(&pqr, "a");
-        let leaf = root_child_for(&tree, &p).1;
-        let hits_before = leaf.hit_count.load(Ordering::Relaxed);
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let p_hook = p.clone();
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&p_hook, "b");
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&pq, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&pq)
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 2);
-        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
-        assert_eq!(
-            leaf.hit_count.load(Ordering::Relaxed),
-            hits_before + 1,
-            "rejected partial probe must not double-count LFU hits on split suffix"
-        );
-    }
-
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
-        tree.insert_tokens(&pqr, "a");
-        let leaf = root_child_for(&tree, &p).1;
-        let hits_before = leaf.hit_count.load(Ordering::Relaxed);
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let pq_hook = pq.clone();
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&pq_hook, "b");
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&pq, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&pq)
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 2);
-        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
-        assert_eq!(
-            leaf.hit_count.load(Ordering::Relaxed),
-            hits_before,
-            "rejected partial probe must not bump LFU hits on unmatched split suffix"
-        );
-    }
-
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
-        tree.insert_tokens(&pq, "a");
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let p_hook = p.clone();
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&p_hook, "a");
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&pq, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&pq)
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 3);
-        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
-        assert_eq!(res.tenant.as_ref(), "a");
-        assert_eq!(hit_counts(&path_nodes(&tree, &pq)), vec![3, 2]);
-    }
-}
-
-#[test]
-fn full_mru_hit_stamps_split_prefix_before_eviction() {
-    let p = make_tokens(76_000, 1);
-    let q = make_tokens(76_100, 1);
-    let r = make_tokens(76_200, 1);
-    let mut pq = p.clone();
-    pq.extend_from_slice(&q);
-
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Mru));
-        tree.insert_tokens(&pq, "a");
-        tree.insert_tokens(&r, "a");
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let p_hook = p.clone();
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&p_hook, "b");
-                    hook_tree.remove_tenant_all(&tenant("b"));
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&pq, |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&pq)
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 3);
-        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
-        tree.evict_tenant(&tenant("a"), PAGE_SIZE);
-        assert_eq!(tree.tenant_token_size(&tenant("a")), PAGE_SIZE);
-        assert_eq!(tree.match_prefix_with_counts(&p).matched_token_count, 0);
-        assert_eq!(
-            tree.match_prefix_with_counts(&r).matched_token_count,
-            PAGE_SIZE
-        );
-    }
-}
-
-#[test]
-fn full_lru_hit_stamps_split_prefix_before_eviction() {
-    for fused in [false, true] {
-        let tree = Arc::new(TokenTree::with_config(1, EvictionPolicy::Lru));
-        tree.insert_tokens(&[1, 2], "a");
-        tree.insert_tokens(&[3], "b");
-
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.insert_tokens(&[1], "c");
-                    hook_tree.remove_tenant_all(&tenant("c"));
-                }
-            },
-            || {
-                if fused {
-                    tree.match_and_insert_with(&[1, 2], |_| None)
-                } else {
-                    tree.match_prefix_with_counts(&[1, 2])
-                }
-            },
-        );
-        assert!(fired.load(Ordering::Acquire) >= 3);
-        assert_eq!(res.matched_token_count, 2);
-        assert_eq!(hit_counts(&path_nodes(&tree, &[1, 2])), vec![0, 0]);
-
-        tree.evict_tenant(&tenant("a"), 1);
-        tree.evict_tenant_by_size(1);
-        assert_eq!(
-            tree.match_prefix_with_counts(&[1]).matched_token_count,
-            1,
-            "fused={fused}: split prefix [1] must keep fresh LRU timestamp over [3]"
-        );
-        assert_eq!(
-            tree.match_prefix_with_counts(&[3]).matched_token_count,
-            0,
-            "fused={fused}: older [3] must evict before refreshed [1]"
-        );
-    }
-}
-
-#[test]
-fn stale_partial_hit_retry_preserves_replacement_lru_timestamp() {
     for clear_last_tenant in [false, true] {
-        let tree = Arc::new(TokenTree::with_config(1, EvictionPolicy::Lru));
-        tree.insert_tokens(&[1, 2], "A");
-
-        let fired = Arc::new(AtomicUsize::new(0));
-        let hook_tree = Arc::clone(&tree);
-        let hook_fired = Arc::clone(&fired);
-        let res = with_after_snapshot_hook(
-            move || {
-                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
-                    hook_tree.remove_tenant_all(&tenant("A"));
-                    hook_tree.insert_tokens(&[9], "B");
-                    hook_tree.insert_tokens(&[1; 8], "B");
-                    let key = page_key_of(&[1], 1);
-                    let node = Arc::clone(
-                        hook_tree
-                            .root
-                            .children
-                            .get(&key)
-                            .expect("replacement node")
-                            .value(),
-                    );
-                    *node.last_tenant.write() = if clear_last_tenant {
-                        None
-                    } else {
-                        Some(intern_tenant("B"))
-                    };
-                }
-            },
-            || tree.match_and_insert(&[1; 8], "B"),
+        let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+        tree.insert_tokens(&[9], "B");
+        tree.insert_tokens(&[1; 8], "B");
+        let key = page_key_of(&[1], 1);
+        let node = Arc::clone(tree.root.children.get(&key).expect("[1;8]").value());
+        let newer = *node.tenant_last_access_time.get("B").expect("B stamp");
+        *node.last_tenant.write() = if clear_last_tenant {
+            None
+        } else {
+            Some(intern_tenant("B"))
+        };
+        let picked = node.touch_any_tenant(1, false).expect("live tenant");
+        assert_eq!(picked.as_ref(), "B");
+        assert_eq!(
+            *node.tenant_last_access_time.get("B").expect("B stamp"),
+            newer,
+            "clear_last_tenant={clear_last_tenant}: older timestamp must not backdate newer stamp"
         );
-        assert!(fired.load(Ordering::Acquire) >= 2);
-        assert_eq!(res.matched_token_count, 8);
-
         tree.evict_tenant_by_size(8);
         assert_eq!(
             tree.match_prefix_with_counts(&[1; 8]).matched_token_count,
-            8,
-            "clear_last_tenant={clear_last_tenant}: retry must not backdate replacement [1; 8]"
+            8
         );
-        assert_eq!(
-            tree.match_prefix_with_counts(&[9]).matched_token_count,
-            0,
-            "clear_last_tenant={clear_last_tenant}: older [9] must evict before [1; 8]"
-        );
+        assert_eq!(tree.match_prefix_with_counts(&[9]).matched_token_count, 0);
     }
 }
 
