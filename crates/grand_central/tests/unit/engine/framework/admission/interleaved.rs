@@ -1,31 +1,30 @@
 //! A pick's move and a send's judgment against the reads and the restate that run inside them.
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
-        mpsc, Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
+        mpsc, Arc, Barrier,
     },
     thread,
     time::{Duration, Instant},
 };
 
-use smg_worker::{
-    identity::basic::Worker,
-    load::state::{one_rank_load_reqs_only, LoadSnapshot},
-    test_support::ready_worker,
-};
+use parking_lot::Mutex;
+use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::{
-    between, list, load_limit, look, on_join_runtime_state, room, worker_id, Admitted,
-    DecisionClock, DispatchCredit, Hold, Key, LoadLimitRule, Part, Role, Room, SentSettings,
-    Target, WorkerVerdict, BETWEEN, FIRST, MODEL, QUEUED,
+    at_the_rejudge, between, list, load_limit, load_panics::on_worker_load, look,
+    on_join_runtime_state, one_rank_load_reqs_only, room, worker_id, Admitted, DecisionClock,
+    DispatchCredit, Hold, Key, LoadField, LoadLimitRule, LoadSnapshot, OwnLimit, Part, Role, Room,
+    SentSettings, Target, WorkerVerdict, BETWEEN, FIRST, MODEL, QUEUED,
 };
 use crate::{
     engine::{
-        framework::admission::{at_the_in_flight_read, over_bit, Since, CROSSED},
+        framework::admission::{at_the_in_flight_read, over_bit, Since, WorkerLoad, CROSSED},
         RefusedPlaces,
     },
     stages::cost_terms::CostTerm,
@@ -46,6 +45,8 @@ thread_local! {
     /// of what a restate stated and its read of the worker's tally.
     static AT_THE_CROSSING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static AT_REFUSED_SYNC: RefCell<Option<RefusedSyncHook>> = const { RefCell::new(None) };
+    static AT_THE_STATED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_WAIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn refused_step(kind: u8, member: &Since) {
@@ -97,6 +98,51 @@ pub(crate) fn run_the_crossing_step() {
     if let Some(mut step) = AT_THE_CROSSING.with(RefCell::take) {
         step();
     }
+}
+
+pub(crate) fn run_the_stated_step() {
+    if let Some(step) = AT_THE_STATED.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+fn at_the_stated(step: impl FnOnce() + 'static) {
+    AT_THE_STATED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn run_the_wait_step(held: bool) {
+    let step = held.then(|| AT_THE_WAIT.try_with(RefCell::take).ok().flatten());
+    if let Some(step) = step.flatten() {
+        step();
+    }
+}
+
+fn at_the_second_rule(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    let mut second: Option<Box<dyn FnMut()>> = Some(Box::new(move || {
+        if let Some(step) = step.take() {
+            step();
+        }
+    }));
+    let first = move || AT_THE_CROSSING.with(|at| *at.borrow_mut() = second.take());
+    AT_THE_CROSSING.with(|at| *at.borrow_mut() = Some(Box::new(first)));
+}
+
+type Other = (bool, thread::JoinHandle<()>);
+
+/// Runs `other` on a second thread; returns once it ends or blocks on the lock.
+fn beside(other: impl FnOnce() + Send + 'static) -> Other {
+    let (said, heard) = mpsc::channel();
+    let waits = said.clone();
+    let other = thread::spawn(move || {
+        let wait = move || {
+            let _ = waits.send(true);
+        };
+        AT_THE_WAIT.with(|step| *step.borrow_mut() = Some(Box::new(wait)));
+        other();
+        let _ = said.send(false);
+    });
+    (heard.recv().expect("the other thread's word"), other)
 }
 
 pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
@@ -966,14 +1012,35 @@ fn restate_panic_in_live_load_recheck_still_syncs_refused_set() {
             panic!("simulated live-load recheck panic inside Since::restated");
         });
     });
+    let (syncs, locked_or_odd) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (seen, bad, member_hook) = (
+        Rc::clone(&syncs),
+        Rc::clone(&locked_or_odd),
+        Arc::clone(&member),
+    );
+    on_refused_sync(move |point, _| {
+        if point == RefusedSyncPoint::BeforeLock {
+            seen.set(seen.get() + 1);
+            if member_hook.load.judging.is_owned_by_current_thread()
+                || member_hook.load.restating.load(SeqCst) & 1 != 0
+            {
+                bad.set(bad.get() + 1);
+            }
+        }
+    });
     let later = start + Duration::from_secs(1);
     let idle = room.loads(&[(0, 0)], later);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         room.admitted.reported(&idle, &room.clock, later);
     }));
+    clear_refused_sync();
     assert_injected_panic(
         unwound,
         "simulated live-load recheck panic inside Since::restated",
+    );
+    assert!(
+        syncs.get() >= 1 && locked_or_odd.get() == 0,
+        "unwind bitmap sync must run after releasing judging and ending the turn"
     );
     assert_eq!(
         member.load.restating.load(SeqCst) & 1,
@@ -1789,6 +1856,86 @@ fn restate_dispatch_resize_does_not_expose_capacity_during_refused_sync() {
 }
 
 #[test]
+fn a_judgment_syncs_its_bitmaps_outside_the_members_judgment_lock() {
+    use super::{Lease, Side};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+    let queued = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(QUEUED, 1.0)], 12.0, None)
+    };
+    let room = room(vec![tokens, queued], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0)], start);
+    let (_, list_refused) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let list_refused = list_refused.expect("pool-0 list refused");
+    let refused = || list_refused.level_set(0).expect("level 0").refused_count();
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let (syncs, locked) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (seen, held) = (Rc::clone(&syncs), Rc::clone(&locked));
+    on_refused_sync(move |point, _| {
+        if point == RefusedSyncPoint::BeforeLock {
+            seen.set(seen.get() + 1);
+            if member.load.judging.is_owned_by_current_thread() {
+                held.set(held.get() + 1);
+            }
+        }
+    });
+
+    assert!(room.pick(
+        1,
+        0,
+        Part {
+            tokens: 2,
+            ..Part::default()
+        }
+    ));
+    room.send(&tally, 0, 8, start);
+    assert_eq!((refused(), syncs.get()), (1, 1), "a crossing sets the mark");
+    room.end(&tally, 0, 8, start);
+    let later = start + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, later);
+    assert_eq!((refused(), syncs.get()), (0, 2), "a restate clears it");
+    let lease = Lease {
+        issued_micros: room.clock.micros(later),
+        tokens: 10,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    let resized = Part {
+        tokens: 10,
+        ..Part::default()
+    };
+    let went = (room.ids[0], 0);
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, went, (resized, None)));
+    assert_eq!((refused(), syncs.get()), (1, 3), "a recheck sets it again");
+    clear_refused_sync();
+
+    assert_eq!(
+        locked.get(),
+        0,
+        "a bitmap sync takes its lock only once the judgment lock is released"
+    );
+}
+
+#[test]
 fn interrupted_join_preserves_forced_refused_sync_across_retry() {
     use std::sync::atomic::AtomicU8;
 
@@ -2032,5 +2179,479 @@ fn bulk_model_expiry_prunes_refused_links_in_linear_member_probes() {
     assert_eq!(
         refused_keep.level_set(0).expect("level 0").refused_count(),
         0
+    );
+}
+
+#[test]
+fn a_release_waits_for_the_pick_that_judges_its_worker_and_clears_its_mark() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let (room, _) = leaked(vec![requests, tokens]);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    assert!(room.pick(1, 0, Part::default()));
+    let waited = Rc::new(Cell::new(None));
+    let inside = Rc::clone(&waited);
+    at_the_second_rule(move || {
+        let release = move || room.admitted.unbook(Key::Seed(1), FIRST);
+        inside.set(Some(beside(release)));
+    });
+    assert!(room.pick(2, 0, Part::default()));
+    let (waits, release): Other = waited.take().expect("the pick was judged by the bound");
+    release.join().expect("the release ends");
+    assert_eq!(member.load.on.read(), (1, 0, 0));
+    assert_eq!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "one request of two, at the reopen mark of one"
+    );
+    assert!(room.load_limits.open(), "the worker has room");
+    assert!(waits, "the release waited for the pick's judgment");
+}
+
+#[test]
+fn picks_wait_for_the_release_that_judges_their_worker_and_mark_it_behind_its_clear() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    for seed in 1..=4 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let mark = over_bit(0, 0);
+    assert_ne!(member.load.over.load(SeqCst) & mark, 0, "marked at four");
+    let waited = Rc::new(Cell::new(None));
+    let inside = Rc::clone(&waited);
+    at_the_rejudge(move || {
+        let others = move || {
+            assert!(room.pick(5, 0, Part::default()) && room.pick(6, 0, Part::default()));
+            room.admitted.unbook(Key::Seed(3), FIRST);
+        };
+        inside.set(Some(beside(others)));
+    });
+    room.admitted.unbook(Key::Seed(2), FIRST);
+    let (waits, others): Other = waited.take().expect("the release judged the mark clear");
+    others.join().expect("the picks and the release end");
+    assert_eq!(member.load.on.read(), (3, 0, 0), "two, four, then three");
+    assert_ne!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "three requests of four, above the reopen mark of two"
+    );
+    assert!(waits, "the picks waited for the release's judgment");
+}
+
+#[test]
+fn a_pick_waits_for_the_restate_that_judges_its_worker_and_marks_it_behind_its_clear() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally))
+    };
+    let (room, start) = leaked(vec![requests, tokens]);
+    for seed in 1..=4 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let mark = over_bit(0, 0);
+    assert_ne!(member.load.over.load(SeqCst) & mark, 0, "marked at four");
+    look::on_the_look_step(move || room.admitted.unbook(Key::Seed(2), FIRST));
+    let waited = Rc::new(Cell::new(None));
+    let (inside, judged) = (Rc::clone(&waited), Arc::clone(&member));
+    let mut rules = 0;
+    between(move || {
+        rules += usize::from(judged.load.restating.load(SeqCst) & 1 != 0);
+        if rules == 2 {
+            let others = move || {
+                assert!(room.pick(5, 0, Part::default()) && room.pick(6, 0, Part::default()));
+                room.admitted.unbook(Key::Seed(3), FIRST);
+            };
+            inside.set(Some(beside(others)));
+            rules += 1;
+        }
+    });
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    drop(BETWEEN.with(RefCell::take));
+    let (waits, others): Other = waited.take().expect("the restate judged both rules");
+    others.join().expect("the picks and the release end");
+    assert_eq!(member.load.on.read(), (3, 0, 0), "two, four, then three");
+    assert_ne!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "three requests of four, above the reopen mark of two"
+    );
+    assert!(waits, "the pick waited for the restate's judgment");
+}
+
+fn panic_text(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string payload")
+}
+
+fn judged_on_six_threads(run: Duration) -> Option<String> {
+    const WORKERS: usize = 3;
+    const CALLERS: usize = 6;
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    let room = room(vec![rule], WORKERS);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0), (2, 0)], start), start);
+    let picks: [AtomicI64; WORKERS] = Default::default();
+    let halted = || {
+        let mut open = false;
+        for (worker, picks) in picks.iter().enumerate() {
+            let member = (room.ids[worker], 0);
+            let Some(member) = room.admitted.member_of(&room.load_limits, 0, member) else {
+                return Some(format!("worker {worker}: no load limit counts it"));
+            };
+            let (on, picks) = (member.load.on.read().0, picks.load(SeqCst));
+            let marked = member.load.over.load(SeqCst) & over_bit(0, 0) != 0;
+            open |= !marked;
+            if on != picks || marked != (on >= 2) {
+                return Some(format!("worker {worker}: {on} of two, marked {marked}"));
+            }
+        }
+        (room.load_limits.open() != open).then(|| format!("the latch, with room: {open}"))
+    };
+    let (go, halt) = (Barrier::new(CALLERS), Barrier::new(CALLERS));
+    let (over, wrong) = (AtomicBool::new(false), Mutex::new(None));
+    thread::scope(|scope| {
+        for caller in 0..CALLERS as u64 {
+            let (room, picks, halted) = (&room, &picks, &halted);
+            let (go, halt, over, wrong) = (&go, &halt, &over, &wrong);
+            scope.spawn(move || {
+                let (mut draw, mut seed) = (caller + 1, caller << 32);
+                let mut own: Option<(u64, usize)> = None;
+                loop {
+                    go.wait();
+                    if over.load(SeqCst) {
+                        break;
+                    }
+                    draw = draw.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                        if draw >> 61 == 0 {
+                            room.admitted.swept(&room.clock, start);
+                        } else if let Some((seed, worker)) = own.take() {
+                            room.admitted.unbook(Key::Seed(seed), FIRST);
+                            picks[worker].fetch_sub(1, SeqCst);
+                        } else {
+                            let worker = (draw >> 40) as usize % WORKERS;
+                            seed += 1;
+                            let _ = room.pick(seed, worker, Part::default());
+                            picks[worker].fetch_add(1, SeqCst);
+                            own = Some((seed, worker));
+                        }
+                    })) {
+                        let mut wrong = wrong.lock();
+                        wrong.get_or_insert_with(|| {
+                            format!("caller {caller} panicked: {}", panic_text(&*panic))
+                        });
+                    }
+                    if halt.wait().is_leader() {
+                        let mut wrong = wrong.lock();
+                        if wrong.is_none() {
+                            *wrong = match catch_unwind(AssertUnwindSafe(halted)) {
+                                Ok(found) => found,
+                                Err(panic) => Some(format!(
+                                    "leader panicked in halted: {}",
+                                    panic_text(&*panic)
+                                )),
+                            };
+                        }
+                        over.store(wrong.is_some() || start.elapsed() >= run, SeqCst);
+                    }
+                }
+                if let (Some((seed, worker)), true) = (own, wrong.lock().is_none()) {
+                    room.admitted.unbook(Key::Seed(seed), FIRST);
+                    picks[worker].fetch_sub(1, SeqCst);
+                }
+            });
+        }
+    });
+    wrong.into_inner().or_else(halted)
+}
+
+#[test]
+fn judgments_on_six_threads_leave_each_worker_marked_as_its_tally_says() {
+    assert_eq!(judged_on_six_threads(Duration::from_millis(500)), None);
+}
+
+#[test]
+#[ignore = "a stress run of a minute, run by name"]
+fn judgments_on_six_threads_for_a_minute_leave_each_worker_marked_as_its_tally_says() {
+    assert_eq!(judged_on_six_threads(Duration::from_secs(60)), None);
+}
+
+#[test]
+fn a_late_mark_behind_a_dip_clears_before_a_later_pick_runs() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let (room, _) = leaked(vec![requests, tokens]);
+    for seed in 1..=3 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let mark = over_bit(0, 0);
+    assert_eq!(member.load.over.load(SeqCst) & mark, 0, "three of four");
+    let waited = Rc::new(Cell::new(None));
+    let inside = Rc::clone(&waited);
+    at_the_second_rule(move || {
+        let others = move || {
+            room.admitted.unbook(Key::Seed(1), FIRST);
+            room.admitted.unbook(Key::Seed(2), FIRST);
+            assert!(room.pick(5, 0, Part::default()));
+        };
+        inside.set(Some(beside(others)));
+    });
+    assert!(room.pick(4, 0, Part::default()));
+    let (waits, others): Other = waited.take().expect("pick 4 was judged by the bound");
+    others.join().expect("the releases and pick 5 end");
+    assert_eq!(member.load.on.read(), (3, 0, 0), "four, two, then three");
+    assert_eq!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "three requests of four, behind a dip to two"
+    );
+    assert!(waits, "the first release waited for pick 4's judgment");
+}
+
+#[test]
+fn a_clear_without_a_later_crossing_keeps_the_worker_open_below_the_ceiling() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    for seed in 1..=10 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    for seed in 1..=4 {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let mark = over_bit(0, 0);
+    assert_ne!(member.load.over.load(SeqCst) & mark, 0, "marked at ten");
+    let waited = Rc::new(Cell::new(None));
+    let inside = Rc::clone(&waited);
+    at_the_rejudge(move || {
+        let others = move || {
+            room.admitted.unbook(Key::Seed(6), FIRST);
+            assert!(room.pick(11, 0, Part::default()) && room.pick(12, 0, Part::default()));
+        };
+        inside.set(Some(beside(others)));
+    });
+    room.admitted.unbook(Key::Seed(5), FIRST);
+    let (waits, others): Other = waited.take().expect("release 5 judged the mark clear");
+    others.join().expect("release 6 and the picks end");
+    assert_eq!(member.load.on.read(), (6, 0, 0), "five, four, then six");
+    assert_eq!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "six requests of ten, with no crossing behind the clear"
+    );
+    assert!(waits, "release 6 waited for release 5's judgment");
+}
+
+#[test]
+fn a_members_counters_with_their_lock_take_192_bytes() {
+    assert_eq!(size_of::<WorkerLoad>(), 192);
+}
+
+#[test]
+fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_send_and_release() {
+    struct RecoverOutsideLock {
+        room: &'static Room,
+        member: Arc<Since>,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+        unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOutsideLock {
+        fn drop(&mut self) {
+            self.unlocked
+                .store(!self.member.load.judging.is_locked(), SeqCst);
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Pick,
+        Send,
+        ReleaseFirstLoad,
+        ReleasePostClearProbe,
+    }
+
+    for case in [
+        Case::Pick,
+        Case::Send,
+        Case::ReleaseFirstLoad,
+        Case::ReleasePostClearProbe,
+    ] {
+        let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None);
+        let (room, start) = leaked(vec![rule]);
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("a load limit counts the worker");
+        assert!(room.pick(1, 0, Part::default()));
+        if matches!(case, Case::ReleasePostClearProbe) {
+            assert!(room.pick(2, 0, Part::default()));
+            assert_ne!(
+                member.load.over.load(SeqCst) & over_bit(0, 0),
+                0,
+                "marked at two"
+            );
+        }
+        let panic_on_call = match case {
+            Case::ReleasePostClearProbe => 2,
+            Case::Pick | Case::Send | Case::ReleaseFirstLoad => 1,
+        };
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let locked_at_panic = Arc::new(AtomicBool::new(false));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let (armed_cb, calls_cb, locked_cb, unlocked_cb, member_cb) = (
+            Arc::clone(&armed),
+            Arc::clone(&calls),
+            Arc::clone(&locked_at_panic),
+            Arc::clone(&unlocked),
+            Arc::clone(&member),
+        );
+        let at = start + Duration::from_secs(1);
+        let _hook = on_worker_load(move |_| {
+            if armed_cb.load(SeqCst) && calls_cb.fetch_add(1, SeqCst) + 1 == panic_on_call {
+                locked_cb.store(member_cb.load.judging.is_locked(), SeqCst);
+                panic_any(RecoverOutsideLock {
+                    room,
+                    member: Arc::clone(&member_cb),
+                    at,
+                    armed: Arc::clone(&armed_cb),
+                    unlocked: Arc::clone(&unlocked_cb),
+                });
+            }
+        });
+        match case {
+            Case::Pick => assert!(room.pick(2, 0, Part::default())),
+            Case::Send => room.admitted.sent(room.ids[0], 0, Part::default()),
+            Case::ReleaseFirstLoad | Case::ReleasePostClearProbe => {
+                room.admitted.unbook(Key::Seed(1), FIRST);
+            }
+        }
+        assert_eq!(
+            calls.load(SeqCst),
+            panic_on_call,
+            "{case:?}: armed read must fire on call {panic_on_call}"
+        );
+        assert!(
+            locked_at_panic.load(SeqCst),
+            "{case:?}: armed worker.load() must run while judging is held"
+        );
+        assert!(
+            unlocked.load(SeqCst),
+            "{case:?}: panic payload must drop after judging unlocks"
+        );
+        assert!(
+            !member.load.load_panicked.load(SeqCst),
+            "{case:?}: swept in payload drop recovered the worker"
+        );
+        match case {
+            Case::Pick => {
+                room.admitted.unbook(Key::Seed(1), FIRST);
+                room.admitted.unbook(Key::Seed(2), FIRST);
+            }
+            Case::Send => room.admitted.unbook(Key::Seed(1), FIRST),
+            Case::ReleaseFirstLoad => {}
+            Case::ReleasePostClearProbe => room.admitted.unbook(Key::Seed(2), FIRST),
+        }
+    }
+}
+
+#[test]
+fn a_pick_waits_while_a_restate_publishes_stated_load_and_ceiling() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let running = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(
+            &[
+                (CostTerm::Load(LoadField::Running), 1.0),
+                (CostTerm::SentRequests, 1.0),
+            ],
+            0.0,
+            Some(&tally),
+        )
+    };
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let (room, start) = leaked(vec![running, tokens]);
+    let report = |running, window, at| {
+        let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+        load.sampled_at = Some(at);
+        load.loads[0].num_running_reqs = running;
+        load.loads[0].max_running_requests = window;
+        LoadSnapshot::from_loads_for_test([(room.workers[0].url().to_owned(), load)].into())
+    };
+    room.admitted
+        .reported(&report(4, 10, start), &room.clock, start);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let mark = over_bit(0, 0);
+    assert_eq!(member.load.over.load(SeqCst) & mark, 0, "four of ten");
+    let waited = Rc::new(Cell::new(None));
+    let inside = Rc::clone(&waited);
+    at_the_stated(move || {
+        let pick = move || {
+            let part = Part {
+                tokens: 100,
+                uncached: 0,
+                output: 0,
+            };
+            assert!(room.pick(1, 0, part));
+        };
+        inside.set(Some(beside(pick)));
+    });
+    let at = start + Duration::from_secs(1);
+    room.admitted.reported(&report(12, 20, at), &room.clock, at);
+    let (waits, pick): Other = waited
+        .take()
+        .expect("the restate published the new stated load");
+    pick.join().expect("the pick ends");
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "twelve requests of twenty, never crossing ten"
+    );
+    assert!(room.load_limits.open(), "the worker stays open at 12 of 20");
+    assert!(
+        waits,
+        "the pick waited for the restate to publish load and ceiling"
     );
 }

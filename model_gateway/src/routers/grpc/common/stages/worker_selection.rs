@@ -7580,7 +7580,11 @@ mod tests {
         drop((stream, guards));
         assert_eq!(
             said()[3..],
-            ["issued", "dispatched Single", "completed ServerError 500"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 500 in 0 out 1"
+            ]
         );
 
         let selection = placed();
@@ -7591,7 +7595,11 @@ mod tests {
         drop((stream, guards));
         assert_eq!(
             said()[6..],
-            ["issued", "dispatched Single", "completed Cancelled"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed Cancelled in 0 out 1"
+            ]
         );
 
         let selection = placed();

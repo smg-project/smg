@@ -108,26 +108,33 @@ fn a_charge_stands_under_its_requests_key_until_its_end_takes_it() {
 }
 
 #[test]
-fn a_failed_end_and_a_release_take_the_word_untrued() {
+fn an_uncounted_failed_end_and_a_release_take_the_word_untrued() {
     let admitted = limited(1_000);
     let single = leased(Side::Single, 1);
     admitted.charged(Key::Seed(7), charged(&admitted, 100));
-    let failed = Outcome {
-        tokens_in: 120,
-        tokens_out: 30,
-        ..Outcome::reported(500, TransportClass::ServerError)
-    };
+    let failed = Outcome::reported(500, TransportClass::ServerError);
     lent(7, &single, |held| {
         admitted.settled(held, &failed, || MINUTE);
     });
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(100.0), 0));
 
+    admitted.charged(Key::Seed(9), charged(&admitted, 100));
+    let failed_counted = Outcome {
+        tokens_in: 120,
+        tokens_out: 30,
+        ..Outcome::reported(500, TransportClass::ServerError)
+    };
+    lent(9, &single, |held| {
+        admitted.settled(held, &failed_counted, || MINUTE);
+    });
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(250.0), 0));
+
     admitted.charged(Key::Seed(8), charged(&admitted, 100));
     lent(8, &single, |held| admitted.given_up(held, || MINUTE));
-    assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
     let late = good(Side::Single, 120, 30);
     lent(8, &single, |held| admitted.settled(held, &late, || MINUTE));
-    assert_eq!(spent(&admitted), Some(200.0), "the release took the word");
+    assert_eq!(spent(&admitted), Some(350.0), "the release took the word");
 }
 
 #[test]
@@ -281,26 +288,31 @@ fn a_word_ends_untrued_under_the_key_it_stands_under() {
     assert_eq!(spent(&admitted), Some(100.0), "the release took the word");
 
     admitted.charged(Key::Lease(43), charged(&admitted, 100));
-    let failed = Outcome {
+    let failed = Outcome::reported(500, TransportClass::ServerError);
+    admitted.settled_under(Key::Lease(43), &failed, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
+
+    admitted.charged(Key::Lease(46), charged(&admitted, 100));
+    let failed_counted = Outcome {
         tokens_in: 120,
         tokens_out: 30,
         ..Outcome::reported(500, TransportClass::ServerError)
     };
-    admitted.settled_under(Key::Lease(43), &failed, || MINUTE);
-    assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
+    admitted.settled_under(Key::Lease(46), &failed_counted, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
 
     admitted.charged(Key::Seed(10), charged(&admitted, 50));
     admitted.rekey(10, 44);
     admitted.settled_under(Key::Lease(44), &late, || MINUTE);
-    assert_eq!((spent(&admitted), kept(&admitted)), (Some(250.0), 1));
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(400.0), 1));
     admitted.given_up_under(Key::Seed(10));
     assert_eq!(kept(&admitted), 0);
 
     admitted.charged(Key::Lease(45), charged(&admitted, 100));
     admitted.charged(Key::Lease(45), charged(&admitted, 50));
-    assert_eq!((spent(&admitted), kept(&admitted)), (Some(400.0), 1));
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(550.0), 1));
     admitted.settled_under(Key::Lease(45), &late, || MINUTE);
-    assert_eq!((spent(&admitted), kept(&admitted)), (Some(450.0), 0));
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(600.0), 0));
 }
 
 #[test]
