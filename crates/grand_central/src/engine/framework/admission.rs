@@ -2541,6 +2541,7 @@ impl Held {
                 || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
+                load_limits.owe();
                 reopened_for_waiters = true;
             }
             if to_warn != 0 {

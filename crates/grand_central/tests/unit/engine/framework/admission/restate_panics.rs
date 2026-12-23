@@ -4,7 +4,7 @@
 use std::{
     cell::RefCell,
     io,
-    panic::{catch_unwind, panic_any, AssertUnwindSafe},
+    panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             AtomicBool, AtomicU8, AtomicUsize,
@@ -6487,11 +6487,13 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
     assert_eq!(uses, [(7.0, 2)]);
 }
 
-fn with_panic_on_no_window(f: impl FnOnce()) -> bool {
+fn with_no_window_panic_hook(f: impl FnOnce()) -> (bool, bool) {
     use tracing::{
         subscriber::{self, NoSubscriber},
         Dispatch,
     };
+
+    struct NoWindowPanic;
 
     struct PanicOnNoWindow {
         armed: Arc<AtomicBool>,
@@ -6504,7 +6506,7 @@ fn with_panic_on_no_window(f: impl FnOnce()) -> bool {
                 self.buf.push_str(&String::from_utf8_lossy(bytes));
                 if self.buf.contains("states no running window") {
                     self.armed.store(false, SeqCst);
-                    panic_any("tracing subscriber unwind on warn_of_no_window");
+                    panic_any(NoWindowPanic);
                 }
             }
             Ok(bytes.len())
@@ -6525,7 +6527,16 @@ fn with_panic_on_no_window(f: impl FnOnce()) -> bool {
         })
         .finish();
     let _beside = Dispatch::new(NoSubscriber::default());
-    catch_unwind(AssertUnwindSafe(|| subscriber::with_default(subscriber, f))).is_err()
+    let unwound = match catch_unwind(AssertUnwindSafe(|| subscriber::with_default(subscriber, f))) {
+        Ok(()) => false,
+        Err(err) if err.is::<NoWindowPanic>() && !armed.load(SeqCst) => true,
+        Err(err) => resume_unwind(err),
+    };
+    (unwound, !armed.load(SeqCst))
+}
+
+fn with_panic_on_no_window(f: impl FnOnce()) -> bool {
+    with_no_window_panic_hook(f).0
 }
 
 struct WindowSignalSample {
@@ -7027,4 +7038,150 @@ async fn twin_unwind_paths_preserve_newly_armed_expiry_and_sync_expiries() {
         assert!(!limits_slow.book(Part::default(), FIRST));
         assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
     }
+}
+
+#[test]
+fn with_panic_on_no_window_resumes_unexpected_panic() {
+    let err = catch_unwind(|| {
+        let _ = with_panic_on_no_window(|| panic!("unrelated panic"));
+    })
+    .expect_err("unrelated panic must propagate instead of looking like warn_of_no_window");
+    assert_eq!(
+        err.downcast_ref::<&'static str>().copied(),
+        Some("unrelated panic")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn join_deferred_warn_unwind_still_wakes_sibling_admission_fifo_ticket() {
+    use std::{
+        future::Future,
+        pin::{pin, Pin},
+        task::{Context, Poll, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::{
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            DecisionRefused, PlaceRequest, Ticket, Turn, Unplaced,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    let poll_once = |fut: Pin<&mut dyn Future<Output = Turn>>| {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.poll(&mut cx)
+    };
+    let mut document = PolicySpec::preset("round_robin").expect("preset");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{
+                "limit": "load.max_running",
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("adm_a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 2,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 500 }],
+        },
+    }))
+    .expect("adm_b");
+    document.generation = 1;
+    document.admissions.insert("adm_a".to_owned(), adm_a);
+    document.admissions.insert("adm_b".to_owned(), adm_b);
+    let mut binding_a = document.bindings[0].clone();
+    "model-a".clone_into(&mut binding_a.matcher.model);
+    binding_a.admission = Some("adm_a".to_owned());
+    let mut binding_b = document.bindings[0].clone();
+    "model-b".clone_into(&mut binding_b.matcher.model);
+    binding_b.admission = Some("adm_b".to_owned());
+    document.bindings = vec![binding_a, binding_b];
+
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let worker = <BasicWorkerBuilder>::new(url_of(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::NotReady);
+    let worker: Arc<dyn Worker> = Arc::new(worker);
+
+    let list_a1 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    let list_b1 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    fn req_of<'a>(
+        model: &'static str,
+        list: &'a PublishedList,
+        ticket: Option<Ticket>,
+    ) -> PlaceRequest<'a> {
+        PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of(model, WorkerLists::Single(list.lent()))
+        }
+    }
+
+    assert!(
+        engine.place(&req_of("model-a", &list_a1, None)).is_err(),
+        "NotReady worker in A must not place"
+    );
+    let Err(Unplaced::Held(ticket_b)) =
+        engine.place(&req_of("model-b", &list_b1, None)).map(|_| ())
+    else {
+        panic!("NotReady worker in B must hold FIFO ticket after staffing");
+    };
+    let mut staffed = Vec::new();
+    engine.admission_load_limits(|u| staffed.push((u.admission.to_owned(), u.workers)));
+    assert_eq!(
+        staffed,
+        vec![("adm_a".to_owned(), 0), ("adm_b".to_owned(), 0)]
+    );
+    let mut wait_b = pin!(engine.turn(ticket_b));
+    assert_eq!(poll_once(wait_b.as_mut()), Poll::Pending);
+
+    worker.set_status(WorkerStatus::Ready);
+    let list_a2 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    let mut join_result = None;
+    let (unwound, fired) = with_no_window_panic_hook(|| {
+        join_result = Some(engine.place(&req_of("model-a", &list_a2, None)).map(|_| ()));
+    });
+    assert!(
+        !unwound && fired,
+        "warn_of_no_window must fire inside InProcess::place and be caught as an engine fault"
+    );
+    assert_eq!(
+        join_result,
+        Some(Err(Unplaced::Refused(DecisionRefused::Faulted))),
+        "fresh list join must unwind through StaffWake into InProcess::caught"
+    );
+    assert_eq!(
+        poll_once(wait_b.as_mut()),
+        Poll::Ready(Turn::Now),
+        "B's queued FIFO ticket must wake immediately via StaffWake even when A's deferred warning unwinds"
+    );
+    drop(
+        engine
+            .place(&req_of("model-b", &list_b1, Some(ticket_b)))
+            .expect("woken FIFO ticket in B must place immediately"),
+    );
 }
