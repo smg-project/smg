@@ -597,7 +597,7 @@ fn step_as<'m>(
         return passed(load_limits, facts, true, booked, None);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
-        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
+        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts, late);
         if fits {
             let booked = booked.then_some((part, booked_on));
             return passed(load_limits, facts, true, booked, None);
@@ -630,10 +630,11 @@ fn by_band(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> (bool, bool) {
     let entries = &load_limits.hold().entries;
     if entries.puts_out() {
-        return under_right(load_limits, part, pools, keeps, facts);
+        return under_right(load_limits, part, pools, keeps, facts, late);
     }
     let level = entries.lowered_level(facts.priority);
     by_level(load_limits, keeps, level)
@@ -653,22 +654,26 @@ fn under_right(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, unheld(facts));
+        put_out::offer(load_limits, part, pools, band, unheld(facts, late));
     }
     judged
 }
 
-const fn unheld(facts: &RequestFacts<'_>) -> Carried {
+fn unheld(facts: &RequestFacts<'_>, late: Option<&Made<'_, '_>>) -> Carried {
+    let under = late
+        .is_some_and(Made::is_uncharged)
+        .then_some(tickets::UNCHARGED);
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
         held_tokens: facts.held_tokens,
-        under: None,
+        under,
     }
 }
 
@@ -751,6 +756,7 @@ fn filed<'m>(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Step<'m> {
+    let remote = asker.is_some();
     // A host's own word of the step, where no controller states one.
     let asker = asker
         .copied()
@@ -792,7 +798,10 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, extra) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let uncharged = late.is_some_and(Made::is_uncharged);
+    let (admitted, extra) = own
+        .tickets
+        .admit_with_aged(&asked, room, own.document, now, uncharged);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -824,7 +833,7 @@ fn filed<'m>(
             if booked.is_some() && room.hold().entries.puts_out() {
                 let carried = taken_paid
                     .as_ref()
-                    .map_or_else(|| unheld(facts), |(_, p)| p.carried(facts.seed, now));
+                    .map_or_else(|| unheld(facts, late), |(_, p)| p.carried(facts.seed, now));
                 offered(room, listable, (part, booked_on), facts.priority, carried);
             }
             let step = passed(
@@ -867,6 +876,8 @@ fn filed<'m>(
             }
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if remote {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             Step::Answer(Decision::Queue(Queue {
                 ticket: id,
@@ -887,6 +898,8 @@ fn filed<'m>(
             };
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if remote {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             refused(judged, reason, ADMISSION, retry_after_secs, returned)
         }
@@ -1346,7 +1359,7 @@ pub(super) fn single_estimated<'a>(
     now: Instant,
     said: &mut Option<Beside>,
 ) -> Decision {
-    let load_limits = own.holding_limits(&request.facts, &[members], loads, now);
+    let load_limits = own.holding_limits(&request.facts, (&[members], None), loads, now);
     let owing = Owing {
         owed,
         word: Cell::new(Charged::NONE),
@@ -1376,7 +1389,7 @@ pub(super) fn pair<'m>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Step<'m> {
-    match own.holding_limits(facts, &sides, loads, now) {
+    match own.holding_limits(facts, (&sides, None), loads, now) {
         Some(load_limits) if load_limits.hold().keeps() => step(
             own,
             load_limits,
@@ -1392,10 +1405,10 @@ pub(super) fn pair<'m>(
 }
 
 #[inline]
-pub(super) fn pair_inside<'m, const N: usize>(
+pub(super) fn pair_inside<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: admitted::Pools<'m, '_>,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1408,10 +1421,10 @@ pub(super) fn pair_inside<'m, const N: usize>(
 
 #[cold]
 #[inline(never)]
-fn pair_reads_holders<'m, const N: usize>(
+fn pair_reads_holders<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: admitted::Pools<'m, '_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -1421,7 +1434,7 @@ fn pair_reads_holders<'m, const N: usize>(
     if !reads {
         return None;
     }
-    own.holding_limits(facts, &sides, loads, now)
+    own.holding_limits(facts, sides, loads, now)
         .filter(|load_limits| load_limits.sized())
 }
 
@@ -1481,6 +1494,8 @@ pub(super) fn prepare_ticket<'e, 'd>(
         tickets::TicketState::Held(ticket, max_wait_micros) => {
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if asker.is_some() {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             let trace = Trace {
                 seed: facts.seed,
@@ -1535,7 +1550,7 @@ pub(super) fn sized_step<'m>(
 pub(super) fn sized_unleased(
     (mut own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
     request: &mut Request<'_>,
-    (holds, asker): (bool, Option<&Asker>),
+    (holds, asker, word): (bool, Option<&Asker>, Option<Charged>),
     run: impl FnOnce(
         Loaded<'_, '_>,
         &mut Request<'_>,
@@ -1543,16 +1558,6 @@ pub(super) fn sized_unleased(
     ) -> Decision,
 ) -> Decision {
     let f = &request.facts;
-    let word = if let Some(a) = asker.filter(|_| holds && own.document.settles) {
-        match admitted::charge_keeping(own, f, a.body_tokens, PAIR, None, Some(a), now) {
-            Ok(w) => Some(w),
-            Err(r) => return r,
-        }
-    } else if let Some(r) = admitted::charged_first(own, f, None, asker, now) {
-        return r;
-    } else {
-        None
-    };
     let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
     if enforces && holds {
         match prepare_ticket(own, limits, f, road, None, asker, now) {

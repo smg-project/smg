@@ -36,6 +36,7 @@ pub(super) struct WorkerStreamState {
     pub(super) rank: Option<i32>,
     pub(super) saw_unranked: bool,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
+    pub(super) resync_applied: u64,
     /// Same lifetime guard as `RankTarget::worker` for standalone rows.
     pub(super) worker: Option<Arc<dyn Worker>>,
     pub(super) removed: bool,
@@ -112,7 +113,7 @@ impl WorkerStreamState {
 
     pub(super) fn abandon_snapshot(&mut self) -> bool {
         for cursor in self.ranks.values_mut() {
-            cursor.reset();
+            cursor.reset_sequence();
         }
         let progress = self.snapshot.take();
         if let Some(progress) = progress {
@@ -187,7 +188,7 @@ impl KvEventMonitor {
         // Read before `admit` can drop a pending replay: a restart noticed here loses the
         // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
-        let admission = cursor.admit(seq, clears);
+        let admission = cursor.admit(seq, clears, facts.publisher_incarnation);
         match admission {
             Admission::Apply => {}
             Admission::Stale => {
@@ -224,7 +225,7 @@ impl KvEventMonitor {
                 *degraded_changed = true;
             }
             Admission::Replay { .. } if shared_unattached => {
-                cursor.resync_to(seq);
+                cursor.resync_to(seq, facts.publisher_incarnation);
             }
             Admission::Replay { expected } => {
                 // A sighting, not a loss: the replay may bring every batch of the gap, so nothing
@@ -345,7 +346,7 @@ impl KvEventMonitor {
             });
         }
         let cursor = state.ranks.entry(rank).or_default();
-        cursor.resync_to(facts.sequence);
+        cursor.resync_to(facts.sequence, facts.publisher_incarnation);
         if unknown_before {
             cursor.mark_degraded();
         }
@@ -436,6 +437,25 @@ impl KvEventMonitor {
         worker_url: &str,
         reason: ResyncReason,
     ) {
+        Self::reset_worker_inner(indexer, worker_id, state, worker_url, reason.as_str());
+    }
+
+    pub(super) fn reset_worker_in_place(
+        indexer: &KvIndex,
+        worker_id: u32,
+        state: &mut WorkerStreamState,
+        worker_url: &str,
+    ) {
+        Self::reset_worker_inner(indexer, worker_id, state, worker_url, "member_joined");
+    }
+
+    fn reset_worker_inner(
+        indexer: &KvIndex,
+        worker_id: u32,
+        state: &mut WorkerStreamState,
+        worker_url: &str,
+        reason: &'static str,
+    ) {
         if let Some(targets) = &mut state.targets {
             for (&r, cursor) in &mut state.ranks {
                 let pending = cursor.pending_gap();
@@ -447,7 +467,7 @@ impl KvEventMonitor {
             state.snapshot = None;
             for t in targets.values_mut() {
                 apply_cleared(t.worker_id, indexer, &mut t.index);
-                Metrics::record_kv_event_resync(&t.worker_url, reason.as_str());
+                Metrics::record_kv_event_resync(&t.worker_url, reason);
                 Metrics::set_kv_event_degraded_ranks(&t.worker_url, 0);
                 Metrics::set_kv_index_blocks(&t.worker_url, 0);
             }
@@ -460,7 +480,7 @@ impl KvEventMonitor {
         }
         state.snapshot = None;
         Metrics::record_kv_event_missed_batches(worker_url, pending);
-        Metrics::record_kv_event_resync(worker_url, reason.as_str());
+        Metrics::record_kv_event_resync(worker_url, reason);
         Metrics::set_kv_event_degraded_ranks(worker_url, 0);
         Metrics::set_kv_index_blocks(worker_url, indexer.worker_block_count(worker_id));
     }

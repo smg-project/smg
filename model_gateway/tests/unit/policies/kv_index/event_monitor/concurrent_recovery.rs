@@ -24,7 +24,7 @@ use smg_worker::{
     kv_events::{
         batch_facts, batch_rank,
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
-        KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+        KvEventCollector, KvEventFeed, KvEventHost, MemberEnroll, SubscriptionKind,
     },
     test_support::{Script, ScriptedEngine},
 };
@@ -605,6 +605,7 @@ fn clean_cursor(applied: u64, replay_pending: bool) -> KvCursor {
         applied,
         replay_pending,
         degraded: false,
+        publisher_incarnation: 0,
     }
 }
 
@@ -1338,7 +1339,10 @@ fn concurrent_readers_during_single_dp_rank_restart_keep_sibling_rank_intact() {
         )
         .expect("intern rank 0")
         .into_feed();
-    assert!(!sink.enroll_member(engine, worker_r1.url(), Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, worker_r1.url(), Some(1)),
+        MemberEnroll::Attached
+    );
 
     run_dp_rank_restart_case(
         index,
