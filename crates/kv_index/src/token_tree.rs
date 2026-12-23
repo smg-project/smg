@@ -12,7 +12,7 @@ use std::{
 };
 
 use dashmap::{mapref::entry::Entry, DashMap};
-use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
+use parking_lot::RwLock as ParkingLotRwLock;
 use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
@@ -808,8 +808,8 @@ struct Node {
     buf: Arc<[TokenId]>,
     base: AtomicU32,
     end: u32,
-    /// Serializes `split_child` against removals, `walk_edges`, and serialized replay.
-    write_lock: ParkingLotMutex<()>,
+    /// Excludes `split_child` (write) from removals, `walk_edges`, and serialized replay (read).
+    write_lock: ParkingLotRwLock<()>,
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
     tenant_last_access_time: TenantMap<u64>,
     last_tenant: ParkingLotRwLock<Option<TenantKey>>,
@@ -860,7 +860,7 @@ impl Node {
             buf: span.buf,
             base: AtomicU32::new(0),
             end: span.len,
-            write_lock: ParkingLotMutex::new(()),
+            write_lock: ParkingLotRwLock::new(()),
             children: new_children_map(),
             tenant_last_access_time: new_tenant_map(),
             last_tenant: ParkingLotRwLock::new(None),
@@ -880,7 +880,7 @@ impl Node {
             buf: TokenSpan::empty().buf,
             base: AtomicU32::new(0),
             end: 0,
-            write_lock: ParkingLotMutex::new(()),
+            write_lock: ParkingLotRwLock::new(()),
             children: DashMap::with_hasher_and_shard_amount(
                 TokenPageHasherBuilder::default(),
                 ROOT_SHARD_COUNT,
@@ -955,6 +955,8 @@ impl Node {
     }
 
     fn matched_tenants(&self) -> Vec<TenantId> {
+        #[cfg(test)]
+        tests::on_matched_tenants_hook();
         self.tenant_last_access_time
             .iter()
             .take(MATCHED_TENANTS_CAP)
@@ -1092,9 +1094,9 @@ fn replay_serialized_owned_step(
     ts: u64,
     track_lfu: bool,
 ) -> ReplayOwned {
-    // Hold `write_lock` across parent validation and update so a concurrent
+    // Hold `write_lock` read guard across parent validation and update so a concurrent
     // `split_child` either reparents first (triggering retry) or copies the updated state.
-    let _write_guard = node.write_lock.lock();
+    let _guard = node.write_lock.read();
     if !node_parent_is(node, expected_parent) {
         return ReplayOwned::LostEdge;
     }
@@ -1634,7 +1636,7 @@ impl TokenTree {
         common_len: usize,
         page_size: usize,
     ) -> ExtendGuard {
-        let _write_guard = child.write_lock.lock();
+        let _write_guard = child.write_lock.write();
         let old_base = child.base.load(Ordering::Relaxed);
         let suffix_base = old_base + common_len as u32;
         let child_tokens = &child.buf[old_base as usize..child.end as usize];
@@ -1656,7 +1658,7 @@ impl TokenTree {
             buf,
             base: AtomicU32::new(base),
             end,
-            write_lock: ParkingLotMutex::new(()),
+            write_lock: ParkingLotRwLock::new(()),
             children: new_children_map(),
             tenant_last_access_time: tenant_map,
             last_tenant: ParkingLotRwLock::new(last_tenant),
@@ -2783,9 +2785,9 @@ impl TokenTree {
         SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
-        // Ownership removal and length read share `write_lock`, so a concurrent split cannot leave
-        // the tenant's prefix counted with no node behind it.
-        let _write_guard = node.write_lock.lock();
+        // Ownership removal and length read share one `write_lock` read guard, so a concurrent
+        // split cannot leave the tenant's prefix counted with no node behind it.
+        let _guard = node.write_lock.read();
         let parent_snapshot = self.parent_lookup(node);
         if !node.tenant_last_access_time.contains_key(tenant_id) {
             return Some((0, parent_snapshot));
@@ -2809,7 +2811,7 @@ impl TokenTree {
             node.tenant_last_access_time.remove(tenant_id).is_some()
         };
         let len = if removed { node.token_len() } else { 0 };
-        drop(_write_guard);
+        drop(_guard);
         if len > 0 {
             if let Some(count) = count.as_deref_mut() {
                 let dec = len.min(*count);
@@ -3621,7 +3623,7 @@ fn walk_edges(root: &NodeRef, at: &NodeRef, once: bool, mut f: impl FnMut(&NodeR
     let mut current = Arc::clone(at);
     while !Arc::ptr_eq(&current, root) {
         let (page_key, parent) = {
-            let _write_guard = current.write_lock.lock();
+            let _guard = current.write_lock.read();
             let parent = current.parent.read().upgrade()?;
             let page_key = (*current.page_key.read())?;
             (page_key, parent)
@@ -3633,7 +3635,7 @@ fn walk_edges(root: &NodeRef, at: &NodeRef, once: bool, mut f: impl FnMut(&NodeR
             .map(|_| f(&current));
         let Some(()) = edge else {
             let same_link = {
-                let _write_guard = current.write_lock.lock();
+                let _guard = current.write_lock.read();
                 current
                     .parent
                     .read()

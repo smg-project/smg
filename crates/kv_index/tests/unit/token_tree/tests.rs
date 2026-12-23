@@ -15,6 +15,7 @@ type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
 thread_local! {
     static ON_TOUCH_ANY_TENANT_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     static ON_TOUCH_PARTIAL_HIT_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    static ON_MATCHED_TENANTS_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }
 
 impl Node {
@@ -61,6 +62,14 @@ pub(super) fn on_touch_partial_hit_hook() {
 
 fn with_on_touch_partial_hit_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
     with_hook(&ON_TOUCH_PARTIAL_HIT_HOOK, hook, f)
+}
+
+pub(super) fn on_matched_tenants_hook() {
+    run_hook(&ON_MATCHED_TENANTS_HOOK);
+}
+
+fn with_on_matched_tenants_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    with_hook(&ON_MATCHED_TENANTS_HOOK, hook, f)
 }
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
@@ -2962,14 +2971,10 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
     let entered = AtomicBool::new(false);
     let until = Instant::now() + Duration::from_secs(5);
 
-    let key = page_key_of(&prompt, PAGE_SIZE);
     thread::scope(|scope| {
-        let held = node.write_lock.lock();
+        let held = node.write_lock.read();
         scope.spawn(|| tree.insert_tokens(&prompt[..PAGE_SIZE], "tenant2"));
-        while !matches!(
-            tree.root.children.try_get(&key),
-            dashmap::try_result::TryResult::Locked
-        ) {
+        while node.write_lock.try_read().is_some() {
             assert!(Instant::now() < until, "the split never asked to write");
             thread::yield_now();
         }
@@ -3290,7 +3295,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
             let Entry::Occupied(mut root_entry) = tree.root.children.entry(p1_key) else {
                 panic!("root must hold child");
             };
-            let _write_guard = child.write_lock.lock();
+            let _write_guard = child.write_lock.write();
             let (tree_ref, full_ref, started_ref, finished_ref) =
                 (&tree, &full, &started, &finished);
             let reader = scope.spawn(move || {
@@ -3370,7 +3375,7 @@ fn evict_by_size_converges_after_concurrent_cold_inserts_mid_pass() {
         .collect();
 
     thread::scope(|scope| {
-        let guard = second_node.write_lock.lock();
+        let guard = second_node.write_lock.write();
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(max_size);
             done.store(true, Ordering::Release);
@@ -3418,7 +3423,7 @@ fn evict_by_size_converges_after_concurrent_leaf_extensions_mid_pass() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let guard = second_node.write_lock.lock();
+        let guard = second_node.write_lock.write();
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(max_size);
             done.store(true, Ordering::Release);
@@ -3498,7 +3503,7 @@ fn evict_by_size_converges_across_multiple_concurrent_insert_waves() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let w0_guard = w0_second_node.write_lock.lock();
+        let w0_guard = w0_second_node.write_lock.write();
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(max_size);
             done.store(true, Ordering::Release);
@@ -3509,7 +3514,7 @@ fn evict_by_size_converges_across_multiple_concurrent_insert_waves() {
         }
         let (w1_first_key, _) = root_child_for(&tree, &wave1[0]);
         let (_, w1_second_node) = root_child_for(&tree, &wave1[1]);
-        let w1_guard = w1_second_node.write_lock.lock();
+        let w1_guard = w1_second_node.write_lock.write();
         drop(w0_guard);
 
         let reached_wave1 = wait_until_detached(&tree, w1_first_key, &done);
@@ -3669,7 +3674,7 @@ fn evict_by_size_overlapping_removal_promotes_lru_parent_over_newer_leaf() {
         let done = AtomicBool::new(false);
 
         thread::scope(|scope| {
-            let guard = y_node.write_lock.lock();
+            let guard = y_node.write_lock.write();
             let evictor = scope.spawn(|| {
                 tree.evict_tenant_by_size(budget);
                 done.store(true, Ordering::Release);
@@ -3796,7 +3801,7 @@ fn remove_tenant_all_clears_root_row_restored_by_delayed_credit() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let guard = leaf2_node.write_lock.lock();
+        let guard = leaf2_node.write_lock.write();
         let purger = scope.spawn(|| {
             tree.remove_tenant_all(&tenant("t0"));
             done.store(true, Ordering::Release);
@@ -4001,7 +4006,7 @@ fn match_and_evict_do_not_resurrect_or_promote_detached_ancestor() {
 
     thread::scope(|scope| {
         let p_hold = Arc::clone(&p_node);
-        let x_guard = x_node.write_lock.lock();
+        let x_guard = x_node.write_lock.write();
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(PAGE_SIZE);
             done.store(true, Ordering::Release);
@@ -4075,7 +4080,7 @@ fn evict_by_size_drains_remaining_candidates_when_detached_hits_pass_cap() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let mut guard = Some(children[0].write_lock.lock());
+        let mut guard = Some(children[0].write_lock.write());
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(0);
             done.store(true, Ordering::Release);
@@ -4085,7 +4090,7 @@ fn evict_by_size_drains_remaining_candidates_when_detached_hits_pass_cap() {
                 wait_until_detached(&tree, sentinels[i], &done),
                 "evictor did not reach pass {i}"
             );
-            let next_guard = (i + 1 < count).then(|| children[i + 1].write_lock.lock());
+            let next_guard = (i + 1 < count).then(|| children[i + 1].write_lock.write());
             let p_node = parents[i].take().expect("parent node");
             let x_node = &children[i];
             x_node.tenant_last_access_time.remove("t1");
@@ -4137,7 +4142,7 @@ fn evict_by_size_rescans_on_detached_when_pass_shrank_after_non_shrinking_streak
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let a1_guard = a1_node.write_lock.lock();
+        let a1_guard = a1_node.write_lock.write();
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(PAGE_SIZE);
             done.store(true, Ordering::Release);
@@ -4151,7 +4156,7 @@ fn evict_by_size_rescans_on_detached_when_pass_shrank_after_non_shrinking_streak
         tree.insert_tokens(&b2, "t0");
         let (s2_key, _) = root_child_for(&tree, &s2);
         let (_, a2_node) = root_child_for(&tree, &a2);
-        let a2_guard = a2_node.write_lock.lock();
+        let a2_guard = a2_node.write_lock.write();
         drop(a1_guard);
 
         assert!(
@@ -4169,7 +4174,7 @@ fn evict_by_size_rescans_on_detached_when_pass_shrank_after_non_shrinking_streak
         let p_node = Arc::clone(g_node.children.get(&p_key).expect("child P").value());
         let x_key = page_key_of(&gpx[2 * PAGE_SIZE..], PAGE_SIZE);
         let x_node = Arc::clone(p_node.children.get(&x_key).expect("child X").value());
-        let x_guard = x_node.write_lock.lock();
+        let x_guard = x_node.write_lock.write();
         drop(a2_guard);
 
         assert!(
@@ -4229,7 +4234,7 @@ fn evict_by_size_detached_rescan_keeps_retry_across_post_break_insert() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let a1_guard = a1_node.write_lock.lock();
+        let a1_guard = a1_node.write_lock.write();
         let evictor = scope.spawn(|| {
             let mut pass = 0usize;
             tree.evict_tenant_by_size_inner(0, || {
@@ -4251,7 +4256,7 @@ fn evict_by_size_detached_rescan_keeps_retry_across_post_break_insert() {
         tree.insert_tokens(&b2, "t0");
         let (s2_key, _) = root_child_for(&tree, &s2);
         let (_, a2_node) = root_child_for(&tree, &a2);
-        let a2_guard = a2_node.write_lock.lock();
+        let a2_guard = a2_node.write_lock.write();
         drop(a1_guard);
 
         assert!(
@@ -4266,7 +4271,7 @@ fn evict_by_size_detached_rescan_keeps_retry_across_post_break_insert() {
         let (_, p_node) = root_child_for(&tree, &p);
         let x_key = page_key_of(&px[PAGE_SIZE..], PAGE_SIZE);
         let x_node = Arc::clone(p_node.children.get(&x_key).expect("child X").value());
-        let x_guard = x_node.write_lock.lock();
+        let x_guard = x_node.write_lock.write();
         drop(a2_guard);
 
         assert!(
@@ -4676,7 +4681,7 @@ fn evict_by_size_concurrent_extension_keeps_prefix_owned() {
             tree.insert_tokens(&keeper, "t3");
             tree.insert_tokens(&keeper2, "t3");
 
-            let p_tokens_guard = p_node.write_lock.lock();
+            let p_tokens_guard = p_node.write_lock.write();
             let evictor = scope.spawn(|| tree.evict_tenant_by_size(budget));
             let deadline = Instant::now() + Duration::from_secs(2);
             while p_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING == 0
@@ -4736,7 +4741,7 @@ fn evict_tenant_concurrent_leaf_extension_keeps_prefix_owned() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        let s2_guard = s2_node.write_lock.lock();
+        let s2_guard = s2_node.write_lock.write();
         let evictor = scope.spawn(|| {
             tree.evict_tenant(&tenant("t1"), 0);
             done.store(true, Ordering::Release);
@@ -6935,7 +6940,7 @@ fn collect_tenant_nodes_pruned_with_tracks_after_releasing_guards() {
                 "track must not run while parent children shard read guard is held"
             );
             assert!(
-                child.write_lock.try_lock().is_some(),
+                child.write_lock.try_write().is_some(),
                 "track must not run while child tokens read lock is held"
             );
             assert!(
@@ -8462,7 +8467,7 @@ fn evict_by_size_revalidates_live_budget_after_size_guard_wait() {
         let mut parked = false;
         while !done.load(Ordering::Acquire) && Instant::now() < deadline {
             if b_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0
-                && b_node.write_lock.try_lock().is_none()
+                && b_node.write_lock.try_write().is_none()
             {
                 parked = true;
                 break;
@@ -8474,6 +8479,10 @@ fn evict_by_size_revalidates_live_budget_after_size_guard_wait() {
             evictor.join().unwrap();
             panic!("evictor never blocked on t1 size row while holding B's guards");
         }
+        assert!(
+            b_node.write_lock.try_read().is_some(),
+            "remove_tenant_tokens must hold a shared write_lock read guard"
+        );
 
         tree.remove_tenant_all(&tenant(&t2));
         assert_eq!(tree.total_token_size(), 16);
@@ -9723,8 +9732,12 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("inserter must pause between parent validation and LFU increment");
             assert!(
-                n12.write_lock.try_lock().is_none(),
-                "replay must hold write_lock between parent validation and LFU increment"
+                n12.write_lock.try_write().is_none(),
+                "replay must hold write_lock read guard between parent validation and LFU increment"
+            );
+            assert!(
+                n12.write_lock.try_read().is_some(),
+                "replay must hold a shared write_lock read guard"
             );
 
             let prefix_key = page_key_of(&[1], 1);
@@ -9733,7 +9746,7 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
                 panic!("root must hold [1,2]");
             };
             go_tx.send(()).unwrap();
-            let write_guard = n12.write_lock.lock();
+            let write_guard = n12.write_lock.write();
             let copied_hits = n12.hit_count.load(Ordering::Acquire);
 
             let tenant_map = n12.tenant_last_access_time.clone();
@@ -9743,7 +9756,7 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
                 buf: prefix_span.buf,
                 base: AtomicU32::new(prefix_span.start),
                 end: prefix_span.len,
-                write_lock: ParkingLotMutex::new(()),
+                write_lock: ParkingLotRwLock::new(()),
                 children: new_children_map(),
                 tenant_last_access_time: tenant_map,
                 last_tenant: ParkingLotRwLock::new(last_tenant),
@@ -10144,7 +10157,9 @@ fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
     assert_eq!(collected, 4 * PAGE_SIZE);
     assert_eq!(collected_nodes.len(), 4);
 
+    let _shared_read = leaf.write_lock.read();
     let (rebuilt, tenants) = tree.entry_by_hash(full_hash).expect("hashed leaf live");
+    drop(_shared_read);
     assert_eq!(rebuilt, full);
     assert_eq!(tenants.len(), 1);
     assert_eq!(tenants[0].0.as_ref(), "t1");
@@ -10546,10 +10561,15 @@ fn partial_hit_holds_leaf_guard_across_touch_and_matched_tenants() {
         let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
 
         let purger_done = AtomicBool::new(false);
+        let matched_tenants_saw_guard = Arc::new(AtomicBool::new(false));
+        let matched_tenants_calls = Arc::new(AtomicUsize::new(0));
         let res = thread::scope(|scope| {
             let (at_touch_tx, at_touch_rx) = mpsc::channel();
             let (go_tx, go_rx) = mpsc::channel();
             let tree_ref = &tree;
+            let n12_hook = Arc::clone(&n12);
+            let saw_guard_hook = Arc::clone(&matched_tenants_saw_guard);
+            let calls_hook = Arc::clone(&matched_tenants_calls);
             let matcher = scope.spawn(move || {
                 with_on_touch_any_tenant_hook(
                     move || {
@@ -10557,16 +10577,28 @@ fn partial_hit_holds_leaf_guard_across_touch_and_matched_tenants() {
                         let _ = go_rx.recv_timeout(Duration::from_secs(2));
                     },
                     || {
-                        if fused {
-                            tree_ref.match_and_insert_with(&[1], |_| None)
-                        } else {
-                            tree_ref.match_prefix_with_counts(&[1])
-                        }
+                        with_on_matched_tenants_hook(
+                            move || {
+                                calls_hook.fetch_add(1, Ordering::AcqRel);
+                                let state = n12_hook.leaf_state.load(Ordering::Acquire);
+                                if state & LEAF_EVICTING != 0 && state & !LEAF_EVICTING > 0 {
+                                    saw_guard_hook.store(true, Ordering::Release);
+                                }
+                            },
+                            || {
+                                if fused {
+                                    tree_ref.match_and_insert_with(&[1], |_| None)
+                                } else {
+                                    tree_ref.match_prefix_with_counts(&[1])
+                                }
+                            },
+                        )
                     },
                 )
             });
             let reached_touch = at_touch_rx.recv_timeout(Duration::from_secs(2)).is_ok();
-            let leaf_held = reached_touch && n12.leaf_state.load(Ordering::Acquire) != 0;
+            let leaf_held =
+                reached_touch && (n12.leaf_state.load(Ordering::Acquire) & !LEAF_EVICTING) > 0;
             if !leaf_held {
                 drop(go_tx);
                 let _ = matcher.join();
@@ -10602,6 +10634,15 @@ fn partial_hit_holds_leaf_guard_across_touch_and_matched_tenants() {
             );
             matched
         });
+        assert_eq!(
+            matched_tenants_calls.load(Ordering::Acquire),
+            1,
+            "fused={fused}: partial matcher must collect holders once"
+        );
+        assert!(
+            matched_tenants_saw_guard.load(Ordering::Acquire),
+            "fused={fused}: partial matcher released ExtendRef before matched_tenants while eviction was pending"
+        );
         assert_eq!(res.matched_token_count, 1);
         assert_eq!(res.tenant.as_ref(), "A");
         assert_eq!(res.matched_tenants, vec![tenant("A")]);
