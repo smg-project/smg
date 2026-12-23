@@ -27,24 +27,97 @@ thread_local! {
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2")))]
+fn all_finite_f32_exact_block_compiled(block: &[f32]) -> bool {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    let mut acc0 = [0_u32; 8];
+    let mut acc1 = [0_u32; 8];
+    let mut acc2 = [0_u32; 8];
+    let mut acc3 = [0_u32; 8];
+    let (quads, rest) = block.as_chunks::<32>();
+    for quad in quads {
+        let [b0, b1, b2, b3]: [[u32; 8]; 4] = bytemuck::must_cast(*quad);
+        for i in 0..8 {
+            acc0[i] = acc0[i].max(b0[i] & EXP_MASK);
+            acc1[i] = acc1[i].max(b1[i] & EXP_MASK);
+            acc2[i] = acc2[i].max(b2[i] & EXP_MASK);
+            acc3[i] = acc3[i].max(b3[i] & EXP_MASK);
+        }
+    }
+    let (vecs, rem) = rest.as_chunks::<8>();
+    for vec in vecs {
+        let bits: [u32; 8] = bytemuck::must_cast(*vec);
+        for i in 0..8 {
+            acc0[i] = acc0[i].max(bits[i] & EXP_MASK);
+        }
+    }
+    for i in 0..8 {
+        if acc0[i].max(acc1[i]).max(acc2[i].max(acc3[i])) == EXP_MASK {
+            return false;
+        }
+    }
+    all_finite_f32_scalar(rem)
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2")))]
 fn all_finite_f32_compiled_avx2(samples: &[f32]) -> bool {
     #[cfg(test)]
     if samples.len() >= 8 {
         AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
     }
-    const EXP_MASK: u32 = 0x7f80_0000;
+    if samples.len() < 8 {
+        return all_finite_f32_scalar(samples);
+    }
     const EARLY_EXIT_BLOCK: usize = 4_096;
 
+    // Switch to exact bitwise scanning after any finite-block sum overflow so worst-case
+    // near-f32::MAX inputs pay the sum pass at most once per slice.
+    let mut exact_mode = false;
     for block in samples.chunks(EARLY_EXIT_BLOCK) {
-        let mut max_exp = [0_u32; 8];
-        let (vecs, rem) = block.as_chunks::<8>();
-        for vec in vecs {
-            let bits: [u32; 8] = bytemuck::must_cast(*vec);
-            for (m, b) in max_exp.iter_mut().zip(bits) {
-                *m = (*m).max(b & EXP_MASK);
+        if exact_mode {
+            if !all_finite_f32_exact_block_compiled(block) {
+                return false;
+            }
+            continue;
+        }
+        let mut s0 = [0.0_f32; 8];
+        let mut s1 = [0.0_f32; 8];
+        let mut s2 = [0.0_f32; 8];
+        let mut s3 = [0.0_f32; 8];
+        let mut s4 = [0.0_f32; 8];
+        let mut s5 = [0.0_f32; 8];
+        let mut s6 = [0.0_f32; 8];
+        let mut s7 = [0.0_f32; 8];
+        let (octs, rest) = block.as_chunks::<64>();
+        for oct in octs {
+            let [v0, v1, v2, v3, v4, v5, v6, v7]: [[f32; 8]; 8] = bytemuck::must_cast(*oct);
+            for i in 0..8 {
+                s0[i] += v0[i];
+                s1[i] += v1[i];
+                s2[i] += v2[i];
+                s3[i] += v3[i];
+                s4[i] += v4[i];
+                s5[i] += v5[i];
+                s6[i] += v6[i];
+                s7[i] += v7[i];
             }
         }
-        if max_exp.into_iter().any(|m| m == EXP_MASK) || !all_finite_f32_scalar(rem) {
+        let (vecs, rem) = rest.as_chunks::<8>();
+        for vec in vecs {
+            for i in 0..8 {
+                s0[i] += vec[i];
+            }
+        }
+        let mut sum_finite = true;
+        for i in 0..8 {
+            let sum = ((s0[i] + s1[i]) + (s2[i] + s3[i])) + ((s4[i] + s5[i]) + (s6[i] + s7[i]));
+            sum_finite &= sum.is_finite();
+        }
+        if !sum_finite {
+            if !all_finite_f32_exact_block_compiled(block) {
+                return false;
+            }
+            exact_mode = true;
+        } else if !all_finite_f32_scalar(rem) {
             return false;
         }
     }
@@ -60,14 +133,46 @@ fn all_finite_f32_dispatch(samples: &[f32]) -> bool {
     }
 }
 
-/// Scans `samples` 32 floats per iteration by masking exponent bits (`0x7f80_0000`) and
-/// taking the unsigned lane maximum; the max reaches `0x7f80_0000` iff a lane is non-finite.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn all_finite_f32_exact_block_avx2(block: &[f32], exp_mask: std::arch::x86_64::__m256i) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_max_epu32, _mm256_setzero_si256,
+        _mm256_testz_si256,
+    };
+
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut acc2 = _mm256_setzero_si256();
+    let mut acc3 = _mm256_setzero_si256();
+    let (quads, rest) = block.as_chunks::<32>();
+    for quad in quads {
+        let [v0, v1, v2, v3]: [__m256i; 4] = bytemuck::must_cast(*quad);
+        acc0 = _mm256_max_epu32(acc0, _mm256_and_si256(v0, exp_mask));
+        acc1 = _mm256_max_epu32(acc1, _mm256_and_si256(v1, exp_mask));
+        acc2 = _mm256_max_epu32(acc2, _mm256_and_si256(v2, exp_mask));
+        acc3 = _mm256_max_epu32(acc3, _mm256_and_si256(v3, exp_mask));
+    }
+    let (vecs, rem) = rest.as_chunks::<8>();
+    for vec in vecs {
+        let v: __m256i = bytemuck::must_cast(*vec);
+        acc0 = _mm256_max_epu32(acc0, _mm256_and_si256(v, exp_mask));
+    }
+    let max01 = _mm256_max_epu32(acc0, acc1);
+    let max23 = _mm256_max_epu32(acc2, acc3);
+    let eq = _mm256_cmpeq_epi32(_mm256_max_epu32(max01, max23), exp_mask);
+    _mm256_testz_si256(eq, eq) != 0 && all_finite_f32_scalar(rem)
+}
+
+/// Scans `samples` in 4,096-sample blocks by summing 64 floats per iteration across 8 AVX2
+/// accumulators; `{±inf, NaN}` absorbs IEEE-754 addition, so a finite block sum proves every
+/// lane finite and a non-finite sum falls back to exact exponent-bit checking.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 fn all_finite_f32_avx2(samples: &[f32]) -> bool {
     use std::arch::x86_64::{
-        __m256i, _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_max_epu32, _mm256_set1_epi32,
-        _mm256_setzero_si256, _mm256_testz_si256,
+        __m256, _mm256_add_ps, _mm256_and_si256, _mm256_castps_si256, _mm256_cmpeq_epi32,
+        _mm256_set1_epi32, _mm256_setzero_ps, _mm256_testz_si256,
     };
 
     if samples.len() < 8 {
@@ -80,28 +185,53 @@ fn all_finite_f32_avx2(samples: &[f32]) -> bool {
     const EARLY_EXIT_BLOCK: usize = 4_096;
 
     let exp_mask = _mm256_set1_epi32(EXP_MASK_BITS);
+    let mut exact_mode = false;
     for block in samples.chunks(EARLY_EXIT_BLOCK) {
-        let mut acc0 = _mm256_setzero_si256();
-        let mut acc1 = _mm256_setzero_si256();
-        let mut acc2 = _mm256_setzero_si256();
-        let mut acc3 = _mm256_setzero_si256();
-        let (quads, rest) = block.as_chunks::<32>();
-        for quad in quads {
-            let [v0, v1, v2, v3]: [__m256i; 4] = bytemuck::must_cast(*quad);
-            acc0 = _mm256_max_epu32(acc0, _mm256_and_si256(v0, exp_mask));
-            acc1 = _mm256_max_epu32(acc1, _mm256_and_si256(v1, exp_mask));
-            acc2 = _mm256_max_epu32(acc2, _mm256_and_si256(v2, exp_mask));
-            acc3 = _mm256_max_epu32(acc3, _mm256_and_si256(v3, exp_mask));
+        if exact_mode {
+            if !all_finite_f32_exact_block_avx2(block, exp_mask) {
+                return false;
+            }
+            continue;
+        }
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut s2 = _mm256_setzero_ps();
+        let mut s3 = _mm256_setzero_ps();
+        let mut s4 = _mm256_setzero_ps();
+        let mut s5 = _mm256_setzero_ps();
+        let mut s6 = _mm256_setzero_ps();
+        let mut s7 = _mm256_setzero_ps();
+        let (octs, rest) = block.as_chunks::<64>();
+        for oct in octs {
+            let [v0, v1, v2, v3, v4, v5, v6, v7]: [__m256; 8] = bytemuck::must_cast(*oct);
+            s0 = _mm256_add_ps(s0, v0);
+            s1 = _mm256_add_ps(s1, v1);
+            s2 = _mm256_add_ps(s2, v2);
+            s3 = _mm256_add_ps(s3, v3);
+            s4 = _mm256_add_ps(s4, v4);
+            s5 = _mm256_add_ps(s5, v5);
+            s6 = _mm256_add_ps(s6, v6);
+            s7 = _mm256_add_ps(s7, v7);
         }
         let (vecs, rem) = rest.as_chunks::<8>();
         for vec in vecs {
-            let v: __m256i = bytemuck::must_cast(*vec);
-            acc0 = _mm256_max_epu32(acc0, _mm256_and_si256(v, exp_mask));
+            let v: __m256 = bytemuck::must_cast(*vec);
+            s0 = _mm256_add_ps(s0, v);
         }
-        let max01 = _mm256_max_epu32(acc0, acc1);
-        let max23 = _mm256_max_epu32(acc2, acc3);
-        let eq = _mm256_cmpeq_epi32(_mm256_max_epu32(max01, max23), exp_mask);
-        if _mm256_testz_si256(eq, eq) == 0 || !all_finite_f32_scalar(rem) {
+        let sum = _mm256_add_ps(
+            _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)),
+            _mm256_add_ps(_mm256_add_ps(s4, s5), _mm256_add_ps(s6, s7)),
+        );
+        let eq = _mm256_cmpeq_epi32(
+            _mm256_and_si256(_mm256_castps_si256(sum), exp_mask),
+            exp_mask,
+        );
+        if _mm256_testz_si256(eq, eq) == 0 {
+            if !all_finite_f32_exact_block_avx2(block, exp_mask) {
+                return false;
+            }
+            exact_mode = true;
+        } else if !all_finite_f32_scalar(rem) {
             return false;
         }
     }
