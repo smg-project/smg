@@ -21,7 +21,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::{Rooms, TRUED_UP},
+    tickets::{self, Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -513,6 +513,7 @@ pub(super) fn charge_keeping(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Result<Charged, Decision> {
+    tickets::note_charged(0, 0, Charged::NONE);
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
@@ -563,27 +564,31 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            let (u, f, c) = tickets.own_under(id, asker.gateway, named, model, pools)?;
             // No refund under a later term: a copy may have replaced the counters that charged it.
-            Some((under, filed_under == asker.minted_under))
+            let prev = (f == asker.minted_under).then_some(c);
+            Some((u, prev.unwrap_or(Charged::NONE)))
         }),
-        None => {
-            let carried = late.and_then(Made::ticket);
-            let under =
-                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
-            under.map(|under| (under, true))
-        }
+        None => late.and_then(Made::ticket).and_then(|t| {
+            let (.., n) = admitted.limited_of(at)?;
+            let (u, _, c) = own.tickets.turned_charged(t.id, n, facts.model, pools)?;
+            Some((u, c))
+        }),
     };
-    if let Some((under, this_term)) = issued {
-        let again = |gives| again(gives && this_term);
-        return Ok(turned(under, Rooms::number(own.document), again));
+    if let Some(prev) = issued {
+        let word = |p| turned(prev, list, p, (tenant, body_tokens));
+        return Ok(place.map_or(Charged::NONE, word));
     }
     let now_micros = own.clock.micros(now);
     hold::would_refuse_begins(asker);
     let told = |amount| would_refuse(requested(late), asker, amount);
     let no_room = match place {
         Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
-            Ok(charged) => return Ok(Charged::first(list, place, charged, tenant, body_tokens)),
+            Ok(charged) => {
+                let word = Charged::first(list, place, charged, tenant, body_tokens);
+                tickets::note_charged(Rooms::number(own.document), facts.seed, word);
+                return Ok(word);
+            }
             Err(no_room) => no_room,
         },
         None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
@@ -596,11 +601,16 @@ fn charge_at(
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
 /// takes no word, so the request is charged what the trued-up run used.
-fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+fn turned(
+    (under, prev): (u64, Charged),
+    list: &[Limit],
+    place: usize,
+    (tenant, tokens): (u64, u32),
+) -> Charged {
     if under == TRUED_UP {
         return Charged::NONE;
     }
-    again(under == in_force)
+    Charged::turned(list, place, under, prev, tenant, tokens)
 }
 
 pub(super) enum Looked<'d> {
@@ -638,6 +648,7 @@ pub(super) fn charge_looking<'d>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
 ) -> Result<Looked<'d>, Decision> {
+    tickets::note_charged(0, 0, Charged::NONE);
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
@@ -657,9 +668,16 @@ pub(super) fn charge_looking<'d>(
     // profile, and the part still stands in the cached budget.
     let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
     let turn = turn.and_then(|(place, ticket)| {
-        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
-        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+        let (.., named) = admitted.limited_of(at)?;
+        let (u, cached, prev) = own
+            .tickets
+            .turned_charged(ticket.id, named, facts.model, pools)?;
+        let word = turned((u, prev), list, place, (tenant, body_tokens));
+        Some(if word.gives_any() {
+            word.holding(cached)
+        } else {
+            word
+        })
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
@@ -702,8 +720,10 @@ pub(super) fn charge_owed(
     match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
         Ok(charged) => {
             let (list, tokens) = (owed.list, owed.body_tokens);
-            let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
-            Ok(word.holding(held.cached()))
+            let word = Charged::first(list, owed.place, charged, owed.tenant, tokens)
+                .holding(held.cached());
+            tickets::note_charged(Rooms::number(own.document), facts.seed, word);
+            Ok(word)
         }
         Err(no_room) => Err(limited_at(own, facts, no_room, late, owed.at)),
     }

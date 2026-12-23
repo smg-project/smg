@@ -431,3 +431,41 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
         }
     }
 }
+
+#[test]
+fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
+    let gen1 = [Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true)];
+    gen1[0].held_under(1);
+    let first = charged(&gen1, NOBODY, 100, MINUTE);
+
+    let gen2 = [
+        Limit::new(RateLimitBy::Admission, None, Some(2_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true),
+    ];
+    for limit in &gen2 {
+        limit.held_under(2);
+    }
+    gen2[0].succeed(&gen1[0]);
+    let _other = charged(&gen2, NOBODY, 100, MINUTE);
+    assert_eq!(gen2[0].carried_since(), 1);
+    assert_eq!(gen2[1].carried_since(), 2);
+
+    let word = Charged::turned(&gen2, 0, 1, first, NOBODY, 100);
+    assert!(word.gives_any());
+    true_up(&gen2, word, 30, 10, || MINUTE);
+    assert_eq!(gen2[0].spent(NOBODY), Some(140.0));
+    assert_eq!(gen2[1].spent(NOBODY), Some(100.0));
+    true_up(&gen2, word, 120, 30, || MINUTE);
+    assert_eq!(gen2[0].spent(NOBODY), Some(190.0));
+    assert_eq!(gen2[1].spent(NOBODY), Some(150.0));
+
+    let dropped = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0).enforcing(true);
+    dropped.held_under(3);
+    dropped.succeed(&gen2[0]);
+    assert_eq!(dropped.carried_since(), u64::MAX);
+    let readded = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);
+    readded.held_under(4);
+    readded.succeed(&dropped);
+    assert_eq!(readded.carried_since(), 4);
+    assert!(!Charged::turned(&[readded], 0, 1, first, NOBODY, 100).gives_any());
+}

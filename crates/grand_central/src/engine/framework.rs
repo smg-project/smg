@@ -7250,6 +7250,13 @@ impl Engine {
         self.generation
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hold_under(&self, number: u64) {
+        if let Some(admitted) = &self.admitted {
+            admitted.held_under(number);
+        }
+    }
+
     /// Called under the store's workers and load locks before this engine takes a decision or a
     /// dispatch: what this engine's counts held until then is let go.
     pub fn succeed(&self, standing: &Engine) {

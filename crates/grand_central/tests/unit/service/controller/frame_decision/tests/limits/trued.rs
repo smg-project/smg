@@ -341,10 +341,10 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
 
     let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, [1, 1], None, (10, 5));
     about(at_turn, 40.0);
-    about(spent, 40.0);
+    about(spent, 15.0);
     let ([.., beyond], _) = turned(true, [1, 1], None, (40, 30));
     about(beyond, 70.0);
-    assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
+    assert_eq!([at_filing, at_end], [1, 0], "the carried-over word");
 }
 
 #[test]
@@ -717,4 +717,89 @@ fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
         say_sent(store, &hand, &lease);
         say_ended(store, &hand, &good(&lease, 0, 0));
     }
+}
+
+#[test]
+fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_ones() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    store.set_term(1);
+    let hand = open(store, GATEWAY);
+    let fitted = [1, 2].map(|id| leased_under(&bed, held_frame(id, 0, None), GATEWAY, 1));
+    let Decision::Queue(queue) = filed_under(&bed, held_frame(3, 40, None), GATEWAY, 1).0 else {
+        panic!("the load limit is full");
+    };
+    let next_admission = json!({
+        "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+        "rate_limits": [
+            { "by": "admission", "tokens_per_minute": 120, "mode": "enforce" },
+            { "by": "admission", "tokens_per_minute": 120, "mode": "enforce" }
+        ]
+    });
+    store
+        .apply(served_spec(&admitting(false, 2, &next_admission)))
+        .expect("gen 2");
+    let _other = leased_under(&bed, asking(4, 30), GATEWAY, 1);
+    for lease in &fitted {
+        say_given_up(store, &hand, lease);
+    }
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    let lease = leased_under(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY, 1);
+    say_ended(store, &hand, &good(&lease, 10, 5));
+    let [carried, added] = store.with_snapshot(|world| {
+        let limits = world
+            .spec()
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .limits_of(0);
+        [
+            limits[0].spent(0).expect("carried"),
+            limits[1].spent(0).expect("added"),
+        ]
+    });
+    about(carried, 45.0);
+    about(added, 30.0);
+
+    let replaced_bed = bed_of(&holding(1));
+    let store2 = &replaced_bed.0;
+    store2.set_term(1);
+    let hand2 = open(store2, GATEWAY);
+    let fitted2 = [1, 2].map(|id| leased_under(&replaced_bed, held_frame(id, 0, None), GATEWAY, 1));
+    let Decision::Queue(q2) = filed_under(&replaced_bed, held_frame(3, 40, None), GATEWAY, 1).0
+    else {
+        panic!("the load limit is full");
+    };
+    let replaced_adm = json!({
+        "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+        "rate_limits": [{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]
+    });
+    store2
+        .apply(served_spec(&admitting(false, 2, &replaced_adm)))
+        .expect("gen 2");
+    let alpha = Some(proto::Identity {
+        form: Some(proto::identity::Form::Hash(fingerprint(b"alpha"))),
+    });
+    let mut of_a = asking(4, 40);
+    of_a.facts.as_mut().expect("facts").tenant = alpha.clone();
+    let _other2 = leased_under(&replaced_bed, of_a, GATEWAY, 1);
+    for lease in &fitted2 {
+        say_given_up(store2, &hand2, lease);
+    }
+    store2.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    let mut turn_a = held_frame(3, 40, Some(q2.ticket));
+    turn_a.facts.as_mut().expect("facts").tenant = alpha;
+    let lease2 = leased_under(&replaced_bed, turn_a, GATEWAY, 1);
+    say_ended(store2, &hand2, &good(&lease2, 10, 5));
+    about(spent_of(store2, fingerprint(b"alpha")), 40.0);
 }

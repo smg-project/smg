@@ -3925,6 +3925,14 @@ impl Admitted {
         }
     }
 
+    pub(crate) fn held_under(&self, number: u64) {
+        for limited in &self.limited {
+            for limit in &limited.limits {
+                limit.held_under(number);
+            }
+        }
+    }
+
     /// Call before the first decision because load limits take counters at creation.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {

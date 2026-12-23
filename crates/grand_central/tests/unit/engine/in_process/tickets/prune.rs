@@ -511,6 +511,7 @@ fn filed_back_without_lent_room_prunes_empty_order() {
             waited: Duration::ZERO,
             held_tokens: 0,
             under: None,
+            ..Carried::default()
         },
     };
     let answer = engine.tickets.put_back(&back, &*engine.in_force(), now);

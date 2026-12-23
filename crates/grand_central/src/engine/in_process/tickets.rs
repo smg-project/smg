@@ -19,7 +19,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 use tracing::info;
 
-pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
+pub(super) use self::{
+    charged_here::{clear_taken_cached, pop_taken, push_taken},
+    found::{note_charged, take_charged},
+};
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
@@ -44,6 +47,7 @@ use crate::{
                 BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
             },
             contained,
+            limits::Charged,
         },
         view::Phase,
     },
@@ -945,10 +949,18 @@ struct Ticket {
     /// Index count ahead of the binding; [`Self::charged_cached`] is the limits' share in the decision.
     held_tokens: u32,
     charged_cached: u32,
+    charged: Charged,
     waiter: Arc<Waiter>,
 }
 
 impl Ticket {
+    fn charged_for(&self, adm: &str) -> Charged {
+        if *self.admission == *adm {
+            self.charged
+        } else {
+            Charged::NONE
+        }
+    }
     fn turn(&mut self, now: Instant, booked: TurnBooking) {
         self.stands = Stands::Turned(now, booked);
         self.waiter.mark(NOW);
@@ -1024,6 +1036,7 @@ impl Ticket {
                 waited: self.waited(until),
                 held_tokens: self.held_tokens,
                 under: Some(self.under),
+                charged: self.charged,
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
         }
@@ -2553,24 +2566,30 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            let (under, filed_under, charged_cached, held_tokens, starved) =
-                paid.take().map_or_else(
-                    || {
+            let (under, filed_under, charged_cached, charged, held_tokens, starved) =
+                match paid.take() {
+                    None => {
                         let under = rooms.number();
-                        let (gateway, stated) = (asked.gateway, asked.ticket);
-                        let word = found::filed_under(gateway, stated, under, asked.minted_under);
-                        (under, word, 0, asked.held_tokens, false)
-                    },
-                    |paid| {
+                        let (word, c) = found::filed_under(asked, under);
+                        (under, word, c.cached(), c, asked.held_tokens, false)
+                    }
+                    Some(paid) => {
+                        let c = paid.charged_for(asked.admission);
+                        let cached = if *paid.admission == *asked.admission {
+                            paid.cached
+                        } else {
+                            0
+                        };
                         (
                             paid.under,
                             paid.filed_under,
-                            paid.cached,
+                            cached,
+                            c,
                             paid.held_tokens,
                             paid.starved(),
                         )
-                    },
-                );
+                    }
+                };
             let held = file
                 .held
                 .entry(Arc::clone(&admission))
@@ -2622,6 +2641,7 @@ impl Tickets {
                     seek: Seek::Idle,
                     held_tokens,
                     charged_cached,
+                    charged,
                     waiter,
                 },
             );
@@ -2897,6 +2917,7 @@ impl Tickets {
                 return;
             };
             ticket.under = charged_under;
+            ticket.charged = back.carried.charged;
             if in_force < file.under {
                 return;
             }
@@ -3066,23 +3087,26 @@ impl Tickets {
         self.turned_under(id, model, pools).is_some()
     }
 
-    /// The number of the spec that charged the request. After a spec change the end only charges
-    /// use beyond the request's size and gives nothing back: a limit may have started to count
-    /// tokens since the charge.
+    /// The number of the spec that charged the request.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
-        self.turned_charged(id, model, pools)
-            .map(|(under, _)| under)
+        self.turned_charged(id, "", model, pools).map(|(u, ..)| u)
     }
 
-    pub(crate) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+    pub(crate) fn turned_charged(
+        &self,
+        id: u64,
+        adm: &str,
+        model: &str,
+        pools: u8,
+    ) -> Option<(u64, u32, Charged)> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file.charged_here.turned_charged(id, model, pools);
+            return file.charged_here.turned_charged(id, adm, model, pools);
         };
         let own = matches!(ticket.stands, Stands::Turned(..))
             && *ticket.model == *model
             && ticket.pools == pools;
-        own.then_some((ticket.under, ticket.charged_cached))
+        own.then(|| (ticket.under, ticket.charged_cached, ticket.charged_for(adm)))
     }
 
     pub(crate) fn charged_cached(&self, id: u64, cached: u32) {
@@ -3119,7 +3143,7 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, Charged)> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
             let own = file
@@ -3134,8 +3158,12 @@ impl Tickets {
             Stands::Waiting => *ticket.admission == *admission,
             Stands::Closed => false,
         };
-        let own = (ticket.gateway == gateway && plan && stands)
-            .then_some((ticket.under, ticket.filed_under));
+        let c = ticket.charged_for(admission);
+        let own = (ticket.gateway == gateway && plan && stands).then_some((
+            ticket.under,
+            ticket.filed_under,
+            c,
+        ));
         found::keep(gateway, id, own);
         own
     }

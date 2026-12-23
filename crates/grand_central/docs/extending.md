@@ -141,10 +141,10 @@ This holds there in this build:
 
 - An end gives tokens back only where the engine knows that the limits in force charged its request.
   It knows so at a later decision of the request's first call.
-  So it is at the first decision of a ticket's turn, under the spec that issued its ticket.
+  So it is at the first decision of a ticket's turn, on each limit carried over from its charging spec.
 
 - A retry is given no tokens back, and pays what it used beyond the size it states.
-  So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
+  So does an ask stating `PlaceRequest::asked_again`, and any limit not carried over across a pushed spec.
 
 - A request that no limit of tokens charges is placed and leased as under a spec that states none.
   Its binding names no admission, or one whose limits count no token.

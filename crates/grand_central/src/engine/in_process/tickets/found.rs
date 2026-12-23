@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use crate::store::GatewayId;
+use crate::{engine::framework::limits::Charged, store::GatewayId};
 
 /// The word of a ticket whose request no term of the file charged: terms start at 1 and a host's
 /// own word is not 0, so no ask's word matches it and its turn gives nothing back.
@@ -16,33 +16,46 @@ struct Found {
     id: u64,
     under: u64,
     filed_under: u64,
+    charged: Charged,
 }
 
 thread_local! {
     static FOUND: Cell<Option<Found>> = const { Cell::new(None) };
+    static CHARGED: Cell<Option<(u64, u64, Charged)>> = const { Cell::new(None) };
 }
 
-pub(super) fn keep(gateway: GatewayId, id: u64, found: Option<(u64, u64)>) {
-    let found = found.map(|(under, filed_under)| Found {
+pub(in crate::engine::in_process) fn note_charged(under: u64, seed: u64, word: Charged) {
+    CHARGED.set(word.any().then_some((under, seed, word)));
+}
+
+pub(in crate::engine::in_process) fn take_charged(under: u64, seed: u64) -> Charged {
+    CHARGED
+        .take()
+        .filter(|&(u, s, _)| u == under && s == seed)
+        .map_or(Charged::NONE, |(_, _, w)| w)
+}
+
+pub(super) fn keep(gateway: GatewayId, id: u64, found: Option<(u64, u64, Charged)>) {
+    let found = found.map(|(under, filed_under, charged)| Found {
         gateway,
         id,
         under,
         filed_under,
+        charged,
     });
     FOUND.set(found);
 }
 
-pub(super) fn filed_under(
-    gateway: GatewayId,
-    stated: Option<u64>,
-    number: u64,
-    minted_under: u64,
-) -> u64 {
+pub(super) fn filed_under(asked: &super::Asked<'_>, number: u64) -> (u64, Charged) {
+    let fresh = take_charged(number, asked.seed);
     match FOUND
         .get()
-        .filter(|found| found.gateway == gateway && Some(found.id) == stated)
+        .filter(|found| found.gateway == asked.gateway && Some(found.id) == asked.ticket)
     {
-        Some(found) if (found.under, found.filed_under) != (number, minted_under) => UNCHARGED,
-        _ => minted_under,
+        Some(found) if (found.under, found.filed_under) != (number, asked.minted_under) => {
+            (UNCHARGED, Charged::NONE)
+        }
+        Some(found) => (asked.minted_under, found.charged),
+        None => (asked.minted_under, fresh),
     }
 }

@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     document::spec::QueuePreemptible,
-    engine::decision::Target,
+    engine::{decision::Target, framework::limits::Charged},
     tracking::{lease::Side, rank_credit::SendSize},
 };
 
@@ -173,6 +173,7 @@ pub(crate) struct Carried {
     pub(crate) held_tokens: u32,
     /// `None` with no ticket: the document that lent the load limits that list it charged it.
     pub(crate) under: Option<u64>,
+    pub(crate) charged: Charged,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

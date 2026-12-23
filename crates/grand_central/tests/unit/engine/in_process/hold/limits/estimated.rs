@@ -460,6 +460,43 @@ async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_tic
     stand(engine, whole, whole);
 }
 
+#[tokio::test]
+async fn a_turn_under_a_pushed_profile_refunds_unused_cached_tokens() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let mut next = limited_by(document, &by_kind(12_000));
+    next.generation = 2;
+    engine
+        .apply(validated(&next))
+        .expect("a number above the standing");
+    stand(engine, whole, whole);
+
+    let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let mut placed = placed.expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(
+        Side::Single,
+        Outcome {
+            tokens_in: 1_000,
+            tokens_out: 1,
+            tokens_cached: 1_000,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+    );
+    stand(engine, whole, 1_000.0);
+}
+
 #[test]
 fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     let list = pool(2);

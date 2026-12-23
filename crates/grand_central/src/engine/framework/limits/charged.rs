@@ -76,10 +76,11 @@ impl Charged {
             tenant,
             tokens,
         )
+        .giving(LIMITS)
     }
 
     /// Set `gives` only if the caller knows the current limits applied at the first charge; leave
-    /// it false for retries, host-declared repeats and tickets under a new spec.
+    /// it false for retries and host-declared repeats.
     pub(crate) fn again(
         limits: &[Limit],
         admission: usize,
@@ -98,6 +99,37 @@ impl Charged {
             marks: word.marks | again as u8,
             ..word
         }
+        .giving(if gives { LIMITS } else { 0 })
+    }
+
+    pub(crate) fn turned(
+        limits: &[Limit],
+        admission: usize,
+        under: u64,
+        prev: Self,
+        tenant: u64,
+        tokens: u32,
+    ) -> Self {
+        let marks = prev.marks & LIMITS;
+        let mut gives = 0;
+        if marks != 0 && tokens == prev.tokens {
+            for (p, l) in limits.iter().enumerate() {
+                let by = l.by != RateLimitBy::Tenant || (tenant != 0 && tenant == prev.tenant);
+                if marks & bit(p) != 0 && l.carried_since() <= under && by {
+                    gives |= bit(p);
+                }
+            }
+        }
+        let gives = gives & of_tokens(limits, tenant);
+        Self::again(limits, admission, tenant, tokens, gives != 0).giving(gives)
+    }
+
+    const fn giving(self, gives: u8) -> Self {
+        let g = gives & self.marks & LIMITS;
+        Self {
+            admission: (self.admission & LIMITS) | (g << LIMIT_BITS),
+            ..self
+        }
     }
 
     #[must_use]
@@ -109,17 +141,14 @@ impl Charged {
     }
 
     fn of(admission: usize, limits: u8, tenant: u64, tokens: u32) -> Self {
-        let Ok(admission) = u8::try_from(admission) else {
-            return Self::NONE;
-        };
-        if limits == 0 {
+        if limits == 0 || admission > usize::from(LIMITS) {
             return Self::NONE;
         }
         Self {
             tenant,
             tokens,
             cached: 0,
-            admission,
+            admission: admission as u8,
             marks: limits,
         }
     }
@@ -129,7 +158,15 @@ impl Charged {
     }
 
     pub(crate) const fn admission(&self) -> usize {
-        self.admission as usize
+        (self.admission & LIMITS) as usize
+    }
+
+    pub(crate) const fn gives_any(&self) -> bool {
+        self.admission >> LIMIT_BITS != 0
+    }
+
+    const fn gives(&self, place: usize) -> bool {
+        (self.admission >> LIMIT_BITS) & bit(place) != 0
     }
 
     pub(crate) const fn cached(&self) -> u32 {
@@ -187,13 +224,21 @@ pub(crate) fn true_up(
     let now = now();
     if by_kind {
         let (marks, tenant, cached) = (charged.marks, charged.tenant, charged.cached());
-        let settled = stated.then_some(cached);
-        true_up_by_kind(limits, marks, tenant, settled, delta, counts, now);
+        let pair = (marks, charged.admission >> LIMIT_BITS);
+        true_up_by_kind(
+            limits,
+            pair,
+            tenant,
+            stated.then_some(cached),
+            delta,
+            counts,
+            now,
+        );
         return;
     }
     let again = charged.marks & !LIMITS != 0;
     for (place, limit) in limits.iter().enumerate() {
-        if charged.marks & bit(place) != 0 {
+        if charged.marks & bit(place) != 0 && (delta >= 0.0 || charged.gives(place)) {
             limit.true_up(charged.tenant, delta, now, again);
         }
     }
@@ -202,7 +247,7 @@ pub(crate) fn true_up(
 #[inline(never)]
 fn true_up_by_kind(
     limits: &[Limit],
-    marks: u8,
+    (marks, gives): (u8, u8),
     tenant: u64,
     charged: Option<u32>,
     delta: f64,
@@ -217,24 +262,26 @@ fn true_up_by_kind(
     let (held, charged) = charged.map_or((0.0, 0.0), |charged| {
         (f64::from(cached), f64::from(charged))
     });
-    let mut deltas = [
+    let deltas = [
         delta,
         output,
         prompt - held + charged,
         held - charged,
         prompt,
     ];
-    if marks & Again::Taking as u8 != 0 {
-        deltas = deltas.map(|part| part.max(0.0));
-    }
     let end = Ended {
         deltas,
         kinds: [input - cached, cached, read.tokens_out].map(u64::from),
     };
+    let take = Ended {
+        deltas: deltas.map(|part| part.max(0.0)),
+        ..end
+    };
     let again = marks & !LIMITS != 0;
     for (place, limit) in limits.iter().enumerate() {
         if marks & bit(place) != 0 {
-            limit.true_up(tenant, &end, now, again);
+            let end = if gives & bit(place) != 0 { &end } else { &take };
+            limit.true_up(tenant, end, now, again);
         }
     }
 }
@@ -249,19 +296,21 @@ pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> 
         return;
     }
     let part = f64::from(cached);
-    let mut deltas = [0.0, 0.0, part, -part, 0.0];
-    if charged.is(Again::Taking) {
-        deltas = deltas.map(|part| part.max(0.0));
-    }
+    let deltas = [0.0, 0.0, part, -part, 0.0];
     let end = Ended {
         deltas,
         kinds: [0; KINDS.len()],
+    };
+    let take = Ended {
+        deltas: deltas.map(|part| part.max(0.0)),
+        ..end
     };
     let again = charged.marks & !LIMITS != 0;
     let now = now();
     for (place, limit) in limits.iter().enumerate() {
         if charged.marks & bit(place) != 0 {
-            limit.true_up(charged.tenant, &end, now, again);
+            let end = if charged.gives(place) { &end } else { &take };
+            limit.true_up(charged.tenant, end, now, again);
         }
     }
 }

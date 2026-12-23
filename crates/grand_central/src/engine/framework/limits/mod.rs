@@ -608,6 +608,8 @@ pub(crate) struct Limit {
     burst_s: u32,
     follows: bool,
     state: OnceLock<Arc<State>>,
+    /// Earliest applied spec number from which this limit continuously carried every refundable amount.
+    carried_since: AtomicU64,
     latched: AtomicU8,
     said: AtomicU8,
 }
@@ -629,6 +631,7 @@ impl Limit {
             burst_s: AdmissionRateLimit::MOST_BURST_SECONDS,
             follows: false,
             state: OnceLock::new(),
+            carried_since: AtomicU64::new(u64::MAX),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
         }
@@ -769,11 +772,38 @@ impl Limit {
             .get_or_init(|| Arc::new(State::new(self.by, self.by_kind)))
     }
 
+    fn refundable_mask(&self) -> u8 {
+        let s = self.budget.states();
+        [1, 3, 4, 5]
+            .into_iter()
+            .fold(0, |m, i| (m << 1) | u8::from(s[i]))
+    }
+
+    pub(crate) fn held_under(&self, n: u64) {
+        let since = if self.refundable_mask() != 0 {
+            n
+        } else {
+            u64::MAX
+        };
+        self.carried_since.store(since, Relaxed);
+    }
+
+    pub(crate) fn carried_since(&self) -> u64 {
+        self.carried_since.load(Relaxed)
+    }
+
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
     /// its amounts pay the time before the push.
     pub(crate) fn succeed(&self, standing: &Self) {
         if self.by == standing.by && self.by_kind == standing.by_kind {
             let _ = self.state.set(Arc::clone(standing.state()));
+            let own = self.refundable_mask();
+            if own != 0 && own & !standing.refundable_mask() == 0 {
+                let since = standing.carried_since.load(Relaxed);
+                if since != u64::MAX {
+                    self.carried_since.store(since, Relaxed);
+                }
+            }
         }
     }
 
@@ -1332,10 +1362,9 @@ const LIMIT_BITS: usize = 4;
 
 const LIMITS: u8 = (1 << LIMIT_BITS) - 1;
 
-// A word names a list's limits in those bits and its admission's place in one byte; a bound raised
-// past either fails to build here.
+// A word packs four limit bits in `marks`, four refund bits and four admission bits in `admission`.
 const _: () = assert!(MAX_ADMISSION_LIMITS <= LIMIT_BITS);
-const _: () = assert!(MAX_ADMISSIONS <= 1 << u8::BITS);
+const _: () = assert!(MAX_ADMISSIONS <= 1 << LIMIT_BITS);
 
 const fn bit(place: usize) -> u8 {
     if place < LIMIT_BITS {
