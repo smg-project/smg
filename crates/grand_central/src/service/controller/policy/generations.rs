@@ -31,7 +31,7 @@ use crate::{
     },
     service::{elector::Fence, proto},
     stages::registry::StageRegistry,
-    store::{MemoryStore, Position},
+    store::{MemoryStore, Position, RestoredSpec, StaleGeneration, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -346,8 +346,11 @@ impl Generations {
         }
     }
 
-    pub(crate) fn standing_sent(&self) -> Option<proto::GenerationEvent> {
-        self.document(0).ok().map(wire::generation_event)
+    pub(crate) fn standing_sent(&self) -> proto::GenerationEvent {
+        match self.document(0) {
+            Ok(document) => wire::generation_event(document),
+            Err(not_held) => worker_wire::generation_told(not_held.standing),
+        }
     }
 
     pub(crate) fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {
@@ -603,6 +606,51 @@ impl Generations {
         self.compare_file(generation, Some(digest), base);
     }
 
+    pub(crate) fn following_snapshot(
+        &self,
+        told: &proto::GenerationEvent,
+    ) -> Result<Following<'_>, Unfollowed> {
+        let (Some(status), None) = (&told.status, &told.document) else {
+            return self.following(told);
+        };
+        let (number, turn) = (status.generation, self.follower_turn());
+        let (standing, digest) = self.standing();
+        if number == standing {
+            return Ok(Following {
+                door: self,
+                turn,
+                number,
+                change: None,
+                confirms: number == 0,
+            });
+        }
+        let (path, why) = if number < standing {
+            (NUMBER, NOT_ABOVE)
+        } else {
+            (
+                "generation.document",
+                "a generation above the one this replica runs without a document",
+            )
+        };
+        let refusal = Unfollowed { path, why };
+        let (ran, told, format) = (standing, number, None);
+        let mut kept = self.unfollowed.lock();
+        if !kept
+            .as_ref()
+            .is_some_and(|k| (k.ran, k.told, k.format) == (ran, told, format))
+        {
+            warn!(generation = told, standing, standing_digest = ?digest, why, "a leader's generation does not run on this replica: the replica keeps its own");
+            *kept = Some(Unfollowable {
+                ran,
+                told,
+                format,
+                document: Vec::new(),
+                refusal,
+            });
+        }
+        Err(refusal)
+    }
+
     /// The bytes are compared, never the digests: a digest is its build's.
     pub(crate) fn following(
         &self,
@@ -635,7 +683,7 @@ impl Generations {
         let (standing, digest) = self.standing();
         let kept = self.unfollowed.lock();
         if let Some(again) = kept.as_ref().filter(|kept| {
-            (kept.ran, kept.told, kept.format) == (standing, number, format)
+            (kept.ran, kept.told, kept.format) == (standing, number, Some(format))
                 && kept.document == push.document
         }) {
             debug!(
@@ -649,7 +697,7 @@ impl Generations {
             *self.unfollowed.lock() = Some(Unfollowable {
                 ran: standing,
                 told: number,
-                format,
+                format: Some(format),
                 document: push.document.clone(),
                 refusal,
             });
@@ -767,7 +815,7 @@ impl Door for Generations {
 struct Unfollowable {
     ran: u64,
     told: u64,
-    format: Format,
+    format: Option<Format>,
     document: Vec<u8>,
     refusal: Unfollowed,
 }
@@ -784,6 +832,48 @@ pub(crate) struct Following<'a> {
 impl Following<'_> {
     pub(crate) fn spec<'a>(&'a self, standing: &'a AppliedSpec) -> &'a AppliedSpec {
         self.change.as_ref().map_or(standing, |(next, _)| next)
+    }
+
+    pub(crate) fn restore_handed(
+        &mut self,
+        store: &MemoryStore,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+    ) -> Result<bool, Unfollowed> {
+        let term = cut.at.term;
+        let stale = |stale: StaleGeneration| {
+            warn!(
+                generation = self.number,
+                standing = stale.standing,
+                "a leader's generation is not above the one this replica runs: the replica keeps its own"
+            );
+            Unfollowed {
+                path: NUMBER,
+                why: NOT_ABOVE,
+            }
+        };
+        let Some((next, kept)) = self.change.take() else {
+            let (confirms, door) = (self.confirms, self.door);
+            return store
+                .restore_handed(cut, dropped, RestoredSpec::Unchanged(self.number), || {
+                    if !confirms {
+                        door.restored_without_generation(term);
+                    }
+                })
+                .map_err(stale);
+        };
+        let (base, door) = (kept.audit, self.door);
+        let stands = |generation, digest| door.stands(generation, digest, base);
+        self.turn
+            .restore_handed(cut, dropped, next, kept, stands)
+            .map_err(stale)
+    }
+
+    pub(crate) fn finish_restored(self, before_entered: impl FnOnce(bool)) {
+        let restored = self.turn.finish_restored(before_entered);
+        if (restored || self.confirms) && self.door.lost.swap(0, Ordering::Relaxed) != 0 {
+            self.door.compare_now();
+        }
     }
 
     /// `at` is none beside a restore, whose snapshot stands at one place for all it holds.

@@ -704,6 +704,14 @@ impl List {
         }
     }
 
+    pub(super) fn is_quiescent(&self) -> bool {
+        self.owed.load(SeqCst) == 0
+            && self
+                .shards
+                .iter()
+                .all(|shard| shard.live.iter().all(|live| live.load(SeqCst) == 0))
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> (usize, usize) {
         let mut held = (0, 0);

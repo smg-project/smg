@@ -191,7 +191,7 @@ fn applied(applied: u64, rejected: u64) -> ApplyCounts {
 }
 
 fn sent(leader: &Generations) -> proto::GenerationEvent {
-    leader.standing_sent().expect("a held document")
+    leader.standing_sent()
 }
 
 fn followed(standby: &Generations, told: &proto::GenerationEvent) -> Result<(), Unfollowed> {
