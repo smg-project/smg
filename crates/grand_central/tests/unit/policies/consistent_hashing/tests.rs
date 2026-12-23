@@ -1613,3 +1613,402 @@ fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
     let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
     assert_eq!(kept, expected);
 }
+
+fn ranked_rows(scorer: &ConsistentHash, key: u64, rows: &[Candidate], kept: &[u32]) -> Vec<u32> {
+    let mut ranked: Vec<(f32, u32)> = scored_among(scorer, &keyed(key), rows, kept)
+        .into_iter()
+        .zip(kept.iter().copied())
+        .filter(|&(score, _)| score > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.into_iter().map(|(_, row)| row).collect()
+}
+
+fn make_range(range: std::ops::RangeInclusive<u32>) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
+    let rows: Vec<Candidate> = range
+        .enumerate()
+        .map(|(position, id)| Candidate {
+            position: position as u32,
+            id: WorkerId(u64::from(id)),
+            key: id,
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            ..Candidate::default()
+        })
+        .collect();
+    let n = rows.len() as u32;
+    (rows, (0..n).collect(), (1..=n).collect())
+}
+
+fn take_walk_probes() -> (u32, u32) {
+    (
+        WALK_PROBES.with(|count| count.replace(0)),
+        WALK_FOREIGN_PROBES.with(|count| count.replace(0)),
+    )
+}
+
+#[test]
+fn small_pool_beside_large_many_pools_walks_zero_foreign_members() {
+    let scorer = ConsistentHash::new(None);
+    let (shared, rs, es) = make_range(1..=512);
+    for number in [1u32, 2] {
+        let pool = PoolFacts {
+            pool_size: shared.len() as u32,
+            membership_epoch: 1,
+            engines: view::Engines::new(number, &rs, &es),
+            ..PoolFacts::default()
+        };
+        assert!(scorer.own(&keyed(1), &pool, &shared, &mut |_| true, &mut Vec::new()));
+    }
+    assert!(scorer.ring().marks().1, "shared workers must be MANY_POOLS");
+
+    let (small, r3, e3) = make_range(1001..=1004);
+    let pool3 = PoolFacts {
+        pool_size: small.len() as u32,
+        membership_epoch: 1,
+        engines: view::Engines::new(3, &r3, &e3),
+        ..PoolFacts::default()
+    };
+    let all_small: Vec<u32> = (0..small.len() as u32).collect();
+    let plain = ConsistentHash::new(None);
+    let mut total_probes = 0u32;
+    for key in 1..=64u64 {
+        let mut kept = Vec::new();
+        take_walk_probes();
+        assert!(
+            scorer.own(&keyed(key), &pool3, &small, &mut |_| true, &mut kept),
+            "key {key}: small pool must walk"
+        );
+        let (probes, foreign) = take_walk_probes();
+        assert_eq!(
+            foreign, 0,
+            "key {key}: walk_pool probed {foreign} foreign MANY_POOLS members"
+        );
+        total_probes += probes;
+        assert_eq!(
+            kept,
+            ranked_rows(&plain, key, &small, &all_small),
+            "key {key}: walk must match full-pool score"
+        );
+    }
+    assert!(
+        total_probes <= 64 * 16,
+        "small 4-worker pool scanned {total_probes} ring entries across 64 keys"
+    );
+
+    let (lone, r4, e4) = make_range(2001..=2001);
+    let pool4 = PoolFacts {
+        pool_size: 1,
+        membership_epoch: 1,
+        engines: view::Engines::new(4, &r4, &e4),
+        ..PoolFacts::default()
+    };
+    for key in 1..=32u64 {
+        let mut kept = Vec::new();
+        take_walk_probes();
+        assert!(scorer.own(&keyed(key), &pool4, &lone, &mut |_| true, &mut kept));
+        let (probes, foreign) = take_walk_probes();
+        assert_eq!((probes, foreign), (1, 0), "key {key}: 1-worker pool probes");
+        assert_eq!(kept, [0]);
+    }
+}
+
+#[test]
+fn overlapping_pools_walk_without_foreign_scans_or_fallback() {
+    let scorer = ConsistentHash::new(None);
+    let (shared, rs, es) = make_range(1..=1024);
+    for number in [1u32, 2] {
+        let pool = PoolFacts {
+            pool_size: shared.len() as u32,
+            membership_epoch: 1,
+            engines: view::Engines::new(number, &rs, &es),
+            ..PoolFacts::default()
+        };
+        assert!(scorer.own(&keyed(1), &pool, &shared, &mut |_| true, &mut Vec::new()));
+    }
+    let (third, r3, e3) = make_range(1025..=2048);
+    let pool3 = PoolFacts {
+        pool_size: third.len() as u32,
+        membership_epoch: 1,
+        engines: view::Engines::new(3, &r3, &e3),
+        ..PoolFacts::default()
+    };
+    let all: Vec<u32> = (0..1024).collect();
+    let plain_third = ConsistentHash::new(None);
+    for key in iter::once(3292u64).chain(1..=64) {
+        let mut kept = Vec::new();
+        take_walk_probes();
+        assert!(
+            scorer.own(&keyed(key), &pool3, &third, &mut |_| true, &mut kept),
+            "key {key}: pool 3 must walk without fallback"
+        );
+        let (probes, foreign) = take_walk_probes();
+        assert_eq!(
+            foreign, 0,
+            "key {key}: pool 3 probed {foreign} foreign members"
+        );
+        assert!(
+            probes <= MAX_TARGETS as u32 + 4,
+            "key {key}: pool 3 probed {probes} entries"
+        );
+        assert_eq!(kept, ranked_rows(&plain_third, key, &third, &all));
+    }
+
+    let pool1 = PoolFacts {
+        pool_size: shared.len() as u32,
+        membership_epoch: 1,
+        engines: view::Engines::new(1, &rs, &es),
+        ..PoolFacts::default()
+    };
+    let plain_shared = ConsistentHash::new(None);
+    for key in iter::once(3292u64).chain(1..=64) {
+        let mut kept = Vec::new();
+        take_walk_probes();
+        assert!(
+            scorer.own(&keyed(key), &pool1, &shared, &mut |_| true, &mut kept),
+            "key {key}: pool 1 must walk without fallback after pool 3 joined"
+        );
+        let (probes, foreign) = take_walk_probes();
+        assert_eq!(
+            foreign, 0,
+            "key {key}: pool 1 probed {foreign} foreign members"
+        );
+        assert!(
+            probes <= MAX_TARGETS as u32 + 4,
+            "key {key}: pool 1 probed {probes} entries"
+        );
+        assert_eq!(kept, ranked_rows(&plain_shared, key, &shared, &all));
+    }
+}
+
+#[test]
+fn unordered_candidates_with_places_walk_without_full_pool_fallback() {
+    let mut rows: Vec<Candidate> = (0..64u32)
+        .map(|position| {
+            let id = WorkerId::from_address(&format!("worker-{position}"));
+            Candidate {
+                position,
+                id,
+                key: if position < 8 { 7 } else { id.0 as u32 },
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            }
+        })
+        .collect();
+    assert!(
+        !rows.windows(2).all(|pair| pair[0].id < pair[1].id),
+        "fingerprint ids must be unordered"
+    );
+    let places: FxHashMap<WorkerId, u32> = rows.iter().map(|row| (row.id, row.position)).collect();
+    let (listed, ends): (Vec<u32>, Vec<u32>) = ((0..64).collect(), (1..=64).collect());
+    let pool = PoolFacts {
+        pool_size: 64,
+        membership_epoch: 1,
+        engines: view::Engines::new(1, &listed, &ends),
+        places: Some(&places),
+        ..PoolFacts::default()
+    };
+
+    let scorer = ConsistentHash::new(None);
+    let plain = ConsistentHash::new(None);
+    let all: Vec<u32> = (0..64).collect();
+    let partial: Vec<u32> = (0..64).filter(|i| i % 3 != 0).collect();
+    for key in 1..=64u64 {
+        let mut kept = Vec::new();
+        take_walk_probes();
+        assert!(
+            scorer.own(&keyed(key), &pool, &rows, &mut |_| true, &mut kept),
+            "key {key}: unordered pool with places must walk"
+        );
+        let (_, foreign) = take_walk_probes();
+        assert_eq!(foreign, 0, "key {key}: zero foreign probes");
+        assert_eq!(kept, ranked_rows(&plain, key, &rows, &all), "key {key}");
+
+        kept.clear();
+        assert!(
+            scorer.own(
+                &keyed(key),
+                &pool,
+                &rows,
+                &mut |c| c.position % 3 != 0,
+                &mut kept,
+            ),
+            "key {key}: filtered unordered pool must walk"
+        );
+        assert_eq!(kept, ranked_rows(&plain, key, &rows, &partial), "key {key}");
+    }
+
+    let without_places = PoolFacts {
+        membership_epoch: 2,
+        places: None,
+        ..pool
+    };
+    assert!(
+        !scorer.own(
+            &keyed(1),
+            &without_places,
+            &rows,
+            &mut |_| true,
+            &mut Vec::new()
+        ),
+        "unordered pool without places must fall back"
+    );
+
+    let mut short_places = places.clone();
+    short_places.remove(&rows[0].id);
+    let mismatched = PoolFacts {
+        membership_epoch: 3,
+        places: Some(&short_places),
+        ..pool
+    };
+    assert!(
+        !scorer.own(
+            &keyed(1),
+            &mismatched,
+            &rows,
+            &mut |_| true,
+            &mut Vec::new()
+        ),
+        "mismatched places map length must fall back"
+    );
+
+    let shared_scorer = ConsistentHash::new(None);
+    let (shared, rs, es) = make_range(1..=512);
+    for number in [1u32, 2] {
+        let shared_pool = PoolFacts {
+            pool_size: shared.len() as u32,
+            membership_epoch: 1,
+            engines: view::Engines::new(number, &rs, &es),
+            ..PoolFacts::default()
+        };
+        assert!(shared_scorer.own(
+            &keyed(1),
+            &shared_pool,
+            &shared,
+            &mut |_| true,
+            &mut Vec::new()
+        ));
+    }
+    rows.truncate(16);
+    let sub_places: FxHashMap<WorkerId, u32> =
+        rows.iter().map(|row| (row.id, row.position)).collect();
+    let (sub_listed, sub_ends): (Vec<u32>, Vec<u32>) = ((0..16).collect(), (1..=16).collect());
+    let sub_pool = PoolFacts {
+        pool_size: 16,
+        membership_epoch: 1,
+        engines: view::Engines::new(3, &sub_listed, &sub_ends),
+        places: Some(&sub_places),
+        ..PoolFacts::default()
+    };
+    let sub_all: Vec<u32> = (0..16).collect();
+    let plain_sub = ConsistentHash::new(None);
+    for key in 1..=64u64 {
+        let mut kept = Vec::new();
+        take_walk_probes();
+        assert!(
+            shared_scorer.own(&keyed(key), &sub_pool, &rows, &mut |_| true, &mut kept),
+            "key {key}: unordered subset pool beside MANY_POOLS must walk"
+        );
+        let (_, foreign) = take_walk_probes();
+        assert_eq!(
+            foreign, 0,
+            "key {key}: unordered subset zero foreign probes"
+        );
+        assert_eq!(
+            kept,
+            ranked_rows(&plain_sub, key, &rows, &sub_all),
+            "key {key}: unordered subset parity (including tied keys)"
+        );
+    }
+}
+
+#[test]
+fn pool_rings_respect_membership_changes_key_stability_and_high_numbers() {
+    let scorer = ConsistentHash::new(None);
+    let (shared, rs, es) = make_range(1..=64);
+    let (mut other, ro, eo) = make_range(65..=72);
+    let pool_max = PoolFacts {
+        pool_size: shared.len() as u32,
+        membership_epoch: 1,
+        engines: view::Engines::new(u32::MAX, &rs, &es),
+        ..PoolFacts::default()
+    };
+    let pool_many = PoolFacts {
+        pool_size: other.len() as u32,
+        membership_epoch: 1,
+        engines: view::Engines::new(u32::MAX - 1, &ro, &eo),
+        ..PoolFacts::default()
+    };
+    assert!(scorer.own(
+        &keyed(1),
+        &pool_max,
+        &shared,
+        &mut |_| true,
+        &mut Vec::new()
+    ));
+    let mut kept = Vec::new();
+    take_walk_probes();
+    assert!(scorer.own(&keyed(7), &pool_many, &other, &mut |_| true, &mut kept));
+    assert_eq!(take_walk_probes().1, 0, "high pool numbers must not alias");
+    let plain_other = ConsistentHash::new(None);
+    let all_other: Vec<u32> = (0..other.len() as u32).collect();
+    assert_eq!(kept, ranked_rows(&plain_other, 7, &other, &all_other));
+
+    let gone = other[kept[0] as usize].id;
+    scorer.on_membership(&Membership::Removed(gone));
+    assert!(
+        !scorer.own(
+            &keyed(7),
+            &pool_many,
+            &other,
+            &mut |_| true,
+            &mut Vec::new()
+        ),
+        "removed member must invalidate its pool ring and fall back"
+    );
+    scorer.on_membership(&Membership::Added(gone));
+    kept.clear();
+    take_walk_probes();
+    assert!(scorer.own(&keyed(7), &pool_many, &other, &mut |_| true, &mut kept));
+    assert_eq!(take_walk_probes().1, 0);
+    assert_eq!(kept, ranked_rows(&plain_other, 7, &other, &all_other));
+
+    let mut mixed = other.clone();
+    mixed[0].id = shared[0].id;
+    mixed[0].key = 999_999;
+    let mixed_places: FxHashMap<WorkerId, u32> =
+        mixed.iter().map(|row| (row.id, row.position)).collect();
+    let pool_mixed = PoolFacts {
+        pool_size: mixed.len() as u32,
+        membership_epoch: 2,
+        engines: view::Engines::new(10, &ro, &eo),
+        places: Some(&mixed_places),
+        ..PoolFacts::default()
+    };
+    kept.clear();
+    assert!(scorer.own(&keyed(11), &pool_mixed, &mixed, &mut |_| true, &mut kept));
+    let expected = ranked_rows(&scorer, 11, &mixed, &all_other);
+    assert_eq!(
+        kept, expected,
+        "pool ring must use each worker's joined ring key"
+    );
+    other[0].id = other[1].id;
+    assert!(
+        !scorer.own(
+            &keyed(7),
+            &PoolFacts {
+                membership_epoch: 3,
+                ..pool_many
+            },
+            &other,
+            &mut |_| true,
+            &mut Vec::new()
+        ),
+        "duplicate ids must not walk"
+    );
+}
