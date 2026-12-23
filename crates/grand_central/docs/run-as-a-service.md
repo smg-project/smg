@@ -129,7 +129,8 @@ The gateway refuses to start with the address in these cases, among others:
 - without `--grand-central on`;
 - on a system other than Linux or macOS;
 - together with the gateway's own worker URLs: `--worker-urls`, `--encode`, `--prefill` or `--decode`;
-- together with `--service-discovery` or `--discovery-provider`.
+- together with `--service-discovery` or `--discovery-provider`;
+- together with ZMQ worker settings: `ipc://` or `tcp://` URLs, a ZMQ connection mode, `--zmq-engine-count`, `--decode-zmq-engine-count` or `--zmq-startup-timeout-secs`.
 
 A gateway with `--backend openai`, `--backend anthropic` or `--backend gemini` needs `--enable-igw` to follow a controller.
 A gateway that forwards only to one of these providers uses no routing policy.
@@ -420,7 +421,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
-| Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
+| Reach a worker over ZMQ | The gateway refuses `--grand-central-address` beside ZMQ settings, and the controller refuses ZMQ workers. That wire is host-local to one gateway. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
