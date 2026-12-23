@@ -7,7 +7,7 @@ use std::{
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -15,7 +15,7 @@ use std::{
 use axum::{routing::get, Json, Router};
 use smg_worker::{
     identity::{
-        basic::{ConnectionMode, Worker},
+        basic::{ConnectionMode, RequestCompletionSink, Worker},
         builder::BasicWorkerBuilder,
     },
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
@@ -38,7 +38,7 @@ use super::{
 use crate::{
     engine::{
         decision::Pair,
-        framework::admission::{DeferredDrops, NOT_READY},
+        framework::admission::{at_the_suspended_merge, DeferredDrops, NOT_READY},
     },
     stages::cost_terms::{CostTerm, LoadField},
     tracking::{
@@ -983,6 +983,103 @@ async fn transient_url_panic_retries_missed_report_on_unrelated_publication_and_
             .overloaded(Role::Single, (ids[0], 0)),
         Some(false),
         "sweep must retry failed w0 against latest snapshot and apply P3"
+    );
+    assert!(limits.open());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn transient_url_panic_retains_published_snapshot_across_monitor_stop() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+    let workers: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|at| {
+            let w = panicking_reads(ready_worker(&url_of(at), MODEL), Arc::clone(&masks[at]));
+            assert!(registry.register(Arc::clone(&w)).is_some());
+            w
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for w in &workers {
+        monitor.apply_pushed_load(w, 0, &QueuedSample(10), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let initial = monitor.load_snapshot();
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&limits, 0, (&list, &*ids, None), Some(&initial), &clock, t0);
+    assert_eq!(admitted.reported(&initial, &clock, t0), 0);
+    assert!(!limits.open());
+
+    let t1 = t0 + Duration::from_millis(50);
+    monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(9), t1);
+    monitor.flush_pushed_for_test();
+    let p_prime = monitor.load_snapshot();
+    masks[1].store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&p_prime, &clock, t1), 1);
+
+    let t2 = t1 + Duration::from_millis(50);
+    for w in &workers {
+        monitor.apply_pushed_load(w, 0, &QueuedSample(0), t2);
+    }
+    monitor.flush_pushed_for_test();
+    let p_idle = monitor.load_snapshot();
+    masks[0].store(PANIC_URL, SeqCst);
+    masks[1].store(PANIC_URL | PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&p_idle, &clock, t2), 3);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true)
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(true)
+    );
+
+    masks[0].store(0, SeqCst);
+    masks[1].store(0, SeqCst);
+    monitor.stop().await;
+    let stopped = monitor.load_snapshot();
+    assert!(
+        stopped.is_empty(),
+        "monitor stop must publish an empty snapshot"
+    );
+    let t3 = t2 + Duration::from_millis(50);
+    assert_eq!(admitted.reported(&stopped, &clock, t3), 0);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false),
+        "non-suspended w0 must retain missed published idle snapshot across monitor stop"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false),
+        "non-suspended w1 must retain missed published idle snapshot across monitor stop when restate also failed"
     );
     assert!(limits.open());
 }
@@ -3562,6 +3659,7 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
         })
     };
     let s_busy = snap_for(10, t0);
+    let s_stale_idle = snap_for(0, t0 + Duration::from_millis(500));
     let s_idle = snap_for(0, t0 + Duration::from_secs(1));
     let s_idle_weak = Arc::downgrade(&s_idle);
 
@@ -3583,6 +3681,9 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
         }
         feed.changed().await.expect("withdrawal published");
     };
+    let stale_pub = s_stale_idle
+        .publication_at(&worker_url, wb.as_ref())
+        .expect("stale idle pub");
     let idle_pub = s_idle
         .publication_at(&worker_url, wb.as_ref())
         .expect("idle pub");
@@ -3590,8 +3691,8 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
         .publication_at(&worker_url, wb.as_ref())
         .expect("withdrawn pub");
     assert!(
-        withdrawn_pub > idle_pub,
-        "withdrawal must carry a newer publication than retained idle snapshot"
+        withdrawn_pub > idle_pub && idle_pub > stale_pub,
+        "withdrawal must carry a newer publication than retained and stale idle snapshots"
     );
     let withdrawn_weak = Arc::downgrade(&withdrawn);
 
@@ -3708,6 +3809,25 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
         withdrawn_weak.strong_count(),
         0,
         "recovery sweep must release merged withdrawal snapshot once applied"
+    );
+    assert_eq!(
+        admitted.kept.lock().workers[&(id_b, 1)].publication,
+        withdrawn_pub,
+        "recovery sweep must apply the merged withdrawal publication rather than dropping it unread"
+    );
+    assert_eq!(
+        admitted.reported(&s_stale_idle, &clock, t0 + Duration::from_secs(5)),
+        0
+    );
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        0,
+        "replaying an older idle snapshot after withdrawal recovery must be ignored"
+    );
+    assert_eq!(
+        admitted.kept.lock().workers[&(id_b, 1)].publication,
+        withdrawn_pub,
+        "older idle snapshot must not overwrite applied withdrawal publication"
     );
     drop((deferred, list_p1, token_b, list_b));
     server.abort_all();
@@ -3908,4 +4028,349 @@ fn nested_load_defer_defers_replayed_url_read_panic_payload_on_recovery_sweep() 
         "retained idle snapshot must still replay after the nested read panic clears"
     );
     drop((deferred, outer_workers, other_list, token_b, list_b));
+}
+
+#[test]
+fn suspended_rebind_preserves_retry_by_registration_across_duplicate_lists() {
+    let url_b = "http://suspend-dup-b:8000";
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let wb = panicking_reads(ready_worker(url_b, MODEL), Arc::clone(&mask_b));
+    let wc = ready_worker(url_b, MODEL);
+    let wa = ready_worker(url_b, MODEL);
+    wa.set_status(WorkerStatus::NotReady);
+    let id_b = worker_id(&*wb);
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap_for = |queued: i32, at: Instant, src: &Arc<dyn Worker>| {
+        let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        load.sampled_at = Some(at);
+        LoadSnapshot::from_loads_with_sources_for_test(vec![(url_b.to_owned(), load)], |u| {
+            (u == url_b).then(|| Arc::clone(src))
+        })
+    };
+    let v1_idle = snap_for(0, t0, &wb);
+    let v2_busy = snap_for(10, t0 + Duration::from_secs(1), &wb);
+    let pub_1 = v1_idle
+        .publication_at(url_b, wb.as_ref())
+        .expect("v1 publication");
+    let pub_2 = v2_busy
+        .publication_at(url_b, wb.as_ref())
+        .expect("v2 publication");
+    assert!(pub_2 > pub_1);
+    let v2_weak = Arc::downgrade(&v2_busy);
+
+    let mut admitted = Admitted::new(2);
+    admitted.admit(
+        "a",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "pair",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits_a = admitted.load_limits(0, MODEL).expect("a");
+    let limits_pair = admitted.load_limits(1, "model-b").expect("pair");
+    let mut deferred = DeferredDrops::default();
+
+    let list_b1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wb)]);
+    let token_b1 = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_b1, Some(Arc::downgrade(&token_b1)), &[id_b], None),
+        Some(&v2_busy),
+        (&clock, t0),
+        &mut deferred,
+    );
+
+    let list_c: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wc)]);
+    let token_c = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_c, Some(Arc::downgrade(&token_c)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_millis(10)),
+        &mut deferred,
+    );
+
+    let list_b2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wb)]);
+    let token_b2 = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_b2, Some(Arc::downgrade(&token_b2)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_millis(20)),
+        &mut deferred,
+    );
+
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa)]);
+    let token_a = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_a, Some(Arc::downgrade(&token_a)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_millis(30)),
+        &mut deferred,
+    );
+    drop((token_a, list_a));
+
+    let other = ready_worker("http://suspend-dup-other:8000", "model-b");
+    let other_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+    let other_ids = [worker_id(&*other)];
+    mask_b.store(PANIC_URL, SeqCst);
+    let (_, faults) = admitted.staffed_into_pools(
+        &limits_pair,
+        &[Some((0, (&other_list, None, &other_ids, None, 0)))],
+        Some(&v2_busy),
+        (&clock, t0 + Duration::from_secs(1)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(faults, 1);
+    drop(v2_busy);
+    assert_eq!(v2_weak.strong_count(), 1);
+
+    drop((token_b1, list_b1));
+    assert_eq!(
+        admitted.reported(&v1_idle, &clock, t0 + Duration::from_secs(2)),
+        0
+    );
+    let v2_after_delayed = v2_weak.strong_count();
+
+    drop((token_c, list_c));
+    mask_b.store(0, SeqCst);
+    let (swept, sweep_faults) = admitted.swept(&clock, t0 + Duration::from_secs(3));
+    drop(swept);
+    assert_eq!(sweep_faults, 0);
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        0,
+        "recovering B via B2 must replay retained busy v2 rather than delayed idle v1 from latest"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits_a, Some(-100))
+            .overloaded(Role::Single, (id_b, 0)),
+        Some(true),
+        "recovered B2 must stay overloaded under v2"
+    );
+    assert_eq!(
+        admitted.kept.lock().workers[&(id_b, 0)].publication,
+        pub_2,
+        "recovered B2 must carry v2 publication"
+    );
+    assert_eq!(
+        v2_after_delayed, 1,
+        "delayed v1 seeing C ahead of B2 must preserve B's retained v2"
+    );
+    assert_eq!(
+        v2_weak.strong_count(),
+        0,
+        "recovery sweep must release v2 once applied"
+    );
+    drop((deferred, other_list, token_b2, list_b2));
+}
+
+#[test]
+fn suspended_merge_defers_upgraded_list_drop_past_outermost_kept_lock() {
+    #[derive(Debug)]
+    struct ReenterUsesOnDrop {
+        admitted: Arc<Admitted>,
+        saw_locked: Arc<AtomicBool>,
+        uses_ran: Arc<AtomicUsize>,
+    }
+
+    impl RequestCompletionSink for ReenterUsesOnDrop {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for ReenterUsesOnDrop {
+        fn drop(&mut self) {
+            if self.admitted.is_locked() {
+                self.saw_locked.store(true, SeqCst);
+            }
+            let mut seen = 0usize;
+            self.admitted.uses(|_| seen += 1);
+            self.uses_ran.fetch_add(seen.max(1), SeqCst);
+        }
+    }
+
+    let run_case = |nested: bool| {
+        let mut outer = Admitted::new(1);
+        outer.admit(
+            "outer",
+            (i32::MIN, -1),
+            vec![queued_and_sent(5.0)],
+            COUNT_ONLY,
+            [0],
+        );
+        let outer = Arc::new(outer);
+        let outer_limits = outer.load_limits(0, MODEL).expect("outer");
+
+        let mut inner = Admitted::new(2);
+        inner.admit(
+            "a",
+            (i32::MIN, -1),
+            vec![queued_and_sent(5.0)],
+            COUNT_ONLY,
+            [0],
+        );
+        inner.admit(
+            "pair",
+            (i32::MIN, -1),
+            vec![queued_and_sent(5.0)],
+            COUNT_ONLY,
+            [0],
+        );
+        let inner = Arc::new(inner);
+        let limits_a = inner.load_limits(0, MODEL).expect("a");
+        let limits_pair = inner.load_limits(1, "model-b").expect("pair");
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        let outer_w = ready_worker("http://suspend-drop-outer:8000", MODEL);
+        let outer_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&outer_w)]);
+        let outer_ids = [worker_id(&*outer_w)];
+        outer.staffed(
+            &outer_limits,
+            0,
+            (&outer_list, &outer_ids, None),
+            None,
+            &clock,
+            t0,
+        );
+
+        let target = if nested {
+            Arc::clone(&outer)
+        } else {
+            Arc::clone(&inner)
+        };
+        let saw_locked = Arc::new(AtomicBool::new(false));
+        let uses_ran = Arc::new(AtomicUsize::new(0));
+        let url_b = "http://suspend-drop-b:8000";
+        let inner_b = ready_worker(url_b, MODEL);
+        inner_b.set_completion_sink(Some(Arc::new(ReenterUsesOnDrop {
+            admitted: target,
+            saw_locked: Arc::clone(&saw_locked),
+            uses_ran: Arc::clone(&uses_ran),
+        })));
+        let mask_b = Arc::new(AtomicU8::new(0));
+        let wb = panicking_reads(inner_b, Arc::clone(&mask_b));
+        let wa = ready_worker(url_b, MODEL);
+        wa.set_status(WorkerStatus::NotReady);
+        let id_b = worker_id(&*wb);
+
+        let snap_for = |queued: i32, at: Instant| {
+            let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+            load.sampled_at = Some(at);
+            LoadSnapshot::from_loads_with_sources_for_test(vec![(url_b.to_owned(), load)], |u| {
+                (u == url_b).then(|| Arc::clone(&wb))
+            })
+        };
+        let s_busy = snap_for(10, t0);
+        let s_idle = snap_for(0, t0 + Duration::from_secs(1));
+
+        let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wb)]);
+        let token_b = Arc::new(());
+        let mut deferred = DeferredDrops::default();
+        inner.staffed_into(
+            &limits_a,
+            0,
+            (&list_b, Some(Arc::downgrade(&token_b)), &[id_b], None),
+            Some(&s_busy),
+            (&clock, t0),
+            &mut deferred,
+        );
+
+        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa)]);
+        let token_a = Arc::new(());
+        inner.staffed_into(
+            &limits_a,
+            0,
+            (&list_a, Some(Arc::downgrade(&token_a)), &[id_b], None),
+            None,
+            (&clock, t0 + Duration::from_millis(10)),
+            &mut deferred,
+        );
+        drop(deferred);
+        drop((token_a, list_a));
+
+        let other = ready_worker("http://suspend-drop-other:8000", "model-b");
+        let other_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+        let other_ids = [worker_id(&*other)];
+        let mut deferred2 = DeferredDrops::default();
+        mask_b.store(PANIC_URL, SeqCst);
+        let (_, faults) = inner.staffed_into_pools(
+            &limits_pair,
+            &[Some((0, (&other_list, None, &other_ids, None, 0)))],
+            Some(&s_busy),
+            (&clock, t0 + Duration::from_secs(1)),
+            &mut deferred2,
+            (|_| true, |_| {}),
+        );
+        assert_eq!(faults, 1);
+        drop(deferred2);
+
+        assert_eq!(
+            Arc::strong_count(&wb),
+            2,
+            "only local wb and list_b may strongly reference wb"
+        );
+        drop(wb);
+        assert_eq!(Arc::strong_count(&list_b), 1);
+
+        let (tx, rx) = mpsc::channel();
+        let inner_run = Arc::clone(&inner);
+        let outer_run = Arc::clone(&outer);
+        let ran_in_cb = Arc::clone(&uses_ran);
+        let handle = std::thread::spawn(move || {
+            at_the_suspended_merge(move || drop((token_b, list_b)));
+            if nested {
+                outer_run.uses(|_| {
+                    assert_eq!(
+                        inner_run.reported(&s_idle, &clock, t0 + Duration::from_secs(2)),
+                        0
+                    );
+                    assert_eq!(
+                        ran_in_cb.load(SeqCst),
+                        0,
+                        "worker destructor must stay deferred until outer kept unlocks"
+                    );
+                });
+            } else {
+                assert_eq!(
+                    inner_run.reported(&s_idle, &clock, t0 + Duration::from_secs(2)),
+                    0
+                );
+            }
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "nested={nested}: reported deadlocked when worker completion sink called admission_load_limits during suspended merge"
+        );
+        handle.join().expect("worker thread must not panic");
+        assert!(
+            !saw_locked.load(SeqCst),
+            "nested={nested}: worker completion sink must run after outermost kept unlocks"
+        );
+        assert!(
+            uses_ran.load(SeqCst) >= 1,
+            "nested={nested}: worker completion sink must have dropped and called uses"
+        );
+        drop((outer_list, other_list));
+    };
+
+    run_case(false);
+    run_case(true);
 }

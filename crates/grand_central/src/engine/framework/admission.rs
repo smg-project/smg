@@ -1409,6 +1409,7 @@ thread_local! {
     static AHEAD_JOIN_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AHEAD_RELEASE_STEP: RefCell<Option<AheadReleaseStep>> = const { RefCell::new(None) };
     static UNOBSERVABLE_RECHECK_STEP: RefCell<Option<UnobservableRecheckStep>> = const { RefCell::new(None) };
+    static SUSPENDED_MERGE_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1466,6 +1467,22 @@ fn run_the_unobservable_recheck_step(contended: bool) {
 #[cfg(test)]
 pub(crate) fn at_the_put_out_look(step: impl FnOnce() + 'static) {
     tests::look::at_the_look(step);
+}
+
+#[cfg(test)]
+pub(crate) fn at_the_suspended_merge(step: impl FnOnce() + 'static) {
+    SUSPENDED_MERGE_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_suspended_merge_step() {
+    if let Some(step) = SUSPENDED_MERGE_STEP
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        step();
+    }
 }
 
 const AHEAD_ACTIVE: u8 = 0;
@@ -1668,11 +1685,28 @@ impl Drop for Member {
 
 type Key = (WorkerId, u16);
 
-/// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
+/// Panic payloads and upgraded lists deferred under `kept`; declare before `kept.lock()`.
 #[derive(Default)]
 pub(super) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
+    pub(super) lists: Vec<Workers>,
     pub(super) faults: u64,
+}
+
+#[cold]
+#[inline(never)]
+fn drop_lists(lists: &mut Vec<Workers>) {
+    let mut first = None;
+    for list in lists.drain(..) {
+        if thread::panicking() || first.is_some() {
+            contained(|| drop(list));
+        } else {
+            first = catch_unwind(AssertUnwindSafe(|| drop(list))).err();
+        }
+    }
+    if let Some(panic) = first {
+        resume_unwind(panic);
+    }
 }
 
 impl Drop for DeferredPayloads {
@@ -1681,15 +1715,19 @@ impl Drop for DeferredPayloads {
         if !self.payloads.is_empty() {
             release_all(self.payloads.drain(..));
         }
+        if !self.lists.is_empty() {
+            drop_lists(&mut self.lists);
+        }
     }
 }
 
 thread_local! {
     static LOAD_DEFER: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static LOAD_PAYS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
+    static LOAD_LISTS: RefCell<Vec<Workers>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Defers `Worker::load` panic payloads caught under `kept`; declare before `kept.lock()`.
+/// Defers panic payloads and upgraded lists under `kept`; declare before `kept.lock()`.
 pub(super) struct LoadDefer<'a> {
     active: bool,
     sink: &'a mut DeferredPayloads,
@@ -1723,8 +1761,17 @@ impl Drop for LoadDefer<'_> {
             if next_d == 0 && l > 0 {
                 let _ = LOAD_PAYS.try_with(|v| {
                     let mut v = v.borrow_mut();
-                    self.sink.payloads.extend(v.drain(..));
-                    *v = Vec::new();
+                    if !v.is_empty() {
+                        self.sink.payloads.extend(v.drain(..));
+                        *v = Vec::new();
+                    }
+                });
+                let _ = LOAD_LISTS.try_with(|v| {
+                    let mut v = v.borrow_mut();
+                    if !v.is_empty() {
+                        self.sink.lists.extend(v.drain(..));
+                        *v = Vec::new();
+                    }
                 });
                 s.set((0, 0));
             } else {
@@ -1757,6 +1804,33 @@ pub(super) fn defer_or_release(payload: Box<dyn Any + Send>) {
             release(p);
         } else {
             std::mem::forget(p);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn defer_list(list: Workers) {
+    let mut slot = Some(list);
+    let mut drop_now = false;
+    let _ = LOAD_DEFER.try_with(|s| {
+        let (d, l) = s.get();
+        if d == 0 {
+            drop_now = true;
+            return;
+        }
+        let _ = LOAD_LISTS.try_with(|v| {
+            if let Some(list) = slot.take() {
+                v.borrow_mut().push(list);
+                s.set((d, l + 1));
+            }
+        });
+    });
+    if let Some(list) = slot {
+        if drop_now {
+            drop(list);
+        } else {
+            std::mem::forget(list);
         }
     }
 }
@@ -1951,8 +2025,8 @@ impl Held {
         );
         let read_ok = read.is_some();
         if was_pending && read_ok {
-            if let Some(slot) = retry.get_mut(&key) {
-                *slot = None;
+            if let Some(snaps) = retry.get_mut(&key) {
+                snaps.clear();
             }
         }
         let step = (|| {
@@ -2519,38 +2593,49 @@ fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
     workers.upgrade()
 }
 
-type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
+type RetrySnap = (Weak<dyn Worker>, u64, Arc<LoadSnapshot>);
+type RetrySnaps = Vec<RetrySnap>;
+type RetryMap = FxHashMap<Key, RetrySnaps>;
 
 fn retain_snapshot(
-    slot: &mut Option<Arc<LoadSnapshot>>,
+    snaps: &mut RetrySnaps,
     url: &str,
-    worker: &dyn Worker,
+    worker: &Arc<dyn Worker>,
     min_pub: u64,
     given: Option<&Arc<LoadSnapshot>>,
 ) {
     let Some(new) = given.filter(|loads| !loads.is_empty()) else {
         return;
     };
-    if slot.as_ref().is_some_and(|old| Arc::ptr_eq(old, new)) {
-        return;
-    }
-    let Some(new_pub) = new.publication_at(url, worker) else {
+    let Some(new_pub) = new.publication_at(url, worker.as_ref()) else {
         return;
     };
     if new_pub <= min_pub {
         return;
     }
-    let replace = match slot.as_ref() {
-        None => true,
-        Some(old) => {
-            let retained_pub = old.publication_at(url, worker).unwrap_or(0);
-            new_pub > retained_pub
-                || (new_pub == retained_pub && new.cursor().is_after(old.cursor()))
+    if let Some((_, retained_pub, old)) = snaps
+        .iter_mut()
+        .find(|(w, ..)| std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(worker)))
+    {
+        if Arc::ptr_eq(old, new) {
+            return;
         }
-    };
-    if replace {
-        *slot = Some(Arc::clone(new));
+        if new_pub > *retained_pub
+            || (new_pub == *retained_pub && new.cursor().is_after(old.cursor()))
+        {
+            *retained_pub = new_pub;
+            *old = Arc::clone(new);
+        }
+    } else {
+        snaps.push((Arc::downgrade(worker), new_pub, Arc::clone(new)));
     }
+}
+
+fn retained_for(snaps: &[RetrySnap], worker: &Arc<dyn Worker>) -> Option<Arc<LoadSnapshot>> {
+    snaps
+        .iter()
+        .find(|(w, ..)| std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(worker)))
+        .map(|(_, _, snap)| Arc::clone(snap))
 }
 
 fn retain_retry(
@@ -2560,21 +2645,15 @@ fn retain_retry(
     given: Option<&Arc<LoadSnapshot>>,
     published: Option<&Arc<LoadSnapshot>>,
 ) {
-    let slot = retry.entry(key).or_insert(None);
+    let snaps = retry.entry(key).or_default();
     retain_snapshot(
-        slot,
+        snaps,
         &held.filed,
-        held.worker.as_ref(),
+        &held.worker,
         held.publication,
         published,
     );
-    retain_snapshot(
-        slot,
-        &held.filed,
-        held.worker.as_ref(),
-        held.publication,
-        given,
-    );
+    retain_snapshot(snaps, &held.filed, &held.worker, held.publication, given);
 }
 
 fn merge_suspended_publication(
@@ -2586,45 +2665,39 @@ fn merge_suspended_publication(
     if published.is_empty() || retry.is_empty() {
         return;
     }
-    for (&key, slot) in retry.iter_mut() {
+    for (&key, snaps) in retry.iter_mut() {
         if !workers.get(&key).is_some_and(|h| h.rebind_failed) {
             continue;
         }
-        let Some((list, at, url)) = known
-            .iter()
-            .flat_map(|known| known.lists.iter().flatten())
-            .find_map(|entry| {
-                let (at, _, url) = entry.3.iter().find(|(_, named, _)| *named == key)?;
-                let list = listed_upgrade(entry)?;
-                Some((list, *at as usize, url))
-            })
-        else {
-            *slot = None;
-            continue;
-        };
-        if let Some(stands) = list.get(at) {
-            if slot
-                .as_ref()
-                .is_some_and(|old| old.publication_at(url, stands.as_ref()).is_none())
-            {
-                *slot = None;
+        snaps.retain(|(w, ..)| w.strong_count() != 0);
+        for entry in known.iter().flat_map(|known| known.lists.iter().flatten()) {
+            let Some((at, _, url)) = entry.3.iter().find(|(_, named, _)| *named == key) else {
+                continue;
+            };
+            let Some(list) = listed_upgrade(entry) else {
+                continue;
+            };
+            #[cfg(test)]
+            run_the_suspended_merge_step();
+            if let Some(stands) = list.get(*at as usize) {
+                retain_snapshot(snaps, url, stands, 0, Some(published));
             }
-            retain_snapshot(slot, url, stands.as_ref(), 0, Some(published));
+            defer_list(list);
         }
     }
 }
 
 fn prune_retry_for_worker(retry: &mut RetryMap, key: Key, held: &Held, drop_empty: bool) {
-    let Some(slot) = retry.get_mut(&key) else {
+    let Some(snaps) = retry.get_mut(&key) else {
         return;
     };
-    if slot.as_ref().is_some_and(|snap| {
-        snap.publication_at(&held.filed, held.worker.as_ref())
-            .is_none()
-    }) {
-        *slot = None;
-    }
-    if drop_empty && slot.is_none() {
+    snaps.retain(|(w, _, snap)| {
+        std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(&held.worker))
+            && snap
+                .publication_at(&held.filed, held.worker.as_ref())
+                .is_some()
+    });
+    if drop_empty && snaps.is_empty() {
         retry.remove(&key);
     }
 }
@@ -2692,10 +2765,10 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: Parked,
-    /// Keys whose last report read, restate, or automatic rebind failed, with any unread matching
-    /// snapshot; publications and sweeps force them, never `Update::Refresh`. A continuing key
-    /// leaves only when a pass that reread and restated it ends, or sooner on retire, a rebind
-    /// (a suspended key keeps a matching snapshot), or a failed rebind in follower mode.
+    /// Keys whose last report read, restate, or automatic rebind failed, with unread snapshots
+    /// kept by registration; publications and sweeps force them, never `Update::Refresh`. A
+    /// continuing key leaves when reread and restated, or sooner on retire, a rebind (a suspended
+    /// key keeps its target's snapshot), or a failed rebind in follower mode.
     retry: RetryMap,
     share_changed: bool,
 }
@@ -3440,8 +3513,8 @@ impl Admitted {
             retry,
             ..
         } = &mut *kept;
-        for slot in retry.values_mut() {
-            *slot = None;
+        for snaps in retry.values_mut() {
+            snaps.clear();
         }
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
@@ -4005,10 +4078,10 @@ impl Admitted {
                 if let Some(held) = workers.get_mut(key) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
-                        let (at, _, url) = keys.iter().find(|(_, named, _)| named == key)?;
-                        Some((list.get(*at as usize)?, url))
+                        let (at, _, _) = keys.iter().find(|(_, named, _)| named == key)?;
+                        list.get(*at as usize)
                     });
-                    if let Some((stands, stands_url)) = stands {
+                    if let Some(stands) = stands {
                         let (was_suspended, old_ranks, wake) =
                             (held.rebind_failed, held.ranks, self.in_flight_wake.get());
                         let run = AssertUnwindSafe(|| {
@@ -4020,16 +4093,22 @@ impl Admitted {
                             if self.hears_no_report.load(Relaxed) {
                                 retry.remove(key);
                             } else {
-                                let slot = retry.entry(*key).or_insert(None);
-                                if first
-                                    || slot.as_ref().is_some_and(|old| {
-                                        old.publication_at(stands_url, stands.as_ref()).is_none()
-                                    })
-                                {
-                                    *slot = None;
+                                let snaps = retry.entry(*key).or_default();
+                                if first {
+                                    snaps.clear();
                                 }
-                                retain_snapshot(slot, stands_url, stands.as_ref(), 0, latest_arc);
-                                retain_snapshot(slot, stands_url, stands.as_ref(), 0, given);
+                                snaps.retain(|(w, ..)| w.strong_count() != 0);
+                                for (list, keys) in &alive {
+                                    let Some((at, _, url)) =
+                                        keys.iter().find(|(_, named, _)| named == key)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(worker) = list.get(*at as usize) {
+                                        retain_snapshot(snaps, url, worker, 0, latest_arc);
+                                        retain_snapshot(snaps, url, worker, 0, given);
+                                    }
+                                }
                             }
                             if first {
                                 mark_dirty(dirty, *key, held.ranks);
@@ -4117,13 +4196,16 @@ impl Admitted {
             } else {
                 retry.clone()
             };
-            let mut visit = |key: Key, pend: Option<Option<Arc<LoadSnapshot>>>| {
+            let mut visit = |key: Key, pend: Option<RetrySnaps>| {
                 let Some(held) = workers.get_mut(&key) else {
                     return;
                 };
                 let old = held.valid_through;
                 let was_pending = pend.is_some();
-                let retained = pend.flatten().filter(|_| !no_report);
+                let retained = pend
+                    .as_deref()
+                    .filter(|_| !no_report)
+                    .and_then(|snaps| retained_for(snaps, &held.worker));
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
                 let (until, woke, _) = held.step_update(
                     key,
@@ -4169,9 +4251,10 @@ impl Admitted {
                 let old = held.valid_through;
                 let pend = !refresh && retry.contains_key(&key);
                 let retained = pend
-                    .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
+                    .then(|| retry.get(&key))
                     .flatten()
-                    .filter(|_| !no_report);
+                    .filter(|_| !no_report)
+                    .and_then(|snaps| retained_for(snaps, &held.worker));
                 let pub_snap = published_arc.or_else(|| pend.then_some(latest_heard).flatten());
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
@@ -4252,7 +4335,7 @@ impl Admitted {
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
                     park_due(held, now_micros);
-                    retry.entry(key).or_insert(None);
+                    retry.entry(key).or_default();
                     continue;
                 };
                 if until == 0 {
@@ -4334,7 +4417,7 @@ impl Admitted {
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
-                            retry.entry(key).or_insert(None);
+                            retry.entry(key).or_default();
                         }
                     }
                 }
