@@ -85,6 +85,8 @@ thread_local! {
     static LOAD_READS: Cell<usize> = const { Cell::new(0) };
 }
 
+// Every read of a row's load in this file goes through here, so the test that a stage reads no
+// load it does not declare sees each one.
 #[inline(always)]
 fn read_load(candidate: &Candidate) -> Option<&LoadRow> {
     #[cfg(test)]
