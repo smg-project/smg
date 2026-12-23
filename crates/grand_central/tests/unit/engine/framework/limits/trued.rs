@@ -500,7 +500,7 @@ fn a_reconstructed_overflow_charge_debits_positive_deltas_to_the_overflow_bucket
         tokens_out: 30,
         tokens_cached: 10,
     };
-    super::super::true_up(&by_kind, true, retry, counts, || MINUTE);
+    super::super::true_up(&by_kind, true, retry, counts, false, || MINUTE);
     let Slot::ByKind(Counters::Tenants(kind_table)) = &by_kind[0].state().counters else {
         panic!("a by-kind tenant table");
     };
