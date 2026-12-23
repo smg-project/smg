@@ -55,8 +55,8 @@ pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
     AFTER_INSERT_UNLOCK.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
-#[cfg(feature = "controller")]
-pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
+#[cfg(any(feature = "controller", feature = "in-process"))]
+pub(crate) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
     BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
@@ -1357,4 +1357,53 @@ fn dispatches_past_the_folds_most_from_many_threads_leave_the_lanes_their_share(
         let counted = FOLDED + RANK_CREDIT_KEPT;
         assert_eq!(row.words_for_test(), (counted, counted, 0, 0));
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn read_overlap_retries_reservation_outside_lane_locks_when_concurrent_records_arrive() {
+    use std::sync::atomic::AtomicBool;
+
+    let row = Arc::new(RankCredit::default());
+    row.record(90, SendSize::stated(100));
+
+    let mut caps = vec![OverlapCap {
+        cutoff: 100,
+        cap: 10_000,
+        reqs: 0,
+        ph: true,
+        depth: false,
+    }];
+    let mut buf = OverlapBuf::new();
+    buf.sends.reserve_exact(17);
+    assert_eq!(buf.sends.capacity(), 17);
+
+    let retried = Arc::new(AtomicBool::new(false));
+    let locks_dropped = Arc::new(AtomicBool::new(false));
+    let row_hook = Arc::clone(&row);
+    let retried_hook = Arc::clone(&retried);
+    let dropped_hook = Arc::clone(&locks_dropped);
+    on_next_lock_lanes_pause(move || {
+        for i in 0..17u64 {
+            row_hook.record(91 + (i % 8), SendSize::stated(100));
+        }
+        let row_check = Arc::clone(&row_hook);
+        on_next_lock_lanes_pause(move || {
+            retried_hook.store(true, Ordering::SeqCst);
+            dropped_hook.store(!row_check.lanes_held_for_test(), Ordering::SeqCst);
+        });
+    });
+
+    let rd = row.read_overlap((80, None), (&mut caps, &mut buf), None, None);
+    assert!(
+        retried.load(Ordering::SeqCst),
+        "must drop lane locks and retry reservation outside locks when 17+ records arrive pre-lock"
+    );
+    assert!(
+        locks_dropped.load(Ordering::SeqCst),
+        "all lane locks must be released before reserving and retrying"
+    );
+    assert!(buf.sends.capacity() >= 18);
+    assert_eq!(rd.sent.requests, 18);
+    assert_eq!(rd.matched, 1_800);
 }

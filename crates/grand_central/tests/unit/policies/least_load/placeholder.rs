@@ -4449,3 +4449,622 @@ fn read_overlap_preserves_order_invariance_monotonicity_and_valid_assignment_bou
         }
     }
 }
+
+#[test]
+fn five_rank_ten_send_placeholder_cutoff_advance_prices_29372_without_budget_cutoff() {
+    use crate::load::load_report::OverlapCap;
+
+    const MEAN: u32 = 1_024;
+    let row = RankCredit::default();
+    let raw_sends = [
+        (33u64, 4_500u32),
+        (43, 2_000),
+        (40, 2_000),
+        (76, 3_000),
+        (20, 1_200),
+        (47, 4_500),
+        (57, 600),
+        (51, 3_000),
+        (61, 2_000),
+        (82, 3_000),
+    ];
+    let mut s_tok = 0u64;
+    for (at, w) in raw_sends {
+        row.record(at, SendSize::stated(w));
+        s_tok += u64::from(w);
+    }
+
+    let mut scratch = Default::default();
+    for ph_cut in [60u64, 80u64] {
+        let mut caps = vec![
+            OverlapCap {
+                cutoff: 40,
+                cap: 3_000,
+                reqs: 2,
+                ph: false,
+                depth: false,
+            },
+            OverlapCap {
+                cutoff: 60,
+                cap: 1_500,
+                reqs: 1,
+                ph: false,
+                depth: false,
+            },
+            OverlapCap {
+                cutoff: ph_cut,
+                cap: 4_000,
+                reqs: 0,
+                ph: true,
+                depth: false,
+            },
+            OverlapCap {
+                cutoff: 80,
+                cap: 1_500,
+                reqs: 1,
+                ph: false,
+                depth: false,
+            },
+            OverlapCap {
+                cutoff: 100,
+                cap: 5_000,
+                reqs: 2,
+                ph: false,
+                depth: false,
+            },
+        ];
+        caps.sort_by_key(|c| c.cutoff);
+        let q: u64 = caps.iter().map(|c| c.cap).sum();
+        let rd = row.read_overlap(
+            (0, Some(MEAN)),
+            (&mut caps, &mut scratch),
+            Some((15, 6, MEAN)),
+            None,
+        );
+        let price = q + s_tok + rd.rem - rd.matched;
+        assert_eq!(
+            price, 29_372,
+            "placeholder cutoff {ph_cut}ms must price 29372 (not 29896 from early DFS budget)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn twenty_five_sends_reassign_across_high_and_low_req_caps_under_has_room() {
+    use crate::load::load_report::OverlapCap;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://reass-25-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://reass-25-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_send = t0 + Duration::from_millis(90);
+    let t_r1 = t0 + Duration::from_millis(100);
+    let t_r2 = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let grouped_load = WorkerLoadResponse {
+        dp_rank_count: 3,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t_rel),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                is_placeholder: true,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(t_rel),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_waiting_reqs: 24,
+                num_waiting_uncached_tokens: 2_400,
+                sampled_at: Some(t_r1),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 400,
+                sampled_at: Some(t_r2),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (grouped.url().to_owned(), grouped_load),
+            (peer.url().to_owned(), reported_load(0, 0, t_r2)),
+        ],
+        |url| registry.get_by_url(url),
+    );
+
+    grouped.increment_load();
+    for _ in 0..10 {
+        peer.increment_load();
+    }
+    let spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 3_000.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }));
+    for _ in 0..24 {
+        send_to_worker(&spec, &grouped, 0, clock.micros(t_send), 100);
+    }
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_send), 400);
+    let facts = RequestFacts::default();
+    assert_eq!(
+        pick_position(&spec, &workers, &snap, &clock, now, &facts),
+        Some(0),
+        "25 sends (24x100 + 1x400) against (24/2400) + (1/400) must match 2800 and price 2800 <= 3000 (not 3100)"
+    );
+
+    let row = RankCredit::default();
+    for _ in 0..24 {
+        row.record(90, SendSize::stated(100));
+    }
+    row.record(90, SendSize::stated(400));
+    let mut caps = vec![
+        OverlapCap {
+            cutoff: 100,
+            cap: 2_400,
+            reqs: 24,
+            ph: false,
+            depth: false,
+        },
+        OverlapCap {
+            cutoff: 105,
+            cap: 400,
+            reqs: 1,
+            ph: false,
+            depth: false,
+        },
+    ];
+    let mut scratch = Default::default();
+    let rd = row.read_overlap((80, None), (&mut caps, &mut scratch), None, None);
+    assert_eq!(
+        rd.matched, 2_800,
+        "direct 25-send reassignment must match all 2800 tokens"
+    );
+}
+
+#[tokio::test]
+async fn folded_heterogeneous_sends_do_not_invent_unachievable_overlap() {
+    use crate::load::load_report::OverlapCap;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://fold-het-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://fold-het-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_old = t0 + Duration::from_millis(90);
+    let t_cut = t0 + Duration::from_millis(100);
+    let t_post = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let grouped_load = WorkerLoadResponse {
+        dp_rank_count: 3,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t_rel),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(t_rel),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 2_000,
+                sampled_at: Some(t_cut),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                is_placeholder: true,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 2_000,
+                sampled_at: Some(t_cut),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (grouped.url().to_owned(), grouped_load),
+            (peer.url().to_owned(), reported_load(0, 0, t_cut)),
+        ],
+        |url| registry.get_by_url(url),
+    );
+
+    grouped.increment_load();
+    for _ in 0..10 {
+        peer.increment_load();
+    }
+    let spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 13_000.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }));
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_old), 3_900);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_old), 100);
+    for _ in 0..8_191 {
+        send_to_worker(&spec, &grouped, 0, clock.micros(t_post), 1);
+    }
+    let facts = RequestFacts::default();
+    assert_eq!(
+        pick_position(&spec, &workers, &snap, &clock, now, &facts),
+        Some(1),
+        "folded [3900, 100] + 8191 post-cutoff 1-token sends must charge >= 14091 > 13000 cap (not 12191)"
+    );
+
+    let row = RankCredit::default();
+    row.record(90, SendSize::stated(3_900));
+    row.record(90, SendSize::stated(100));
+    for _ in 0..8_191 {
+        row.record(105, SendSize::stated(1));
+    }
+    let mut caps = vec![
+        OverlapCap {
+            cutoff: 100,
+            cap: 2_000,
+            reqs: 2,
+            ph: false,
+            depth: false,
+        },
+        OverlapCap {
+            cutoff: 100,
+            cap: 2_000,
+            reqs: 0,
+            ph: true,
+            depth: false,
+        },
+    ];
+    let mut scratch = Default::default();
+    let rd = row.read_overlap((80, None), (&mut caps, &mut scratch), None, None);
+    let charged = 4_000 + rd.sent.tokens - rd.matched;
+    assert!(
+        rd.matched <= 2_100 && charged >= 14_091,
+        "folded [3900, 100] must match <= 2100 and charge >= 14091, got matched={} charged={}",
+        rd.matched,
+        charged
+    );
+}
+
+#[tokio::test]
+async fn folded_token_mass_credits_compatible_placeholder_without_256_clip() {
+    use crate::load::load_report::OverlapCap;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://fold-mass-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://fold-mass-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_send = t0 + Duration::from_millis(95);
+    let t_ph = t0 + Duration::from_millis(100);
+    let now = t0 + Duration::from_millis(110);
+
+    let grouped_load = WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t_rel),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(t_rel),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: true,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 9_000,
+                sampled_at: Some(t_ph),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (grouped.url().to_owned(), grouped_load),
+            (peer.url().to_owned(), reported_load(0, 0, t_ph)),
+        ],
+        |url| registry.get_by_url(url),
+    );
+
+    grouped.increment_load();
+    for _ in 0..10 {
+        peer.increment_load();
+    }
+    let spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 9_100.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }));
+    for _ in 0..9_000 {
+        send_to_worker(&spec, &grouped, 0, clock.micros(t_send), 1);
+    }
+    let facts = RequestFacts::default();
+    assert_eq!(
+        pick_position(&spec, &workers, &snap, &clock, now, &facts),
+        Some(0),
+        "9000x1-token sends against 9000-token placeholder must price 9000 <= 9100 cap (not 9552)"
+    );
+
+    let row = RankCredit::default();
+    for _ in 0..9_000 {
+        row.record(95, SendSize::stated(1));
+    }
+    let mut caps = vec![OverlapCap {
+        cutoff: 100,
+        cap: 9_000,
+        reqs: 0,
+        ph: true,
+        depth: false,
+    }];
+    let mut scratch = Default::default();
+    let rd = row.read_overlap((80, None), (&mut caps, &mut scratch), None, None);
+    let charged = 9_000 + rd.sent.tokens - rd.matched;
+    assert_eq!(
+        (rd.matched, charged),
+        (9_000, 9_000),
+        "folded token mass must reconcile all 9000 tokens (not 8448 / 9552)"
+    );
+
+    let row_10k = RankCredit::default();
+    for _ in 0..10_000 {
+        row_10k.record(95, SendSize::stated(1_024));
+    }
+    let mut caps_10k = vec![OverlapCap {
+        cutoff: 100,
+        cap: 10_240_000,
+        reqs: 0,
+        ph: true,
+        depth: false,
+    }];
+    let rd_10k = row_10k.read_overlap((80, None), (&mut caps_10k, &mut scratch), None, None);
+    assert_eq!(
+        rd_10k.matched, 10_240_000,
+        "10000 uniform 1024-token sends must reconcile full 10240000 folded weight"
+    );
+
+    let mut caps_hi_req = vec![OverlapCap {
+        cutoff: 100,
+        cap: 5_000_000,
+        reqs: 500,
+        ph: false,
+        depth: false,
+    }];
+    let row_hi = RankCredit::default();
+    for _ in 0..10_000 {
+        row_hi.record(95, SendSize::stated(1_024));
+    }
+    let rd_hi = row_hi.read_overlap((80, None), (&mut caps_hi_req, &mut scratch), None, None);
+    assert_eq!(
+        rd_hi.matched,
+        500 * 1_024,
+        "request capacities above 256 must not be clipped on folded sends"
+    );
+
+    // 4-send heterogeneous fold [3900, 2000, 2000, 100] + 8191 post-cutoff singles:
+    // never over-deduct against two (1-req, 3900) caps (<= 5900), and full 8000 into single ph(8000).
+    let row_het4 = RankCredit::default();
+    for tok in [3_900u32, 2_000, 2_000, 100] {
+        row_het4.record(90, SendSize::stated(tok));
+    }
+    for _ in 0..8_191 {
+        row_het4.record(105, SendSize::stated(1));
+    }
+    let mut two_3900 = vec![
+        OverlapCap {
+            cutoff: 100,
+            cap: 3_900,
+            reqs: 1,
+            ph: false,
+            depth: false,
+        },
+        OverlapCap {
+            cutoff: 100,
+            cap: 3_900,
+            reqs: 1,
+            ph: false,
+            depth: false,
+        },
+    ];
+    let rd_het4 = row_het4.read_overlap((80, None), (&mut two_3900, &mut scratch), None, None);
+    assert!(
+        rd_het4.matched <= 5_900,
+        "4-send heterogeneous fold must not invent a second 3900 send: matched={}",
+        rd_het4.matched
+    );
+    let mut ph_8k = vec![OverlapCap {
+        cutoff: 100,
+        cap: 8_000,
+        reqs: 0,
+        ph: true,
+        depth: false,
+    }];
+    let rd_het4_ph = row_het4.read_overlap((80, None), (&mut ph_8k, &mut scratch), None, None);
+    assert_eq!(
+        rd_het4_ph.matched, 8_000,
+        "4-send heterogeneous fold fits single 8000-token placeholder completely"
+    );
+}
+
+#[test]
+fn match_overlap_work_stays_polynomially_bounded_for_wide_ranks_and_many_sends() {
+    use crate::{load::load_report::OverlapCap, tracking::rank_credit::last_overlap_steps};
+
+    const MEAN: u32 = 1_024;
+    const SEND_WEIGHTS: [u32; 8] = [100, 512, 999, 1_024, 1_500, 2_000, 3_999, 4_000];
+    const CAP_VALS: [u64; 6] = [100, 500, 1_500, 2_500, 4_000, 8_000];
+
+    let mut rng = 0x517c_c1b7_2722_0a95u64;
+    let mut next = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut scratch = Default::default();
+
+    for &(m_ranks, n_sends, step_cap) in &[
+        (8usize, 16usize, 12_000u32),
+        (8, 24, 16_000),
+        (16, 8, 12_000),
+    ] {
+        let mut worst = 0u32;
+        for _ in 0..40 {
+            let row = RankCredit::default();
+            for _ in 0..n_sends {
+                let at = 81 + (next() % 100);
+                let w = SEND_WEIGHTS[(next() as usize) % SEND_WEIGHTS.len()];
+                row.record(at, SendSize::stated(w));
+            }
+            let mut caps = Vec::with_capacity(m_ranks);
+            for _ in 0..m_ranks {
+                let cutoff = 100 + ((next() % 5) * 20);
+                let cap = if next() % 3 == 0 {
+                    OverlapCap {
+                        cutoff,
+                        cap: CAP_VALS[(next() as usize) % CAP_VALS.len()],
+                        reqs: 0,
+                        ph: true,
+                        depth: false,
+                    }
+                } else {
+                    OverlapCap {
+                        cutoff,
+                        cap: CAP_VALS[(next() as usize) % CAP_VALS.len()],
+                        reqs: (next() % 3) as u32 + 1,
+                        ph: false,
+                        depth: false,
+                    }
+                };
+                caps.push(cap);
+            }
+            caps.sort_by_key(|c| c.cutoff);
+            let k: u64 = caps.iter().map(|c| u64::from(c.reqs)).sum();
+            let inf = k as u32 + (next() % (n_sends as u64 + 3)) as u32;
+            let _ = row.read_overlap(
+                (80, Some(MEAN)),
+                (&mut caps, &mut scratch),
+                Some((inf, k, MEAN)),
+                None,
+            );
+            worst = worst.max(last_overlap_steps());
+        }
+        assert!(
+            worst <= step_cap,
+            "{m_ranks} ranks x {n_sends} sends exceeded polynomial step bound: worst={worst} > {step_cap}"
+        );
+    }
+
+    // 25 sends with advancing placeholder cutoff must not lower matched total.
+    let row25 = RankCredit::default();
+    for i in 0..24u64 {
+        row25.record(85 + (i % 10), SendSize::stated(100));
+    }
+    row25.record(90, SendSize::stated(400));
+    let mut c_before = vec![
+        OverlapCap {
+            cutoff: 96,
+            cap: 500,
+            reqs: 0,
+            ph: true,
+            depth: false,
+        },
+        OverlapCap {
+            cutoff: 100,
+            cap: 2_400,
+            reqs: 24,
+            ph: false,
+            depth: false,
+        },
+        OverlapCap {
+            cutoff: 105,
+            cap: 400,
+            reqs: 1,
+            ph: false,
+            depth: false,
+        },
+    ];
+    let mut c_after = c_before.clone();
+    c_after[0].cutoff = 110;
+    c_after.sort_by_key(|c| c.cutoff);
+    let m_before = row25
+        .read_overlap((80, None), (&mut c_before, &mut scratch), None, None)
+        .matched;
+    let m_after = row25
+        .read_overlap((80, None), (&mut c_after, &mut scratch), None, None)
+        .matched;
+    assert_eq!(
+        (m_before, m_after),
+        (2_800, 2_800),
+        "advancing placeholder cutoff across 25 sends must preserve full 2800 match"
+    );
+}

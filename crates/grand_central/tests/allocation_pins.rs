@@ -2482,7 +2482,10 @@ fn placeholder_scoring_after_the_first_decision_allocates_nothing() {
         ..Default::default()
     };
     let loads = LoadSnapshot::from_loads_with_sources_for_test(
-        vec![(a.url().to_owned(), grouped), (b.url().to_owned(), peer)],
+        vec![
+            (a.url().to_owned(), grouped),
+            (b.url().to_owned(), peer.clone()),
+        ],
         |url| registry.get_by_url(url),
     );
     a.increment_load();
@@ -2568,4 +2571,197 @@ fn placeholder_scoring_after_the_first_decision_allocates_nothing() {
             "{name}: repeated placeholder scoring with pending credits must allocate nothing"
         );
     }
+
+    // Varying in-flight count (2 -> 3) with a measured waiter + depth-only waiter must allocate nothing.
+    let depth_a = make("grpc://alloc-ph-depth-a.invalid:50051");
+    let depth_b = make("grpc://alloc-ph-depth-b.invalid:50051");
+    let depth_workers = [Arc::clone(&depth_a), Arc::clone(&depth_b)];
+    let depth_grouped = WorkerLoadResponse {
+        dp_rank_count: 3,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t0),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                is_placeholder: true,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(t0),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 100,
+                sampled_at: Some(t2),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(t2),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let depth_loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (depth_a.url().to_owned(), depth_grouped),
+            (depth_b.url().to_owned(), peer.clone()),
+        ],
+        |url| registry.get_by_url(url),
+    );
+    let mut ll_doc = PolicySpec::preset("least_load").expect("preset");
+    ll_doc.generation = 1;
+    let ll_spec = AppliedSpec::validate(&ll_doc).expect("valid");
+    let mut dlease = Lease::default();
+    dlease.issued_micros = clock.micros(t1);
+    dlease.tokens = 100;
+    let mut dtarget = Target::default();
+    dtarget.id = worker_id(depth_a.as_ref());
+    ll_spec
+        .engine()
+        .on_dispatched(&dlease, &dtarget, Side::Single, 0);
+    depth_a.increment_load();
+    depth_a.increment_load();
+
+    let depth_records = PoolRecords::new(&depth_workers, &ll_spec, &clock);
+    let depth_live = Live::at(ll_spec.engine(), &clock, t2, Some(&depth_loads), None);
+    for _ in 0..2 {
+        let mut f = RequestFacts::default();
+        assert!(decide_pool(
+            ll_spec.engine(),
+            &depth_records,
+            &depth_workers,
+            &depth_live,
+            &mut f,
+            &cx,
+        )
+        .pick()
+        .is_some());
+    }
+    depth_a.increment_load();
+    let mut f = RequestFacts::default();
+    let (_, depth_allocs) = allocations_during(|| {
+        decide_pool(
+            ll_spec.engine(),
+            &depth_records,
+            &depth_workers,
+            &depth_live,
+            &mut f,
+            &cx,
+        )
+    });
+    assert_eq!(
+        depth_allocs, 0,
+        "changing in-flight 2 -> 3 with depth-only waiter must allocate nothing"
+    );
+    depth_a.increment_load();
+    let (_, depth_allocs_4) = allocations_during(|| {
+        decide_pool(
+            ll_spec.engine(),
+            &depth_records,
+            &depth_workers,
+            &depth_live,
+            &mut f,
+            &cx,
+        )
+    });
+    assert_eq!(depth_allocs_4, 0, "in-flight 3 -> 4 must allocate nothing");
+    for _ in 0..3 {
+        depth_a.decrement_load();
+    }
+    let (_, depth_allocs_1) = allocations_during(|| {
+        decide_pool(
+            ll_spec.engine(),
+            &depth_records,
+            &depth_workers,
+            &depth_live,
+            &mut f,
+            &cx,
+        )
+    });
+    assert_eq!(depth_allocs_1, 0, "in-flight 4 -> 1 must allocate nothing");
+
+    // 8-rank placeholder worker with 16 held sends must stay allocation-free after warmup.
+    let wide_a = make("grpc://alloc-ph-wide-a.invalid:50051");
+    let wide_b = make("grpc://alloc-ph-wide-b.invalid:50051");
+    let wide_workers = [Arc::clone(&wide_a), Arc::clone(&wide_b)];
+    let mut wide_ranks = Vec::with_capacity(8);
+    wide_ranks.push(SchedulerLoadSnapshot {
+        dp_rank: 0,
+        is_placeholder: true,
+        num_waiting_uncached_tokens: 4_000,
+        sampled_at: Some(t0),
+        ..Default::default()
+    });
+    for rank in 1..8i32 {
+        wide_ranks.push(SchedulerLoadSnapshot {
+            dp_rank: rank,
+            num_waiting_reqs: 1 + (rank % 2),
+            num_waiting_uncached_tokens: 1_500 + rank * 500,
+            sampled_at: Some(t0 + Duration::from_millis(200 * (rank as u64))),
+            ..Default::default()
+        });
+    }
+    let wide_grouped = WorkerLoadResponse {
+        dp_rank_count: 8,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t0),
+        loads: wide_ranks,
+        ..Default::default()
+    };
+    let wide_loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (wide_a.url().to_owned(), wide_grouped),
+            (wide_b.url().to_owned(), peer),
+        ],
+        |url| registry.get_by_url(url),
+    );
+    let mut wide_doc = PolicySpec::preset("least_load").expect("preset");
+    wide_doc.generation = 1;
+    let wide_spec = AppliedSpec::validate(&wide_doc).expect("valid");
+    let mut wtarget = Target::default();
+    wtarget.id = worker_id(wide_a.as_ref());
+    for i in 0..16u64 {
+        let mut wlease = Lease::default();
+        wlease.issued_micros = clock.micros(t0 + Duration::from_millis(100 + i * 80));
+        wlease.tokens = 500 + ((i % 5) as u32) * 750;
+        wide_spec
+            .engine()
+            .on_dispatched(&wlease, &wtarget, Side::Single, 0);
+        wide_a.increment_load();
+    }
+    let wide_records = PoolRecords::new(&wide_workers, &wide_spec, &clock);
+    let wide_live = Live::at(wide_spec.engine(), &clock, t2, Some(&wide_loads), None);
+    for _ in 0..2 {
+        let mut wf = RequestFacts::default();
+        assert!(decide_pool(
+            wide_spec.engine(),
+            &wide_records,
+            &wide_workers,
+            &wide_live,
+            &mut wf,
+            &cx,
+        )
+        .pick()
+        .is_some());
+    }
+    let mut wf = RequestFacts::default();
+    let (_, wide_allocs) = allocations_during(|| {
+        decide_pool(
+            wide_spec.engine(),
+            &wide_records,
+            &wide_workers,
+            &wide_live,
+            &mut wf,
+            &cx,
+        )
+    });
+    assert_eq!(
+        wide_allocs, 0,
+        "8-rank placeholder worker with 16 held sends must allocate nothing after warmup"
+    );
 }
