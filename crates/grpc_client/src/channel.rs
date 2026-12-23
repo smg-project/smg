@@ -713,7 +713,7 @@ impl Channel {
                 if let Some(id) = id_p.filter(|_| ok) {
                     let mut sc = self.clone();
                     sc.shared = Arc::clone(&sib);
-                    hit = sc.probe_id().await? == Some(id);
+                    hit = sc.probe_id().await.ok().flatten() == Some(id);
                 }
                 let mut g = s.peer();
                 match (ok && same(), hit && sib.live_peer() == peer) {

@@ -3559,6 +3559,11 @@ async fn prepare_sibling_reports_out_of_range_on_instance_change_even_when_sibli
         tonic::Code::OutOfRange,
         "sibling refusal must not mask primary instance change OutOfRange: {err:?}"
     );
+    assert_eq!(
+        primary.prepare_sibling().await.map_err(|e| e.code()),
+        Ok(false),
+        "refused sibling probe must fall back to shared primary channel"
+    );
     accept_task.abort();
 }
 

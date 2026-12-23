@@ -921,7 +921,7 @@ impl Rounds {
         let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
         let isolated = tokio::select!(
             p = backend_client.prepare_kv_events_channel() => match p {
-                Ok(i) => i,
+                Ok(i) => { if !i { liveness::on_sibling_ended(sub.roster.load().all(), false); } i }
                 Err(e) if e.code() == tonic::Code::OutOfRange => { liveness::on_sibling_ended(sub.roster.load().all(), true); return Round::Again; }
                 Err(e) => { warn!(worker_url = %Endpoint::redacted_str(worker_url), error = %e, "Failed to prepare KV event channel, retrying"); return Round::Backoff; }
             },
@@ -974,6 +974,9 @@ impl Rounds {
             }
             Subscribed::Shutdown => return Round::Shutdown,
             Subscribed::Refused(e) => {
+                if isolated && e.code() != tonic::Code::OutOfRange {
+                    liveness::on_sibling_ended(sub.roster.load().all(), false);
+                }
                 if let Some(round) = Self::classify_terminal_error(sub, &e) {
                     return round;
                 }
@@ -1026,7 +1029,9 @@ impl Rounds {
             Drained::Ended { result, applied } => (result, applied),
             Drained::Shutdown => return Round::Shutdown,
         };
-        isolated.then(|| liveness::on_sibling_ended(sub.roster.load().all(), false));
+        if isolated && !matches!(&result, StreamResult::ResyncRequested) {
+            liveness::on_sibling_ended(sub.roster.load().all(), false);
+        }
         if applied && !matches!(&result, StreamResult::MalformedSnapshot(_)) {
             backoff.reset();
         }
@@ -6769,5 +6774,297 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!rt.transport_failure_pending());
         assert_eq!(healthy.stall_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn local_resync_preserves_sibling_live_and_wedged_across_primary_outage_sweep() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use tokio::sync::watch;
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct IsolatedResyncConn {
+            prepare_ok: Arc<AtomicBool>,
+            scripts: Mutex<VecDeque<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for IsolatedResyncConn {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unavailable("primary outage"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                Ok(self.prepare_ok.load(Ordering::Acquire))
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.scripts.lock().unwrap().pop_front().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+        }
+
+        struct LocalResyncSink {
+            cursor: AtomicU64,
+            requested: AtomicU64,
+            applied: AtomicU64,
+            tx: watch::Sender<u64>,
+        }
+
+        impl KvEventSink for LocalResyncSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(&self, _: u8, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                self.cursor.store(facts.sequence, Ordering::SeqCst);
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: u8) {}
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+            fn take_resync(&self, _: u8) -> Option<ResyncWatch> {
+                let req = self.requested.load(Ordering::SeqCst);
+                let prev = self.applied.swap(req, Ordering::SeqCst);
+                let resynced = prev != req;
+                if resynced {
+                    self.cursor.store(0, Ordering::SeqCst);
+                }
+                Some(ResyncWatch {
+                    changes: self.tx.subscribe(),
+                    applied: req,
+                    resynced,
+                })
+            }
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                Some(KvCursor {
+                    applied: self.cursor.load(Ordering::SeqCst),
+                    ..KvCursor::default()
+                })
+            }
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let stall = Duration::from_millis(20);
+        let wedge = Duration::from_secs(3);
+        let stale = Duration::from_secs(15);
+
+        let prepare_ok = Arc::new(AtomicBool::new(true));
+        let rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-resync-wedge.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .dp_config(0, 2)
+                .health_config(no_health_check())
+                .engine_connection(IsolatedResyncConn {
+                    prepare_ok: Arc::clone(&prepare_ok),
+                    scripts: Mutex::new(VecDeque::from([
+                        Script::StreamOpen(vec![Ok(stored_batch(&[(1, 16)]))]),
+                        Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]),
+                        Script::Refuse(Status::unavailable("sibling gone")),
+                        Script::Refuse(Status::unimplemented("done")),
+                    ])),
+                })
+                .build(),
+        );
+        let rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-resync-wedge.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .dp_config(1, 2)
+                .health_config(no_health_check())
+                .build(),
+        );
+
+        let (tx, _) = watch::channel(0_u64);
+        let sink = Arc::new(LocalResyncSink {
+            cursor: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
+            tx,
+        });
+        let roster = EngineRoster::single_cell(&rank0);
+
+        let (round_tx, round_rx) = oneshot::channel();
+        let (_keep_shutdown, mut shutdown_rx) = oneshot::channel::<()>();
+        let task = {
+            let rank0 = Arc::clone(&rank0);
+            let roster = Arc::clone(&roster);
+            let sink = Arc::clone(&sink);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs one subscription_round while the test triggers local resync"
+            )]
+            tokio::spawn(async move {
+                let avail = parking_lot::Mutex::new(());
+                let sub = WorkerSubscription {
+                    worker: &rank0,
+                    worker_url: rank0.url(),
+                    roster,
+                    role: Role::Index {
+                        sink: &sink,
+                        id: 107,
+                    },
+                    model_id: "m",
+                    load_sink: None,
+                    wake: None,
+                    avail: &avail,
+                };
+                let mut backoff = Backoff::new();
+                let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+                let _ = round_tx.send(matches!(round, Round::Again));
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.cursor.load(Ordering::SeqCst) != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("isolated sibling delivered batch 1");
+
+        let rt0 = rank0.runtime_state().unwrap();
+        assert!(rt0.has_live_sibling(stale));
+
+        // Primary outage begins while the live sibling has reported an engine stall.
+        rt0.note_load_record();
+        rt0.note_engine_stall(true);
+        rank0.set_stall(Some(StallReason::Wedged));
+        rt0.note_transport_failure();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // A late DP-rank joins and triggers local ResyncRequested without sibling transport failure.
+        roster.store(Arc::new(EngineRoster::from_workers(&[
+            Arc::clone(&rank0),
+            Arc::clone(&rank1),
+        ])));
+        let next = sink.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        sink.tx.send_replace(next);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), round_rx)
+                .await
+                .expect("round finished on resync")
+                .expect("round result"),
+            "local resync must return Round::Again"
+        );
+        task.await.expect("round task joined");
+
+        // Sweep during the primary outage must keep engine_stalled while sibling remains live,
+        // so primary recovery before the next push restores Wedged instead of readmitting.
+        liveness::sweep_with(&rank0, stall, wedge, stale);
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Unreachable));
+        liveness::sweep_with(&rank0, stall, wedge, stale);
+        liveness::on_contact(&rank0);
+        assert_eq!(
+            rank0.stall_reason(),
+            Some(StallReason::Wedged),
+            "primary recovery before next push must restore Wedged instead of readmitting after local resync"
+        );
+        assert!(rt0.has_live_sibling(stale));
+        assert!(rt0.engine_stalled());
+
+        // Converse: an actual sibling stream end clears sibling_live so primary outage sweep
+        // retires engine_stalled and primary recovery readmits.
+        let avail = parking_lot::Mutex::new(());
+        let (_keep2, mut shutdown_rx2) = oneshot::channel::<()>();
+        let sub = WorkerSubscription {
+            worker: &rank0,
+            worker_url: rank0.url(),
+            roster,
+            role: Role::Index {
+                sink: &sink,
+                id: 107,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx2).await,
+            Round::Backoff
+        ));
+        assert!(
+            !rt0.has_live_sibling(stale),
+            "actual sibling stream end must clear sibling_live"
+        );
+        rt0.note_engine_stall(true);
+        rt0.note_transport_failure();
+        rank0.set_stall(Some(StallReason::Unreachable));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        liveness::sweep_with(&rank0, stall, wedge, stale);
+        assert!(!rt0.engine_stalled());
+        liveness::on_contact(&rank0);
+        assert_eq!(rank0.stall_reason(), None);
+
+        // Converse: sibling subscribe refusal and fallback to shared primary both clear sibling_live.
+        liveness::on_sibling_contact(&rank0);
+        assert!(rt0.has_live_sibling(stale));
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx2).await,
+            Round::Backoff
+        ));
+        assert!(
+            !rt0.has_live_sibling(stale),
+            "isolated subscribe refusal must clear sibling_live"
+        );
+
+        liveness::on_sibling_contact(&rank0);
+        assert!(rt0.has_live_sibling(stale));
+        prepare_ok.store(false, Ordering::Release);
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx2).await,
+            Round::Unsupported
+        ));
+        assert!(
+            !rt0.has_live_sibling(stale),
+            "falling back to shared primary channel must clear sibling_live"
+        );
     }
 }
