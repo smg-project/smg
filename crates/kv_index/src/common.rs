@@ -457,22 +457,17 @@ pub(super) fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u3
 
 #[inline]
 pub(super) fn acquire_leaf_state(state: &AtomicU32) {
-    if state
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    let cas = state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
+    if cas.is_err() {
         lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
     }
 }
 
 /// Exclusive leaf-eviction guard; never lock a parent's `children` shard while held.
 pub(super) struct EvictGuard<'a>(&'a AtomicU32);
-
 impl<'a> EvictGuard<'a> {
     pub(super) fn lock(state: &'a AtomicU32) -> Self {
-        let prev = lock_leaf_state(state, |s| {
-            (s & LEAF_EVICTING == 0).then_some(s | LEAF_EVICTING)
-        });
+        let prev = lock_leaf_state(state, |s| (s < LEAF_EVICTING).then_some(s | LEAF_EVICTING));
         let guard = Self(state);
         if prev != 0 {
             lock_leaf_state(state, |s| (s == LEAF_EVICTING).then_some(s));
@@ -480,7 +475,6 @@ impl<'a> EvictGuard<'a> {
         guard
     }
 }
-
 impl Drop for EvictGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_and(!LEAF_EVICTING, Ordering::Release);
