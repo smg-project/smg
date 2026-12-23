@@ -10,6 +10,8 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard};
 
+#[cfg(feature = "in-process")]
+use crate::load::load_report::OverlapCap;
 use crate::{
     engine::view::{tokens_or_text, WorkerId},
     tracking::lease::Lease,
@@ -111,6 +113,15 @@ impl SendSize {
     pub(crate) const fn read(self) -> u32 {
         self.0 & Self::MOST
     }
+}
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverlapRead {
+    pub sent: SentCredit,
+    pub est: u64,
+    pub matched: u64,
+    pub rem: u64,
+    pub ended: u32,
 }
 
 #[derive(Debug, Default)]
@@ -610,67 +621,69 @@ impl RankCredit {
         let held = self.held_word();
         (self.sent_behind(&held), self.estimated_behind(&held))
     }
-
     #[cfg(feature = "in-process")]
     #[cold]
     pub(crate) fn read_overlap(
         &self,
         (rel, mean): (u64, Option<u32>),
-        caps: &mut Vec<(u64, u64, bool)>,
+        (caps, buckets): (&mut Vec<OverlapCap>, &mut Vec<u64>),
         unacct: Option<(u32, u64, u32)>,
         ec: Option<(u64, u64)>,
-    ) -> (SentCredit, u64, u64, u64, u32) {
-        let mut lanes = self.lock_lanes();
-        if self.release_from.load(Ordering::Acquire) <= rel {
-            self.released_through().fetch_max(rel, Ordering::SeqCst);
-            self.release_held(&mut lanes, rel);
+    ) -> OverlapRead {
+        let mut lanes = None;
+        let win = caps.last().is_some_and(|c| c.cutoff > rel);
+        if win && (self.reaches(rel) || self.sent_now().requests > 0) {
+            buckets.clear();
+            buckets.resize(caps.len(), 0);
+            let mut l = self.lock_lanes();
+            if self.release_from.load(Ordering::Acquire) <= rel {
+                self.released_through().fetch_max(rel, Ordering::SeqCst);
+                self.release_held(&mut l, rel);
+            }
+            lanes = Some(l);
+        } else if self.reaches(rel) {
+            self.release_through(rel);
         }
-        let ended = ec.map_or(0, |(p, d)| {
-            let done = self.done.load(Ordering::Acquire);
-            u32::from(done >> DONE_BITS == p && self.told_delay().load(Ordering::Acquire) >= d)
-                * (done & DONE_MASK) as u32
-        });
+        let mut out = OverlapRead::default();
+        if let Some((p, d)) = ec {
+            let td = self.told_delay();
+            let ok = td.load(Ordering::Acquire) >= d;
+            let dn = self.done.load(Ordering::Acquire);
+            let ok = ok && dn >> DONE_BITS == p && td.load(Ordering::Acquire) >= d;
+            out.ended = u32::from(ok) * (dn & DONE_MASK) as u32;
+        }
         let h = self.held_word();
-        let (sent, est) = (self.sent_behind(&h), self.estimated_behind(&h));
-        let mut rem = unacct.map_or(0, |(inf, k, m)| {
-            u64::from(inf).saturating_sub(k + u64::from(sent.requests)) * u64::from(m)
+        (out.sent, out.est) = (self.sent_behind(&h), self.estimated_behind(&h));
+        out.rem = unacct.map_or(0, |(inf, k, m)| {
+            u64::from(inf).saturating_sub(k + u64::from(out.sent.requests)) * u64::from(m)
         });
-        for c in caps.iter_mut().filter(|c| c.2) {
-            let t = rem.min(c.1);
-            (c.1, rem) = (c.1 - t, rem - t);
+        for c in caps.iter_mut().filter(|c| c.ph) {
+            let t = out.rem.min(c.cap);
+            (c.cap, out.rem) = (c.cap - t, out.rem - t);
         }
-        caps.retain(|c| c.0 > rel && c.1 > 0);
-        if caps.is_empty() || sent.requests == 0 {
-            return (sent, est, 0, rem, ended);
-        }
-        let (hi, mut buckets) = (caps[caps.len() - 1].0, vec![0u64; caps.len()]);
-        if self.folded.load(Ordering::Relaxed) != 0 {
-            let g = *self.folds.lock();
-            for f in [g.first, g.second]
-                .into_iter()
-                .filter(|f| f.stands() && f.newest_micros <= hi)
-            {
-                let w = mean.map_or(f.tokens + f.estimates, |m| {
-                    f.tokens + u64::from(f.unsized_sends) * u64::from(m)
-                });
-                buckets[caps.partition_point(|c| c.0 < f.newest_micros)] += w;
+        caps.retain(|c| c.cutoff > rel && c.cap > 0);
+        if let Some(lanes) = lanes.filter(|_| !caps.is_empty() && out.sent.requests > 0) {
+            let hi = caps[caps.len() - 1].cutoff;
+            let mut add = |at, w| buckets[caps.partition_point(|c| c.cutoff < at)] += w;
+            if self.folded.load(Ordering::Relaxed) != 0 {
+                let g = *self.folds.lock();
+                for f in [g.first, g.second] {
+                    if f.stands() && f.newest_micros <= hi {
+                        let m_u = |m| u64::from(f.unsized_sends) * u64::from(m);
+                        add(f.newest_micros, f.tokens + mean.map_or(f.estimates, m_u));
+                    }
+                }
+            }
+            for &(at, sz) in lanes.iter().flat_map(|l| &l.0).filter(|&&(at, _)| at <= hi) {
+                let u = mean.filter(|_| sz.is_unsized());
+                add(at, u64::from(u.unwrap_or_else(|| sz.read())));
+            }
+            let mut s = 0u64;
+            for (&b, c) in buckets.iter().zip(caps.iter()) {
+                (s, out.matched) = (s + b, (s + b).min(out.matched + c.cap));
             }
         }
-        for &(at, sz) in lanes.iter().flat_map(|l| &l.0).filter(|&&(at, _)| at <= hi) {
-            let w = u64::from(
-                mean.filter(|_| sz.is_unsized())
-                    .unwrap_or_else(|| sz.read()),
-            );
-            buckets[caps.partition_point(|c| c.0 < at)] += w;
-        }
-        let matched = buckets
-            .iter()
-            .zip(caps.iter())
-            .fold((0, 0), |(cum, m), (&b, c)| {
-                (cum + b, (cum + b).min(m + c.1))
-            })
-            .1;
-        (sent, est, matched, rem, ended)
+        out
     }
 
     /// Loaded with `SeqCst`; a record raises the other two words behind it and a release lowers

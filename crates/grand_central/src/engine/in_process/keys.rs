@@ -47,14 +47,13 @@ pub(super) fn decide(
     late: Option<&Made<'_, '_>>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
-    facts.placeholder_overlap = live.has_placeholder_waiting();
-    let _ov = records.mount_overlap(facts.phase, None, live);
     let rows = ListRows {
         records,
         workers,
         live,
     };
     let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
+    crate::engine::records::bind_overlap!(live, engine, facts);
     engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
 }
 
@@ -68,13 +67,12 @@ pub(super) fn decide_pin(
     cx: &Constraints<'_>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
-    facts.placeholder_overlap = live.has_placeholder_waiting();
-    let _ov = records.mount_overlap(facts.phase, None, live);
     let rows = ListRows {
         records,
         workers,
         live,
     };
+    crate::engine::records::bind_overlap!(live, engine, facts);
     engine.decide_pin_among(facts, &rows, cx)
 }
 

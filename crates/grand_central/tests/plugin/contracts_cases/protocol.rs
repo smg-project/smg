@@ -70,6 +70,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "load_sampled_at_micros",
                 "engine",
                 "decode_slot",
+                "overlap_slot",
                 "load_publication",
             ],
             wire_only: affinity_record(),
@@ -121,7 +122,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "decode_ring_positions",
                 "held_tokens",
                 "decode_kv",
-                "placeholder_overlap",
+                "overlap",
             ],
             wire_only: &["prompt_text"],
             wire: &[

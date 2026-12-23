@@ -2407,5 +2407,165 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
             .map(|t| t.position),
         Some(1)
     );
-    assert_eq!(allocations, 0, "a session-affinity decision allocated");
+    assert_eq!(allocations, 0, "session-affinity after warmup");
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn placeholder_scoring_after_the_first_decision_allocates_nothing() {
+    use std::sync::Arc;
+
+    use smg_grand_central::engine::{
+        decide as decide_pool, worker_id, DecisionClock, Live, PoolRecords,
+    };
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::{
+            ConnectionMode, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        },
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let make = |url: &str| {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let a = make("grpc://alloc-ph-a.invalid:50051");
+    let b = make("grpc://alloc-ph-b.invalid:50051");
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t1 = t0 + Duration::from_millis(500);
+    let t2 = t0 + Duration::from_secs(2);
+
+    let grouped = WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t2),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 4_000,
+                sampled_at: Some(t2),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 2_000,
+                sampled_at: Some(t0),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let peer = WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(t2),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 7_000,
+            sampled_at: Some(t2),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(a.url().to_owned(), grouped), (b.url().to_owned(), peer)],
+        |url| registry.get_by_url(url),
+    );
+    a.increment_load();
+
+    let specs = [
+        ("least-load", {
+            let mut doc = PolicySpec::preset("least_load").expect("preset");
+            doc.generation = 1;
+            AppliedSpec::validate(&doc).expect("valid")
+        }),
+        ("has-room+least-cost", {
+            let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": {
+                    "p": {
+                        "filter": [
+                            "healthy",
+                            {
+                                "has-room": {
+                                    "used": {
+                                        "load.waiting_uncached_tokens": 1.0,
+                                        "sent.tokens": 1.0
+                                    },
+                                    "capacity_per_worker": 6_500.0
+                                }
+                            }
+                        ],
+                        "score": [{
+                            "least-cost": {
+                                "terms": {
+                                    "load.waiting_uncached_tokens": 1.0,
+                                    "sent.tokens": 1.0
+                                },
+                                "unreported": "missing-as-zero"
+                            }
+                        }],
+                        "pick": "best"
+                    }
+                },
+                "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+            }))
+            .expect("parse");
+            AppliedSpec::validate(&doc).expect("valid")
+        }),
+    ];
+
+    let cx = Constraints::default();
+    for (name, spec) in specs {
+        let mut lease = Lease::default();
+        lease.issued_micros = clock.micros(t1);
+        lease.tokens = 4_000;
+        let mut target = Target::default();
+        target.id = worker_id(a.as_ref());
+        spec.engine()
+            .on_dispatched(&lease, &target, Side::Single, 0);
+
+        let records = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, t2, Some(&loads), None);
+        for _ in 0..2 {
+            let mut f = RequestFacts::default();
+            let d = decide_pool(spec.engine(), &records, &workers, &live, &mut f, &cx);
+            assert_eq!(
+                d.pick().and_then(|p| p.targets.first()).map(|t| t.position),
+                Some(0),
+                "{name}: warmup must reconcile grouped worker to 6000 < 7000"
+            );
+        }
+        let mut f = RequestFacts::default();
+        let (decision, allocs) = allocations_during(|| {
+            decide_pool(spec.engine(), &records, &workers, &live, &mut f, &cx)
+        });
+        assert_eq!(
+            decision
+                .pick()
+                .and_then(|p| p.targets.first())
+                .map(|t| t.position),
+            Some(0),
+            "{name}: measured call must reconcile grouped worker to 6000 < 7000"
+        );
+        assert_eq!(
+            allocs, 0,
+            "{name}: repeated placeholder scoring with pending credits must allocate nothing"
+        );
+    }
 }

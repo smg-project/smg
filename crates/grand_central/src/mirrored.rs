@@ -134,6 +134,7 @@ pub fn candidate() -> &'static [&'static str] {
             load,
             load_sampled_at_micros,
             decode_slot,
+            overlap_slot,
             load_publication,
             session_hit,
             session_in_flight,
@@ -204,7 +205,7 @@ pub fn request_facts() -> &'static [&'static str] {
             decode_ring_positions,
             held_tokens,
             decode_kv,
-            placeholder_overlap,
+            overlap,
         }
     )
 }

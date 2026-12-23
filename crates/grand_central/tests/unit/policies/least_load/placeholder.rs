@@ -22,6 +22,7 @@ use crate::{
         records::{decide as decide_pool, worker_id, DecisionClock, Live, PoolRecords},
         view::{Constraints, Identity, Phase, RequestFacts},
     },
+    stages::lifecycle::Lifecycle,
     tracking::{
         lease::{Lease, Side},
         rank_credit::{RankCredit, SendSize},
@@ -172,29 +173,46 @@ fn pick_position(
     }
 }
 
-#[test]
-fn placeholder_waiting_reconciles_via_max_and_stays_visible_across_gateways() {
+#[tokio::test]
+async fn placeholder_waiting_reconciles_via_max_and_stays_visible_across_gateways() {
     let registry = Arc::new(WorkerRegistry::new());
     let a = make_grpc_worker(&registry, "grpc://ph-a.invalid:50051");
     let b = make_grpc_worker(&registry, "grpc://ph-b.invalid:50051");
     let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
     let clock = DecisionClock::new();
     let base = Instant::now() + Duration::from_secs(5);
     let t_send = base;
-    let t_ph = base + Duration::from_millis(20);
-    let now = base + Duration::from_millis(100);
+    let t_ph = base + Duration::from_millis(5);
+    let now = base + Duration::from_millis(10);
 
-    let snap = |ph_tokens: i32, peer_tokens: i32, ph_at: Instant| {
-        LoadSnapshot::from_loads_with_sources_for_test(
-            vec![
-                (a.url().to_owned(), placeholder_load(ph_tokens, ph_at)),
-                (b.url().to_owned(), reported_load(1, peer_tokens, now)),
-            ],
-            |url| registry.get_by_url(url),
-        )
+    let snap = |ph_tokens: u32, peer_tokens: u32, ph_at: Instant| {
+        let ph = EngineLoad {
+            waiting_uncached_tokens: Some(ph_tokens),
+            dp_rank_count: Some(0),
+            age_ms: 0,
+            ..Default::default()
+        };
+        let peer = EngineLoad {
+            waiting_requests: 1,
+            waiting_uncached_tokens: Some(peer_tokens),
+            dp_rank_count: Some(1),
+            age_ms: 0,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&a, 0, &ph, ph_at);
+        monitor.apply_pushed_load(&b, 0, &peer, ph_at);
+        monitor.flush_pushed_for_test();
+        monitor.load_snapshot()
     };
 
-    let gw_a = least_load_spec(Some(100));
+    let gw_a = least_load_spec(None);
     a.increment_load();
     send_to_worker(&gw_a, &a, 0, clock.micros(t_send), 4_000);
     let facts = RequestFacts::default();
@@ -1012,7 +1030,8 @@ fn has_room_and_least_cost_reconcile_placeholder_waiting_with_equal_and_unequal_
     let b = make_grpc_worker(&registry, "grpc://cost-b.invalid:50051");
     let workers = [Arc::clone(&a), Arc::clone(&b)];
     let clock = DecisionClock::new();
-    let t_send = Instant::now() + Duration::from_secs(5);
+    let t_old = Instant::now() + Duration::from_secs(5);
+    let t_send = t_old + Duration::from_millis(20);
     let t0 = t_send + Duration::from_millis(20);
     let now = t_send + Duration::from_millis(100);
     b.increment_load();
@@ -1022,14 +1041,41 @@ fn has_room_and_least_cost_reconcile_placeholder_waiting_with_equal_and_unequal_
         let above = (expected + 500.0) as i32;
         let snap_for = |peer_cost: i32, with_sig: bool| {
             let peer_tokens = (f64::from(peer_cost) / w_coeff).round() as i32;
+            let mixed_ph = |vals: Vec<NamedValue>| WorkerLoadResponse {
+                dp_rank_count: 2,
+                dp_rank_count_unverified: true,
+                sampled_at: Some(t0),
+                loads: vec![
+                    SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        sampled_at: Some(t_old),
+                        values: vals.clone(),
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 1,
+                        is_placeholder: true,
+                        num_waiting_uncached_tokens: ph,
+                        sampled_at: Some(t0),
+                        values: vals,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
             let (la, lb) = if with_sig {
                 (
-                    placeholder_with_signal(ph, t0, 0.0),
+                    mixed_ph(vec![NamedValue {
+                        name: Arc::from("held"),
+                        value: 0.0,
+                        unit: Arc::from("tokens"),
+                        age_ms: None,
+                    }]),
                     reported_with_signal(1, peer_tokens, now, 0.0),
                 )
             } else {
                 (
-                    placeholder_load(ph, t0),
+                    mixed_ph(Vec::new()),
                     reported_load(i32::from(peer_tokens > 0), peer_tokens, now),
                 )
             };
@@ -1057,8 +1103,7 @@ fn has_room_and_least_cost_reconcile_placeholder_waiting_with_equal_and_unequal_
                             }
                         ],
                         "score": ["least-requests"],
-                        "pick": "best",
-                        "sent_report_delay_ms": 100
+                        "pick": "best"
                     }
                 },
                 "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
@@ -1098,8 +1143,7 @@ fn has_room_and_least_cost_reconcile_placeholder_waiting_with_equal_and_unequal_
                             "unreported": "missing-as-zero"
                         }
                     }],
-                    "pick": "best",
-                    "sent_report_delay_ms": 100
+                    "pick": "best"
                 }
             },
             "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
@@ -1132,8 +1176,7 @@ fn has_room_and_least_cost_reconcile_placeholder_waiting_with_equal_and_unequal_
                             "unreported": "missing-as-zero"
                         }
                     }],
-                    "pick": "best",
-                    "sent_report_delay_ms": 100
+                    "pick": "best"
                 }
             },
             "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
@@ -1158,16 +1201,65 @@ fn has_room_and_least_cost_reconcile_placeholder_waiting_with_equal_and_unequal_
     check(4_000, 3_000, 1.0, 2.0, 7_000.0);
 }
 
-#[test]
-fn drawn_and_keyed_paths_reconcile_placeholder_overlap_before_list_conversion() {
+#[tokio::test]
+async fn drawn_and_keyed_paths_reconcile_placeholder_overlap_before_list_conversion() {
+    use crate::{
+        engine::{
+            Decides, DecisionEngine, InProcess, LendsLists, PublishedList, Request, RequestMaker,
+            SessionVerdict, WorkerLists,
+        },
+        store::GatewayId,
+    };
+
+    struct KeyAsk<'a> {
+        list: &'a PublishedList,
+        loads: &'a Arc<LoadSnapshot>,
+        tokens: u32,
+        seed: u64,
+    }
+    impl RequestMaker for KeyAsk<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            Request {
+                id: b"key",
+                facts: RequestFacts {
+                    model: "m",
+                    phase: Phase::Single,
+                    prompt_tokens: self.tokens,
+                    seed: self.seed,
+                    session_key: Identity::plain("sess-ph"),
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            }
+        }
+        fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+            Some(self.loads)
+        }
+    }
+    impl LendsLists for KeyAsk<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.list.lent())
+        }
+    }
+
     let registry = Arc::new(WorkerRegistry::new());
     let workers: Vec<Arc<dyn Worker>> = (0..16)
         .map(|i| make_grpc_worker(&registry, &format!("grpc://draw-{i}.invalid:50051")))
         .collect();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
     let clock = DecisionClock::new();
-    let t_send = Instant::now() + Duration::from_secs(5);
-    let t_ph = t_send + Duration::from_millis(20);
-    let now = t_send + Duration::from_millis(100);
+    let t_send = Instant::now() + Duration::from_secs(10);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_send + Duration::from_millis(10);
 
     let drawn_spec = spec_from_json(json!({
         "apiVersion": "smg.policy/v1",
@@ -1176,27 +1268,30 @@ fn drawn_and_keyed_paths_reconcile_placeholder_overlap_before_list_conversion() 
             "p": {
                 "filter": ["healthy"],
                 "score": ["least-load"],
-                "pick": "power-of-two",
-                "sent_report_delay_ms": 100
+                "pick": "power-of-two"
             }
         },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }));
-    let loads = LoadSnapshot::from_loads_with_sources_for_test(
-        workers
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let load = if i == 0 {
-                    placeholder_load(4_000, t_ph)
-                } else {
-                    reported_load(1, 5_000, now)
-                };
-                (w.url().to_owned(), load)
-            })
-            .collect(),
-        |url| registry.get_by_url(url),
-    );
+    let ph_4k = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let peer_5k = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(5_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    for (i, w) in workers.iter().enumerate() {
+        let l = if i == 0 { &ph_4k } else { &peer_5k };
+        monitor.apply_pushed_load(w, 0, l, t_ph);
+    }
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
     workers[0].increment_load();
     send_to_worker(&drawn_spec, &workers[0], 0, clock.micros(t_send), 4_000);
 
@@ -1219,8 +1314,7 @@ fn drawn_and_keyed_paths_reconcile_placeholder_overlap_before_list_conversion() 
         let Decision::Pick(pick) = decision else {
             panic!("drawn decision must pick");
         };
-        let pos = pick.targets.first().expect("target").position as usize;
-        if pos == 0 {
+        if pick.targets.first().expect("target").position == 0 {
             saw_placeholder_win = true;
             break;
         }
@@ -1236,6 +1330,746 @@ fn drawn_and_keyed_paths_reconcile_placeholder_overlap_before_list_conversion() 
         "view": {
             "routing_key": { "sources": [{ "header": "x-session-id" }] }
         },
+        "sessions": { "sticky": {} },
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 5_000.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "sessions": "sticky" }]
+    }));
+    let engine = InProcess::new(keyed_spec);
+    let pair = PublishedList::new(Arc::from([
+        Arc::clone(&workers[1]),
+        Arc::clone(&workers[2]),
+    ]));
+    workers[2].increment_load();
+    workers[2].increment_load();
+
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&workers[1], 0, &idle, t_send);
+    monitor.apply_pushed_load(&workers[2], 0, &idle, t_send);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+
+    let first = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &KeyAsk {
+                list: &pair,
+                loads: &snap1,
+                tokens: 4_000,
+                seed: 1,
+            },
+            t_send,
+        )
+        .expect("establish pin")
+        .whole()
+        .expect("whole")
+        .0;
+    let t0 = *first
+        .decision
+        .pick()
+        .and_then(|p| p.targets.first())
+        .expect("pin target");
+    assert_eq!(t0.position, 0, "first request must pin workers[1]");
+    let lease = first.lease.expect("lease").lease;
+    engine.with_spec(|s| s.engine().on_dispatched(&lease, &t0, Side::Single, 0));
+    workers[1].increment_load();
+    workers[2].decrement_load();
+    workers[2].decrement_load();
+
+    monitor.apply_pushed_load(&workers[1], 0, &ph_4k, t_ph);
+    monitor.apply_pushed_load(&workers[2], 0, &idle, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+
+    let second = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &KeyAsk {
+                list: &pair,
+                loads: &snap2,
+                tokens: 1_000,
+                seed: 2,
+            },
+            now,
+        )
+        .expect("replay pin")
+        .whole()
+        .expect("whole")
+        .0;
+    let pick = second.decision.pick().expect("pinned pick");
+    assert_eq!(
+        pick.targets.first().map(|t| t.position),
+        Some(0),
+        "keyed sticky pin replay must reconcile 4000 placeholder to fit 5000 cap"
+    );
+    assert_eq!(
+        pick.session_verdict,
+        SessionVerdict::Pinned,
+        "keyed replay must follow established sticky pin through keys::decide_pin"
+    );
+}
+
+#[test]
+fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccounted_floor() {
+    use crate::load::load_report::OverlapCap;
+
+    let row = RankCredit::default();
+    row.record(100, SendSize::stated(2_000));
+    row.record(150, SendSize::estimated(600));
+    row.record(250, SendSize::stated(3_000));
+    row.record(400, SendSize::stated(5_000));
+
+    let mut caps = vec![
+        OverlapCap {
+            cutoff: 100,
+            cap: 1_500,
+            ph: true,
+        },
+        OverlapCap {
+            cutoff: 200,
+            cap: 2_000,
+            ph: true,
+        },
+        OverlapCap {
+            cutoff: 300,
+            cap: 2_500,
+            ph: false,
+        },
+    ];
+    let mut buckets = Vec::new();
+    let rd = row.read_overlap(
+        (100, Some(1_000)),
+        (&mut caps, &mut buckets),
+        Some((6, 1, 1_000)),
+        None,
+    );
+    assert_eq!(rd.ended, 0);
+    assert_eq!(rd.sent.requests, 3);
+    assert_eq!(rd.sent.tokens, 8_000);
+    assert_eq!(rd.sent.unsized_requests, 1);
+    assert_eq!(rd.est, 600);
+    assert_eq!(rd.rem, 0);
+    assert_eq!(rd.matched, 3_500);
+
+    let row2 = RankCredit::default();
+    row2.record(150, SendSize::estimated(600));
+    row2.record(400, SendSize::stated(5_000));
+    let mut caps2 = vec![OverlapCap {
+        cutoff: 200,
+        cap: 1_000,
+        ph: true,
+    }];
+    let rd2 = row2.read_overlap((100, None), (&mut caps2, &mut buckets), None, None);
+    assert_eq!(rd2.sent.requests, 2);
+    assert_eq!(rd2.sent.tokens + rd2.est, 5_600);
+    assert_eq!(rd2.matched, 600);
+    assert_eq!(rd2.rem, 0);
+}
+
+#[tokio::test]
+async fn buffered_grpc_placeholder_observe_at_is_bounded_by_sent_by() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let stalled = make_grpc_worker(&registry, "grpc://stall-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://stall-b.invalid:50051");
+    let workers = [Arc::clone(&stalled), Arc::clone(&peer)];
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t_wake = Instant::now() + Duration::from_secs(10);
+    let t_send = t_wake + Duration::from_millis(100);
+    let t_read = t_wake + Duration::from_millis(300);
+    let now = t_read + Duration::from_millis(10);
+
+    let ph = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let peer_5k = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(5_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(&stalled, 0, &ph, t_read, t_wake);
+    monitor.apply_pushed_load(&peer, 0, &peer_5k, t_read);
+    monitor.flush_pushed_for_test();
+
+    stalled.increment_load();
+    let spec = least_load_spec(None);
+    send_to_worker(&spec, &stalled, 0, clock.micros(t_send), 4_000);
+    let facts = RequestFacts::default();
+    assert_eq!(
+        pick_position(
+            &spec,
+            &workers,
+            &monitor.load_snapshot(),
+            &clock,
+            now,
+            &facts
+        ),
+        Some(1),
+        "send between t_wake and t_read cannot be in buffered placeholder (8000 > 5000)"
+    );
+}
+
+#[test]
+fn depth_only_placeholder_keeps_queue_price_monotonic_beside_sibling() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://depth-ph-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://depth-ph-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t1 = t0 + Duration::from_millis(50);
+
+    let mixed = WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t1),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(t1),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: true,
+                num_waiting_reqs: 3,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(t0),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        grouped.increment_load();
+    }
+    let snap = |peer_tok: i32| {
+        LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (grouped.url().to_owned(), mixed.clone()),
+                (peer.url().to_owned(), reported_load(1, peer_tok, t1)),
+            ],
+            |url| registry.get_by_url(url),
+        )
+    };
+    let spec = least_load_spec(None);
+    let facts = RequestFacts::default();
+    assert_eq!(
+        pick_position(&spec, &workers, &snap(4_000), &clock, t1, &facts),
+        Some(1),
+        "2 reported + 3 depth-only placeholder = 5*1024 = 5120 must lose to 4000 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap(6_000), &clock, t1, &facts),
+        Some(0),
+        "5*1024 = 5120 must beat 6000 peer"
+    );
+    grouped.increment_load();
+    grouped.increment_load();
+    assert_eq!(
+        pick_position(&spec, &workers, &snap(6_500), &clock, t1, &facts),
+        Some(1),
+        "5 queued + 2 unaccounted in-flight = 7*1024 = 7168 must lose to 6500 peer"
+    );
+}
+
+#[tokio::test]
+async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placeholder() {
+    use smg_worker::worker::WorkerType;
+
+    use crate::{
+        engine::{
+            Decides, InProcess, LendsLists, PairAdmission, PairLists, PartnerClasses,
+            PublishedList, Request, RequestMaker, WorkerLists,
+        },
+        store::GatewayId,
+    };
+
+    #[derive(Debug)]
+    struct OpenGates;
+    impl PairAdmission for OpenGates {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    struct PairAsk<'a> {
+        lists: PairLists<'a>,
+        loads: &'a Arc<LoadSnapshot>,
+        tokens: u32,
+        seed: u64,
+    }
+    impl RequestMaker for PairAsk<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            Request {
+                id: b"pd",
+                facts: RequestFacts {
+                    model: "m",
+                    phase: Phase::Prefill,
+                    prompt_tokens: self.tokens,
+                    seed: self.seed,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            }
+        }
+        fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+            Some(self.loads)
+        }
+    }
+    impl LendsLists for PairAsk<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Pair(self.lists)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let make = |url: &str, ty: WorkerType| {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(ty)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let p0 = make("grpc://pd-p0.invalid:50051", WorkerType::Prefill);
+    let d0 = make("grpc://pd-d0.invalid:50051", WorkerType::Decode);
+    let d1 = make("grpc://pd-d1.invalid:50051", WorkerType::Decode);
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let mut doc = PolicySpec::pair_presets("round_robin", "least_load").expect("pair preset");
+    doc.generation = 1;
+    doc.profiles
+        .get_mut("decode")
+        .expect("decode profile")
+        .sent_report_delay_ms = Some(100);
+    let spec = AppliedSpec::validate(&doc).expect("valid pair spec");
+    let engine = InProcess::new(spec);
+    let p_list = PublishedList::new(Arc::from([Arc::clone(&p0)]));
+    let d_list = PublishedList::new(Arc::from([Arc::clone(&d0), Arc::clone(&d1)]));
+    let classes = PartnerClasses::number(2, [&[0u32, 1][..]]);
+    let gates = OpenGates;
+    let pair_lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &gates);
+
+    let t_issue = Instant::now() + Duration::from_secs(10);
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let peer_6k = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(6_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&p0, 0, &idle, t_issue);
+    monitor.apply_pushed_load(&d0, 0, &idle, t_issue);
+    monitor.apply_pushed_load(&d1, 0, &peer_6k, t_issue);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+
+    let first = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &PairAsk {
+                lists: pair_lists,
+                loads: &snap1,
+                tokens: 4_000,
+                seed: 1,
+            },
+            t_issue,
+        )
+        .expect("pd issue")
+        .whole()
+        .expect("whole")
+        .0;
+    let first_decode = first
+        .decision
+        .pick()
+        .and_then(|p| p.targets.first()?.pair)
+        .map(|p| p.decode_position);
+    assert_eq!(first_decode, Some(0), "first PD request books d0");
+    d0.increment_load();
+
+    let t_ph = t_issue + Duration::from_millis(20);
+    let ph_4k = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&d0, 0, &ph_4k, t_ph);
+    monitor.apply_pushed_load(&d1, 0, &peer_6k, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+
+    let second = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &PairAsk {
+                lists: pair_lists,
+                loads: &snap2,
+                tokens: 1_000,
+                seed: 2,
+            },
+            t_ph + Duration::from_millis(5),
+        )
+        .expect("pd second")
+        .whole()
+        .expect("whole")
+        .0;
+    let second_decode = second
+        .decision
+        .pick()
+        .and_then(|p| p.targets.first()?.pair)
+        .map(|p| p.decode_position);
+    assert_eq!(
+        second_decode,
+        Some(1),
+        "undispatched 4000-token PD decode booking inside 100ms delay must not be absorbed by 4000 placeholder (8000 > 6000)"
+    );
+
+    let t_after = t_issue + Duration::from_millis(105);
+    monitor.apply_pushed_load(&d0, 0, &ph_4k, t_after);
+    monitor.apply_pushed_load(&d1, 0, &peer_6k, t_after);
+    monitor.flush_pushed_for_test();
+    let snap3 = monitor.load_snapshot();
+    let third = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &PairAsk {
+                lists: pair_lists,
+                loads: &snap3,
+                tokens: 1_000,
+                seed: 3,
+            },
+            t_after + Duration::from_millis(5),
+        )
+        .expect("pd third")
+        .whole()
+        .expect("whole")
+        .0;
+    let third_decode = third
+        .decision
+        .pick()
+        .and_then(|p| p.targets.first()?.pair)
+        .map(|p| p.decode_position);
+    assert_eq!(
+        third_decode,
+        Some(0),
+        "past 100ms delay, booking within 20ms gRPC margin reconciles with placeholder (4000 < 6000)"
+    );
+}
+
+#[tokio::test]
+async fn encoder_class_filtering_keeps_each_encoders_own_placeholder_overlap() {
+    use crate::engine::{
+        DecisionEngine, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, InProcess,
+        MediaCounts, PairAdmission, PairLists, PartnerClasses, PublishedList, Request,
+    };
+
+    #[derive(Debug)]
+    struct OpenGates;
+    impl PairAdmission for OpenGates {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let p0 = make_grpc_worker(&registry, "grpc://epd-p0.invalid:50051");
+    let d0 = make_grpc_worker(&registry, "grpc://epd-d0.invalid:50051");
+    let e0 = make_grpc_worker(&registry, "grpc://epd-e0.invalid:50051");
+    let e1 = make_grpc_worker(&registry, "grpc://epd-e1.invalid:50051");
+    let e2 = make_grpc_worker(&registry, "grpc://epd-e2.invalid:50051");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let mut doc =
+        PolicySpec::epd_presets("least_load", "round_robin", "round_robin").expect("epd preset");
+    doc.generation = 1;
+    let spec = AppliedSpec::validate(&doc).expect("valid epd spec");
+    let engine = InProcess::new(spec);
+    let p_list = PublishedList::new(Arc::from([Arc::clone(&p0)]));
+    let d_list = PublishedList::new(Arc::from([Arc::clone(&d0)]));
+    let e_list = PublishedList::with_facts(
+        Arc::from([Arc::clone(&e0), Arc::clone(&e1), Arc::clone(&e2)]),
+        |_| crate::engine::FixedFacts {
+            vision: true,
+            ..crate::engine::FixedFacts::default()
+        },
+    );
+    let classes = PartnerClasses::number(1, [&[0u32][..]]);
+    let gates = OpenGates;
+    let enc_facts = [
+        EncoderFacts {
+            class: 1,
+            ..EncoderFacts::default()
+        },
+        EncoderFacts {
+            class: 2,
+            ..EncoderFacts::default()
+        },
+        EncoderFacts {
+            class: 2,
+            ..EncoderFacts::default()
+        },
+    ];
+    let prefill_classes = [2u32];
+    let pair = PairLists::of(p_list.lent(), d_list.lent(), &classes, &gates);
+    let lists = EncodeLists::of(pair, e_list.lent(), &enc_facts, &prefill_classes);
+
+    let t_send = Instant::now() + Duration::from_secs(10);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_send + Duration::from_millis(10);
+
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let e0_aged_ph = EngineLoad {
+        waiting_uncached_tokens: Some(9_000),
+        dp_rank_count: Some(0),
+        age_ms: 2_000,
+        ..Default::default()
+    };
+    let e1_ph = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let e2_5k = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(5_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&p0, 0, &idle, t_send);
+    monitor.apply_pushed_load(&d0, 0, &idle, t_send);
+    monitor.apply_pushed_load(&e0, 0, &idle, t_send);
+    monitor.apply_pushed_load(&e1, 0, &idle, t_send);
+    monitor.apply_pushed_load(&e2, 0, &e2_5k, t_send);
+    monitor.flush_pushed_for_test();
+    let snap_seed = monitor.load_snapshot();
+
+    let keys = [Identity::plain("img-1")];
+    let mut seed_req = Request {
+        id: b"epd-seed",
+        facts: RequestFacts {
+            model: "m",
+            phase: Phase::Prefill,
+            prompt_tokens: 4_000,
+            media: MediaCounts {
+                images: 1,
+                ..MediaCounts::NONE
+            },
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let mut placed_seed = EncodePlaced::default();
+    let _ = lists.decide(
+        &engine,
+        Some(&snap_seed),
+        t_send,
+        &mut seed_req,
+        EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        },
+        &mut placed_seed,
+    );
+    assert_eq!(placed_seed.encoders().first().map(|t| t.position), Some(1));
+    let lease = Lease {
+        issued_micros: seed_req.facts.now_micros,
+        tokens: 4_000,
+        ..Lease::default()
+    };
+    engine.with_spec(|s| {
+        s.engine()
+            .on_dispatched(&lease, &placed_seed.encoders()[0], Side::Encode, 0);
+    });
+    e1.increment_load();
+
+    monitor.apply_pushed_load(&e0, 0, &e0_aged_ph, t_ph);
+    monitor.apply_pushed_load(&e1, 0, &e1_ph, t_ph);
+    monitor.apply_pushed_load(&e2, 0, &e2_5k, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+
+    let mut req = Request {
+        id: b"epd-2",
+        facts: RequestFacts {
+            model: "m",
+            phase: Phase::Prefill,
+            prompt_tokens: 1_000,
+            media: MediaCounts {
+                images: 1,
+                ..MediaCounts::NONE
+            },
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let mut placed = EncodePlaced::default();
+    let _ = lists.decide(
+        &engine,
+        Some(&snap),
+        now,
+        &mut req,
+        EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        },
+        &mut placed,
+    );
+    assert_eq!(
+        placed.encoders().first().map(|t| t.position),
+        Some(1),
+        "class-filtered encoder e1 (compact pos 0) must read its own placeholder overlap (4000 < 5000), not e0's"
+    );
+}
+
+#[tokio::test]
+async fn affinity_holder_preselection_reconciles_placeholder_overlap_under_has_room() {
+    use kv_index::{record_in, PlacementMap};
+
+    use crate::{
+        engine::{
+            CacheIndex, CacheIndexes, Decides, DecisionEngine, InProcess, LendsLists,
+            PublishedList, Request, RequestMaker, TokenKey, WorkerLists,
+        },
+        store::GatewayId,
+    };
+
+    struct MapHost(Arc<PlacementMap>);
+    impl CacheIndexes for MapHost {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn placement_map(&self, _: &str, _: Phase) -> Option<Arc<PlacementMap>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    struct TokenAsk<'a> {
+        list: &'a PublishedList,
+        loads: &'a Arc<LoadSnapshot>,
+        ids: &'a [u32],
+        tokens: u32,
+        seed: u64,
+    }
+    impl RequestMaker for TokenAsk<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            Request {
+                id: b"aff",
+                facts: RequestFacts {
+                    model: "m",
+                    phase: Phase::Single,
+                    prompt_tokens: self.tokens,
+                    seed: self.seed,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            }
+        }
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(std::borrow::Cow::Borrowed(self.ids), 0))
+        }
+        fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+            Some(self.loads)
+        }
+    }
+    impl LendsLists for TokenAsk<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.list.lent())
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let w0 = make_grpc_worker(&registry, "grpc://aff-w0.invalid:50051");
+    let w1 = make_grpc_worker(&registry, "grpc://aff-w1.invalid:50051");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "boundaries": [16, 48] },
+        "index": { "*": { "kind": "hash" } },
         "profiles": {
             "p": {
                 "filter": [
@@ -1251,73 +2085,577 @@ fn drawn_and_keyed_paths_reconcile_placeholder_overlap_before_list_conversion() 
                     }
                 ],
                 "score": [
-                    { "session-affinity": { "weight": 3.0 } },
+                    { "prefix-affinity": { "weight": 3.0, "threshold": 0.0 } },
                     { "least-requests": { "weight": 1.0 } }
                 ],
-                "pick": "best",
-                "sent_report_delay_ms": 100
+                "pick": "best"
             }
         },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }));
-    let pair = [Arc::clone(&workers[0]), Arc::clone(&workers[8])];
-    pair[1].increment_load();
-    pair[1].increment_load();
-    let pair_loads = LoadSnapshot::from_loads_with_sources_for_test(
-        vec![
-            (pair[0].url().to_owned(), placeholder_load(4_000, t_ph)),
-            (pair[1].url().to_owned(), reported_load(0, 0, now)),
-        ],
-        |url| registry.get_by_url(url),
+    let map = Arc::new(PlacementMap::new());
+    let engine = InProcess::new(spec);
+    engine
+        .affinity()
+        .set_indexes(Arc::new(MapHost(Arc::clone(&map))));
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+
+    let t_send = Instant::now() + Duration::from_secs(10);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_send + Duration::from_millis(10);
+    let ids: Vec<u32> = (1..=48).collect();
+    let ttl = Duration::from_secs(60);
+    record_in(
+        &map,
+        None::<[u32; 2]>,
+        &ids,
+        &[16, 48],
+        w0.url(),
+        t_send,
+        ttl,
     );
-    send_to_worker(&keyed_spec, &pair[0], 0, clock.micros(t_send), 4_000);
-    let mut pin_facts = RequestFacts {
-        phase: Phase::Single,
-        session_key: Identity::plain("sess-ph"),
-        ..RequestFacts::default()
+    record_in(&map, None::<[u32; 2]>, &ids, &[16], w1.url(), t_send, ttl);
+
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
     };
-    let records = PoolRecords::new(&pair, &keyed_spec, &clock);
-    let live = Live::at(keyed_spec.engine(), &clock, now, Some(&pair_loads), None);
-    let picked = decide_pool(
-        keyed_spec.engine(),
-        &records,
-        &pair,
-        &live,
-        &mut pin_facts,
-        &Constraints::default(),
-    );
-    assert!(
-        matches!(picked, Decision::Pick(ref p) if p.targets.first().map(|t| t.position) == Some(0)),
-        "keyed/session has-room must reconcile 4000 placeholder to fit 5000 cap"
+    monitor.apply_pushed_load(&w0, 0, &idle, t_send);
+    monitor.apply_pushed_load(&w1, 0, &idle, t_send);
+    monitor.flush_pushed_for_test();
+    let snap_seed = monitor.load_snapshot();
+    let first = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &TokenAsk {
+                list: &list,
+                loads: &snap_seed,
+                ids: &ids,
+                tokens: 4_000,
+                seed: 1,
+            },
+            t_send,
+        )
+        .expect("seed")
+        .whole()
+        .expect("whole")
+        .0;
+    let t0 = *first
+        .decision
+        .pick()
+        .and_then(|p| p.targets.first())
+        .expect("target");
+    assert_eq!(t0.position, 0);
+    let lease = first.lease.expect("lease").lease;
+    engine.with_spec(|s| s.engine().on_dispatched(&lease, &t0, Side::Single, 0));
+    w0.increment_load();
+
+    let ph_4k = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&w0, 0, &ph_4k, t_ph);
+    monitor.apply_pushed_load(&w1, 0, &idle, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+
+    let second = engine
+        .decide_under(
+            GatewayId::LOCAL,
+            &TokenAsk {
+                list: &list,
+                loads: &snap,
+                ids: &ids,
+                tokens: 1_000,
+                seed: 2,
+            },
+            now,
+        )
+        .expect("second")
+        .whole()
+        .expect("whole")
+        .0;
+    assert_eq!(
+        second
+            .decision
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0),
+        "affinity holder preselection must reconcile w0's 4000 placeholder to keep depth-48 prefix under 5000 has-room cap"
     );
 }
 
-#[test]
-fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccounted_floor() {
-    let row = RankCredit::default();
-    row.record(100, SendSize::stated(2_000));
-    row.record(150, SendSize::estimated(600));
-    row.record(250, SendSize::stated(3_000));
-    row.record(400, SendSize::stated(5_000));
+#[tokio::test]
+async fn resumed_cache_aware_draw_preserves_placeholder_overlap_for_kept_rows() {
+    use crate::engine::{
+        records::decide_or_again,
+        view::{AffinityHolder, AffinityRows, Cap},
+    };
 
-    let mut caps = vec![(100, 1_500, true), (200, 2_000, true), (300, 2_500, false)];
-    let (sent, est, matched, rem, ended) =
-        row.read_overlap((100, Some(1_000)), &mut caps, Some((6, 1, 1_000)), None);
-    assert_eq!(ended, 0);
-    assert_eq!(sent.requests, 3);
-    assert_eq!(sent.tokens, 8_000);
-    assert_eq!(sent.unsized_requests, 1);
-    assert_eq!(est, 600);
-    assert_eq!(rem, 0);
-    assert_eq!(matched, 3_500);
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers: Vec<Arc<dyn Worker>> = (0..24)
+        .map(|i| make_grpc_worker(&registry, &format!("grpc://resume-{i}.invalid:50051")))
+        .collect();
+    workers[0].set_overloaded(true);
+    workers[1].set_overloaded(true);
 
-    let row2 = RankCredit::default();
-    row2.record(150, SendSize::estimated(600));
-    row2.record(400, SendSize::stated(5_000));
-    let mut caps2 = vec![(200, 1_000, true)];
-    let (sent2, est2, matched2, rem2, _) = row2.read_overlap((100, None), &mut caps2, None, None);
-    assert_eq!(sent2.requests, 2);
-    assert_eq!(sent2.tokens + est2, 5_600);
-    assert_eq!(matched2, 600);
-    assert_eq!(rem2, 0);
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t_send = Instant::now() + Duration::from_secs(10);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_send + Duration::from_millis(10);
+
+    let ph_4k = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let peer_5k = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(5_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    for (i, w) in workers.iter().enumerate() {
+        let load = if (2..12).contains(&i) {
+            &ph_4k
+        } else {
+            &peer_5k
+        };
+        monitor.apply_pushed_load(w, 0, load, t_ph);
+    }
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy", "not-overloaded"],
+                "score": [
+                    { "prefix-affinity": { "weight": 0.1, "threshold": 0.0 } },
+                    { "least-load": { "weight": 1.0 } }
+                ],
+                "pick": { "best": { "sample": 2 } }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }));
+    for w in &workers[2..12] {
+        w.increment_load();
+        send_to_worker(&spec, w, 0, clock.micros(t_send), 4_000);
+    }
+    let full = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 4,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 4,
+            predicted_blocks: 0,
+        },
+    ];
+    let behind = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 2,
+        predicted_blocks: 0,
+    }];
+
+    let mut resumed_mixed = 0usize;
+    for seed in 0..64u64 {
+        let records = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+        let mut first_facts = RequestFacts {
+            seed,
+            named: Some(AffinityRows {
+                holders: &full,
+                cap: Cap::Filled,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        let first = decide_or_again(
+            spec.engine(),
+            &records,
+            &workers,
+            &live,
+            &mut first_facts,
+            &Constraints::default(),
+        );
+        if first.asks_again() != Some(true) {
+            continue;
+        }
+        let mut second_facts = RequestFacts {
+            seed,
+            named: Some(AffinityRows {
+                holders: &behind,
+                cap: Cap::ReadPast,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        let second = decide_or_again(
+            spec.engine(),
+            &records,
+            &workers,
+            &live,
+            &mut second_facts,
+            &Constraints::default(),
+        );
+        let pick = second.pick().expect("resumed pick");
+        let chosen = pick.targets.first().expect("target").position as usize;
+        if pick.trace.drew_first() {
+            let fresh_records = PoolRecords::new(&workers, &spec, &clock);
+            let mut ref_facts = RequestFacts {
+                seed,
+                named: Some(AffinityRows {
+                    holders: &behind,
+                    cap: Cap::default(),
+                    ..AffinityRows::default()
+                }),
+                ..RequestFacts::default()
+            };
+            let reference = decide_pool(
+                spec.engine(),
+                &fresh_records,
+                &workers,
+                &live,
+                &mut ref_facts,
+                &Constraints::default(),
+            );
+            let ref_chosen = reference
+                .pick()
+                .and_then(|p| p.targets.first())
+                .map(|t| t.position as usize)
+                .expect("ref target");
+            if (2..12).contains(&ref_chosen) {
+                resumed_mixed += 1;
+                assert_eq!(
+                    chosen, ref_chosen,
+                    "seed {seed}: resumed draw lost placeholder overlap on kept row (picked {chosen}, expected {ref_chosen})"
+                );
+            }
+        }
+    }
+    assert!(
+        resumed_mixed > 0,
+        "must exercise at least one resumed draw containing a placeholder candidate"
+    );
+}
+
+#[tokio::test]
+async fn canary_shadow_drawn_pair_and_concurrent_conversion_reconcile_placeholder_overlap() {
+    use std::sync::Barrier;
+
+    use smg_worker::worker::WorkerType;
+
+    use crate::engine::{
+        framework::ShadowRows,
+        records::{decide_by_canary, with_shadow},
+        DecisionEngine, InProcess, PairAdmission, PairLists, PartnerClasses, PublishedList,
+        Request,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let a = make_grpc_worker(&registry, "grpc://cs-a.invalid:50051");
+    let b = make_grpc_worker(&registry, "grpc://cs-b.invalid:50051");
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t_send = Instant::now() + Duration::from_secs(10);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_send + Duration::from_millis(10);
+
+    let ph_4k = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let peer_5k = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(5_000),
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&a, 0, &ph_4k, t_ph);
+    monitor.apply_pushed_load(&b, 0, &peer_5k, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap_a = monitor.load_snapshot();
+
+    monitor.apply_pushed_load(&a, 0, &ph_4k, t_ph + Duration::from_millis(1));
+    monitor.apply_pushed_load(&b, 0, &peer_5k, t_ph + Duration::from_millis(1));
+    monitor.flush_pushed_for_test();
+    let snap_b = monitor.load_snapshot();
+    a.increment_load();
+
+    let canary_spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "live": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
+            "can": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "live",
+            "canary": { "profile": "can", "percent": 100 }
+        }]
+    }));
+    send_to_worker(&canary_spec, &a, 0, clock.micros(t_send), 4_000);
+    let c_rec = PoolRecords::new(&workers, &canary_spec, &clock);
+    let c_live = Live::at(canary_spec.engine(), &clock, now, Some(&snap_a), None);
+    let mut c_facts = RequestFacts::default();
+    let c_dec = decide_by_canary(
+        canary_spec.engine(),
+        &c_rec,
+        &workers,
+        &c_live,
+        &mut c_facts,
+        &Constraints::default(),
+    );
+    assert_eq!(
+        c_dec
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0),
+        "canary path must reconcile 4000 placeholder < 5000 peer"
+    );
+
+    let shadow_spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "live": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
+            "sh": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "live",
+            "shadow": "sh"
+        }]
+    }));
+    send_to_worker(&shadow_spec, &a, 0, clock.micros(t_send), 4_000);
+    let s_rec = PoolRecords::new(&workers, &shadow_spec, &clock);
+    let s_live = Live::at(shadow_spec.engine(), &clock, now, Some(&snap_a), None);
+    let mut s_facts = RequestFacts::default();
+    let no_lends = |_: u16| None;
+    let (s_dec, _) = with_shadow::decide(
+        shadow_spec.engine(),
+        &s_rec,
+        &workers,
+        &s_live,
+        &mut s_facts,
+        &Constraints::default(),
+        (0, ShadowRows::Same, &no_lends),
+    );
+    assert_eq!(
+        s_dec
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0),
+        "shadow path must reconcile 4000 placeholder < 5000 peer"
+    );
+
+    let race_spec = Arc::new(least_load_spec(None));
+    send_to_worker(&race_spec, &a, 0, clock.micros(t_send), 4_000);
+    let race_rec = Arc::new(PoolRecords::new(&workers, &race_spec, &clock));
+    let barrier = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for tid in 0..2usize {
+            let (spec, rec, bar) = (
+                Arc::clone(&race_spec),
+                Arc::clone(&race_rec),
+                Arc::clone(&barrier),
+            );
+            let (sa, sb) = (Arc::clone(&snap_a), Arc::clone(&snap_b));
+            let ws = workers.clone();
+            let clk = &clock;
+            handles.push(scope.spawn(move || {
+                bar.wait();
+                for iter in 0..64usize {
+                    let s = if (iter + tid).is_multiple_of(2) {
+                        &sa
+                    } else {
+                        &sb
+                    };
+                    let live = Live::at(
+                        spec.engine(),
+                        clk,
+                        now + Duration::from_millis(iter as u64),
+                        Some(s),
+                        None,
+                    );
+                    let mut f = RequestFacts::default();
+                    let d = decide_pool(
+                        spec.engine(),
+                        &rec,
+                        &ws,
+                        &live,
+                        &mut f,
+                        &Constraints::default(),
+                    );
+                    assert_eq!(
+                        d.pick().and_then(|p| p.targets.first()).map(|t| t.position),
+                        Some(0),
+                        "concurrent snapshot conversion must never lose placeholder overlap"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread");
+        }
+    });
+
+    #[derive(Debug)]
+    struct OpenGates;
+    impl PairAdmission for OpenGates {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+    let pd_reg = Arc::new(WorkerRegistry::new());
+    let mk_pd = |url: &str, ty: WorkerType| {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(ty)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        pd_reg.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let pd_mon = Arc::new(WorkerMonitor::new(
+        Arc::clone(&pd_reg),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let prefills: Vec<Arc<dyn Worker>> = (0..16)
+        .map(|i| {
+            mk_pd(
+                &format!("grpc://pdd-p{i}.invalid:50051"),
+                WorkerType::Prefill,
+            )
+        })
+        .collect();
+    let decodes: Vec<Arc<dyn Worker>> = (0..16)
+        .map(|i| {
+            mk_pd(
+                &format!("grpc://pdd-d{i}.invalid:50051"),
+                WorkerType::Decode,
+            )
+        })
+        .collect();
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    for w in &prefills {
+        pd_mon.apply_pushed_load(w, 0, &idle, t_ph);
+    }
+    for (i, w) in decodes.iter().enumerate() {
+        let l = if i == 0 { &ph_4k } else { &peer_5k };
+        pd_mon.apply_pushed_load(w, 0, l, t_ph);
+    }
+    pd_mon.flush_pushed_for_test();
+    let pd_snap = pd_mon.load_snapshot();
+
+    let mut pd_doc = PolicySpec::pair_presets("power_of_two", "least_load").expect("pair preset");
+    pd_doc.generation = 1;
+    pd_doc.profiles.get_mut("decode").expect("decode").pick = "power-of-two".into();
+    let pd_spec = AppliedSpec::validate(&pd_doc).expect("valid drawn pair");
+    let pd_engine = InProcess::new(pd_spec);
+    let p_list = PublishedList::new(Arc::from(prefills));
+    let d_list = PublishedList::new(Arc::from(decodes.clone()));
+    let all_d: Vec<u32> = (0..16).collect();
+    let classes = PartnerClasses::number(16, (0..16).map(|_| all_d.as_slice()));
+    let gates = OpenGates;
+    let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &gates);
+
+    let mut seed_req = Request {
+        id: b"pdd-0",
+        facts: RequestFacts {
+            model: "m",
+            phase: Phase::Prefill,
+            prompt_tokens: 4_000,
+            seed: 1,
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let _ = lists.decide(&pd_engine, Some(&pd_snap), t_send, &mut seed_req, None);
+    let lease = Lease {
+        issued_micros: seed_req.facts.now_micros,
+        tokens: 4_000,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: worker_id(decodes[0].as_ref()),
+        ..Target::default()
+    };
+    pd_engine.with_spec(|s| s.engine().on_dispatched(&lease, &target, Side::Decode, 0));
+    decodes[0].increment_load();
+
+    let mut saw_d0 = false;
+    for seed in 1..=64u64 {
+        let mut req = Request {
+            id: b"pdd",
+            facts: RequestFacts {
+                model: "m",
+                phase: Phase::Prefill,
+                prompt_tokens: 1_000,
+                seed,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        };
+        let dec = lists.decide(&pd_engine, Some(&pd_snap), now, &mut req, None);
+        if dec
+            .pick()
+            .and_then(|p| p.targets.first()?.pair)
+            .map(|p| p.decode_position)
+            == Some(0)
+        {
+            saw_d0 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_d0,
+        "drawn PD pair must reconcile decode placeholder (4000 < 5000)"
+    );
 }

@@ -119,7 +119,7 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
         session_key_from_rid: true,
         held_tokens: 2,
         decode_kv: None,
-        placeholder_overlap: false,
+        overlap: None,
     }
 }
 

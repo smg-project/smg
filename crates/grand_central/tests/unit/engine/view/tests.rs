@@ -85,11 +85,11 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 #[test]
 fn a_requests_facts_take_the_pinned_bytes() {
     // Decisions copy the facts, so the pin is exact; run `benches/decision.rs` when it moves.
-    assert_eq!(size_of::<RequestFacts<'_>>(), 344);
+    assert_eq!(size_of::<RequestFacts<'_>>(), 352);
 }
 
 #[test]
-fn a_candidate_rows_fields_take_119_bytes() {
+fn a_candidate_rows_fields_take_123_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -122,6 +122,7 @@ fn a_candidate_rows_fields_take_119_bytes() {
         load,
         load_sampled_at_micros,
         decode_slot,
+        overlap_slot,
         load_publication,
         session_hit,
         session_in_flight,
@@ -137,7 +138,7 @@ fn a_candidate_rows_fields_take_119_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(119));
+    assert_eq!(ends.into_iter().max(), Some(123));
 }
 
 #[test]

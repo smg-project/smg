@@ -6,7 +6,7 @@ use super::{Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, PairFallback},
     framework::{pair_classes::PartnerClasses, Engine, Scratch},
-    view::{Candidate, Constraints, Phase, RequestFacts},
+    view::{Candidate, Constraints, RequestFacts},
     RefusedPlaces,
 };
 
@@ -108,8 +108,6 @@ impl PoolRecords {
                 Singly::standing(decodes, decode_workers, decode_live),
             )
         };
-        let _ov_p = prefills.mount_overlap(Phase::Prefill, None, prefill_live);
-        let _ov_d = decodes.mount_overlap(Phase::Decode, None, decode_live);
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
             prefill_singly.write_as::<RESTS>(fixed, row);
             prefill_stamp(row);

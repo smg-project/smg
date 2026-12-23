@@ -864,6 +864,10 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
+    facts.now_micros = live.now_micros();
+    records::bind_overlap!(live, engine, facts, |f| by_facts::<RETRY, W>(
+        own, members, records, live, &mut f, cx, maker, late, now, whole, lent,
+    ));
     let rows = whole.rows();
     // Read before the keyed entry, so a leave told after a pin's choice is
     // seen where the pin is handed on.
@@ -874,7 +878,6 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         // The keyed entry dates the decision; a form that skips it is
         // dated here, since the lookup below reads its list by that instant.
         facts.now_micros = live.now_micros();
-        facts.placeholder_overlap = live.has_placeholder_waiting();
         None
     };
     match keyed {

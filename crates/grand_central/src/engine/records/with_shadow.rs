@@ -32,7 +32,6 @@ pub(crate) fn decide(
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
     facts.now_micros = live.now_micros;
-    facts.placeholder_overlap = live.has_placeholder_waiting();
     if cx.stalled.is_empty() && !shadow.1.shown() {
         decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
     } else {
@@ -50,7 +49,6 @@ pub(crate) fn decide_by_request(
     lends: Lends<'_>,
 ) -> (Decision, Shadow) {
     facts.now_micros = live.now_micros;
-    facts.placeholder_overlap = live.has_placeholder_waiting();
     let unfound = (u32::MAX, ShadowRows::Apart, lends);
     decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
 }
@@ -79,6 +77,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
+    super::bind_overlap!(live, engine, facts);
     let (binding, reads, lends) = shadow;
     // The closure takes its captures by value, as [`super::decide`]'s does:
     // a borrow of one would be the address of this body's own copy of it.
@@ -111,7 +110,6 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             }
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
-        let _ov = pool.mount_overlap(facts.phase, Some(workers), live);
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }
@@ -237,7 +235,6 @@ fn draw_shadow(
 ) -> (Decision, Shadow) {
     let (rows, written, mark, scratch) = buffers.stamped(pool.len());
     let singly = Singly::new(pool, workers, live);
-    let _ov = pool.mount_overlap(facts.phase, None, live);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         singly.write_once(fixed, row, written, mark);
     };
