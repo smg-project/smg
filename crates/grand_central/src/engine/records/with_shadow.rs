@@ -234,8 +234,31 @@ fn draw_shadow(
 ) -> (Decision, Shadow) {
     let (rows, written, mark, scratch) = buffers.stamped(pool.len());
     let singly = Singly::new(pool, workers, live);
-    let mut write = |fixed: &Candidate, row: &mut Candidate| {
-        singly.write_once(fixed, row, written, mark);
+    let fast = singly
+        .fast_regular_parts()
+        .filter(|_| !live.stamps() && singly.simple);
+    let singly_ref = &singly;
+    let mut write_fast;
+    let mut write_slow;
+    let write: &mut dyn FnMut(&Candidate, &mut Candidate) = match fast {
+        Some((table, origin)) => {
+            write_fast = move |fixed: &Candidate, row: &mut Candidate| {
+                singly_ref
+                    .write_fast_regular_once::<false>(table, origin, fixed, row, written, mark);
+            };
+            &mut write_fast
+        }
+        None => {
+            write_slow = move |fixed: &Candidate, row: &mut Candidate| {
+                singly_ref.write_once(fixed, row, written, mark);
+            };
+            &mut write_slow
+        }
+    };
+    let mut widen = || {
+        if !singly.has_reported.get() {
+            singly.convert_whole();
+        }
     };
     let decided = engine.decide_drawn_as::<false, false>(
         drawn.live(),
@@ -243,7 +266,8 @@ fn draw_shadow(
         unsaid,
         &pool.fixed,
         rows,
-        &mut write,
+        write,
+        &mut widen,
         cx,
         scratch,
     );
@@ -273,12 +297,12 @@ fn draw_shadow(
             unsaid,
             &pool.fixed,
             rows,
-            &mut write,
+            write,
+            &mut widen,
             cx,
             scratch,
         )
     }));
-    pool.paid(&singly);
     let outcome = match ran {
         Ok(decision) => Shadow::Said(Shadowed {
             binding,

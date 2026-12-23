@@ -40,6 +40,13 @@ impl Driven {
         follower: Option<&standby::Follower>,
     ) -> Self {
         let (frames, sent) = mpsc::channel(1);
+        let take = follower.map(|f| f.place_with_take().1).unwrap_or_else(|| {
+            (place != START)
+                .then(|| leader.elector.observed().map(|r| r.take()))
+                .flatten()
+        });
+        let (last_applied_acquired_at_micros, last_applied_acquired_by) =
+            take.map_or((0, String::new()), |t| (t.stamp, t.holder));
         let hello = proto::ReplicaFrame {
             frame: Some(Frame::Hello(proto::ReplicaHello {
                 replica_id: STANDBY.to_owned(),
@@ -47,6 +54,8 @@ impl Driven {
                 term_seen: leader.term,
                 last_applied_term: place.term,
                 rate_limit_copies: copies,
+                last_applied_acquired_at_micros,
+                last_applied_acquired_by,
                 ..Default::default()
             })),
         };

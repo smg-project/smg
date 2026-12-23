@@ -2225,12 +2225,12 @@ impl Loaded<'_, '_> {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
                 Second::Canary(canary, _) if canary.takes(&request.facts) => {
-                    return match canary.ring_of_its_own().zip(late) {
+                    return match canary.ring_of_its_own() {
                         None => by_canary::decide(
                             self, request, members, maker, late, loads, now, stepped,
                         ),
-                        Some((profile, made)) => by_canary::decide_apart(
-                            self, profile, made, request, members, maker, loads, now, stepped,
+                        Some(profile) => by_canary::decide_apart(
+                            self, profile, request, members, maker, late, loads, now, stepped,
                         ),
                     };
                 }

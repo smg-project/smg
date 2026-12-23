@@ -1133,3 +1133,160 @@ async fn undialed_grpcs_rows_add_no_excluded_ids_to_asked_frames() {
         "wildcard ask must not serialize excluded IDs for undialed grpcs:// workers"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_canary_ring_positions_for_a_canary_with_a_ring_of_its_own() {
+    let mut peer = Peer::speaking(32, 3);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let taken = [("x-smg-routing-key", "conv-1"), ("x-canary", "on")];
+    let tokens: Vec<u32> = (0..128).collect();
+    let short: Vec<u32> = (0..16).collect();
+    let ring: &dyn LentRing = &ByLength;
+    let text = "conv-1".len() as u64;
+    let head = 2_000 + text;
+
+    let mut doc = PolicySpec::preset("consistent_hashing").expect("preset");
+    let prefix = PolicySpec::preset("prefix_hash")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let turns = PolicySpec::preset("round_robin")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    doc.view.headers.push("x-canary".to_owned());
+    doc.profiles.insert("zz-next".into(), prefix);
+    doc.profiles.insert("turns".into(), turns);
+    doc.bindings[0].canary = serde_json::from_value(serde_json::json!({
+        "profile": "zz-next",
+        "header": { "name": "x-canary", "values": ["on"] }
+    }))
+    .ok();
+    doc.bindings[0].profile_override =
+        serde_json::from_value(serde_json::json!("allowed")).expect("allowed");
+    doc.generation = 1;
+    let stages = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("validates");
+    let host = Host::of(InProcess::new(spec), 2, &peer);
+
+    fn req<'a>(
+        host: &'a Host,
+        ring: &'a dyn LentRing,
+        id: &'a str,
+        headers: &'a dyn HeaderRead,
+        ids: &'a [u32],
+    ) -> PlaceRequest<'a> {
+        PlaceRequest {
+            request_id: Some(id),
+            prompt: Prompt {
+                tokens: Some(ids),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: Some(ring),
+            ..host.request()
+        }
+    }
+    let frame_naming = |host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>, name: &[u8]| {
+        let ask =
+            host.engine
+                .place_asked_overriding(&host.link, &host.objects, request, name, WAIT);
+        assert!(poll(pin!(ask)).is_pending(), "the ask waits");
+        let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
+            panic!("an ask went out");
+        };
+        sent
+    };
+
+    let base = host.frame(&mut peer, &req(&host, ring, "\u{1}", &keyed, &tokens));
+    assert_eq!(base.facts.as_ref().expect("facts").ring_positions, [text]);
+    assert!(
+        base.canary_ring_positions.is_empty(),
+        "baseline leaves canary empty"
+    );
+
+    let hit = host.frame(&mut peer, &req(&host, ring, "\u{2}", &taken, &tokens));
+    assert_eq!(hit.facts.as_ref().expect("facts").ring_positions, [text]);
+    assert_eq!(hit.canary_ring_positions, [head], "canary carries head");
+
+    let overridden = frame_naming(
+        &host,
+        &mut peer,
+        &req(&host, ring, "\u{3}", &taken, &tokens),
+        b"turns",
+    );
+    assert!(
+        overridden.canary_ring_positions.is_empty(),
+        "override to other profile skips canary"
+    );
+
+    let own_name = frame_naming(
+        &host,
+        &mut peer,
+        &req(&host, ring, "\u{4}", &taken, &tokens),
+        b"consistent_hashing",
+    );
+    assert_eq!(
+        own_name.canary_ring_positions,
+        [head],
+        "naming own profile keeps canary"
+    );
+
+    let mut matched = doc.clone();
+    let mut fallback = matched.bindings[0].clone();
+    fallback.canary = None;
+    matched.bindings[0].matcher.prompt_tokens =
+        serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
+    matched.bindings.push(fallback);
+    let spec = AppliedSpec::validate_in(&matched, &stages, &[]).expect("matched validates");
+    let matched_host = Host::of(InProcess::new(spec), 2, &peer);
+    let long_hit = matched_host.frame(
+        &mut peer,
+        &req(&matched_host, ring, "\u{5}", &taken, &tokens),
+    );
+    assert_eq!(
+        long_hit.canary_ring_positions,
+        [head],
+        "matched long canary"
+    );
+    let short_miss = matched_host.frame(
+        &mut peer,
+        &req(&matched_host, ring, "\u{6}", &taken, &short),
+    );
+    assert!(
+        short_miss.canary_ring_positions.is_empty(),
+        "matched short fallback"
+    );
+
+    let mut shared = doc;
+    shared.bindings[0].canary =
+        serde_json::from_value(serde_json::json!({ "profile": "zz-next", "percent": 50 })).ok();
+    let spec = AppliedSpec::validate_in(&shared, &stages, &[]).expect("share validates");
+    let share_host = Host::of(InProcess::new(spec), 2, &peer);
+    crate::same_seeds_each_run(0);
+    let mut counts = [0_u32; 2];
+    for id in 7_u8..23 {
+        let name = char::from(id).to_string();
+        let sent = share_host.frame(&mut peer, &req(&share_host, ring, &name, &(), &tokens));
+        let seed = sent.facts.as_ref().expect("facts").seed;
+        let expected = crate::Draw::for_stage(seed, "canary").next_u64() % 100 < 50;
+        assert_eq!(
+            !sent.canary_ring_positions.is_empty(),
+            expected,
+            "keyless share draw matches frame seed {seed}"
+        );
+        counts[usize::from(expected)] += 1;
+    }
+    assert!(
+        counts[0] > 0 && counts[1] > 0,
+        "both sides drawn: {counts:?}"
+    );
+}

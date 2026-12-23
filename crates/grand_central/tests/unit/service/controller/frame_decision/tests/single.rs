@@ -1361,7 +1361,7 @@ fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
 }
 
 #[test]
-fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
+fn a_controller_accepts_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
     let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
         let mut document = PolicySpec::preset(live).expect("a built-in preset");
         let other = PolicySpec::preset(canary).expect("a built-in preset");
@@ -1397,14 +1397,19 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         (("prefix_hash", "prefix_hash", Some(16)), "prefix_hash"),
     ];
     let stock = StageRegistry::builtin();
+    let lender = StageRegistry::builtin().lending_rings();
     for ((live, canary, depth), _) in shapes {
         assert_eq!(
             refused_in(&stock, live, canary, depth),
             None,
             "{canary} behind {live}"
         );
+        assert_eq!(
+            refused_in(&lender, live, canary, depth),
+            apart,
+            "lender refuses {canary} behind {live}"
+        );
     }
-    let lender = StageRegistry::builtin().lending_rings();
     let by_calls = StageRegistry::builtin()
         .lending_rings()
         .asking_by_placing_calls();
@@ -1412,7 +1417,7 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         let served = Controller::served_catalog(handed);
         for ((live, canary, depth), beside) in shapes {
             let shape = format!("{canary} behind {live}, {depth:?}");
-            assert_eq!(refused_in(&served, live, canary, depth), apart, "{shape}");
+            assert_eq!(refused_in(&served, live, canary, depth), None, "{shape}");
             assert_eq!(
                 refused_in(&served, live, beside, None),
                 None,

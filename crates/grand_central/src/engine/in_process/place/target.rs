@@ -619,7 +619,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
             call.spent.set(1);
         }
         // A text that is no number reaches no decode, where a decision counts.
-        call.named_decode = Some(named.unwrap_or(u32::MAX));
+        call.named_decode.set(named.unwrap_or(u32::MAX));
         let vision_places = [counted[0].0, counted[1].0];
         let held_to = EncodeLists {
             pair: PairLists {
@@ -887,7 +887,7 @@ fn decode_alone<'a>(
         call.spent.set(1);
     }
     // A text that is no number reaches no decode, where a decision counts.
-    call.named_decode = Some(named.unwrap_or(u32::MAX));
+    call.named_decode.set(named.unwrap_or(u32::MAX));
     let held_to = PairLists {
         prefill_places: prefills.as_deref().or(stated),
         decode_places: Some(&decodes),

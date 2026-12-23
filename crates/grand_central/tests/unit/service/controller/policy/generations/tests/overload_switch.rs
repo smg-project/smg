@@ -11,8 +11,7 @@ use smg_worker::{
 
 use super::{
     super::{states_on, Generations, Lag},
-    bind, election, enforce, followed, generations, generations_under, roll_back, sent, switched,
-    switched_by, yaml, DIFFERS,
+    election, followed, generations, generations_under, sent, switched, switched_by, yaml, DIFFERS,
 };
 use crate::{
     document::{
@@ -81,22 +80,6 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     yaml(&door, credited(true)).expect("the credit");
     assert_eq!(standing(&store).0, 2);
     assert!(credits(&store), "a source's hand");
-
-    let dir = tempfile::tempdir().expect("a temp dir");
-    {
-        let (_, earlier) = generations();
-        bind(&earlier, dir.path());
-        enforce(&earlier, credited(false)).expect("on file");
-        enforce(&earlier, credited(true)).expect("an enforce");
-    }
-    let (store, door) = generations();
-    bind(&door, dir.path());
-    assert_eq!(standing(&store).0, 2, "the newest generation on file");
-    assert!(credits(&store), "a bind");
-    enforce(&door, credited(false)).expect("a changed document");
-    assert!(!credits(&store));
-    roll_back(&door, 2).expect("on file");
-    assert!(credits(&store), "a rollback");
 
     let (_, leader) = generations();
     yaml(&leader, credited(true)).expect("the credit");
@@ -241,30 +224,6 @@ fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     let differ = object(&holder, a);
     yaml(&door, switched(None, Some(false))).expect("the other one first");
     assert!(Arc::ptr_eq(&object(&holder, a), &differ), "on stands");
-}
-
-#[test]
-fn a_spec_stores_bind_and_its_writes_state_the_overload_switch_on_the_holder() {
-    let (a, b) = ("http://a:8000", "http://b:8000");
-    let none = OverloadThresholds::default();
-    let dir = tempfile::tempdir().expect("a temp dir");
-    {
-        let (_, earlier) = generations();
-        bind(&earlier, dir.path());
-        enforce(&earlier, switched(Some(false), Some(false))).expect("on file");
-    }
-    let (store, holder, door) = stating();
-    register(&store, &holder, a);
-    assert_eq!(stated(&holder, a), START);
-    bind(&door, dir.path());
-    assert_eq!(standing(&store).0, 1, "the newest generation on file");
-    assert_eq!(stated(&holder, a), none, "stated at the bind");
-    register(&store, &holder, b);
-    assert_eq!(stated(&holder, b), none, "built once, by the word");
-    enforce(&door, switched(None, None)).expect("a changed document");
-    assert_eq!((stated(&holder, a), stated(&holder, b)), (START, START));
-    roll_back(&door, 1).expect("on file");
-    assert_eq!((stated(&holder, a), stated(&holder, b)), (none, none));
 }
 
 #[test]

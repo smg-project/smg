@@ -151,7 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::decode_member_tag,
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -920,11 +920,13 @@ impl LoadTimeline {
 #[derive(Debug)]
 pub struct WorkerRuntime {
     status: AtomicU8,
+    status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
     consecutive_failures: AtomicUsize,
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
     /// Admission must claim against the engine's running window, not read `load_counter`: two
@@ -1403,6 +1405,7 @@ impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
             status: AtomicU8::new(initial_status as u8),
+            status_epoch: AtomicU64::new(0),
             cache_trace_epochs_valid: AtomicBool::new(!matches!(
                 initial_status,
                 WorkerStatus::NotReady | WorkerStatus::Failed
@@ -1411,6 +1414,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_key: LoadKey::for_url(url),
             load_timeline_enabled: AtomicBool::new(false),
             load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
@@ -1457,6 +1461,12 @@ impl WorkerRuntime {
             kv_events: OnceLock::new(),
             liveness_guard: ArcSwapOption::empty(),
         }
+    }
+
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline(always)]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
     }
 
     pub fn note_admitted(&self) {
@@ -2218,6 +2228,14 @@ impl WorkerRuntime {
         WorkerStatus::from_u8(self.status.load(Ordering::Acquire))
     }
 
+    pub(crate) fn status_epoch(&self) -> u64 {
+        self.status_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_status_epoch(&self) {
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn cache_trace_epochs_valid(&self) -> bool {
         self.cache_trace_epochs_valid.load(Ordering::Acquire)
     }
@@ -2231,6 +2249,7 @@ impl WorkerRuntime {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
         self.status.store(status as u8, Ordering::Release);
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(feature = "workflow")]
