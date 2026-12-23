@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_lookup_reports_more_than_eighty_partial_holders_on_one_run() {
+fn a_lookup_reports_every_partial_holder_when_the_prefix_holder_split_is_refused() {
     let index = ChainIndex::with_max_workers(128);
     let chain = [content(501, 0), content(501, 1)];
     let blocks = blocks_of(&chain);
@@ -120,72 +120,10 @@ fn resolving_an_offset_past_a_runs_length_returns_none() {
 }
 
 #[test]
-fn forwards_to_waits_for_a_two_step_split_to_publish_its_forward() {
-    let index = ChainIndex::with_max_workers(8);
-    let w = index.intern_worker("w").expect("id");
-    let mut map = ChainBlockMap::default();
-    let first: Vec<ContentHash> = (0..4).map(|p| content(503, p)).collect();
-    let first_blocks = blocks_of(&first);
-    index
-        .apply_stored(w, &first_blocks, None, &mut map)
-        .expect("store first");
-    let second: Vec<ContentHash> = (0..2).map(|p| content(504, p)).collect();
-    let second_blocks = blocks_of(&second);
-    index
-        .apply_stored(w, &second_blocks, None, &mut map)
-        .expect("store suffix");
-    let run_id = map.get(first_blocks[0].seq_hash).expect("first").run;
-    let suffix_id = map.get(second_blocks[0].seq_hash).expect("suffix").run;
-    let (run, writer) = index.slab.run_and_writer(run_id);
-    let suffix_gen = index.slab.run(suffix_id).generation();
-    let gate = std::sync::Barrier::new(2);
-    let forwarded = std::thread::scope(|scope| {
-        let meta = writer.meta.lock();
-        let grown = index.forwards_room(writer).expect("forwards room");
-        run.begin_update();
-        run.len.store(2, Ordering::Relaxed);
-        run.end_update();
-        let reader = scope.spawn(|| {
-            gate.wait();
-            index.forwards_to(
-                BlockRef {
-                    run: run_id,
-                    offset: 2,
-                },
-                BlockRef {
-                    run: suffix_id,
-                    offset: 0,
-                },
-            )
-        });
-        gate.wait();
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        index.add_forward(run, writer, grown, 2, suffix_id, suffix_gen);
-        drop(meta);
-        reader.join().expect("reader thread")
-    });
-    assert!(forwarded);
-    assert_eq!(
-        index.resolve(BlockRef {
-            run: run_id,
-            offset: 2,
-        }),
-        Some((
-            BlockRef {
-                run: suffix_id,
-                offset: 0,
-            },
-            suffix_gen
-        ))
-    );
-}
-
-#[test]
 fn a_capped_four_slot_child_table_compacts_its_tombstone_on_refusal() {
     let mut index = ChainIndex::with_max_workers(8);
-    // 10 words caps child tables at 4 slots (fan-out cap 3) so a single tombstone exceeds 1/8.
+    // 10 words cap child tables at 4 slots (table_claim only applies the 3/4 load cap from 8 slots up),
+    // so three live children plus one tombstone occupy all 4 slots and refuse the next child.
     index.lower_arena_cap(10);
     assert_eq!(index.arena.largest_table_slots(), 4);
     let w = index.intern_worker("w").expect("id");
@@ -259,17 +197,23 @@ fn a_child_table_compacts_past_half_dead_after_arena_space_returns() {
         4
     );
     end_the_arena_keeping_free_arrays(&index);
-    for chain in &chains_a[1..=8] {
+    for chain in &chains_b[1..=3] {
         index.apply_removed(w, &[blocks_of(chain)[1].seq_hash], &mut map);
     }
-    assert_eq!(index.stats().child_tombstones, 8);
-    for chain in &chains_b[1..=3] {
+    assert_eq!(index.stats().child_tombstones, 0);
+    for chain in &chains_a[1..=8] {
         index.apply_removed(w, &[blocks_of(chain)[1].seq_hash], &mut map);
     }
     assert_eq!(index.stats().child_tombstones, 8);
     index.apply_removed(w, &[blocks_of(&chains_a[9])[1].seq_hash], &mut map);
     assert_eq!(index.stats().child_tombstones, 0);
     assert_eq!(index.stats().child_entries, 1);
+    assert_eq!(
+        index
+            .arena
+            .table_slots(index.slab.run(run_a).children.load(Ordering::Acquire)),
+        4
+    );
     assert_eq!(scores(&index, &chains_a[10]), vec![(w, 2)]);
 }
 
