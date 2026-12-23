@@ -22,7 +22,7 @@ use smg_worker::{
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
     runtime::{WorkerLoadObserver, WorkerRuntime},
-    test_support::{no_health_check, without_runtime_state, WorkerRegistry},
+    test_support::{count_worker_reads, no_health_check, without_runtime_state, WorkerRegistry},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
 
@@ -3343,4 +3343,321 @@ async fn parked_decode_updates_reopen_at_percent_hysteresis_on_releases_before_r
         };
         drop((placed, d_replica, d_guard, p_guard, sides_busy));
     }
+}
+
+#[tokio::test]
+async fn after_prefill_alternate_decoder_keeps_preemption_credit_on_reserved_until_dispatch() {
+    for dispatch_alternate in [false, true] {
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let mut spec = putting_out(holding(
+            presets,
+            1,
+            json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            8,
+        ));
+        spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+
+        let engine = counting_hosted(&spec);
+        let prefills = side("prefill", WorkerType::Prefill, 1);
+        let decode_a = ready_decode("grpc://decode-0:9000");
+        let decode_b = ready_decode("grpc://decode-1:9001");
+        let sides = Sides {
+            published: [
+                Arc::clone(&prefills),
+                Arc::from([Arc::clone(&decode_a), Arc::clone(&decode_b)]),
+            ]
+            .map(PublishedList::new),
+            classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+        };
+
+        let (low, preempted) =
+            engine.preemptible(|| engine.place(&sides.request(true)).map(Placement::kept));
+        let mut low = low.expect("low priority AfterPrefill pair places");
+        let preempted = preempted.expect("victim is listed");
+        low.sent(Side::Prefill);
+
+        let url_a = decode_a.url().to_owned();
+        let url_b = decode_b.url().to_owned();
+        let rejected_first = AtomicBool::new(false);
+        let reject_target_zero = |w: &dyn Worker| {
+            let url = w.url();
+            if url != url_a && url != url_b {
+                return true;
+            }
+            rejected_first.swap(true, Ordering::SeqCst)
+        };
+        let again_req = PlaceRequest {
+            admits: Some(&reject_target_zero),
+            ..sides.request(true)
+        };
+        low.decode_again(&again_req)
+            .expect("decode_again accepts alternate decoder");
+        assert!(rejected_first.load(Ordering::SeqCst));
+
+        let (reserved, alt) = if low.decode_id() == Some(worker_id(decode_b.as_ref())) {
+            (Arc::clone(&decode_a), Arc::clone(&decode_b))
+        } else {
+            (Arc::clone(&decode_b), Arc::clone(&decode_a))
+        };
+
+        if dispatch_alternate {
+            let pair = PlacedPair::by_engine(low, Stated::nothing()).expect("placed pair");
+            let d_guard_alt = pair.decode.guard(None);
+            assert_eq!((reserved.load(), alt.load()), (0, 1));
+
+            let unrelated_reserved = WorkerLoadGuard::with_key(Arc::clone(&reserved), None);
+            let unrelated_alt = WorkerLoadGuard::with_key(Arc::clone(&alt), None);
+            assert_eq!((reserved.load(), alt.load()), (1, 2));
+
+            let mut evicted = pin!(preempted.preempted());
+            let (evicted_woke, evicted_waker) = recording_waker();
+            let mut ev_cx = Context::from_waker(&evicted_waker);
+            assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+
+            let high_req = PlaceRequest {
+                priority: -5,
+                ..sides.request(true)
+            };
+            let Err(Unplaced::Held(high_ticket)) = engine.place(&high_req) else {
+                panic!("high priority arrival must wait when neither decoder can reopen");
+            };
+            assert!(
+                !evicted_woke.0.load(Ordering::SeqCst)
+                    && evicted.as_mut().poll(&mut ev_cx).is_pending(),
+                "after dispatch on alternate decoder, reserved decoder credit must be cleared"
+            );
+            engine.give_up(high_ticket, ReleaseReason::ClientGone);
+            drop((unrelated_alt, unrelated_reserved, d_guard_alt, pair));
+        } else {
+            let unrelated_alt = WorkerLoadGuard::with_key(Arc::clone(&alt), None);
+            assert_eq!((reserved.load(), alt.load()), (0, 1));
+
+            let mut evicted = pin!(preempted.preempted());
+            let (evicted_woke, evicted_waker) = recording_waker();
+            let mut ev_cx = Context::from_waker(&evicted_waker);
+            assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+
+            let high_req = PlaceRequest {
+                priority: -5,
+                ..sides.request(true)
+            };
+            let Err(Unplaced::Held(high_ticket)) = engine.place(&high_req) else {
+                panic!("high priority arrival must hold while reserved and alt are both full");
+            };
+            assert!(
+                evicted_woke.0.load(Ordering::SeqCst)
+                    && evicted.as_mut().poll(&mut ev_cx).is_ready(),
+                "high priority arrival must preempt alternate AfterPrefill victim to reclaim reserved decoder"
+            );
+
+            let mut high_turn = pin!(engine.turn(high_ticket));
+            let (high_woke, high_waker) = recording_waker();
+            let mut hi_cx = Context::from_waker(&high_waker);
+            assert!(high_turn.as_mut().poll(&mut hi_cx).is_pending());
+
+            drop(low);
+            assert!(high_woke.0.load(Ordering::SeqCst));
+            assert_eq!(high_turn.as_mut().poll(&mut hi_cx), Poll::Ready(Turn::Now));
+
+            let high = engine
+                .place(&PlaceRequest {
+                    ticket: Some(high_ticket),
+                    ..high_req
+                })
+                .expect("high priority arrival places on reclaimed reserved decoder");
+            assert_eq!(high.decode_id(), Some(worker_id(reserved.as_ref())));
+            drop((high, unrelated_alt));
+        }
+    }
+}
+
+#[tokio::test]
+async fn parked_decode_rejudges_suppressed_replica_drops_without_waking_waiters() {
+    for park_before_peak in [true, false] {
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let mut spec = putting_out(holding(
+            presets,
+            1,
+            json!({
+                "decode": [{
+                    "limit": 4,
+                    "reopen_at_percent": 25,
+                    "metrics": [{ "name": "candidate.in_flight" }],
+                }],
+            }),
+            8,
+        ));
+        spec.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = true;
+
+        let engine = counting_hosted(&spec);
+        let prefills = side("prefill", WorkerType::Prefill, 1);
+        let decode = ready_decode("grpc://decode-0:9000");
+        let decode_busy = ready_decode("grpc://decode-1:9000");
+        let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+        let busy_decodes: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode_busy)]);
+        let sides_old = Sides {
+            published: [Arc::clone(&prefills), Arc::clone(&decodes)].map(PublishedList::new),
+            classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        };
+        let sides_busy = Sides {
+            published: [Arc::clone(&prefills), busy_decodes].map(PublishedList::new),
+            classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        };
+        let _busy_guards: Vec<_> = (0..4)
+            .map(|_| WorkerLoadGuard::with_key(Arc::clone(&decode_busy), None))
+            .collect();
+        let Err(Unplaced::Held(t_busy)) = engine.place(&sides_busy.request(false)) else {
+            panic!("park_before_peak={park_before_peak}: busy decoder must start full");
+        };
+        engine.give_up(t_busy, ReleaseReason::ClientGone);
+
+        let (listed, _preempted) =
+            engine.preemptible(|| engine.place(&sides_old.request(false)).map(Placement::kept));
+        let pair = PlacedPair::by_engine(listed.expect("listed pair"), Stated::nothing())
+            .expect("placed pair");
+        let p_guard = pair.prefill.guard(None);
+        let d_guard = pair.decode.guard(None);
+        assert_eq!(decode.load(), 1);
+
+        let replicas = if park_before_peak {
+            drop(sides_old);
+            engine.sweep(Instant::now());
+            (0..3)
+                .map(|_| RequestEnd::kept_by_replica_of(&d_guard))
+                .collect::<Vec<_>>()
+        } else {
+            let replicas: Vec<_> = (0..3)
+                .map(|_| RequestEnd::kept_by_replica_of(&d_guard))
+                .collect();
+            drop(sides_old);
+            engine.sweep(Instant::now());
+            replicas
+        };
+        assert_eq!(decode.load(), 4);
+
+        let Err(Unplaced::Held(wait_ticket)) = engine.place(&sides_busy.request(false)) else {
+            panic!("park_before_peak={park_before_peak}: arrival on busy decoder must wait");
+        };
+        let mut wait_turn = pin!(engine.turn(wait_ticket));
+        let (wait_woke, wait_waker) = recording_waker();
+        let mut wait_cx = Context::from_waker(&wait_waker);
+        assert!(wait_turn.as_mut().poll(&mut wait_cx).is_pending());
+
+        drop(replicas);
+        assert_eq!(decode.load(), 1);
+        assert!(
+            !wait_woke.0.load(Ordering::SeqCst)
+                && wait_turn.as_mut().poll(&mut wait_cx).is_pending(),
+            "park_before_peak={park_before_peak}: suppressed retired replica drops must not wake waiters"
+        );
+
+        let d_replica = RequestEnd::kept_by_replica_of(&d_guard);
+        assert_eq!(decode.load(), 2);
+        engine.give_up(wait_ticket, ReleaseReason::ClientGone);
+
+        let sides_new = Sides {
+            published: [Arc::clone(&prefills), Arc::clone(&decodes)].map(PublishedList::new),
+            classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        };
+        let at_two = engine.place(&sides_new.request(false));
+        let Ok(placed) = at_two else {
+            panic!(
+                "park_before_peak={park_before_peak}: parked decoder that dropped via listed replicas from 4 to 1 must reopen at 2: {at_two:?}"
+            );
+        };
+        drop((placed, d_replica, d_guard, p_guard, sides_busy));
+    }
+}
+
+#[tokio::test]
+async fn repeated_relabels_keep_guard_acquisition_load_reads_o1() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let spec = putting_out(holding(
+        presets,
+        1,
+        json!({
+            "decode": [{
+                "limit": 100,
+                "reopen_at_percent": 25,
+                "metrics": [{ "name": "candidate.in_flight" }],
+            }],
+        }),
+        8,
+    ));
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let registry = WorkerRegistry::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+
+    let mut raw = ready_decode("grpc://decode-relabel:9000");
+    let reg_id = registry.register(Arc::clone(&raw)).expect("register");
+    let mut wrapped = count_worker_reads(Arc::clone(&raw), Arc::clone(&reads));
+
+    let mut pinned_guards = Vec::new();
+    let mut reads_acquire_at_1 = 0;
+    let mut reads_release_at_1 = 0;
+
+    for i in 0..20_usize {
+        let sides = Sides {
+            published: [Arc::clone(&prefills), Arc::from([Arc::clone(&wrapped)])]
+                .map(PublishedList::new),
+            classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        };
+        let (placed, _preempted) =
+            engine.preemptible(|| engine.place(&sides.request(false)).map(Placement::kept));
+        let pair =
+            PlacedPair::by_engine(placed.expect("places"), Stated::nothing()).expect("placed pair");
+        let p_guard = pair.prefill.guard(None);
+        let d_guard = pair.decode.guard(None);
+        pinned_guards.push((p_guard, d_guard));
+
+        if i == 1 {
+            reads.store(0, Ordering::SeqCst);
+            let probe = WorkerLoadGuard::with_key(Arc::clone(&wrapped), None);
+            reads_acquire_at_1 = reads.swap(0, Ordering::SeqCst);
+            drop(probe);
+            reads_release_at_1 = reads.swap(0, Ordering::SeqCst);
+        }
+
+        let next_raw: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::carrying(&raw)
+                .label("rev", i.to_string())
+                .build(),
+        );
+        assert!(registry.replace(&reg_id, Arc::clone(&next_raw)));
+        raw = next_raw;
+        wrapped = count_worker_reads(Arc::clone(&raw), Arc::clone(&reads));
+    }
+
+    let sides_final = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&wrapped)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let probe_place = engine
+        .place(&sides_final.request(false))
+        .expect("final relabel staffs")
+        .kept();
+    drop(probe_place);
+
+    reads.store(0, Ordering::SeqCst);
+    let probe_guard = WorkerLoadGuard::with_key(Arc::clone(&wrapped), None);
+    let reads_acquire_at_20 = reads.swap(0, Ordering::SeqCst);
+    drop(probe_guard);
+    let reads_release_at_20 = reads.swap(0, Ordering::SeqCst);
+
+    assert!(
+        reads_acquire_at_20 == reads_acquire_at_1 && reads_acquire_at_20 <= 2,
+        "guard acquisition load reads must stay O(1) across repeated relabels: after_1={reads_acquire_at_1}, after_20={reads_acquire_at_20}"
+    );
+    assert!(
+        reads_release_at_20 == reads_release_at_1 && reads_release_at_20 <= 2,
+        "guard release load reads must stay O(1) across repeated relabels: after_1={reads_release_at_1}, after_20={reads_release_at_20}"
+    );
+
+    drop((pinned_guards, sides_final));
 }

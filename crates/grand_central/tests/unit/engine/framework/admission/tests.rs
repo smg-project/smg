@@ -4798,3 +4798,133 @@ fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
         assert_eq!(&*kept.known[idx].model, name.as_str());
     }
 }
+
+#[test]
+fn unwind_during_rejoin_preserves_parked_unsent_booking() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use crate::engine::{
+        decision::{DecodePlacing, Pair},
+        sticky_sessions::DecodeVerdict,
+    };
+
+    let mut admitted = Admitted::new(1);
+    let mut rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    rule.role = "decode";
+    rule.pool = 1;
+    admitted.admit("decode-live", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("decode-live");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let a = ready_worker("http://unwind-park-a:8000", MODEL);
+    let b = ready_worker("http://unwind-park-b:8000", MODEL);
+    let id_a = worker_id(&*a);
+    let id_b = worker_id(&*b);
+
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a)]);
+    let live_a = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    let pools_a = [
+        None,
+        Some((1, (&list_a, Some(&live_a), &[id_a][..], None, 0))),
+    ];
+    admitted.staffed_into_pools(
+        &lim,
+        &pools_a,
+        None,
+        (&clock, now),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    drop(deferred);
+
+    let target_a = Target {
+        position: 0,
+        id: id_a,
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_position: 0,
+            decode_id: id_a,
+            decode_dp_rank: 0,
+            decode_verdict: DecodeVerdict::NONE,
+            decode_placing: DecodePlacing::STAGES,
+        }),
+    };
+    assert!(admitted.record(Key::Seed(1), &lim, Part::default(), DECODES, &target_a));
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Decode, (id_a, 0)),
+        Some(true)
+    );
+
+    drop(live_a);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+
+    let list_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a), Arc::clone(&b)]);
+    let live_ab = Arc::new(());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|worker| {
+            assert_ne!(
+                worker.url(),
+                "http://unwind-park-b:8000",
+                "simulated runtime_state panic on B"
+            );
+        });
+        let mut deferred = super::DeferredDrops::default();
+        let pools_ab = [
+            None,
+            Some((1, (&list_ab, Some(&live_ab), &[id_a, id_b][..], None, 0))),
+        ];
+        admitted.staffed_into_pools(
+            &lim,
+            &pools_ab,
+            None,
+            (&clock, now + Duration::from_secs(2)),
+            &mut deferred,
+            (|_| true, |_| {}),
+        );
+    }));
+    assert!(
+        panicked.is_err(),
+        "worker B runtime_state panic must unwind"
+    );
+
+    admitted.swept(&clock, now + Duration::from_secs(3));
+
+    let live_retry = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    let pools_retry = [
+        None,
+        Some((1, (&list_ab, Some(&live_retry), &[id_a, id_b][..], None, 0))),
+    ];
+    admitted.staffed_into_pools(
+        &lim,
+        &pools_retry,
+        None,
+        (&clock, now + Duration::from_secs(4)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    drop(deferred);
+
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Decode, (id_a, 0)),
+        Some(true),
+        "healthy retry after B runtime_state panic must preserve A's parked unsent booking"
+    );
+    let member_a = admitted.member_of(&lim, 1, (id_a, 0)).expect("A rejoined");
+    assert_eq!(member_a.load.unsent_in_flight.load(SeqCst), 1);
+
+    admitted.unbook(Key::Seed(1), DECODES);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Decode, (id_a, 0)),
+        Some(false)
+    );
+    drop((live_retry, list_ab, list_a));
+}

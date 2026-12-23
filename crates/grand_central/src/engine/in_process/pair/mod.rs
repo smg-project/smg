@@ -1694,20 +1694,21 @@ pub(super) fn commit_decode(
     own: Loaded<'_, '_>,
     answer: &DecideOutcome,
     (first, lease): (&Decision, &Lease),
-    decode: &Arc<dyn Worker>,
+    (accepted, decode): (&Target, &Arc<dyn Worker>),
     now_micros: u64,
 ) {
     let Some(leased) = answer.lease else { return };
     let (doc, engine, decision) = (own.document, own.document.spec.engine(), &answer.decision);
     let in_line = lease.generation == doc.tells_in_line();
     let heard = lease_events::stages_hear(decision, Side::Decode);
+    let booked_key = lease_events::booked(first, lease);
     if heard {
         let issued = Lease {
             issued_micros: now_micros,
             ..leased.lease
         };
         let booked = (!in_line)
-            .then(|| lease_events::booked(first, lease).map(|key| (lease.generation, key)))
+            .then(|| booked_key.map(|key| (lease.generation, key)))
             .flatten();
         own.word_caught(|| credit_decode((engine, &issued), decision, booked));
     }
@@ -1715,7 +1716,7 @@ pub(super) fn commit_decode(
         let current = lease.generation == doc.spec.generation();
         own.word_caught(|| decode_held(own, first, lease, current, heard));
     }
-    own.word_caught(|| own.decode_listed(answer, decode));
+    own.word_caught(|| own.decode_listed(answer, accepted, decode, booked_key));
     if !in_line {
         own.word_caught(|| own.wake_owed(doc));
     }

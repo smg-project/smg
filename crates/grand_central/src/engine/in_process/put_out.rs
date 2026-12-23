@@ -39,6 +39,7 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
+            booked,
             put_out::{Carried, GuardOwner, Handoff, List, Listed},
             suppress_in_flight_decrement, Admitted, LoadLimits, Part, DECODES, FIRST,
         },
@@ -708,44 +709,46 @@ impl InProcess {
         wait
     }
 
-    fn count_decode(
-        &self,
-        lease: u64,
-        generation: u64,
-        target: &Target,
-        tokens: Option<u32>,
-        worker: Option<&Arc<dyn Worker>>,
-    ) {
+    fn count_decode(&self, lease: u64, generation: u64, target: &Target, tokens: Option<u32>) {
         self.listings.edit(lease, |item| {
             item.decode_owed = true;
-            let owner = worker
-                .filter(|_| item.room.reads_in_flight_on(1))
-                .map(GuardOwner::of);
             let Some(tokens) = tokens else {
-                if let Some(owner) = owner {
-                    item.listed.set_decode_owner(owner);
-                }
+                item.listed.clear_decode_reserved();
                 return;
             };
             let rooms = self.in_force_for(generation);
             let admitted = rooms.spec.engine().admitted().map(Arc::as_ref);
             item.listed
-                .set_decode(admitted, &item.room, target, tokens, owner);
+                .set_decode(admitted, &item.room, target, tokens, None);
         });
     }
 
-    pub(super) fn decode_listed(&self, answer: &DecideOutcome, worker: &Arc<dyn Worker>) {
+    pub(super) fn decode_listed(
+        &self,
+        answer: &DecideOutcome,
+        accepted: &Target,
+        worker: &Arc<dyn Worker>,
+        booked: Option<booked::Key>,
+    ) {
         if let Some(issued) = answer.lease {
-            if let Some(target) = answer.decision.pick().and_then(|pick| pick.targets.first()) {
+            if let Some(reserved) = answer.decision.pick().and_then(|pick| pick.targets.first()) {
                 let tokens = lease_events::stages_hear(&answer.decision, Side::Decode)
                     .then(|| issued.lease.prompt_size());
-                self.count_decode(
-                    issued.lease.id.0,
-                    issued.lease.generation,
-                    target,
-                    tokens,
-                    Some(worker),
-                );
+                self.listings.edit(issued.lease.id.0, |item| {
+                    item.decode_owed = true;
+                    let owner = item
+                        .room
+                        .reads_in_flight_on(1)
+                        .then(|| GuardOwner::of(worker));
+                    let rooms = self.in_force_for(issued.lease.generation);
+                    let admitted = rooms.spec.engine().admitted().map(Arc::as_ref);
+                    item.listed.set_decode_issued(
+                        admitted,
+                        &item.room,
+                        (reserved, accepted),
+                        (tokens, owner, booked),
+                    );
+                });
             }
         }
     }
@@ -824,7 +827,7 @@ impl InProcess {
                     && dispatch.target_index == 0;
                 let tokens = (!at_issue)
                     .then(|| lease_events::held_at_send(held, side, dispatch.target_index).0);
-                self.count_decode(lease, held.lease.generation, held.target, tokens, None);
+                self.count_decode(lease, held.lease.generation, held.target, tokens);
             } else {
                 self.listings.counted(lease, side, || {
                     lease_events::held_at_send(held, side, dispatch.target_index)

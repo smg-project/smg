@@ -1317,6 +1317,24 @@ impl Admitted {
             .cloned()
     }
 
+    pub(super) fn booked_decode_member(&self, key: Key) -> Option<Arc<Since>> {
+        if self.in_flight_pools & DECODE_POOL == 0 {
+            return None;
+        }
+        let table = self.bookings.get()?;
+        let kept = table.of(key).lock();
+        let booking = kept.booked.get(&key)?;
+        if booking.pools & DECODE_POOL == 0
+            || matches!(booking.in_flight[1], Some(super::UnsentInFlight::Taken))
+        {
+            return None;
+        }
+        booking.on[1]
+            .as_ref()
+            .filter(|member| member.load.live_worker.is_some())
+            .cloned()
+    }
+
     /// Ends the booking under `key` on those of `pools` it still books:
     /// its part leaves their load limits. A pool ends once, whatever word says
     /// it again, and a key that keeps no booking ends nothing: a lease of
@@ -1725,6 +1743,9 @@ impl Admitted {
                     None => {
                         let reuse = reuse_unmatched();
                         let state = is_ahead.then(|| super::AheadState::new(Arc::clone(&member)));
+                        if member.is_retired() {
+                            member.flush_parked_runtime();
+                        }
                         let guard = {
                             let _tx = member.load.begin_in_flight_tx();
                             let guard = make_guard(reuse);
@@ -1758,6 +1779,9 @@ impl Admitted {
                     }
                     Some(super::UnsentInFlight::Ahead(state)) => {
                         let reuse = reuse_unmatched();
+                        if member.is_retired() {
+                            member.flush_parked_runtime();
+                        }
                         let (guard, result_state, replace, took_unit) = {
                             let _tx = member.load.begin_in_flight_tx();
                             if is_ahead && state.join() {

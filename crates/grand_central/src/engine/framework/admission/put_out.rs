@@ -290,6 +290,7 @@ struct FirstGuards {
 #[derive(Debug)]
 struct DecodeState {
     on: Option<Weak<Since>>,
+    reserved: Option<Weak<Since>>,
     owner: Option<GuardOwner>,
     pin: Option<Arc<Since>>,
     guards: GuardCounts,
@@ -541,19 +542,26 @@ impl Listed {
         }
     }
 
-    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>, Option<Arc<WorkerLoad>>) {
         let decode = self.decode.lock();
         let Some(tokens) = decode.tokens else {
-            return ([0; 3], None);
+            return ([0; 3], None, None);
         };
-        (
-            [1, tokens.into(), 0],
-            decode
-                .on
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .map(|since| Arc::clone(&since.load)),
-        )
+        let on = decode
+            .on
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|since| Arc::clone(&since.load));
+        let reserved = (!self.in_flight_sent_on(1))
+            .then(|| {
+                decode
+                    .reserved
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map(|since| Arc::clone(&since.load))
+            })
+            .flatten();
+        ([1, tokens.into(), 0], on, reserved)
     }
 
     fn clear_holding(&self) {
@@ -577,25 +585,111 @@ impl Listed {
         self.mark.stands()
     }
 
-    pub(crate) fn set_decode_owner(&self, owner: GuardOwner) {
+    pub(crate) fn clear_decode_reserved(&self) {
         if self.pools & DECODES != 0 {
-            let old_pin = {
-                let mut decode = self.decode.lock();
-                let keep_on = decode
-                    .on
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .is_some_and(|since| owner.matches_since(&since));
-                decode.owner = Some(owner);
-                if keep_on {
-                    None
-                } else {
-                    decode.on = None;
-                    decode.pin.take()
-                }
-            };
-            drop(old_pin);
+            self.decode.lock().reserved = None;
         }
+    }
+
+    pub(crate) fn set_decode_issued(
+        &self,
+        admitted: Option<&Admitted>,
+        room: &Arc<LoadLimits>,
+        (reserved_target, guard_target): (&Target, &Target),
+        (tokens, owner, booked_key): (Option<u32>, Option<GuardOwner>, Option<super::booked::Key>),
+    ) {
+        if self.pools & DECODES == 0 {
+            return;
+        }
+        let booked_member = admitted
+            .zip(booked_key)
+            .and_then(|(admitted, key)| admitted.booked_decode_member(key))
+            .map(|since| Arc::downgrade(&since));
+        let reserved_candidate = if tokens.is_some() {
+            booked_member.or_else(|| {
+                admitted.and_then(|admitted| {
+                    let [_, on] = admitted.members_of(room, DECODES, reserved_target);
+                    on
+                })
+            })
+        } else {
+            booked_member
+        };
+        let guard_candidate = admitted.and_then(|admitted| {
+            let [_, on] = admitted.members_of(room, DECODES, guard_target);
+            on
+        });
+        let stated_tokens = tokens.map(|tokens| SendSize::stated(tokens).tokens());
+        let old_pin = {
+            let mut decode = self.decode.lock();
+            let prev_on = decode.on.clone();
+            let prev_reserved = decode.reserved.clone();
+            if let Some(owner) = owner {
+                decode.owner = Some(owner);
+            }
+            let (on, reserved) = if let Some(owner) = decode.owner.as_ref() {
+                let matches_owner = |since: &Since| owner.matches_since(since);
+                let on = guard_candidate
+                    .filter(|cand| cand.upgrade().is_some_and(|since| matches_owner(&since)))
+                    .or_else(|| {
+                        admitted?;
+                        let pair = guard_target.pair?;
+                        prev_on
+                            .as_ref()
+                            .filter(|prev| {
+                                prev.upgrade().is_some_and(|since| {
+                                    let (id, first, ranks) = since.worker;
+                                    id == pair.decode_id
+                                        && pair.decode_dp_rank >= first
+                                        && pair.decode_dp_rank - first < ranks
+                                        && matches_owner(&since)
+                                })
+                            })
+                            .cloned()
+                    });
+                let reserved = reserved_candidate
+                    .or_else(|| {
+                        tokens
+                            .is_none()
+                            .then(|| prev_reserved.or(prev_on))
+                            .flatten()
+                    })
+                    .filter(|res| !on.as_ref().is_some_and(|on| Weak::ptr_eq(on, res)));
+                (on, reserved)
+            } else {
+                let on = if tokens.is_some() {
+                    reserved_candidate.or_else(|| {
+                        admitted?;
+                        let pair = reserved_target.pair?;
+                        prev_on
+                            .as_ref()
+                            .filter(|prev| {
+                                prev.upgrade().is_some_and(|since| {
+                                    let (id, first, ranks) = since.worker;
+                                    id == pair.decode_id
+                                        && pair.decode_dp_rank >= first
+                                        && pair.decode_dp_rank - first < ranks
+                                })
+                            })
+                            .cloned()
+                    })
+                } else {
+                    prev_on
+                };
+                (on, None)
+            };
+            let pin = on
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .filter(|since| decode.guards.has_match(&since.load));
+            decode.on = on;
+            decode.reserved = reserved;
+            if let Some(tokens) = stated_tokens {
+                decode.tokens = Some(tokens);
+            }
+            std::mem::replace(&mut decode.pin, pin)
+        };
+        drop(old_pin);
     }
 
     pub(crate) fn set_decode(
@@ -643,6 +737,7 @@ impl Listed {
                     .and_then(Weak::upgrade)
                     .filter(|since| decode.guards.has_match(&since.load));
                 decode.on = on;
+                decode.reserved = None;
                 decode.tokens = tokens;
                 std::mem::replace(&mut decode.pin, pin)
             };
@@ -782,6 +877,7 @@ impl List {
             first: Mutex::new(FirstGuards::default()),
             decode: Mutex::new(DecodeState {
                 on: decode,
+                reserved: None,
                 owner: decode_owner,
                 pin: None,
                 guards: GuardCounts::default(),
@@ -1032,7 +1128,7 @@ impl LoadLimits {
         level: usize,
         listed: &Listed,
         off: (i64, i64, i64),
-        (pool, asked, lacks): (usize, Option<Part>, bool),
+        (pool, asked, lacks, booking_held): (usize, Option<Part>, bool, bool),
     ) -> bool {
         let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
@@ -1051,7 +1147,7 @@ impl LoadLimits {
         };
         let off_if = if !reads_live {
             0
-        } else if dispatched_if {
+        } else if dispatched_if || !booking_held {
             live_guards
         } else {
             // An unsent placement may already hold several `ahead` / `guard_ahead` guards; evicting
@@ -1121,7 +1217,8 @@ impl LoadLimits {
             let frees_in_flight = rule.terms.in_flight != 0.0 && off_if > 0;
             // Under a finite `sent_ttl_ms`, an unsent booking has no issued TTL credit yet:
             // cancelling it removes the entire booking from `load.on`.
-            let booking_free = counts_free || (frees_in_flight && !dispatched);
+            let booking_free =
+                (counts_free && booking_held) || (frees_in_flight && booking_held && !dispatched);
             let ends_free = booking_free || frees_in_flight;
             let drop = [
                 if counts_free { rest.0 } else { 0 },
@@ -1235,12 +1332,16 @@ impl LoadLimits {
         listed.holding.fetch_or(pool, AcqRel);
     }
 
-    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn frees_on(
+        &self,
+        listed: &Listed,
+        pool: usize,
+    ) -> ([i64; 3], Option<Arc<WorkerLoad>>, Option<Arc<WorkerLoad>>) {
         if pool != 0 {
             return listed.decode_frees();
         }
         if listed.holding.load(Acquire) & FIRST == 0 {
-            return ([0; 3], None);
+            return ([0; 3], None, None);
         }
         let on = listed
             .on
@@ -1254,7 +1355,7 @@ impl LoadLimits {
         } else {
             [1, part.tokens.into(), 0]
         };
-        (frees, on)
+        (frees, on, None)
     }
 
     #[cfg(test)]
@@ -1274,11 +1375,24 @@ impl LoadLimits {
             if !lacks && untaken & (1 << pool) == 0 {
                 return true;
             }
-            let ([requests, tokens, left], on) = self.frees_on(listed, pool);
+            let ([requests, tokens, left], on, reserved) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
-            let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
+            let part = arrival.filter(books).map(|(part, _)| part);
             let off = (requests, tokens, left);
-            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
+            if requests == 0 {
+                return false;
+            }
+            match reserved {
+                Some(res) => {
+                    self.reopens(&res, level, listed, off, (pool, part, lacks, true))
+                        || on.is_some_and(|on| {
+                            self.reopens(&on, level, listed, (0, 0, 0), (pool, part, lacks, false))
+                        })
+                }
+                None => on.is_some_and(|on| {
+                    self.reopens(&on, level, listed, off, (pool, part, lacks, true))
+                }),
+            }
         })
     }
 

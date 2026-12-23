@@ -594,7 +594,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
             .load,
     );
     let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
-        let (frees, on) = limits.frees_on(item, 1);
+        let (frees, on, _) = limits.frees_on(item, 1);
         assert_eq!(frees, [1, tokens, 0], "{msg}");
         assert!(
             on.as_ref().is_some_and(|on| Arc::ptr_eq(on, expected)),
@@ -603,6 +603,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     };
     *listed.decode.lock() = DecodeState {
         on: on_b,
+        reserved: None,
         owner: None,
         pin: None,
         guards: GuardCounts::default(),

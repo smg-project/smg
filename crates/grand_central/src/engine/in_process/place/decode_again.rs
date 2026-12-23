@@ -103,7 +103,7 @@ impl InProcess {
                 made.panicked.get().is_none()
                     && kept.unwrap_or_else(|| sendable(request, worker.as_ref()))
             };
-            taken = worker.filter(sends).cloned();
+            taken = worker.filter(sends).map(|w| (*target, Arc::clone(w)));
             taken.is_some()
         };
         let stands_again = |unsent: &HeldDecision<'_>| {
@@ -120,11 +120,17 @@ impl InProcess {
         }
         match placed.map_err(Unplaced::Refused)? {
             None => {
-                let decode = taken.ok_or(Unplaced::NoWorkers)?;
+                let (accepted, decode) = taken.ok_or(Unplaced::NoWorkers)?;
                 if let Some((doc, binding, first_dec, first_lease, answer)) = pending.into_inner() {
                     let own = engine.under(decided_doc(&doc, binding, named));
                     let at = engine.clock.micros(now);
-                    pair::commit_decode(own, &answer, (&first_dec, &first_lease), &decode, at);
+                    pair::commit_decode(
+                        own,
+                        &answer,
+                        (&first_dec, &first_lease),
+                        (&accepted, &decode),
+                        at,
+                    );
                 }
                 request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((decode, made.key()))

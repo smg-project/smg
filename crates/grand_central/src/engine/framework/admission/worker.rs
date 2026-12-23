@@ -786,6 +786,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
@@ -800,6 +803,9 @@ impl Since {
     #[inline(always)]
     pub(super) fn picked_in_flight(&self) {
         if self.load.live_worker.is_some() {
+            if self.is_retired() {
+                self.flush_parked_runtime();
+            }
             self.load.add_unsent(1);
             if self.unobservable {
                 self.judged_unobservable(Part::default(), 0, true);
@@ -842,6 +848,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn sent(&self, part: Part, left: i64) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         self.load.on.add(part, left);
         self.load.sent.add(part, left);
         self.judged();
@@ -875,6 +884,9 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64)) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
         self.load.on.shift(tokens, sent.1 - booked.1);
         self.load.sent.add(sent.0, sent.1);
@@ -892,6 +904,9 @@ impl Since {
     }
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
@@ -913,6 +928,9 @@ impl Since {
     pub(super) fn unpicked_in_flight(&self, release_in_flight: bool, rejudge: bool) {
         if !release_in_flight || self.load.live_worker.is_none() {
             return;
+        }
+        if rejudge && self.is_retired() {
+            self.flush_parked_runtime();
         }
         self.load.add_unsent(-1);
         if rejudge {
@@ -1144,9 +1162,103 @@ impl Since {
         self.load.over.load(SeqCst) & RETIRED != 0
     }
 
+    pub(super) fn flush_parked_runtime(&self) {
+        if let Some(obs) = &self.runtime_observer {
+            obs.flush_parked();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudge_retired_with_samples(&self, runtime_loads: &[usize]) {
+        if runtime_loads.is_empty() {
+            return;
+        }
+        let load_limits = &*self.load_limits;
+        let entries = &load_limits.hold.entries;
+        loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.load.leave_to_restate(turn) {
+                    return;
+                }
+                continue;
+            }
+            let was = self.load.over.load(SeqCst);
+            if was & RETIRED == 0 {
+                return;
+            }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            let unsent = self.load.unsent_in_flight.load(SeqCst).max(0);
+            let mut next = was;
+            for &runtime_load in runtime_loads {
+                let in_flight = if panicked_before {
+                    i64::MAX
+                } else {
+                    i64::try_from(runtime_load)
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(unsent)
+                };
+                for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                    if rule.pool != self.pool || !rule.reads_sends() {
+                        continue;
+                    }
+                    let (held, cap) = stated.read();
+                    if cap.is_infinite() {
+                        continue;
+                    }
+                    let (held, added) =
+                        rule.live_with_in_flight(&self.load, turn, held, stated, in_flight);
+                    for level in 0..entries.levels() {
+                        let (over, back) = rule.marks(entries, level, cap);
+                        let bit = over_bit(at, level);
+                        let overloaded = if next & bit != 0 {
+                            !load_limits.is_back((over, back), held, added, 0.0)
+                        } else {
+                            load_limits.reaches(over, held, added)
+                        };
+                        if overloaded {
+                            next |= bit;
+                        } else {
+                            next &= !bit;
+                        }
+                    }
+                }
+            }
+            if self.load.restating.load(SeqCst) != turn
+                || (!panicked_before && self.load.load_panicked.load(SeqCst))
+            {
+                continue;
+            }
+            if next == was {
+                if self.load.load_panicked.load(SeqCst) && self.load.over.load(SeqCst) != was {
+                    continue;
+                }
+                return;
+            }
+            if self
+                .load
+                .over
+                .compare_exchange(was, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                fence(SeqCst);
+                return;
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn rejudge_retired(&self) {
+        if let Some(rt) = self
+            .runtime_observer
+            .as_ref()
+            .and_then(|obs| obs.runtime.upgrade())
+        {
+            self.rejudge_retired_with_samples(&[rt.load()]);
+            return;
+        }
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         loop {
