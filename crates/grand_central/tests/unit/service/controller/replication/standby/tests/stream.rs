@@ -236,6 +236,7 @@ scripted! {
     register_worker(proto::RegisterWorkerRequest) -> proto::WorkerEvent;
     patch_worker(proto::PatchWorkerRequest) -> proto::WorkerEvent;
     deregister_worker(proto::DeregisterWorkerRequest) -> proto::WorkerEvent;
+    flush_worker_cache(proto::FlushWorkerCacheRequest) -> proto::FlushWorkerCacheResponse;
     get_snapshot(proto::SnapshotRequest) -> proto::Snapshot;
     explain(proto::ExplainRequest) -> proto::DecisionRecord;
     apply_policy_spec(proto::ApplyRequest) -> proto::ApplyResult;
