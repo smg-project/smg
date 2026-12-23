@@ -183,6 +183,8 @@ pub struct SendStep {
     pub held: bool,
     pub path: Option<String>,
     #[serde(default)]
+    pub method: SendMethod,
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
     pub prompt_tokens: Option<u32>,
     #[serde(default, deserialize_with = "written")]
@@ -197,6 +199,14 @@ pub struct SendStep {
 
 fn one() -> u32 {
     1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum SendMethod {
+    #[default]
+    Post,
+    Get,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -471,6 +481,10 @@ impl SendStep {
         ensure!(
             self.body.is_none() || self.prompt_tokens.is_none(),
             "a send states `body` or `prompt_tokens`, not both"
+        );
+        ensure!(
+            self.method != SendMethod::Get || (self.body.is_none() && self.prompt_tokens.is_none()),
+            "a GET send takes neither `body` nor `prompt_tokens`"
         );
         ensure!(
             self.prompt_tokens != Some(0),
