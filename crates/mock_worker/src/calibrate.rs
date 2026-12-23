@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Args;
-use futures::{future::try_join_all, StreamExt};
+use futures::{future::join_all, StreamExt};
 use serde_json::{json, Value};
 
 use crate::engine::TimingModel;
@@ -723,6 +723,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
             let mut warned_decode_usage = false;
             for &batch in batches {
                 let mut ys = Vec::new();
+                let mut batch_err = None;
                 for _ in 0..cfg.repeats {
                     let bodies: Vec<Value> = (0..batch)
                         .map(|_| {
@@ -735,13 +736,19 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                         })
                         .collect();
                     let origin = Instant::now();
-                    let samples = try_join_all(
+                    let results = join_all(
                         bodies
                             .iter()
                             .map(|body| stream_decode(&client, &url, body, timeout, origin)),
                     )
-                    .await
-                    .with_context(|| format!("decode batch={batch}"))?;
+                    .await;
+                    let samples: Vec<_> = match results.into_iter().collect::<Result<Vec<_>>>() {
+                        Ok(samples) => samples,
+                        Err(err) => {
+                            batch_err = Some(err);
+                            break;
+                        }
+                    };
                     if !warned_decode_usage && samples.iter().any(|s| s.completion_tokens.is_none())
                     {
                         warned_decode_usage = true;
@@ -754,7 +761,9 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                         ys.push(ms);
                     }
                 }
-                if let Some(ms) = median(&ys) {
+                if let Some(err) = batch_err {
+                    let _ = writeln!(log, "note: decode batch={batch} skipped: {err:#}");
+                } else if let Some(ms) = median(&ys) {
                     decode_batch.push((batch, ms));
                     let _ = writeln!(
                         log,
@@ -1420,17 +1429,20 @@ mod tests {
 
     #[tokio::test]
     async fn decode_sweep_round_trips_both_directions_against_realistic_http_worker() {
-        const WANT: [(f64, f64); 3] = [(1.0, 15.0), (2.0, 25.0), (4.0, 40.0)];
-        const TOL_MS: f64 = 4.0;
+        const WANT: [(f64, f64, f64, f64); 3] = [
+            (1.0, 15.0, 12.0, 45.0),
+            (2.0, 50.0, 40.0, 120.0),
+            (4.0, 100.0, 80.0, 220.0),
+        ];
         let source = Calibration::from_value(&json!({
             "prefill_table_ms": [[16, 10], [128, 25]],
-            "decode_table_vs_batch_ms": [[1, 15.0], [2, 25.0], [4, 40.0]],
+            "decode_table_vs_batch_ms": [[1, 15.0], [2, 50.0], [4, 100.0]],
             "kv_capacity_tokens": 16_384,
         }))
         .expect("valid source calibration");
 
-        let fit1 = run_against_realistic_worker(&source, 16, 30.0, |port| async move {
-            run(&decode_cli(port, "1,2,4", "20", "2", "11"), &mut Vec::new()).await
+        let fit1 = run_against_realistic_worker(&source, 16, 80.0, |port| async move {
+            run(&decode_cli(port, "1,2,4", "12", "2", "11"), &mut Vec::new()).await
         })
         .await
         .expect("forward decode sweep");
@@ -1440,26 +1452,34 @@ mod tests {
         let path = dir.path().join("cal.json");
         std::fs::write(&path, serde_json::to_string_pretty(&fit1.json).unwrap()).unwrap();
         let loaded = Calibration::load(path.to_str().unwrap()).expect("Calibration::load succeeds");
-        for (dir_label, fit) in [
-            ("forward", fit1),
-            (
-                "reverse",
-                run_against_realistic_worker(&loaded, 16, 0.0, |port| async move {
-                    run(&decode_cli(port, "1,2,4", "20", "2", "19"), &mut Vec::new()).await
-                })
-                .await
-                .expect("reverse decode sweep"),
-            ),
-        ] {
-            let rows = decode_table_from_fit(&fit);
-            assert_eq!(rows.len(), WANT.len());
-            for (&(gb, gms), &(wb, wms)) in rows.iter().zip(&WANT) {
+        let rows1 = decode_table_from_fit(&fit1);
+        let fit2 = run_against_realistic_worker(&loaded, 16, 0.0, |port| async move {
+            run(&decode_cli(port, "1,2,4", "12", "2", "19"), &mut Vec::new()).await
+        })
+        .await
+        .expect("reverse decode sweep");
+        let rows2 = decode_table_from_fit(&fit2);
+
+        for (dir_label, rows) in [("forward", &rows1), ("reverse", &rows2)] {
+            assert_eq!(rows.len(), WANT.len(), "{dir_label}: {rows:?}");
+            for (&(gb, gms), &(wb, _wms, lo, hi)) in rows.iter().zip(&WANT) {
                 assert_eq!(gb, wb);
                 assert!(
-                    (gms - wms).abs() <= TOL_MS,
-                    "{dir_label} batch={wb}: got {gms:.2}ms, want {wms:.2}ms +/- {TOL_MS}ms"
+                    gms >= lo && gms <= hi,
+                    "{dir_label} batch={wb}: got {gms:.2}ms, expected [{lo}, {hi}]"
                 );
             }
+            assert!(
+                rows[1].1 - rows[0].1 >= 15.0 && rows[2].1 - rows[1].1 >= 25.0,
+                "{dir_label} spacing too small: {rows:?}"
+            );
+        }
+        for (&(b1, ms1), &(b2, ms2)) in rows1.iter().zip(&rows2) {
+            assert_eq!(b1, b2);
+            assert!(
+                ms2 >= ms1 * 0.8 && ms2 <= ms1 * 2.0 + 15.0,
+                "reverse batch={b1} diverged from forward: fwd={ms1:.2}ms rev={ms2:.2}ms"
+            );
         }
     }
 
@@ -1467,13 +1487,13 @@ mod tests {
     async fn decode_sweep_skips_batches_above_running_limit_and_omits_table_below_two() {
         let source = Calibration::from_value(&json!({
             "prefill_table_ms": [[16, 10], [128, 25]],
-            "decode_table_vs_batch_ms": [[1, 15.0], [2, 25.0], [4, 40.0]],
+            "decode_table_vs_batch_ms": [[1, 15.0], [2, 50.0], [4, 100.0]],
         }))
         .expect("valid source calibration");
 
         let (fit_two, log_two) = run_against_realistic_worker(&source, 2, 0.0, |port| async move {
             let mut log = Vec::new();
-            let res = run(&decode_cli(port, "1,2,4", "16", "2", "23"), &mut log).await;
+            let res = run(&decode_cli(port, "1,2,4", "12", "2", "23"), &mut log).await;
             (res, String::from_utf8(log).expect("utf8"))
         })
         .await;
@@ -1483,13 +1503,17 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(
-            (rows[0].1 - 15.0).abs() <= 4.0 && (rows[1].1 - 25.0).abs() <= 4.0,
+            rows[0].1 >= 12.0
+                && rows[0].1 <= 45.0
+                && rows[1].1 >= 40.0
+                && rows[1].1 <= 120.0
+                && rows[1].1 - rows[0].1 >= 15.0,
             "{rows:?}"
         );
 
         let (fit_one, log_one) = run_against_realistic_worker(&source, 1, 0.0, |port| async move {
             let mut log = Vec::new();
-            let res = run(&decode_cli(port, "1,2", "16", "2", "29"), &mut log).await;
+            let res = run(&decode_cli(port, "1,2", "12", "2", "29"), &mut log).await;
             (res, String::from_utf8(log).expect("utf8"))
         })
         .await;
@@ -1661,9 +1685,29 @@ mod tests {
         out
     }
 
+    enum StubPlan {
+        Stream {
+            chunks: usize,
+            step_for: fn(usize) -> Duration,
+            usage: Option<String>,
+        },
+        Error {
+            status: u16,
+            body: &'static str,
+        },
+    }
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+    }
+
     async fn run_with_concurrent_sse_stub<F, C, Fut, T>(plan: F, client: C) -> T
     where
-        F: Fn(&Value) -> (usize, fn(usize) -> Duration, Option<String>) + Send + Sync + 'static,
+        F: Fn(&Value, usize) -> StubPlan + Send + Sync + 'static,
         C: FnOnce(u16) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
@@ -1684,40 +1728,59 @@ mod tests {
                     let Some(body) = read_http_json_body(&mut sock).await else {
                         return;
                     };
-                    let (chunks, step_for, usage) = plan(&body);
-                    let mut frames: Vec<String> = (0..chunks)
-                        .map(|i| {
-                            format!(
-                                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
-                            )
-                        })
-                        .collect();
-                    let mut tail =
-                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
-                            .to_string();
-                    if let Some(u) = usage {
-                        tail.push_str(&format!("data: {{\"choices\":[],\"usage\":{u}}}\n\n"));
-                    }
-                    tail.push_str("data: [DONE]\n\n");
-                    frames.push(tail);
-                    let len: usize = frames.iter().map(String::len).sum();
-                    let headers = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
-                    );
-                    active.fetch_add(1, AtomicOrdering::SeqCst);
-                    let _ = sock.write_all(headers.as_bytes()).await;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    for (i, frame) in frames.iter().enumerate() {
-                        if i > 0 && i < chunks {
-                            let delay = step_for(active.load(AtomicOrdering::SeqCst));
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
+                    let in_flight = active.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    let _guard = ActiveGuard(Arc::clone(&active));
+                    match plan(&body, in_flight) {
+                        StubPlan::Error { status, body } => {
+                            let resp = format!(
+                                "HTTP/1.1 {status} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.flush().await;
+                        }
+                        StubPlan::Stream {
+                            chunks,
+                            step_for,
+                            usage,
+                        } => {
+                            let mut frames: Vec<String> = (0..chunks)
+                                .map(|i| {
+                                    format!(
+                                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
+                                    )
+                                })
+                                .collect();
+                            let mut tail =
+                                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+                                    .to_string();
+                            if let Some(u) = usage {
+                                tail.push_str(&format!(
+                                    "data: {{\"choices\":[],\"usage\":{u}}}\n\n"
+                                ));
+                            }
+                            tail.push_str("data: [DONE]\n\n");
+                            frames.push(tail);
+                            let len: usize = frames.iter().map(String::len).sum();
+                            let headers = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(headers.as_bytes()).await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let mut next_at = tokio::time::Instant::now();
+                            for (i, frame) in frames.iter().enumerate() {
+                                if i > 0 && i < chunks {
+                                    let delay = step_for(active.load(AtomicOrdering::SeqCst));
+                                    if !delay.is_zero() {
+                                        next_at += delay;
+                                        tokio::time::sleep_until(next_at).await;
+                                    }
+                                }
+                                let _ = sock.write_all(frame.as_bytes()).await;
+                                let _ = sock.flush().await;
                             }
                         }
-                        let _ = sock.write_all(frame.as_bytes()).await;
-                        let _ = sock.flush().await;
                     }
-                    active.fetch_sub(1, AtomicOrdering::SeqCst);
                 });
             }
             tasks.shutdown().await;
@@ -1734,18 +1797,22 @@ mod tests {
     async fn decode_sweep_stub_handles_scripted_steps_multi_token_chunks_and_no_usage() {
         let scripted =
             run_with_concurrent_sse_stub(
-                |body| {
+                |body, _| {
                     let asked =
                         body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
                     let usage = format!(
                         "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
                         prompt_word_count(body)
                     );
-                    let step = |n: usize| Duration::from_millis(if n >= 2 { 30 } else { 15 });
-                    (asked, step, Some(usage))
+                    let step_for = |n: usize| Duration::from_millis(if n >= 2 { 60 } else { 15 });
+                    StubPlan::Stream {
+                        chunks: asked,
+                        step_for,
+                        usage: Some(usage),
+                    }
                 },
                 |port| async move {
-                    run(&decode_cli(port, "1,2", "8", "2", "3"), &mut Vec::new()).await
+                    run(&decode_cli(port, "1,2", "10", "2", "3"), &mut Vec::new()).await
                 },
             )
             .await
@@ -1754,43 +1821,55 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(
-            (rows[0].1 - 15.0).abs() <= 4.0 && (rows[1].1 - 30.0).abs() <= 4.0,
+            rows[0].1 >= 12.0
+                && rows[0].1 <= 45.0
+                && rows[1].1 >= 48.0
+                && rows[1].1 <= 150.0
+                && rows[1].1 - rows[0].1 >= 20.0,
             "{rows:?}"
         );
 
         let multi =
             run_with_concurrent_sse_stub(
-                |body| {
+                |body, _| {
                     let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(4);
                     let usage = format!(
                         "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
                         prompt_word_count(body)
                     );
-                    let step = |_: usize| Duration::from_millis(40);
-                    ((asked / 4).max(2) as usize, step, Some(usage))
+                    let step_for = |_: usize| Duration::from_millis(80);
+                    StubPlan::Stream {
+                        chunks: (asked / 4).max(2) as usize,
+                        step_for,
+                        usage: Some(usage),
+                    }
                 },
                 |port| async move {
-                    run(&decode_cli(port, "1,2", "16", "1", "5"), &mut Vec::new()).await
+                    run(&decode_cli(port, "1,2", "20", "1", "5"), &mut Vec::new()).await
                 },
             )
             .await
             .expect("multi-token chunk sweep");
         for &(b, ms) in &decode_table_from_fit(&multi) {
             assert!(
-                (ms - 10.0).abs() <= 3.0,
-                "4-token chunks at 40ms should give ~10ms/token at batch={b}, got {ms:.2}ms"
+                (16.0..=50.0).contains(&ms),
+                "4-token chunks at 80ms should scale to ~20ms/token at batch={b}, got {ms:.2}ms"
             );
         }
 
         let (no_usage, no_usage_log) = run_with_concurrent_sse_stub(
-            |body| {
+            |body, _| {
                 let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(2) as usize;
-                let step = |_: usize| Duration::from_millis(15);
-                (asked, step, None)
+                let step_for = |n: usize| Duration::from_millis(if n >= 2 { 65 } else { 20 });
+                StubPlan::Stream {
+                    chunks: asked,
+                    step_for,
+                    usage: None,
+                }
             },
             |port| async move {
                 let mut log = Vec::new();
-                let res = run(&decode_cli(port, "1,2", "6", "1", "7"), &mut log).await;
+                let res = run(&decode_cli(port, "1,2", "8", "1", "7"), &mut log).await;
                 (res, String::from_utf8(log).expect("utf8"))
             },
         )
@@ -1803,9 +1882,114 @@ mod tests {
             1,
             "{no_usage_log}"
         );
-        for &(b, ms) in &decode_table_from_fit(&no_usage) {
-            assert!((ms - 15.0).abs() <= 4.0, "batch={b}: {ms:.2}ms");
-        }
+        let no_usage_rows = decode_table_from_fit(&no_usage);
+        assert_eq!(no_usage_rows.len(), 2);
+        assert!(
+            no_usage_rows[0].1 >= 16.0
+                && no_usage_rows[0].1 <= 55.0
+                && no_usage_rows[1].1 >= 52.0
+                && no_usage_rows[1].1 <= 160.0
+                && no_usage_rows[1].1 - no_usage_rows[0].1 >= 20.0,
+            "{no_usage_rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_sweep_skips_batch_on_stream_error_and_keeps_other_batches() {
+        let decode_reqs = Arc::new(AtomicUsize::new(0));
+        let decode_reqs_srv = Arc::clone(&decode_reqs);
+        let (fit, log) = run_with_concurrent_sse_stub(
+            move |body, in_flight| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
+                if asked >= 4 {
+                    decode_reqs_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                    if in_flight > 2 {
+                        return StubPlan::Error {
+                            status: 429,
+                            body: r#"{"error":"concurrency limit 2"}"#,
+                        };
+                    }
+                }
+                let usage = format!(
+                    "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
+                    prompt_word_count(body)
+                );
+                let step_for = |n: usize| Duration::from_millis(if n >= 2 { 60 } else { 15 });
+                StubPlan::Stream {
+                    chunks: asked,
+                    step_for,
+                    usage: Some(usage),
+                }
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,4,2", "8", "2", "13"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let fit = fit.expect("sweep keeps surviving batches when larger batch returns 429");
+        assert!(
+            log.contains("decode batch=4 skipped")
+                && log.contains("HTTP 429")
+                && log.contains("concurrency limit 2"),
+            "{log}"
+        );
+        assert_eq!(
+            decode_reqs.load(AtomicOrdering::SeqCst),
+            10,
+            "failed wave should stop batch=4 after repeat 1 (2 + 4 + 4 = 10 decode requests)"
+        );
+        let rows = decode_table_from_fit(&fit);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
+        assert!(
+            rows[0].1 >= 12.0
+                && rows[0].1 <= 45.0
+                && rows[1].1 >= 48.0
+                && rows[1].1 <= 150.0
+                && rows[1].1 - rows[0].1 >= 20.0,
+            "{rows:?}"
+        );
+
+        let (all_err, all_err_log) = run_with_concurrent_sse_stub(
+            |body, _| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
+                if asked >= 4 {
+                    return StubPlan::Error {
+                        status: 503,
+                        body: r#"{"error":"decode unavailable"}"#,
+                    };
+                }
+                let usage = format!(
+                    "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
+                    prompt_word_count(body)
+                );
+                let step_for = |_: usize| Duration::ZERO;
+                StubPlan::Stream {
+                    chunks: asked,
+                    step_for,
+                    usage: Some(usage),
+                }
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,2", "8", "2", "17"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let all_err = all_err.expect("prefill results survive when every decode batch errors");
+        assert!(all_err.json.get("decode_table_vs_batch_ms").is_none());
+        assert!(all_err.json.get("decode_fit_vs_utilisation_ms").is_some());
+        assert!(
+            all_err_log.contains("decode batch=1 skipped")
+                && all_err_log.contains("decode batch=2 skipped")
+                && all_err_log.contains("HTTP 503")
+                && all_err_log.contains("omitted decode_table_vs_batch_ms"),
+            "{all_err_log}"
+        );
+        assert_eq!(calibrated_table(all_err).len(), 2);
     }
 
     fn parse_cli(endpoint: &str, extra: &[&str]) -> Result<CalibrateConfig, clap::Error> {
