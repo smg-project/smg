@@ -4800,3 +4800,65 @@ async fn superseded_removal_handed_off_after_failed_patch_stays_guarded_without_
         "deferred removal runs once guarded superseded removal R exits"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn displaced_superseded_removal_is_pruned_when_newer_registration_succeeds_under_claim() {
+    let key = Work::Removal("fail_r").key();
+    let (r_tx, r_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("fail_r", r_rx), ("b_ok", b_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_r = queue
+        .claim_status_if_idle(&Work::Removal("fail_r"))
+        .expect("R claims");
+    let claim_x = queue
+        .claim_status_if_idle(&Work::Update("x_cancel"))
+        .expect("X claims above R");
+
+    assert_eq!(
+        queue
+            .submit_with_claim(Work::Removal("fail_r"), claim_r)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(next(&mut started).await, "fail_r");
+
+    assert_eq!(queue.submit(Work::Other("b_ok")).await, Ok(()));
+    assert_eq!(next(&mut started).await, "b_ok");
+
+    let claim_y = queue
+        .claim_status_if_idle(&Work::Update("y_cancel"))
+        .expect("Y claims above B");
+
+    b_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue.has_registration_in_flight(key) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("B finishes and releases live_regs");
+
+    drop(claim_y);
+    drop(claim_x);
+    assert!(
+        queue.get_status(key).is_none(),
+        "dropping Y and X must not restore superseded removal R from displaced"
+    );
+
+    r_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "fail_r");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue.has_job_in_flight(key) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("superseded removal R finishes and releases live guard");
+
+    assert!(
+        queue.get_status(key).is_none(),
+        "superseded removal R failing after B succeeded must not publish failure"
+    );
+}

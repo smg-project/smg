@@ -20,8 +20,8 @@ use smg_worker::{
 };
 use tracing::{debug, info, warn};
 use wfaas::{
-    InMemoryStore, StateStore, StepStatus, WorkflowData, WorkflowDefinition, WorkflowEngine,
-    WorkflowError, WorkflowId, WorkflowInstanceId, WorkflowState, WorkflowStatus,
+    StateStore, WorkflowData, WorkflowDefinition, WorkflowEngine, WorkflowError, WorkflowId,
+    WorkflowInstanceId, WorkflowStatus,
 };
 
 use crate::{
@@ -37,8 +37,7 @@ use crate::{
         create_worker_update_workflow_data, create_worker_workflow_data, note_tokenizer_removed,
         registered_entries, registered_in, worker_events::finish_tokenizer_load,
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
-        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode,
-        WorkerWorkflowData, WorkflowEngines,
+        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -400,46 +399,6 @@ async fn cancel_registration_states(
     Ok((found.cancelled, found.upsert_running))
 }
 
-async fn wait_for_create_only_terminal_state(
-    engine: &WorkflowEngine<WorkerWorkflowData, InMemoryStore<WorkerWorkflowData>>,
-    instance_id: WorkflowInstanceId,
-    queue: Option<&Arc<JobQueue>>,
-    own_id: Option<&WorkerId>,
-) -> Result<WorkflowState<WorkerWorkflowData>, String> {
-    let mut poll_interval = Duration::from_millis(100);
-    let max_poll_interval = Duration::from_millis(2000);
-    let poll_backoff = Duration::from_millis(200);
-    loop {
-        let state = engine
-            .get_status(instance_id)
-            .await
-            .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
-        let step_on_its_task = state
-            .step_states
-            .values()
-            .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
-        match state.status {
-            WorkflowStatus::Cancelled if step_on_its_task => {}
-            WorkflowStatus::Completed => {
-                // Record completion before removing state so a concurrent DELETE never observes an
-                // empty store while the registration is still in flight.
-                if let (Some(queue), Some(id)) = (queue, own_id) {
-                    queue.mark_registration_completed(id);
-                }
-                engine.state_store().cleanup_if_terminal(instance_id).await;
-                return Ok(state);
-            }
-            WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
-                engine.state_store().cleanup_if_terminal(instance_id).await;
-                return Ok(state);
-            }
-            WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {}
-        }
-        tokio::time::sleep(poll_interval).await;
-        poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-    }
-}
-
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
 /// behind it yet; other kinds own none, so a job of another kind at the URL cannot take the mark
 /// a `DELETE` left for the `POST`'s job.
@@ -676,16 +635,23 @@ impl JobHost for AppContext {
                 let label = Job::workflow_label(&config.url);
                 let engine = &engines.worker_registration;
                 let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
+                let mark_completed = |_: &_| {
+                    // Record completion before removing state so a concurrent DELETE never observes
+                    // an empty store while the registration is still in flight.
+                    if let (Some(queue), Some(id)) = (context.worker_job_queue.get(), run.own_id) {
+                        queue.mark_registration_completed(id);
+                    }
+                };
                 // A POST's wait ends at the job's own deadline: the engine's timeout reclaims a
                 // state that has just ended, and the cancel below needs it.
                 let waited = if create_only {
                     tokio::time::timeout(
                         timeout_duration,
-                        wait_for_create_only_terminal_state(
-                            engine,
+                        engine.wait_for_terminal_state_with(
                             instance_id,
-                            context.worker_job_queue.get(),
-                            run.own_id,
+                            &label,
+                            Duration::MAX,
+                            mark_completed,
                         ),
                     )
                     .await
@@ -712,13 +678,14 @@ impl JobHost for AppContext {
                             .await
                             .is_ok_and(|state| state.status == WorkflowStatus::Completed);
                         if completed {
-                            let state = wait_for_create_only_terminal_state(
-                                engine,
-                                instance_id,
-                                context.worker_job_queue.get(),
-                                run.own_id,
-                            )
-                            .await?;
+                            let state = engine
+                                .wait_for_terminal_state_with(
+                                    instance_id,
+                                    &label,
+                                    Duration::MAX,
+                                    mark_completed,
+                                )
+                                .await?;
                             let outcome = wfaas::completion_outcome(&state, &label);
                             (state, outcome)
                         } else {

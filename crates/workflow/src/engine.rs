@@ -1412,6 +1412,19 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         label: &str,
         timeout_duration: Duration,
     ) -> Result<WorkflowState<D>, String> {
+        self.wait_for_terminal_state_with(instance_id, label, timeout_duration, |_| {})
+            .await
+    }
+
+    /// Like [`Self::wait_for_terminal_state`], invoking `on_completed` on
+    /// [`WorkflowStatus::Completed`] right before removing terminal state from the store.
+    pub async fn wait_for_terminal_state_with(
+        &self,
+        instance_id: WorkflowInstanceId,
+        label: &str,
+        timeout_duration: Duration,
+        on_completed: impl FnOnce(&WorkflowState<D>),
+    ) -> Result<WorkflowState<D>, String> {
         // The runtime's clock, which a step's own timeout reads too.
         let start = tokio::time::Instant::now();
         let mut poll_interval = Duration::from_millis(100);
@@ -1428,7 +1441,12 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                 .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
             match state.status {
                 WorkflowStatus::Cancelled if step_on_its_task => {}
-                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
+                WorkflowStatus::Completed => {
+                    on_completed(&state);
+                    self.state_store.cleanup_if_terminal(instance_id).await;
+                    return Ok(state);
+                }
+                WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
                     self.state_store.cleanup_if_terminal(instance_id).await;
                     return Ok(state);
                 }

@@ -213,11 +213,19 @@ mod tests {
 
         assert_eq!(registry.url_group_bucket_len(target), 2);
         assert_eq!(registry.url_group_bucket_len("http://pending-post:8000"), 0);
-        assert!(registry.has_workers_for_url(target));
-        assert!(!registry.has_workers_for_url("http://pending-post:8000"));
-        assert!(registry.has_workers_for_url("ipc:///tmp/dp-sock"));
-        assert!(registry.has_workers_for_url("ipc:///tmp/dp-sock@0"));
-        assert!(!registry.has_workers_for_url("ipc:///tmp/other-sock"));
+        assert!(!registry.find_workers_by_url(target).is_empty());
+        assert!(registry
+            .find_workers_by_url("http://pending-post:8000")
+            .is_empty());
+        assert!(!registry
+            .find_workers_by_url("ipc:///tmp/dp-sock")
+            .is_empty());
+        assert!(!registry
+            .find_workers_by_url("ipc:///tmp/dp-sock@0")
+            .is_empty());
+        assert!(registry
+            .find_workers_by_url("ipc:///tmp/other-sock")
+            .is_empty());
 
         // Replace rank 0 in place and verify membership stays intact.
         let r0_id = registry
@@ -239,8 +247,10 @@ mod tests {
         {
             registry.remove(&id);
         }
-        assert!(!registry.has_workers_for_url(target));
-        assert!(!registry.has_workers_for_url("ipc:///tmp/dp-sock"));
+        assert!(registry.find_workers_by_url(target).is_empty());
+        assert!(registry
+            .find_workers_by_url("ipc:///tmp/dp-sock")
+            .is_empty());
         assert_eq!(registry.url_group_index_len(), 0);
     }
 }

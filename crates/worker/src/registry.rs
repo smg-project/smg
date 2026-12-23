@@ -840,37 +840,6 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
-    /// Returns whether any registered worker matches `url` (plain worker or data-parallel group).
-    pub fn has_workers_for_url(&self, url: &str) -> bool {
-        if let Some((Scheme::Ipc, path)) = Scheme::split_from(url.trim()) {
-            if path.is_empty() {
-                return false;
-            }
-            let same_path = |address: &str| ipc_socket_path(address) == Some(path);
-            return self
-                .url_group_ids(&UrlGroupKey::Ipc(path.to_owned()))
-                .into_iter()
-                .filter_map(|id| self.get(&id))
-                .any(|worker| {
-                    let spec = &worker.metadata().spec;
-                    let ranked = spec.dp_rank.is_some() && spec.url_is_ranked();
-                    same_path(worker.url())
-                        || (ranked && spec.dp_base_url.as_deref().is_some_and(same_path))
-                });
-        }
-
-        let Ok((query, query_rank)) = Endpoint::parse_with_rank(url) else {
-            return false;
-        };
-        let query_key = query.key();
-        self.url_group_ids(&UrlGroupKey::Endpoint(query_key.clone()))
-            .into_iter()
-            .filter_map(|id| self.get(&id))
-            .any(|worker| {
-                matches_endpoint_query(worker.as_ref(), url, &query, &query_key, query_rank)
-            })
-    }
-
     fn sync_url_group_index(
         &self,
         worker_id: &WorkerId,
