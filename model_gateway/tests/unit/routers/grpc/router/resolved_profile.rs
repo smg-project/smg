@@ -1444,6 +1444,94 @@ async fn a_grpc_alias_outside_the_requested_pool_does_not_apply_k3_rules() {
     }
 }
 
+#[tokio::test]
+async fn a_changed_profile_keeps_the_missing_decode_refusal_during_content_validation() {
+    use crate::middleware::ReportedRefusal;
+
+    const FAST: &str = "partial-tool/fast";
+    const PROD: &str = "partial-tool/prod";
+    const FLASH: &str = "partial-tool/glm-5.3-flash";
+    ProviderProfile::register_model_aliases([(FAST, FLASH), (PROD, FLASH)]);
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(
+        &ctx,
+        &seen,
+        ModelCard::new(PROD).with_alias(FAST),
+        WorkerType::Prefill,
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat = tool_reference_chat(FAST).await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "no_available_workers"
+    );
+    assert!(response.headers().contains_key(RETRY_AFTER));
+    assert!(response.extensions().get::<ReportedRefusal>().is_some());
+    assert!(prompt_sent(&seen).is_none());
+    register_worker(
+        &ctx,
+        "grpc://127.0.0.1:9197",
+        WorkerType::Decode,
+        ModelCard::new(PROD).with_alias(FAST),
+    );
+    let chat = tool_reference_chat(FAST).await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+}
+
+#[tokio::test]
+async fn encoder_only_media_is_retryable_before_and_after_tokenizer_loading() {
+    use llm_tokenizer::traits::Tokenizer;
+
+    const LIVE: &str = "loading-epd/glm-5.3-flash";
+    const FAST: &str = "loading-epd/fast";
+    let ctx = grpc_ctx(epd_routing_mode()).await;
+    assert!(!ctx.router_config.is_sglang_epd());
+    register_worker(
+        &ctx,
+        "grpc://127.0.0.1:9198",
+        WorkerType::Encode,
+        ModelCard::new(LIVE).with_alias(FAST),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for loaded in [false, true] {
+        if loaded {
+            let tokenizer: Arc<dyn Tokenizer> = Arc::new(llm_tokenizer::MockTokenizer::new());
+            ctx.tokenizer_registry
+                .load(LIVE, LIVE, "mock", || async move { Ok(tokenizer) })
+                .await
+                .expect("tokenizer");
+        }
+        assert_eq!(ctx.tokenizer_registry.get(LIVE).is_some(), loaded);
+        let chat = validated::<ChatCompletionRequest>(json!({
+            "model":FAST, "thinking":{"type":"disabled"},
+            "messages":[{"role":"user", "content":[{"type":"image_url", "image_url":{"url":"https://example.com/image.png"}}]}]
+        })).await;
+        let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "loaded={loaded}"
+        );
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "no_available_workers"
+        );
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        let reason = placement::refusal_reason(&response).expect("missing pair");
+        assert!(
+            reason.contains("prefill") && reason.contains("decode"),
+            "{reason}"
+        );
+    }
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn an_out_of_pool_alias_cannot_reject_a_tool_reference_during_chat_preparation() {

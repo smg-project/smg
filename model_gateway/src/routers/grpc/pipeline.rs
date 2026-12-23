@@ -415,13 +415,13 @@ impl RequestPipeline {
             model,
             helpers::middleware_request_id(Some(tenant)),
             || {
-                // Prepared input lists media before rendering. Otherwise only a renderer
-                // that preprocesses media can produce encode work.
+                // Prepared input lists media before rendering. Until the tokenizer loads,
+                // media may still need an encoder. Only a known text renderer rules it out.
                 let processes_media = self.prepared_input
                     || components
                         .tokenizer_registry
                         .get(model)
-                        .is_some_and(|tokenizer| {
+                        .is_none_or(|tokenizer| {
                             tokenizer.renderer_capabilities().media_handling
                                 == MediaHandling::Preprocess
                         });
@@ -477,18 +477,31 @@ impl RequestPipeline {
             "CachePartition",
             cache_partition::refuse_unforwarded(&ctx.input.request_type)
         )?;
-        // Only an unreported content refusal can expose an out-of-pool profile here.
-        // Keep tokenizer and template errors, including their original reporting.
+        // A changed profile can reject content that the canonical name alone accepted.
+        // Keep unrelated tokenizer errors and already-reported template refusals intact.
         let prepared = stages.preparation.execute(ctx).await.or_else(|response| {
-            if matches!(ctx.input.request_type, RequestType::Chat(_))
-                && response.status() == http::StatusCode::BAD_REQUEST
-                && response.extensions().get::<ReportedRefusal>().is_none()
-                && error::extract_error_code_from_response(&response) == "unsupported_content_part"
+            if response.status() != http::StatusCode::BAD_REQUEST
+                || response.extensions().get::<ReportedRefusal>().is_some()
+                || error::extract_error_code_from_response(&response) != "unsupported_content_part"
             {
-                self.check_inference_pool_scope(
-                    ctx.input.tenant_request_meta.as_ref(),
-                    &ctx.input.model_id,
-                )?;
+                return Err(response);
+            }
+            if let (RequestType::Chat(request), Some(tenant)) = (
+                &ctx.input.request_type,
+                ctx.input.tenant_request_meta.as_ref(),
+            ) {
+                if scope_of_meta(Some(tenant)).is_some()
+                    || ctx.state.provider.is_some_and(|profile| {
+                        profile != ProviderProfile::for_model(&request.model)
+                    })
+                {
+                    self.check_chat_validation_scope(
+                        tenant,
+                        &ctx.input.model_id,
+                        request,
+                        &ctx.components,
+                    )?;
+                }
             }
             Err(response)
         });
