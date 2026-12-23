@@ -666,18 +666,26 @@ impl ChainIndex {
         }
     }
 
-    fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
+    #[inline]
+    fn resolve_inner(&self, mut at: BlockRef) -> Option<(BlockRef, u32, u32)> {
         let mut expected: Option<u32> = None;
+        let mut hops = 0u32;
         loop {
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
                     at = next;
                     expected = Some(generation);
+                    hops += 1;
                 }
-                Hop::Here(generation) => return Some((at, generation)),
+                Hop::Here(generation) => return Some((at, generation, hops)),
                 Hop::Gone => return None,
             }
         }
+    }
+
+    fn resolve(&self, at: BlockRef) -> Option<(BlockRef, u32)> {
+        self.resolve_inner(at)
+            .map(|(at, generation, _)| (at, generation))
     }
 
     fn resolve_place(&self, mut at: BlockRef) -> Option<(BlockRef, TwinKey)> {
@@ -1907,6 +1915,7 @@ impl ChainIndex {
     #[cold]
     #[inline(never)]
     fn retain_last_names(&self, map: &mut ChainBlockMap, refs: &mut Vec<BlockRef>) {
+        refs.sort_unstable_by_key(|at| at.run);
         let p = |r| self.resolve_place(r);
         let f = |r| Some(self.resolve(r)?.0);
         refs.retain(|&at| map.release_name(at, p, f));
@@ -1934,25 +1943,33 @@ impl ChainIndex {
             && refs.iter().any(|&at| self.is_stale_ref(at))
     }
 
-    /// Coalesce stale refs by resolved run, ordered by `(raw.run, is_native, raw.offset)`.
+    /// Coalesce stale refs by resolved run, ordered by `(max_raw_run, Reverse(hops), raw_offset)`.
     #[cold]
     #[inline(never)]
     fn resolve_removal_refs(&self, refs: &mut Vec<BlockRef>) {
-        let mut pairs: Vec<(BlockRef, BlockRef)> = refs.iter().map(|&at| (at, at)).collect();
+        let mut pairs: Vec<(BlockRef, BlockRef, u32)> =
+            refs.iter().map(|&at| (at, at, 0)).collect();
         resolve_refs_with(
             &mut pairs,
             |at| self.is_stale_ref(at),
-            |at| Some(self.resolve(at)?.0),
+            |at| self.resolve_inner(at).map(|(c, _, hops)| (c, hops)),
         );
-        pairs.sort_unstable_by_key(|&(raw, res)| (res.run, raw.run, std::cmp::Reverse(raw.offset)));
-        let mut groups: Vec<&[(BlockRef, BlockRef)]> =
+        pairs.sort_unstable_by_key(|&(raw, res, hops)| {
+            (
+                res.run,
+                std::cmp::Reverse(raw.run),
+                hops,
+                std::cmp::Reverse(raw.offset),
+            )
+        });
+        let mut groups: Vec<&[(BlockRef, BlockRef, u32)]> =
             pairs.chunk_by(|a, b| a.1.run == b.1.run).collect();
         groups.sort_unstable_by_key(|g| {
-            let (raw, res) = g[0];
-            (raw.run, res.run == raw.run, raw.offset)
+            let (raw, _, hops) = g[0];
+            (raw.run, std::cmp::Reverse(hops), raw.offset)
         });
         refs.clear();
-        refs.extend(groups.into_iter().flatten().map(|&(_, res)| res));
+        refs.extend(groups.into_iter().flatten().map(|&(_, res, _)| res));
     }
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
@@ -2334,13 +2351,19 @@ impl ChainIndex {
 #[cold]
 #[inline(never)]
 fn resolve_refs_with(
-    pairs: &mut Vec<(BlockRef, BlockRef)>,
+    pairs: &mut Vec<(BlockRef, BlockRef, u32)>,
     is_stale: impl Fn(BlockRef) -> bool,
-    mut resolve_one: impl FnMut(BlockRef) -> Option<BlockRef>,
+    mut resolve_one: impl FnMut(BlockRef) -> Option<(BlockRef, u32)>,
 ) {
-    while pairs.iter().any(|&(_, res)| is_stale(res)) {
-        pairs.retain_mut(|(_, res)| {
-            !is_stale(*res) || resolve_one(*res).inspect(|&c| *res = c).is_some()
+    while pairs.iter().any(|&(_, res, _)| is_stale(res)) {
+        pairs.retain_mut(|(_, res, hops)| {
+            !is_stale(*res)
+                || resolve_one(*res)
+                    .inspect(|&(c, step)| {
+                        *res = c;
+                        *hops += step;
+                    })
+                    .is_some()
         });
     }
 }
