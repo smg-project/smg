@@ -30,7 +30,7 @@ use crate::engine::WithoutController;
 use crate::{
     document::spec::routing_key::ISSUED_BYTES,
     engine::{
-        in_process::{GuardHold, InFlightDrop, InProcess},
+        in_process::{clock_now, GuardHold, InFlightDrop, InProcess},
         view::WorkerId,
         IssuedSession,
     },
@@ -309,7 +309,7 @@ impl UnleasedCredit {
     pub(super) fn mark_outcome(&self, ok: bool) {
         if ok {
             self.ended_micros
-                .store(self.door.clock_micros(Instant::now()), Ordering::Relaxed);
+                .store(self.door.clock_micros(clock_now()), Ordering::Relaxed);
             self.state.fetch_or(Self::OK, Ordering::Release);
         } else {
             self.state.fetch_or(Self::FAIL, Ordering::Release);
@@ -508,7 +508,7 @@ impl OwedSend {
             let _ = self.wait_sent();
             return self.extra_guard(guard);
         }
-        let sent = self.send.sent_at(Instant::now());
+        let sent = self.send.sent_at(clock_now());
         self.sent_at.store(sent.at_micros, Ordering::Relaxed);
         let mut ends = 0;
         let mut credit = None;

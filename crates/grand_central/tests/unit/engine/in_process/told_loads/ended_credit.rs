@@ -1623,6 +1623,12 @@ async fn delayed_decision_on_stale_list_does_not_overwrite_replacement_handle() 
     );
 
     // Even a stale decision selecting `a_old` itself must leave the live registry binding intact.
+    let epoch_before = engine.members.epoch();
+    engine.forget("http://ended-stale-unrelated:8000");
+    assert!(
+        engine.members.epoch() > epoch_before,
+        "forgetting an unrelated address must advance the removal epoch"
+    );
     let mut old_maker_a = asks(16, &old_list, None);
     old_maker_a.request.facts.tried = &only_a;
     let stale_a_at = wait_next_micro(engine, engine.clock.micros(t2));
@@ -1634,6 +1640,16 @@ async fn delayed_decision_on_stale_list_does_not_overwrite_replacement_handle() 
         worker_id(a_old.as_ref())
     );
     drop(stale_a);
+    assert!(
+        old_list
+            .lent()
+            .cell
+            .first_under(engine.document.load().applied)
+            .expect("cached old_list members")
+            .remembered
+            .contains(engine.members.epoch(), 0),
+        "stale pick at bumped epoch must reach Handed::remember and remark slot 0"
+    );
     let bound = engine
         .members
         .object_of(worker_id(a_new.as_ref()))
@@ -1860,4 +1876,210 @@ fn post_pick_workers_panic_does_not_escape_or_leak_lease() {
         .decide_decode_under(&decode_maker, now)
         .expect("decode decision must not panic after lease issuance");
     assert!(decode_decision.pick().is_some());
+}
+
+#[test]
+fn manual_host_stale_list_displacement_heals_replacement_binding() {
+    use crate::{engine::in_process::task::tests::asks, store::GatewayId, tracking::DecisionGuard};
+
+    let a_old = ready_worker("http://ended-manual-displace-a:8000", MODEL);
+    let a_new = ready_worker("http://ended-manual-displace-a:8000", MODEL);
+    let b = ready_worker("http://ended-manual-displace-b:8000", MODEL);
+    let id = worker_id(a_new.as_ref());
+    assert_eq!(id, worker_id(a_old.as_ref()));
+
+    let old_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_old), Arc::clone(&b)]));
+    let new_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_new), Arc::clone(&b)]));
+    let engine = InProcess::new(least_load_doc(1, None, 1));
+    engine.joined(a_old.url());
+    engine.joined(b.url());
+
+    engine.forget(a_old.url());
+    engine.joined(a_new.url());
+
+    let only_a = [worker_id(b.as_ref())];
+    let decide_a = |list: &PublishedList, seed: u64| {
+        let mut maker = asks(seed, list, None);
+        maker.request.facts.tried = &only_a;
+        let now = Instant::now();
+        let mut guard = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &maker, now)
+            .expect("decision picks a");
+        assert_eq!(guard.take(0).expect("picked a").id, id);
+        drop(guard);
+    };
+
+    decide_a(&new_list, 1);
+    assert!(Arc::ptr_eq(
+        &engine.members.object_of(id).expect("bound to a_new"),
+        &a_new
+    ));
+
+    decide_a(&old_list, 2);
+    assert!(Arc::ptr_eq(
+        &engine.members.object_of(id).expect("displaced to a_old"),
+        &a_old
+    ));
+
+    decide_a(&new_list, 3);
+    assert!(
+        Arc::ptr_eq(
+            &engine.members.object_of(id).expect("healed to a_new"),
+            &a_new
+        ),
+        "replacement list must rebind id to a_new after stale-list Picked displacement"
+    );
+
+    decide_a(&new_list, 4);
+    assert!(
+        new_list
+            .lent()
+            .cell
+            .first_under(engine.document.load().applied)
+            .expect("cached pool members")
+            .remembered
+            .contains(engine.members.epoch(), 0),
+        "replacement list must resume remembered-slot fast path after healing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_clock_guard_keeping_end_credits_after_unstamped_test_feed_publish() {
+    use std::time::Duration;
+
+    use crate::engine::in_process::membership::Members;
+
+    let a = ready_worker("http://ended-paused-a:8000", MODEL);
+    let b = ready_worker("http://ended-paused-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let registry = Arc::new(WorkerRegistry::new());
+    for worker in &workers {
+        registry.register(Arc::clone(worker)).expect("registered");
+    }
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|loads| rx = loads);
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 0))));
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    engine.set_loads(rx.expect("feed rx"));
+    let task = run_static(engine).await;
+
+    let unstamped = |running, waiting, waiting_tokens| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            num_waiting_uncached_tokens: waiting_tokens,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), unstamped(0, 0, 0)),
+        (b.url().to_owned(), unstamped(0, 1, 128)),
+    ]));
+    settle().await;
+
+    // 1. Unleased `guard_keeping_end` path (`Kept::Send`).
+    let req = || PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    let placed = Placed::try_from(engine.place(&req()).expect("places a")).expect("single");
+    assert_eq!(placed.worker().url(), a.url());
+    let guard = placed.guard_keeping_end(None);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), unstamped(1, 0, 0)),
+        (b.url().to_owned(), unstamped(0, 1, 128)),
+    ]));
+    settle().await;
+    assert_eq!(
+        engine.place(&req()).expect("busy pick").worker.url(),
+        b.url(),
+        "b must win while a is running"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(guard);
+    placed.ended(200, || true);
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("after unleased completion")
+            .worker
+            .url(),
+        a.url(),
+        "paused-clock unleased completion credit must apply against unstamped TestFeed publication"
+    );
+
+    // 2. Direct `Placement::sent` + `Placement::ended` path after virtual time advances.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), unstamped(0, 0, 0)),
+        (b.url().to_owned(), unstamped(0, 1, 128)),
+    ]));
+    settle().await;
+    let mut direct = engine.place(&req()).expect("places direct");
+    assert_eq!(direct.worker.url(), a.url());
+    direct.sent(Side::Single);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), unstamped(1, 0, 0)),
+        (b.url().to_owned(), unstamped(0, 1, 128)),
+    ]));
+    settle().await;
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    direct.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("after direct completion")
+            .worker
+            .url(),
+        a.url(),
+        "paused-clock direct Placement completion credit must apply against unstamped publication"
+    );
+    task.abort();
+
+    // 3. Leased `guard_keeping_end` (`Told` / `SideEnd::reported`) path.
+    let mut rx2 = None;
+    let feed2 = TestFeed::attached_to(|loads| rx2 = loads);
+    let leased: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    leased.set_registry(registry);
+    leased.set_loads(rx2.expect("feed2 rx"));
+    let task2 = run_static(leased).await;
+
+    feed2.publish(&HashMap::from([
+        (a.url().to_owned(), unstamped(0, 0, 0)),
+        (b.url().to_owned(), unstamped(0, 1, 128)),
+    ]));
+    settle().await;
+    let placed2 = Placed::try_from(leased.place(&req()).expect("leased places a")).expect("single");
+    assert_eq!(placed2.worker().url(), a.url());
+    let guard2 = placed2.guard_keeping_end(None);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    feed2.publish(&HashMap::from([
+        (a.url().to_owned(), unstamped(1, 0, 0)),
+        (b.url().to_owned(), unstamped(0, 1, 128)),
+    ]));
+    settle().await;
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    RequestEnd::of(&guard2).report(200, || true);
+    drop((guard2, placed2));
+    assert_eq!(
+        leased
+            .place(&req())
+            .expect("after leased completion")
+            .worker
+            .url(),
+        a.url(),
+        "paused-clock leased completion credit must apply against unstamped TestFeed publication"
+    );
+    task2.abort();
 }

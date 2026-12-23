@@ -125,7 +125,10 @@ impl Handed {
         if map.get(&id).is_some_and(keeps) {
             return;
         }
-        map.insert(id, Bound::Picked(Arc::downgrade(worker)));
+        let old = map.insert(id, Bound::Picked(Arc::downgrade(worker)));
+        if matches!(old, Some(Bound::Picked(_))) {
+            self.3.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(super) fn remove_object(&self, id: WorkerId) {

@@ -19,7 +19,7 @@ use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     fingerprint,
     framework::admission::booked,
-    in_process::{GuardHold, InFlightDrop, InProcess},
+    in_process::{clock_now, GuardHold, InFlightDrop, InProcess},
     view::WorkerId,
     PlaceRequest, Unplaced,
 };
@@ -568,7 +568,7 @@ impl Drop for PlacementSide {
                     let mut pair = pair.lock();
                     let owes = pair.placement.owes_events();
                     if owes {
-                        let at = Instant::now();
+                        let at = clock_now();
                         pair.ended(self.side, End { at, outcome: None });
                     }
                     (self.side == Side::Prefill
@@ -587,7 +587,7 @@ impl Drop for PlacementSide {
                     let mut locked = told.lock();
                     let owes = locked.of.owes();
                     if owes {
-                        locked.dropped = Some(Instant::now());
+                        locked.dropped = Some(clock_now());
                     }
                     let prefill_live = self.side == Side::Prefill
                         && self.recheck_in_flight
@@ -667,7 +667,7 @@ impl SideEnd {
                 c.mark_outcome(outcome.class == TransportClass::Ok);
             }
             SideEndKind::Told(told) | SideEndKind::CreditOnly(told) => {
-                let at = Instant::now();
+                let at = clock_now();
                 told.lock().reported = Some(End {
                     at,
                     outcome: Some(outcome),
@@ -685,7 +685,7 @@ impl SideEnd {
                 c.mark_outcome(outcome.class == TransportClass::Ok);
             }
             SideEndKind::Told(told) | SideEndKind::CreditOnly(told) => {
-                let at = Instant::now();
+                let at = clock_now();
                 let mut told = told.lock();
                 let failed = told
                     .reported

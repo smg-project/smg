@@ -10,7 +10,7 @@ use smg_worker::registry::Generation;
 
 use super::{
     ahead_guard::AheadGuard,
-    decision_guard::{micros, DecisionGuard},
+    decision_guard::DecisionGuard,
     lease::{Outcome, Side, TransportClass},
     rank_credit::{RankSend, SendSize},
 };
@@ -19,7 +19,7 @@ use crate::{
         decision::Share,
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
         framework::admission::booked,
-        in_process::{InFlightDrop, InProcess, Loaded},
+        in_process::{clock_now, InFlightDrop, InProcess, Loaded},
         records::{stated_rank, worker_id},
         view::{Session, WorkerId},
         Overlap, PlaceRequest, Unplaced,
@@ -188,7 +188,7 @@ impl SendOwed {
     #[inline]
     pub(super) fn sent_at(&self, now: Instant) -> RankSend {
         let at = match self.at {
-            Ok(d) => self.issued_micros + u64::from(micros(now.saturating_duration_since(d))),
+            Ok(_) => self.door.clock_micros(now),
             Err(at) => at,
         };
         self.rank_send(at)
@@ -470,7 +470,7 @@ impl Encoders {
             return;
         };
         if let Some(Owed::Counts(send)) = named.send.as_mut() {
-            send.sent(Instant::now());
+            send.sent(clock_now());
         } else if let Some(Owed::Table(pin)) = named.send.as_mut() {
             pin.sent();
         }
@@ -1115,9 +1115,9 @@ impl Placement<'_> {
                     "a pair's decode is sent behind the end of both its sides: where it stood \
                      chosen, its send or its second ask is said before the prefill's end"
                 );
-                held.dispatched_decode(Instant::now());
+                held.dispatched_decode(clock_now());
             }
-            Side::Single | Side::Prefill | Side::Decode => held.dispatched(Instant::now()),
+            Side::Single | Side::Prefill | Side::Decode => held.dispatched(clock_now()),
         }
     }
 
@@ -1227,7 +1227,7 @@ impl Placement<'_> {
 
     /// An end said of a side whose send was never said says the send first, at the same instant.
     pub fn ended(&mut self, side: Side, outcome: Outcome) {
-        self.end(side, outcome, Instant::now);
+        self.end(side, outcome, clock_now);
     }
 
     pub(super) fn reported(&mut self, side: Side, outcome: Outcome, at: Instant) {

@@ -60,7 +60,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -151,6 +151,11 @@ pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own ca
 /// Must match the order of [`DecisionEngine::faults`], [`InProcess::unheard`] and
 /// [`InProcess::upkeep_faults`] in the engine's counts.
 pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
+
+#[inline(always)]
+pub(crate) fn clock_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
 
 /// Byte limit shared by `DecideRequest.named_profile` and [`InProcess::named_profile`]. The spec
 /// itself sets no profile name limit.
@@ -727,6 +732,12 @@ impl InProcess {
         let digest = Arc::new(DigestInForce(Mutex::new(document.load().spec.digest())));
         let applied = document.load().applied;
         let words = document.load().words();
+        let now = clock_now();
+        let history = Duration::from_millis(u64::from(super::view::LOAD_REPORT_CLOCK_HISTORY_MS));
+        let origin = now
+            .checked_sub(history)
+            .or_else(|| now.checked_sub(Duration::from_secs(1)))
+            .unwrap_or(now);
         let engine = Self {
             applied: AtomicU64::new(applied),
             reads_in_flight: AtomicBool::new(reads_in_flight),
@@ -737,7 +748,7 @@ impl InProcess {
             document,
             telling: Mutex::new(()),
             epochs: AtomicU64::new(0),
-            clock: DecisionClock::new(),
+            clock: DecisionClock::from_origin(origin),
             held: HeldFaults::default(),
             band_cuts: AtomicU64::new(0),
             spec_applies: series::SpecApplies::at_start(),
@@ -1290,7 +1301,7 @@ impl InProcess {
             Membership::Snapshot(standing) => self.affinity.keep(standing),
             Membership::Added(_) | Membership::Relabelled(_) | Membership::Resized(_) => {}
         }
-        core(engine, &|| self.clock.micros(Instant::now()));
+        core(engine, &|| self.clock.micros(clock_now()));
     }
 
     /// The engine's decision clock, on which list records must be built.
