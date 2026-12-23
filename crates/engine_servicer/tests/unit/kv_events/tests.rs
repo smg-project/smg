@@ -6459,7 +6459,7 @@ async fn a_large_lost_gap_clears_normalizer_suppressed_counts_before_post_gap_re
 }
 
 #[tokio::test]
-async fn a_large_lost_gap_clears_unknown_group_copies_before_post_gap_main_store() {
+async fn a_large_lost_gap_clears_pre_gap_kindless_copies_before_post_gap_main_store() {
     let payload = |ts: f64, event: serde_json::Value| {
         rmp_serde::to_vec_named(&serde_json::json!([ts, [event], 0])).expect("encodes")
     };
@@ -6543,7 +6543,7 @@ async fn a_large_lost_gap_clears_unknown_group_copies_before_post_gap_main_store
     assert_eq!(
         removals,
         vec![(Some(2), vec![77])],
-        "pre-gap unknown_group_copies must not redirect post-gap group-2 removal to main"
+        "pre-gap kindless copy must not redirect post-gap group-2 removal to main"
     );
 
     let mut fresh = lab

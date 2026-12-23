@@ -9,8 +9,8 @@ use smg_grpc_client::common_proto::{kv_cache_event, KvCacheTier};
 use smg_worker::kv_events::apply::{apply_events, BlockIndex, HeldBlocks, WorkerIndexState};
 
 use super::{
-    batch_from, is_residency_agent_event, normalize, one, remove, removed, store, stored, with,
-    DropReason, Normalizer, OmittedBlocks, COPIES_CAP, OMITTED_BLOCKS_CAP,
+    batch_from, is_residency_agent_event, normalize, one, remove, remove_in, removed, store,
+    stored, with, DropReason, Normalizer, OmittedBlocks, COPIES_CAP, OMITTED_BLOCKS_CAP,
 };
 use crate::kv_state::{LiveState, SnapshotChunks};
 
@@ -2546,4 +2546,518 @@ fn malformed_group_removal_reconciles_window_suppression_with_other_live_block()
     assert_eq!(b8.events.len(), 1);
     assert!(!wb.blocks.contains_key(SequenceHash::from(1320i64)));
     assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 1, 1320), 0);
+}
+
+fn in_group(event: Value, group: i64, kind: Value) -> Value {
+    with(
+        with(event, "group_idx", json!(group)),
+        "kv_cache_spec_kind",
+        kind,
+    )
+}
+
+#[test]
+fn main_group_discovery_counts_parent_restored_earlier_in_batch() {
+    let restore_h = || store(&[1400], None, &[1, 2, 3, 4]);
+    // A window-only rank whose main store restores 1400, then a main rank whose kindless store does.
+    let ranks = [
+        (
+            in_group(restore_h(), 1, json!("sliding_window")),
+            restore_h(),
+        ),
+        (
+            store(&[1404], None, &[13, 14, 15, 16]),
+            in_group(restore_h(), 0, Value::Null),
+        ),
+    ];
+    for (first, restore) in ranks {
+        let mut normalizer = Normalizer::new();
+        let indexer = ChainIndexer::new();
+        let w1 = indexer.intern("http://w1");
+        let mut wb = WorkerIndexState::<HeldMap>::default();
+        let mut live = LiveState::new();
+        let mut event_id = 0;
+
+        let malformed_p = with(wide_store(&[1401], None), "group_idx", json!(2));
+        let child_of_p = store(&[1402], Some(1401), &[5, 6, 7, 8]);
+        let child_of_h = with(
+            store(&[1403], Some(1400), &[9, 10, 11, 12]),
+            "group_idx",
+            json!(2),
+        );
+
+        let b0 = normalize(
+            &mut normalizer,
+            one(vec![first, wide_store(&[1400], None), malformed_p]),
+            0,
+            &mut event_id,
+        );
+        let b1 = normalize(
+            &mut normalizer,
+            one(vec![restore, child_of_p, child_of_h]),
+            1,
+            &mut event_id,
+        );
+        for batch in [&b0, &b1] {
+            apply_events(&batch.events, w1, &indexer, &mut wb);
+            live.apply(batch);
+        }
+
+        assert_eq!(
+            b1.events.len(),
+            2,
+            "child of dropped group-2 parent must drop once the restored 1400 lets the batch show group 2 as main"
+        );
+        assert_eq!(stored(&b1.events[0]).blocks[0].block_hash, 1400);
+        assert_eq!(stored(&b1.events[1]).blocks[0].block_hash, 1403);
+        assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
+        assert_eq!(wb.counters.parentless_stores, 0);
+        assert!(wb.blocks.contains_key(SequenceHash::from(1403i64)));
+        assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1402), 0);
+    }
+}
+
+#[test]
+fn pre_scan_keeps_window_rank_when_main_store_descends_from_dropped_kindless_store() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut live = LiveState::new();
+    let mut event_id = 0;
+
+    let window_h = in_group(
+        store(&[1410], None, &[1, 2, 3, 4]),
+        1,
+        json!("sliding_window"),
+    );
+    let kindless_a = in_group(store(&[1411], None, &[5, 6, 7, 8]), 0, Value::Null);
+    let kindless_c = in_group(store(&[1412], Some(1410), &[9, 10, 11, 12]), 0, Value::Null);
+    let main_d = store(&[1413], Some(1412), &[13, 14, 15, 16]);
+    let restore = store(
+        &[1410, 1412, 1413],
+        None,
+        &[1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16],
+    );
+
+    let b0 = normalize(
+        &mut normalizer,
+        one(vec![window_h, wide_store(&[1410], None), kindless_a]),
+        0,
+        &mut event_id,
+    );
+    let b1 = normalize(
+        &mut normalizer,
+        one(vec![kindless_c, main_d]),
+        1,
+        &mut event_id,
+    );
+    let b2 = normalize(
+        &mut normalizer,
+        one(vec![remove(&[1411])]),
+        2,
+        &mut event_id,
+    );
+    for batch in [&b0, &b1, &b2] {
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        live.apply(batch);
+    }
+
+    assert!(
+        b1.events.is_empty(),
+        "both descendants of dropped 1410 must drop, so no main store commits the main switch"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 2);
+    assert_eq!(wb.counters.parentless_stores, 0);
+    assert!(
+        wb.blocks.contains_key(SequenceHash::from(1410i64)),
+        "worker keeps the window copy while no main store reaches it"
+    );
+    assert_eq!(b2.events.len(), 1);
+    assert_eq!(
+        removed(&b2.events[0]).group_idx,
+        Some(0),
+        "rank stayed window-only, so the kindless removal keeps its own group"
+    );
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1411i64)));
+    assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1411), 0);
+
+    let b3 = normalize(&mut normalizer, one(vec![restore]), 3, &mut event_id);
+    let b4 = normalize(
+        &mut normalizer,
+        one(vec![remove(&[1413])]),
+        4,
+        &mut event_id,
+    );
+    let b5 = normalize(
+        &mut normalizer,
+        one(vec![remove(&[1413])]),
+        5,
+        &mut event_id,
+    );
+    for batch in [&b3, &b4] {
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        live.apply(batch);
+    }
+    assert_eq!(b3.events.len(), 1);
+    assert!(
+        b4.events.is_empty(),
+        "dropped 1413 left a suppressed copy that its first removal consumes"
+    );
+    assert!(wb.blocks.contains_key(SequenceHash::from(1413i64)));
+    assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1413), 1);
+    apply_events(&b5.events, w1, &indexer, &mut wb);
+    live.apply(&b5);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1413i64)));
+    assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1413), 0);
+}
+
+#[test]
+fn pre_scan_keeps_window_rank_when_main_store_descends_from_malformed_kindless_store() {
+    let mut normalizer = Normalizer::new();
+    let mut event_id = 0;
+
+    let window_w = |hash: i64| {
+        in_group(
+            store(&[hash], None, &[1, 2, 3, 4]),
+            1,
+            json!("sliding_window"),
+        )
+    };
+    let malformed_p = in_group(wide_store(&[1421], None), 0, Value::Null);
+    let main_child = store(&[1422], Some(1421), &[5, 6, 7, 8]);
+
+    let b0 = normalize(&mut normalizer, one(vec![window_w(1420)]), 0, &mut event_id);
+    let b1 = normalize(
+        &mut normalizer,
+        one(vec![malformed_p, main_child]),
+        1,
+        &mut event_id,
+    );
+    let b2 = normalize(&mut normalizer, one(vec![window_w(1423)]), 2, &mut event_id);
+
+    assert_eq!(b0.events.len(), 1);
+    assert!(b1.events.is_empty());
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
+    assert_eq!(b2.events.len(), 1);
+    assert_eq!(
+        normalizer.counts().window_only_stores,
+        2,
+        "no main store was forwarded, so the next window store still signals a window-only rank"
+    );
+    assert_eq!(normalizer.counts().group_stores, 0);
+    assert!(!stored(&b2.events[0]).blocks[0].token_ids.is_empty());
+}
+
+#[test]
+fn window_rank_switches_to_main_only_with_forwarded_main_store() {
+    let kindless = |group: i64, hash: i64, parent: Option<i64>| {
+        in_group(
+            store(&[hash], parent, &[hash as u32, 2, 3, 4]),
+            group,
+            Value::Null,
+        )
+    };
+    let main = |hash: i64, parent: Option<i64>| store(&[hash], parent, &[hash as u32, 2, 3, 4]);
+    let variants = [
+        (
+            "kindless parent in the main store's group",
+            vec![kindless(0, 1472, Some(1470)), main(1473, Some(1472))],
+        ),
+        (
+            "kindless parent in another unknown group",
+            vec![kindless(5, 1472, Some(1470)), main(1473, Some(1472))],
+        ),
+        (
+            "malformed kindless parent",
+            vec![
+                in_group(wide_store(&[1472], None), 0, Value::Null),
+                main(1473, Some(1472)),
+            ],
+        ),
+        (
+            "root main store after the dropped ones",
+            vec![
+                kindless(0, 1472, Some(1470)),
+                main(1473, Some(1472)),
+                main(1474, None),
+            ],
+        ),
+        (
+            "main store of the group whose record drops its own parent",
+            vec![
+                main(1472, Some(1475)),
+                with(main(1473, Some(1472)), "group_idx", json!(2)),
+            ],
+        ),
+    ];
+    for (name, batch) in variants {
+        let mut normalizer = Normalizer::new();
+        let mut live = LiveState::new();
+        let mut event_id = 0;
+        let window_h = in_group(main(1470, None), 1, json!("sliding_window"));
+        let b0 = one(vec![
+            window_h,
+            wide_store(&[1470], None),
+            with(wide_store(&[1475], None), "group_idx", json!(2)),
+            kindless(0, 1471, None),
+        ]);
+        let mut main_forwarded = false;
+        for (seq, value) in [b0, one(batch), one(vec![remove(&[1471])])]
+            .into_iter()
+            .enumerate()
+        {
+            let out = normalize(&mut normalizer, value, seq as u64, &mut event_id);
+            live.apply(&out);
+            main_forwarded |= out.events.iter().any(|event| {
+                matches!(&event.data, Some(kv_cache_event::Data::Stored(stored))
+                    if stored.kv_cache_spec_kind.as_deref() == Some("full_attention"))
+            });
+            assert_eq!(
+                normalizer.ranks[&0].main_shown, main_forwarded,
+                "{name}: batch {seq}"
+            );
+        }
+        assert_eq!(
+            live.copies(Some(0), KvCacheTier::Device, 1471)
+                + live.group_copies(Some(0), KvCacheTier::Device, 1, 1471),
+            0,
+            "{name}: the snapshot state must follow the removal of 1471"
+        );
+    }
+}
+
+#[test]
+fn invalid_index_removal_spares_lane_outside_its_mask() {
+    let window = |hash: i64| {
+        in_group(
+            store(&[hash], None, &[hash as u32, 2, 3, 4]),
+            1,
+            json!("sliding_window"),
+        )
+    };
+    let kindless_g5 = |event: Value| in_group(event, 5, Value::Null);
+    let full = |hash: i64| store(&[hash], None, &[hash as u32, 2, 3, 4]);
+    // The lane's group, the stores before the drop, the dropped store and its valid restore.
+    let lanes = [
+        (
+            1u32,
+            vec![window(1430)],
+            in_group(wide_store(&[1431], None), 1, json!("sliding_window")),
+            window(1431),
+        ),
+        (0, vec![full(1430)], wide_store(&[1431], None), full(1431)),
+        (
+            5,
+            Vec::new(),
+            kindless_g5(wide_store(&[1431], None)),
+            kindless_g5(full(1431)),
+        ),
+    ];
+    for (group, before, dropped, restore) in lanes {
+        for named in [false, true] {
+            let mask = if named { 1u64 << group } else { 0b100 };
+            let masked_rem = with(remove_in(&[1431], u32::MAX), "group_mask", json!(mask));
+            let mut normalizer = Normalizer::new();
+            let indexer = ChainIndexer::new();
+            let w1 = indexer.intern("http://w1");
+            let mut wb = WorkerIndexState::<HeldMap>::default();
+            let mut event_id = 0;
+            let mut step = |events: Vec<Value>| {
+                let batch = normalize(&mut normalizer, one(events), 0, &mut event_id);
+                apply_events(&batch.events, w1, &indexer, &mut wb);
+                (
+                    batch.events.len(),
+                    wb.blocks.contains_key(SequenceHash::from(1431i64)),
+                )
+            };
+            if !before.is_empty() {
+                step(before.clone());
+            }
+            assert_eq!(step(vec![dropped.clone()]), (0, false));
+            assert_eq!(step(vec![masked_rem]), (0, false));
+            assert_eq!(step(vec![restore.clone()]), (1, true));
+            assert_eq!(
+                step(vec![remove_in(&[1431], group)]),
+                (usize::from(named), !named),
+                "group {group}, mask {mask:#b}: only a mask that names the group gives up its dropped copy"
+            );
+            assert!(!step(vec![remove_in(&[1431], group)]).1);
+        }
+    }
+}
+
+#[test]
+fn main_lane_copies_trim_window_suppression_to_shared_budget() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut event_id = 0;
+
+    let kindless = |group: i64| in_group(store(&[1440], None, &[1, 2, 3, 4]), group, Value::Null);
+    let malformed_g1 = in_group(wide_store(&[1440], None), 1, json!("sliding_window"));
+    let mut batches = vec![one(vec![kindless(1)]), one(vec![malformed_g1])];
+    batches.extend((1..COPIES_CAP).map(|_| one(vec![kindless(2)])));
+    batches.push(one(vec![remove_in(&[1440], 1)]));
+    batches.extend((1..COPIES_CAP).map(|_| one(vec![remove_in(&[1440], 2)])));
+
+    let forwarded: Vec<usize> = batches
+        .into_iter()
+        .enumerate()
+        .map(|(seq, value)| {
+            let batch = normalize(&mut normalizer, value, seq as u64, &mut event_id);
+            apply_events(&batch.events, w1, &indexer, &mut wb);
+            batch.events.len()
+        })
+        .collect();
+
+    let cap = COPIES_CAP as usize;
+    assert_eq!(
+        forwarded[cap + 1],
+        1,
+        "eight live copies leave no budget for group 1's suppressed copy, so its removal is forwarded"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 0);
+    assert_eq!(forwarded.iter().sum::<usize>(), 2 * cap);
+    assert!(
+        !wb.blocks.contains_key(SequenceHash::from(1440i64)),
+        "COPIES_CAP removals must evict the block"
+    );
+}
+
+#[test]
+fn rejected_kindless_window_copy_consumes_its_own_suppression() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut live = LiveState::new();
+    let mut event_id = 0;
+
+    let batches = [
+        one(vec![in_group(
+            store(&[1450], None, &[1, 2, 3, 4]),
+            1,
+            Value::Null,
+        )]),
+        one(vec![in_group(
+            wide_store(&[1451], None),
+            1,
+            json!("sliding_window"),
+        )]),
+        one(vec![in_group(
+            store(&[1452], None, &[5, 6, 7, 8]),
+            1,
+            Value::Null,
+        )]),
+        one(vec![in_group(
+            wide_store(&[1452], None),
+            2,
+            json!("sliding_window"),
+        )]),
+        one(vec![remove_in(&[1450, 1452], 1)]),
+        one(vec![in_group(
+            store(&[1452], None, &[5, 6, 7, 8]),
+            2,
+            json!("sliding_window"),
+        )]),
+        one(vec![remove_in(&[1452], 2)]),
+        one(vec![remove_in(&[1452], 2)]),
+    ];
+    let out: Vec<_> = batches
+        .into_iter()
+        .enumerate()
+        .map(|(seq, value)| {
+            let batch = normalize(&mut normalizer, value, seq as u64, &mut event_id);
+            apply_events(&batch.events, w1, &indexer, &mut wb);
+            live.apply(&batch);
+            (
+                batch,
+                wb.blocks.contains_key(SequenceHash::from(1452i64)),
+                live.group_copies(Some(0), KvCacheTier::Device, 2, 1452),
+            )
+        })
+        .collect();
+
+    assert!(
+        out[2].0.events.is_empty(),
+        "unannounced group 1 rejects its kindless store"
+    );
+    assert_eq!(removed(&out[4].0.events[0]).block_hashes, vec![1450]);
+    assert_eq!(out[5].0.events.len(), 1);
+    assert!(
+        out[6].0.events.is_empty(),
+        "group 2's malformed copy is still suppressed after group 1 removed its own rejected copy"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 1);
+    assert!(
+        out[6].1,
+        "worker keeps 1452 while group 2 holds one more copy"
+    );
+    assert_eq!(out[6].2, 1);
+    assert_eq!(out[7].0.events.len(), 1);
+    assert!(!out[7].1);
+    assert_eq!(out[7].2, 0);
+}
+
+#[test]
+fn rejected_kindless_window_store_drops_its_window_children() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut event_id = 0;
+
+    let kindless = |hash: i64, parent: Option<i64>, tokens: &[u32]| {
+        in_group(store(&[hash], parent, tokens), 1, Value::Null)
+    };
+    let window_child = |hash: i64, parent: i64| {
+        in_group(
+            store(&[hash], Some(parent), &[9, 10, 11, 12]),
+            1,
+            json!("sliding_window"),
+        )
+    };
+    let rejected = one(vec![
+        kindless(1461, None, &[1, 2, 3, 4]),
+        in_group(wide_store(&[1462], None), 1, Value::Null),
+        with(kindless(1463, None, &[]), "block_size", json!(0)),
+        kindless(1464, Some(1460), &[]),
+        kindless(1465, Some(1465), &[5, 6, 7, 8]),
+    ]);
+    let batches = [
+        one(vec![in_group(
+            wide_store(&[1460], None),
+            1,
+            json!("sliding_window"),
+        )]),
+        rejected,
+        one(vec![window_child(1466, 1461), window_child(1467, 1462)]),
+        one(vec![window_child(1468, 1463)]),
+    ];
+    let mut forwarded = Vec::new();
+    for (seq, value) in batches.into_iter().enumerate() {
+        let batch = normalize(&mut normalizer, value, seq as u64, &mut event_id);
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        forwarded.push(batch.events.len());
+        if seq == 1 {
+            let tracked = &normalizer.ranks[&0].window_omitted[&(KvCacheTier::Device as i32)];
+            assert!(tracked.has_suppressed(1461) && tracked.has_suppressed(1462));
+            assert!(
+                !tracked.contains(1463),
+                "offload placeholder records nothing"
+            );
+            assert!(tracked.contains(1464) && !tracked.has_suppressed(1464));
+            assert!(tracked.contains(1465) && !tracked.has_suppressed(1465));
+        }
+    }
+
+    assert_eq!(forwarded, [0, 0, 0, 1]);
+    assert_eq!(
+        normalizer.counts().dropped(DropReason::DroppedParent),
+        2,
+        "children of the rejected and of the malformed kindless store drop"
+    );
+    assert_eq!(wb.counters.parentless_stores, 1);
 }

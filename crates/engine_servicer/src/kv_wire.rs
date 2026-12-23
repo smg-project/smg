@@ -95,6 +95,15 @@ pub enum WireTokens {
     Bigrams(Vec<(u32, u32)>),
 }
 
+impl WireTokens {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Ids(ids) => ids.is_empty(),
+            Self::Bigrams(pairs) => pairs.is_empty(),
+        }
+    }
+}
+
 /// One entry of vLLM's untagged per-block `extra_keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtraKey {
@@ -1571,6 +1580,17 @@ impl RankState {
             })
     }
 
+    /// Whether a main-lane drop of `hash` on `tier` is still recorded, for any group.
+    fn main_lane_omits(&self, (tier, hash): (i32, i64)) -> bool {
+        self.tiers
+            .get(&tier)
+            .is_some_and(|b| b.omitted.contains(hash))
+            || self
+                .unknown_group_omitted
+                .iter()
+                .any(|(&(_, t), omitted)| t == tier && omitted.contains(hash))
+    }
+
     fn has_namespaces_for(&self, tier: KvCacheTier) -> bool {
         if self
             .tiers
@@ -1702,6 +1722,9 @@ pub struct Normalizer {
     counts: Counts,
     hash_check: Option<EngineHash>,
     omitted_cap: Option<usize>,
+    /// The batch holds a store that can end its rank's window-only state, so every main-lane
+    /// store of the batch is judged as after that switch.
+    main_candidate: bool,
     seen: FxHashSet<i64>,
 }
 
@@ -1899,12 +1922,25 @@ impl Normalizer {
         self.omitted_cap.unwrap_or(OMITTED_BLOCKS_CAP)
     }
 
+    /// Whether a kind-less grouped store takes the main lane; the batch pre-scan follows these
+    /// too, since a main store can descend from one.
+    fn kindless_main_lane(&self, rank: i32, tail: &EventTail) -> bool {
+        tail.kv_cache_spec_kind.is_none()
+            && tail.group_idx.is_some_and(|group| {
+                group != u32::MAX
+                    && self
+                        .ranks
+                        .get(&rank)
+                        .is_none_or(|state| state.groups.get(&group) != Some(&false))
+            })
+    }
+
     fn parent_omitted_peek(
         &self,
         rank: i32,
         lane: Lane,
         stored: &WireStored,
-        batch_omitted: Option<&FxHashSet<(i32, i64)>>,
+        batch_marks: Option<&FxHashMap<(i32, i64), bool>>,
     ) -> bool {
         let Some(parent) = stored.parent_block_hash else {
             return false;
@@ -1912,26 +1948,24 @@ impl Normalizer {
         let Some(tier) = local_tier(&stored.tail) else {
             return false;
         };
-        let main_store = is_main_store(&stored.tail);
-        if lane == Lane::Main && !main_store && stored.tail.group_idx.is_none() {
+        if lane == Lane::Main && !is_main_store(&stored.tail) && stored.tail.group_idx.is_none() {
             return false;
         }
         let tier_key = tier as i32;
+        let batch_mark = batch_marks.and_then(|marks| marks.get(&(tier_key, parent.0)).copied());
         let Some(state) = self.ranks.get(&rank) else {
-            return batch_omitted.is_some_and(|set| set.contains(&(tier_key, parent.0)));
+            return batch_mark == Some(true);
         };
-        let ignore_window = lane == Lane::Main
-            && main_store
-            && !state.main_shown
-            && !state.window_signals.is_empty();
+        let ignore_window =
+            lane == Lane::Main && !state.main_shown && !state.window_signals.is_empty();
         let live_indexed = !ignore_window
             && matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
             && state.has_live_indexed_copy(parent.0);
         if live_indexed {
             return false;
         }
-        if batch_omitted.is_some_and(|set| set.contains(&(tier_key, parent.0))) {
-            return true;
+        if let Some(dropped) = batch_mark {
+            return dropped;
         }
         if lane == Lane::WindowOnly {
             state
@@ -1939,20 +1973,9 @@ impl Normalizer {
                 .get(&tier_key)
                 .is_some_and(|o| o.contains(parent.0))
         } else {
-            state
-                .tiers
-                .get(&tier_key)
-                .is_some_and(|b| b.omitted.contains(parent.0))
-                || stored
-                    .tail
-                    .group_idx
-                    .filter(|g| !state.groups.contains_key(g))
-                    .is_some_and(|g| {
-                        state
-                            .unknown_group_omitted
-                            .get(&(g, tier_key))
-                            .is_some_and(|o| o.contains(parent.0))
-                    })
+            // Any group's record counts: the batch can show that group as main before this
+            // store is converted, and its records then reach every main-lane store.
+            state.main_lane_omits((tier_key, parent.0))
         }
     }
 
@@ -1965,12 +1988,12 @@ impl Normalizer {
         parent: i64,
     ) -> bool {
         let cap = self.omitted_cap();
+        let after_switch = self.main_candidate || is_main_store(tail);
         let Some(state) = self.ranks.get_mut(&rank) else {
             return false;
         };
-        let main_store = is_main_store(tail);
         let ignore_window = lane == Lane::Main
-            && main_store
+            && after_switch
             && !state.main_shown
             && !state.window_signals.is_empty();
         let live_indexed = !ignore_window
@@ -2142,7 +2165,7 @@ impl Normalizer {
         rank: i32,
         tail: &EventTail,
         stored: Option<&WireStored>,
-        batch_omitted: Option<&FxHashSet<(i32, i64)>>,
+        batch_marks: Option<&FxHashMap<(i32, i64), bool>>,
     ) {
         let (Some(group), Some(kind)) = (
             tail.group_idx.filter(|&group| group != u32::MAX),
@@ -2167,7 +2190,7 @@ impl Normalizer {
             }
             if !stored.is_some_and(|s| {
                 valid_store_blocks(&mut self.seen, s, true)
-                    && !self.parent_omitted_peek(rank, Lane::Main, s, batch_omitted)
+                    && !self.parent_omitted_peek(rank, Lane::Main, s, batch_marks)
             }) {
                 return;
             }
@@ -2252,8 +2275,11 @@ impl Normalizer {
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         let mut has_window_size = false;
-        let mut batch_main_omitted: FxHashSet<(i32, i64)> = FxHashSet::default();
+        // `true` for a hash the batch drops on the main lane, `false` once a valid store of the
+        // batch restores it.
+        let mut batch_marks: FxHashMap<(i32, i64), bool> = FxHashMap::default();
         let mut any_valid_main = false;
+        let mut main_candidate = false;
         for event in &batch.events {
             match event {
                 WireEvent::BlockStored(stored) => {
@@ -2262,18 +2288,22 @@ impl Normalizer {
                             .tail
                             .kv_cache_spec_sliding_window
                             .is_some_and(|size| size > 0);
-                    let omitted_ref =
-                        (!batch_main_omitted.is_empty()).then_some(&batch_main_omitted);
-                    self.record_group(rank, &stored.tail, Some(stored), omitted_ref);
-                    if is_main_store(&stored.tail) {
+                    let marks = (!batch_marks.is_empty()).then_some(&batch_marks);
+                    self.record_group(rank, &stored.tail, Some(stored), marks);
+                    let main_store = is_main_store(&stored.tail);
+                    if main_store || self.kindless_main_lane(rank, &stored.tail) {
                         if let Some(tier) = local_tier(&stored.tail) {
-                            let valid = valid_store_blocks(&mut self.seen, stored, true)
-                                && !self.parent_omitted_peek(rank, Lane::Main, stored, omitted_ref);
-                            if valid {
-                                any_valid_main = true;
-                                if !batch_main_omitted.is_empty() {
-                                    for h in &stored.block_hashes {
-                                        batch_main_omitted.remove(&(tier as i32, h.0));
+                            let sound = valid_store_blocks(&mut self.seen, stored, true);
+                            main_candidate |= main_store && sound;
+                            if sound && !self.parent_omitted_peek(rank, Lane::Main, stored, marks) {
+                                any_valid_main |= main_store;
+                                let state = self.ranks.get(&rank);
+                                for h in &stored.block_hashes {
+                                    let key = (tier as i32, h.0);
+                                    if batch_marks.contains_key(&key)
+                                        || state.is_some_and(|s| s.main_lane_omits(key))
+                                    {
+                                        batch_marks.insert(key, false);
                                     }
                                 }
                             } else if stored.tail.group_idx != Some(u32::MAX)
@@ -2286,13 +2316,10 @@ impl Normalizer {
                                 let skip_placeholder = stored.block_hashes.is_empty()
                                     || (stored.block_size == 0
                                         && stored.parent_block_hash.is_none()
-                                        && match &stored.token_ids {
-                                            WireTokens::Ids(ids) => ids.is_empty(),
-                                            WireTokens::Bigrams(p) => p.is_empty(),
-                                        });
+                                        && stored.token_ids.is_empty());
                                 if !skip_placeholder {
                                     for h in &stored.block_hashes {
-                                        batch_main_omitted.insert((tier as i32, h.0));
+                                        batch_marks.insert((tier as i32, h.0), true);
                                     }
                                 }
                             }
@@ -2303,10 +2330,10 @@ impl Normalizer {
                     block_hashes, tail, ..
                 } => {
                     self.record_group(rank, tail, None, None);
-                    if is_main_store(tail) {
+                    if is_main_store(tail) || self.kindless_main_lane(rank, tail) {
                         if let Some(tier) = local_tier(tail) {
                             for h in block_hashes {
-                                batch_main_omitted.insert((tier as i32, h.0));
+                                batch_marks.insert((tier as i32, h.0), true);
                             }
                         }
                     }
@@ -2314,11 +2341,12 @@ impl Normalizer {
                 WireEvent::AllBlocksCleared { ownership }
                     if !is_residency_agent(ownership.as_deref()) =>
                 {
-                    batch_main_omitted.clear();
+                    batch_marks.clear();
                 }
                 _ => {}
             }
         }
+        self.main_candidate = main_candidate;
         if any_valid_main && !self.ranks.get(&rank).is_some_and(|s| s.main_shown) {
             self.ranks.entry(rank).or_default().show_main();
         }
@@ -2433,6 +2461,7 @@ impl Normalizer {
                 events.push(converted);
             }
         }
+        self.main_candidate = false;
         common::KvEventBatch {
             sequence_number,
             timestamp: batch.ts,
@@ -2588,7 +2617,25 @@ impl Normalizer {
             Err(DropReason::Malformed) => {
                 self.record_invalid_group_omitted(rank, tail, hashes);
             }
+            Err(DropReason::NonMainAttentionGroup) => {
+                self.record_unannounced_omitted(rank, tail, hashes, true);
+            }
             Err(_) => {}
+        }
+    }
+
+    /// A kind-less store of an unannounced window group is dropped while the engine keeps its
+    /// copy, so a main-less rank records it as any other dropped window copy.
+    fn record_unannounced_omitted(
+        &mut self,
+        rank: i32,
+        tail: &EventTail,
+        hashes: &[BlockHash],
+        add_suppressed: bool,
+    ) {
+        let main_seen = self.ranks.get(&rank).is_some_and(RankState::main_seen);
+        if let Some(tier) = local_tier(tail).filter(|_| !main_seen) {
+            self.record_omitted(rank, tier, Lane::WindowOnly, tail, hashes, add_suppressed);
         }
     }
 
@@ -2638,11 +2685,17 @@ impl Normalizer {
         let main_groups = state.groups.values().filter(|&&main| main).count();
         let window_empty = state.window_forwarded.is_empty()
             && state.window_omitted.values().all(OmittedBlocks::is_empty);
+        // A removal's mask names the groups that dropped the blocks; no other group gave up a copy.
+        let dropped_by = |group: u32| {
+            tail.group_mask
+                .is_none_or(|mask| mask.checked_shr(group).is_some_and(|bits| bits & 1 == 1))
+        };
         if unknown_group.is_none()
             && main_groups <= 1
             && explicit_main != Some(false)
             && (explicit_main == Some(true) || !has_non_main)
             && window_empty
+            && groups.iter().all(|(&g, &main)| !main || dropped_by(g))
         {
             if let Some(blocks) = state.tiers.get_mut(&tier_key) {
                 for hash in hashes {
@@ -2655,6 +2708,7 @@ impl Normalizer {
             && explicit_main != Some(true)
             && !state.main_seen()
             && state.groups.len() == 1
+            && groups.keys().all(|&g| dropped_by(g))
         {
             let main_tier = state.tiers.get(&tier_key);
             if let Some(window_omitted) = state.window_omitted.get_mut(&tier_key) {
@@ -2670,7 +2724,7 @@ impl Normalizer {
                     state.window_omitted.remove(&tier_key);
                 }
             }
-        } else if let Some(group) = unknown_group {
+        } else if let Some(group) = unknown_group.filter(|&group| dropped_by(group)) {
             if explicit_main != Some(false)
                 && state.groups.is_empty()
                 && !state.main_shown
@@ -2921,6 +2975,14 @@ impl Normalizer {
             Err(DropReason::Malformed) => {
                 self.record_invalid_group_omitted(rank, &stored.tail, &stored.block_hashes);
                 return Err(DropReason::Malformed);
+            }
+            Err(DropReason::NonMainAttentionGroup) => {
+                let tokenless = stored.token_ids.is_empty();
+                if !(tokenless && stored.block_size == 0 && stored.parent_block_hash.is_none()) {
+                    let copy = !tokenless && valid_store_blocks(&mut self.seen, &stored, false);
+                    self.record_unannounced_omitted(rank, &stored.tail, &stored.block_hashes, copy);
+                }
+                return Err(DropReason::NonMainAttentionGroup);
             }
             Err(reason) => return Err(reason),
         };
@@ -3249,19 +3311,22 @@ impl Normalizer {
 
         if track_copies {
             let tier_key = tier as i32;
-            if window_only {
-                let copies_map = &rank_state.tiers[&tier_key].copies;
-                if let Some(omitted) = rank_state.window_omitted.get_mut(&tier_key) {
-                    for hash in &stored.block_hashes {
-                        let new_copies = copies_map.get(&hash.0).copied().unwrap_or(0);
-                        omitted.clear_omitted(hash.0, COPIES_CAP_U8.saturating_sub(new_copies));
-                    }
-                    if omitted.is_empty() {
-                        rank_state.window_omitted.remove(&tier_key);
+            let copies_map = &rank_state.tiers[&tier_key].copies;
+            if let Some(omitted) = rank_state.window_omitted.get_mut(&tier_key) {
+                for hash in &stored.block_hashes {
+                    let new_copies = copies_map.get(&hash.0).copied().unwrap_or(0);
+                    let max_suppressed = COPIES_CAP_U8.saturating_sub(new_copies);
+                    if window_only {
+                        omitted.clear_omitted(hash.0, max_suppressed);
+                    } else {
+                        omitted.cap_suppressed(hash.0, max_suppressed);
                     }
                 }
-            } else if !rank_state.unknown_group_omitted.is_empty() {
-                let copies_map = &rank_state.tiers[&tier_key].copies;
+                if omitted.is_empty() {
+                    rank_state.window_omitted.remove(&tier_key);
+                }
+            }
+            if !window_only && !rank_state.unknown_group_omitted.is_empty() {
                 rank_state.unknown_group_omitted.retain(|&(g, t), omitted| {
                     if t == tier_key {
                         for hash in &stored.block_hashes {
