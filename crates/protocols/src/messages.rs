@@ -264,6 +264,30 @@ macro_rules! create_message_optional_fields {
             } = req;
         };
 
+        impl CreateMessageRequest {
+            #[inline(always)]
+            pub(crate) fn wire_default() -> Self {
+                Self { model: String::new(), messages: Vec::new(), max_tokens: 0, $( $field: None, )* other: Map::new() }
+            }
+
+            #[cfg(feature = "axum")]
+            #[inline(never)]
+            fn read_fast_optional<'de>(
+                &mut self,
+                field: CreateMessageField,
+                read: &mut fast_json::Cursor<'de>,
+            ) -> Option<()> {
+                if matches!(field, CreateMessageField::Stream) {
+                    return read.opt_bool().map(|v| self.stream = v);
+                }
+                match field {
+                    $( CreateMessageField::$variant => write_fresh_field(&mut self.$field, read.resume(fast_json::ROOT_VALUE_DEPTH, fast_json::stream_one)?), )*
+                    _ => return None,
+                }
+                Some(())
+            }
+        }
+
         /// Hand-written `Deserialize` for [`CreateMessageRequest`]: initializes
         /// a heap-free request in a local slot, fills fields in place via a
         /// `Visitor<Value = ()>` with a `u32` bitmask, and inserts unknown
@@ -337,13 +361,7 @@ macro_rules! create_message_optional_fields {
                     }
                 }
 
-                let mut req = CreateMessageRequest {
-                    model: String::new(),
-                    messages: Vec::new(),
-                    max_tokens: 0,
-                    $( $field: None, )*
-                    other: Map::new(),
-                };
+                let mut req = Self::wire_default();
                 let mut has_extra = false;
                 if let Err(err) =
                     deserializer.deserialize_map(CreateMessageRequestVisitor(&mut req, &mut has_extra))
@@ -380,6 +398,349 @@ create_message_optional_fields! {
     Rid => rid,
     OutputConfig => output_config,
     OutputFormat => output_format,
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::*;
+
+    // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
+    pub(super) const ROOT_VALUE_DEPTH: usize = 127;
+    const ARRAY_ELEM_DEPTH: usize = 126;
+    const MAX_RESUME_BYTES: usize = 2048;
+
+    #[inline(always)]
+    fn swar_zero(v: u64) -> u64 {
+        v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+    }
+
+    #[inline]
+    pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
+        Some((stream.next()?.ok()?, stream.byte_offset()))
+    }
+
+    #[inline(always)]
+    fn push_input_message(m: &mut Vec<InputMessage>, msg: InputMessage) {
+        if m.capacity() == 0 {
+            write_fresh_field(m, Vec::with_capacity(4));
+        }
+        m.push(msg);
+    }
+
+    pub(super) struct Cursor<'a>(&'a str, usize, bool);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.0 = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
+            }
+        }
+
+        #[inline(always)]
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
+                self.skip_ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+            for (i, &b) in rest.as_bytes().iter().take(16).enumerate() {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(i);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+            }
+            (rest.len() > 16).then(|| self.read_str_long(rest, 16))?
+        }
+
+        #[inline(never)]
+        fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
+            let bytes = rest.as_bytes();
+            #[cfg(target_endian = "little")]
+            for &c in bytes.get(off..)?.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let m = ctrl
+                    | swar_zero(w ^ 0x2222_2222_2222_2222)
+                    | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if m != 0 {
+                    off += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in bytes.get(off..)? {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(off);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+                off += 1;
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn read_u32(&mut self) -> Option<u32> {
+            let bytes = self.0.as_bytes();
+            let &first = bytes.first().filter(|b| b.is_ascii_digit())?;
+            let (mut val, mut i) = (u64::from(first - b'0'), 1usize);
+            while first != b'0' && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                val = val * 10 + u64::from(bytes[i] - b'0');
+                i += (val <= u64::from(u32::MAX)).then_some(1)?;
+            }
+            (!bytes
+                .get(i)
+                .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E')))
+            .then_some(())?;
+            self.0 = self.0.get(i..)?;
+            u32::try_from(val).ok()
+        }
+
+        #[inline(always)]
+        fn try_plain_input_message(&mut self, messages: &mut Vec<InputMessage>) -> Option<()> {
+            let after = self.0.strip_prefix(r#"{"role":""#)?;
+            let (role, rest) = match *after.as_bytes().first()? {
+                b'u' => (Role::User, after.strip_prefix("user")?),
+                b'a' => (Role::Assistant, after.strip_prefix("assistant")?),
+                b's' => (Role::System, after.strip_prefix("system")?),
+                _ => return None,
+            };
+            let quoted = rest.strip_prefix(r#"","content":"#)?;
+            let s = match self.read_str_body(quoted.strip_prefix('"')?) {
+                Some(s) => s.to_owned(),
+                None => {
+                    self.0 = quoted;
+                    self.resume(ROOT_VALUE_DEPTH, stream_one)?
+                }
+            };
+            self.skip_ws();
+            self.0 = self.0.strip_prefix('}')?;
+            let content = InputContent::String(s);
+            push_input_message(messages, InputMessage { role, content });
+            Some(())
+        }
+
+        #[inline(never)]
+        pub(super) fn resume<R>(
+            &mut self,
+            limit: usize,
+            read: impl FnOnce(&'a str) -> Option<(R, usize)>,
+        ) -> Option<R> {
+            let (start, bytes) = (self.0, self.0.as_bytes());
+            let big = bytes.len() > MAX_RESUME_BYTES;
+            if big && bytes.len() >= self.1 {
+                self.2 = true;
+                return None;
+            }
+            let obj = matches!(bytes.first(), Some(b'[' | b'{'));
+            (!(obj && big) || !exceeds_depth(bytes, limit)).then_some(())?;
+            let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let (val, offset) = read(start)?;
+            let slice = bytes.get(..offset)?;
+            (!(obj && !big && offset >= limit * 2) || !exceeds_depth(slice, limit)).then_some(())?;
+            self.0 = start.get(offset..)?;
+            Some(val)
+        }
+
+        pub(super) fn opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = self.0.get(n..)?;
+            Some(val)
+        }
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (chunks, rem) = slice.as_chunks::<224>();
+        if slice.len() <= MAX_RESUME_BYTES
+            && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
+        {
+            return false;
+        }
+        let (mut depth, mut i) = (0usize, 0usize);
+        while let Some(&b) = slice.get(i) {
+            i += 1;
+            match b {
+                b'"' => loop {
+                    #[cfg(target_endian = "little")]
+                    for &c in slice.get(i..).unwrap_or(&[]).as_chunks::<8>().0 {
+                        let w = u64::from_le_bytes(c);
+                        let m = swar_zero(w ^ 0x2222_2222_2222_2222)
+                            | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                        if m != 0 {
+                            i += (m.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        i += 8;
+                    }
+                    let Some(&c) = slice.get(i) else {
+                        return false;
+                    };
+                    i += 1 + usize::from(c == b'\\');
+                    if c == b'"' {
+                        break;
+                    }
+                },
+                b'{' | b'[' if depth + 1 >= limit => return true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' if depth <= 1 => return false,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize(text: &str, req: &mut CreateMessageRequest) -> Option<bool> {
+        use std::borrow::Cow;
+        const REQUIRED: u32 = CreateMessageField::Model.bit()
+            | CreateMessageField::Messages.bit()
+            | CreateMessageField::MaxTokens.bit();
+
+        let (mut cur, mut seen, mut model_slice) =
+            (Cursor(text, text.len() / 2, false), 0u32, None);
+        let mark = |seen: &mut u32, f: CreateMessageField| {
+            (*seen & f.bit() == 0).then(|| *seen |= f.bit())
+        };
+        let parsed = (|| -> Option<()> {
+            cur.sep(b'{')?;
+            loop {
+                let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("model")
+                } else if let Some(a) = cur.0.strip_prefix(r#""max_tokens":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("max_tokens")
+                } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("messages")
+                } else {
+                    let ks = cur.0;
+                    let k = match cur.read_str_body(ks.strip_prefix('"')?) {
+                        Some(s) => Cow::Borrowed(s),
+                        None => Cow::Owned(cur.resume(ROOT_VALUE_DEPTH, stream_one)?),
+                    };
+                    cur.sep(b':')?;
+                    k
+                };
+                cur.skip_ws();
+                match key.as_ref() {
+                    "model" => {
+                        mark(&mut seen, CreateMessageField::Model)?;
+                        if let Some(s) = cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b))
+                        {
+                            model_slice = Some(s);
+                        } else {
+                            let m = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            write_fresh_field(&mut req.model, m);
+                        }
+                    }
+                    "max_tokens" => {
+                        mark(&mut seen, CreateMessageField::MaxTokens)?;
+                        req.max_tokens = cur.read_u32()?;
+                    }
+                    "messages" => {
+                        mark(&mut seen, CreateMessageField::Messages)?;
+                        let list_start = cur.0;
+                        cur.sep(b'[')?;
+                        if let Some(rest) = cur.0.strip_prefix(']') {
+                            cur.0 = rest;
+                        } else {
+                            loop {
+                                let elem = cur.0;
+                                if cur.try_plain_input_message(&mut req.messages).is_none() {
+                                    if req.messages.is_empty() {
+                                        cur.0 = list_start;
+                                        let msgs = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                                        write_fresh_field(&mut req.messages, msgs);
+                                        break;
+                                    }
+                                    cur.0 = elem;
+                                    let msg = cur.resume(ARRAY_ELEM_DEPTH, stream_one)?;
+                                    push_input_message(&mut req.messages, msg);
+                                }
+                                if !cur.next_or_end(b']')? {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(f) = CreateMessageField::from_str_optional(other) {
+                            mark(&mut seen, f)?;
+                            req.read_fast_optional(f, &mut cur)?;
+                        } else {
+                            let v = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            req.other.insert(key.into_owned(), v);
+                        }
+                    }
+                }
+                if !cur.next_or_end(b'}')? {
+                    break;
+                }
+            }
+            cur.skip_ws();
+            (cur.0.is_empty() && (seen & REQUIRED) == REQUIRED).then_some(())?;
+            if let Some(m) = model_slice {
+                write_fresh_field(&mut req.model, m.to_owned());
+            }
+            Some(())
+        })();
+        parsed.map(|()| true).or_else(|| cur.2.then_some(false))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cursor_resume_rejects_oversized_over_depth_before_calling_reader() {
+            let tail = format!(
+                "{}\"{}\"{}}}",
+                "[".repeat(ROOT_VALUE_DEPTH),
+                "x".repeat(MAX_RESUME_BYTES + 256),
+                "]".repeat(ROOT_VALUE_DEPTH),
+            );
+            assert!(tail.len() > MAX_RESUME_BYTES);
+            let mut cur = Cursor(&tail, tail.len() + 1, false);
+            let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
+                panic!("reader must not run when oversized container exceeds depth");
+            });
+            assert!(res.is_none());
+            assert!(!cur.2);
+        }
+    }
 }
 
 struct InlineU32Seed<const SLOT: u8>;

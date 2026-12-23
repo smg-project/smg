@@ -781,7 +781,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Release background work owned by this worker instance.
     fn abort_background_tasks(&self) {}
 
-    /// Flush the KV cache on this worker's backend.
+    /// Flush the KV cache on this worker's backend. `WorkerManager` admin fan-out dispatches
+    /// directly per engine group and does not invoke this trait method.
     async fn flush_cache(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -808,7 +809,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// Start a profiling run on this worker's backend.
+    /// Start a profiling run on this worker's backend. `WorkerManager` admin fan-out dispatches
+    /// directly per engine group and does not invoke this trait method.
     async fn start_profile(&self, options: &ProfileOptions) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -843,6 +845,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 
     /// Stop the in-flight profiling run on this worker's backend and export traces.
+    /// `WorkerManager` admin fan-out dispatches directly per engine group and does not invoke
+    /// this trait method.
     async fn stop_profile(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
@@ -907,8 +911,11 @@ impl EngineDial {
             }
             let dial = Self::for_key(worker.api_key().map(String::as_str))
                 .with_policy_guard(tls_policy_guard(worker));
-            dial.check_grpc(worker.url())?;
-            dial.check_grpc(worker.base_url())?;
+            let supports_tls = *worker.connection_mode() == ConnectionMode::Grpc
+                && worker
+                    .engine_connector()
+                    .is_some_and(|connector| connector.supports_tls());
+            dial.check_grpc_pair_with_tls(worker.url(), worker.base_url(), supports_tls)?;
             Ok(dial)
         };
         match basic {
