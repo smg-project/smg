@@ -5909,6 +5909,31 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
         assert_eq!(evict_tree.prefix_match_tenant("bravo", "w1"), "");
     }
 
+    let fresh_tree = Tree::new();
+    fresh_tree.insert_text("alpha", "w1");
+    let fresh_one_leaf = fresh_tree.total_char_size();
+    fresh_tree.insert_text("bravo", "w1");
+    let fresh_alpha = path_nodes(&fresh_tree, "alpha").pop().expect("alpha");
+    let fresh_bravo = path_nodes(&fresh_tree, "bravo").pop().expect("bravo");
+    let fresh_bravo_ts = *fresh_bravo.tenant_last_access_time.get(&w1).expect("w1");
+    thread::scope(|scope| {
+        for _ in 0..32 {
+            scope.spawn(|| {
+                assert_eq!(
+                    fresh_tree.match_prefix_with_counts("alpha").tenant.as_ref(),
+                    "w1"
+                );
+            });
+        }
+    });
+    assert!(
+        *fresh_alpha.tenant_last_access_time.get(&w1).expect("w1") > fresh_bravo_ts,
+        "one match on each of 32 fresh threads must promote older leaf past newer sibling"
+    );
+    fresh_tree.evict_tenant_by_size(fresh_one_leaf);
+    assert_eq!(fresh_tree.prefix_match_tenant("alpha", "w1"), "alpha");
+    assert_eq!(fresh_tree.prefix_match_tenant("bravo", "w1"), "");
+
     other_tree.evict_tenant_by_size(0);
     assert!(bravo.tenant_last_access_time.is_empty());
     for _ in 0..256 {
@@ -5945,9 +5970,56 @@ fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf(
     let expected = "hello".len() + NODE_WEIGHT;
     assert_eq!(tree.tenant_char_size(&w2), expected);
 
+    let future = u64::MAX;
+    let entered = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let count_guard = tree.tenant_char_count.get_mut(&w2).expect("w2 count");
+        scope.spawn(|| {
+            entered.store(true, Ordering::Release);
+            assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, true));
+            let ts_rechecked = *leaf.tenant_last_access_time.get(&w2).expect("w2");
+            assert!(ts_rechecked > ts_attached);
+
+            assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, false));
+            assert_eq!(
+                *leaf.tenant_last_access_time.get(&w2).expect("w2"),
+                ts_rechecked
+            );
+
+            *leaf.tenant_last_access_time.get_mut(&w2).expect("w2") = future;
+            assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, true));
+            assert!(
+                *leaf.tenant_last_access_time.get(&w2).expect("w2") < future,
+                "attach_under_edge must overwrite foreign epoch without charging tenant again"
+            );
+            done.store(true, Ordering::Release);
+        });
+        while !entered.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        for _ in 0..100_000 {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            thread::yield_now();
+        }
+        let completed_while_locked = done.load(Ordering::Acquire);
+        drop(count_guard);
+        assert!(
+            completed_while_locked,
+            "attach_under_edge must not touch tenant_char_count when tenant is already attached"
+        );
+    });
+    assert_eq!(tree.tenant_char_size(&w2), expected);
+    tree.evict_by_tenant(&w2, expected);
+    assert_eq!(tree.tenant_char_size(&w2), expected);
+    assert_eq!(tree.prefix_match_tenant("hello", "w2"), "hello");
+
+    let ts_before_at = *leaf.tenant_last_access_time.get(&w2).expect("w2");
     tree.attach_counted_at(&leaf, &w2, expected, true);
     let ts_advanced = *leaf.tenant_last_access_time.get(&w2).expect("w2");
-    assert!(ts_advanced > ts_attached);
+    assert!(ts_advanced > ts_before_at);
     assert_eq!(tree.tenant_char_size(&w2), expected);
 
     tree.attach_counted_at(&leaf, &w2, expected, false);
@@ -5957,7 +6029,6 @@ fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf(
     );
     assert_eq!(tree.tenant_char_size(&w2), expected);
 
-    let future = get_epoch() + 1_000_000;
     *leaf.tenant_last_access_time.get_mut(&w2).expect("w2") = future;
     tree.attach_counted_at(&leaf, &w2, expected, true);
     assert!(
@@ -5979,7 +6050,7 @@ fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf(
 
 #[test]
 fn restored_leaves_above_local_clock_refresh_into_local_lru_order() {
-    let future = get_epoch() + 1_000_000;
+    let future = u64::MAX - 1;
     let snap = TreeSnapshot {
         nodes: vec![
             SnapshotNode {
@@ -6034,9 +6105,14 @@ fn restored_leaves_above_local_clock_refresh_into_local_lru_order() {
     assert_eq!(exact.prefix_match_tenant("alpha", "w1"), "alpha");
     assert_eq!(exact.prefix_match_tenant("bravo", "w1"), "");
 
-    exact.match_and_insert("", "w1");
+    let empty_hit = Tree::from_snapshot(&snap);
+    assert_eq!(
+        *empty_hit.root.tenant_last_access_time.get(&w1).expect("w1"),
+        future
+    );
+    empty_hit.match_and_insert("", "w1");
     assert!(
-        *exact.root.tenant_last_access_time.get(&w1).expect("w1") < future,
+        *empty_hit.root.tenant_last_access_time.get(&w1).expect("w1") < future,
         "empty-text hit must overwrite foreign root epoch with local epoch"
     );
 }

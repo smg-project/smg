@@ -3,7 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -242,8 +242,12 @@ impl Clone for NodeText {
 /// For LRU eviction, relative ordering is all that matters.
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+static MATCH_SAMPLE_SEED: AtomicU32 = AtomicU32::new(0);
+
 thread_local! {
-    static MATCH_SAMPLE_STATE: std::cell::Cell<u32> = const { std::cell::Cell::new(0x9E37_79B9) };
+    static MATCH_SAMPLE_STATE: std::cell::Cell<u32> = std::cell::Cell::new(
+        MATCH_SAMPLE_SEED.fetch_add(0x9E37_79B9, Ordering::Relaxed),
+    );
 }
 
 /// Get the next epoch value for LRU timestamp ordering.
@@ -1637,6 +1641,14 @@ impl Tree {
         let text_guard = node.text.read();
         if !node_parent_is(node, parent) {
             return false;
+        }
+        if stamp_leaf {
+            if let Some(mut ts) = node.tenant_last_access_time.get_mut(tenant_id) {
+                *ts = get_epoch();
+                return true;
+            }
+        } else if node.tenant_last_access_time.contains_key(tenant_id) {
+            return true;
         }
         self.attach_counted_at(
             node,
