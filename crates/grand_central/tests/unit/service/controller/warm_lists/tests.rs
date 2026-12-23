@@ -238,7 +238,7 @@ fn decide_epd(
             .0
     };
     let (id, placed) = buffers.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed, None);
+    let answer = wire::decided(id, 1, &decision, None, placed, None, None);
     (decision, answer.encode)
 }
 

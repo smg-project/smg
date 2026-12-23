@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod debts;
+mod deltas;
 mod other_documents;
 mod sync_with_copies;
 

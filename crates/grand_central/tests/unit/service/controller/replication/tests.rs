@@ -485,6 +485,7 @@ impl Leader {
             room: None,
             entries: Vec::new(),
             rate_limit_copies: false,
+            deltas: None,
             rate_limit_fallbacks: false,
             snapshot_generation: false,
             copying: None,

@@ -1014,3 +1014,38 @@ fn a_concurrent_direct_store_apply_rejects_a_validated_generation_zero_snapshot(
 fn a_concurrent_direct_store_apply_rejects_a_pending_snapshot_document_before_journal_restart() {
     direct_apply_beats_restore(true);
 }
+
+#[test]
+fn delta_base_mismatch_logs_installed_and_claimed_seqs_without_version_skew_message() {
+    let ended = Ended::delta_base(12, 9, true);
+    assert_eq!(ended.next, Next::Wait);
+    assert!(ended.applied);
+    let why = ended.why.expect("reason for delta base mismatch");
+    assert!(why.contains("base_seq 9"), "missing claimed seq: {why}");
+    assert!(why.contains("seq 12"), "missing installed seq: {why}");
+    assert!(
+        !why.contains("this build does not follow that leader"),
+        "base_seq drift must not log version-skew wording: {why}"
+    );
+
+    let no_base = Ended::delta_base(0, 9, false);
+    assert_eq!(no_base.next, Next::Wait);
+    assert!(!no_base.applied);
+    let no_base_why = no_base.why.expect("reason when no live base is installed");
+    assert!(
+        no_base_why.contains("base_seq 9"),
+        "missing claimed seq: {no_base_why}"
+    );
+    assert!(
+        no_base_why.contains("no usable live delta base"),
+        "installed == 0 must render missing live delta base: {no_base_why}"
+    );
+    assert!(
+        !no_base_why.contains("seq 0"),
+        "installed == 0 must not print sentinel seq 0: {no_base_why}"
+    );
+    assert!(
+        !no_base_why.contains("this build does not follow that leader"),
+        "base_seq drift must not log version-skew wording: {no_base_why}"
+    );
+}
