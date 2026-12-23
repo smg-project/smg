@@ -646,10 +646,13 @@ impl ChainIndex {
     }
 
     fn forwards_to(&self, from: BlockRef, to: BlockRef) -> bool {
-        let mut at = from;
+        self.forwards_until(from, |at| at == to)
+    }
+
+    fn forwards_until(&self, mut at: BlockRef, hit: impl Fn(BlockRef) -> bool) -> bool {
         let mut expected: Option<u32> = None;
         loop {
-            if at == to {
+            if hit(at) {
                 return true;
             }
             match self.hop(at, expected) {
@@ -1302,7 +1305,7 @@ impl ChainIndex {
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
-            self.drop_batch_placements(&mut moved, blocks, pending, map);
+            self.skip_moves_into_batch(&mut moved, blocks, pending, map);
             if self.apply_removals(worker, moved) {
                 self.apply_cleared(worker, map);
                 return true;
@@ -1311,9 +1314,10 @@ impl ChainIndex {
         false
     }
 
+    /// Skip old places that are or forward into a slot kept by this batch so they are not evicted.
     #[cold]
     #[inline(never)]
-    fn drop_batch_placements(
+    fn skip_moves_into_batch(
         &self,
         moved: &mut Vec<BlockRef>,
         blocks: &[StoredBlock],
@@ -1335,23 +1339,7 @@ impl ChainIndex {
                 }
             }
         }
-        moved.retain(|&old| !self.forwards_into(old, &kept));
-    }
-
-    fn forwards_into(&self, mut at: BlockRef, targets: &FxHashSet<BlockRef>) -> bool {
-        let mut expected: Option<u32> = None;
-        loop {
-            if targets.contains(&at) {
-                return true;
-            }
-            match self.hop(at, expected) {
-                Hop::Next(next, generation) => {
-                    at = next;
-                    expected = Some(generation);
-                }
-                Hop::Here(_) | Hop::Gone => return false,
-            }
-        }
+        moved.retain(|&old| !self.forwards_until(old, |at| kept.contains(&at)));
     }
 
     fn store_walk_locked(

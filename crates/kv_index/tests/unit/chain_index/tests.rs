@@ -4200,24 +4200,59 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
 
-#[test]
-fn clearing_deeply_fragmented_chain_runs_on_small_stack() {
+// Uncover every ancestor so dropping the leaf forces a 6,001-level unlink regardless of order.
+fn build_deep_uncovered_chain(
+    stream: u64,
+) -> (ChainIndex, u32, ChainBlockMap, SequenceHash, usize, usize) {
     const LEN: usize = 12_000;
     const SUFFIXES: usize = LEN / 2;
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("w");
     let words_before = words_in_use(&index);
     let mut map = ChainBlockMap::default();
-    let chain: Vec<ContentHash> = (0..LEN).map(|p| content(73, p)).collect();
+    let chain: Vec<ContentHash> = (0..LEN).map(|p| content(stream, p)).collect();
     let blocks = blocks_of(&chain);
     index
         .apply_stored(w, &blocks, None, &mut map)
         .expect("store");
     let even: Vec<SequenceHash> = blocks.iter().step_by(2).map(|b| b.seq_hash).collect();
     index.apply_removed(w, &even, &mut map);
+    let odd: Vec<SequenceHash> = blocks
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|b| b.seq_hash)
+        .collect();
+    let (&last, rest) = odd.split_last().expect("odd");
+    index.apply_removed(w, rest, &mut map);
+    assert_eq!(index.stats().runs_live, SUFFIXES + 1);
+    assert_eq!(index.worker_block_count(w), 1);
+    (index, w, map, last, SUFFIXES + 1, words_before)
+}
+
+fn assert_deep_chain_freed(
+    index: &ChainIndex,
+    w: u32,
+    map: &ChainBlockMap,
+    runs: usize,
+    stats_before: &ChainIndexStats,
+    words_before: usize,
+) {
+    assert!(map.is_empty());
+    assert!(index.is_empty());
+    assert_eq!(index.worker_block_count(w), 0);
+    let stats_after = index.stats();
+    assert_eq!(stats_after.runs_live, 0);
+    assert_eq!(stats_after.runs_died, stats_before.runs_died + runs);
+    assert_eq!(stats_after.runs_free, stats_before.runs_free + runs);
+    assert_eq!(words_in_use(index), words_before);
+    assert!(index.debug_blocks().is_empty());
+}
+
+#[test]
+fn clearing_deeply_fragmented_chain_runs_on_small_stack() {
+    let (index, w, mut map, _, runs, words_before) = build_deep_uncovered_chain(73);
     let stats_before = index.stats();
-    assert_eq!(stats_before.runs_live, SUFFIXES + 1);
-    assert_eq!(index.worker_block_count(w), SUFFIXES);
 
     let (index, map) = std::thread::Builder::new()
         .stack_size(256 * 1024)
@@ -4229,15 +4264,25 @@ fn clearing_deeply_fragmented_chain_runs_on_small_stack() {
         .join()
         .expect("join");
 
-    assert!(map.is_empty());
-    assert!(index.is_empty());
-    assert_eq!(index.worker_block_count(w), 0);
-    let stats_after = index.stats();
-    assert_eq!(stats_after.runs_live, 0);
-    assert_eq!(stats_after.runs_died, stats_before.runs_died + SUFFIXES + 1);
-    assert_eq!(stats_after.runs_free, stats_before.runs_free + SUFFIXES + 1);
-    assert_eq!(words_in_use(&index), words_before);
-    assert!(index.debug_blocks().is_empty());
+    assert_deep_chain_freed(&index, w, &map, runs, &stats_before, words_before);
+}
+
+#[test]
+fn removing_leaf_of_deep_uncovered_chain_runs_on_small_stack() {
+    let (index, w, mut map, last, runs, words_before) = build_deep_uncovered_chain(77);
+    let stats_before = index.stats();
+
+    let (index, map) = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            index.apply_removed(w, &[last], &mut map);
+            (index, map)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert_deep_chain_freed(&index, w, &map, runs, &stats_before, words_before);
 }
 
 #[test]
@@ -4393,9 +4438,9 @@ fn batch_move_filter_handles_offsets_multi_hop_and_duplicate_seq_hash() {
 
 #[test]
 fn concurrent_lookup_sees_worker_promoted_from_partial_to_full() {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Barrier};
 
-    let index = Arc::new(ChainIndex::with_max_workers(8));
+    let index = ChainIndex::with_max_workers(8);
     let full = index.intern_worker("full").expect("full");
     let anchor = index.intern_worker("anchor").expect("anchor");
     let mover = index.intern_worker("mover").expect("mover");
@@ -4416,40 +4461,69 @@ fn concurrent_lookup_sees_worker_promoted_from_partial_to_full() {
         .expect("mover prefix");
 
     let run_id = full_map.get(blocks[0].seq_hash).expect("mapped").run;
-    let done = Arc::new(AtomicBool::new(false));
-    let reader_index = Arc::clone(&index);
-    let reader_done = Arc::clone(&done);
-    let query = chain.clone();
-    let reader = std::thread::spawn(move || {
-        let mut checks = 0usize;
-        while !reader_done.load(Ordering::Relaxed) || checks < 200 {
-            let found = reader_index.find_matches(&query, false);
-            let score = found.scores.get(&mover).copied().unwrap_or(0);
-            assert!(score >= 2, "mover dropped below held prefix: {score}");
-            assert_eq!(found.scores.get(&anchor).copied(), Some(1));
-            checks += 1;
-        }
-    });
+    let start = Barrier::new(2);
+    let (saw_promoted, no_version_bumps) = std::thread::scope(|scope| {
+        let (promoted_tx, promoted_rx) = mpsc::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let (index, chain, start) = (&index, &chain, &start);
+        let reader = scope.spawn(move || {
+            start.wait();
+            let mut saw_promoted = false;
+            if promoted_rx.recv().is_ok() {
+                let found = index.find_matches(chain, false);
+                let score = found.scores.get(&mover).copied().unwrap_or(0);
+                assert_eq!(score, 4, "mover not visible at full score during promotion");
+                assert_eq!(found.scores.get(&anchor).copied(), Some(1));
+                saw_promoted = true;
+                let _ = observed_tx.send(());
+            }
+            let mut checks = 0usize;
+            while !matches!(
+                promoted_rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ) || checks < 200
+            {
+                let found = index.find_matches(chain, false);
+                let score = found.scores.get(&mover).copied().unwrap_or(0);
+                assert!(score == 2 || score == 4, "unexpected mover score: {score}");
+                assert_eq!(found.scores.get(&anchor).copied(), Some(1));
+                if score == 4 {
+                    saw_promoted = true;
+                }
+                checks += 1;
+            }
+            saw_promoted
+        });
 
-    let mut no_version_bumps = 0usize;
-    let tail_hashes = [blocks[2].seq_hash, blocks[3].seq_hash];
-    for _ in 0..400 {
-        let before = index.slab.run(run_id).version.load(Ordering::Relaxed);
-        index
-            .apply_stored(
-                mover,
-                &blocks[2..],
-                Some(blocks[1].seq_hash),
-                &mut mover_map,
-            )
-            .expect("promote");
-        let after = index.slab.run(run_id).version.load(Ordering::Relaxed);
-        if before == after {
-            no_version_bumps += 1;
+        start.wait();
+        let mut no_version_bumps = 0usize;
+        let tail_hashes = [blocks[2].seq_hash, blocks[3].seq_hash];
+        for round in 0..=400 {
+            let before = index.slab.run(run_id).version.load(Ordering::Relaxed);
+            index
+                .apply_stored(
+                    mover,
+                    &blocks[2..],
+                    Some(blocks[1].seq_hash),
+                    &mut mover_map,
+                )
+                .expect("promote");
+            let after = index.slab.run(run_id).version.load(Ordering::Relaxed);
+            if before == after {
+                no_version_bumps += 1;
+            }
+            if round == 0 {
+                assert_eq!(before, after, "handshake promotion bumped run version");
+                let _ = promoted_tx.send(());
+                if observed_rx.recv().is_err() {
+                    break;
+                }
+            }
+            index.apply_removed(mover, &tail_hashes, &mut mover_map);
         }
-        index.apply_removed(mover, &tail_hashes, &mut mover_map);
-    }
-    done.store(true, Ordering::Relaxed);
-    reader.join().expect("reader");
+        drop(promoted_tx);
+        (reader.join().expect("reader"), no_version_bumps)
+    });
+    assert!(saw_promoted);
     assert!(no_version_bumps > 0);
 }
