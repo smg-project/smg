@@ -1984,11 +1984,20 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 #[cfg(any(test, feature = "test-util"))]
                 self.pause_upsert();
-                let another_url_stands = self
-                    .workers
-                    .get(&existing_id)
-                    .is_some_and(|standing| standing.url() != worker.url());
-                if !another_url_stands {
+                let clears_drain = matches!(
+                    status_policy,
+                    ReplacementStatus::StartAnew { clear_drain: true }
+                        | ReplacementStatus::AdmitRegistration { clear_drain: true }
+                );
+                let refused_standing = self.workers.get(&existing_id).is_some_and(|standing| {
+                    standing.url() != worker.url()
+                        || (standing.status() == WorkerStatus::Draining
+                            && !clears_drain
+                            && basic_worker(&*worker)
+                                .zip(basic_worker(&**standing))
+                                .is_none())
+                });
+                if !refused_standing {
                     return self.upsert(worker, status_policy);
                 }
             }
@@ -2181,6 +2190,29 @@ impl<G: Generation> WorkerRegistry<G> {
         // or a flag carried onto a different model set leaks its counter.
         let entering = Some(Arc::clone(&new_worker));
         let old_status = old_worker.status();
+        let clears_drain = matches!(
+            status_policy,
+            ReplacementStatus::StartAnew { clear_drain: true }
+                | ReplacementStatus::AdmitRegistration { clear_drain: true }
+        );
+        let pre_inherited = if old_status == WorkerStatus::Draining
+            && !clears_drain
+            && basic_worker(&*new_worker)
+                .zip(basic_worker(&*old_worker))
+                .is_none()
+        {
+            if !new_worker.inherit_shared_state_from(&*old_worker) {
+                tracing::warn!(
+                    worker_id = %worker_id.as_str(),
+                    worker_url = old_worker.redacted_url(),
+                    "Aborting replacement: replacement cannot inherit draining state"
+                );
+                return false;
+            }
+            true
+        } else {
+            false
+        };
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
@@ -2192,12 +2224,16 @@ impl<G: Generation> WorkerRegistry<G> {
             || new_worker.metadata().base_url() != old_worker.metadata().base_url();
         let next_revision = current_revision.saturating_add(1);
         let prepare = || {
-            let inherited = match (basic_worker(&*new_worker), basic_worker(&*old_worker)) {
-                (Some(next), Some(old)) => {
-                    next.inherit_shared_state_for_registry_swap(old);
-                    true
+            let inherited = if pre_inherited {
+                true
+            } else {
+                match (basic_worker(&*new_worker), basic_worker(&*old_worker)) {
+                    (Some(next), Some(old)) => {
+                        next.inherit_shared_state_for_registry_swap(old);
+                        true
+                    }
+                    _ => new_worker.inherit_shared_state_from(&*old_worker),
                 }
-                _ => new_worker.inherit_shared_state_from(&*old_worker),
             };
             new_worker.raise_revision_to(next_revision);
             if !inherited {
@@ -2219,16 +2255,6 @@ impl<G: Generation> WorkerRegistry<G> {
             let set_status = |status| {
                 self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
             };
-            if !inherited && old_status == WorkerStatus::Draining {
-                set_status(WorkerStatus::Draining);
-                #[cfg(feature = "workflow")]
-                if let Some(state) = new_worker.runtime_state() {
-                    let drained_at = old_worker
-                        .runtime_state()
-                        .map_or(current_revision, |old_rt| old_rt.drained_at());
-                    state.set_drained_at(drained_at);
-                }
-            }
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
@@ -2390,7 +2416,8 @@ impl<G: Generation> WorkerRegistry<G> {
             if let Some((_, record)) = self.import_records.remove(worker_id) {
                 let floor = record.version.saturating_add(1);
                 new_worker.raise_revision_to(floor);
-                revision_floor.set_floor(revision_floor.floor().max(floor).max(new_worker.revision()));
+                revision_floor
+                    .set_floor(revision_floor.floor().max(floor).max(new_worker.revision()));
             }
         }
         if let Some(record) = import {

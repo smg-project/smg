@@ -4100,3 +4100,81 @@ fn handoff_retries_when_source_switches_runtime_before_publish_lock() {
         "R must observe its shared breaker as open after D trips it"
     );
 }
+
+#[test]
+fn retried_direct_handoff_from_superseded_source_does_not_overwrite_live_successor_liveness_guard()
+{
+    use std::sync::mpsc;
+
+    use crate::{
+        connection::engine::HealthAnswer,
+        health::liveness,
+        test_support::{ScriptedAnswers, WorkerRegistry},
+    };
+
+    let url = "grpc://handoff-liveness-guard:50051";
+    let build = |key: &str| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .api_key(key)
+                .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                    healthy: true,
+                    message: String::new(),
+                })))
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = WorkerRegistry::new();
+    let a = build("k1");
+    let id = registry
+        .register(Arc::clone(&a) as Arc<dyn Worker>)
+        .expect("register A");
+    let r = build("k1");
+    let d = build("k1");
+    let b = build("k2");
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let d_ref = Arc::clone(&d);
+        let r_ref = Arc::clone(&r);
+        let handoff = scope.spawn(move || {
+            HANDOFF_BEFORE_PUBLISH_LOCK_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    reached_tx.send(()).expect("notify reached");
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume handoff");
+                }));
+            });
+            assert!(d_ref.inherit_shared_state_from(r_ref.as_ref()));
+        });
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("D pauses on R's old runtime");
+
+        assert!(registry.replace(&id, Arc::clone(&r) as Arc<dyn Worker>));
+        assert!(registry.replace(&id, Arc::clone(&b) as Arc<dyn Worker>));
+
+        resume_tx.send(()).expect("release D");
+        handoff.join().expect("D handoff finished");
+    });
+
+    let b_dyn: Arc<dyn Worker> = Arc::clone(&b) as Arc<dyn Worker>;
+    liveness::on_transport_failure(&b_dyn, "test");
+    assert_eq!(b.stall_reason(), Some(StallReason::Unreachable));
+
+    liveness::on_contact(&b_dyn);
+    assert_eq!(
+        b.stall_reason(),
+        None,
+        "retried direct handoff from superseded R must not overwrite live successor B's liveness guard"
+    );
+}

@@ -363,9 +363,9 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
     leave(&registry, "grpc://d:1", Stands::Doubted);
     let first = kept.prefill.iter().find(|w| w.url() == replaced);
     let first = first.expect("the index keeps the prefill");
-    assert!(first.is_available() && !first.circuit_breaker_can_execute());
+    assert!(!first.is_available() && !first.circuit_breaker_can_execute());
 
-    let decodes = (WorkerRole::Decode, "unavailable");
+    let prefills_shed = (WorkerRole::Prefill, "all overloaded");
     let inputs = PlacementInputs::default();
     let stated = Stated::nothing;
     let placed = select_pair(
@@ -374,7 +374,7 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
     let own = placed
         .err()
         .map(|failure| (failure.role, kind(&failure.verdict)));
-    assert_eq!(own, Some(decodes));
+    assert_eq!(own, Some(prefills_shed));
     for side in NAMED {
         let refusal = Unplaced::Shed {
             reason: ShedReason::NoEndpoints,
@@ -386,7 +386,7 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
             &registry, &policies, MODEL, &kept, None, &inputs, &refusal, None, None, None,
         );
         let read = (failure.role, kind(&failure.verdict));
-        assert_eq!(read, decodes, "{side:?}");
+        assert_eq!(read, prefills_shed, "{side:?}");
     }
 }
 

@@ -2138,3 +2138,67 @@ async fn reregistering_runtimeless_zmq_wrapper_propagates_floor_to_connect_drive
         assert!(registry.remove(&rank_id).is_some());
     }
 }
+
+#[cfg(feature = "workflow")]
+#[test]
+fn opaque_replacement_of_draining_worker_is_rejected_and_preserves_drain_mark() {
+    use crate::{identity::basic::BasicWorker, test_support::without_runtime_state};
+
+    let registry = WorkerRegistry::new();
+    let url = "http://127.0.0.1:9789";
+    let w0 = ready_worker(url, "m");
+    let id = registry.register(Arc::clone(&w0)).expect("register w0");
+    assert_eq!(w0.revision(), 0);
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::Draining),
+        Some((WorkerStatus::Ready, WorkerStatus::Draining))
+    );
+
+    let w1 = without_runtime_state(ready_worker(url, "m"));
+    assert!(
+        !registry.replace(&id, Arc::clone(&w1)),
+        "opaque replacement that cannot inherit draining state must be rejected"
+    );
+    let standing = registry.get(&id).expect("w0 still standing");
+    assert!(Arc::ptr_eq(&standing, &w0));
+    assert_eq!(standing.status(), WorkerStatus::Draining);
+
+    // `register_or_replace` with a non-inheriting replacement must not loop when rejected.
+    assert_eq!(registry.register_or_replace(Arc::clone(&w1)), id);
+    assert!(Arc::ptr_eq(&registry.get(&id).expect("still w0"), &w0));
+
+    // A BasicWorker PATCH preserves both Draining and the original drained_at == 0 mark.
+    let w2 = ready_worker(url, "m");
+    assert!(registry.replace_claiming_local(&id, Arc::clone(&w2), 0));
+    assert_eq!(w2.status(), WorkerStatus::Draining);
+    let w2_basic = w2.as_any().downcast_ref::<BasicWorker>().expect("basic");
+    assert_eq!(
+        w2_basic.drained_at(),
+        0,
+        "draining worker must keep its original revision-0 drain mark"
+    );
+    let removed = registry.remove_if_with_revision(&id, |worker, revision| {
+        revision == 0
+            || (worker.status() == WorkerStatus::Draining
+                && worker
+                    .as_any()
+                    .downcast_ref::<BasicWorker>()
+                    .is_none_or(|basic| basic.drained_at() == 0))
+    });
+    assert!(removed.is_some());
+    assert!(registry.get(&id).is_none());
+
+    // Explicit `clear_drain: true` upsert still admits a runtime-less replacement.
+    let w3 = ready_worker(url, "m");
+    let id3 = registry.register(Arc::clone(&w3)).expect("register w3");
+    assert_eq!(
+        registry.transition_status(&id3, WorkerStatus::Draining),
+        Some((WorkerStatus::Ready, WorkerStatus::Draining))
+    );
+    let w4 = without_runtime_state(ready_worker(url, "m"));
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(Arc::clone(&w4)),
+        id3
+    );
+    assert!(Arc::ptr_eq(&registry.get(&id3).expect("w4 installed"), &w4));
+}

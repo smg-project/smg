@@ -341,19 +341,19 @@ async fn metadata_patch_preserves_drain_on_runtimeless_worker_with_health_check_
         .execute(&mut ctx)
         .await
         .expect("find step");
-    UpdateWorkerPropertiesStep
-        .execute(&mut ctx)
-        .await
-        .expect("update step");
-
-    let updated = registry.get(&id).expect("updated worker");
-    assert_eq!(updated.priority(), 7);
-    assert_eq!(
-        updated.status(),
-        WorkerStatus::Draining,
-        "metadata PATCH with health checks disabled must not put a draining runtime-less worker back into service"
+    assert!(
+        UpdateWorkerPropertiesStep.execute(&mut ctx).await.is_err(),
+        "metadata PATCH that cannot inherit draining state from a runtime-less worker must be rejected"
     );
-    assert!(!updated.is_healthy());
+
+    let standing = registry.get(&id).expect("draining worker still standing");
+    assert!(Arc::ptr_eq(&standing, &runtimeless));
+    assert_eq!(
+        standing.status(),
+        WorkerStatus::Draining,
+        "rejected metadata PATCH must leave the draining runtime-less worker out of service"
+    );
+    assert!(!standing.is_healthy());
 
     let mut rm_data = create_worker_removal_workflow_data(
         url.to_owned(),

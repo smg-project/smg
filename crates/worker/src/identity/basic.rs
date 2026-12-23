@@ -501,15 +501,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Set or clear the liveness veto, returning `true` when it changed (routed via `liveness`,
     /// which informs [`HealthSink::liveness_moved`](crate::health::port::HealthSink::liveness_moved)).
-    /// Runtime-less impls storing a veto should override [`Self::transport_failure_generation`] and
-    /// [`Self::clear_unreachable_if_generation`]; defaults clear [`StallReason::Unreachable`] on probe.
+    /// Runtime-less impls storing a veto must override [`Self::transport_failure_generation`] and
+    /// [`Self::clear_unreachable_if_generation`] for passing probes to clear [`StallReason::Unreachable`].
     fn set_stall(&self, _reason: Option<StallReason>) -> bool {
         false
     }
 
     /// Monotonic failure generation for workers without [`Self::runtime_state`], advanced when a
     /// transport failure vetoes the worker so a delayed passing probe cannot erase a newer veto.
-    /// Returning `None` opts out of generation-gated probe clearing.
+    /// Returning `None` keeps probes from lifting [`StallReason::Unreachable`] without a generation.
     fn transport_failure_generation(&self) -> Option<u64> {
         None
     }
@@ -1110,6 +1110,10 @@ pub(crate) struct WorkerLivenessGuard {
 const HANDOFF_IN_FLIGHT_MASK: u64 = (1 << 16) - 1;
 const HANDOFF_VERSION_STEP: u64 = 1 << 16;
 
+/// Seqlock guard for `BasicWorker::handoff_epoch` (low 16 bits = in-flight writers, upper bits =
+/// version). Every store to `runtime`, `circuit_breaker`/`breaker_id`, `engine_activity`, and
+/// `publish_generation` must hold this guard; never block (`publish_lock`/`liveness_lock`) or call
+/// `snapshot_shared_state_with`/`clone`/`liveness_view`/`attach_liveness_guard` while it is held.
 struct HandoffWriteGuard<'a>(&'a AtomicU64);
 
 impl Drop for HandoffWriteGuard<'_> {
@@ -1506,6 +1510,14 @@ impl BasicWorker {
         if !self.superseded.load(Ordering::Acquire) {
             rt.clear_pending_publish();
             self.claim_publish_generation(rt);
+            if rt
+                .liveness_guard
+                .load()
+                .as_deref()
+                .is_some_and(|g| !Arc::ptr_eq(&g.retired, &self.liveness_retired))
+            {
+                self.attach_liveness_guard(Some(rt), true);
+            }
         }
         self.publish_state_locked(rt, forget_previous)
     }
@@ -1632,8 +1644,8 @@ impl BasicWorker {
             && self.metadata.base_url() == base_url
     }
 
-    fn attach_liveness_guard(&self, replace: bool) {
-        let (_, runtime, breaker, _, publish_generation, _) =
+    fn attach_liveness_guard(&self, runtime: Option<&WorkerRuntime>, replace: bool) {
+        let (_, current, breaker, _, publish_generation, _) =
             self.snapshot_shared_state_with(|| {});
         let g = Some(Arc::new(WorkerLivenessGuard {
             retired: Arc::clone(&self.liveness_retired),
@@ -1641,7 +1653,7 @@ impl BasicWorker {
             breaker,
             publish_generation: AtomicU64::new(publish_generation),
         }));
-        let slot = &runtime.liveness_guard;
+        let slot = &runtime.unwrap_or(&current).liveness_guard;
         if replace {
             slot.store(g);
             return;
@@ -1704,7 +1716,7 @@ impl BasicWorker {
     }
 
     fn primary_transport_hook(&self) -> TransportStateHook {
-        self.attach_liveness_guard(false);
+        self.attach_liveness_guard(None, false);
         let worker = Arc::new(self.liveness_view());
         let slot = self.engine_connection.slot_weak();
         Arc::new(move |state| {
@@ -1736,7 +1748,7 @@ impl BasicWorker {
             other.metadata.base_url(),
         );
         let self_is_other = std::ptr::eq(self, other);
-        let (shared_runtime, prev_runtime, notify) = loop {
+        let (shared_runtime, prev_runtime, notify, owns_shared_liveness) = loop {
             let (other_seq, shared_runtime, other_cb, other_activity, _, _) =
                 other.snapshot_shared_state_with(|| {});
             let same_breaker = other_cb.config() == self.circuit_breaker.load().config();
@@ -1760,7 +1772,9 @@ impl BasicWorker {
                 if other.is_active_publisher(&shared_runtime) {
                     shared_runtime.invalidate_handle_summaries(other.handle_id, false);
                 }
-                break (shared_runtime, prev_runtime, false);
+                self.adopt_backend_client_from(other);
+                self.attach_liveness_guard(Some(&shared_runtime), true);
+                break (shared_runtime, prev_runtime, false, true);
             }
 
             shared_runtime.bump_revision();
@@ -1803,55 +1817,60 @@ impl BasicWorker {
                 self.circuit_breaker.store(cb);
                 self.breaker_id.store(id, Ordering::Release);
             };
-            let should_publish = if direct_handoff {
+            let (should_publish, owns_shared_liveness) = if direct_handoff {
                 if other_active {
                     if same_breaker {
                         adopt_breaker(other_cb);
                     }
-                    if !self.superseded.load(Ordering::Acquire) {
+                    let claimed = !self.superseded.load(Ordering::Acquire);
+                    if claimed {
                         shared_runtime.clear_pending_publish();
                         self.claim_publish_generation(&shared_runtime);
                     }
-                    true
+                    (true, claimed)
                 } else if same_runtime && self.is_active_publisher(&shared_runtime) {
-                    true
+                    (true, true)
                 } else {
                     if same_breaker {
                         adopt_breaker(other_cb);
                     }
                     self.publish_generation.store(0, Ordering::Release);
-                    false
+                    (false, false)
                 }
             } else if same_runtime && self.is_active_publisher(&shared_runtime) {
-                true
+                (true, true)
             } else if same_breaker {
                 adopt_breaker(other_cb);
                 self.publish_generation.store(other_gen, Ordering::Release);
-                true
+                (true, true)
             } else {
                 self.publish_generation.store(0, Ordering::Release);
-                false
+                (false, true)
             };
             drop(_handoff);
+            if owns_shared_liveness {
+                self.adopt_backend_client_from(other);
+                self.attach_liveness_guard(Some(&shared_runtime), true);
+            }
             let notify = should_publish && self.publish_state_locked(&shared_runtime, false);
             drop(_publish);
-            break (shared_runtime, prev_runtime, notify);
+            break (shared_runtime, prev_runtime, notify, owns_shared_liveness);
         };
         if !Arc::ptr_eq(&prev_runtime, &shared_runtime) {
             prev_runtime.invalidate_handle_summaries(self.handle_id, false);
         }
         shared_runtime.notify_or_defer_readiness(usize::from(notify));
 
-        self.adopt_backend_client_from(other);
-        self.attach_liveness_guard(true);
-        if !same_engine {
+        if !same_engine && owns_shared_liveness {
             let liveness = shared_runtime.liveness_lock();
-            shared_runtime.forget_load_records();
-            shared_runtime.set_engine_stall_reported(false, &liveness);
-            if direct_handoff {
-                shared_runtime.note_engine_stall(false);
+            if !direct_handoff || self.is_active_publisher(&shared_runtime) {
+                shared_runtime.forget_load_records();
+                shared_runtime.set_engine_stall_reported(false, &liveness);
+                if direct_handoff {
+                    shared_runtime.note_engine_stall(false);
+                }
+                shared_runtime.replace_activity(self.engine_activity.load_full());
             }
-            shared_runtime.replace_activity(self.engine_activity.load_full());
         }
     }
 

@@ -703,22 +703,16 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
 pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<(u64, u64)>) {
     let state = worker.runtime_state();
     let Some(state_ref) = state.as_deref() else {
-        match expected {
-            Some((seq, _)) => {
-                if worker.clear_unreachable_if_generation(seq) {
-                    apply_stall(
-                        worker,
-                        None,
-                        (Some(StallReason::Unreachable), None),
-                        "probe",
-                        true,
-                    );
-                }
+        if let Some((seq, _)) = expected {
+            if worker.clear_unreachable_if_generation(seq) {
+                apply_stall(
+                    worker,
+                    None,
+                    (Some(StallReason::Unreachable), None),
+                    "probe",
+                    true,
+                );
             }
-            None if worker.transport_failure_generation().is_none() => {
-                clear_unreachable(worker, None, "probe", true);
-            }
-            None => {}
         }
         return;
     };
@@ -7892,8 +7886,8 @@ mod tests {
     }
 
     #[test]
-    fn passing_probe_clears_unreachable_on_runtimeless_worker_without_generation() {
-        use std::any::Any;
+    fn passing_probe_does_not_clear_or_erase_wedged_on_runtimeless_worker_without_generation() {
+        use std::{any::Any, sync::atomic::AtomicBool};
 
         use async_trait::async_trait;
 
@@ -7911,6 +7905,7 @@ mod tests {
         struct RuntimelessNoGenWorker {
             inner: Arc<BasicWorker>,
             stall: parking_lot::Mutex<Option<StallReason>>,
+            install_wedged_on_read: AtomicBool,
         }
 
         impl std::fmt::Debug for RuntimelessNoGenWorker {
@@ -7943,7 +7938,14 @@ mod tests {
                 self.inner.set_status(status);
             }
             fn stall_reason(&self) -> Option<StallReason> {
-                *self.stall.lock()
+                let mut slot = self.stall.lock();
+                let seen = *slot;
+                if seen == Some(StallReason::Unreachable)
+                    && self.install_wedged_on_read.swap(false, Ordering::AcqRel)
+                {
+                    *slot = Some(StallReason::Wedged);
+                }
+                seen
             }
             fn set_stall(&self, reason: Option<StallReason>) -> bool {
                 let mut slot = self.stall.lock();
@@ -8015,30 +8017,42 @@ mod tests {
                 .build(),
         );
         inner.set_status(WorkerStatus::Ready);
-        let worker: Arc<dyn Worker> = Arc::new(RuntimelessNoGenWorker {
+        let double = Arc::new(RuntimelessNoGenWorker {
             inner,
             stall: parking_lot::Mutex::new(None),
+            install_wedged_on_read: AtomicBool::new(false),
         });
+        let worker: Arc<dyn Worker> = Arc::clone(&double) as Arc<dyn Worker>;
         assert!(worker.runtime_state().is_none());
         assert!(worker.transport_failure_generation().is_none());
         assert!(contact_failure_seq(&worker).is_none());
 
+        // Interleaving: concurrent contact + silent load report installs Wedged after stall_reason() read.
         on_transport_failure(&worker, "test");
         assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+        double.install_wedged_on_read.store(true, Ordering::Release);
+        on_probe_passed(&worker);
+        assert!(
+            double.stall.lock().is_some(),
+            "generation-less passing probe must not erase a concurrent Wedged veto or clear Unreachable without generation"
+        );
 
+        // Strict gating: without transport_failure_generation, passing probe leaves Unreachable and Wedged intact.
+        double
+            .install_wedged_on_read
+            .store(false, Ordering::Release);
+        assert!(
+            worker.set_stall(Some(StallReason::Unreachable))
+                || *double.stall.lock() == Some(StallReason::Unreachable)
+        );
         on_probe_passed(&worker);
         assert_eq!(
             worker.stall_reason(),
-            None,
-            "passing probe must clear Unreachable on runtime-less Worker keeping default transport_failure_generation()"
+            Some(StallReason::Unreachable),
+            "runtime-less Worker keeping default transport_failure_generation() stays strictly gated on probe clear"
         );
-
         assert!(worker.set_stall(Some(StallReason::Wedged)));
         on_probe_passed(&worker);
-        assert_eq!(
-            worker.stall_reason(),
-            Some(StallReason::Wedged),
-            "passing probe must only clear Unreachable, not Wedged"
-        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
     }
 }

@@ -6588,6 +6588,8 @@ mod tests {
                     assert_eq!(collector.slot_ids(w_http.url()).await, (None, None));
                     assert!(collector.slot_ids(&shared).await.1.is_some());
                     monitor.apply_pushed_load(&w_grpc, 0, &load, Instant::now());
+                    assert!(!http_rt.pushes_load_records());
+                    http_rt.note_load_record();
                     assert!(http_rt.pushes_load_records());
                     let _ = loads_release_tx.send(());
                 } else {
@@ -6596,6 +6598,8 @@ mod tests {
                     assert_eq!(collector.slot_ids(&shared).await, (None, None));
                     assert!(collector.slot_ids(w_http.url()).await.1.is_some());
                     monitor.apply_pushed_load(&w_grpc, 0, &load, Instant::now());
+                    assert!(!http_rt.pushes_load_records());
+                    http_rt.note_load_record();
                     assert!(http_rt.pushes_load_records());
                     let _ = url_release_tx.send(());
                 }

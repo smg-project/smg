@@ -2376,7 +2376,8 @@ fn clone_spanning_replace_captures_breaker_generation_and_runtime_coherently() {
         cloner.join().expect("clone finished")
     });
 
-    let summary = summary_of(&[Arc::clone(&incoming)]);
+    let summary = PoolRoutingSummary::from_workers(&[Arc::clone(&incoming) as Arc<dyn Worker>])
+        .expect("incoming live summary");
     let before = summary.try_snapshot().expect("quiescent open summary");
     assert_eq!(before.has_available(), None);
     assert_eq!(before.count(PublishedRouting::Available), 0);
