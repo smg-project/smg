@@ -92,7 +92,7 @@ Up to 32 scrapes can wait.
 Further scrapes receive HTTP 503 until a place opens.
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the four spec series.
+A spec source adds the three spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -117,7 +117,6 @@ A spec source adds the four spec series.
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_spec_file_differs` | 1 while this replica's standby is synced, no restore without a generation stands, and its spec file differs from the generation it runs: another digest or `generation` line. 0 otherwise. |
-| `smg_grand_central_spec_store_refused` | Generations on file in a spec store above the spec the controller runs: ones its start refused, until an apply runs above them. 0 otherwise. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
@@ -817,7 +816,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
-- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its good end.
+- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at an end that states them, good or not.
   `kind` is `uncached`, `cached` or `output`.
   A limit that states a kind of token has the three rows, and any other limit has none.
 

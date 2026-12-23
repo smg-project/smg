@@ -522,6 +522,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
         let engine_activity = ArcSwap::from(runtime.engine_activity());
+        let load_key = runtime.load_key().clone();
 
         BasicWorker {
             grpc_dial: Default::default(),
@@ -556,6 +557,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
+            load_key,
             #[cfg(feature = "workflow")]
             explicit_card_fields: self.explicit_card_fields,
         }

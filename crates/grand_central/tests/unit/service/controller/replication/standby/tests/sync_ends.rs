@@ -37,6 +37,7 @@ enum End {
 
 async fn next_after(end: End) -> Next {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, 3 * FIVE);
     let leader = led();
     if matches!(end, End::RefusedSnapshot) {
@@ -238,6 +239,7 @@ fn a_change_of_leader_ends_sync_even_if_the_old_lease_returns_before_the_stream_
 #[tokio::test]
 async fn a_first_frame_delayed_past_a_retake_must_identify_the_new_acquisition() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     for (term, stamp) in [(2, 7), (1, 8)] {
         for stated in [None, Some((1, 7)), Some((term, stamp))] {
             let current = stated == Some((term, stamp));
@@ -410,6 +412,7 @@ fn a_failed_read_between_two_stamps_of_one_term_ends_an_older_builds_frame() {
 #[tokio::test]
 async fn a_new_streams_first_batch_behind_the_head_ends_the_kept_frame() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let lag = Arc::clone(standby.lag.lag());
@@ -453,6 +456,7 @@ async fn a_frame_states_one_whole_take_or_none_for_the_entire_stream() {
     for mask in 0..8 {
         for first in [true, false] {
             let mut bed = Bed::new().await;
+            bed.confirm_verified();
             let (_elector, standing, standby) = standing_by(&bed, FIVE);
             let holds = bed.holds("leader-1", 1);
             let holder = holds.holder.clone();
@@ -512,6 +516,7 @@ async fn a_frame_states_one_whole_take_or_none_for_the_entire_stream() {
 #[tokio::test]
 async fn a_batch_that_changes_the_holder_stamp_or_term_cannot_write_under_the_first_take() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     for changed in ["holder", "stamp", "term", "legacy"] {
         let (_elector, standing, standby) = standing_by(&bed, FIVE);
         let holds = bed.holds("leader-1", 1);
@@ -631,6 +636,7 @@ async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_le
 async fn a_standby_halted_on_an_unread_event_takes_the_lead_with_an_unproven_list() {
     for unread in [false, true] {
         let mut bed = Bed::new().await;
+        bed.confirm_verified();
         let (_elector, standing, standby, (store, _log)) = standing_by_over(&bed, 3 * FIVE);
         let lag = standby.lag.lag();
         let leader = led();
@@ -761,7 +767,7 @@ fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_lis
 
     let saw = opened + Duration::from_secs(1);
     let first = b
-        .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
+        .tick_with_readiness(saw, false, |term, _, synced| taken(&store, term, synced))
         .expect("first look");
     assert!(!matches!(first, TickOutcome::Acquired { .. }));
     assert!(lag.synced(saw));
@@ -848,7 +854,7 @@ fn a_standby_that_forgets_sync_after_an_uncertain_lease_write_takes_with_an_unpr
 
     let saw = opened + Duration::from_secs(1);
     let first = b
-        .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
+        .tick_with_readiness(saw, false, |term, _, synced| taken(&store, term, synced))
         .expect("first look");
     assert!(!matches!(first, TickOutcome::Acquired { .. }));
     assert!(lag.synced(saw));
@@ -915,6 +921,7 @@ fn a_batch_of_copies_keeps_the_frame_and_a_batch_of_another_take_ends_it() {
                 dialed: (ours.clone(), 1),
                 since: writer.withdrawals(),
                 started,
+                stated: None,
             };
             let mut batch = proto::ReplicationBatch {
                 first_seq: 10,

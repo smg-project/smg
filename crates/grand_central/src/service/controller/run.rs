@@ -62,7 +62,7 @@ struct Cli {
     #[arg(long, env = "HOSTNAME", help_heading = "Identity")]
     controller_id: String,
 
-    /// The gateways' listener: Session, Decide and WatchWorkers
+    /// The gateways' listener: Session, Decide, WatchWorkers and FlushWorkerCache
     #[arg(long, default_value = DEFAULT_GATEWAY_LISTEN, help_heading = "Listeners")]
     gateway_listen: SocketAddr,
 

@@ -61,6 +61,7 @@ fn batch(seq: u64, rank: Option<i32>, events: Vec<KvCacheEvent>) -> common::KvEv
         dp_rank: rank,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     }
 }
 
@@ -2055,4 +2056,95 @@ fn multi_rank_snapshot_keeps_hybrid_stripping_and_window_signal_stamping_per_ran
         assert!(non_main_groups.is_empty());
         assert_eq!(main_hits, FxHashSet::from_iter([1, 2]));
     }
+}
+
+#[test]
+fn window_only_snapshot_orders_token_bearing_entries_parent_first() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+
+    let mut root_a = stored(None, &[10], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut root_a.data {
+        s.group_idx = Some(1);
+        s.kv_cache_spec_kind = None;
+    }
+    let window_store = |parent: Option<i64>, hash: i64| {
+        let mut ev = stored(parent, &[hash], device);
+        if let Some(kv_cache_event::Data::Stored(s)) = &mut ev.data {
+            s.group_idx = Some(1);
+            s.kv_cache_spec_kind = Some("sliding_window".to_string());
+            s.kv_cache_spec_sliding_window = Some(128);
+        }
+        ev
+    };
+
+    state.apply(&batch(1, Some(0), vec![root_a]));
+    state.apply(&batch(
+        2,
+        Some(0),
+        vec![
+            window_store(Some(10), 20),
+            window_store(Some(10), 20),
+            window_store(None, 30),
+        ],
+    ));
+
+    let direct: Vec<_> = SnapshotChunks::at(state.snapshot(), 2, 2.0, 0).collect();
+    let mut copy = state.begin_snapshot();
+    while !state.copy_snapshot(&mut copy, 1).0 {}
+    let stepped: Vec<_> = SnapshotChunks::at(copy.finish(), 2, 2.0, 0).collect();
+
+    for chunks in [&direct, &stepped] {
+        let seq: Vec<(i64, Option<i64>)> = emitted(chunks)
+            .into_iter()
+            .map(|(_, _, hash, parent)| (hash, parent))
+            .collect();
+        assert_eq!(
+            seq,
+            vec![(10, None), (20, Some(10)), (20, Some(10)), (30, None)],
+            "parent A must precede both copies of child B on a window-only rank"
+        );
+    }
+
+    // Re-storing A on the window lane after B still hoists A ahead of both copies of B.
+    let mut re_stored = LiveState::new();
+    re_stored.apply(&batch(
+        1,
+        Some(0),
+        vec![
+            window_store(None, 10),
+            window_store(Some(10), 20),
+            window_store(Some(10), 20),
+        ],
+    ));
+    re_stored.apply(&batch(2, Some(0), vec![group_removed(1, &[10])]));
+    re_stored.apply(&batch(3, Some(0), vec![window_store(None, 10)]));
+    let re_seq: Vec<(i64, Option<i64>)> = emitted(&chunks_of(&re_stored, 3))
+        .into_iter()
+        .map(|(_, _, hash, parent)| (hash, parent))
+        .collect();
+    assert_eq!(
+        re_seq,
+        vec![(10, None), (20, Some(10)), (20, Some(10))],
+        "re-stored window-only parent must still precede its children"
+    );
+
+    // Multi-rank: a hybrid rank's group-lane entry leads ahead of a window-only rank's tokenful
+    // main-signal entries.
+    let mut multi = LiveState::new();
+    multi.apply(&batch(1, Some(0), vec![window_store(None, 10)]));
+    multi.apply(&batch(
+        1,
+        Some(1),
+        vec![
+            group_stored(1, "sliding_window", Some(64), &[40]),
+            stored(None, &[40], device),
+        ],
+    ));
+    let multi_chunks = chunks_of(&multi, 1);
+    assert_eq!(
+        multi_chunks[0].dp_rank,
+        Some(1),
+        "hybrid rank with a group-lane entry must lead over a window-only rank"
+    );
 }

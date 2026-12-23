@@ -33,6 +33,8 @@ pub(crate) struct Loaded<'e, 'd> {
     pub(crate) object: &'e InProcess,
     pub(in crate::engine) document: &'d InForce,
     pub(super) reserved: Option<u64>,
+    #[cfg(feature = "controller")]
+    pub(super) list_revision: Option<u64>,
 }
 
 impl Deref for Loaded<'_, '_> {
@@ -54,6 +56,15 @@ impl<'d> Loaded<'_, 'd> {
     pub(crate) fn for_ticket(self, id: Option<u64>, gateway: GatewayId) -> Self {
         Self {
             reserved: id.and_then(|id| self.tickets.reserved_room(id, gateway)),
+            ..self
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn for_list_revision(self, list_revision: Option<u64>) -> Self {
+        Self {
+            list_revision,
             ..self
         }
     }
