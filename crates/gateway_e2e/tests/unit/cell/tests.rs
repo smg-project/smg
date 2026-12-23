@@ -1908,10 +1908,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "the map `{ not: x }`",
         ),
         (
-            answers("stream: { events: { min: 40 }, done: false, error: false }"),
-            "entry 1 of the expected answers: `answers.stream`",
-        ),
-        (
             answers("still_open: 3"),
             "entry 1 of the expected answers: `answers.still_open`",
         ),
@@ -1951,10 +1947,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            answers("stream: ~"),
-            "entry 1 of the expected answers: `answers.stream`",
         ),
         (
             answers("still_open: ~"),
@@ -4725,6 +4717,110 @@ expect:
 }
 
 #[test]
+fn answers_stream_fault_and_until_aborts_parse_and_refuse_invalid_forms() {
+    let ok = "\
+shows: Requests in motion.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - fault: { worker: a, status: 503, count: 1 }
+  - until: { aborts: { worker: a, count: 1 } }
+  - send: { as: one, body: { model: mock-model, stream: true, messages: [{ role: user, content: hi }] } }
+expect:
+  - answers: { of: one, status: 200, stream: { events: { min: 1 }, done: true, usage: true, error: false } }
+";
+    let cell = parse(ok).unwrap();
+    assert!(matches!(cell.script[0], Step::Fault(_)));
+    assert!(matches!(
+        cell.script[1],
+        Step::Until(Until {
+            condition: Condition::Aborts(_),
+            ..
+        })
+    ));
+
+    for (edit_from, edit_to, want) in [
+        (
+            "args: [--engine, realistic]",
+            "args: []",
+            "`fault` requires `--engine realistic`",
+        ),
+        (
+            "aborts: { worker: a, count: 1 }",
+            "aborts: { worker: a, count: { min: 0 } }",
+            "`until.aborts.count` holds of every number",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: ~",
+            "`answers.stream` is null",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: {}",
+            "`answers.stream` names no field",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: { events: { min: 0 } }",
+            "`answers.stream.events` holds of all",
+        ),
+    ] {
+        let got = refusal(&ok.replacen(edit_from, edit_to, 1));
+        assert!(got.contains(want), "{edit_to}: {got}");
+    }
+
+    let after_kill = "\
+shows: Fault on killed worker.
+workers: [{ name: a, args: [--engine, realistic] }]
+script:
+  - kill: a
+  - fault: { worker: a, status: 503 }
+  - restart: a
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let got = refusal(after_kill);
+    assert!(got.contains("is not running"), "{got}");
+}
+
+#[test]
+fn answers_stream_requires_streamed_body_and_modeled_route() {
+    let make = |send: &str| {
+        format!(
+            "shows: Stream load check.\nworkers: [{{ name: a }}]\n\
+             script: [{{ send: {send} }}]\n\
+             expect: [{{ answers: {{ of: s, status: 200, stream: {{ done: true }} }} }}]\n"
+        )
+    };
+    for (send, want) in [
+        ("{ as: s }", "body.stream: true"),
+        ("{ as: s, body: { stream: false } }", "body.stream: true"),
+        (
+            "{ as: s, path: /v1/responses, body: { stream: true } }",
+            "/v1/responses",
+        ),
+        (
+            "{ as: s, path: '/v1/responses?x=1', body: { stream: true } }",
+            "/v1/responses",
+        ),
+    ] {
+        let got = refusal(&make(send));
+        assert!(got.contains(want), "{send}: {got}");
+    }
+    for path in [
+        "/v1/chat/completions?x=1",
+        "/v1/messages?x=1#frag",
+        "/generate?x=1",
+        "/v1/completions?x=1",
+    ] {
+        let send = format!("{{ as: s, path: '{path}', body: {{ stream: true }} }}");
+        parse(&make(&send)).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+    }
+}
+
+#[test]
 fn remote_tokenizer_calls_expectation_and_zero_gateways_under_controller_validate() {
     let ok = "\
 shows: Standalone controller registers a gRPC worker without fetching its tokenizer.
@@ -4816,4 +4912,97 @@ script: [{ send: { as: one } }]
 expect: [{ answers: { of: one, status: 200 } }]
 ";
     parse(ok_vllm).unwrap();
+}
+
+#[test]
+fn fault_load_check_rejects_flag_value_shaped_engine_arg() {
+    let cell_with = |args: &str| {
+        format!(
+            "shows: Fault CLI check.\n\
+             workers: [{{ name: a, args: [{args}] }}]\n\
+             script:\n\
+               - fault: {{ worker: a, status: 503, count: 1 }}\n\
+               - send: {{ as: one }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        )
+    };
+    for args in [
+        "--model, --engine=realistic",
+        "--engine=realistic",
+        "--model, --engine, realistic",
+    ] {
+        let got = refusal(&cell_with(args));
+        assert!(
+            got.contains("`fault` requires `--engine realistic`"),
+            "{args}: {got}"
+        );
+    }
+}
+
+#[test]
+fn fault_load_check_accepts_realistic_after_flag_named_model() {
+    let text = "\
+shows: Fault CLI check with flag-shaped model name.
+workers: [{ name: a, args: [--model, --engine, --engine, realistic] }]
+script:
+  - fault: { worker: a, status: 503, count: 1 }
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    parse(text).unwrap();
+}
+
+#[test]
+fn fault_after_tokens_rejected_on_encode_and_prefill_workers() {
+    let epd = |fault: &str| {
+        format!(
+            "shows: EPD fault validation.\n\
+             workers:\n\
+               - {{ name: enc, wire: grpc, role: encode, args: [--engine, realistic] }}\n\
+               - {{ name: pre, wire: grpc, role: prefill, args: [--engine, realistic] }}\n\
+               - {{ name: dec, wire: grpc, role: decode, args: [--engine, realistic] }}\n\
+             script:\n\
+               - fault: {fault}\n\
+               - send: {{ as: one }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        )
+    };
+    for (fault, role) in [
+        ("{ worker: enc, status: 503, after_tokens: 2 }", "encode"),
+        ("{ worker: enc, finish: error, after_tokens: 1 }", "encode"),
+        ("{ worker: pre, status: 503, after_tokens: 2 }", "prefill"),
+        ("{ worker: pre, finish: error, after_tokens: 1 }", "prefill"),
+    ] {
+        let got = refusal(&epd(fault));
+        assert!(
+            got.contains("`fault.after_tokens`") && got.contains(role),
+            "{fault}: {got}"
+        );
+    }
+    for fault in [
+        "{ worker: enc, status: 503, count: 1 }",
+        "{ worker: enc, status: 503, after_tokens: 0 }",
+        "{ worker: pre, status: 503, count: 1 }",
+        "{ worker: pre, status: 503, after_tokens: 0 }",
+        "{ worker: dec, status: 500, after_tokens: 2, count: 1 }",
+        "{ worker: dec, finish: error, after_tokens: 2 }",
+    ] {
+        parse(&epd(fault)).unwrap_or_else(|e| panic!("{fault}: {e:#}"));
+    }
+
+    let pd = "\
+shows: PD prefill fault validation.
+workers:
+  - { name: pre, role: prefill, args: [--engine, realistic] }
+  - { name: dec, role: decode, args: [--engine, realistic] }
+script:
+  - fault: { worker: pre, status: 503, after_tokens: 2 }
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let got = refusal(pd);
+    assert!(
+        got.contains("`fault.after_tokens`") && got.contains("prefill"),
+        "{got}"
+    );
 }

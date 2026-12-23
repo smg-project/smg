@@ -188,6 +188,8 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+/// `blocks` is this worker's own count; `distinct` and `runs_died` track acting-lane deltas and
+/// carry across id reuse, so only sums across workers are meaningful.
 #[derive(Default)]
 struct WorkerCounters {
     blocks: AtomicUsize,
@@ -207,10 +209,10 @@ pub struct ChainIndex {
     worker_counters: Box<[CachePadded<WorkerCounters>]>,
     max_workers: usize,
     worker_to_id: DashMap<Arc<str>, u32, FxBuildHasher>,
+    ids_reused: AtomicU64,
     /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
     root_nonempty: CachePadded<AtomicU64>,
     registry: Mutex<WorkerRegistry>,
-    ids_reused: AtomicU64,
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
     landing_mismatches: AtomicUsize,
@@ -400,9 +402,9 @@ impl ChainIndex {
                 .collect(),
             max_workers,
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
+            ids_reused: AtomicU64::new(0),
             root_nonempty: CachePadded::new(AtomicU64::new(0)),
             registry: Mutex::new(WorkerRegistry::default()),
-            ids_reused: AtomicU64::new(0),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
             landing_mismatches: AtomicUsize::new(0),

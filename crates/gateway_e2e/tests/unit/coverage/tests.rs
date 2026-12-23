@@ -294,6 +294,7 @@ script:
   - resume: a
   - kill: a
   - health: { worker: a, serving: false }
+  - fault: { worker: a, status: 503 }
   - reports: { worker: a, muted: true }
   - spec: { file: other.yaml }
   - load: { as: traffic, rate: 1 }

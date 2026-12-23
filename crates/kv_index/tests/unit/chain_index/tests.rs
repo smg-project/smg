@@ -4260,8 +4260,8 @@ fn root_nonempty_tracks_every_root_shard_and_bit() {
 fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
     use std::sync::{atomic::AtomicBool, Barrier};
 
-    struct SetDone<'a>(&'a AtomicBool);
-    impl Drop for SetDone<'_> {
+    struct SetFlag<'a>(&'a AtomicBool);
+    impl Drop for SetFlag<'_> {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
@@ -4296,28 +4296,45 @@ fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
     );
 
     let done = AtomicBool::new(false);
+    let first_on_root_0 = AtomicBool::new(false);
+    let reader_ack = AtomicBool::new(false);
+    let reader_done = AtomicBool::new(false);
     let reads = AtomicUsize::new(0);
     let gate = Barrier::new(2);
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            let _exit = SetFlag(&reader_done);
             gate.wait();
             let mut local = 0usize;
-            loop {
+            let mut acked = false;
+            while !done.load(Ordering::Acquire) {
+                let on_root_0 = !acked && first_on_root_0.load(Ordering::Acquire);
                 assert!(!index.is_empty());
                 local += 1;
-                if done.load(Ordering::Acquire) {
-                    break;
+                if on_root_0 {
+                    reader_ack.store(true, Ordering::Release);
+                    acked = true;
                 }
             }
             reads.store(local, Ordering::Release);
         });
         gate.wait();
-        let _finish = SetDone(&done);
-        for _ in 0..2_000 {
+        let _finish = SetFlag(&done);
+        for round in 0..=2_000 {
             index
                 .apply_stored(w, &[block_0], None, &mut map)
                 .expect("store root 0");
             index.apply_removed(w, &[block_63.seq_hash], &mut map);
+            if round == 0 {
+                assert_eq!(index.root_nonempty.load(Ordering::Acquire), 1u64);
+                first_on_root_0.store(true, Ordering::Release);
+                while !reader_ack.load(Ordering::Acquire) && !reader_done.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                if reader_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
             index
                 .apply_stored(w, &[block_63], None, &mut map)
                 .expect("store root 63");
@@ -4325,6 +4342,7 @@ fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
         }
     });
 
+    assert!(reader_ack.load(Ordering::Acquire));
     assert!(reads.load(Ordering::Acquire) > 0);
     assert_eq!(
         index.root_nonempty.load(Ordering::Acquire),
@@ -4412,6 +4430,7 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
         std::mem::offset_of!(ChainIndex, worker_counters) / pad,
         std::mem::offset_of!(ChainIndex, max_workers) / pad,
         std::mem::offset_of!(ChainIndex, worker_to_id) / pad,
+        std::mem::offset_of!(ChainIndex, ids_reused) / pad,
         (arena_base + std::mem::offset_of!(WordArena, dir)) / pad,
         (arena_base + std::mem::offset_of!(WordArena, free_arrays)) / pad,
         (arena_base + std::mem::offset_of!(WordArena, free_tables)) / pad,
@@ -4430,7 +4449,6 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
         (free_off + size_of::<SegQueue<u32>>() - 1) / pad,
         root_base / pad,
         std::mem::offset_of!(ChainIndex, registry) / pad,
-        std::mem::offset_of!(ChainIndex, ids_reused) / pad,
         std::mem::offset_of!(ChainIndex, cap_refusals) / pad,
         std::mem::offset_of!(ChainIndex, splits_prefix_holders) / pad,
     ];
