@@ -2463,18 +2463,21 @@ mod tests {
                 .map(|table| table.name())
                 .collect()
         };
-        for (start, reasoning_open) in [
-            (GrammarStart::Unknown, false),
-            (GrammarStart::Unknown, true),
-            (GrammarStart::Either, true),
-            (GrammarStart::FirstToken, false),
-            (GrammarStart::FirstToken, true),
-            (GrammarStart::AfterReasoning, false),
-            (GrammarStart::AfterReasoning, true),
+        for (start, reasoning_open, one_call) in [
+            (GrammarStart::Unknown, false, false),
+            (GrammarStart::Unknown, false, true),
+            (GrammarStart::Unknown, true, false),
+            (GrammarStart::Unknown, true, true),
+            (GrammarStart::Either, true, true),
+            (GrammarStart::FirstToken, false, true),
+            (GrammarStart::FirstToken, true, false),
+            (GrammarStart::FirstToken, true, true),
+            (GrammarStart::AfterReasoning, false, true),
+            (GrammarStart::AfterReasoning, true, false),
         ] {
             let options = Options {
                 reasoning_open,
-                one_call: false,
+                one_call,
                 start,
                 ..Options::default()
             };
@@ -2503,7 +2506,7 @@ mod tests {
                     "sarashina",
                     "xlam",
                 ],
-                "{start:?} {reasoning_open}"
+                "{start:?} {reasoning_open} {one_call}"
             );
         }
         assert_eq!(

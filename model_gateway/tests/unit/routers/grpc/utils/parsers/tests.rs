@@ -124,6 +124,8 @@ fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_
     }
     for (prefill, decode, both) in [
         (&[current][..], &[current][..], true),
+        (&[always, current], &[current], true),
+        (&[current], &[always, current], false),
         (&[], &[current], false),
         (&[current], &[], false),
     ] {
