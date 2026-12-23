@@ -1252,7 +1252,9 @@ impl ChainIndex {
     ) -> Walk {
         let mut pending = PendingRuns::Empty;
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
-        if self.write_placements(worker, blocks, pending.as_slice(), map) {
+        let commit =
+            !matches!(outcome, Walk::Restart) || pending.as_slice().iter().any(|p| !p.already_held);
+        if commit && self.write_placements(worker, blocks, pending.as_slice(), map) {
             return Walk::AtCap(0);
         }
         match outcome {
@@ -1301,6 +1303,7 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
     ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
+        let mut pre_batch = FxHashMap::default();
         let mut conflicts = 0usize;
         for placed in pending {
             let first = BlockRef {
@@ -1309,18 +1312,22 @@ impl ChainIndex {
             };
             let range = &blocks[placed.start..placed.start + placed.count];
             let before_len = map.len();
-            let before_moved = moved.len();
             map.insert_run(
                 range.iter().map(|stored| stored.seq_hash),
                 first,
                 |old, new| {
                     if !self.forwards_to(old, new) {
                         moved.push(old);
+                        let key = range[(new.offset - placed.offset) as usize].seq_hash;
+                        let origin = *pre_batch.entry(key).or_insert(old);
+                        if placed.already_held && !self.forwards_to(origin, new) {
+                            conflicts += 1;
+                        }
                     }
                 },
             );
             if placed.already_held {
-                conflicts += (map.len() - before_len) + (moved.len() - before_moved);
+                conflicts += map.len() - before_len;
             }
         }
         if conflicts != 0 {
@@ -1329,8 +1336,7 @@ impl ChainIndex {
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
-            let mut by_run: FxHashMap<u32, InlineTwo<Placed>> =
-                FxHashMap::with_capacity_and_hasher(pending.len(), FxBuildHasher);
+            let mut by_run = FxHashMap::with_capacity_and_hasher(pending.len(), FxBuildHasher);
             for &p in pending {
                 by_run.entry(p.run).or_insert(InlineTwo::Empty).push(p);
             }
@@ -1400,9 +1406,9 @@ impl ChainIndex {
                     }
                 } else {
                     let data = window.block + window.base + offset as u32;
-                    let hashes = self.arena.words(data, held.min(len) - offset);
+                    let hashes = self.arena.words(data, (held + 1).min(len) - offset);
                     let matched = Self::match_run(hashes, remaining);
-                    if matched != 0 {
+                    if matched > 0 && offset + matched <= held {
                         Plan::Skip(matched)
                     } else if matched == 0 && offset > 0 {
                         self.plan_child(&window, offset, remaining[0].content_hash.0)
@@ -1670,15 +1676,12 @@ impl ChainIndex {
             self.distinct_add(worker, after - before);
         }
         let had = (held - offset).min(matched);
-        for (off, start, count, already_held) in [
-            (offset, block_start, had, true),
-            (offset + had, block_start + had, matched - had, false),
-        ] {
+        for (skip, count, already_held) in [(0, had, true), (had, matched - had, false)] {
             if count > 0 {
                 pending.push(Placed {
                     run: run_id,
-                    offset: off as u32,
-                    start,
+                    offset: (offset + skip) as u32,
+                    start: block_start + skip,
                     count,
                     already_held,
                 });
