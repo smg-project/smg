@@ -966,6 +966,7 @@ fn decide_sides(
                                 facts: columns.facts(),
                                 prefill_classes: columns.prefill_classes(),
                                 prepared_input: columns.prepared_input(),
+                                vision_places: None,
                             };
                             Three {
                                 lists,
@@ -1198,6 +1199,7 @@ fn decide_named_pair(
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: lent,
+                    vision_places: Some(&stated),
                     ..three.lists
                 }),
                 None => WorkerLists::Pair(lent),
@@ -1217,6 +1219,7 @@ fn decide_named_pair(
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,
+                    vision_places: Some(&stated),
                     ..three.lists
                 }),
                 None => WorkerLists::Pair(held_to),

@@ -35,7 +35,7 @@ use crate::engine::{
     explain::shadow::Shadowed,
     framework::{
         written, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, Scratch,
-        UNWRITTEN_ROOM,
+        VisionPlaces, UNWRITTEN_ROOM,
     },
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
@@ -79,6 +79,8 @@ pub struct EncodeLists<'a> {
     /// `true` is always safe; `false` is valid only where no encoder in [`Self::facts`] uses
     /// prepared input.
     pub prepared_input: bool,
+    /// Transport-reachable `[prefill, decode]` places before target-worker narrowing.
+    pub(crate) vision_places: Option<&'a VisionPlaces<'a>>,
 }
 
 impl<'a> EncodeLists<'a> {
@@ -101,6 +103,7 @@ impl<'a> EncodeLists<'a> {
             facts,
             prefill_classes,
             prepared_input: true,
+            vision_places: None,
         }
     }
 
@@ -584,8 +587,19 @@ impl EncodeLists<'_> {
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
                 engine.decide_encode_pair_into(
-                    facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
-                    scratch, placed, answer,
+                    facts,
+                    &pool,
+                    pools,
+                    encode,
+                    items,
+                    prefill_cx,
+                    decode_cx,
+                    encode_cx,
+                    unmet,
+                    self.vision_places,
+                    scratch,
+                    placed,
+                    answer,
                 );
                 if stepped.sizes()
                     || (engine.needs_for_phase(Phase::Prefill).affinity

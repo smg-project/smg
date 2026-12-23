@@ -805,8 +805,8 @@ fn exhausted_power_of_two_draw_over_sparse_places_only_writes_eligible_rows() {
             );
         }
 
-        // One Ready row among 16 eligible still exhausts 8 refusals on most seeds and must touch
-        // only eligible rows while still selecting that Ready worker.
+        // One Ready row among 16 eligible can never complete a two-row draw, so every seed
+        // exhausts it; the fallback must still touch only eligible rows and pick that worker.
         let one_ready = places[0];
         workers[one_ready as usize].set_status(WorkerStatus::Ready);
         let unsaid = pool.facts(
@@ -815,7 +815,6 @@ fn exhausted_power_of_two_draw_over_sparse_places_only_writes_eligible_rows() {
         );
         let mut rows = vec![Candidate::default(); TOTAL];
         let mut scratch = Scratch::default();
-        let mut exhausted = 0usize;
         for seed in 0..32u64 {
             let req = RequestFacts {
                 seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
@@ -846,7 +845,6 @@ fn exhausted_power_of_two_draw_over_sparse_places_only_writes_eligible_rows() {
                 !got.trace().drew_first(),
                 "{name} seed {seed}: single Ready eligible worker cannot form a 2-row draw"
             );
-            exhausted += 1;
             let picked = targets(&got);
             assert_eq!(
                 picked.len(),
@@ -864,6 +862,5 @@ fn exhausted_power_of_two_draw_over_sparse_places_only_writes_eligible_rows() {
                 "{name} seed {seed}: fallback must write each of the {ELIGIBLE} eligible places once"
             );
         }
-        assert_eq!(exhausted, 32);
     }
 }

@@ -293,6 +293,7 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
         facts: &hands,
         prefill_classes: &[1, 1],
         prepared_input: false,
+        vision_places: None,
     };
     let item = [Identity::plain("item")];
     let now = Instant::now();

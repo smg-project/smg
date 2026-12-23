@@ -92,6 +92,8 @@ pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::NumberHolds;
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};
+#[cfg(feature = "in-process")]
+pub(crate) use encode::VisionPlaces;
 pub use encode::{EncodeItems, EncodePlaced, EncodePool};
 pub use encode_classes::EncoderFacts;
 use engines::{run_engines, run_owned};
