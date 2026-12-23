@@ -964,6 +964,63 @@ fn running_prefill_tokens_decay_per_rank_from_sample_time_matching_rebased_poll(
     }
 }
 
+#[test]
+fn load_row_and_a_published_report_round_running_prefill_alike() {
+    use smg_worker::{
+        identity::basic::Worker, load::state::LoadSnapshot, test_support::BasicWorkerBuilder,
+    };
+
+    let url = "http://half-token.invalid:8000";
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+    let sampled_at = Instant::now();
+    let draining = |dp_rank: i32, after_ms: u64, tokens: f64, rate: f64| {
+        let mut stated = rank(1, 0, 0.1, 40.0, None);
+        stated.dp_rank = dp_rank;
+        stated.sampled_at = Some(sampled_at + Duration::from_millis(after_ms));
+        stated.estimated_running_prefill_tokens = Some(tokens);
+        stated.estimated_prefill_token_rate = Some(rate);
+        stated
+    };
+    let agree = |ranks: Vec<SchedulerLoadSnapshot>, micros: &[u64]| {
+        let stated = WorkerLoadResponse {
+            sampled_at: Some(sampled_at),
+            ..report(ranks)
+        };
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), stated.clone())]);
+        let published = snapshot
+            .sample_for(&worker)
+            .and_then(|sample| sample.running_prefill)
+            .expect("the published report states running prefill");
+        let read = |&on: &u64| {
+            let now = sampled_at + Duration::from_micros(on);
+            let row = load_row(&stated, Role::Single, now, sampled_at, SignalSource::Events);
+            assert!(row.running_prefill_reported);
+            assert_eq!(
+                row.running_prefill_tokens,
+                published.tokens_at(now),
+                "{on} µs after the sample"
+            );
+            row.running_prefill_tokens
+        };
+        micros.iter().map(read).collect::<Vec<u32>>()
+    };
+
+    // 500 µs on, 10,001 tokens at 1,000 tokens/s stand half a token from 10,000.
+    let one = agree(
+        vec![draining(0, 0, 10_001.0, 1_000.0)],
+        &[0, 499, 500, 501, 2_000, 10_000_000, 10_001_000],
+    );
+    assert_eq!(one[..3], [10_001, 10_001, 10_000]);
+    let steps: Vec<u64> = (0..4_000).map(|step| step * 997).collect();
+    agree(
+        vec![
+            draining(0, 0, 7_001.0, 3_000.0),
+            draining(1, 300, 4_999.0, 1_700.0),
+        ],
+        &steps,
+    );
+}
+
 #[tokio::test]
 async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
     use smg_worker::{

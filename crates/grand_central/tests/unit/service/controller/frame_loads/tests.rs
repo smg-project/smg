@@ -3325,6 +3325,187 @@ fn keeps_loads_deliver_retry_between_store_write_and_list_bump_keeps_no_snapshot
     assert!(told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), true));
 }
 
+#[test]
+fn keeps_loads_ended_credit_stays_behind_the_kept_report_while_a_keeper_is_paused() {
+    use std::sync::mpsc;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::decision::Target,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+        tracking::lease::{Lease, Side},
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&inbox),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let (idle_url, busy_url) = ("http://paused-idle:8000", "http://paused-busy:8000");
+    let idle = register_worker(&store, &objects, idle_url, Role::Single, 0, 1, 1);
+    let _busy = register_worker(&store, &objects, busy_url, Role::Single, 0, 1, 1);
+    let rank = (idle, 0);
+    let t0 = Instant::now();
+    let at = move |ms: u64| t0 + Duration::from_millis(ms);
+    let stated = |sampled: Instant, running: i32, prefill: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(sampled),
+        loads: vec![SchedulerLoadSnapshot {
+            num_running_reqs: running,
+            estimated_running_prefill_tokens: Some(prefill),
+            sampled_at: Some(sampled),
+            ..SchedulerLoadSnapshot::default()
+        }],
+        ..WorkerLoadResponse::default()
+    };
+    // The peer decodes two requests in both reports: 512 tokens of work under `least-load`.
+    let published = |sampled: Instant, running: i32, prefill: f64| {
+        LoadSnapshot::from_loads_for_test(vec![
+            (idle_url.to_owned(), stated(sampled, running, prefill)),
+            (busy_url.to_owned(), stated(sampled, 2, 0.0)),
+        ])
+    };
+    let ends = |sent_ms: u64, ended_ms: u64| {
+        store.deciding(|world| {
+            let (count, delay) = world
+                .spec()
+                .engine()
+                .counting_ended()
+                .next()
+                .expect("count");
+            let span = (world.micros(at(sent_ms)), world.micros(at(ended_ms)));
+            count.completed(rank, span, (world.spec().generation(), delay), None, || 0);
+        });
+    };
+
+    store.deciding(|world| {
+        let (count, _) = world
+            .spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("count");
+        let lease = Lease {
+            issued_micros: world.micros(at(1)),
+            tokens: 512,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: idle,
+            dp_rank: 0,
+            ..Target::default()
+        };
+        count.dispatched(&lease, &target, Side::Single, 0, || true);
+    });
+    // The first report shows that request prefilling 100,000 tokens with no decay rate.
+    let first = published(at(2), 1, 100_000.0);
+    let (mut told, gens) = (ToldLoads::default(), store.generations());
+    store.deciding(|world| tell(world, &objects, &first, at(3)));
+    assert!(told.tell_keepers((&store, &objects, &gens), &first, Vec::new(), false));
+    ends(1, 4);
+
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    on_before_tell_load(idle, move || {
+        let _ = paused_tx.send(());
+        resume_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resume the keeper");
+    });
+    let second = published(at(5), 0, 0.0);
+    let (t_store, t_objects, t_second) = (
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        Arc::clone(&second),
+    );
+    let teller = std::thread::spawn(move || {
+        t_store.deciding(|world| tell(world, &t_objects, &t_second, at(6)));
+        told.tell_keepers((&t_store, &t_objects, &gens), &t_second, Vec::new(), false)
+    });
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the keeper pauses ahead of the idle worker's second report");
+
+    let req = Checked::new(frame_for("m", 1, 1)).expect("checked frame");
+    let taken = taken_at(&req, GATEWAY, (at(7), at(7)), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let empty = Arc::new(LoadSnapshot::default());
+    let world = store.snapshot();
+    let (decision, _) =
+        frame_decision::decide(&store, &world, &objects, &taken, &mut frames, &empty, &own)
+            .expect("decision succeeds");
+    let picked = decision
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        picked, idle,
+        "the kept report's ended request stays deducted while the keeper holds its replacement"
+    );
+
+    resume_tx.send(()).expect("resume the keeper");
+    assert!(
+        teller.join().expect("teller"),
+        "the second report is kept once the keeper heard it"
+    );
+    // A send after the first report's cutoff counts only behind the second, once that is kept.
+    ends(3, 8);
+    let worker = objects.object_of(idle).expect("worker");
+    let publication = second
+        .scored_for(worker.as_ref())
+        .expect("sample")
+        .0
+        .publication;
+    let ended = store.deciding(|world| {
+        let (count, _) = world
+            .spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("count");
+        let tally = count.credits().tally.load();
+        let row = tally.get(&rank).expect("row");
+        row.release_counting(world.micros(at(5)), publication, 0)
+    });
+    assert_eq!(ended, 1, "the count moves behind a report as it is kept");
+}
+
 #[tokio::test]
 async fn keeps_loads_retry_finishes_delivering_unaffected_workers_before_yielding() {
     use std::sync::mpsc;

@@ -345,6 +345,7 @@ impl ToldLoads {
                     self.maybe_shrink();
                     self.cursor = cursor;
                     world.front().keep_loads_if_reads(newest, rev_before);
+                    count_behind(world, objects, newest);
                     return true;
                 }
                 full_scan = true;
@@ -421,6 +422,13 @@ pub(crate) fn tell(
     now: Instant,
 ) {
     world.applied().reported(newest, now);
+    if !world.spec().engine().keeps_loads() {
+        count_behind(world, objects, newest);
+    }
+}
+
+/// Runs after the keep under an engine that keeps reports: the count must match decisions' rows.
+fn count_behind(world: &StoreSnapshot, objects: &Objects<Members>, newest: &LoadSnapshot) {
     if world.spec().engine().counting_ended().next().is_none() {
         return;
     }

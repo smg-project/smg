@@ -308,6 +308,11 @@ impl RunningPrefillDecay {
 pub struct RunningPrefill<'a>(u32, Option<&'a RunningPrefillDecay>);
 
 impl<'a> RunningPrefill<'a> {
+    /// Tokens at `now` of a report read outside a snapshot. Each rank drains from its own sample
+    /// time, as no receipt freshness comes with the report.
+    pub fn of_report(load: &WorkerLoadResponse, at: Instant, now: Instant) -> Option<u32> {
+        prefill_parts(load, at, &[]).map(|(t, d)| d.map_or(t, |d| d.tokens_at(now)))
+    }
     #[inline]
     pub fn decay(self) -> Option<&'a RunningPrefillDecay> {
         self.1
