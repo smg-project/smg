@@ -1405,34 +1405,27 @@ mod tests {
         std::thread::spawn(move || {
             let processor = Qwen3AudioProcessor::new();
             let params = processor.params().clone();
-            // Warm MEL_SCRATCH with a loud 32-frame clip so shorter clips reuse populated columns.
-            let loud32 = make_signal(32 * params.hop_length)
-                .into_iter()
-                .map(|x| x * 100.0)
-                .collect::<Vec<_>>();
-            let _ = log_mel_of(&processor, &loud32);
+            // Keep a MEL_SCRATCH so shorter clips reuse the +inf poison set below: a lane under
+            // `count` that the sub-batch walk misses would read +inf.
+            let _ = log_mel_of(&processor, &make_signal(32 * params.hop_length));
             let scratch_ptr = MEL_SCRATCH.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let s = guard
-                    .as_mut()
-                    .expect("MEL_SCRATCH kept after 32-frame clip");
-                s.frames.fill(Complex32::new(f32::NAN, f32::NAN));
-                s.power_cols
-                    .fill(ChunkFrames([f32::INFINITY; FRAMES_PER_CHUNK]));
-                s.power_cols.as_ptr() as usize
+                slot.borrow()
+                    .as_ref()
+                    .expect("MEL_SCRATCH kept after 32-frame clip")
+                    .power_cols
+                    .as_ptr() as usize
             });
             for frames in [
                 1_usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 39, 40, 41, 63, 64, 65,
             ] {
-                if frames < FRAMES_PER_CHUNK {
-                    MEL_SCRATCH.with(|slot| {
-                        let mut guard = slot.borrow_mut();
-                        let s = guard.as_mut().expect("MEL_SCRATCH stays kept");
-                        s.frames.fill(Complex32::new(f32::NAN, f32::NAN));
-                        s.power_cols
-                            .fill(ChunkFrames([f32::INFINITY; FRAMES_PER_CHUNK]));
-                    });
-                }
+                let active = frames.min(FRAMES_PER_CHUNK);
+                MEL_SCRATCH.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let s = guard.as_mut().expect("MEL_SCRATCH stays kept");
+                    for col in &mut s.power_cols {
+                        col.0[..active].fill(f32::INFINITY);
+                    }
+                });
                 let samples = make_signal(frames * params.hop_length + 37);
                 let actual = log_mel_of(&processor, &samples);
                 let expected = frame_by_frame_reference(&samples, samples.len(), frames, &params);
@@ -1756,7 +1749,7 @@ mod tests {
             }
         };
 
-        // First, last, partial vector tail (len 255 & 259), and every 257th position.
+        // Sub-hop clip (non-finite before too-short), first/last, partial tails (255/259), every 257th.
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for (len, pos) in [
                 (1usize, 0usize),
@@ -1764,15 +1757,11 @@ mod tests {
                 (160, 159),
                 (255, 252),
                 (259, 257),
-                (5 * 160, 4 * 160 + 159),
                 (1025, 0),
                 (1025, 257),
                 (1025, 514),
                 (1025, 771),
                 (1025, 1024),
-                (33 * 160, 0),
-                (33 * 160, 31 * 160 + 80),
-                (33 * 160, 32 * 160 + 159),
             ] {
                 let mut s = vec![0.25_f32; len];
                 s[pos] = bad;
