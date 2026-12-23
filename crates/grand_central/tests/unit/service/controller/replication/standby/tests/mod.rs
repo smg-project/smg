@@ -146,6 +146,18 @@ fn batch(entry: &Entry) -> proto::ReplicationBatch {
     batch_of(std::slice::from_ref(entry), entry.at.seq)
 }
 
+fn stamped(
+    mut batch: proto::ReplicationBatch,
+    holder: &str,
+    stamp: u64,
+    term: u64,
+) -> proto::ReplicationBatch {
+    batch.acquired_by = holder.to_owned();
+    batch.acquired_at_micros = stamp;
+    batch.acquired_term = term;
+    batch
+}
+
 fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         first_seq: entries[0].at.seq,

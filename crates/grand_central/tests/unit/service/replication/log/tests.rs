@@ -1715,3 +1715,31 @@ fn a_status_entry_shares_the_list_of_models_it_was_handed() {
     };
     assert!(Arc::ptr_eq(models, &handed), "the handed list itself");
 }
+
+#[test]
+fn a_same_term_restart_rejects_reused_positions_in_holds_while_reading_from_the_floor_still_works()
+{
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    apply(&log, at(2, 3), 2);
+    assert!(log.holds(at(2, 3)));
+
+    log.restart(at(2, 3)).expect("same-term replacement");
+    assert!(
+        !log.holds(at(2, 3)),
+        "reused floor under same term must be rejected by holds"
+    );
+    let mut out = Vec::new();
+    assert_eq!(log.read(at(2, 3), 8, &mut out), Ok(()));
+    assert!(out.is_empty());
+
+    apply(&log, at(3, 3), 3);
+    assert!(!log.holds(at(2, 3)), "reused floor stays ambiguous");
+    assert!(log.holds(at(3, 3)), "writes past the reused position hold");
+    assert_eq!(log.read(at(2, 3), 8, &mut out), Ok(()));
+    assert_eq!(places(&out), [at(3, 3)]);
+
+    // A restart under a higher term does not collide with prior-term positions.
+    log.restart(at(3, 4)).expect("higher-term restart");
+    assert!(log.holds(at(3, 4)));
+}

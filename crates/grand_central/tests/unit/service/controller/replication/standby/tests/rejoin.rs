@@ -5,18 +5,7 @@ use super::{
     stream::{heartbeat, resync, standing_by_over, Bed, FIVE},
     *,
 };
-
-fn stamped(
-    mut batch: proto::ReplicationBatch,
-    holder: &str,
-    stamp: u64,
-    term: u64,
-) -> proto::ReplicationBatch {
-    batch.acquired_by = holder.to_owned();
-    batch.acquired_at_micros = stamp;
-    batch.acquired_term = term;
-    batch
-}
+use crate::service::elector::{LeaseRecord, MemoryLease};
 
 fn row_keys(follower: &Follower) -> Vec<String> {
     follower
@@ -417,51 +406,48 @@ async fn a_first_batch_from_an_unverified_cross_term_leader_asks_for_a_snapshot_
     );
 }
 
-#[tokio::test]
-async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snapshot_while_an_active_leader_refuses_it(
-) {
-    use crate::service::{
-        controller::{replication::election, Controller},
-        elector::{ConditionalWriteOutcome, LeaseBackend, LeaseRecord, MemoryLease},
-    };
+type Deposable = (
+    Elector,
+    watch::Sender<ElectionObservation>,
+    Standby,
+    Replica,
+    LeaseRecord,
+);
 
-    let build = |bed: &Bed, lease: MemoryLease| {
-        let elector = Elector::new(
-            Box::new(lease),
-            "leader-a@127.0.0.1:1",
-            ElectionSettings::default(),
-        )
-        .expect("valid settings");
-        let (standing, stood) = watch::channel(ElectionObservation::default());
-        let place = LeasePlace::File("shared".into());
-        let journal = journaled_from(&place, 0);
-        let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
-        let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
-        let (side, writer) = written(stood);
-        let shared = Shared::new(
-            "leader-a".to_owned(),
-            "127.0.0.1:1".to_owned(),
-            &elector,
-            side,
-            followed(journal),
-            (Arc::new(catalog), &place),
-            1,
-        )
-        .expect("deciders start");
-        let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
-        standby.quiet = FIVE;
-        (elector, standing, standby, own)
-    };
+fn deposable(bed: &Bed, lease: MemoryLease) -> Deposable {
+    use crate::service::controller::{replication::election, Controller};
 
-    let mut bed = Bed::new().await;
-    let mut lease = MemoryLease::new();
-    let (mut elector, standing, standby, (store_a, log_a)) = build(&bed, lease.clone());
+    let mut elector = Elector::new(
+        Box::new(lease),
+        "leader-a@127.0.0.1:1",
+        ElectionSettings::default(),
+    )
+    .expect("valid settings");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let place = LeasePlace::File("shared".into());
+    let journal = journaled_from(&place, 0);
+    let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
+    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
+    let (side, writer) = written(stood);
+    let shared = Shared::new(
+        "leader-a".to_owned(),
+        "127.0.0.1:1".to_owned(),
+        &elector,
+        side,
+        followed(journal),
+        (Arc::new(catalog), &place),
+        1,
+    )
+    .expect("deciders start");
+    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
+    standby.quiet = FIVE;
+
     let now = standby.lag.lag().origin;
     let Ok(TickOutcome::Acquired { term }) =
         elector.tick_with_readiness(now, true, |term, take, synced| {
-            let started = election::taken(&store_a, term, synced);
+            let started = election::taken(&own.0, term, synced);
             if started {
-                log_a.note_take(term, None, false, take.clone());
+                own.1.note_take(term, None, false, take.clone());
             }
             started
         })
@@ -469,13 +455,59 @@ async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snaps
         panic!("leader-a acquires term 1");
     };
     assert_eq!(term, 1);
+    let mine = elector.observed().expect("held record").clone();
+    (elector, standing, standby, own, mine)
+}
+
+fn depose(
+    elector: &mut Elector,
+    lease: &mut MemoryLease,
+    mine: &LeaseRecord,
+    bed: &Bed,
+    standing: &watch::Sender<ElectionObservation>,
+    standby: &Standby,
+) -> (Leader, String, Take) {
+    use crate::service::elector::{ConditionalWriteOutcome, LeaseBackend};
+
+    let now = standby.lag.lag().origin;
+    let holds_b = bed.holds("leader-b", 1);
+    let holder_b = holds_b.holder.clone();
+    let replacement = LeaseRecord {
+        holder: holder_b.clone(),
+        term: 1,
+        acquired_at_micros: mine.acquired_at_micros + 1,
+        renewed_at_micros: mine.renewed_at_micros + 1,
+        duration_ms: mine.duration_ms,
+        released_by: None,
+    };
+    assert_eq!(
+        lease.write(Some(mine), &replacement).expect("write"),
+        ConditionalWriteOutcome::Done
+    );
+    assert!(matches!(
+        elector.tick(now + Duration::from_millis(10)),
+        Ok(TickOutcome::Lost { term: 1, .. })
+    ));
+    standing.send_replace(holds_b);
+    let take_b = take(&holder_b, replacement.acquired_at_micros);
+    standby.lag.lag().tell(Some((&take_b, 1)));
+    let named_b = standby.shared.leader_elsewhere();
+    (named_b, holder_b, take_b)
+}
+
+#[tokio::test]
+async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snapshot_while_an_active_leader_refuses_it(
+) {
+    let mut bed = Bed::new().await;
+    let mut lease = MemoryLease::new();
+    let (mut elector, standing, standby, (store_a, log_a), mine) = deposable(&bed, lease.clone());
+    let now = standby.lag.lag().origin;
     let _ = standby.follower.objects.upsert(
         &store_a,
         facts("http://alpha:8000", 1),
         crate::store::Registrant::Control,
     );
     let head = log_a.head();
-    let mine = elector.observed().expect("held record").clone();
 
     let leader_b = journaled_from(&LeasePlace::File("shared".into()), 0);
     leader_b.0.set_term(1);
@@ -498,34 +530,14 @@ async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snaps
     assert!(log_a.leads(1).is_ok());
 
     // Now depose leader-a: leader-b takes the lease reusing term 1, closing leader-a's fence.
-    let holds_b = bed.holds("leader-b", 1);
-    let holder_b = holds_b.holder.clone();
-    let replacement = LeaseRecord {
-        holder: holder_b.clone(),
-        term: 1,
-        acquired_at_micros: mine.acquired_at_micros + 1,
-        renewed_at_micros: mine.renewed_at_micros + 1,
-        duration_ms: mine.duration_ms,
-        released_by: None,
-    };
-    assert_eq!(
-        lease.write(Some(&mine), &replacement).expect("write"),
-        ConditionalWriteOutcome::Done
-    );
-    assert!(matches!(
-        elector.tick(now + Duration::from_millis(10)),
-        Ok(TickOutcome::Lost { term: 1, .. })
-    ));
+    let (named_b, holder_b, take_b) =
+        depose(&mut elector, &mut lease, &mine, &bed, &standing, &standby);
     assert!(
         log_a.leads(1).is_ok(),
         "losing the lease closes the fence while leaving log leading until restore"
     );
 
-    standing.send_replace(holds_b);
     let lag = standby.lag.lag();
-    let take_b = take(&holder_b, replacement.acquired_at_micros);
-    lag.tell(Some((&take_b, 1)));
-    let named_b = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let stream_b = async {
         let mut opened = bed.opened().await;
@@ -571,17 +583,10 @@ async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snaps
 async fn a_deposed_leader_with_rate_limit_copies_restores_a_reused_term_snapshot_once_old_leases_drain(
 ) {
     use crate::{
-        service::{
-            controller::{
-                gateways::tests::lease,
-                policy::generations::Format,
-                replication::{
-                    election,
-                    tests::{rate_limit_passes, rate_limit_policy, reused_term_snapshot},
-                },
-                Controller,
-            },
-            elector::{ConditionalWriteOutcome, LeaseBackend, LeaseRecord, MemoryLease},
+        service::controller::{
+            gateways::tests::lease,
+            policy::generations::Format,
+            replication::tests::{rate_limit_passes, rate_limit_policy, reused_term_snapshot},
         },
         store::{GatewayId, LookOutcome},
     };
@@ -589,44 +594,9 @@ async fn a_deposed_leader_with_rate_limit_copies_restores_a_reused_term_snapshot
     let mut bed = Bed::new().await;
     bed.confirm_copies();
     let mut lease_store = MemoryLease::new();
-    let mut elector = Elector::new(
-        Box::new(lease_store.clone()),
-        "leader-a@127.0.0.1:1",
-        ElectionSettings::default(),
-    )
-    .expect("valid settings");
-    let (standing, stood) = watch::channel(ElectionObservation::default());
-    let place = LeasePlace::File("shared".into());
-    let journal = journaled_from(&place, 0);
-    let (store_a, log_a) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
-    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
-    let (side, writer) = written(stood);
-    let shared = Shared::new(
-        "leader-a".to_owned(),
-        "127.0.0.1:1".to_owned(),
-        &elector,
-        side,
-        followed(journal),
-        (Arc::new(catalog), &place),
-        1,
-    )
-    .expect("deciders start");
-    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
-    standby.quiet = FIVE;
-
+    let (mut elector, standing, standby, (store_a, _log_a), mine) =
+        deposable(&bed, lease_store.clone());
     let now = standby.lag.lag().origin;
-    let Ok(TickOutcome::Acquired { term }) =
-        elector.tick_with_readiness(now, true, |term, take, synced| {
-            let started = election::taken(&store_a, term, synced);
-            if started {
-                log_a.note_take(term, None, false, take.clone());
-            }
-            started
-        })
-    else {
-        panic!("leader-a acquires term 1");
-    };
-    assert_eq!(term, 1);
     let policy = rate_limit_policy();
     standby
         .shared
@@ -637,42 +607,25 @@ async fn a_deposed_leader_with_rate_limit_copies_restores_a_reused_term_snapshot
             Format::Yaml,
         )
         .expect("leader-a applies rate-limit policy");
-    let mine = elector.observed().expect("held record").clone();
 
     let (parts, cut_b) = reused_term_snapshot(true, &[policy], Some((17, 10)));
     assert_eq!(cut_b.term, 1);
 
     // Depose leader-a while leader-b reuses term 1, and hold an active old-term lease on file.
-    let holds_b = bed.holds("leader-b", 1);
-    let holder_b = holds_b.holder.clone();
-    let replacement = LeaseRecord {
-        holder: holder_b.clone(),
-        term: 1,
-        acquired_at_micros: mine.acquired_at_micros + 1,
-        renewed_at_micros: mine.renewed_at_micros + 1,
-        duration_ms: mine.duration_ms,
-        released_by: None,
-    };
-    assert_eq!(
-        lease_store.write(Some(&mine), &replacement).expect("write"),
-        ConditionalWriteOutcome::Done
+    let (named_b, holder_b, take_b) = depose(
+        &mut elector,
+        &mut lease_store,
+        &mine,
+        &bed,
+        &standing,
+        &standby,
     );
-    assert!(matches!(
-        elector.tick(now + Duration::from_millis(10)),
-        Ok(TickOutcome::Lost { term: 1, .. })
-    ));
-
     let mut record = lease(GatewayId(1), 1, now);
     record.term = 1;
     store_a.issue_decided(record, |_| ()).expect("old lease");
     let mut busy = store_a.at_work();
     assert_eq!(busy.look(), LookOutcome::Quiet);
-
-    standing.send_replace(holds_b);
     let lag = standby.lag.lag();
-    let take_b = take(&holder_b, replacement.acquired_at_micros);
-    lag.tell(Some((&take_b, 1)));
-    let named_b = standby.shared.leader_elsewhere();
 
     // While an old-term lease is still on file, the snapshot must not be acknowledged.
     let applied_busy = AtomicBool::new(false);
@@ -749,90 +702,33 @@ async fn a_deposed_leader_reports_spec_file_drift_after_a_same_term_replacement_
 ) {
     use crate::{
         document::operator::test_support::{LEAST_LOAD, RANDOM},
-        service::{
-            controller::{
-                policy::generations::Format,
-                replication::{election, tests::reused_term_snapshot},
-                Controller,
-            },
-            elector::{ConditionalWriteOutcome, LeaseBackend, LeaseRecord, MemoryLease},
+        service::controller::{
+            policy::generations::Format, replication::tests::reused_term_snapshot,
         },
     };
 
     let mut bed = Bed::new().await;
     bed.confirm_copies();
     let mut lease_store = MemoryLease::new();
-    let mut elector = Elector::new(
-        Box::new(lease_store.clone()),
-        "leader-a@127.0.0.1:1",
-        ElectionSettings::default(),
-    )
-    .expect("valid settings");
-    let (standing, stood) = watch::channel(ElectionObservation::default());
-    let place = LeasePlace::File("shared".into());
-    let journal = journaled_from(&place, 0);
-    let (store_a, log_a) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
-    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
-    let (side, writer) = written(stood);
-    let shared = Shared::new(
-        "leader-a".to_owned(),
-        "127.0.0.1:1".to_owned(),
-        &elector,
-        side,
-        followed(journal),
-        (Arc::new(catalog), &place),
-        1,
-    )
-    .expect("deciders start");
-    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
-    standby.quiet = FIVE;
-
+    let (mut elector, standing, standby, _own, mine) = deposable(&bed, lease_store.clone());
     let now = standby.lag.lag().origin;
-    let Ok(TickOutcome::Acquired { term }) =
-        elector.tick_with_readiness(now, true, |term, take, synced| {
-            let started = election::taken(&store_a, term, synced);
-            if started {
-                log_a.note_take(term, None, false, take.clone());
-            }
-            started
-        })
-    else {
-        panic!("leader-a acquires term 1");
-    };
-    assert_eq!(term, 1);
     standby
         .shared
         .generations
         .shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
-    let mine = elector.observed().expect("held record").clone();
 
     let (parts, cut_b) = reused_term_snapshot(true, &[LEAST_LOAD, RANDOM], None);
     assert_eq!(cut_b.term, 1);
 
-    let holds_b = bed.holds("leader-b", 1);
-    let holder_b = holds_b.holder.clone();
-    let replacement = LeaseRecord {
-        holder: holder_b.clone(),
-        term: 1,
-        acquired_at_micros: mine.acquired_at_micros + 1,
-        renewed_at_micros: mine.renewed_at_micros + 1,
-        duration_ms: mine.duration_ms,
-        released_by: None,
-    };
-    assert_eq!(
-        lease_store.write(Some(&mine), &replacement).expect("write"),
-        ConditionalWriteOutcome::Done
+    let (named_b, holder_b, take_b) = depose(
+        &mut elector,
+        &mut lease_store,
+        &mine,
+        &bed,
+        &standing,
+        &standby,
     );
-    assert!(matches!(
-        elector.tick(now + Duration::from_millis(10)),
-        Ok(TickOutcome::Lost { term: 1, .. })
-    ));
-
-    standing.send_replace(holds_b);
     let lag = standby.lag.lag();
-    let take_b = take(&holder_b, replacement.acquired_at_micros);
-    lag.tell(Some((&take_b, 1)));
-    let named_b = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let stream_b = async {
         let mut opened = bed.opened().await;

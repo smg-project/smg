@@ -747,13 +747,10 @@ impl Watching {
                     let place = *place;
                     let stamp = Log::stamp_at(self.restarts);
                     let feed = &self.source.feed;
-                    if !feed.log.same_restarts(&stamp) {
-                        return self.start_again();
-                    }
                     if self.source.term.is_none() && feed.behind(place) {
                         return Poll::Pending;
                     }
-                    if !feed.holds(place) {
+                    if !feed.log.same_restarts(&stamp) || !feed.holds(place) {
                         let another = self.source.term.is_some() && !feed.passed(place);
                         let (store, now) = (&self.source.store, now.into_std());
                         let first = !store.decides_nothing(now);

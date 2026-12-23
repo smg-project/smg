@@ -182,13 +182,15 @@ async fn a_resumed_watch_misses_no_same_position_restore_between_open_caught_up_
     assert!(resumed.next().await.is_none());
 
     // Case 2: opened, then a same-position restore lands before caught_up() is checked.
-    let mut opened = standby.watch(Start::After(at), &[]);
+    let standby_b = super::standby();
+    standby_b.follows(&leader_a);
+    let mut opened = standby_b.watch(Start::After(at), &[]);
     let leader_c = leader();
     leader_c.register(100, 1, "model-a");
     assert_eq!(leader_c.head(), at);
     let cut_c = leader_c.objects.checkpoint(&leader_c.store);
     assert!(matches!(
-        standby.follower.restore(cut_c, None, Default::default()),
+        standby_b.follower.restore(cut_c, None, Default::default()),
         Ok(true)
     ));
 
@@ -206,6 +208,72 @@ async fn a_resumed_watch_misses_no_same_position_restore_between_open_caught_up_
         "expected SnapshotRequired, got {word:?}"
     );
     assert!(opened.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_watch_reconnecting_after_a_same_position_restore_gets_snapshot_required() {
+    let leader_a = leader();
+    leader_a.register(0, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader_a);
+    let at = leader_a.head();
+
+    let leader_b = leader();
+    leader_b.register(99, 1, "model-a");
+    assert_eq!(leader_b.head(), at);
+    let cut_b = leader_b.objects.checkpoint(&leader_b.store);
+    assert!(matches!(
+        standby.follower.restore(cut_b, None, Default::default()),
+        Ok(true)
+    ));
+
+    // A gateway holding leader A's (term, seq) reconnects after B's restore: the reused floor is
+    // ambiguous and must not report caught_up or park.
+    let mut reconnected = standby.watch(Start::After(at), &[]);
+    assert!(
+        !reconnected.caught_up(),
+        "reconnecting at a reused floor after same-position restore must not report caught_up"
+    );
+    let word = time::timeout(BRIEF, reconnected.next())
+        .await
+        .expect("reconnected watch must emit SnapshotRequired instead of parking")
+        .expect("word")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(reconnected.next().await.is_none());
+
+    // Taking a fresh snapshot delivers B's rows and still tails subsequent writes from B's floor.
+    let mut fresh = standby.watch(Start::Snapshot, &[]);
+    let page = next(&mut fresh).await;
+    let Some(Event::Snapshot(rows)) = page.event else {
+        panic!("expected snapshot, got {page:?}");
+    };
+    assert_eq!(
+        rows.workers
+            .iter()
+            .map(|w| w.url.as_str())
+            .collect::<Vec<_>>(),
+        vec![key(99).as_str()]
+    );
+    let added = leader_b.register(101, 1, "model-a");
+    standby.follows(&leader_b);
+    let next_event = next(&mut fresh).await;
+    let Some(Event::Registered(row)) = next_event.event else {
+        panic!("expected registration after snapshot, got {next_event:?}");
+    };
+    assert_eq!(row.id, added.0);
+
+    // Positions written strictly past the reused position resume normally.
+    let after = leader_b.head();
+    assert!(after.seq > at.seq && after.term == at.term);
+    let resumed = standby.watch(Start::After(after), &[]);
+    assert!(
+        resumed.caught_up(),
+        "position strictly past reused floor must resume normally"
+    );
 }
 
 #[tokio::test]
@@ -455,34 +523,41 @@ async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take()
 
 #[tokio::test(start_paused = true)]
 async fn a_standby_that_takes_the_lead_over_no_row_holds_its_held_watch_on() {
-    let leader = leader();
-    let mut standby = standby();
-    standby.follows(&leader);
-    leader.register(1, 1, "model-a");
-    leader.register(2, 1, "model-a");
-    let lost = leader.head();
-    let mut stream = standby.watch(Start::After(lost), &[]);
-    parks(&mut stream, Waker::noop());
+    for restore_first in [false, true] {
+        let leader = leader();
+        let mut standby = standby();
+        standby.follows(&leader);
+        let empty = leader.objects.checkpoint(&leader.store);
+        leader.register(1, 1, "model-a");
+        leader.register(2, 1, "model-a");
+        let lost = leader.head();
+        let mut stream = standby.watch(Start::After(lost), &[]);
+        parks(&mut stream, Waker::noop());
+        if restore_first {
+            let restored = standby.follower.restore(empty, None, Default::default());
+            assert!(matches!(restored, Ok(true)), "{restored:?}");
+        }
 
-    assert_eq!(
-        standby.elector.tick(Instant::now()).expect("a tick"),
-        TickOutcome::Acquired { term: 2 }
-    );
-    // The take's own step opens the lead: the list's bound counts from there.
-    standby.store.lead_taken(2, true);
-    standby.store.set_term(2);
-    standby.store.lead_opened(clock());
-    standby.lag.forget();
-    standby.role.send_replace(Some(2));
-    parks(&mut stream, Waker::noop());
-    assert!(standby.store.decides_nothing(clock()));
-    time::sleep(MemoryStore::UNPROVEN_FOR + LOOK + QUARTER).await;
-    let word = next(&mut stream).await;
-    assert!(
-        matches!(word.event, Some(Event::SnapshotRequired(_))),
-        "{word:?}"
-    );
-    assert!(stream.next().await.is_none(), "one word, then the end");
+        assert_eq!(
+            standby.elector.tick(Instant::now()).expect("a tick"),
+            TickOutcome::Acquired { term: 2 }
+        );
+        // The take's own step opens the lead: the list's bound counts from there.
+        standby.store.lead_taken(2, true);
+        standby.store.set_term(2);
+        standby.store.lead_opened(clock());
+        standby.lag.forget();
+        standby.role.send_replace(Some(2));
+        parks(&mut stream, Waker::noop());
+        assert!(standby.store.decides_nothing(clock()));
+        time::sleep(MemoryStore::UNPROVEN_FOR + LOOK + QUARTER).await;
+        let word = next(&mut stream).await;
+        assert!(
+            matches!(word.event, Some(Event::SnapshotRequired(_))),
+            "{word:?}"
+        );
+        assert!(stream.next().await.is_none(), "one word, then the end");
+    }
 }
 
 #[tokio::test]

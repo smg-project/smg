@@ -125,6 +125,7 @@ pub(crate) struct Generations {
     /// The cut's term of a restore that stated no generation, `0` once a leader's document lands.
     lost: AtomicU64,
     synced_term: AtomicU64,
+    /// Term whose closed lead a restore replaced on this replica, `0` if none.
     replaced: AtomicU64,
     entered: watch::Sender<u64>,
 }
@@ -638,7 +639,8 @@ impl Generations {
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
         let standing = standing?;
-        // A cut under the term this replica led is no successor's either: silent.
+        // Silent until a successor's document stands: after a cut that stated none (`lost`), and
+        // under the term this replica led unless a restore replaced that lead (`replaced`).
         let lost = self.lost.load(Ordering::Relaxed);
         let synced = self.synced_term.load(Ordering::Relaxed);
         let replaced = led != 0 && self.replaced.load(Ordering::Relaxed) == led;

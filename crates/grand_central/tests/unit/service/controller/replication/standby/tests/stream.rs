@@ -417,14 +417,19 @@ async fn a_tls_standby_dials_the_replication_port_without_stating_a_principal() 
 #[tokio::test]
 async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowledged_there() {
     let mut bed = Bed::new().await;
-    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
     assert!(place.seq > 0 && place.term == 1, "{place:?}");
-    standing.send_replace(bed.holds("leader-1", 7));
+    let holds = bed.holds("leader-1", 7);
+    let writer = take(&holds.holder, 11);
+    standby
+        .follower
+        .log
+        .note_take(1, None, true, writer.clone());
+    standing.send_replace(holds);
     let named = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let script = async {
@@ -437,14 +442,24 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
             last_applied_term: 1,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
-            ..proto::ReplicaHello::default()
+            last_applied_acquired_at_micros: writer.stamp,
+            last_applied_acquired_by: writer.holder.clone(),
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
-        opened.says(proto::ReplicationBatch::default()).await;
+        opened
+            .says(stamped(
+                proto::ReplicationBatch::default(),
+                &writer.holder,
+                writer.stamp,
+                1,
+            ))
+            .await;
         leader.0.upsert(facts("http://b:8000", 1));
         leader.0.upsert(facts("http://c:8000", 1));
         for entry in entries(&leader.1, place) {
-            opened.says(batch(&entry)).await;
+            opened
+                .says(stamped(batch(&entry), &writer.holder, writer.stamp, 1))
+                .await;
             let seq = entry.at.seq;
             let ack = Frame::Ack(proto::ReplicationAck { seq });
             assert_eq!(opened.frame().await, Some(ack));
@@ -1602,20 +1617,27 @@ async fn a_later_take_that_matches_a_live_stream_keeps_it() {
 #[tokio::test]
 async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame() {
     let mut bed = Bed::new().await;
-    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let lag = Arc::clone(standby.lag.lag());
     follow(&standby.follower, &leader.1, lag.origin);
     let place = standby.follower.place();
+    let holds = bed.holds("leader-1", 1);
+    let writer = take(&holds.holder, 11);
+    standby
+        .follower
+        .log
+        .note_take(1, None, true, writer.clone());
     let (stop, stopped) = watch::channel(false);
-    standing.send_replace(bed.holds("leader-1", 1));
+    standing.send_take(holds, &writer);
     let mut turns = lag.turns();
     let mut running = JoinSet::new();
     running.spawn(standby.run(stopped));
     let mut first = bed.opened().await;
     assert!(matches!(first.frame().await, Some(Frame::Hello(_))));
-    first.says(heartbeat(place)).await;
+    first
+        .says(stamped(heartbeat(place), &writer.holder, writer.stamp, 1))
+        .await;
     timeout(FIVE, turns.changed())
         .await
         .expect("the first stream's frame")
@@ -1627,15 +1649,24 @@ async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame
         panic!("the next hello");
     };
     assert_eq!(
-        (hello.last_applied_term, hello.last_applied_seq),
-        (place.term, place.seq)
+        (
+            hello.last_applied_term,
+            hello.last_applied_seq,
+            hello.last_applied_acquired_at_micros,
+            hello.last_applied_acquired_by.as_str(),
+        ),
+        (place.term, place.seq, writer.stamp, writer.holder.as_str())
     );
     assert!(lag.synced(lag.origin), "the frame outlived the stream");
     let syncs = lag.syncs();
-    second.says(heartbeat(place)).await;
+    second
+        .says(stamped(heartbeat(place), &writer.holder, writer.stamp, 1))
+        .await;
     leader.0.upsert(facts("http://b:8000", 1));
     let entry = entries(&leader.1, place).remove(0);
-    second.says(batch(&entry)).await;
+    second
+        .says(stamped(batch(&entry), &writer.holder, writer.stamp, 1))
+        .await;
     let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
     assert_eq!(second.frame().await, Some(ack), "the same stream goes on");
     assert!(

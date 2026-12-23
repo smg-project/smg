@@ -1186,9 +1186,7 @@ impl Standby {
         } else {
             self.follower.log.place_with_take()
         };
-        let (last_applied_acquired_at_micros, last_applied_acquired_by) = hello_take
-            .as_ref()
-            .map_or((0, String::new()), |take| (take.stamp, take.holder.clone()));
+        let taken = hello_take.as_ref();
         let hello = proto::ReplicaHello {
             replica_id: self.shared.controller_id.clone(),
             last_applied_seq: place.seq,
@@ -1199,19 +1197,18 @@ impl Standby {
             last_applied_term: place.term,
             settings_digest: self.shared.replica_digest(place.seq),
             rate_limit_copies: true,
-            last_applied_acquired_at_micros,
-            last_applied_acquired_by,
+            last_applied_acquired_at_micros: taken.map_or(0, |t| t.stamp),
+            last_applied_acquired_by: taken.map_or_else(String::new, |t| t.holder.clone()),
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
         self.follower.report_spending(place, request.metadata_mut());
         let opened = client.replicate(request);
-        let (mut batches, take_verified) = match timeout(self.quiet, opened).await {
+        let (take_verified, mut batches) = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
                 let has = |key| opened.metadata().get(key).is_some_and(|v| v == "1");
-                let (copies, verified) = (has(RATE_LIMIT_COPIES), has(TAKE_VERIFIED));
-                self.follower.expect_copies(copies);
-                (opened.into_inner(), verified)
+                self.follower.expect_copies(has(RATE_LIMIT_COPIES));
+                (has(TAKE_VERIFIED), opened.into_inner())
             }
             Ok(Err(status)) => return Ended::refused(&status, false),
             Err(_quiet) => return Ended::waits(false, self.silent("opened no stream")),

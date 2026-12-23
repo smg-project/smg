@@ -238,6 +238,7 @@ struct Ring {
     adoptions: u32,
     landed: Option<u32>,
     restarts: u64,
+    reused: (u64, u64),
     #[cfg(feature = "controller")]
     retired: u64,
     leads: bool,
@@ -341,6 +342,7 @@ impl Log {
                 adoptions: 0,
                 landed: None,
                 restarts: 0,
+                reused: (0, 0),
                 #[cfg(feature = "controller")]
                 retired: 0,
                 leads: false,
@@ -458,7 +460,9 @@ impl Log {
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
     /// that position under that term and retains every event after it.
     pub fn holds(&self, at: Position) -> bool {
-        (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
+        let ring = self.ring.lock();
+        let reused = at.term != 0 && ring.reused.0 == at.term && at.seq <= ring.reused.1;
+        (at.term != 0 || at.seq == 0) && !reused && ring.continues(at)
     }
 
     #[cfg(feature = "controller")]
@@ -748,6 +752,10 @@ impl Log {
         if at.term == 0 || at.term < term || (ring.leads && at.term == term) {
             return Err(LogPositionLost);
         }
+        if at.term == term {
+            let prev = (ring.reused.0 == term).then_some(ring.reused.1);
+            ring.reused = (term, prev.unwrap_or(0).max(ring.head.seq).max(at.seq));
+        }
         ring.watched.restart(at);
         ring.head = at;
         ring.adopting = None;
@@ -767,9 +775,8 @@ impl Log {
 
     pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, followed: bool, take: Take) {
         let mut ring = self.ring.lock();
-        if (!followed || self.leads_in(&ring, term).is_err())
-            && floor.is_none_or(|at| ring.watched.floor == at)
-        {
+        let ok = !followed || self.leads_in(&ring, term).is_err();
+        if ok && floor.is_none_or(|at| ring.watched.floor == at) {
             ring.watched.note_take(term, take);
         }
     }
@@ -815,29 +822,20 @@ impl Log {
         (ring.head, ring.watched.take_for(ring.head.term).cloned())
     }
 
-    pub(crate) fn join_at(
-        &self,
-        at: Position,
-        term: u64,
-        led: &Take,
-        stated: Option<&Take>,
-    ) -> JoinPlace {
+    pub(crate) fn join_at(&self, at: Position, t: u64, led: &Take, by: Option<&Take>) -> JoinPlace {
+        use JoinPlace::{Held, Missing, OtherTake, Unvouched};
         let ring = self.ring.lock();
-        if at == Position::default() {
-            if ring.watched.floor == ring.first {
-                return JoinPlace::Held(ring.first);
-            }
-            return JoinPlace::Missing;
+        if at == Position::default() && ring.watched.floor == ring.first {
+            return Held(ring.first);
         }
         if at.term == 0 || !ring.continues(at) {
-            return JoinPlace::Missing;
+            return Missing;
         }
-        let own = || (at.term == term && self.leads_in(&ring, term).is_ok()).then_some(led);
-        let written = ring.watched.take_for(at.term).or_else(own);
-        match (written, stated) {
-            (Some(written), Some(stated)) if written == stated => JoinPlace::Held(at),
-            (Some(_), Some(_)) => JoinPlace::OtherTake,
-            _ => JoinPlace::Unvouched,
+        let own = || (at.term == t && self.leads_in(&ring, t).is_ok()).then_some(led);
+        match (ring.watched.take_for(at.term).or_else(own), by) {
+            (Some(w), Some(s)) if w == s => Held(at),
+            (Some(_), Some(_)) => OtherTake,
+            _ => Unvouched,
         }
     }
 }
