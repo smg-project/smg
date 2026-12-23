@@ -100,8 +100,8 @@ const fn uncounted_bit(rule: usize) -> u64 {
 const NOT_READY: u64 = uncounted_bit(put_out::RULES);
 const UNCOUNTED: u64 =
     NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
-/// The engine holds no load record of the worker: the overload veto leaves
-/// out the load limits that read one ([`LoadLimits::report_rules`]).
+/// The engine holds no load record of the worker: report-only limits do not
+/// veto it ([`LoadLimits::report_rules`]), and report-reading limits count no worker.
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
@@ -261,15 +261,19 @@ impl LoadLimitRule {
         &self,
         id: WorkerId,
         ranks: (u16, u16),
-        (window, report): (Option<u32>, Option<&(StatedReport, u64)>),
+        (window, report, idle_missing): (Option<u32>, Option<&(StatedReport, u64)>, bool),
         cells: &[SignalCell],
         now_micros: u64,
         stated_out: &Stated,
     ) -> Option<(f64, f64, f64, f64)> {
+        let absent = report.is_none() && idle_missing;
         let mut used = 0.0;
         if self.loads {
-            let (stated, _) = report?;
-            used = self.terms.report_sum(&stated.row)?;
+            if let Some((stated, _)) = report {
+                used = self.terms.report_sum(&stated.row)?;
+            } else if !absent {
+                return None;
+            }
         }
         let reported = used;
         let mut sends = 0.0;
@@ -320,7 +324,7 @@ impl LoadLimitRule {
             }
         }
         let (used, bound, reported) = if !self.signals.is_empty() || self.capacity.is_some() {
-            self.by_own((used, reported), cells, now_micros, window)?
+            self.by_own((used, reported), cells, now_micros, window, absent)?
         } else {
             (used, self.bound, reported)
         };
@@ -336,19 +340,23 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         window: Option<u32>,
+        absent: bool,
     ) -> Option<(f64, f64, f64)> {
         let facts = RequestFacts {
             now_micros,
             ..RequestFacts::default()
         };
-        for (signal, coefficient) in &*self.signals {
-            let value = signal.among(cells, signal.oldest(&facts))?;
-            let value = if value < 0.0 { 0.0 } else { value };
-            used += value * coefficient;
-            reported += value * coefficient;
+        if !absent {
+            for (signal, coefficient) in &*self.signals {
+                let value = signal.among(cells, signal.oldest(&facts))?;
+                let value = if value < 0.0 { 0.0 } else { value };
+                used += value * coefficient;
+                reported += value * coefficient;
+            }
         }
         let capacity = match &self.capacity {
             None => return Some((used, self.bound, reported)),
+            Some(OwnLimit::Signal(_)) if absent => return Some((used, f64::INFINITY, reported)),
             Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
             Some(OwnLimit::RunningWindow) => {
                 let bound = |window| percent_of(f64::from(window), self.rest);
@@ -683,7 +691,7 @@ impl LoadLimits {
             if rule.reads_request() {
                 request_pools |= pool;
             }
-            if rule.reads_report() {
+            if rule.reads_report() && !rule.reads_sends() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
             if !rule.reads_sends() {
@@ -1993,7 +2001,9 @@ impl Held {
             m.load_limits.limits().any(|(r, _)| {
                 r.pool == m.pool
                     && matches!(r.capacity, Some(OwnLimit::RunningWindow))
-                    && (!r.loads || report.is_some())
+                    && (!r.loads
+                        || report.is_some()
+                        || (r.reads_sends() && !m.load_limits.counts_nothing(r)))
             })
         });
         let window = if needs_window {
@@ -2056,24 +2066,29 @@ impl Held {
                 if at < prev_parts.len() {
                     prev_parts[at] = part.map(|(u, c, _, _)| (u, c));
                 }
+                let idle_missing = rule.reads_sends() && !load_limits.counts_nothing(rule);
                 *part = rule.part(
                     id,
                     ranks,
-                    (window, report.as_ref()),
+                    (window, report.as_ref(), idle_missing),
                     cells,
                     now_micros,
                     stated,
                 );
+                if rule.reads_report() && report.is_none() {
+                    is |= UNREPORTED;
+                }
                 let Some((used, cap, sends, _)) = *part else {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
-                    if rule.reads_report() && report.is_none() {
-                        is |= UNREPORTED;
-                    }
                     continue;
                 };
-                if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
+                if ready
+                    && !(rule.reads_report() && report.is_none())
+                    && rule.unbound(cap)
+                    && member.warned & (1 << at) == 0
+                {
                     to_warn |= 1 << at;
                 }
                 if rule.reads_sends() {
@@ -2448,11 +2463,11 @@ impl Held {
         rule: &LoadLimitRule,
         held: &mut (f64, f64, u32),
     ) {
-        for member in self
-            .of
-            .iter()
-            .filter(|member| member.since.stands_in(limits, rule.pool))
-        {
+        let needs_report = rule.reads_report();
+        for member in self.of.iter().filter(|member| {
+            member.since.stands_in(limits, rule.pool)
+                && (!needs_report || member.since.load.over.load(Relaxed) & UNREPORTED == 0)
+        }) {
             if let Some(Some((used, cap, _, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -2586,9 +2601,10 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
-    /// Keys whose last report read or restate failed, with any unread request snapshot;
-    /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
-    /// when a pass that reread and restated it ends, so an unwind keeps it (rebind/retire remove it).
+    /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
+    /// snapshot; publications and sweeps force them, never `Update::Refresh`. A continuing key
+    /// leaves only when a pass that reread and restated it ends, so an unwind keeps it (retire
+    /// and a join's rebind remove it).
     retry: RetryMap,
     share_changed: bool,
 }
@@ -3626,7 +3642,7 @@ impl Admitted {
                     if !held.holds(worker) {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
-                        // object. A sweep reads no report: a later snapshot must supply it.
+                        // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
                         let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
                         retry.remove(&key);
@@ -3988,7 +4004,11 @@ impl Admitted {
                             by_url,
                             expiries,
                         );
-                        retry.remove(key);
+                        if is_sweep {
+                            retry.insert(*key, None);
+                        } else {
+                            retry.remove(key);
+                        }
                         if woke {
                             **deferred_reopened = true;
                         }

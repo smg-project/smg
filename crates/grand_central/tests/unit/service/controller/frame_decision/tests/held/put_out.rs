@@ -52,7 +52,6 @@ pub(super) fn granting_at(
     let written = serde_json::json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 8,
             "queues": queues,

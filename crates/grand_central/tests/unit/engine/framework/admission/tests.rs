@@ -4040,7 +4040,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000}]}}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
     );
@@ -4055,7 +4055,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000}]}}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
     );
@@ -4090,7 +4090,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
                 "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"gate":{{"load_limits":{{"decode":[{{"limit":1,"metrics":[{{"name":"{metric}"}}]}}]}},
-                    "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},
                         "queues":[{{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"{order}"}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
         ));
@@ -4107,7 +4107,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
             "bindings":[
                 {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -4125,7 +4125,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000,"order":"fifo"}]}}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
     );
@@ -4135,19 +4135,17 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
         "fifo with sent.requests needs no prompt size"
     );
 
-    let pair_count_only = parse(
+    let pair_unscheduled = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"count-only","retry_after_s":{"min":1,"max":5},
-                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]}}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
     );
     assert_eq!(
-        sizes(&pair_count_only),
+        sizes(&pair_unscheduled),
         (false, false, false, false),
-        "count-only scheduler queues hold nothing and need no prompt size"
+        "an unscheduled load limit holds nothing and needs no prompt size"
     );
 
     let quiet_pair_over_sized_single = parse(
@@ -4155,7 +4153,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
             "bindings":[
                 {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -4174,7 +4172,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
             "bindings":[
                 {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -4193,7 +4191,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
             "bindings":[
                 {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -4213,7 +4211,7 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
             "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
             "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
                     "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
             "bindings":[
                 {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -4317,7 +4315,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
@@ -4326,13 +4324,11 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
             true,
         ),
         (
-            "prefill sent.tokens count-only",
+            "prefill sent.tokens unscheduled",
             r#"{"apiVersion":"smg.policy/v1","generation":1,
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
-                    "scheduler":{"mode":"count-only","retry_after_s":{"min":1,"max":5},
-                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
                     {"match":{"model":"*"},"profile":"p"}
@@ -4345,7 +4341,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
@@ -4401,7 +4397,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"decode":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
@@ -4415,7 +4411,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
@@ -4429,7 +4425,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
@@ -4487,7 +4483,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000}]}}},
                 "bindings":[
                     {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -4502,7 +4498,7 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                 "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                 "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
-                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
                         "queues":[{"size":4,"timeout_ms":60000}]}}},
                 "bindings":[
                     {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -5198,7 +5194,6 @@ fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
     let admission: Admission = serde_json::from_value(json!({
         "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

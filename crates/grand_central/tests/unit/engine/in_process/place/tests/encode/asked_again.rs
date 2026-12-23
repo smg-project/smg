@@ -120,7 +120,6 @@ fn a_synchronous_ticket_wake_during_an_encode_decision_keeps_the_prefill_turn() 
             "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

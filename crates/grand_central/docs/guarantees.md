@@ -74,7 +74,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   So are incompatible pair or encode workers in a host's own process.
 
 - No built-in stage emits a queue ticket.
-  The engine over worker lists answers one under an admission in `enforce`, where its host holds requests.
+  The engine over worker lists answers one under an admission with a written `scheduler`, where its host holds requests.
 
 - Hosts decide how to map sheds to request status and retry behavior.
 
