@@ -5430,10 +5430,13 @@ mod fast_json {
     use serde::Deserialize;
 
     use super::{
-        read_responses_serde_field, wire_default_responses_request,
-        wire_default_responses_request_with, write_fresh_responses_field, ResponseInput,
-        ResponsesRequest, ResponsesRequestField,
+        push_input_item, read_responses_serde_field, wire_default_responses_request,
+        wire_default_responses_request_with, write_fresh_responses_field, Detail, FileDetail,
+        MessagePhase, ResponseContentPart, ResponseInput, ResponseInputOutputItem,
+        ResponsesRequest, ResponsesRequestField, SimpleInputMessageTypeTag, StringOrContentParts,
+        SummaryTextContent,
     };
+    use crate::rerank::fast_json::{read_str_body, unescape_json_str};
 
     pub(crate) type ResponsesPoll = std::task::Poll<
         Result<crate::validated::ValidatedJson<ResponsesRequest>, axum::response::Response>,
@@ -5476,10 +5479,8 @@ mod fast_json {
         #[cold]
         #[inline(never)]
         fn read_escaped(&mut self, quote_pos: usize) -> Option<String> {
-            let mut stream = serde_json::Deserializer::from_str(self.text.get(quote_pos..)?)
-                .into_iter::<String>();
-            let text = stream.next()?.ok()?;
-            self.pos = quote_pos + stream.byte_offset();
+            let (text, rest) = unescape_json_str(self.text.get(quote_pos..)?)?;
+            self.pos = self.text.len() - rest.len();
             Some(text)
         }
 
@@ -5521,6 +5522,40 @@ mod fast_json {
             None
         }
 
+        fn eat(&mut self, b: u8) -> Option<()> {
+            (self.skip_ws()? == b).then(|| self.pos += 1)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_str_slow(&mut self) -> Option<Cow<'a, str>> {
+            self.read_str()
+        }
+
+        #[inline(always)]
+        fn swar_str(&mut self) -> Option<Cow<'a, str>> {
+            let rest = self.text.get(self.pos + 1..)?;
+            if let Some((v, _)) = rest.get(..rest.len().min(64)).and_then(read_str_body) {
+                self.pos += v.len() + 2;
+                return Some(Cow::Borrowed(v));
+            }
+            self.read_str_slow()
+        }
+
+        fn swar_key(&mut self) -> Option<Cow<'a, str>> {
+            let k = (self.skip_ws()? == b'"').then(|| self.swar_str())??;
+            self.eat(b':').map(|()| k)
+        }
+
+        #[inline(always)]
+        fn opt_str(&mut self) -> Option<Option<Cow<'a, str>>> {
+            match self.skip_ws()? {
+                b'"' => self.swar_str().map(Some),
+                b'n' if self.text[self.pos..].starts_with("null") => Some((self.pos += 4, None).1),
+                _ => None,
+            }
+        }
+
         #[inline]
         fn read_opt_bool(&mut self) -> Option<Option<bool>> {
             let _ = self.skip_ws()?;
@@ -5532,6 +5567,11 @@ mod fast_json {
             };
             self.pos += n;
             Some(v)
+        }
+
+        fn more(&mut self, close: u8) -> Option<bool> {
+            let b = self.skip_ws()?;
+            (b == b',' || b == close).then(|| (self.pos += 1, b == b',').1)
         }
 
         #[inline(always)]
@@ -5565,6 +5605,11 @@ mod fast_json {
     #[cold]
     #[inline(never)]
     fn exceeds_depth(bytes: &[u8], max_depth: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (chunks, rem) = bytes.as_chunks::<224>();
+        if chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) <= max_depth {
+            return false;
+        }
         let (mut depth, mut i) = (0usize, 0usize);
         while let Some(&b) = bytes.get(i) {
             i += 1;
@@ -5593,13 +5638,256 @@ mod fast_json {
         false
     }
 
-    #[inline(always)]
-    fn slice_has_brace(slice: &[u8]) -> bool {
-        let (chunks, rem) = slice.as_chunks::<16>();
-        chunks
-            .iter()
-            .any(|c| c.iter().fold(false, |h, &b| h | ((b | 0x20) == b'{')))
-            || rem.iter().any(|&b| (b | 0x20) == b'{')
+    macro_rules! field {
+        ($seen:expr, $b:expr, $e:expr) => {{
+            ($seen & (1u16 << $b) == 0).then(|| $seen |= 1u16 << $b)?;
+            $e
+        }};
+    }
+
+    fn parse_detail(cur: &mut Cursor<'_>) -> Option<(Option<Detail>, Option<FileDetail>)> {
+        let tag = if cur.eat(b'{').is_some() {
+            let k = cur.swar_key()?;
+            if cur.eat(b'{').is_some() {
+                cur.eat(b'}')?;
+            } else if cur.opt_str()?.is_some() {
+                return None;
+            }
+            (cur.eat(b'}')?, Some(k)).1
+        } else {
+            cur.opt_str()?
+        };
+        Some(match tag.as_deref() {
+            None => (None, None),
+            Some("auto") => (Some(Detail::Auto), Some(FileDetail::Auto)),
+            Some("low") => (Some(Detail::Low), Some(FileDetail::Low)),
+            Some("high") => (Some(Detail::High), Some(FileDetail::High)),
+            Some("original") => (Some(Detail::Original), None),
+            _ => return None,
+        })
+    }
+
+    fn parse_arr<T>(c: &mut Cursor<'_>, f: fn(&mut Cursor<'_>) -> Option<T>) -> Option<Vec<T>> {
+        if c.eat(b'[').is_none() {
+            return c.opt_str()?.is_none().then(Vec::new);
+        }
+        if c.eat(b']').is_some() {
+            return Some(Vec::new());
+        }
+        let v0 = f(c)?;
+        if !c.more(b']')? {
+            return Some(vec![v0]);
+        }
+        let mut out = vec![v0, f(c)?];
+        while c.more(b']')? {
+            out.push(f(c)?);
+        }
+        Some(out)
+    }
+
+    fn parse_part(cur: &mut Cursor<'_>) -> Option<ResponseContentPart> {
+        use ResponseContentPart as P;
+        cur.eat(b'{')?;
+        let (mut seen, mut kind, mut det) = (0u16, 0u8, (None, None));
+        let mut s = [const { None }; 5];
+        while {
+            match cur.swar_key()?.as_ref() {
+                "type" => field!(seen, 0, {
+                    kind = match cur.opt_str()?.as_deref()? {
+                        "input_text" => 1,
+                        "output_text" => 2,
+                        "input_image" => 3,
+                        "input_file" => 4,
+                        "refusal" => 5,
+                        _ => return None,
+                    };
+                }),
+                "annotations" => field!(seen, 3, cur.eat(b'[').and_then(|()| cur.eat(b']'))?),
+                "detail" => field!(seen, 4, det = parse_detail(cur)?),
+                "text" => field!(seen, 1, s[0] = cur.opt_str()?),
+                "refusal" => field!(seen, 2, s[0] = cur.opt_str()?),
+                "file_id" => field!(seen, 5, s[1] = cur.opt_str()?),
+                "image_url" => field!(seen, 6, s[2] = cur.opt_str()?),
+                "file_url" => field!(seen, 7, s[2] = cur.opt_str()?),
+                "file_data" => field!(seen, 8, s[3] = cur.opt_str()?),
+                "filename" => field!(seen, 9, s[4] = cur.opt_str()?),
+                _ => return None,
+            }
+            cur.more(b'}')?
+        } {}
+        let [t, file_id, file_url, file_data, filename] = s.map(|c| c.map(Cow::into_owned));
+        Some(match kind {
+            1 if seen == 3 => P::InputText { text: t? },
+            2 if (seen & 3) == 3 && (seen & !11) == 0 => P::OutputText {
+                text: t?,
+                annotations: Vec::new(),
+                logprobs: None,
+            },
+            3 if (seen & !113) == 0 => P::InputImage {
+                detail: det.0,
+                file_id,
+                image_url: file_url,
+            },
+            4 if (seen & !945) == 0 && (det.0.is_none() || det.1.is_some()) => P::InputFile {
+                detail: det.1,
+                file_data,
+                file_id,
+                file_url,
+                filename,
+            },
+            5 if seen == 5 => P::Refusal { refusal: t? },
+            _ => return None,
+        })
+    }
+
+    fn parse_summary_item(c: &mut Cursor<'_>) -> Option<SummaryTextContent> {
+        let ((), k0, v0) = (c.eat(b'{')?, c.swar_key()?, c.opt_str()??);
+        let ((), k1, v1, ()) = (c.eat(b',')?, c.swar_key()?, c.opt_str()??, c.eat(b'}')?);
+        let text = match (k0.as_ref(), k1.as_ref()) {
+            ("type", "text") if v0 == "summary_text" => v1.into_owned(),
+            ("text", "type") if v1 == "summary_text" => v0.into_owned(),
+            _ => return None,
+        };
+        Some(SummaryTextContent::SummaryText { text })
+    }
+
+    fn push_hot_item(cur: &mut Cursor<'_>, out: &mut Vec<ResponseInputOutputItem>) -> Option<()> {
+        use ResponseInputOutputItem as I;
+        use StringOrContentParts as S;
+        cur.eat(b'{')?;
+        let (mut seen, mut kind, mut phase) = (0u16, 0u8, None);
+        let (mut s, mut tp, mut summary) = ([const { None }; 6], [const { None }; 2], Vec::new());
+        while {
+            match cur.swar_key()?.as_ref() {
+                "type" => field!(seen, 0, {
+                    kind = match cur.opt_str()?.as_deref()? {
+                        "message" => 1,
+                        "reasoning" => 2,
+                        "function_call" => 3,
+                        "function_call_output" => 4,
+                        _ => return None,
+                    };
+                }),
+                k @ ("content" | "output") => field!(seen, if k == "content" { 3 } else { 10 }, {
+                    tp[usize::from(k != "content")] = match cur.skip_ws()? {
+                        b'"' => Some(S::String(cur.swar_str()?.into_owned())),
+                        b'n' => cur.opt_str()?.is_none().then_some(None)?,
+                        b'[' => Some(S::Array(parse_arr(cur, parse_part)?)),
+                        _ => return None,
+                    };
+                }),
+                "summary" => field!(seen, 6, summary = parse_arr(cur, parse_summary_item)?),
+                "id" => field!(seen, 1, s[0] = cur.opt_str()?),
+                "role" => field!(seen, 2, s[1] = cur.opt_str()?),
+                "phase" => field!(seen, 4, {
+                    phase = match cur.opt_str()?.as_deref() {
+                        None => None,
+                        Some("commentary") => Some(MessagePhase::Commentary),
+                        Some("final_answer") => Some(MessagePhase::FinalAnswer),
+                        _ => return None,
+                    };
+                }),
+                "status" => field!(seen, 5, s[2] = cur.opt_str()?),
+                "call_id" => field!(seen, 7, s[3] = cur.opt_str()?),
+                "name" => field!(seen, 8, s[4] = cur.opt_str()?),
+                "arguments" => field!(seen, 9, s[5] = cur.opt_str()?),
+                _ => return None,
+            }
+            cur.more(b'}')?
+        } {}
+        let [id, role, status, call_id, name, args] = s.map(|c| c.map(Cow::into_owned));
+        let ([c, output], caller, namespace, encrypted_content) = (tp, None, None, None);
+        let no_c = c.is_none() || matches!(&c, Some(S::Array(p)) if p.is_empty());
+        out.push(match kind {
+            0 | 1 if (seen & 12) == 12 && (seen & !29) == 0 => I::SimpleInputMessage {
+                content: c?,
+                role: role?,
+                r#type: (kind == 1).then_some(SimpleInputMessageTypeTag::Message),
+                phase,
+            },
+            1 if (seen & 15) == 15 && (seen & !63) == 0 => match c? {
+                S::Array(content) => I::Message {
+                    id: id?,
+                    role: role?,
+                    status,
+                    phase,
+                    content,
+                },
+                S::String(_) => return None,
+            },
+            2 if (seen & !107) == 0 && no_c => I::Reasoning {
+                id,
+                summary,
+                content: Vec::new(),
+                encrypted_content,
+                status,
+            },
+            3 if (seen & 897) == 897 && (seen & !1955) == 0 => I::FunctionToolCall {
+                id,
+                call_id: call_id?,
+                caller,
+                name: name?,
+                namespace,
+                arguments: args?,
+                status,
+                output: match output {
+                    None => None,
+                    Some(S::String(v)) => Some(v),
+                    Some(S::Array(_)) => return None,
+                },
+            },
+            4 if (seen & 1025) == 1025 && (seen & !1443) == 0 => I::FunctionCallOutput {
+                id,
+                call_id,
+                caller,
+                name,
+                namespace,
+                status,
+                output: output?,
+            },
+            _ => return None,
+        });
+        Some(())
+    }
+
+    #[cold]
+    fn resume_one_item(cur: &mut Cursor<'_>, item_start: usize) -> Option<ResponseInputOutputItem> {
+        struct One(ResponseInputOutputItem);
+        impl<'de> Deserialize<'de> for One {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let mut v = Vec::with_capacity(1);
+                push_input_item(d, &mut v)?;
+                v.pop()
+                    .map(Self)
+                    .ok_or_else(|| serde::de::Error::custom(""))
+            }
+        }
+        cur.pos = item_start;
+        let r = &cur.text.as_bytes()[item_start..];
+        (cur.depth_safe || r.len() < 252 || !exceeds_depth(r, 125))
+            .then(|| cur.depth_safe = true)?;
+        let _guard = crate::kind_read::enter_direct::<ResponsesRequest>();
+        cur.resume_value::<One>().map(|v| v.0)
+    }
+
+    #[inline(never)]
+    fn parse_input_items(cur: &mut Cursor<'_>) -> Option<Option<Vec<ResponseInputOutputItem>>> {
+        cur.eat(b'[')?;
+        let mut items = Vec::new();
+        if cur.eat(b']').is_some() {
+            return Some(Some(items));
+        }
+        while {
+            let start = cur.pos;
+            if push_hot_item(cur, &mut items).is_none() {
+                if items.is_empty() {
+                    return Some(None);
+                }
+                items.push(resume_one_item(cur, start)?);
+            }
+            cur.more(b']')?
+        } {}
+        Some(Some(items))
     }
 
     #[inline(never)]
@@ -5612,26 +5900,22 @@ mod fast_json {
     }
 
     #[inline(never)]
-    fn poll_serde_direct<const TAG: u8>(bytes: bytes::Bytes) -> ResponsesPoll {
+    fn poll_serde_direct<const TAG: u8>(text: &str) -> ResponsesPoll {
         let mut out = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
             wire_default_responses_request(),
         )));
         let mut ok = false;
-        if let (Ok(text), std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)))) =
-            (std::str::from_utf8(&bytes), &mut out)
-        {
+        if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut out {
             let mut de = serde_json::Deserializer::from_str(text);
             let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
             ok = req.deserialize_into(&mut de).is_ok() && de.end().is_ok();
             drop(guard);
         }
         if ok {
-            drop(bytes);
             check_poll(&mut out);
             return out;
         }
-        drop(out);
-        crate::validated::poll_stock_ready(bytes)
+        std::task::Poll::Pending
     }
 
     #[inline(never)]
@@ -5639,11 +5923,18 @@ mod fast_json {
         cursor: &mut Cursor<'_>,
         slot: &mut PollSlot<'_>,
         mut seen: u64,
-        mut field: ResponsesRequestField,
-    ) -> Option<()> {
+        field: Option<ResponsesRequestField>,
+        pre_items: Option<Vec<ResponseInputOutputItem>>,
+    ) -> Option<u8> {
         const REQUIRED_MASK: u64 =
             ResponsesRequestField::Input.bit() | ResponsesRequestField::Model.bit();
 
+        if field.is_some()
+            && cursor.text.len() >= (cursor.pos + 254).max(cursor.pos * 5)
+            && (cursor.skip_ws()? | 0x20) == b'{'
+        {
+            return Some(2);
+        }
         slot.cold = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
             wire_default_responses_request_with(
                 std::mem::take(&mut slot.model).into_owned(),
@@ -5654,6 +5945,12 @@ mod fast_json {
         let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut slot.cold
         else {
             return None;
+        };
+        if let Some(v) = pre_items {
+            req.input = ResponseInput::Items(v);
+        }
+        let Some(mut field) = field else {
+            return Some(0);
         };
         let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
         let parsed = (|| -> Option<()> {
@@ -5685,11 +5982,11 @@ mod fast_json {
             }
         })();
         drop(guard);
-        parsed
+        parsed.map(|()| 0)
     }
 
     #[inline(never)]
-    fn scan_poll<'a, const TAG: u8>(text: &'a str, slot: &mut PollSlot<'a>) -> Option<bool> {
+    fn scan_poll<'a, const TAG: u8>(text: &'a str, slot: &mut PollSlot<'a>) -> Option<u8> {
         const MODEL_BIT: u64 = ResponsesRequestField::Model.bit();
         const INPUT_BIT: u64 = ResponsesRequestField::Input.bit();
         const REQUIRED_MASK: u64 = MODEL_BIT | INPUT_BIT;
@@ -5722,18 +6019,43 @@ mod fast_json {
                     seen |= INPUT_BIT;
                     slot.input = cursor.read_str()?;
                 }
+                "input" if seen & INPUT_BIT == 0 && cursor.skip_ws()? == b'[' => {
+                    seen |= INPUT_BIT;
+                    let arr_start = cursor.pos;
+                    let (f, items) = match parse_input_items(&mut cursor)? {
+                        None => {
+                            (
+                                cursor.pos = arr_start,
+                                (Some(ResponsesRequestField::Input), None),
+                            )
+                                .1
+                        }
+                        Some(v) if cursor.next_delim()? => {
+                            let n = ResponsesRequestField::from_str(&cursor.read_key()?)?;
+                            (seen & n.bit() == 0).then(|| seen |= n.bit())?;
+                            (Some(n), Some(v))
+                        }
+                        Some(v) => ((seen == REQUIRED_MASK).then_some(())?, (None, Some(v))).1,
+                    };
+                    return finish_cold::<TAG>(&mut cursor, slot, seen, f, items);
+                }
                 other => {
                     let field = match other {
                         "input" if seen & INPUT_BIT == 0 => ResponsesRequestField::Input,
                         "model" | "input" => return None,
                         _ => ResponsesRequestField::from_str(other)?,
                     };
-                    finish_cold::<TAG>(&mut cursor, slot, seen | field.bit(), field)?;
-                    return Some(false);
+                    return finish_cold::<TAG>(
+                        &mut cursor,
+                        slot,
+                        seen | field.bit(),
+                        Some(field),
+                        None,
+                    );
                 }
             }
             if !cursor.next_delim()? {
-                return (seen == REQUIRED_MASK).then_some(true);
+                return (seen == REQUIRED_MASK).then_some(1);
             }
         }
     }
@@ -5741,27 +6063,24 @@ mod fast_json {
     #[inline(always)]
     pub(crate) fn typed_poll_responses<B: Into<bytes::Bytes>>(bytes: B) -> ResponsesPoll {
         let bytes = bytes.into();
-        let n = bytes.len();
-        if n >= 256
-            && (slice_has_brace(&bytes[(n - 256).max(1)..n - 1])
-                || (n > 256 && slice_has_brace(&bytes[1..256])))
-        {
-            return poll_serde_direct::<0>(bytes);
-        }
         if let Ok(text) = std::str::from_utf8(&bytes) {
             let mut slot = PollSlot {
                 model: Cow::Borrowed(""),
                 input: Cow::Borrowed(""),
                 cold: std::task::Poll::Pending,
             };
-            if let Some(is_hot) = scan_poll::<0>(text, &mut slot) {
-                if !is_hot {
+            if let Some(mode) = scan_poll::<0>(text, &mut slot) {
+                if mode == 2 {
+                    let out = poll_serde_direct::<0>(text);
+                    if out.is_ready() {
+                        return (drop(bytes), out).1;
+                    }
+                } else if mode == 0 {
                     let mut cold = slot.cold;
                     drop(bytes);
                     check_poll(&mut cold);
                     return cold;
-                }
-                if !slot.input.is_empty() {
+                } else if !slot.input.is_empty() {
                     let (m, i) = (slot.model.into_owned(), slot.input.into_owned());
                     drop(bytes);
                     #[cfg(debug_assertions)]

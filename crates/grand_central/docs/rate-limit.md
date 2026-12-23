@@ -576,7 +576,7 @@ A limit without a block returns 429 with no extra headers.
 A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
 
 The SMG gateway declares `answering_refusal_blocks` and uses the limit's status and headers.
-A controller does not support refusal blocks and supplies none when it refuses a request.
+The standalone controller also declares `answering_refusal_blocks` and sends the limit's block on `Decision.refusal` when a rate limit refuses a request; older controllers omit it and the gateway falls back to 429 with no extra headers.
 
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens, cached tokens or input tokens, and the first in that order where several had none.

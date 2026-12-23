@@ -544,12 +544,6 @@ impl StageRegistry {
         self
     }
 
-    #[cfg(feature = "controller")]
-    pub(crate) fn answering_no_refusal_blocks(mut self) -> Self {
-        self.answers_refusal_blocks = false;
-        self
-    }
-
     pub(crate) fn answers_refusal_blocks(&self) -> bool {
         self.answers_refusal_blocks
     }

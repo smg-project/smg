@@ -2496,6 +2496,47 @@ impl WorkerSelectionStage {
         error::model_not_found(model_id)
     }
 
+    /// A rejected Chat request never reaches selection. Check only the required roles,
+    /// not worker health, admission or policy, against a single canonical snapshot.
+    pub(crate) fn check_chat_roles(
+        &self,
+        model_id: &str,
+        request_id: Option<&str>,
+        needs_encode: impl FnOnce() -> bool,
+    ) -> Result<(), Response> {
+        let roles: &[(&str, RoutingPool)] = match self.mode {
+            WorkerSelectionMode::Regular => &REGULAR_ROLES,
+            WorkerSelectionMode::PrefillDecode => &PREFILL_DECODE_ROLES,
+            WorkerSelectionMode::EncodePrefillDecode if needs_encode() => {
+                &ENCODE_PREFILL_DECODE_ROLES
+            }
+            WorkerSelectionMode::EncodePrefillDecode => &PREFILL_DECODE_ROLES,
+        };
+        let snapshot = self.canonical_snapshot(model_id);
+        let missing: Vec<_> = roles
+            .iter()
+            .filter_map(|&(role, pool)| snapshot.pool(pool).is_empty().then_some(role))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let refusal = if missing.len() == roles.len() {
+            error::model_not_found(model_id)
+        } else {
+            Self::role_missing(model_id, &missing)
+        };
+        Err(placement::report_role_refusal(
+            &self.worker_registry,
+            RefusalSite {
+                pools: roles,
+                ..self.refusal_site("WorkerSelectionStage::check_chat_roles")
+            },
+            request_id,
+            model_id,
+            refusal,
+        ))
+    }
+
     fn role_missing(model_id: &str, missing: &[&'static str]) -> Response {
         placement::no_available_workers(format!(
             "No {} worker is registered for model '{model_id}' at the moment (its other side \
@@ -16399,6 +16440,7 @@ mod tests {
             field_layouts: EncoderFieldLayouts::default(),
             keep_on_cpu_keys: vec![],
             encoder_input_key: None,
+            video_timestamps: None,
         }])
         .unwrap()
     }
