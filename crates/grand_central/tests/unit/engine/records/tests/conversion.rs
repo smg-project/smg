@@ -222,7 +222,7 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_rows_of_a_later_decision
     assert!(converted.is_of(&newer));
     assert_eq!(pool.conversions(), 2);
 
-    let again = pool.convert(&workers, &older, &waiting, &read_first, 2);
+    let again = pool.convert(&workers, &older, &waiting, &read_first);
     assert_eq!(pool.conversions(), 2, "its snapshot is no newer");
     assert!(again.is_none());
     assert!(Arc::ptr_eq(
@@ -251,54 +251,14 @@ fn a_decision_that_waited_ahead_of_the_claim_leaves_the_rows_of_a_later_decision
 
     let equal = Live::at(spec.engine(), &clock, at(3), Some(&older), None);
     assert!(pool
-        .convert(&workers, &older, &equal, &read_first, 2)
+        .convert(&workers, &older, &equal, &read_first)
         .is_none());
     assert_eq!(pool.conversions(), 2);
     let later = Live::at(spec.engine(), &clock, at(5), Some(&older), None);
     let replaced = pool
-        .convert(&workers, &older, &later, &read_first, 2)
+        .convert(&workers, &older, &later, &read_first)
         .expect("a decision that began later converts");
     assert!(replaced.is_of(&older));
-    assert_eq!(pool.conversions(), 3);
-}
-
-#[test]
-fn a_decision_that_waited_ahead_of_the_claim_leaves_the_lists_count_of_look_ups() {
-    let spec = applied("least_load");
-    let clock = DecisionClock::new();
-    let workers = fleet(2);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
-    let mut rows = Vec::new();
-    let begun = Instant::now();
-    let at = |millis: u64| begun + Duration::from_millis(millis);
-    let (first, _) = reports(&[100, 200], Duration::from_millis(40));
-    let (older, _) = reports(&[300, 400], Duration::from_millis(30));
-    let (newer, _) = reports(&[900, 950], Duration::from_millis(10));
-    let (fresh, _) = reports(&[500, 600], Duration::from_millis(5));
-
-    let live = Live::at(spec.engine(), &clock, at(1), Some(&first), None);
-    let _ = pool.write(&workers, &live, &mut rows);
-    let waiting = Live::at(spec.engine(), &clock, at(2), Some(&older), None);
-    let read_first = pool.reported.load();
-    let live = Live::at(spec.engine(), &clock, at(3), Some(&newer), None);
-    let _ = pool.write(&workers, &live, &mut rows);
-    assert_eq!(pool.conversions(), 2);
-
-    let drawn = Live::at(spec.engine(), &clock, at(4), Some(&fresh), None);
-    assert!(pool
-        .convert(&workers, &fresh, &drawn, &pool.reported.load(), 1)
-        .is_none());
-
-    assert!(pool
-        .convert(&workers, &older, &waiting, &read_first, 1)
-        .is_none());
-    assert_eq!(pool.conversions(), 2);
-
-    let second = Live::at(spec.engine(), &clock, at(5), Some(&fresh), None);
-    let converted = pool
-        .convert(&workers, &fresh, &second, &pool.reported.load(), 1)
-        .expect("the second look-up of the fourth snapshot converts");
-    assert!(converted.is_of(&fresh));
     assert_eq!(pool.conversions(), 3);
 }
 
@@ -347,76 +307,64 @@ fn drawn(
     decide(spec.engine(), pool, workers, &live, &mut facts, &cx)
 }
 
-/// A pick of two looks up two a decision, so the 32nd draw pays the last of the 64 and converts.
+/// Draws read only the two workers they pick and never convert the whole list.
 #[test]
-fn draws_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
+fn draws_never_convert_a_lists_reports_even_past_its_length() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let workers = fleet(64);
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let queued: Vec<i32> = (0..64).map(|at| at * 10).collect();
     for snapshot in 1..=2 {
         let (loads, _) = reports(&queued, Duration::from_millis(5));
-        for seed in 1..=31 {
+        for seed in 1..=200 {
             let decision = drawn(&spec, &clock, &pool, &workers, &loads, seed);
             assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
-            assert_eq!(pool.conversions(), snapshot - 1, "decision {seed}");
+            assert_eq!(pool.conversions(), 0, "snapshot {snapshot} decision {seed}");
         }
-        let _ = drawn(&spec, &clock, &pool, &workers, &loads, 32);
-        assert_eq!(pool.conversions(), snapshot, "the draw that pays the last");
-        assert!(held(&pool).is_some_and(|rows| rows.is_of(&loads)));
-        for seed in 33..=200 {
-            let _ = drawn(&spec, &clock, &pool, &workers, &loads, seed);
-        }
-        assert_eq!(pool.conversions(), snapshot, "the rows are copied");
+        assert!(held(&pool).is_none());
     }
 }
 
-/// The list names the snapshot it counted under, so a later snapshot at the same memory place
-/// starts the count again.
 #[test]
-fn a_later_snapshot_does_not_inherit_a_lists_count() {
+fn a_later_snapshot_reads_its_own_loads_after_dropping_the_first() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let workers = fleet(64);
     let pool = PoolRecords::new(&workers, &spec, &clock);
-    let queued: Vec<i32> = (0..64).map(|at| at * 10).collect();
+    let queued: Vec<i32> = (0..64).map(|at| if at == 0 { 90_000 } else { 0 }).collect();
     let (first, _) = reports(&queued, Duration::from_millis(5));
-    for seed in 1..=31 {
+    for seed in 1..=40 {
         let _ = drawn(&spec, &clock, &pool, &workers, &first, seed);
     }
-    // One more decision would convert. The snapshot goes, its place stays named.
-    let place = Arc::as_ptr(&first).addr();
     drop(first);
-    for later in 0..64 {
-        let (loads, _) = reports(&queued, Duration::from_millis(5));
-        if later == 0 {
-            assert_ne!(Arc::as_ptr(&loads).addr(), place, "the place is named");
-        }
-        for seed in [100 + later, 200 + later] {
-            let _ = drawn(&spec, &clock, &pool, &workers, &loads, seed);
+    for later in 0..64_usize {
+        let heavy = (later + 1) % 64;
+        let next_queued: Vec<i32> = (0..64)
+            .map(|at| if at == heavy { 90_000 } else { 0 })
+            .collect();
+        let (loads, _) = reports(&next_queued, Duration::from_millis(5));
+        for seed in [100 + later as u64, 200 + later as u64] {
+            let decision = drawn(&spec, &clock, &pool, &workers, &loads, seed);
+            let first_target = picked(&decision).0 as usize;
+            assert_ne!(first_target, heavy, "snapshot {later}");
             assert_eq!(pool.conversions(), 0, "snapshot {later}");
         }
     }
 }
 
 #[test]
-fn a_draw_that_finds_the_claim_taken_counts_nothing() {
+fn a_draw_succeeds_without_converting_while_the_conversion_claim_is_held() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let workers = fleet(64);
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let queued: Vec<i32> = (0..64).map(|at| at * 10).collect();
     let (loads, _) = reports(&queued, Duration::from_millis(5));
     let claim = pool.converting.try_lock().expect("the claim is free");
-    for seed in 1..=40 {
-        let _ = drawn(&spec, &clock, &pool, &workers, &loads, seed);
+    for seed in 1..=80 {
+        let decision = drawn(&spec, &clock, &pool, &workers, &loads, seed);
+        assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
     }
-    assert_eq!(claim.records, 0, "80 look-ups, none counted");
     drop(claim);
-    for seed in 1..=31 {
-        let _ = drawn(&spec, &clock, &pool, &workers, &loads, seed);
-    }
-    assert_eq!(pool.conversions(), 0, "62 counted");
-    let _ = drawn(&spec, &clock, &pool, &workers, &loads, 32);
-    assert_eq!(pool.conversions(), 1);
+    assert_eq!(pool.conversions(), 0);
 }
 
 #[test]
