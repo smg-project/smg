@@ -3,9 +3,9 @@
 
 use std::sync::{atomic::Ordering::Release, Arc};
 
-use smg_worker::registry::Generation;
+use smg_worker::{identity::basic::BasicWorker, registry::Generation};
 
-use super::{leave_whole, status::served, Objects, OldLife, Since};
+use super::{card_labels_changed, leave_whole, status::served, Objects, OldLife, Since};
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -60,7 +60,13 @@ impl<G: Generation> Objects<G> {
                 if let Some(admitted) = around.then(|| store.admitted_at(row.id)).flatten() {
                     row.admitted_at = admitted;
                 }
-                let built = self.build(&row);
+                let warn_labels = !in_place
+                    || self
+                        .object_of(row.id)
+                        .as_deref()
+                        .and_then(|object| object.as_any().downcast_ref::<BasicWorker>())
+                        .is_none_or(|standing| card_labels_changed(standing, &row));
+                let built = Arc::new(self.built(&row, warn_labels));
                 let told = Some(row.clone());
                 // The write that takes the old life's row out is counted in `leaving` until the put
                 // lays the new object in the old one's place.

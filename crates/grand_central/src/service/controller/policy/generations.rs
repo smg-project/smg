@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 use super::super::{
     replication::standby::Lag,
     spec_store::{SpecStore, StoreRefused},
-    wire,
+    warm_lists, wire,
     workers::worker_wire::{self, Refused as Unfollowed},
 };
 pub(crate) use crate::document::operator::{
@@ -176,6 +176,7 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
         let leads = || lead_under(fence.as_deref()).is_some();
         holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
         holder.publish_again();
+        warm_lists::warm_all(store, &holder);
     })
 }
 

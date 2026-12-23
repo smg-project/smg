@@ -74,6 +74,8 @@ use tokio::sync::watch;
 pub use self::document::SpecHandle;
 #[cfg(test)]
 use self::handed::Handed;
+#[cfg(all(test, feature = "controller"))]
+pub(crate) use self::loaded::take_made_of_calls;
 pub(crate) use self::loaded::Loaded;
 #[cfg(feature = "controller")]
 pub(crate) use self::place::target as named_worker;
