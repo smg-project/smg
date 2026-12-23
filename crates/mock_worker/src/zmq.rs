@@ -404,6 +404,13 @@ pub async fn serve_until(
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
         return;
     }
+    let kv_zmq = match cfg.try_kv_zmq_for(
+        u32::from(cfg.grpc_count).saturating_add(engine_index),
+        i32::try_from(engine_index).unwrap_or(i32::MAX),
+    ) {
+        Ok(kv) => kv,
+        Err(e) => return tracing::error!("zmq engine {engine_index}: {e}"),
+    };
     let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let mut ready = default_ready_response();
@@ -510,14 +517,7 @@ pub async fn serve_until(
     let engine = cfg
         .realistic
         .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
-    let publisher = engine.as_ref().and_then(|engine| {
-        let index = cfg
-            .grpc_count
-            .checked_add(u16::try_from(engine_index).ok()?)?;
-        let dp_rank = i32::try_from(engine_index).ok()?;
-        cfg.kv_zmq_for(index, dp_rank)
-            .map(|kv| (engine.clone(), kv))
-    });
+    let publisher = engine.as_ref().zip(kv_zmq).map(|(e, kv)| (e.clone(), kv));
     #[expect(
         clippy::disallowed_methods,
         reason = "publisher self-terminates when the engine's event channel closes"
@@ -2162,6 +2162,26 @@ mod tests {
         )
         .await
         .expect("zero block_size returns before dialing handshake");
+    }
+
+    #[tokio::test]
+    async fn serve_until_refuses_overflowing_kv_zmq_ports_before_handshake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unbound = format!("ipc://{}", dir.path().join("unbound.sock").display());
+        for (zmq_count, engine_index) in [(2u16, 0u32), (1, 1), (1, u32::MAX)] {
+            let cfg = Config {
+                zmq_count,
+                kv_events_zmq_base_port: Some(19_100),
+                kv_events_zmq_replay_base_port: Some(u16::MAX),
+                ..test_config()
+            };
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                serve_until(Arc::new(cfg), unbound.clone(), engine_index, pending()),
+            )
+            .await
+            .expect("overflowing KV ZMQ port config returns before dialing handshake");
+        }
     }
 
     #[tokio::test]

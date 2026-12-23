@@ -264,6 +264,14 @@ async fn serve_on(
         tracing::error!("grpc worker {addr:?} cannot load script: {e}");
         return;
     }
+    let kv_zmq = match addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port)) {
+        Some(i) => cfg.try_kv_zmq_for(u32::from(i), 0),
+        None => cfg.check_kv_zmq_ports().map(|()| None),
+    };
+    let kv_zmq = match kv_zmq {
+        Ok(kv) => kv,
+        Err(e) => return tracing::error!("grpc worker {addr:?}: {e}"),
+    };
     // Bound before the worker joins the fleet and serves, as an engine's bootstrap server is up
     // when its health answers.
     let bootstrap_port = addr
@@ -286,12 +294,10 @@ async fn serve_on(
     let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
-    let publisher = ranks.first().and_then(|rank| {
-        let port = addr.map(|a| a.port())?;
-        let index = port.checked_sub(cfg.grpc_base_port)?;
-        cfg.kv_zmq_for(index, 0)
-            .map(|kv| kv_zmq::serve(rank.engine.clone(), kv))
-    });
+    let publisher = ranks
+        .first()
+        .zip(kv_zmq)
+        .map(|(r, kv)| kv_zmq::serve(r.engine.clone(), kv));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -2675,6 +2681,37 @@ mod tests {
         .expect("the recorder returns at once");
         let dialled = TcpStream::connect(addr).await;
         assert!(dialled.is_err(), "the recorder's listener still stands");
+    }
+
+    #[tokio::test]
+    async fn serve_on_refuses_overflowing_kv_zmq_ports_before_registering() {
+        for grpc_count in [2u16, 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let cfg = Config {
+                realistic: true,
+                grpc_base_port: addr.port() - 1,
+                grpc_count,
+                kv_events_zmq_base_port: Some(19_100),
+                kv_events_zmq_replay_base_port: Some(u16::MAX),
+                ..Config::default()
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                serve_with_listener_until(Arc::new(cfg), listener, pending()),
+            )
+            .await
+            .expect("overflowing KV ZMQ port config returns immediately");
+            assert!(
+                TcpStream::connect(addr).await.is_err(),
+                "worker listener must close without serving"
+            );
+            let name = format!("grpc:{}", addr.port());
+            assert!(
+                !engine::fleet_engines().iter().any(|e| e.name() == name),
+                "worker must not register before KV ZMQ port validation"
+            );
+        }
     }
 
     #[tokio::test]

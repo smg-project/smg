@@ -1423,6 +1423,10 @@ impl Engine {
         self.shared.prefix_cache
     }
 
+    pub(crate) fn kv_cache_groups(&self) -> usize {
+        self.shared.kv_cache_groups.len()
+    }
+
     /// Subscribing to the live channel before snapshotting the replay buffer leaves no batch
     /// between the two; the gateway dedups any overlap by `sequence_number`.
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {

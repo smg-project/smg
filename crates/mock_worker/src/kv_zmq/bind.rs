@@ -58,32 +58,32 @@ pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
         Ok(b) => b.to_string(),
         Err(e) => return Err(format!("kv-events publisher failed to bind {ep}: {e}")),
     };
-    let mut bound = BoundPublisher {
-        endpoint,
-        replay_endpoint: None,
-        publisher,
-        replay: None,
-    };
+    let (mut replay, mut replay_endpoint) = (None, None);
     if let Some(ep) = cfg.replay_endpoint() {
         let mut router = RouterSocket::new();
         match router.bind(&ep).await {
-            Ok(b) => (bound.replay, bound.replay_endpoint) = (Some(router), Some(b.to_string())),
+            Ok(b) => (replay, replay_endpoint) = (Some(router), Some(b.to_string())),
             Err(e) => {
-                bound.close().await;
+                let _ = publisher.close().await;
                 return Err(format!("kv-events replay failed to bind {ep}: {e}"));
             }
         }
     }
-    Ok(bound)
+    Ok(BoundPublisher {
+        endpoint,
+        replay_endpoint,
+        publisher,
+        replay,
+    })
 }
 
 /// Bind a PUB socket and optional replay ROUTER socket on `tcp://127.0.0.1:0`.
 pub async fn bind_ephemeral(replay: bool) -> Result<BoundPublisher, String> {
-    bind(&KvZmqConfig {
+    let cfg = KvZmqConfig {
         replay_port: replay.then_some(0),
         ..Default::default()
-    })
-    .await
+    };
+    bind(&cfg).await
 }
 
 #[cfg(test)]
@@ -100,8 +100,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        engine::{Engine, EngineParams, GenEvent, NewRequest, TimingModel},
-        kv_zmq::{run_on, run_until, END_SEQ},
+        engine::{Engine, EngineParams, GenEvent, KvCacheGroup, NewRequest, TimingModel},
+        kv_zmq::{run_on, run_until, Wire, END_SEQ},
     };
 
     #[tokio::test]
@@ -303,7 +303,10 @@ mod tests {
 
         drop(observed);
         drop(engine);
-        publisher.await.expect("publisher exits cleanly");
+        publisher
+            .await
+            .expect("publisher task ok")
+            .expect("publisher exits cleanly");
     }
 
     #[tokio::test]
@@ -369,7 +372,8 @@ mod tests {
             run_until(engine_for_pub, cfg, bound, async move {
                 let _ = stop_rx.await;
             })
-            .await;
+            .await
+            .expect("run_until ok");
             (
                 std::net::TcpListener::bind(("127.0.0.1", pub_port)).is_ok(),
                 std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
@@ -438,5 +442,72 @@ mod tests {
         assert!(replay_free, "ROUTER port must be released before yielding");
 
         drop((dealer, observed, engine));
+    }
+
+    #[tokio::test]
+    async fn run_until_rejects_multi_group_engine_on_sglang_wire_and_unbinds() {
+        let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
+        let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
+        let pub_port = pub_guard.local_addr().expect("pub addr").port();
+        let replay_port = replay_guard.local_addr().expect("replay addr").port();
+        drop((pub_guard, replay_guard));
+
+        let two_groups = Engine::spawn(EngineParams {
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                KvCacheGroup {
+                    kind: "mamba".to_string(),
+                    sliding_window: 0,
+                },
+            ],
+            ..EngineParams::default()
+        });
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            wire: Wire::Sglang,
+            ..KvZmqConfig::default()
+        };
+        let bound = bind(&cfg).await.expect("bind fixed ports");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_until(two_groups.clone(), cfg, bound, std::future::pending()),
+        )
+        .await
+        .expect("multi-group SGLang check must return before timeout")
+        .expect_err("multi-group engine must fail on SGLang wire");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Immediately rebind before yielding to prove synchronous socket close.
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port must be released immediately on InvalidInput");
+        std::net::TcpListener::bind(("127.0.0.1", replay_port))
+            .expect("ROUTER port must be released immediately on InvalidInput");
+
+        let vllm_bound = bind_ephemeral(true).await.expect("vllm ephemeral bind");
+        run_until(
+            two_groups,
+            KvZmqConfig {
+                wire: Wire::Vllm,
+                ..KvZmqConfig::default()
+            },
+            vllm_bound,
+            std::future::ready(()),
+        )
+        .await
+        .expect("multi-group engine is allowed on vLLM wire");
+
+        let single_group = Engine::spawn(EngineParams::default());
+        let sglang_bound = bind_ephemeral(true).await.expect("sglang ephemeral bind");
+        run_until(
+            single_group,
+            KvZmqConfig {
+                wire: Wire::Sglang,
+                ..KvZmqConfig::default()
+            },
+            sglang_bound,
+            std::future::ready(()),
+        )
+        .await
+        .expect("single-group engine is allowed on SGLang wire");
     }
 }

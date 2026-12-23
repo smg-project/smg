@@ -42,7 +42,7 @@
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
-use std::{cmp::Ordering, collections::VecDeque};
+use std::{cmp::Ordering, collections::VecDeque, io};
 
 use futures::StreamExt;
 use smg_grpc_client::common_proto as common;
@@ -126,13 +126,15 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        run_on(engine, cfg, bound).await;
+        let _ = run_on(engine, cfg, bound)
+            .await
+            .inspect_err(|e| tracing::error!("{e}"));
     }
 }
 
 /// Publish on already-bound sockets (for example from [`bind_ephemeral`]).
-pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) {
-    run_until(engine, cfg, bound, std::future::pending()).await;
+pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) -> io::Result<()> {
+    run_until(engine, cfg, bound, std::future::pending()).await
 }
 
 /// Publish on already-bound sockets until `shutdown` resolves or the engine closes,
@@ -142,7 +144,12 @@ pub async fn run_until(
     cfg: KvZmqConfig,
     mut bound: BoundPublisher,
     shutdown: impl std::future::Future<Output = ()>,
-) {
+) -> io::Result<()> {
+    if cfg.wire == Wire::Sglang && engine.kv_cache_groups() > 1 {
+        bound.close().await;
+        let msg = "SGLang KV-event wire supports a single cache group";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    }
     let endpoint = bound.endpoint();
     tracing::info!(
         "kv-events publisher {} on {endpoint} ({:?} wire, replay {}, topic {:?})",
@@ -158,6 +165,7 @@ pub async fn run_until(
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
+    Ok(())
 }
 
 async fn run(
@@ -1283,7 +1291,7 @@ mod tests {
     fn a_zmq_rank_of_several_names_its_rank_on_the_sglang_wire() {
         use crate::config::Config;
 
-        let slot = |grpc_count: u16, zmq_count: u16, index: u16, rank: i32| {
+        let slot = |grpc_count: u16, zmq_count: u16, index: u32, rank: i32| {
             let cfg = Config {
                 realistic: true,
                 kv_events_zmq_base_port: Some(19_000),

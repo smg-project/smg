@@ -33,8 +33,8 @@ pub use self::{
     spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, FaultStep, Health, Kill, KillAtLease, LoadRate,
-        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend,
-        Until, UntilCount, Wait, WorkerCount,
+        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendMethod, SendStep, StateLoad, Step,
+        TogetherSend, Until, UntilCount, Wait, WorkerCount,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, TokenizerSource, Wire, Worker},

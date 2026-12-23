@@ -76,8 +76,7 @@ The leader holds the election's *lease* and renews it.
 |---|---|---|
 | `--help`, `--version` | None | Shows help or the version, and exits. |
 | `--controller-id` | The value of `HOSTNAME` | The controller's name. |
-| `--spec-file` | None | The spec, as a YAML or JSON file that the controller watches for changes. |
-| `--spec-store` | None | The spec, as a directory that the controller manages through the calls `ApplyPolicySpec` and `RollbackPolicySpec`. |
+| `--spec-file` | None (required) | The spec, as a YAML or JSON file that the controller watches for changes. |
 | `--gateway-listen` | `0.0.0.0:30100` | The listener for gateways. |
 | `--control-listen` | `0.0.0.0:30101` | The listener for operators' calls. |
 | `--replication-listen` | `0.0.0.0:30102` | The listener for standbys. |
@@ -103,7 +102,7 @@ The leader holds the election's *lease* and renews it.
 | `--log-level` | `info` | The log level: `debug`, `info`, `warn` or `error`. |
 | `--log-json` | Off | Writes logs as JSON. |
 
-Choose exactly one of `--spec-file` and `--spec-store`.
+Pass `--spec-file` on every start.
 A controller built with worker discovery also accepts the gateway's discovery flags, under the same names.
 [The service page](service.md#start-the-service) has each flag's rules, and [the discovery flags](service.md#worker-discovery).
 
@@ -198,8 +197,7 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The vetoes of one gateway | 4,096 |
 | The `WatchWorkers` streams that one caller keeps open at one replica | 4 |
 | The size of a spec | 128 KiB |
-| The dry runs of a spec that wait at once, and the writes | 32 each |
-| The specs that a spec store keeps | The newest 8 |
+| The dry runs of a spec that wait at once | 32 |
 | The keys in the table of pins | 4,194,304 |
 | The tenants that one rate limit counts | 65,536 |
 | The tenant ids that a spec's `tenants` lists | 65,536, and the key `"*"` beside them |
