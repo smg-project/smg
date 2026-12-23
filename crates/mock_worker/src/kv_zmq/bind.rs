@@ -11,6 +11,15 @@ pub struct BoundPublisher {
     pub(super) replay: Option<RouterSocket>,
 }
 
+fn advertised_endpoint(ep: &str) -> String {
+    for (from, to) in [("0.0.0.0:", "127.0.0.1:"), ("[::]:", "[::1]:")] {
+        if let Some(port) = ep.strip_prefix("tcp://").and_then(|s| s.strip_prefix(from)) {
+            return format!("tcp://{to}{port}");
+        }
+    }
+    ep.to_string()
+}
+
 impl BoundPublisher {
     pub fn endpoint(&self) -> &str {
         &self.endpoint
@@ -20,12 +29,13 @@ impl BoundPublisher {
         self.replay_endpoint.as_deref()
     }
 
+    /// Build the handshake [`KvEventsConfig`], rewriting wildcard bind hosts to loopback.
     pub fn handshake_config(&self, cfg: &KvZmqConfig) -> KvEventsConfig {
         KvEventsConfig {
             enable_kv_cache_events: true,
             publisher: "zmq".to_string(),
-            endpoint: self.endpoint.clone(),
-            replay_endpoint: self.replay_endpoint.clone(),
+            endpoint: advertised_endpoint(&self.endpoint),
+            replay_endpoint: self.replay_endpoint.as_deref().map(advertised_endpoint),
             buffer_steps: u32::try_from(cfg.buffer_steps.max(1)).unwrap_or(u32::MAX),
             hwm: 0,
             max_queue_size: 0,
@@ -33,7 +43,7 @@ impl BoundPublisher {
         }
     }
 
-    pub(crate) async fn close(self) {
+    pub async fn close(self) {
         let _ = self.publisher.close().await;
         if let Some(router) = self.replay {
             let _ = router.close().await;
@@ -43,36 +53,35 @@ impl BoundPublisher {
 
 /// Bind PUB and optional replay ROUTER sockets on the configured host and ports.
 pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
-    let (mut publisher, target) = (PubSocket::new(), cfg.pub_endpoint());
-    let endpoint = publisher
-        .bind(&target)
-        .await
-        .map_err(|e| format!("kv-events publisher failed to bind {target}: {e}"))?
-        .to_string();
-    let (mut replay, mut replay_endpoint) = (None, None);
-    if let Some(target) = cfg.replay_endpoint() {
+    let (mut publisher, ep) = (PubSocket::new(), cfg.pub_endpoint());
+    let endpoint = match publisher.bind(&ep).await {
+        Ok(b) => b.to_string(),
+        Err(e) => return Err(format!("kv-events publisher failed to bind {ep}: {e}")),
+    };
+    let mut bound = BoundPublisher {
+        endpoint,
+        replay_endpoint: None,
+        publisher,
+        replay: None,
+    };
+    if let Some(ep) = cfg.replay_endpoint() {
         let mut router = RouterSocket::new();
-        match router.bind(&target).await {
-            Ok(b) => (replay, replay_endpoint) = (Some(router), Some(b.to_string())),
+        match router.bind(&ep).await {
+            Ok(b) => (bound.replay, bound.replay_endpoint) = (Some(router), Some(b.to_string())),
             Err(e) => {
-                let _ = publisher.close().await;
-                return Err(format!("kv-events replay failed to bind {target}: {e}"));
+                bound.close().await;
+                return Err(format!("kv-events replay failed to bind {ep}: {e}"));
             }
         }
     }
-    Ok(BoundPublisher {
-        endpoint,
-        replay_endpoint,
-        publisher,
-        replay,
-    })
+    Ok(bound)
 }
 
 /// Bind a PUB socket and optional replay ROUTER socket on `tcp://127.0.0.1:0`.
 pub async fn bind_ephemeral(replay: bool) -> Result<BoundPublisher, String> {
     bind(&KvZmqConfig {
         replay_port: replay.then_some(0),
-        ..KvZmqConfig::default()
+        ..Default::default()
     })
     .await
 }
@@ -92,7 +101,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::{Engine, EngineParams, GenEvent, NewRequest, TimingModel},
-        kv_zmq::{run_on, END_SEQ},
+        kv_zmq::{run_on, run_until, END_SEQ},
     };
 
     #[tokio::test]
@@ -142,6 +151,72 @@ mod tests {
         parse_loopback_port(no_replay.endpoint());
         assert_eq!(no_replay.replay_endpoint(), None);
         assert_eq!(no_replay.handshake_config(&cfg).replay_endpoint, None);
+    }
+
+    #[tokio::test]
+    async fn handshake_config_rewrites_wildcard_endpoints_to_loopback() {
+        let cfg = KvZmqConfig {
+            host: "0.0.0.0".to_string(),
+            ..KvZmqConfig::default()
+        };
+        let bound_v4 = bind(&cfg).await.expect("ipv4 wildcard bind");
+        let pub_port_v4 = bound_v4
+            .endpoint()
+            .strip_prefix("tcp://0.0.0.0:")
+            .expect("bound ipv4 wildcard endpoint")
+            .to_string();
+        let replay_port_v4 = bound_v4
+            .replay_endpoint()
+            .expect("bound ipv4 replay")
+            .strip_prefix("tcp://0.0.0.0:")
+            .expect("bound ipv4 wildcard replay endpoint")
+            .to_string();
+        let hs_v4 = bound_v4.handshake_config(&cfg);
+        assert_eq!(hs_v4.endpoint, format!("tcp://127.0.0.1:{pub_port_v4}"));
+        assert_eq!(
+            hs_v4.replay_endpoint.as_deref(),
+            Some(format!("tcp://127.0.0.1:{replay_port_v4}").as_str())
+        );
+        bound_v4.close().await;
+
+        let synth_v6 = BoundPublisher {
+            endpoint: "tcp://[::]:19100".to_string(),
+            replay_endpoint: Some("tcp://[::]:19110".to_string()),
+            publisher: PubSocket::new(),
+            replay: None,
+        };
+        let hs_v6_synth = synth_v6.handshake_config(&cfg);
+        assert_eq!(hs_v6_synth.endpoint, "tcp://[::1]:19100");
+        assert_eq!(
+            hs_v6_synth.replay_endpoint.as_deref(),
+            Some("tcp://[::1]:19110")
+        );
+
+        if std::net::TcpListener::bind("[::]:0").is_ok() {
+            let cfg_v6 = KvZmqConfig {
+                host: "::".to_string(),
+                ..KvZmqConfig::default()
+            };
+            let bound_v6 = bind(&cfg_v6).await.expect("ipv6 wildcard bind");
+            let pub_port_v6 = bound_v6
+                .endpoint()
+                .strip_prefix("tcp://[::]:")
+                .expect("bound ipv6 wildcard endpoint")
+                .to_string();
+            let replay_port_v6 = bound_v6
+                .replay_endpoint()
+                .expect("bound ipv6 replay")
+                .strip_prefix("tcp://[::]:")
+                .expect("bound ipv6 wildcard replay endpoint")
+                .to_string();
+            let hs_v6 = bound_v6.handshake_config(&cfg_v6);
+            assert_eq!(hs_v6.endpoint, format!("tcp://[::1]:{pub_port_v6}"));
+            assert_eq!(
+                hs_v6.replay_endpoint.as_deref(),
+                Some(format!("tcp://[::1]:{replay_port_v6}").as_str())
+            );
+            bound_v6.close().await;
+        }
     }
 
     #[tokio::test]
@@ -253,17 +328,14 @@ mod tests {
             .err()
             .expect("replay port collision must fail");
         assert!(err.contains("kv-events replay failed to bind"), "{err}");
-        tokio::net::TcpListener::bind(("127.0.0.1", pub_port))
-            .await
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
             .expect("pub port released immediately when replay bind fails");
         drop(occupied);
     }
 
     #[tokio::test]
     async fn run_until_shuts_down_and_unbinds_with_active_replay_peer() {
-        use tokio::{net::TcpListener, sync::oneshot, time::timeout};
-
-        use crate::kv_zmq::run_until;
+        use tokio::{sync::oneshot, time::timeout};
 
         let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
         let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
@@ -288,13 +360,21 @@ mod tests {
         };
         let bound = bind(&cfg).await.expect("bind fixed ports");
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let engine_for_pub = engine.clone();
         #[expect(
             clippy::disallowed_methods,
             reason = "test stops and joins publisher task"
         )]
-        let publisher = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
-            let _ = stop_rx.await;
-        }));
+        let publisher = tokio::spawn(async move {
+            run_until(engine_for_pub, cfg, bound, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+            (
+                std::net::TcpListener::bind(("127.0.0.1", pub_port)).is_ok(),
+                std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
+            )
+        });
 
         for i in 0..16u32 {
             let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
@@ -318,31 +398,45 @@ mod tests {
             .connect(&format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .expect("dealer connects");
-        let mut probe = ZmqMessage::from(Vec::new());
-        probe.push_back(u64::MAX.to_be_bytes().to_vec().into());
-        dealer.send(probe).await.expect("probe send");
-        let probe_reply = timeout(Duration::from_secs(2), dealer.recv())
-            .await
-            .expect("probe reply before timeout")
-            .expect("probe reply ok");
-        assert_eq!(probe_reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        let mut tail_probe = ZmqMessage::from(Vec::new());
+        tail_probe.push_back(15u64.to_be_bytes().to_vec().into());
+        timeout(Duration::from_secs(5), async {
+            loop {
+                dealer.send(tail_probe.clone()).await.expect("tail probe");
+                let reply = dealer.recv().await.expect("tail probe reply");
+                if reply.get(2).map(|f| f.as_ref()) == Some(&15u64.to_be_bytes()[..]) {
+                    let end = dealer.recv().await.expect("tail probe end");
+                    assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+                    break;
+                }
+                assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 16 batches buffered before replay");
 
         let mut req = ZmqMessage::from(Vec::new());
         req.push_back(0u64.to_be_bytes().to_vec().into());
-        dealer.send(req).await.expect("replay request");
+        dealer.send(req.clone()).await.expect("first replay req");
+        dealer.send(req).await.expect("queued replay req");
+        let first = timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("first replay frame before shutdown")
+            .expect("first replay frame ok");
+        assert_eq!(
+            first.get(2).map(|f| f.as_ref()),
+            Some(&0u64.to_be_bytes()[..])
+        );
 
         let _ = stop_tx.send(());
-        timeout(Duration::from_secs(2), publisher)
+        let (pub_free, replay_free) = timeout(Duration::from_secs(2), publisher)
             .await
             .expect("run_until must shut down promptly while replay peer is active")
             .expect("publisher task ok");
+        assert!(pub_free, "PUB port must be released before yielding");
+        assert!(replay_free, "ROUTER port must be released before yielding");
 
-        TcpListener::bind(("127.0.0.1", pub_port))
-            .await
-            .expect("PUB port released immediately after shutdown");
-        TcpListener::bind(("127.0.0.1", replay_port))
-            .await
-            .expect("ROUTER port released immediately after shutdown");
         drop((dealer, observed, engine));
     }
 }

@@ -34,11 +34,11 @@
 //! and nothing else (no medium, group or spec fields), one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
-//! slot (`attn_dp_rank`) names the rank of a multi-rank gRPC worker, a ZMQ rank
-//! past rank 0, or one of several ZMQ ranks of the process, as SGLang names it
-//! under attention DP, and is nil otherwise (a gRPC worker of one rank; a ZMQ
-//! rank 0 alone in its process, also as rank 0 of a group split over processes,
-//! which the process cannot tell from an engine of one rank); the publisher starts
+//! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
+//! of several ZMQ ranks of the process, as SGLang names it under attention
+//! DP, and is nil otherwise (a gRPC worker; a ZMQ rank 0 alone in its
+//! process, also as rank 0 of a group split over processes, which the
+//! process cannot tell from an engine of one rank); the publisher starts
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
@@ -125,9 +125,8 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
 /// Bind the sockets and publish the engine's events until its event channel
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
-    match bind(&cfg).await {
-        Ok(bound) => run_on(engine, cfg, bound).await,
-        Err(e) => tracing::error!("{e}"),
+    if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
+        run_on(engine, cfg, bound).await;
     }
 }
 
@@ -136,16 +135,18 @@ pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) {
     run_until(engine, cfg, bound, std::future::pending()).await;
 }
 
-pub(crate) async fn run_until(
+/// Publish on already-bound sockets until `shutdown` resolves or the engine closes,
+/// then synchronously close both sockets.
+pub async fn run_until(
     engine: Engine,
     cfg: KvZmqConfig,
     mut bound: BoundPublisher,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
+    let endpoint = bound.endpoint();
     tracing::info!(
-        "kv-events publisher {} on {} ({:?} wire, replay {}, topic {:?})",
+        "kv-events publisher {} on {endpoint} ({:?} wire, replay {}, topic {:?})",
         engine.name(),
-        bound.endpoint(),
         cfg.wire,
         bound.replay_endpoint().unwrap_or("off"),
         cfg.topic
