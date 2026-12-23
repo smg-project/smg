@@ -541,8 +541,10 @@ supports two port layouts:
 In-process Rust tests can bind sockets ahead of time (including race-free
 ephemeral sockets) with `kv_zmq::bind` or `kv_zmq::bind_ephemeral` returning
 an opaque `kv_zmq::BoundPublisher`, and drive publishing via `kv_zmq::run_on`
-or `kv_zmq::run_until` (which reject multi-group engines on `Wire::Sglang` and
-synchronously unbind both sockets on exit).
+or `kv_zmq::run_until` (which reject engines without prefix caching or
+multi-group engines on `Wire::Sglang`, and synchronously unbind both sockets on
+exit). `grpc::serve_on` and `zmq::serve_until` validate engine compatibility
+and pre-bind KV-event sockets before registering or sending READY.
 
 - PUB frames: `[topic, sequence as u64 big-endian, msgpack]`, the sequence
   counting from 0 per publisher (`--kv-events-topic`, empty by default as

@@ -101,7 +101,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::{Engine, EngineParams, GenEvent, KvCacheGroup, NewRequest, TimingModel},
-        kv_zmq::{run_on, run_until, Wire, END_SEQ},
+        kv_zmq::{alloc_non_ephemeral_port, run_on, run_until, Wire, END_SEQ},
     };
 
     #[tokio::test]
@@ -315,11 +315,7 @@ mod tests {
             .await
             .expect("occupy replay port");
         let replay_port = occupied.local_addr().expect("replay addr").port();
-        let free = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("reserve pub port");
-        let pub_port = free.local_addr().expect("pub addr").port();
-        drop(free);
+        let pub_port = alloc_non_ephemeral_port(1);
 
         let cfg = KvZmqConfig {
             port: pub_port,
@@ -340,11 +336,8 @@ mod tests {
     async fn run_until_shuts_down_and_unbinds_with_active_replay_peer() {
         use tokio::{sync::oneshot, time::timeout};
 
-        let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
-        let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
-        let pub_port = pub_guard.local_addr().expect("pub addr").port();
-        let replay_port = replay_guard.local_addr().expect("replay addr").port();
-        drop((pub_guard, replay_guard));
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
 
         let params = EngineParams {
             timing: TimingModel::Linear {
@@ -446,11 +439,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_until_rejects_multi_group_engine_on_sglang_wire_and_unbinds() {
-        let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
-        let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
-        let pub_port = pub_guard.local_addr().expect("pub addr").port();
-        let replay_port = replay_guard.local_addr().expect("replay addr").port();
-        drop((pub_guard, replay_guard));
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
 
         let two_groups = Engine::spawn(EngineParams {
             kv_cache_groups: vec![
@@ -509,5 +499,45 @@ mod tests {
         )
         .await
         .expect("single-group engine is allowed on SGLang wire");
+    }
+
+    #[tokio::test]
+    async fn run_until_rejects_engine_with_prefix_cache_disabled_and_unbinds() {
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+
+        let no_cache = Engine::spawn(EngineParams {
+            prefix_cache: false,
+            ..EngineParams::default()
+        });
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        let bound = bind(&cfg).await.expect("bind fixed ports");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_until(no_cache.clone(), cfg, bound, std::future::pending()),
+        )
+        .await
+        .expect("prefix-cache check must return before timeout")
+        .expect_err("engine without prefix cache must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("prefix caching"), "{err}");
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port must be released immediately on InvalidInput");
+        std::net::TcpListener::bind(("127.0.0.1", replay_port))
+            .expect("ROUTER port must be released immediately on InvalidInput");
+
+        let eph = bind_ephemeral(false).await.expect("ephemeral bind");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_on(no_cache, KvZmqConfig::default(), eph),
+        )
+        .await
+        .expect("run_on prefix-cache check returns before timeout")
+        .expect_err("run_on rejects engine without prefix cache");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

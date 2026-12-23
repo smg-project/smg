@@ -54,7 +54,7 @@ use zeromq::{
 mod bind;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
 
-use crate::engine::{unix_seconds, Engine, Place, Published};
+use crate::engine::{unix_seconds, Engine, EngineParams, Place, Published};
 
 /// The engines' end-of-replay marker: `(-1).to_bytes(8, "big", signed=True)`.
 const END_SEQ: [u8; 8] = [0xff; 8];
@@ -122,13 +122,40 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
     }
 }
 
+pub(crate) fn check_engine_compat(engine: &Engine, cfg: &KvZmqConfig) -> io::Result<()> {
+    check_compat(engine.kv_enabled(), engine.kv_cache_groups(), cfg)
+}
+
+pub(crate) async fn bind_checked(
+    params: &EngineParams,
+    cfg: Result<Option<KvZmqConfig>, String>,
+) -> Result<Option<(KvZmqConfig, BoundPublisher)>, String> {
+    let Some(cfg) = cfg? else { return Ok(None) };
+    check_compat(params.prefix_cache, params.kv_cache_groups.len(), &cfg)
+        .map_err(|e| e.to_string())?;
+    bind(&cfg).await.map(|bound| Some((cfg, bound)))
+}
+
+fn check_compat(prefix_cache: bool, groups: usize, cfg: &KvZmqConfig) -> io::Result<()> {
+    let msg = match (prefix_cache, cfg.wire, groups > 1) {
+        (false, _, _) => "KV-event publishing requires prefix caching",
+        (_, Wire::Sglang, true) => "SGLang KV-event wire supports a single cache group",
+        _ => return Ok(()),
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
+}
+
+pub(crate) async fn run_logged(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) {
+    let _ = run_on(engine, cfg, bound)
+        .await
+        .inspect_err(|e| tracing::error!("{e}"));
+}
+
 /// Bind the sockets and publish the engine's events until its event channel
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        let _ = run_on(engine, cfg, bound)
-            .await
-            .inspect_err(|e| tracing::error!("{e}"));
+        run_logged(engine, cfg, bound).await;
     }
 }
 
@@ -145,10 +172,9 @@ pub async fn run_until(
     mut bound: BoundPublisher,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> io::Result<()> {
-    if cfg.wire == Wire::Sglang && engine.kv_cache_groups() > 1 {
+    if let Err(err) = check_engine_compat(&engine, &cfg) {
         bound.close().await;
-        let msg = "SGLang KV-event wire supports a single cache group";
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        return Err(err);
     }
     let endpoint = bound.endpoint();
     tracing::info!(
@@ -668,6 +694,42 @@ fn write_cleared(buf: &mut Vec<u8>) {
     msgpack::map_head(buf, 1);
     msgpack::string(buf, "type");
     msgpack::string(buf, "AllBlocksCleared");
+}
+
+#[cfg(test)]
+pub(crate) fn alloc_non_ephemeral_port(span: u16) -> u16 {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        OnceLock,
+    };
+
+    const BASE: u16 = 20_000;
+    const WIDTH: u16 = 10_000;
+    assert!(span > 0 && span <= WIDTH);
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    let cursor = NEXT.get_or_init(|| {
+        let seed = (std::process::id().wrapping_mul(2_654_435_761) >> 16) % u32::from(WIDTH);
+        AtomicU32::new(seed)
+    });
+    for _ in 0..WIDTH {
+        let off =
+            u16::try_from(cursor.fetch_add(u32::from(span), Ordering::Relaxed) % u32::from(WIDTH))
+                .expect("offset fits in u16");
+        if off > WIDTH - span {
+            continue;
+        }
+        let base = BASE + off;
+        let probed: Option<Vec<_>> = (0..span)
+            .map(|d| std::net::TcpListener::bind(("127.0.0.1", base + d)).ok())
+            .collect();
+        if probed.is_some() {
+            return base;
+        }
+    }
+    panic!(
+        "no free non-ephemeral port span of {span} in {BASE}..{}",
+        BASE + WIDTH
+    );
 }
 
 #[cfg(test)]
@@ -1563,11 +1625,8 @@ mod tests {
 
     #[tokio::test]
     async fn serve_binds_configured_ports_and_answers_replay_probe() {
-        let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
-        let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
-        let pub_port = pub_guard.local_addr().expect("pub addr").port();
-        let replay_port = replay_guard.local_addr().expect("replay addr").port();
-        drop((pub_guard, replay_guard));
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
         let engine = Engine::spawn(EngineParams::default());
         let cfg = KvZmqConfig {
             port: pub_port,

@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
 
-use super::{rows, try_again, worker::mock_worker, Bed, POLL, START_TIMEOUT};
+use super::{rows, try_again, worker::mock_worker, Bed, Worker, POLL, START_TIMEOUT};
 use crate::{cell::Role, http};
 
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,13 +55,12 @@ impl Bed {
         let role = worker.role();
         let bootstrap_port = worker.place.bootstrap_port;
         if self.controller.is_some() {
-            let urls: Vec<String> = self
+            let workers: Vec<&Worker> = self
                 .workers
                 .iter()
                 .filter(|worker| worker.listed || worker.name == name)
-                .map(|worker| worker.url.clone())
                 .collect();
-            self.publish_controller_workers(&urls)?;
+            self.publish_controller_workers(&workers)?;
         } else {
             let mut body = json!({ "url": url });
             if role != Role::Single {
@@ -99,13 +98,12 @@ impl Bed {
             ids.push((gateway.clone(), id));
         }
         if self.controller.is_some() {
-            let urls: Vec<String> = self
+            let workers: Vec<&Worker> = self
                 .workers
                 .iter()
                 .filter(|worker| worker.listed && worker.name != name)
-                .map(|worker| worker.url.clone())
                 .collect();
-            self.publish_controller_workers(&urls)?;
+            self.publish_controller_workers(&workers)?;
         } else {
             for (gateway, id) in &ids {
                 http::delete(&client, &format!("{gateway}/workers/{id}"))

@@ -918,6 +918,10 @@ impl Config {
     }
 
     pub(crate) fn check_kv_zmq_ports(&self) -> Result<(), String> {
+        self.check_kv_zmq_ports_for(1)
+    }
+
+    fn check_kv_zmq_ports_for(&self, min_slots: u64) -> Result<(), String> {
         let Some(pub_base) = self.kv_events_zmq_base_port else {
             return self.kv_events_zmq_replay_base_port.map_or(Ok(()), |_| {
                 Err("--kv-events-zmq-replay-base-port requires --kv-events-zmq-base-port".into())
@@ -936,7 +940,8 @@ impl Config {
         let (g, z) = (self.grpc_count, self.zmq_count);
         let g_slots = u64::from(g.max(u16::from(z == 0)));
         // Reserve 0..zmq_start_index for lower sibling ranks sharing the same host/bases.
-        let slots = g_slots + u64::from(z > 0) * (u64::from(self.zmq_start_index) + u64::from(z));
+        let slots = (g_slots + u64::from(z > 0) * (u64::from(self.zmq_start_index) + u64::from(z)))
+            .max(min_slots);
         let (ps, last, max) = (u64::from(pub_base), slots - 1, u64::from(u16::MAX));
         let (pe, rr) = match replay.map(u64::from) {
             None => (ps + last * 2 + u64::from(self.kv_events_replay), None),
@@ -953,23 +958,20 @@ impl Config {
 
     /// ZMQ KV-event publisher config for flat slot `index` (gRPC workers first, then ZMQ ranks).
     pub fn try_kv_zmq_for(&self, index: u32, dp_rank: i32) -> Result<Option<KvZmqConfig>, String> {
-        self.check_kv_zmq_ports()?;
+        self.check_kv_zmq_ports_for(u64::from(index) + 1)?;
         let (Some(base), true) = (self.kv_events_zmq_base_port, self.realistic) else {
             return Ok(None);
         };
         let (r, slot) = (self.kv_events_zmq_replay_base_port, u64::from(index));
-        let err = |_| format!("kv-events ZMQ port overflows u16 for slot {index}");
         let stride = u64::from(r.is_none()) + 1;
-        let port = u16::try_from(u64::from(base) + slot * stride).map_err(err)?;
-        let raw = r.map_or_else(|| u64::from(port) + 1, |rb| u64::from(rb) + slot);
-        let on = self.kv_events_replay;
-        let replay_port = on.then(|| u16::try_from(raw).map_err(err)).transpose()?;
+        let port = (u64::from(base) + slot * stride) as u16;
+        let rp = r.map_or_else(|| u64::from(port) + 1, |rb| u64::from(rb) + slot) as u16;
         let several_ranks =
             index >= u32::from(self.grpc_count) && (dp_rank > 0 || self.zmq_count > 1);
         Ok(Some(KvZmqConfig {
             host: self.host.clone(),
             port,
-            replay_port,
+            replay_port: self.kv_events_replay.then_some(rp),
             topic: self.kv_events_topic.clone(),
             buffer_steps: self.kv_events_buffer_steps,
             dp_rank: several_ranks.then_some(dp_rank),
@@ -2373,6 +2375,41 @@ mod tests {
             .try_kv_zmq_for(1, 0)
             .expect_err("slot 1 stride-2 replay 65536 overflows u16")
             .contains("overflows u16"));
+    }
+
+    #[test]
+    fn try_kv_zmq_for_detects_slot_overlap_when_counts_are_default() {
+        let colliding = Config {
+            realistic: true,
+            grpc_count: 0,
+            zmq_count: 0,
+            kv_events_zmq_base_port: Some(19_100),
+            kv_events_zmq_replay_base_port: Some(19_101),
+            ..Config::default()
+        };
+        let s0 = colliding
+            .try_kv_zmq_for(0, 0)
+            .expect("slot 0 does not overlap")
+            .expect("slot 0 config");
+        assert_eq!((s0.port, s0.replay_port), (19_100, Some(19_101)));
+        assert!(colliding
+            .try_kv_zmq_for(1, 1)
+            .expect_err("slot 1 collides with slot 0 replay port")
+            .contains("overlap"));
+        assert!(colliding.kv_zmq_for(1, 1).is_none());
+
+        let disjoint = Config {
+            kv_events_zmq_replay_base_port: Some(19_102),
+            ..colliding
+        };
+        let s1 = disjoint
+            .try_kv_zmq_for(1, 1)
+            .expect("slot 1 fits with 19100/19102")
+            .expect("slot 1 config");
+        assert_eq!(
+            (s1.port, s1.replay_port, s1.dp_rank),
+            (19_101, Some(19_103), Some(1))
+        );
     }
 
     #[test]
