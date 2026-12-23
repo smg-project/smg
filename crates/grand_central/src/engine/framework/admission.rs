@@ -3332,6 +3332,8 @@ impl Admitted {
     }
 
     pub(crate) fn of_binding(&self, at: u32) -> Option<usize> {
+        #[cfg(test)]
+        BINDING_ADMISSION_CHECKS.with(|checks| checks.set(checks.get() + 1));
         *self.of_binding.get(at as usize)?
     }
 
@@ -4970,7 +4972,7 @@ impl Engine {
     /// binding with a load-limited admission carries `mask`.
     pub(crate) fn staffs_mask(&self, mask: u64) -> bool {
         #[cfg(test)]
-        STAFFS_MASK_STEPS.with(|steps| steps.set(steps.get() + 1));
+        STAFFS_MASK_CALLS.with(|calls| calls.set(calls.get() + 1));
         self.staffed_masks.contains_key(&mask)
     }
 
@@ -4985,12 +4987,18 @@ impl Engine {
 
 #[cfg(test)]
 thread_local! {
-    static STAFFS_MASK_STEPS: Cell<usize> = const { Cell::new(0) };
+    static STAFFS_MASK_CALLS: Cell<usize> = const { Cell::new(0) };
+    static BINDING_ADMISSION_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
-pub(crate) fn take_staffs_mask_steps() -> usize {
-    STAFFS_MASK_STEPS.with(|steps| steps.replace(0))
+pub(crate) fn take_staffs_mask_calls() -> usize {
+    STAFFS_MASK_CALLS.with(|calls| calls.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_binding_admission_checks() -> usize {
+    BINDING_ADMISSION_CHECKS.with(|checks| checks.replace(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

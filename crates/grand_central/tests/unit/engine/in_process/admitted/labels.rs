@@ -434,6 +434,65 @@ fn enforcing_gold_in_flight_engine() -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied)))
 }
 
+fn warm_published_list(engine: &InProcess, list: &Arc<PublishedList>) {
+    use std::sync::Weak;
+
+    use parking_lot::Mutex;
+    use smg_worker::registry::{event::WorkerEvent, WorkerId as ObjectId};
+    use tokio::sync::broadcast;
+
+    use crate::engine::in_process::{
+        lists::{LentList, ModelLists},
+        membership::Members,
+    };
+
+    #[derive(Debug)]
+    struct Host {
+        list: Mutex<Weak<PublishedList>>,
+        tx: broadcast::Sender<WorkerEvent>,
+    }
+
+    impl Members for Host {
+        fn events(&self) -> broadcast::Receiver<WorkerEvent> {
+            self.tx.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            let list = self.list.lock().upgrade();
+            let Some(list) = list else {
+                return Vec::new();
+            };
+            list.workers()
+                .iter()
+                .enumerate()
+                .map(|(at, worker)| (ObjectId::from_string(format!("w-{at}")), Arc::clone(worker)))
+                .collect()
+        }
+    }
+
+    impl ModelLists for Host {
+        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+            if model != MODEL {
+                return;
+            }
+            let list = self.list.lock().upgrade();
+            if let Some(list) = list {
+                hand(list.lent());
+            }
+        }
+    }
+
+    let (tx, _) = broadcast::channel(4);
+    let host = Arc::new(Host {
+        list: Mutex::new(Arc::downgrade(list)),
+        tx,
+    });
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    engine.set_lists(host as Arc<dyn ModelLists>);
+    let mut follow = None;
+    engine.follow_registry(&mut follow);
+}
+
 #[test]
 fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
     use crate::engine::records::take_winning_position_runs;
@@ -443,19 +502,19 @@ fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
     let silver_dup_2 = tiered(90, false);
     let gold_a = tiered(91, true);
     let gold_b = tiered(92, true);
-    let outside_list = PublishedList::new(Arc::from([
+    let outside_list = Arc::new(PublishedList::new(Arc::from([
         silver_dup_1,
         silver_dup_2,
         Arc::clone(&gold_a),
         Arc::clone(&gold_b),
-    ]));
+    ])));
     let req_outside = request(-100, 0, WorkerLists::Single(outside_list.lent()));
     let _ = take_winning_position_runs();
-    let _ = engine.members_of(outside_list.lent());
+    warm_published_list(engine, &outside_list);
     assert_eq!(
         take_winning_position_runs(),
         1,
-        "list preparation computes winning positions once for the admitted label cut"
+        "ModelLists publication warming computes winning positions once for the admitted label cut"
     );
     drop(
         engine
@@ -465,7 +524,7 @@ fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
     assert_eq!(
         take_winning_position_runs(),
         0,
-        "first engine.place on a prepared list must run winning_positions zero times"
+        "first engine.place on a publication-warmed list must run winning_positions zero times"
     );
     assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
     drop(outside_list);
@@ -504,19 +563,19 @@ fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked
         }
     });
 
-    let inside_list = PublishedList::new(Arc::from([
+    let inside_list = Arc::new(PublishedList::new(Arc::from([
         Arc::clone(&gold_first),
         Arc::clone(&gold_second),
         Arc::clone(&gold_other),
         silver_shadow,
-    ]));
+    ])));
     let req_inside = request(-100, 0, WorkerLists::Single(inside_list.lent()));
     let _ = take_winning_position_runs();
-    let _ = engine.members_of(inside_list.lent());
+    warm_published_list(engine, &inside_list);
     assert_eq!(
         take_winning_position_runs(),
         1,
-        "list preparation computes winning positions once for the admitted label cut"
+        "ModelLists publication warming computes winning positions once for the admitted label cut"
     );
     drop(
         engine
@@ -526,7 +585,7 @@ fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked
     assert_eq!(
         take_winning_position_runs(),
         0,
-        "first engine.place on a prepared list must run winning_positions zero times"
+        "first engine.place on a publication-warmed list must run winning_positions zero times"
     );
     assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
 

@@ -250,7 +250,9 @@ fn many_mask_spec(admit_mask_one: bool, admit_default: bool) -> AppliedSpec {
 
 #[test]
 fn staff_positions_precomputes_mask_eligibility_without_quadratic_binding_scans() {
-    use crate::engine::framework::admission::take_staffs_mask_steps;
+    use crate::engine::framework::admission::{
+        take_binding_admission_checks, take_staffs_mask_calls,
+    };
 
     let clock = DecisionClock::new();
     let all_labels: Vec<(String, &'static str)> = (0..10).map(|b| (format!("k{b}"), "1")).collect();
@@ -259,21 +261,37 @@ fn staff_positions_precomputes_mask_eligibility_without_quadratic_binding_scans(
     let fully_labelled = [carrying(2, &all_pairs), carrying(2, &all_pairs)];
 
     // 1. 1,023 distinct unadmitted masks + 1 load-limited default (mask 0): O(1) lookup, zero
-    // per-mask work in cuts_of whether label cuts are empty or full.
+    // binding inspections or per-mask work in cuts_of whether label cuts are empty or full.
+    let _ = take_binding_admission_checks();
     let default_only = many_mask_spec(false, true);
+    assert!(
+        take_binding_admission_checks() >= 1024,
+        "policy construction must inspect bindings once when precomputing staffed_masks"
+    );
     assert_eq!(default_only.engine().label_masks().len(), 1023);
     assert!(default_only.engine().staffs_mask(0));
     assert!(!default_only.engine().staffs_mask(1));
     assert!(!default_only.engine().staffs_mask(1023));
+    assert_eq!(
+        take_binding_admission_checks(),
+        0,
+        "staffs_mask must not inspect bindings after policy construction"
+    );
 
     for workers in [&unlabelled, &fully_labelled] {
-        let _ = take_staffs_mask_steps();
+        let _ = take_staffs_mask_calls();
+        let _ = take_binding_admission_checks();
         let _ = take_winning_position_runs();
         let pool = PoolRecords::new(workers, &default_only, &clock);
         assert_eq!(
-            take_staffs_mask_steps(),
+            take_staffs_mask_calls(),
             1,
             "default-only load limit must check only mask 0 in O(1)"
+        );
+        assert_eq!(
+            take_binding_admission_checks(),
+            0,
+            "default-only PoolRecords::new must perform zero binding inspections"
         );
         assert_eq!(take_winning_position_runs(), 1);
         assert_eq!(pool.staff_positions(0), Some(&[1][..]));
@@ -281,29 +299,35 @@ fn staff_positions_precomputes_mask_eligibility_without_quadratic_binding_scans(
 
     // 2. 1,022 unadmitted masks + 1 load-limited label mask (0b1) + 1 load-limited default:
     // empty and single-row cuts skip staffs_mask; full cuts check each mask in O(1) and hash only
-    // mask 0 and 0b1.
+    // mask 0 and 0b1 with zero binding inspections.
+    let _ = take_binding_admission_checks();
     let both = many_mask_spec(true, true);
+    assert!(take_binding_admission_checks() >= 1024);
     let one_labelled = [carrying(1, &[]), carrying(1, &[]), carrying(3, &all_pairs)];
     for workers in [&unlabelled[..], &one_labelled[..]] {
-        let _ = take_staffs_mask_steps();
+        let _ = take_staffs_mask_calls();
+        let _ = take_binding_admission_checks();
         let _ = take_winning_position_runs();
         let pool = PoolRecords::new(workers, &both, &clock);
         assert_eq!(
-            take_staffs_mask_steps(),
+            take_staffs_mask_calls(),
             1,
             "empty and single-row label cuts must skip staffs_mask"
         );
+        assert_eq!(take_binding_admission_checks(), 0);
         assert_eq!(take_winning_position_runs(), 1);
         assert!(pool.staff_positions(0).is_some());
     }
 
-    let _ = take_staffs_mask_steps();
+    let _ = take_staffs_mask_calls();
+    let _ = take_binding_admission_checks();
     let _ = take_winning_position_runs();
     let full_cuts = PoolRecords::new(&fully_labelled, &both, &clock);
+    assert_eq!(take_staffs_mask_calls(), 1024);
     assert_eq!(
-        take_staffs_mask_steps(),
-        1024,
-        "full cuts must perform one O(1) lookup per mask, not scan all bindings"
+        take_binding_admission_checks(),
+        0,
+        "full cuts must perform zero binding inspections during PoolRecords::new"
     );
     assert_eq!(take_winning_position_runs(), 2);
     assert_eq!(full_cuts.staff_positions(0), Some(&[1][..]));
@@ -312,13 +336,21 @@ fn staff_positions_precomputes_mask_eligibility_without_quadratic_binding_scans(
 
     // 3. Load-limited label mask (0b1) + unadmitted default: mask 0 must not remain staffed after
     // hold_to_labels moves the admitted binding off mask 0.
+    let _ = take_binding_admission_checks();
     let label_only = many_mask_spec(true, false);
+    assert!(take_binding_admission_checks() >= 1024);
     assert!(!label_only.engine().staffs_mask(0));
     assert!(label_only.engine().staffs_mask(0b1));
-    let _ = take_staffs_mask_steps();
+    assert_eq!(take_binding_admission_checks(), 0);
+    let _ = take_staffs_mask_calls();
     let _ = take_winning_position_runs();
     let only_labelled = PoolRecords::new(&fully_labelled, &label_only, &clock);
-    assert_eq!(take_staffs_mask_steps(), 1024);
+    assert_eq!(take_staffs_mask_calls(), 1024);
+    assert_eq!(
+        take_binding_admission_checks(),
+        0,
+        "label-only PoolRecords::new must perform zero binding inspections"
+    );
     assert_eq!(take_winning_position_runs(), 1);
     assert_eq!(only_labelled.staff_positions(0), None);
     assert_eq!(only_labelled.staff_positions(0b1), Some(&[1][..]));
