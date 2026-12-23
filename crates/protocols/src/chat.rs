@@ -2264,14 +2264,14 @@ mod fast_json {
     }
 
     type Span<'a> = (&'a str, bool);
+    type Msgs = Vec<ChatMessage>;
     type ContentVal<'a> = Option<Result<Span<'a>, Vec<ContentPart>>>;
     #[inline(always)]
     fn dec((s, e): Span<'_>) -> Option<String> {
         if e {
-            unesc(s)
-        } else {
-            Some(s.into())
+            return unesc(s);
         }
+        Some(s.into())
     }
     fn dec_opt(o: Option<Span<'_>>) -> Option<Option<String>> {
         o.map_or(Some(None), |v| dec(v).map(Some))
@@ -2286,6 +2286,13 @@ mod fast_json {
             ContentPart::from_fields(m)
                 .map(Self)
                 .map_err(de::Error::custom)
+        }
+    }
+
+    struct StrictToolCall(ToolCall);
+    impl<'de> Deserialize<'de> for StrictToolCall {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            ToolCall::deserialize(Strict(d)).map(Self)
         }
     }
 
@@ -2476,7 +2483,7 @@ mod fast_json {
             })
         }
 
-        fn read_staged_array<T>(&mut self, read: fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        fn arr<T>(&mut self, read: fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
             self.sep(b'[')?;
             if let Some(r) = self.0.strip_prefix(']') {
                 return Some((self.0 = r, Vec::new()).1);
@@ -2504,10 +2511,11 @@ mod fast_json {
                 self.next_or_end(b']')?
             } {}
             drain(&mut out, &mut buf, len, len);
+            out.shrink_to_fit();
             Some(out)
         }
 
-        fn read_part(&mut self) -> Option<ContentPart> {
+        fn part(&mut self) -> Option<ContentPart> {
             let (start, mut res) = (self.0, false);
             let fast = (|| {
                 self.sep(b'{')?;
@@ -2545,7 +2553,7 @@ mod fast_json {
             (self.sep(s).is_some() && self.read_key() == Some(k)).then_some(())
         }
 
-        fn read_tool_call(&mut self) -> Option<ToolCall> {
+        fn tool_call(&mut self) -> Option<ToolCall> {
             let start = self.0;
             let span = if let Some(x) = start.strip_prefix(r#"{"id":""#) {
                 let fp = r#","type":"function","function":{"name":""#;
@@ -2567,7 +2575,7 @@ mod fast_json {
             };
             let Some((id, ty, n, a)) = span else {
                 self.0 = start;
-                return self.resume::<124, ToolCall>();
+                return self.resume::<124, StrictToolCall>().map(|t| t.0);
             };
             let (id, tool_type, name, arguments) = (dec(id)?, dec(ty)?, dec(n)?, dec_opt(a)?);
             let function = FunctionCallResponse { name, arguments };
@@ -2579,26 +2587,18 @@ mod fast_json {
         }
 
         #[inline(never)]
-        fn try_rich_msg(&mut self, elem: &'a str, msgs: &mut Vec<ChatMessage>) -> Option<()> {
-            let (mut role, mut content, mut more) = (u8::MAX, None, true);
+        fn try_rich(&mut self, elem: &'a str, sc: Option<&'a str>, msgs: &mut Msgs) -> Option<()> {
+            let (mut role, mut content, mut more, mut seen) = (u8::MAX, None, true, 0u8);
+            let (mut name, mut tid, mut tc, mut rc, mut ra) = (None, None, None, None, None);
             if let Some((r, b)) = strip_plain_content(elem) {
-                let s = if self.0.len() < elem.len() {
-                    (b.get(..b.len().checked_sub(self.0.len() + 1)?)?, false)
-                } else {
-                    self.scan_escaped(b)?
-                };
-                if let Some(a) = self.0.strip_prefix('}') {
-                    self.0 = a;
-                    let c = Some(MessageContent::Text(dec(s)?));
-                    return push_msg(msgs, r, c, None, None, None);
-                }
+                let s = sc.map_or_else(|| self.scan_escaped(b), |s| Some((s, false)))?;
                 (role, content, more) = (r, Some(Some(Ok(s))), self.next_or_end(b'}')?);
             } else if let Some(x) = elem.strip_prefix(r#"{"role":"tool","tool_call_id":""#) {
-                if let Some((id, c)) = self.read_str_body(x).and_then(|id| {
+                if let Some((id, c, a)) = self.read_str_body(x).and_then(|id| {
                     let c = self.scan_str(self.0.strip_prefix(r#","content":"#)?)?;
-                    self.0.starts_with('}').then_some((id, c))
+                    Some((id, c, self.0.strip_prefix('}')?))
                 }) {
-                    self.0 = self.0.get(1..)?;
+                    self.0 = a;
                     let c = Some(MessageContent::Text(dec(c)?));
                     return push_msg(msgs, 4, c, Some(id.into()), None, None);
                 }
@@ -2606,20 +2606,15 @@ mod fast_json {
                 elem.strip_prefix(r#"{"role":"assistant","content":null,"tool_calls":"#)
             {
                 self.0 = x;
-                if let Some(tc) = self
-                    .read_staged_array(Self::read_tool_call)
-                    .filter(|_| self.0.starts_with('}'))
-                {
-                    self.0 = self.0.get(1..)?;
-                    return push_msg(msgs, 2, None, None, None, Some(tc));
+                if let Some(calls) = self.arr(Self::tool_call) {
+                    (role, content, seen, tc) = (2, Some(None), 4, Some(calls));
+                    more = self.next_or_end(b'}')?;
                 }
             }
             if role == u8::MAX {
                 self.0 = elem;
                 self.sep(b'{')?;
             }
-            let (mut seen, mut name, mut tid) = (0u8, None, None);
-            let (mut tool_calls, mut rc, mut ra) = (None, None, None);
             const ROLES: [&str; 5] = ["user", "system", "assistant", "developer", "tool"];
             while more {
                 match self.read_key()? {
@@ -2630,9 +2625,7 @@ mod fast_json {
                     "content" if content.is_none() => {
                         content = Some(match self.0.strip_prefix("null") {
                             Some(r) => (self.0 = r, None).1,
-                            None if self.0.starts_with('[') => {
-                                Some(Err(self.read_staged_array(Self::read_part)?))
-                            }
+                            None if self.0.starts_with('[') => Some(Err(self.arr(Self::part)?)),
                             None => Some(Ok(self.scan_str(self.0)?)),
                         });
                     }
@@ -2640,9 +2633,9 @@ mod fast_json {
                     "tool_call_id" if tid.is_none() => tid = Some(self.scan_str(self.0)?),
                     "tool_calls" if seen & 4 == 0 => {
                         seen |= 4;
-                        tool_calls = match self.0.strip_prefix("null") {
+                        tc = match self.0.strip_prefix("null") {
                             Some(r) => (self.0 = r, None).1,
-                            None => Some(self.read_staged_array(Self::read_tool_call)?),
+                            None => Some(self.arr(Self::tool_call)?),
                         };
                     }
                     "reasoning_content" if seen & 8 == 0 => (seen |= 8, rc = self.opt_str()?).1,
@@ -2671,28 +2664,31 @@ mod fast_json {
                         .flatten()
                         .map_or(Some(None), |v| dec_c(Some(v)).map(Some))?;
                     let text = match (dec_opt(rc)?, dec_opt(ra)?) {
-                        (Some(c), Some(a)) if !c.is_empty() && !a.is_empty() && c != a => {
-                            return None;
-                        }
-                        (Some(c), Some(a)) => Some(if c.is_empty() { a } else { c }),
+                        (Some(c), Some(a)) if c.is_empty() => Some(a),
+                        (Some(c), Some(a)) if a.is_empty() || c == a => Some(c),
+                        (Some(_), Some(_)) => return None,
                         (a, b) => a.or(b),
                     };
-                    push_msg(msgs, 2, c, dec_opt(name)?, text, tool_calls)
+                    push_msg(msgs, 2, c, dec_opt(name)?, text, tc)
                 }
                 _ => None,
             }
         }
 
         #[inline(always)]
-        fn try_plain_message(&mut self, elem: &'a str, msgs: &mut Vec<ChatMessage>) -> Option<()> {
+        fn try_plain_message(&mut self, elem: &'a str, msgs: &mut Msgs) -> Option<()> {
+            let mut scanned = None;
             if let Some((role, b)) = strip_plain_content(self.0) {
-                if let Some(s) = self.read_str_body(b).filter(|_| self.0.starts_with('}')) {
-                    self.0 = self.0.get(1..)?;
-                    let c = Some(MessageContent::Text(s.into()));
-                    return push_msg(msgs, role, c, None, None, None);
+                if let Some(s) = self.read_str_body(b) {
+                    if let Some(a) = self.0.strip_prefix('}') {
+                        self.0 = a;
+                        let c = Some(MessageContent::Text(s.into()));
+                        return push_msg(msgs, role, c, None, None, None);
+                    }
+                    scanned = Some(s);
                 }
             }
-            self.try_rich_msg(elem, msgs)
+            self.try_rich(elem, scanned, msgs)
         }
 
         #[inline(never)]
@@ -6516,7 +6512,7 @@ mod content_tests {
         async fn extract_stock(body: &[u8]) -> Result<ChatCompletionRequest, (u16, Vec<u8>)> {
             let req = Request::builder()
                 .method("POST")
-                .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(CONTENT_TYPE, "application/vnd.api+json")
                 .body(Body::from(Bytes::copy_from_slice(body)))
                 .expect("request");
             match ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await {
@@ -6593,7 +6589,8 @@ mod content_tests {
             depth_127.as_bytes(),
             depth_128.as_bytes(),
             depth_129.as_bytes(),
-            // Refusals: duplicates at every nesting level, invalid escapes, control bytes, missing fields, null system content.
+            // Refusals: duplicates at every nesting level, invalid escapes, lone surrogate in ignored tool_call field, control bytes, missing fields, null system content.
+            br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#,
             br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#,
             br#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"a","url":"b"}}]}]}"#,
             br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c1","id":"c2","type":"function","function":{"name":"f"}}]}]}"#,
@@ -6645,7 +6642,12 @@ mod content_tests {
             }
         }
 
-        // Exact-fit capacity check for 3 parallel tool calls.
+        // Exact-fit capacity check for 3 parallel tool calls and spilled 10-call array, plus strict 400 check on ignored lone surrogate.
+        let strict_surrogate = br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#;
+        let (status, _) = extract(strict_surrogate)
+            .await
+            .expect_err("lone surrogate in ignored tool_call field must return 400");
+        assert_eq!(status, 400);
         let parsed = extract(parallel_tc.as_bytes())
             .await
             .expect("parallel tool calls accepted");
@@ -6658,6 +6660,19 @@ mod content_tests {
             assert_eq!(calls.capacity(), calls.len());
         } else {
             panic!("expected assistant tool_calls");
+        }
+        let parsed_many_tc = extract(many_tc.as_bytes())
+            .await
+            .expect("ten tool calls accepted");
+        if let ChatMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } = &parsed_many_tc.messages[0]
+        {
+            assert_eq!(calls.len(), 10);
+            assert_eq!(calls.capacity(), calls.len());
+        } else {
+            panic!("expected ten assistant tool_calls");
         }
 
         // Pending multi-frame structured body + >= 32 KiB `fast_json::parse` bypass parity.

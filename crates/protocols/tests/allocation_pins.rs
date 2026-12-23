@@ -637,7 +637,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 16);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 45);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 27);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -655,8 +655,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 55),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 62),
+        ("responses-parts-all-variants", LEADING_TYPE, 51),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 52),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
@@ -1616,5 +1616,22 @@ fn reading_multiturn_escaped_and_tool_round_chat_requests() {
         ln11_calls,
         p11_calls + 1,
         "only the trailing name field should add an allocation (plain={p11_calls}/{p11_bytes}B vs late_name={ln11_calls}/{ln11_bytes}B)"
+    );
+
+    let tc_then_reasoning = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"k\":\"v\"}"}}],"reasoning_content":"step 1\nstep 2"}]}"#;
+    let reasoning_then_tc = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"reasoning_content":"step 1\nstep 2","tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"k\":\"v\"}"}}]}]}"#;
+    let (_, tc_r_calls, tc_r_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-tc-then-reasoning",
+        tc_then_reasoning,
+    )
+    .expect("tool_calls then reasoning_content accepted");
+    let (_, r_tc_calls, r_tc_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-reasoning-then-tc",
+        reasoning_then_tc,
+    )
+    .expect("reasoning_content then tool_calls accepted");
+    assert_eq!(
+        tc_r_calls, r_tc_calls,
+        "tool_calls before reasoning_content must not parse tool_calls twice (tc_first={tc_r_calls}/{tc_r_bytes}B vs reasoning_first={r_tc_calls}/{r_tc_bytes}B)"
     );
 }
