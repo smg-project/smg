@@ -159,11 +159,12 @@ mod tests {
 
     #[test]
     fn past_the_end_each_stop_of_the_generation_config_ends_the_turn() {
-        for stop in ["<|return|>", "<|endoftext|>"] {
+        // `<|call|>` is a terminal of the table; the other two are found in the text.
+        for stop in ["<|return|>", "<|endoftext|>", "<|call|>"] {
             let answer = "<|channel|>final<|message|>OK<|end|>";
             let output = format!("{answer}{stop}tail");
-            // Whole, and cut inside the stop.
-            for cut in [output.len(), answer.len() + 5] {
+            // Whole, and cut at every place inside the stop.
+            for cut in answer.len()..=answer.len() + stop.len() {
                 let mut engine = Engine::new(gpt_oss(), Declared::default()).past_the_end();
                 let pieces = [&output[..cut], &output[cut..]];
                 let events = drive(&mut engine, "<|start|>assistant", &pieces);
