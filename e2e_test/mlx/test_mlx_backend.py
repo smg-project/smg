@@ -203,4 +203,7 @@ class TestMlxBackend:
         assert len(logprobs.token_logprobs) == len(logprobs.tokens)
         assert all(isinstance(score, (int, float)) for score in logprobs.token_logprobs)
         assert len(logprobs.top_logprobs) == len(logprobs.tokens)
-        assert all(len(candidates) == 1 for candidates in logprobs.top_logprobs)
+        for token, score, candidates in zip(
+            logprobs.tokens, logprobs.token_logprobs, logprobs.top_logprobs, strict=True
+        ):
+            assert candidates == {token: score}
