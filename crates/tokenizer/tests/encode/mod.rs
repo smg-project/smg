@@ -1,6 +1,7 @@
 mod config_added_tokens;
 mod configured_special_tokens;
 mod encode_path_choice;
+mod grammar_vocabulary_parity;
 mod native_encode_parity;
 mod native_special_tokens_request;
 mod one_shot_decode_parity;

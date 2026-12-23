@@ -337,23 +337,6 @@ pub(super) fn three_in<'a>(
             let items = ringed(request, items);
             place(engine, request, lists, items, call)
         }
-        None if engine.document.load_limits_encoders => {
-            asked_then_paired(engine, request, lists, call)
-        }
         None => pair::place(engine, request, &lists.pair, call),
     }
-}
-
-#[inline(never)]
-fn asked_then_paired<'a>(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'a>,
-    lists: &EncodeLists<'_>,
-    call: &mut Call,
-) -> Result<Placement<'a>, Unplaced> {
-    if engine.members_of(lists.pair.prefill).may_gate_encoders() {
-        let encoders = engine.members_of(lists.encoders);
-        super::super::admitted::encoders_asked(engine, encoders, request.model);
-    }
-    pair::place(engine, request, &lists.pair, call)
 }
