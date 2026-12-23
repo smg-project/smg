@@ -6079,6 +6079,8 @@ fn restored_leaves_above_local_clock_refresh_into_local_lru_order() {
     assert_eq!(sampled.prefix_match_tenant("alpha", "w1"), "alpha");
     assert_eq!(sampled.prefix_match_tenant("bravo", "w1"), "");
 
+    // State 0 leaves six draws unsampled so `finish_match` cannot mask the leaf or root stamps.
+    MATCH_SAMPLE_STATE.with(|state| state.set(0));
     let exact = Tree::from_snapshot(&snap);
     exact.match_and_insert("bravo", "w1");
     exact.match_and_insert("alpha", "w1");

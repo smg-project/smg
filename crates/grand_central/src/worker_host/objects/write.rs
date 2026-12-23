@@ -34,12 +34,16 @@ impl<G: Generation> Objects<G> {
         maker: Registrant,
         term: Option<u64>,
     ) -> Option<MembershipChange> {
-        let _turn = self.turn.lock();
+        let turn = self.turn.lock();
         let standing = self.row_under(&facts.key);
         let seen = standing.as_ref().map(|row| row.revision);
         let (change, row) = WorkerRow::laid_over(facts, standing.as_ref(), maker, Instant::now());
         let mut before = standing.and_then(|standing| self.row_before(standing.id));
-        self.lay_decided(store, change, &row, seen, before.as_mut(), term)
+        let out = self.lay_decided(store, change, &row, seen, before.as_mut(), term);
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     /// Write `patch` over the row `id` where its object was built at `revision`.
@@ -61,8 +65,12 @@ impl<G: Generation> Objects<G> {
         revision: u64,
         term: Option<u64>,
     ) -> Option<MembershipChange> {
-        let _turn = self.turn.lock();
-        self.patch_in_turn(store, id, patch, revision, term)
+        let turn = self.turn.lock();
+        let out = self.patch_in_turn(store, id, patch, revision, term);
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     /// The caller holds the holder's turn.
@@ -98,17 +106,22 @@ impl<G: Generation> Objects<G> {
         if untold_engine_id(worker.as_ref()).is_none() {
             return Some(revision);
         }
-        let _turn = self.turn.lock();
-        let standing = self.standing_of(object, &worker)?;
-        let unchanged = WorkerPatch::default();
-        self.patch_in_turn(
-            store,
-            standing.row,
-            unchanged,
-            standing.revision,
-            Some(term),
-        )?;
-        self.registry.get(object).map(|laid| laid.revision())
+        let out = (|| {
+            let _turn = self.turn.lock();
+            let standing = self.standing_of(object, &worker)?;
+            let unchanged = WorkerPatch::default();
+            self.patch_in_turn(
+                store,
+                standing.row,
+                unchanged,
+                standing.revision,
+                Some(term),
+            )?;
+            self.registry.get(object).map(|laid| laid.revision())
+        })();
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     /// Remove the row `id` where its object was built at `revision`.
@@ -128,12 +141,17 @@ impl<G: Generation> Objects<G> {
         revision: u64,
         term: Option<u64>,
     ) -> Option<MembershipChange> {
-        let _turn = self.turn.lock();
-        let mut before = self.row_before(id)?;
-        if before.revision != revision {
-            return None;
-        }
-        self.take_decided(store, &mut before, term)
+        let out = (|| {
+            let _turn = self.turn.lock();
+            let mut before = self.row_before(id)?;
+            if before.revision != revision {
+                return None;
+            }
+            self.take_decided(store, &mut before, term)
+        })();
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     fn guarded(&self, id: WorkerId, revision: u64) -> Option<WorkerRow> {

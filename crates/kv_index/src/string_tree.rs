@@ -1160,7 +1160,9 @@ impl Tree {
             *match_node.last_tenant.write() = Some(TenantKey::clone(tenant));
         }
 
-        // Sample ~1 in 8 matches via a per-thread LCG; `get_mut` never resurrects evicted tenants.
+        // Touch ~1 in 8 matches to keep tenant-map contention low. A per-thread LCG avoids lockstep
+        // with a caller's match period, spread seeds keep fresh threads from all skipping their
+        // first matches, and `get_mut` never resurrects a tenant evicted since the match.
         if tenant.as_ref() != "empty" {
             let sample = MATCH_SAMPLE_STATE.with(|state| {
                 let next = state
