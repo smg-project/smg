@@ -57,7 +57,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 | Listener | Default | Who uses it |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, the worker list, and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
 | `--replication-listen` | `0.0.0.0:30102` | [Standby controllers](#6-run-more-than-one-controller): replicas that copy the leader's state and can take its place. |
 | `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
@@ -391,8 +391,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
-| Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
 | Reach a worker over ZMQ | The gateway refuses `--grand-central-address` beside ZMQ settings, and the controller refuses ZMQ workers. That wire is host-local to one gateway. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |

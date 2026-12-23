@@ -486,6 +486,9 @@ impl Config {
                 "--prefix-cache" => {
                     cfg.engine.prefix_cache = parse(value(&mut args, &flag)?, &flag)?;
                 }
+                "--prefix-hit-step" => {
+                    cfg.engine.prefix_hit_step = Some(parse(value(&mut args, &flag)?, &flag)?);
+                }
                 "-h" | "--help" => return Err(usage()),
                 other => return Err(format!("unknown flag: {other}\n\n{}", usage())),
             }
@@ -560,6 +563,7 @@ impl Config {
         cfg.check_worker_overrides()?;
         cfg.check_load_values()?;
         cfg.check_global_l3()?;
+        cfg.check_prefix_hit_step()?;
         if cfg.engine.prefill_plan_ahead && !cfg.engine.prefill_first {
             return Err(
                 "--prefill-plan-ahead true fixes the next pass when a prefill-only pass runs or \
@@ -909,6 +913,19 @@ impl Config {
         Ok(())
     }
 
+    fn check_prefix_hit_step(&self) -> Result<(), String> {
+        let Some(step) = self.engine.prefix_hit_step else {
+            return Ok(());
+        };
+        let bs = self.engine.block_size;
+        if step == 0 || step % bs != 0 {
+            return Err(format!(
+                "--prefix-hit-step must be a positive multiple of --block-size ({bs}), got {step}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn bootstrap_port_for(&self, index: u16) -> Option<u16> {
         if !self.role.is_some_and(Role::hosts_rendezvous) {
             return None;
@@ -1166,6 +1183,8 @@ pub fn usage() -> String {
        --request-overhead-ms <f>  fixed per-request latency added to every event of a stream (default 0)\n\
        --block-size <n>         cache block/page size in tokens (default 16)\n\
        --prefix-cache <bool>    enable prefix caching + KV events (default true)\n\
+       --prefix-hit-step <n>    round reused prefix hits down to a multiple of n tokens, a\n\
+                                positive multiple of --block-size (default off: reuse by block)\n\
        --prefill-first <bool>   SGLang-style: a pass with prefill runs prefill only (default false)\n\
        --prefill-plan-ahead <bool>  with --prefill-first true: fix the next pass when a\n\
                                 prefill-only pass is put together or prefill work is left waiting,\n\
@@ -2472,6 +2491,59 @@ mod tests {
         ])
         .expect("explicit --block-size overrides zero in calibration");
         assert_eq!(overridden.engine.block_size, 16);
+    }
+
+    #[test]
+    fn prefix_hit_step_requires_a_positive_multiple_of_block_size() {
+        let with = |extra: &str| {
+            let mut flags: Vec<&str> = "--engine realistic --grpc-base-port 19000 --grpc-count 1"
+                .split_whitespace()
+                .collect();
+            flags.extend(extra.split_whitespace());
+            parse(&flags)
+        };
+        assert_eq!(with("").unwrap().engine.prefix_hit_step, None);
+        for (extra, want) in [
+            ("--block-size 64 --prefix-hit-step 256", (64, Some(256))),
+            ("--prefix-hit-step 256 --block-size 64", (64, Some(256))),
+            (
+                "--block-size 64 --kv-blocks 16 --prefix-hit-step 64",
+                (64, Some(64)),
+            ),
+        ] {
+            let cfg = with(extra).unwrap_or_else(|e| panic!("{extra}: {e}"));
+            assert_eq!((cfg.engine.block_size, cfg.engine.prefix_hit_step), want);
+            assert_eq!(cfg.engine_for("grpc:19000").prefix_hit_step, want.1);
+        }
+        for bad in [
+            "--block-size 64 --prefix-hit-step 0",
+            "--block-size 64 --prefix-hit-step 32",
+            "--block-size 64 --prefix-hit-step 100",
+            "--prefix-hit-step 32 --block-size 64",
+            "--prefix-hit-step nope",
+        ] {
+            let err = with(bad).expect_err("non-multiple step refused");
+            assert!(err.contains("--prefix-hit-step"), "{bad}: {err}");
+        }
+        let zero_bs = with("--block-size 0 --prefix-hit-step 16").expect_err("zero block size");
+        assert!(zero_bs.contains("--block-size"), "{zero_bs}");
+        let dir = tempfile::tempdir().unwrap();
+        let fit = dir.path().join("fit.json");
+        let cal = r#"{"prefill":[16.5,0.015,4e-7],"decode":[5.7,54.0,-25.7],"block_size":64}"#;
+        std::fs::write(&fit, cal).unwrap();
+        let t = format!("--timing fit:{}", fit.display());
+        let err = with(&format!("{t} --prefix-hit-step 32")).unwrap_err();
+        assert!(err.contains("--prefix-hit-step"), "{err}");
+        let ok = with(&format!("{t} --kv-blocks 16 --prefix-hit-step 256")).unwrap();
+        assert_eq!(
+            (ok.engine.block_size, ok.engine.prefix_hit_step),
+            (64, Some(256))
+        );
+        let ov = with(&format!("{t} --block-size 32 --prefix-hit-step 32")).unwrap();
+        assert_eq!(
+            (ov.engine.block_size, ov.engine.prefix_hit_step),
+            (32, Some(32))
+        );
     }
 
     #[test]

@@ -93,10 +93,9 @@ The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
 When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
 
-The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
+The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
-The standalone controller does not declare `answering_refusal_blocks`.
-It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
+For a custom `refusal` block on a rate limit, scheduler or `has-capacity` filter, the controller sends the block on `Decision.refusal`.
 It holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.
@@ -132,8 +131,11 @@ This holds there in this build:
   A request that states none is charged one request and no token.
 
 - A limit of tokens trues a request up at its lease's end, so the pick of a request that it charges takes a lease.
-  A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
+  An end that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
   A pair settles at its decode's end.
+
+- An end that is not `TransportClass::Ok` refunds no input and confirms no cached estimate: it takes the output and any prompt overrun.
+  A handle dropped with counts and no report ends `TransportClass::Cancelled`.
 
 - Under such a spec a placement that holds a lease asks its host for the request's end.
   `Placement::owes_events` answers `true`, and the handle of `RequestEnd::of` is not empty.
@@ -656,8 +658,7 @@ It reads its parameters there, and it can ask two things more.
 
 - Where the profile sets `sent_report_delay_ms`, the report that ends a send is sampled at least that long after it.
 
-- In a standalone controller's decision the report is its load monitor's.
-  A spec that holds a stage that keeps reports is given none yet, so there no report ends a send.
+- In a standalone controller's decision the report is its load monitor's, kept after the load task tells any stage that keeps reports.
 
 - A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones.
   A folded send counts on, and stops counting when the newest send of its fold does.
@@ -850,6 +851,12 @@ stages.scorer_with("least-pending", |build| {
 - A plugin's scorer or picker that forwards names such a part.
   Behind a spec that builds it anew, the plugin still hears the end of a lease it heard issued: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps).
 
+- A host stage wrapping a plugin's scorer or picker must visit that inner stage and its forwarded events in `Lifecycle::forwards_to`.
+  The default visits `lasting_part` with `EventSet::ALL`, which skips a quiet adapter's fallback when sizing sends and hides narrower forwarding on reload.
+
+- Use `Forwarding::stage` for a single child or interchangeable siblings whose visit order does not matter.
+  Use `Forwarding::slot` with a stable slot id when siblings play distinct roles, so swapping their forwarded events triggers a rebuild regardless of traversal order.
+
 - A scorer of your own has a place for a pick's overlap too: `Scorer::states_overlap` and `Scorer::said`.
   Both have a default that says nothing, and no entry of the engine asks them now.
 
@@ -864,7 +871,10 @@ stages.scorer_with("least-pending", |build| {
   It reads the fallback's answer once, where it is made.
   A load report told to such a stage goes to the fallback alone: the plugin hears none of it.
 
-- A controller tells none yet: under it a spec that holds such a stage reads no load report, in any of its profiles.
+- A standalone controller delivers each worker's new report from its load task, across worker updates and spec reloads, before keeping that snapshot for decisions.
+
+- On a controller, `keeps_loads` callbacks run serially outside the holder's turn and store locks.
+  Reading worker rows from `on_signal` does not deadlock concurrent writes, though blocking delays later callbacks.
 
 - At each load snapshot it takes, `InProcess` tells the reports whose sample instant is new, before it keeps the snapshot for its decisions.
   It tells them for the workers its task follows in the host's registry.

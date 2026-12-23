@@ -24,8 +24,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -1069,6 +1069,26 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
+        if self.reads_in_flight {
+            return self.record_deferred(key, load_limits, part, pools, picked);
+        }
+        let mut standing = self.bookings.of(key).lock();
+        standing.record(key, || self.put_on(load_limits, part, pools, picked))
+    }
+
+    /// Only admissions with `candidate.in_flight` rules can invoke `Worker::load()` inside `put_on`.
+    #[cold]
+    #[inline(never)]
+    fn record_deferred(
+        &self,
+        key: Key,
+        load_limits: &Arc<LoadLimits>,
+        part: Part,
+        pools: u8,
+        picked: &Target,
+    ) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1344,6 +1364,32 @@ impl Admitted {
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
     ) -> (bool, bool) {
+        if self.reads_in_flight {
+            return self.record_charged_deferred(key, (load_limits, part, pools, picked), charged);
+        }
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_charged_deferred(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[inline(always)]
+    fn record_charged_locked(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
         let mut kept = self.bookings.of(key).lock();
         let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
@@ -1481,14 +1527,19 @@ impl Admitted {
             out.or_else(|| kept.asked.remove(&key))
         };
         match taken {
-            Some(charged) if outcome.class == TransportClass::Ok => {
+            Some(charged)
+                if outcome.class == TransportClass::Ok
+                    || outcome.tokens_in != 0
+                    || outcome.tokens_out != 0 =>
+            {
                 let (limits, by_kind) = self.trued_at(charged.admission());
                 let counts = limits::EndCounts {
                     tokens_in: outcome.tokens_in,
                     tokens_out: outcome.tokens_out,
                     tokens_cached: outcome.tokens_cached,
                 };
-                limits::true_up(limits, by_kind, charged, counts, now);
+                let unclean = outcome.class != TransportClass::Ok;
+                limits::true_up(limits, by_kind, charged, counts, unclean, now);
             }
             Some(charged) => self.untrued(charged, now),
             None => {}

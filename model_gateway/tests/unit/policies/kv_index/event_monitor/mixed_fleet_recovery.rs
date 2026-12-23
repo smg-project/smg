@@ -308,6 +308,7 @@ fn mixed_pool_falls_back_to_token_tree_when_resync_or_restart_empties_event_inde
             applied: 12,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -442,6 +443,7 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
             applied: 10,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(
@@ -450,6 +452,7 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
             applied: 11,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -670,6 +673,7 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             applied: 3,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(index.worker_block_count(worker_a_id), 5);
@@ -732,6 +736,7 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             applied: 1,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -754,6 +759,7 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             applied: 0,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 }

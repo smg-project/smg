@@ -18,7 +18,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, ReentrantMutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -240,8 +240,8 @@ impl LoadLimitRule {
         }
     }
 
-    /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
-    /// worker's rank range and signal row. Only a running-window limit reads `window`.
+    /// Returns use, ceiling, the host's sends in that use (for share accounting) and reported use.
+    /// Supply the worker's rank range and signal row. Only a running-window limit reads `window`.
     /// `None` means a required field or fresh signal is missing or signal capacity is nonpositive.
     /// Under a running-window limit, a worker with no running window counts with no ceiling.
     ///
@@ -264,7 +264,7 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         stated_out: &Stated,
-    ) -> Option<(f64, f64, f64)> {
+    ) -> Option<(f64, f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
             let (stated, _) = report?;
@@ -323,11 +323,10 @@ impl LoadLimitRule {
         } else {
             (used, self.bound, reported)
         };
-        stated_out.reported.store(reported.to_bits(), SeqCst);
         if let Some(before_end) = stated_out.before_end.as_deref() {
             before_end.state(reported, units);
         }
-        Some((used, bound, sends))
+        Some((used, bound, sends, reported))
     }
 
     fn by_own(
@@ -1052,7 +1051,7 @@ impl LoadLimits {
         self.rules.iter().map(unstated).collect()
     }
 
-    fn no_parts(&self) -> Vec<Option<(f64, f64, f64)>> {
+    fn no_parts(&self) -> Vec<Option<(f64, f64, f64, f64)>> {
         vec![None; self.rules.len()]
     }
 
@@ -1135,7 +1134,9 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    room_lock: Option<Box<Mutex<()>>>,
+    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
+    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    judging: ReentrantMutex<()>,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1392,6 +1393,15 @@ impl WorkerLoad {
         self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
     }
 
+    pub(super) fn in_flight_past_near_deferred(
+        &self,
+        deferred: &mut worker::DeferredPanics,
+    ) -> bool {
+        self.live_worker.is_some()
+            && self.read_in_flight(ReadMode::AdmitDeferred(deferred))
+                >= self.near.requests.load(SeqCst)
+    }
+
     /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
     /// before rereading `restating`, which the restate bumps before taking the ask.
     pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
@@ -1632,7 +1642,7 @@ struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
-    parts: Vec<Option<(f64, f64, f64)>>,
+    parts: Vec<Option<(f64, f64, f64, f64)>>,
     valid_through: Vec<u64>,
     last_in_flight: i64,
     warned: u8,
@@ -1759,6 +1769,7 @@ impl Member {
         let entries = &limits.hold.entries;
         let panicked = load.load_panicked.load(SeqCst);
         let turn = worker::Turn::begin(&load.restating);
+        let judging = load.judging.lock();
         if due_bits != 0 {
             let prev = load.over.fetch_or(due_bits, SeqCst);
             if prev != prev | due_bits {
@@ -1787,11 +1798,11 @@ impl Member {
                 ExpireAction::Rebind if counted || pending => {
                     let cap = rule.window_cap(window);
                     stated.cap.store(cap.to_bits(), SeqCst);
-                    if let Some((_, p_cap, _)) = part.as_mut() {
+                    if let Some((_, p_cap, _, _)) = part.as_mut() {
                         *p_cap = cap;
                     } else if pending && was_after_due & NOT_READY == 0 {
                         let ((used, sends), _) = stated.read();
-                        *part = Some((used, cap, sends));
+                        *part = Some((used, cap, sends, stated.reported()));
                     }
                     if was_after_due & NOT_READY == 0
                         && rule.unbound(cap)
@@ -1811,8 +1822,7 @@ impl Member {
         }
         load.near.state(near);
         if any_due || restore_bits != 0 {
-            if let Some(lock) = load.room_lock.as_deref() {
-                let _guard = lock.lock();
+            if limits.reads_request() {
                 if restore_bits != 0 {
                     self.since.invalidate_rooms();
                 } else {
@@ -1893,6 +1903,7 @@ impl Member {
                 }
             }
         }
+        drop(judging);
         drop(turn);
         let recheck = load.rejudge.swap(false, SeqCst);
         if recheck || any_rebound {
@@ -2354,7 +2365,7 @@ impl Held {
                     continue;
                 }
                 if at < prev_parts.len() {
-                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
+                    prev_parts[at] = part.map(|(u, c, _, _)| (u, c));
                 }
                 *part = rule.part(
                     id,
@@ -2364,9 +2375,8 @@ impl Held {
                     now_micros,
                     stated,
                 );
-                let Some((used, cap, sends)) = *part else {
+                let Some((used, cap, sends, _)) = *part else {
                     *valid_through = u64::MAX;
-                    stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
@@ -2384,9 +2394,22 @@ impl Held {
                     let lowest = rule.marks(entries, entries.levels() - 1, cap).0;
                     rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
                 }
-                stated.load.store(used.to_bits(), SeqCst);
-                stated.sends.store(sends.to_bits(), SeqCst);
-                stated.cap.store(cap.to_bits(), SeqCst);
+            }
+            let judging = load.judging.lock();
+            for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
+                if rule.pool != pool {
+                    continue;
+                }
+                if let Some((used, cap, sends, reported)) = *part {
+                    stated.load.store(used.to_bits(), SeqCst);
+                    #[cfg(test)]
+                    tests::run_the_stated_step();
+                    stated.sends.store(sends.to_bits(), SeqCst);
+                    stated.cap.store(cap.to_bits(), SeqCst);
+                    stated.reported.store(reported.to_bits(), SeqCst);
+                } else {
+                    stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                }
             }
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
@@ -2394,7 +2417,7 @@ impl Held {
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
-                let Some((used, cap, sends)) = *part else {
+                let Some((used, cap, sends, _)) = *part else {
                     continue;
                 };
                 #[cfg(test)]
@@ -2468,8 +2491,8 @@ impl Held {
                     }
                 }
             }
-            let finite_in_flight = |rule: &LoadLimitRule, part: &Option<(f64, f64, f64)>| {
-                rule.terms.in_flight != 0.0 && part.is_some_and(|(_, cap, _)| cap.is_finite())
+            let finite_in_flight = |rule: &LoadLimitRule, part: &Option<(f64, f64, f64, f64)>| {
+                rule.terms.in_flight != 0.0 && part.is_some_and(|(_, cap, _, _)| cap.is_finite())
             };
             let record_panicked = |last: &mut i64| {
                 *last = i64::MAX;
@@ -2494,8 +2517,7 @@ impl Held {
                     }
                 }
             }
-            if let Some(lock) = load.room_lock.as_deref() {
-                let _guard = lock.lock();
+            if load_limits.reads_request() {
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
                 } else if since.store_rooms(&rooms) && ready && !reads_full {
@@ -2506,6 +2528,7 @@ impl Held {
                 member.parts.fill(None);
             }
             let (mut cleared, mut gained) = since.restated(was, is);
+            drop(judging);
             #[cfg(test)]
             tests::run_after_restated_step();
             drop(turn);
@@ -2795,7 +2818,7 @@ impl Held {
                         worker: (id, first, self.ranks),
                         report_at: AtomicU64::new(0),
                         load_panicked: AtomicBool::new(false),
-                        room_lock: load_limits.reads_request().then(Box::default),
+                        judging: ReentrantMutex::new(()),
                     });
                     load.near.state((i64::MAX, i64::MAX, i64::MAX));
                     let since = Arc::new(Since {
@@ -2871,7 +2894,7 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
-            if let Some(Some((used, cap, _))) = member.parts.get(at) {
+            if let Some(Some((used, cap, _, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
@@ -3378,7 +3401,7 @@ impl Admission {
 
 #[derive(Debug)]
 struct Limited {
-    name: Box<str>,
+    name: Arc<str>,
     limits: Box<[Limit]>,
     enforces: bool,
     trues: bool,
@@ -3569,6 +3592,12 @@ impl Admitted {
         Some((&limited.limits, limited.enforces, &limited.name))
     }
 
+    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&Arc<str>> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some(&limited.name)
+    }
+
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
         self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
@@ -3738,6 +3767,13 @@ impl Admitted {
             .and_then(|admission| self.admissions.get(admission))
             .is_some_and(Admission::sizes_prompts);
         load || self.trues_at(at)
+    }
+
+    pub(crate) fn sizes_prefill_sends_at(&self, at: u32) -> bool {
+        let ok = |r: &LoadLimitRule| r.pool == 0 && (r.terms.sizes_sends() || r.left.is_some());
+        let list = &self.admissions;
+        self.of_binding(at)
+            .is_some_and(|i| list.get(i).is_some_and(|a| a.rules.iter().any(ok)))
     }
 
     #[cfg(feature = "follower")]
