@@ -8396,12 +8396,22 @@ mod pool_tests {
         );
         let many_reversed_msgs = format!(
             r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
+            "p".repeat(8000),
+            (0..200)
+                .map(|_| r#"{"content":"hi","role":"user"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let deferred_reversed_msgs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
             "p".repeat(4000),
             (0..200)
                 .map(|_| r#"{"content":"hi","role":"user"}"#)
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let numeric_cc_tag = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":0}}]}]}"#;
+        let two_text_tool_result = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1,"b":2,"c":3,"d":4}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]}]}"#;
         let many_unknown_objs = format!(
             r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}}],{}}}"#,
             "p".repeat(4000),
@@ -8482,6 +8492,8 @@ mod pool_tests {
             tool_use_singletons.as_str(),
             many_reversed_msgs.as_str(),
             many_unknown_objs.as_str(),
+            numeric_cc_tag,
+            two_text_tool_result,
             elem_depth_ok.as_str(),
             elem_depth_esc_ok.as_str(),
             cold_block_depth_ok.as_str(),
@@ -8517,7 +8529,31 @@ mod pool_tests {
         } else {
             panic!("expected Blocks content");
         }
-        for deferred in [&deferred_ok, &deferred_invalid, &deferred_trailing] {
+        let mut two_tr_slot = CreateMessageRequest::wire_default();
+        assert_eq!(
+            fast_json::try_deserialize(two_text_tool_result, &mut two_tr_slot),
+            Some(true)
+        );
+        if let crate::messages::InputContent::Blocks(blocks) = &two_tr_slot.messages[1].content {
+            if let crate::messages::InputContentBlock::ToolResult(tr) = &blocks[0] {
+                if let Some(crate::messages::ToolResultContent::Blocks(inner)) = &tr.content {
+                    assert_eq!(inner.len(), 2);
+                    assert_eq!(inner.capacity(), 2);
+                } else {
+                    panic!("expected ToolResultContent::Blocks");
+                }
+            } else {
+                panic!("expected ToolResult block");
+            }
+        } else {
+            panic!("expected Blocks content");
+        }
+        for deferred in [
+            &deferred_ok,
+            &deferred_invalid,
+            &deferred_trailing,
+            &deferred_reversed_msgs,
+        ] {
             let mut slot = CreateMessageRequest::wire_default();
             assert_eq!(fast_json::try_deserialize(deferred, &mut slot), Some(false));
         }
@@ -8556,7 +8592,10 @@ mod pool_tests {
             (elem_depth_esc_ok.as_bytes(), 0),
             (elem_depth_esc_err.as_bytes(), 1),
             (many_reversed_msgs.as_bytes(), 0),
+            (deferred_reversed_msgs.as_bytes(), 0),
             (many_unknown_objs.as_bytes(), 0),
+            (numeric_cc_tag.as_bytes(), 0),
+            (two_text_tool_result.as_bytes(), 0),
             (structured_blocks.as_bytes(), 0),
             (tool_use_130.as_bytes(), 0),
             (dup_key_depth_128.as_bytes(), 1),

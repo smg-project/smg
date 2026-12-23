@@ -998,8 +998,8 @@ pub(crate) mod fast_json {
                 b'"' => self.str_owned().map(Value::String),
                 b'{' => {
                     let r = rem.checked_sub(1)?;
-                    let (mut more, mut n, mut s) = (self.open(b'{', b'}')?, 0, [None, None, None]);
-                    while more && n < 3 {
+                    let (mut more, mut n, mut s) = (self.open(b'{', b'}')?, 0, [const { None }; 4]);
+                    while more && n < 4 {
                         let k = self.key()?;
                         (n > 0 || !k.starts_with("$serde_json::private::")).then_some(())?;
                         s[n] = Some((k.into_owned(), self.value(r)?));
@@ -1009,7 +1009,13 @@ pub(crate) mod fast_json {
                     let Some(e0) = s[0].take() else {
                         return Some(Value::Object(Map::new()));
                     };
-                    let mut m = crate::strict_value::build_small_map(e0, s[1].take(), s[2].take());
+                    let mut m = if let Some(e3) = s[3].take() {
+                        let mut m = Map::with_capacity(if more { 8 } else { 4 });
+                        m.extend([e0, s[1].take()?, s[2].take()?, e3]);
+                        m
+                    } else {
+                        crate::strict_value::build_small_map(e0, s[1].take(), s[2].take())
+                    };
                     while more {
                         let k = self.key()?;
                         m.insert(k.into_owned(), self.value(r)?);
@@ -1031,8 +1037,7 @@ pub(crate) mod fast_json {
                         return Some(Value::Array(vec![v0, v1]));
                     }
                     let mut v = Vec::with_capacity(4);
-                    v.push(v0);
-                    v.push(v1);
+                    v.extend([v0, v1]);
                     loop {
                         v.push(self.value(r)?);
                         if !self.more(b']')? {
@@ -1047,12 +1052,12 @@ pub(crate) mod fast_json {
                     let n = self.0.bytes().take_while(u8::is_ascii_digit).count();
                     let (h, t) = self.0.split_at_checked(n)?;
                     if n > 19 || (n > 1 && h.starts_with('0')) || t.starts_with(['.', 'e', 'E']) {
-                        return self.resume(0);
+                        return self.resume::<serde_json::Number>(0).map(Value::Number);
                     }
                     self.0 = t;
                     Some(Value::Number(h.parse::<u64>().ok()?.into()))
                 }
-                b'-' => self.resume(0),
+                b'-' => self.resume::<serde_json::Number>(0).map(Value::Number),
                 _ => None,
             }
         }

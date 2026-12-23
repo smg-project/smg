@@ -410,7 +410,8 @@ create_message_optional_fields! {
 pub(crate) mod fast_json {
     use super::*;
     use crate::{
-        decisions::fast_json::{mark as mark_bit, Cursor as DecCursor},
+        decisions::fast_json::{mark, Cursor as DecCursor},
+        kind_read::Strict,
         rerank::fast_json::unescape_json_str,
     };
 
@@ -432,20 +433,15 @@ pub(crate) mod fast_json {
         TooBig,
     }
 
-    struct InputVal(Value);
-
-    impl<'de> Deserialize<'de> for InputVal {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            de::DeserializeSeed::deserialize(InputValueSeed, d).map(Self)
-        }
+    macro_rules! de_wrap {
+        ($($n:ident($t:ty, $f:expr);)*) => {$(
+            struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { $f(d).map(Self) } }
+        )*};
     }
-
-    struct OneBlock(InputContentBlock);
-
-    impl<'de> Deserialize<'de> for OneBlock {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            crate::kind_read::one(d).map(Self)
-        }
+    de_wrap! {
+        InputVal(Value, |d| de::DeserializeSeed::deserialize(InputValueSeed, d));
+        OneBlock(InputContentBlock, crate::kind_read::one);
+        StrictCc(Option<CacheControl>, |d| de::DeserializeSeed::deserialize(Strict(PhantomData), d));
     }
 
     #[inline(always)]
@@ -453,7 +449,7 @@ pub(crate) mod fast_json {
         v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
         let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
         Some((stream.next()?.ok()?, stream.byte_offset()))
@@ -569,7 +565,7 @@ pub(crate) mod fast_json {
         }
 
         fn str_field(&mut self, seen: &mut u8, bit: u8, dst: &mut Option<String>) -> Option<()> {
-            mark_bit(seen, bit)
+            mark(seen, bit)
                 .map(|()| *dst = self.read_str_owned())
                 .filter(|()| dst.is_some())
         }
@@ -597,12 +593,16 @@ pub(crate) mod fast_json {
             if self.lit("]", ()).is_some() {
                 return Some(Vec::new());
             }
-            let first = one(self)?;
+            let a = one(self)?;
             if !self.next_or_end(b']')? {
-                return Some(vec![first]);
+                return Some(vec![a]);
+            }
+            let b = one(self)?;
+            if !self.next_or_end(b']')? {
+                return Some(vec![a, b]);
             }
             let mut v = Vec::with_capacity(4);
-            v.push(first);
+            v.extend([a, b]);
             loop {
                 v.push(one(self)?);
                 if !self.next_or_end(b']')? {
@@ -617,12 +617,12 @@ pub(crate) mod fast_json {
         }
 
         fn opt_cc(&mut self, s: &mut u8, b: u8, d: usize) -> Option<Option<CacheControl>> {
-            mark_bit(s, b)?;
+            mark(s, b)?;
             self.lit(r#"{"type":"ephemeral"}"#, Some(CacheControl::Ephemeral))
                 .or_else(|| self.lit("null", None))
                 .or_else(|| {
                     self.2 = NO_DEFER;
-                    self.resume(d, stream_one)
+                    self.resume(d, stream_one::<StrictCc>).map(|v| v.0)
                 })
         }
 
@@ -632,7 +632,7 @@ pub(crate) mod fast_json {
                 "text" => c.str_field(&mut s, 1, &mut text),
                 "cache_control" => c.opt_cc(&mut s, 2, d).map(|v| cache_control = v),
                 "citations" => {
-                    mark_bit(&mut s, 4).and_then(|()| c.lit("null", ()).or_else(|| c.cold()))
+                    mark(&mut s, 4).and_then(|()| c.lit("null", ()).or_else(|| c.cold()))
                 }
                 "type" => None,
                 _ => c.cold(),
@@ -679,19 +679,14 @@ pub(crate) mod fast_json {
                     self.read_obj(|c, k| match k {
                         "id" => c.str_field(&mut s, 1, &mut id),
                         "name" => c.str_field(&mut s, 2, &mut name),
-                        "input" => mark_bit(&mut s, 4).and_then(|()| {
-                            let v = (!matches!(c.0.as_bytes().get(..3), Some(b"{\"$" | b"{\"\\")))
-                                .then(|| {
-                                    let mut d = DecCursor(c.0);
-                                    d.value(BLOCK_ELEM_DEPTH - 2).inspect(|_| c.0 = d.0)
-                                })
-                                .flatten()
-                                .or_else(|| {
-                                    c.2 = NO_DEFER;
-                                    c.resume(BLOCK_ELEM_DEPTH - 1, stream_one::<InputVal>)
-                                        .map(|v| v.0)
-                                })?;
-                            input = Some(v);
+                        "input" => mark(&mut s, 4).and_then(|()| {
+                            let mut d = DecCursor(c.0);
+                            let ok = !matches!(c.0.as_bytes().get(..3), Some(b"{\"$" | b"{\"\\"));
+                            input = ok.then(|| d.value(CC - 1).inspect(|_| c.0 = d.0)).flatten();
+                            if input.is_none() {
+                                c.2 = NO_DEFER;
+                                input = Some(c.resume(CC, stream_one::<InputVal>)?.0);
+                            }
                             Some(())
                         }),
                         "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
@@ -706,19 +701,18 @@ pub(crate) mod fast_json {
                     }))
                 }
                 "tool_result" => {
-                    let (mut s, mut uid, mut body, mut err, mut cc) = (0, None, None, None, None);
+                    let (mut s, mut uid, mut body, mut e, mut cc) = (0, None, None, None, None);
                     use ToolResultContent as Tc;
+                    use ToolResultContentBlock::Text as Tb;
                     self.read_obj(|c, k| match k {
                         "tool_use_id" => c.str_field(&mut s, 1, &mut uid),
-                        "content" => mark_bit(&mut s, 2).and_then(|()| {
+                        "content" => mark(&mut s, 2).and_then(|()| {
                             body = match *c.0.as_bytes().first()? {
                                 b'"' => Some(Tc::String(c.read_str_owned()?)),
                                 b'n' => c.lit("null", None)?,
                                 b'[' => {
                                     let p = c.0;
-                                    let v = c.read_seq(|x| {
-                                        x.compact_text(CC - 2).map(ToolResultContentBlock::Text)
-                                    });
+                                    let v = c.read_seq(|x| x.compact_text(CC - 2).map(Tb));
                                     Some(Tc::Blocks(v.or_else(|| {
                                         c.0 = p;
                                         c.cold()
@@ -728,9 +722,7 @@ pub(crate) mod fast_json {
                             };
                             Some(())
                         }),
-                        "is_error" => mark_bit(&mut s, 4)
-                            .and_then(|()| c.opt_bool())
-                            .map(|v| err = v),
+                        "is_error" => mark(&mut s, 4).and_then(|()| c.opt_bool().map(|v| e = v)),
                         "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
                         "type" => None,
                         _ => c.cold(),
@@ -738,7 +730,7 @@ pub(crate) mod fast_json {
                     Some(B::ToolResult(ToolResultBlock {
                         tool_use_id: uid?,
                         content: body,
-                        is_error: err,
+                        is_error: e,
                         cache_control: cc,
                     }))
                 }
@@ -746,7 +738,7 @@ pub(crate) mod fast_json {
                     let (mut s, mut thinking, mut sig) = (0, None, None);
                     self.read_obj(|c, k| match k {
                         "thinking" => c.str_field(&mut s, 1, &mut thinking),
-                        "signature" => mark_bit(&mut s, 2)
+                        "signature" => mark(&mut s, 2)
                             .and_then(|()| {
                                 c.lit("null", String::new()).or_else(|| c.read_str_owned())
                             })
@@ -812,13 +804,12 @@ pub(crate) mod fast_json {
                     .starts_with('[')
                     .then(|| self.finish_blocks_msg(role, messages))?;
             };
-            let s = match self.read_str_body(body) {
-                Some(s) => s.to_owned(),
-                None => {
-                    let (v, rest) = unescape_json_str(quoted)?;
-                    self.0 = rest;
-                    v
-                }
+            let s = if let Some(s) = self.read_str_body(body) {
+                s.to_owned()
+            } else {
+                let (v, r) = unescape_json_str(quoted)?;
+                self.0 = r;
+                v
             };
             self.skip_ws();
             self.0 = self.0.strip_prefix('}')?;
@@ -838,7 +829,7 @@ pub(crate) mod fast_json {
             let big = bytes.len() > MAX_RESUME_BYTES;
             let obj = matches!(bytes.first(), Some(b'[' | b'{'));
             if defer && big && bytes.len() >= self.1 {
-                let scan = if obj {
+                let scan = if obj && limit == ROOT_VALUE_DEPTH {
                     exceeds_depth(bytes, limit, true)
                 } else {
                     DepthScan::TooBig
@@ -882,11 +873,7 @@ pub(crate) mod fast_json {
 
     #[inline(never)]
     fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
-        let end = if bound {
-            slice.len().min(MAX_RESUME_BYTES + 1)
-        } else {
-            slice.len()
-        };
+        let end = [slice.len(), MAX_RESUME_BYTES + 1][usize::from(bound)].min(slice.len());
         let (mut depth, mut i) = (0usize, 0usize);
         while let Some(&b) = slice.get(i) {
             if bound && i > MAX_RESUME_BYTES {
