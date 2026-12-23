@@ -1861,6 +1861,7 @@ fn caught_restoration_fault_is_counted_once_on_return_and_on_subsequent_unwind()
             })
             .finish()
     };
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     // 1. Join (`load_limits_first` -> `staffed_into`) catches restore panic, then unwinds in
     // `warn_of_no_window`: the caught restoration fault must still be counted once.

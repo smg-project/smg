@@ -2413,11 +2413,20 @@ impl Slots {
         }
     }
 
-    fn as_slice(&self) -> &[usize] {
+    fn first(&self) -> usize {
         match self {
-            Self::One(first) => std::slice::from_ref(first),
-            Self::Two(pair) => pair,
-            Self::Many(all) => all,
+            Self::One(first) | Self::Two([first, _]) => *first,
+            Self::Many(all) => all[0],
+        }
+    }
+
+    fn get(&self, at: usize) -> Option<usize> {
+        #[cfg(test)]
+        tests::staff_panics::note_restore_fallback_slot_read();
+        match self {
+            Self::One(first) => (at == 0).then_some(*first),
+            Self::Two(pair) => pair.get(at).copied(),
+            Self::Many(all) => all.get(at).copied(),
         }
     }
 }
@@ -3589,9 +3598,18 @@ impl Admitted {
             let mut wanted = FxHashMap::default();
             let mut pending: BTreeMap<(usize, usize, usize), Vec<Key>> = BTreeMap::new();
             for (key, held) in workers.iter_mut() {
+                let (obj, mut displaced, mut first) = (held.object(), None, None);
                 let stands = |member: &Member| {
-                    let at = at_of(&member.load_limits);
-                    at.is_some_and(|at| standing.contains_key(&(at, member.pool, *key)))
+                    let Some((at, slots)) = at_of(&member.load_limits)
+                        .and_then(|at| standing.get(&(at, member.pool, *key)).map(|s| (at, s)))
+                    else {
+                        return false;
+                    };
+                    if *displaced.get_or_insert_with(|| !named.contains(&obj)) {
+                        let loc = (at, member.pool, slots.first());
+                        first = Some(first.map_or(loc, |cur: (usize, usize, usize)| cur.min(loc)));
+                    }
+                    true
                 };
                 let leave = held.leaving(stands);
                 if !leave.is_empty() {
@@ -3603,36 +3621,45 @@ impl Admitted {
                     }
                     member.since.gone();
                 }
-                if held.in_a_pool() && !named.contains(&held.object()) {
-                    let mut locs = Vec::new();
-                    for m in &held.of {
-                        let Some(at) = at_of(&m.load_limits) else {
-                            continue;
-                        };
-                        if let Some(slots) = standing.get(&(at, m.pool, *key)) {
-                            locs.extend(slots.as_slice().iter().map(|&s| (at, m.pool, s)));
-                        }
-                    }
-                    if locs.len() > 1 {
-                        locs.sort_unstable_by(|a, b| b.cmp(a));
-                    }
-                    if let Some(first) = locs.pop() {
-                        pending.entry(first).or_default().push(*key);
-                        wanted.insert(*key, (held.reads_in_flight(), locs));
-                    }
+                if let Some(first) = first {
+                    pending.entry(first).or_default().push(*key);
+                    wanted.insert(*key, (held.reads_in_flight(), 0usize));
                 }
             }
+            let next_loc = |key: Key, at: usize, pool: usize, cursor: &mut usize| {
+                let next = *cursor + 1;
+                if let Some(slot) = standing.get(&(at, pool, key)).and_then(|s| s.get(next)) {
+                    *cursor = next;
+                    return Some((at, pool, slot));
+                }
+                let loc = workers
+                    .get(&key)?
+                    .of
+                    .iter()
+                    .filter_map(|m| {
+                        let m_at = at_of(&m.load_limits).filter(|&a| (a, m.pool) > (at, pool))?;
+                        Some((m_at, m.pool, standing.get(&(m_at, m.pool, key))?.first()))
+                    })
+                    .min()?;
+                *cursor = 0;
+                Some(loc)
+            };
             let mut restorations = Vec::with_capacity(wanted.len());
             while let Some(((at, pool, slot), due)) = pending.pop_first() {
+                let (list_weak, keys) = &known[at].lists[pool][slot];
+                #[cfg(test)]
+                tests::staff_panics::run_restore_candidate_step(list_weak);
                 if !due.iter().any(|k| wanted.contains_key(k)) {
                     continue;
                 }
-                let (list_weak, keys) = &known[at].lists[pool][slot];
                 #[cfg(test)]
                 tests::staff_panics::run_restore_upgrade_step(list_weak);
                 let Some(list) = list_weak.upgrade() else {
                     for key in due {
-                        if let Some(loc) = wanted.get_mut(&key).and_then(|(_, next)| next.pop()) {
+                        if let Some(loc) = wanted
+                            .get_mut(&key)
+                            .and_then(|(_, cursor)| next_loc(key, at, pool, cursor))
+                        {
                             pending.entry(loc).or_default().push(key);
                         }
                     }

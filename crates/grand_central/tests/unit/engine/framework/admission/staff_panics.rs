@@ -2,7 +2,7 @@
 //! `Held::join`, `Admitted::staffed_into`, and whole-pass sweeps.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
@@ -28,13 +28,15 @@ use crate::{
 };
 
 type WorkerStep = Rc<dyn Fn(&dyn Worker)>;
-type RestoreUpgradeStep = Rc<dyn Fn(&Weak<[Arc<dyn Worker>]>)>;
+type RestoreListStep = Rc<dyn Fn(&Weak<[Arc<dyn Worker>]>)>;
 
 thread_local! {
     static URL_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
     static METADATA_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
     static RUNTIME_STATE_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
-    static RESTORE_UPGRADE_STEP: RefCell<Option<RestoreUpgradeStep>> = const { RefCell::new(None) };
+    static RESTORE_CANDIDATE_STEP: RefCell<Option<RestoreListStep>> = const { RefCell::new(None) };
+    static RESTORE_UPGRADE_STEP: RefCell<Option<RestoreListStep>> = const { RefCell::new(None) };
+    static RESTORE_FALLBACK_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) struct WorkerReadHookGuard {
@@ -47,19 +49,37 @@ impl Drop for WorkerReadHookGuard {
     }
 }
 
-struct RestoreUpgradeHookGuard;
+struct RestoreListHookGuard {
+    slot: &'static thread::LocalKey<RefCell<Option<RestoreListStep>>>,
+}
 
-impl Drop for RestoreUpgradeHookGuard {
+impl Drop for RestoreListHookGuard {
     fn drop(&mut self) {
-        RESTORE_UPGRADE_STEP.with(|slot| *slot.borrow_mut() = None);
+        self.slot.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
-fn on_restore_upgrade(
-    step: impl Fn(&Weak<[Arc<dyn Worker>]>) + 'static,
-) -> RestoreUpgradeHookGuard {
+fn on_restore_candidate(step: impl Fn(&Weak<[Arc<dyn Worker>]>) + 'static) -> RestoreListHookGuard {
+    RESTORE_CANDIDATE_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    RestoreListHookGuard {
+        slot: &RESTORE_CANDIDATE_STEP,
+    }
+}
+
+fn on_restore_upgrade(step: impl Fn(&Weak<[Arc<dyn Worker>]>) + 'static) -> RestoreListHookGuard {
     RESTORE_UPGRADE_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
-    RestoreUpgradeHookGuard
+    RestoreListHookGuard {
+        slot: &RESTORE_UPGRADE_STEP,
+    }
+}
+
+pub(in crate::engine::framework::admission) fn run_restore_candidate_step(
+    list: &Weak<[Arc<dyn Worker>]>,
+) {
+    let step = RESTORE_CANDIDATE_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(list);
+    }
 }
 
 pub(in crate::engine::framework::admission) fn run_restore_upgrade_step(
@@ -69,6 +89,14 @@ pub(in crate::engine::framework::admission) fn run_restore_upgrade_step(
     if let Some(step) = step {
         step(list);
     }
+}
+
+pub(in crate::engine::framework::admission) fn note_restore_fallback_slot_read() {
+    RESTORE_FALLBACK_READS.with(|count| count.set(count.get() + 1));
+}
+
+fn take_restore_fallback_slot_reads() -> usize {
+    RESTORE_FALLBACK_READS.with(|count| count.replace(0))
 }
 
 pub(crate) fn on_worker_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
@@ -1014,6 +1042,11 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
     drop(temps);
 
     let weak_list = Arc::downgrade(&affected_list);
+    let candidate_probes = Arc::new(AtomicUsize::new(0));
+    let cprobes = Arc::clone(&candidate_probes);
+    let _candidate_hook = on_restore_candidate(move |_| {
+        cprobes.fetch_add(1, SeqCst);
+    });
     let upgrade_probes = Arc::new(AtomicUsize::new(0));
     let probes = Arc::clone(&upgrade_probes);
     let _upgrade_hook = on_restore_upgrade(move |_| {
@@ -1043,9 +1076,14 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
     );
 
     assert_eq!(
+        candidate_probes.load(SeqCst),
+        1,
+        "bulk restore must inspect only the affected candidate list before filtering, never preceding unrelated lists"
+    );
+    assert_eq!(
         upgrade_probes.load(SeqCst),
         1,
-        "bulk restore must upgrade only the affected list once, never preceding unrelated lists"
+        "bulk restore must upgrade only the affected list once"
     );
     assert_eq!(
         saw_list_count.load(SeqCst),
@@ -1154,7 +1192,7 @@ fn bulk_restore_concurrent_expiry_falls_through_in_order() {
 }
 
 #[test]
-fn restore_visits_only_affected_lists_behind_unrelated_lists_and_on_expiry() {
+fn restore_inspects_only_affected_candidates_behind_unrelated_lists_and_on_expiry() {
     let f = PanicFixture::new();
     let mut unrelated = Vec::new();
     for i in 0..3 {
@@ -1189,10 +1227,15 @@ fn restore_visits_only_affected_lists_behind_unrelated_lists_and_on_expiry() {
     let y_temp = ready_worker("http://skip-y:8000", MODEL);
     drop(f.staff(&f.sized_a, &[id_y], &[y_temp]));
 
-    let visits = Arc::new(AtomicUsize::new(0));
-    let visits_cb = Arc::clone(&visits);
-    let _hook1 = on_restore_upgrade(move |_| {
-        visits_cb.fetch_add(1, SeqCst);
+    let inspected = Arc::new(AtomicUsize::new(0));
+    let inspected_cb = Arc::clone(&inspected);
+    let _cand1 = on_restore_candidate(move |_| {
+        inspected_cb.fetch_add(1, SeqCst);
+    });
+    let upgrades = Arc::new(AtomicUsize::new(0));
+    let upgrades_cb = Arc::clone(&upgrades);
+    let _up1 = on_restore_upgrade(move |_| {
+        upgrades_cb.fetch_add(1, SeqCst);
     });
     let joiner = ready_worker("http://skip-joiner:8000", MODEL);
     let join_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&joiner)]);
@@ -1205,38 +1248,53 @@ fn restore_visits_only_affected_lists_behind_unrelated_lists_and_on_expiry() {
         (&f.clock, f.now + Duration::from_secs(1)),
         &mut deferred,
     );
-    drop(_hook1);
+    drop((_cand1, _up1));
     assert_eq!(faults, 0);
     assert_eq!(
-        visits.load(SeqCst),
+        inspected.load(SeqCst),
         1,
-        "restoring one key must visit only its target list, never preceding unrelated lists"
+        "restoring one key must inspect only its target candidate list before filtering, never preceding unrelated lists"
+    );
+    assert_eq!(
+        upgrades.load(SeqCst),
+        1,
+        "restoring one key must attempt an upgrade only on its target list"
     );
     assert!(f.admitted.kept.lock().workers[&(id_y, 0)].holds(&y_c));
     drop(deferred);
 
-    // Phase 2: displace X and Y, expire A before upgrade, and verify only A, B, C are visited.
+    // Phase 2: displace X and Y, expire A before upgrade, and verify only A, B, C are inspected.
     let x_temp = ready_worker("http://skip-x:8000", MODEL);
     let y_temp2 = ready_worker("http://skip-y:8000", MODEL);
     drop(f.staff(&f.sized_a, &[id_x, id_y], &[x_temp, y_temp2]));
 
     let weak_a = Arc::downgrade(&list_a);
     let hold_a = RefCell::new(Some(list_a));
-    visits.store(0, SeqCst);
-    let visits_cb2 = Arc::clone(&visits);
-    let _hook2 = on_restore_upgrade(move |list| {
-        visits_cb2.fetch_add(1, SeqCst);
+    inspected.store(0, SeqCst);
+    upgrades.store(0, SeqCst);
+    let inspected_cb2 = Arc::clone(&inspected);
+    let _cand2 = on_restore_candidate(move |_| {
+        inspected_cb2.fetch_add(1, SeqCst);
+    });
+    let upgrades_cb2 = Arc::clone(&upgrades);
+    let _up2 = on_restore_upgrade(move |list| {
+        upgrades_cb2.fetch_add(1, SeqCst);
         if list.ptr_eq(&weak_a) {
             drop(hold_a.borrow_mut().take());
         }
     });
     let (deferred2, faults2) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
-    drop(_hook2);
+    drop((_cand2, _up2));
     assert_eq!(faults2, 0);
     assert_eq!(
-        visits.load(SeqCst),
+        inspected.load(SeqCst),
         3,
-        "expiry fallback must follow only displaced key alternatives (A, B, C), never unrelated lists"
+        "expiry fallback must inspect only displaced key candidates (A, B, C) before filtering, never unrelated lists"
+    );
+    assert_eq!(
+        upgrades.load(SeqCst),
+        3,
+        "expiry fallback must attempt upgrades only on A, B, C"
     );
     let kept = f.admitted.kept.lock();
     assert!(kept.workers[&(id_x, 0)].holds(&x_b));
@@ -1245,6 +1303,118 @@ fn restore_visits_only_affected_lists_behind_unrelated_lists_and_on_expiry() {
     drop(deferred2);
     assert!(index_matches_bindings(&f.admitted));
     drop(unrelated);
+}
+
+#[test]
+fn restore_defers_fallback_slots_until_upgrade_failure_and_advances_across_pools() {
+    let f = PanicFixture::new();
+    let make_set = || -> Vec<Arc<dyn Worker>> {
+        (0..4)
+            .map(|k| ready_worker(&format!("http://lazy-{k}:8000"), MODEL))
+            .collect()
+    };
+
+    let u_plain = ready_worker("http://lazy-unrel-plain:8000", MODEL);
+    let _u_plain_list = f.staff(&f.plain, &[worker_id(&*u_plain)], &[u_plain]);
+    let p0_workers = make_set();
+    let ids: Vec<_> = p0_workers.iter().map(|w| worker_id(&**w)).collect();
+    let p0 = f.staff(&f.plain, &ids, &p0_workers);
+    let p1 = f.staff(&f.plain, &ids, &make_set());
+    let p2 = f.staff(&f.plain, &ids, &make_set());
+
+    let u_sized = ready_worker("http://lazy-unrel-sized:8000", MODEL);
+    let _u_sized_list = f.staff(&f.sized_a, &[worker_id(&*u_sized)], &[u_sized]);
+    let s0 = f.staff(&f.sized_a, &ids, &make_set());
+    let s1_workers = make_set();
+    let _s1 = f.staff(&f.sized_a, &ids, &s1_workers);
+
+    // Phase 1: R=4 displaced keys shared by L=5 live lists across two LoadLimits; P0 succeeds on
+    // the first upgrade and must read zero fallback slots.
+    drop(f.staff(&f.sized_a, &ids, &make_set()));
+    let _ = take_restore_fallback_slot_reads();
+    let inspected = Arc::new(AtomicUsize::new(0));
+    let inspected_cb = Arc::clone(&inspected);
+    let _cand1 = on_restore_candidate(move |_| {
+        inspected_cb.fetch_add(1, SeqCst);
+    });
+    let joiner = ready_worker("http://lazy-joiner:8000", MODEL);
+    let join_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&joiner)]);
+    let mut deferred = DeferredDrops::default();
+    let (_, faults) = f.admitted.staffed_into(
+        &f.sized_b,
+        0,
+        (&join_list, &[worker_id(&*joiner)], None, true),
+        None,
+        (&f.clock, f.now + Duration::from_secs(1)),
+        &mut deferred,
+    );
+    drop(_cand1);
+    let fallback_reads = take_restore_fallback_slot_reads();
+    assert_eq!(faults, 0);
+    assert_eq!(
+        inspected.load(SeqCst),
+        1,
+        "first placement must inspect only the earliest shared list when its upgrade succeeds"
+    );
+    assert_eq!(
+        fallback_reads, 0,
+        "restoration must not read fallback slots upfront when the first candidate succeeds"
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        for (id, w) in ids.iter().zip(&p0_workers) {
+            assert!(kept.workers[&(*id, 0)].holds(w));
+        }
+    }
+    drop(deferred);
+
+    // Phase 2: expire P0, P1, P2 (Slots::Many on plain) and S0 (first slot of sized_a) before each
+    // upgrade so every key advances its cursor through plain and across into sized_a -> S1.
+    drop(f.staff(&f.sized_a, &ids, &make_set()));
+    let expiring = RefCell::new(vec![
+        (Arc::downgrade(&p0), Some(p0)),
+        (Arc::downgrade(&p1), Some(p1)),
+        (Arc::downgrade(&p2), Some(p2)),
+        (Arc::downgrade(&s0), Some(s0)),
+    ]);
+    let _ = take_restore_fallback_slot_reads();
+    inspected.store(0, SeqCst);
+    let inspected_cb2 = Arc::clone(&inspected);
+    let _cand2 = on_restore_candidate(move |_| {
+        inspected_cb2.fetch_add(1, SeqCst);
+    });
+    let _up2 = on_restore_upgrade(move |list| {
+        for (weak, hold) in expiring.borrow_mut().iter_mut() {
+            if list.ptr_eq(weak) {
+                drop(hold.take());
+                break;
+            }
+        }
+    });
+    let (deferred2, faults2) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
+    drop((_cand2, _up2));
+    let fallback_reads2 = take_restore_fallback_slot_reads();
+    assert_eq!(faults2, 0);
+    assert_eq!(
+        inspected.load(SeqCst),
+        5,
+        "cursor fallback must inspect only P0, P1, P2, S0, S1, never unrelated lists"
+    );
+    assert_eq!(
+        fallback_reads2, 16,
+        "each of the 4 displaced keys should read one fallback slot per failed upgrade (4 x 4)"
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        for (id, w) in ids.iter().zip(&s1_workers) {
+            assert!(
+                kept.workers[&(*id, 0)].holds(w),
+                "cursor must advance across exhausted plain slots into sized_a and restore from S1"
+            );
+        }
+    }
+    drop(deferred2);
+    assert!(index_matches_bindings(&f.admitted));
 }
 
 #[test]
