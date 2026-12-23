@@ -4884,16 +4884,21 @@ fn root_nonempty_tracks_every_root_shard_and_bit() {
 
     let mut per_shard: Vec<Option<StoredBlock>> = vec![None; ROOT_SHARDS as usize];
     let mut found = 0usize;
-    let mut stream = 10_000u64;
-    while found < ROOT_SHARDS as usize {
-        let hash = content(stream, 0);
+    for attempt in 0..10_000u64 {
+        let hash = content(10_000 + attempt, 0);
         let shard = index.root_for(hash.0) as usize;
         if per_shard[shard].is_none() {
             per_shard[shard] = Some(blocks_of(&[hash])[0]);
             found += 1;
+            if found == ROOT_SHARDS as usize {
+                break;
+            }
         }
-        stream += 1;
     }
+    assert_eq!(
+        found, ROOT_SHARDS as usize,
+        "root sharding did not reach all {ROOT_SHARDS} shards within 10_000 attempts"
+    );
     let blocks: Vec<StoredBlock> = per_shard.into_iter().map(Option::unwrap).collect();
 
     assert!(index.is_empty());
@@ -4948,9 +4953,8 @@ fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
     let mut map = ChainBlockMap::default();
     let mut root_0 = None;
     let mut root_63 = None;
-    let mut stream = 20_000u64;
-    while root_0.is_none() || root_63.is_none() {
-        let hash = content(stream, 0);
+    for attempt in 0..10_000u64 {
+        let hash = content(20_000 + attempt, 0);
         match index.root_for(hash.0) {
             0 if root_0.is_none() => root_0 = Some(blocks_of(&[hash])[0]),
             id if id == ROOT_SHARDS - 1 && root_63.is_none() => {
@@ -4958,10 +4962,12 @@ fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
             }
             _ => {}
         }
-        stream += 1;
+        if root_0.is_some() && root_63.is_some() {
+            break;
+        }
     }
-    let block_0 = root_0.expect("root 0");
-    let block_63 = root_63.expect("root 63");
+    let block_0 = root_0.expect("root 0 not reached within 10_000 attempts");
+    let block_63 = root_63.expect("root 63 not reached within 10_000 attempts");
 
     index
         .apply_stored(w, &[block_63], None, &mut map)
@@ -5034,20 +5040,41 @@ fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
     let w2 = index.intern_worker("w2").expect("w2");
+    assert_eq!([w0, w1, w2], [0, 1, 2]);
     let mut m0 = ChainBlockMap::default();
     let mut m1 = ChainBlockMap::default();
     let mut m2 = ChainBlockMap::default();
+    let runs_died_slots = || {
+        [
+            index.worker_counters[w0 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[w1 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[w2 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[3].runs_died.load(Ordering::Relaxed),
+        ]
+    };
 
     let mut distinct = Vec::with_capacity(4);
     let mut shards = FxHashSet::default();
-    let mut stream = 200u64;
-    while distinct.len() < 4 {
-        let head = content(stream, 0);
+    for attempt in 0..10_000u64 {
+        let head = content(200 + attempt, 0);
         if shards.insert(index.root_for(head.0)) {
-            distinct.push(blocks_of(&[head, content(stream, 1)]));
+            distinct.push(blocks_of(&[head, content(200 + attempt, 1)]));
+            if distinct.len() == 4 {
+                break;
+            }
         }
-        stream += 1;
     }
+    assert_eq!(
+        distinct.len(),
+        4,
+        "root sharding did not yield 4 distinct shards within 10_000 attempts"
+    );
     let [c0, c1, c2, c3]: [Vec<StoredBlock>; 4] = distinct.try_into().expect("4 chains");
 
     index.apply_stored(w0, &c0, None, &mut m0).expect("s0");
@@ -5057,18 +5084,22 @@ fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
     assert_eq!(index.entry_count(), 6);
     assert_eq!(index.worker_block_count(w1), 2);
     assert_eq!(index.stats().runs_died, 0);
+    assert_eq!(runs_died_slots(), [0, 0, 0, 0]);
 
     let seqs1: Vec<SequenceHash> = c1.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w1, &seqs1, &mut m1);
     assert_eq!(index.worker_block_count(w1), 0);
     assert_eq!(index.stats().runs_died, 1);
+    assert_eq!(runs_died_slots(), [0, 1, 0, 0]);
 
     index.apply_cleared(w2, &mut m2);
     assert_eq!(index.worker_block_count(w2), 0);
     assert_eq!(index.stats().runs_died, 2);
+    assert_eq!(runs_died_slots(), [0, 1, 1, 0]);
 
     index.remove_worker(w0, m0);
     assert_eq!(index.stats().runs_died, 3);
+    assert_eq!(runs_died_slots(), [1, 1, 1, 0]);
     assert!(index.is_empty());
 
     let reused = index.intern_worker("w3").expect("w3");
@@ -5076,8 +5107,10 @@ fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
     let mut m3 = ChainBlockMap::default();
     index.apply_stored(reused, &c3, None, &mut m3).expect("s3");
     assert_eq!(index.stats().runs_died, 3);
+    assert_eq!(runs_died_slots(), [1, 1, 1, 0]);
     index.apply_cleared(reused, &mut m3);
     assert_eq!(index.stats().runs_died, 4);
+    assert_eq!(runs_died_slots(), [2, 1, 1, 0]);
     assert_eq!(index.current_size(), 0);
     assert_eq!(index.entry_count(), 0);
     assert!(index.is_empty());
