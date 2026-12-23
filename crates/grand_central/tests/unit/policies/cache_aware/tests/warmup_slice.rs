@@ -568,3 +568,101 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         );
     }
 }
+
+#[test]
+fn fleet_level_clears_thread_local_scratch_across_column_sizes() {
+    let slice = warmup(1.0, 0);
+    let large = [
+        sized(0, 1, 0, 1_000),
+        sized(1, 1, 0, 1_000),
+        sized(2, 1, 0, 1_000),
+        sized(3, 1, 0, 1_000),
+        sized(4, 1, 0, 1_000),
+        sized(5, 1, 0, 0),
+    ];
+    assert_eq!(WarmupSlice::fleet_level(&column(&large)), 1_000);
+    assert_eq!(
+        scores(&slice, &facts(16), &large),
+        vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    );
+
+    let small_settled = [sized(0, 0, 0, 32), sized(1, 0, 0, 64), sized(2, 0, 0, 1024)];
+    assert_eq!(WarmupSlice::fleet_level(&column(&small_settled)), 64);
+    assert_eq!(
+        scores(&slice, &facts(16), &small_settled),
+        vec![1.0, 1.0, 1.0]
+    );
+
+    let five = [
+        sized(0, 0, 0, 64),
+        sized(1, 0, 0, 32),
+        sized(2, 0, 0, 0),
+        sized(3, 0, 0, 128),
+        sized(4, 0, 0, 16),
+    ];
+    assert_eq!(WarmupSlice::fleet_level(&column(&five)), 32);
+    assert_eq!(WarmupSlice::fleet_level(&[]), 0);
+}
+
+#[test]
+fn concurrent_warmup_scoring_uses_isolated_thread_local_scratch() {
+    use std::{sync::Barrier, thread};
+
+    const THREADS: usize = 4;
+    const ITERS: usize = 500;
+
+    let slice = warmup(1.0, 0);
+    let start = Barrier::new(THREADS);
+
+    thread::scope(|scope| {
+        for t in 0..THREADS {
+            let slice = &slice;
+            let start = &start;
+            scope.spawn(move || {
+                let n = 5 + t * 17;
+                let warm_blocks = 64 * (t as u32 + 1);
+                let thin_slot = n - 1;
+                let mut thin_pool: Vec<Held> = (0..n)
+                    .map(|i| {
+                        let blocks = if i == thin_slot { 0 } else { warm_blocks };
+                        let load = if i == thin_slot { 1 } else { 3 };
+                        sized(i as u32, load, 0, blocks)
+                    })
+                    .collect();
+                thin_pool[0].1.indexed_blocks = warm_blocks * 4;
+                let settled_pool: Vec<Held> = (0..n)
+                    .map(|i| {
+                        let blocks = if i == 0 {
+                            warm_blocks * 16
+                        } else if i == thin_slot {
+                            warm_blocks / 2
+                        } else {
+                            warm_blocks
+                        };
+                        sized(i as u32, 2, 0, blocks)
+                    })
+                    .collect();
+                let mut expected_thin = vec![0.0; n];
+                expected_thin[thin_slot] = 1.0;
+                let expected_settled = vec![1.0; n];
+                let req = facts(16);
+
+                start.wait();
+                for _ in 0..ITERS {
+                    assert_eq!(WarmupSlice::fleet_level(&column(&thin_pool)), warm_blocks);
+                    assert_eq!(scores(slice, &req, &thin_pool), expected_thin);
+                    assert_eq!(
+                        WarmupSlice::fleet_level(&column(&settled_pool)),
+                        warm_blocks
+                    );
+                    assert_eq!(scores(slice, &req, &settled_pool), expected_settled);
+                }
+            });
+        }
+    });
+
+    assert_eq!(
+        slice.misses.load(Ordering::Relaxed),
+        (THREADS * ITERS) as u64
+    );
+}

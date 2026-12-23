@@ -19,6 +19,7 @@ use std::{
     time::Instant,
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "discovery")]
@@ -91,12 +92,13 @@ use crate::{
 
 mod host_count;
 mod read;
+mod row_map;
 mod since;
 mod standby;
 mod status;
 mod write;
 
-use self::since::Since;
+use self::{row_map::RowMap, since::Since};
 
 #[cfg(feature = "in-process")]
 const RINGS_KEPT: usize = 8;
@@ -145,9 +147,14 @@ enum OldLife {
     HandsOnAnew,
 }
 
+type RowTable = RowMap<(ObjectId, Laid)>;
+type PublishedRows = ArcSwap<RowTable>;
+type Retired = Option<Arc<RowTable>>;
+
 #[derive(Default)]
 struct Held {
-    objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
+    /// Updated only by `Held::replace` together with `Objects::published`.
+    objects: RowTable,
     rows: HashMap<ObjectId, Laid>,
     by_object: FxHashMap<usize, WorkerId>,
     #[cfg(feature = "in-process")]
@@ -193,23 +200,23 @@ impl Held {
     }
 
     /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
-    fn leave(&mut self, id: WorkerId) -> Option<Laid> {
+    fn leave(&mut self, id: WorkerId, published: &PublishedRows) -> (Option<Laid>, Retired) {
         // The rank first: it is found by the row's object.
         self.unrank(id);
-        let stood = self.replace(id, None);
+        let (stood, prev) = self.replace(id, None, published);
         if let Some(tables) = &self.tables {
             tables.forget(id);
         }
-        stood
+        (stood, prev)
     }
 
-    fn end(&mut self, id: WorkerId) -> Option<Laid> {
+    fn end(&mut self, id: WorkerId, published: &PublishedRows) -> (Option<Laid>, Retired) {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
             sent.left(laid.object.url());
         }
-        self.leave(id)
+        self.leave(id, published)
     }
 
     #[cfg(feature = "controller")]
@@ -259,21 +266,34 @@ impl Held {
     }
 
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
-    /// writes one object twice keeps its entry.
-    fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
+    /// writes one object twice keeps its entry. Callers pass the returned prior snapshot to
+    /// `Objects::retire` after releasing `held`.
+    fn replace(
+        &mut self,
+        row: WorkerId,
+        laid: Option<(ObjectId, Laid)>,
+        published: &PublishedRows,
+    ) -> (Option<Laid>, Retired) {
         let Some((id, laid)) = laid else {
-            let (id, stood) = self.objects.remove(&row)?;
+            let Some((next, removed)) = self.objects.remove(row) else {
+                return (None, None);
+            };
+            self.objects = next.clone();
+            let (id, stood) = &*removed;
             self.by_object.remove(&place_of(&stood.object));
             #[cfg(feature = "in-process")]
-            self.retain_outgoing(&stood);
+            self.retain_outgoing(stood);
             #[cfg(feature = "discovery")]
-            if let Some(key) = discovery_key(&stood) {
+            if let Some(key) = discovery_key(stood) {
                 self.unindex_discovery(row, &key);
             }
-            return self.rows.remove(&id);
+            let prev_row = self.rows.remove(id);
+            return (prev_row, Some(published.swap(Arc::new(next))));
         };
-        let stood = self.objects.insert(row, (id.clone(), laid.clone()));
-        if let Some((_, stood)) = &stood {
+        let entry = Arc::new((id.clone(), laid.clone()));
+        let (next, stood) = self.objects.insert(row, entry);
+        self.objects = next.clone();
+        if let Some((_, stood)) = stood.as_deref() {
             self.by_object.remove(&place_of(&stood.object));
             #[cfg(feature = "in-process")]
             if !Arc::ptr_eq(&stood.object, &laid.object) {
@@ -282,7 +302,7 @@ impl Held {
         }
         #[cfg(feature = "discovery")]
         {
-            let old_key = stood.as_ref().and_then(|(_, s)| discovery_key(s));
+            let old_key = stood.as_deref().and_then(|(_, s)| discovery_key(s));
             let new_key = discovery_key(&laid);
             if old_key != new_key {
                 if let Some(key) = old_key {
@@ -295,7 +315,8 @@ impl Held {
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
-        self.rows.insert(id, laid)
+        let prev_row = self.rows.insert(id, laid);
+        (prev_row, Some(published.swap(Arc::new(next))))
     }
 }
 
@@ -376,6 +397,10 @@ pub struct Objects<G> {
     turn: Mutex<()>,
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
+    /// Shares `held.objects`'s root; written only by `Held::replace` under `held`'s write lock.
+    published: PublishedRows,
+    /// Replaced `published` snapshots still borrowed at swap time; leaf lock, taken outside `held`.
+    retired: Mutex<Vec<Arc<RowTable>>>,
     leaving: AtomicU32,
     /// Even when quiescent, odd during a registry membership write (`reconcile`, `put_beside`, `end`).
     #[cfg(feature = "controller")]
@@ -454,6 +479,8 @@ impl<G: Generation> Objects<G> {
             numbers_wires: false,
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
+            published: ArcSwap::from_pointee(RowMap::default()),
+            retired: Mutex::new(Vec::new()),
             leaving: AtomicU32::new(0),
             #[cfg(feature = "controller")]
             list_revision: AtomicU64::new(0),
@@ -940,17 +967,21 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a controller's word to its engine asks it")
     )]
     pub(crate) fn lists_rank(&self, row: WorkerId, rank: u16) -> bool {
-        let held = self.held.read();
-        held.objects
-            .get(&row)
-            .is_some_and(|(_, laid)| laid.remainder.dp_rank == rank)
+        let rows = self.published.load();
+        rows.get(&row)
+            .is_some_and(|(_, l)| l.remainder.dp_rank == rank)
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
-        let held = self.held.read();
-        held.objects
-            .get(&row)
-            .map(|(_, laid)| Arc::clone(&laid.object))
+        let rows = self.published.load();
+        rows.get(&row).map(|(_, l)| Arc::clone(&l.object))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn object_and_id_of(&self, row: WorkerId) -> Option<(ObjectId, Arc<dyn Worker>)> {
+        let rows = self.published.load();
+        rows.get(&row)
+            .map(|(id, l)| (id.clone(), Arc::clone(&l.object)))
     }
 
     pub fn len(&self) -> usize {
@@ -1055,7 +1086,8 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        let stood = self.held.write().end(id);
+        let (stood, prev) = { self.held.write().end(id, &self.published) };
+        self.retire(prev);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
         #[cfg(all(test, feature = "controller"))]
         notify_after_end(id);
@@ -1067,7 +1099,7 @@ impl<G: Generation> Objects<G> {
 
     fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let held = &mut *self.held.write();
+        let mut held = self.held.write();
         let standing = held.objects.get(&row.id);
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
@@ -1077,10 +1109,12 @@ impl<G: Generation> Objects<G> {
             remainder: Arc::new(RowRemainder::of(row)),
             ..standing
         };
-        held.replace(row.id, Some((id, laid)));
+        let (_stood, prev) = held.replace(row.id, Some((id, laid)), &self.published);
         if dialed {
             held.state(row);
         }
+        drop(held);
+        self.retire(prev);
     }
 
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
@@ -1193,12 +1227,13 @@ impl<G: Generation> Objects<G> {
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                let stood = {
+                let (stood, prev) = {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
-                    held.leave(other.row)
+                    held.leave(other.row, &self.published)
                 };
+                self.retire(prev);
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }
@@ -1235,7 +1270,7 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
-        let standing = {
+        let (standing, prev) = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
             entries.state(row);
@@ -1250,8 +1285,9 @@ impl<G: Generation> Objects<G> {
                 #[cfg(feature = "in-process")]
                 stated: laid.stated,
             };
-            entries.replace(row.id, Some((id.clone(), first)))
+            entries.replace(row.id, Some((id.clone(), first)), &self.published)
         };
+        self.retire(prev);
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();
@@ -1297,7 +1333,7 @@ impl<G: Generation> Objects<G> {
         drop(_staged);
         self.date_status(&id, object.revision(), Since::follow);
         if standing.is_some() || left.is_some() {
-            self.held.write().replace(row.id, Some((id, laid)));
+            self.replace_held(row.id, Some((id, laid)));
         }
     }
 
@@ -1318,7 +1354,25 @@ impl<G: Generation> Objects<G> {
             #[cfg(feature = "in-process")]
             stated,
         };
-        self.held.write().replace(row.id, Some((id, laid)));
+        self.replace_held(row.id, Some((id, laid)));
+    }
+
+    fn replace_held(&self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
+        let (stood, prev) = { self.held.write().replace(row, laid, &self.published) };
+        self.retire(prev);
+        stood
+    }
+
+    fn retire(&self, prev: Retired) {
+        if let Some(prev) = prev {
+            let _reclaimed = {
+                let mut retired = self.retired.lock();
+                let done: Vec<_> = retired
+                    .extract_if(.., |t| Arc::get_mut(t).is_some())
+                    .collect();
+                (done, Arc::try_unwrap(prev).map_err(|b| retired.push(b)))
+            };
+        }
     }
 }
 
@@ -1951,6 +2005,19 @@ impl<G> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn ring_cache_contains(&self, model: &str) -> bool {
         self.rings.lock().iter().any(|(kept, _)| &**kept == model)
+    }
+}
+
+#[cfg(test)]
+impl<G> Objects<G> {
+    #[cfg(feature = "controller")]
+    pub(crate) fn borrow_published(&self) -> Box<dyn Any> {
+        Box::new(self.published.load())
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn retired_len(&self) -> usize {
+        self.retired.lock().len()
     }
 }
 

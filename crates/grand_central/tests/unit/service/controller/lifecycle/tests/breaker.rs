@@ -10,6 +10,7 @@ use smg_worker::{
         basic::{BasicWorker, Worker},
         builder::BasicWorkerBuilder,
     },
+    registry::WorkerId as ObjectId,
 };
 use tonic::{Code, Status};
 
@@ -422,9 +423,9 @@ fn an_end_under_an_own_id_puts_no_open_breaker_on_trial() {
     (0..OPEN).for_each(|_| worker.record_outcome(500));
     let stored = || worker.circuit_breaker.load().peek_state();
     assert_eq!(stored(), CircuitState::Open, "{OPEN} failures in a row");
-    let (mut said, id) = (OwnFailed::default(), WorkerId(1));
-    assert_eq!(said.record(&worker, id, 200), None);
-    assert_eq!(said.record(&worker, id, 500), None);
+    let (mut said, id, object) = (OwnFailed::default(), WorkerId(1), ObjectId::new());
+    assert_eq!(said.record(&worker, id, &object, 200), None);
+    assert_eq!(said.record(&worker, id, &object, 500), None);
     assert_eq!(
         stored(),
         CircuitState::Open,
@@ -447,9 +448,9 @@ fn the_bound_is_one_short_of_what_opens_the_workers_own_breaker() {
         let worker = <BasicWorkerBuilder>::new("http://own.fleet:8000")
             .circuit_breaker_config(settings)
             .build();
-        let (mut said, id) = (OwnFailed::default(), WorkerId(1));
+        let (mut said, id, object) = (OwnFailed::default(), WorkerId(1), ObjectId::new());
         let named: Vec<_> = (0..9)
-            .filter_map(|_| said.record(&worker, id, 500))
+            .filter_map(|_| said.record(&worker, id, &object, 500))
             .collect();
         assert_eq!(named, [id], "a breaker that opens at {opens_at}");
         assert_eq!(
@@ -495,6 +496,102 @@ fn a_worker_that_left_and_came_back_counts_from_nothing() {
     assert!(
         !passes(&objects, back),
         "{OWN_CAP} were recorded of its new life: a failure under a lease is the {OPEN}th"
+    );
+}
+
+#[test]
+fn a_worker_that_left_and_came_back_counts_from_nothing_with_a_retired_snapshot() {
+    let (store, objects, [a, b]) = bed();
+    let told = OwnEnds::of(&store, &objects);
+    let failed =
+        |served| (0..OPEN + 4).for_each(|_| told.single(served, (500, Class::ServerError)));
+    let weak_breaker = |worker: WorkerId| {
+        let obj = objects.object_of(worker).expect("worker object");
+        let basic = obj
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic worker");
+        Arc::downgrade(&basic.circuit_breaker.load_full())
+    };
+
+    failed(a);
+    assert_eq!(
+        objects.retired_len(),
+        0,
+        "no snapshot is retired when publications are uncontended"
+    );
+    let old_a_breaker = weak_breaker(a);
+    let guard = objects.borrow_published();
+    let row = objects.read_row(a).expect("the row");
+    assert!(objects.remove(&store, a, row.revision).is_some());
+    let back_a = ready(
+        &store,
+        &objects,
+        "a",
+        COUNTED,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    assert_eq!(back_a, a, "the worker comes back under its id");
+    drop(guard);
+    assert_eq!(
+        objects.retired_len(),
+        1,
+        "retired snapshot stays parked until a later publication"
+    );
+    assert!(
+        old_a_breaker.strong_count() > 0,
+        "retired snapshot still holds the departed worker's breaker alive"
+    );
+
+    failed(back_a);
+    assert!(
+        passes(&objects, back_a),
+        "failed ends of one session past the cap"
+    );
+    ends(&store, 1, (back_a, back_a), (500, Class::ServerError));
+    assert!(
+        !passes(&objects, back_a),
+        "{OWN_CAP} were recorded of its new life despite the retired snapshot: a leased failure is the {OPEN}th"
+    );
+
+    failed(b);
+    let old_b_breaker = weak_breaker(b);
+    let guard = objects.borrow_published();
+    let row = objects.read_row(b).expect("the row");
+    assert!(objects.remove(&store, b, row.revision).is_some());
+    let back_b = ready(
+        &store,
+        &objects,
+        "b",
+        COUNTED,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    assert_eq!(back_b, b, "the worker comes back under its id");
+    assert!(
+        old_b_breaker.strong_count() > 0,
+        "borrowed snapshot keeps departed worker's breaker alive"
+    );
+    told.single(back_b, (200, Class::Ok));
+    assert!(
+        !told.said.borrow().in_a_row.contains_key(&back_b),
+        "a good end on the new registration clears the old registration's row"
+    );
+    failed(back_b);
+    assert!(passes(&objects, back_b));
+    ends(&store, 2, (back_b, back_b), (500, Class::ServerError));
+    assert!(
+        !passes(&objects, back_b),
+        "{OWN_CAP} were recorded while the prior snapshot remained borrowed"
+    );
+    drop(guard);
+    let row = objects.read_row(back_b).expect("the row");
+    assert!(objects.remove(&store, back_b, row.revision).is_some());
+    assert_eq!(
+        objects.retired_len(),
+        0,
+        "a later publication reclaims the unborrowed retired snapshot"
     );
 }
 
@@ -547,15 +644,15 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
     let worker = || <BasicWorkerBuilder>::new("http://own.fleet:8000").build();
     let streak = |worker: &BasicWorker| worker.circuit_breaker.load().consecutive_failures();
     let (first, second) = (worker(), worker());
-    let (mut said, id) = (OwnFailed::default(), WorkerId(1));
+    let (mut said, id, object) = (OwnFailed::default(), WorkerId(1), ObjectId::new());
     let named: Vec<_> = (0..OPEN + 4)
-        .filter_map(|_| said.record(&first, id, 500))
+        .filter_map(|_| said.record(&first, id, &object, 500))
         .collect();
     assert_eq!(named, [id], "the bound is met");
     assert_eq!(streak(&first), OWN_CAP, "{OWN_CAP} were recorded");
 
-    assert_eq!(said.record(&second, id, 500), None);
-    assert_eq!(said.record(&second, id, 200), None);
+    assert_eq!(said.record(&second, id, &object, 500), None);
+    assert_eq!(said.record(&second, id, &object, 200), None);
     assert_eq!(
         streak(&second),
         0,
@@ -565,7 +662,7 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
     second
         .circuit_breaker
         .store(first.circuit_breaker.load_full());
-    assert_eq!(said.record(&second, id, 500), None);
+    assert_eq!(said.record(&second, id, &object, 500), None);
     assert_eq!(streak(&second), OWN_CAP, "still past the session's bound");
     second.record_outcome(500);
     assert_eq!(
@@ -579,23 +676,23 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
 fn an_end_is_recorded_on_the_breaker_it_read() {
     let worker = || <BasicWorkerBuilder>::new("http://own.fleet:8000").build();
     let streak = |worker: &BasicWorker| worker.circuit_breaker.load().consecutive_failures();
-    let id = WorkerId(1);
+    let (id, object) = (WorkerId(1), ObjectId::new());
 
     let (first, second) = (worker(), worker());
     let mut said = OwnFailed::default();
-    (0..OWN_CAP).for_each(|_| assert_eq!(said.record(&first, id, 500), None));
+    (0..OWN_CAP).for_each(|_| assert_eq!(said.record(&first, id, &object, 500), None));
     let read = second.circuit_breaker.load_full();
     second
         .circuit_breaker
         .store(first.circuit_breaker.load_full());
-    assert_eq!(said.record_on(&second, &read, id, 200), None);
+    assert_eq!(said.record_on(&second, &read, id, &object, 200), None);
     assert_eq!(
         streak(&second),
         OWN_CAP,
         "the good end was said of the breaker that went: the {OWN_CAP} stand"
     );
     assert_eq!(
-        said.record(&second, id, 500),
+        said.record(&second, id, &object, 500),
         Some(id),
         "and the session's row with them: its next failed end is past the bound"
     );
@@ -608,7 +705,7 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
     second
         .circuit_breaker
         .store(first.circuit_breaker.load_full());
-    assert_eq!(said.record_on(&second, &read, id, 500), None);
+    assert_eq!(said.record_on(&second, &read, id, &object, 500), None);
     assert_eq!(
         (read.consecutive_failures(), streak(&second)),
         (1, 0),
@@ -616,7 +713,7 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
     );
     drop(read);
     let named: Vec<_> = (0..OPEN + 4)
-        .filter_map(|_| said.record(&second, id, 500))
+        .filter_map(|_| said.record(&second, id, &object, 500))
         .collect();
     assert_eq!(named, [id], "the bound is met on the breaker taken over");
     assert_eq!(

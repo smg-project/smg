@@ -12,6 +12,7 @@ use smg_worker::{
     health::circuit_breaker::CircuitBreaker,
     identity::basic::{BasicWorker, Worker},
     load::state::LoadReceiver,
+    registry::WorkerId as ObjectId,
 };
 use tonic::Status;
 use tracing::{debug, error};
@@ -157,8 +158,9 @@ fn ended_own(
 ) -> Option<WorkerId> {
     let status = recorded_as(outcome)?;
     let role = recorded_role(outcome.side)?;
-    let served = objects.object_of(outcome.served);
-    let Some(worker) = served.filter(|worker| Role::from(*worker.worker_type()) == role) else {
+    let served = objects.object_and_id_of(outcome.served);
+    let Some((object, worker)) = served.filter(|(_, w)| Role::from(*w.worker_type()) == role)
+    else {
         debug!(
             worker = outcome.served.0,
             side = ?outcome.side,
@@ -166,7 +168,7 @@ fn ended_own(
         );
         return None;
     };
-    said.record_held(objects, &*worker, outcome.served, status)
+    said.record_held(objects, &*worker, outcome.served, &object, status)
 }
 
 #[derive(Debug, Default)]
@@ -177,6 +179,7 @@ pub(crate) struct OwnFailed {
 
 #[derive(Debug)]
 struct Row {
+    object: ObjectId,
     /// The breaker the ends were recorded on, not that of a worker back under its id. Weak: it
     /// holds the allocation and not the breaker, so no later breaker stands at this one's address.
     breaker: Weak<CircuitBreaker>,
@@ -184,8 +187,10 @@ struct Row {
 }
 
 impl Row {
-    fn of_another_living(&self, breaker: &Arc<CircuitBreaker>) -> bool {
-        !ptr::eq(self.breaker.as_ptr(), Arc::as_ptr(breaker)) && self.breaker.strong_count() > 0
+    fn of_another_living(&self, object: &ObjectId, breaker: &Arc<CircuitBreaker>) -> bool {
+        self.object == *object
+            && !ptr::eq(self.breaker.as_ptr(), Arc::as_ptr(breaker))
+            && self.breaker.strong_count() > 0
     }
 }
 
@@ -195,10 +200,11 @@ impl OwnFailed {
         objects: &Objects<Members>,
         worker: &dyn Worker,
         id: WorkerId,
+        object: &ObjectId,
         status: u16,
     ) -> Option<WorkerId> {
         let rows = self.in_a_row.len();
-        let named = self.record(worker, id, status);
+        let named = self.record(worker, id, object, status);
         if self.in_a_row.len() > rows {
             self.held_to(objects);
         }
@@ -208,7 +214,13 @@ impl OwnFailed {
     /// The answer is `id` at the first failed end the bound keeps from a breaker, once a session.
     /// Failed ends record to one short of the breaker's `failure_threshold`; a breaker not closed
     /// takes none.
-    fn record(&mut self, worker: &dyn Worker, id: WorkerId, status: u16) -> Option<WorkerId> {
+    fn record(
+        &mut self,
+        worker: &dyn Worker,
+        id: WorkerId,
+        object: &ObjectId,
+        status: u16,
+    ) -> Option<WorkerId> {
         let Some(stated) = worker.as_any().downcast_ref::<BasicWorker>() else {
             debug!(
                 worker = id.0,
@@ -217,7 +229,7 @@ impl OwnFailed {
             return None;
         };
         let breaker = stated.circuit_breaker.load();
-        self.record_on(stated, &breaker, id, status)
+        self.record_on(stated, &breaker, id, object, status)
     }
 
     /// The row is held against `breaker` and the outcome recorded on it: a count kept for one
@@ -227,6 +239,7 @@ impl OwnFailed {
         worker: &BasicWorker,
         breaker: &Arc<CircuitBreaker>,
         id: WorkerId,
+        object: &ObjectId,
         status: u16,
     ) -> Option<WorkerId> {
         if worker.is_breaker_failure(status) {
@@ -234,7 +247,7 @@ impl OwnFailed {
             let row = self.in_a_row.get_mut(&id);
             if row
                 .as_ref()
-                .is_some_and(|row| row.of_another_living(breaker))
+                .is_some_and(|row| row.of_another_living(object, breaker))
             {
                 debug!(
                     worker = id.0,
@@ -256,8 +269,12 @@ impl OwnFailed {
                 if let Some(row) = row {
                     row.failed = stood + 1;
                 } else {
-                    let breaker = Arc::downgrade(breaker);
-                    self.in_a_row.insert(id, Row { breaker, failed: 1 });
+                    let row = Row {
+                        object: object.clone(),
+                        breaker: Arc::downgrade(breaker),
+                        failed: 1,
+                    };
+                    self.in_a_row.insert(id, row);
                 }
                 return None;
             }
@@ -265,7 +282,7 @@ impl OwnFailed {
             return None;
         } else if worker.record_outcome_while_closed(breaker, true) {
             let row = self.in_a_row.get(&id);
-            if row.is_some_and(|row| !row.of_another_living(breaker)) {
+            if row.is_some_and(|row| !row.of_another_living(object, breaker)) {
                 self.in_a_row.remove(&id);
             }
             return None;
