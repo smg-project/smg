@@ -135,20 +135,16 @@ impl<G: Generation> Objects<G> {
         }
         self.take_decided(store, &mut before, term)
     }
-
     #[cfg(feature = "controller")]
-    pub(crate) fn remove_idle_under(
+    pub(crate) fn take_drain(
         &self,
         store: &MemoryStore,
-        (id, rev, term): (WorkerId, u64, u64),
+        (id, rev, term, idle): (WorkerId, u64, u64, bool),
     ) -> Option<MembershipChange> {
         let _turn = self.turn.lock();
-        let mut before = self.row_before(id).filter(|b| b.revision == rev)?;
-        let _booking = self.idle.booking.write();
-        if self.load_of(id) != 0 {
-            return None;
-        }
-        self.take_decided(store, &mut before, Some(term))
+        let mut b = self.row_before(id).filter(|b| b.revision == rev)?;
+        let _booking = idle.then(|| self.idle.booking.write());
+        (!idle || self.load_of(id) == 0).then(|| self.take_decided(store, &mut b, Some(term)))?
     }
 
     fn guarded(&self, id: WorkerId, revision: u64) -> Option<WorkerRow> {

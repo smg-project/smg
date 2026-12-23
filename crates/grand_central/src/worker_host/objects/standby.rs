@@ -6,8 +6,6 @@ use std::sync::{atomic::Ordering::Release, Arc};
 use smg_worker::{identity::basic::BasicWorker, registry::Generation};
 
 use super::{card_labels_changed, leave_whole, status::served, Objects, OldLife, Since};
-#[cfg(feature = "controller")]
-use crate::store::WorkerStatus;
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -95,9 +93,7 @@ impl<G: Generation> Objects<G> {
                     self.copy_status(store, row.id);
                 }
                 #[cfg(feature = "controller")]
-                if landed && row.status == WorkerStatus::Draining {
-                    self.idle.ask_rescan();
-                }
+                self.idle.ask_rescan(landed, row.status);
                 landed
             }
             // A status journals model ids without a row. If no object is
@@ -117,9 +113,7 @@ impl<G: Generation> Objects<G> {
                     self.copy_status(store, id);
                 }
                 #[cfg(feature = "controller")]
-                if landed && to == WorkerStatus::Draining {
-                    self.idle.ask_rescan();
-                }
+                self.idle.ask_rescan(landed, to);
                 landed
             }
             (change, None) => {

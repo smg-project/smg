@@ -50,7 +50,6 @@ const INCARNATION_LIMIT: FactPastBound = FactPastBound {
 pub(crate) const DEFAULT_DRAIN_DEADLINE: Duration =
     Duration::from_secs(smg_worker::worker::HealthCheckConfig::DEFAULT.drain_settle_secs);
 const DRAIN_RETRY: Duration = Duration::from_millis(100);
-
 fn drain_window(settle_secs: Option<u32>) -> Duration {
     settle_secs.map_or(DEFAULT_DRAIN_DEADLINE, |s| Duration::from_secs(s.into()))
 }
@@ -129,7 +128,7 @@ impl MembershipCalls {
             .upsert_under(&self.store, facts, maker, Some(term))
             .inspect(|c| {
                 if let MembershipChange::Replaced { old, .. } = *c {
-                    self.objects.idle.disarm(old, None);
+                    self.objects.idle.edit(|d| d.remove(old, None));
                 }
             })
     }
@@ -148,9 +147,8 @@ impl MembershipCalls {
     fn take_row(&self, id: WorkerId, revision: u64, term: u64) -> Option<MembershipChange> {
         self.objects
             .remove_under(&self.store, id, revision, Some(term))
-            .inspect(|_| self.objects.idle.disarm(id, None))
+            .inspect(|_| self.objects.idle.edit(|d| d.remove(id, None)))
     }
-
     fn active_leases(&self, id: WorkerId) -> usize {
         let load = self.objects.load_of(id);
         #[cfg(test)]
@@ -523,13 +521,12 @@ impl MembershipCalls {
         let event = if standing.status == WorkerStatus::Draining {
             self.unchanged(DEREGISTER, by, standing)?
         } else {
-            self.changed(DEREGISTER, by, admitted, || {
-                self.drain_row(id, rev, admitted)
-            })?
+            let drain = || self.drain_row(id, rev, admitted);
+            self.changed(DEREGISTER, by, admitted, drain)?
         };
         let (dl, c) = (at.checked_add(window), had || self.active_leases(id) > 0);
         let (idle, busy) = (&self.objects.idle, |w| self.active_leases(w) > 0);
-        idle.arm(Some(id), [(id, (admitted, dl, c))], busy);
+        idle.arm((admitted, Some(id)), [(id, dl, c)], busy);
         idle.wake.notify_one();
         Ok(event)
     }
@@ -540,53 +537,42 @@ impl MembershipCalls {
         leading: &impl Fn() -> Result<u64, Status>,
         at: Instant,
     ) -> Option<Instant> {
-        let (idle, mut ready) = (&self.objects.idle, Vec::new());
-        {
-            let mut d = idle.drains.lock();
-            for (&id, &e) in &d.0 {
-                if e.1.is_some_and(|x| at >= x) || (e.2 && self.active_leases(id) == 0) {
-                    ready.push((id, e));
-                }
-            }
-            if ready.is_empty() {
-                return d.0.values().filter_map(|e| e.1).min();
-            }
-            let Ok(term) = leading() else {
-                let left = idle.retain(&mut d, |t| self.log.leads(t).is_ok());
-                return left.then(|| at + DRAIN_RETRY);
-            };
-            idle.retain(&mut d, |t| t == term);
-            ready.retain(|&(_, e)| e.0 == term);
-        }
+        let (idle, o) = (&self.objects.idle, &self.objects);
+        let mut ready = match idle.read(|d| d.take_ready(at, |id| self.active_leases(id) == 0)) {
+            Ok(ready) => ready,
+            Err(next) => return next,
+        };
+        let Ok(term) = leading() else {
+            let left = idle.edit(|d| d.retain(|t| self.log.leads(t).is_ok()));
+            return left.then(|| at + DRAIN_RETRY);
+        };
+        idle.edit(|d| d.retain(|t| t >= term));
+        ready.retain(|&(_, e)| e.term == term);
         let mut retry = false;
-        for (id, (term, deadline, counted)) in ready {
+        for (id, d) in ready {
+            let (term, expired) = (d.term, d.deadline.is_some_and(|x| at >= x));
             retry |= self.in_turn(|| {
-                let live = leading();
-                if live.as_ref().ok().copied() != Some(term) {
-                    let dead = live.is_ok() || self.log.leads(term).is_err();
+                let live = leading().ok();
+                if live != Some(term) {
+                    let dead = live.is_some() || self.log.leads(term).is_err();
                     if dead {
-                        idle.disarm(id, Some(term));
+                        idle.edit(|d| d.remove(id, Some(term)));
                     }
                     return !dead;
                 }
                 let Some(row) = self.row(id).filter(|r| {
                     r.status == WorkerStatus::Draining && r.maker == Registrant::Control
                 }) else {
-                    idle.disarm(id, None);
+                    idle.edit(|d| d.remove(id, None));
                     return false;
                 };
-                let (active, expired) = (self.active_leases(id), deadline.is_some_and(|x| at >= x));
-                if !expired && (!counted || active > 0) {
+                let active = self.active_leases(id);
+                if !expired && (!d.counted || active > 0) {
                     return false;
                 }
                 let take = || {
-                    let rev = row.revision;
-                    let taken = if expired {
-                        self.objects.remove_under(&self.store, id, rev, Some(term))
-                    } else {
-                        self.objects.remove_idle_under(&self.store, (id, rev, term))
-                    };
-                    taken.inspect(|_| idle.disarm(id, None)).is_some()
+                    let r = o.take_drain(&self.store, (id, row.revision, term, !expired));
+                    r.inspect(|_| idle.edit(|d| d.remove(id, None))).is_some()
                 };
                 if self.changed(DEREGISTER, by, term, take).is_ok() {
                     if expired && active > 0 {
@@ -601,12 +587,12 @@ impl MembershipCalls {
                 }
                 let gone = self.log.leads(term).is_err() || self.row(id).is_none();
                 if gone {
-                    idle.disarm(id, Some(term));
+                    idle.edit(|d| d.remove(id, Some(term)));
                 }
                 !gone && (expired || self.active_leases(id) == 0)
             });
         }
-        let next = || idle.drains.lock().0.values().filter_map(|e| e.1).min();
+        let next = || idle.read(|d| d.next_deadline());
         retry.then(|| at + DRAIN_RETRY).or_else(next)
     }
 
@@ -617,8 +603,7 @@ impl MembershipCalls {
         mut led: watch::Receiver<Option<u64>>,
         mut stop: watch::Receiver<bool>,
     ) {
-        let wake = Arc::clone(&self.objects.idle);
-        let (mut seen_term, mut led_open) = (None, true);
+        let (wake, mut seen_term, mut led_open) = (&self.objects.idle, None, true);
         while !*stop.borrow() {
             let notified = wake.wake.notified();
             tokio::pin!(notified);
@@ -626,34 +611,33 @@ impl MembershipCalls {
             let now = time::Instant::now().into_std();
             let told = *led.borrow_and_update();
             let next = if let Some(term) = told {
-                let mut retry = None;
-                if seen_term != Some(term) || wake.rescan.load(SeqCst) {
-                    if leading().ok() == Some(term) {
-                        wake.rescan.store(false, SeqCst);
-                        seen_term = Some(term);
-                        self.in_turn(|| {
-                            let rows = self.objects.draining_control_rows();
-                            let dl = |s| now.checked_add(drain_window(s));
-                            let rows = rows.into_iter().map(|(id, s, c)| (id, (term, dl(s), c)));
-                            wake.retain(&mut wake.drains.lock(), |t| t == term);
-                            wake.arm(None, rows, |w| self.active_leases(w) > 0);
-                        });
-                    } else {
-                        retry = Some(now + DRAIN_RETRY);
-                    }
-                }
+                let retry = if seen_term == Some(term) && !wake.rescan.load(SeqCst) {
+                    None
+                } else if leading().ok() == Some(term) {
+                    wake.rescan.store(false, SeqCst);
+                    seen_term = Some(term);
+                    self.in_turn(|| {
+                        let rows = self.objects.draining_control_rows();
+                        let dl = |s| now.checked_add(drain_window(s));
+                        let rows = rows.into_iter().map(|(id, s, c)| (id, dl(s), c));
+                        wake.edit(|d| d.retain(|t| t == term));
+                        wake.arm((term, None), rows, |w| self.active_leases(w) > 0);
+                    });
+                    None
+                } else {
+                    Some(now + DRAIN_RETRY)
+                };
                 let due = self.sweep_drains(&by, &leading, now);
                 due.into_iter().chain(retry).min()
             } else {
                 seen_term = None;
-                wake.retain(&mut wake.drains.lock(), |t| self.log.leads(t).is_ok());
+                wake.edit(|d| d.retain(|t| self.log.leads(t).is_ok()));
                 None
             };
-            let max = now.checked_add(Duration::from_secs(86_400));
-            let cap = next.map(|d| max.map_or(d, |c| d.min(c)));
+            let to = next.map(|d| d.min(now.checked_add(Duration::from_secs(86_400)).unwrap_or(d)));
             tokio::select! {
                 () = &mut notified => {}
-                () = time::sleep_until(time::Instant::from_std(cap.unwrap_or(now))), if cap.is_some() => {}
+                () = time::sleep_until(time::Instant::from_std(to.unwrap_or(now))), if to.is_some() => {}
                 res = led.changed(), if led_open => led_open = res.is_ok(),
                 _ = stop.wait_for(|stop| *stop) => break,
             }

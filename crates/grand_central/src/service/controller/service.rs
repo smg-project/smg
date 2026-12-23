@@ -612,11 +612,10 @@ impl Shared {
         let gateways = Arc::clone(&self.gateways);
         async move { gateways.run(stop).await }
     }
-
-    pub(crate) async fn run_drains(self: Arc<Self>, stop: watch::Receiver<bool>) {
-        let (door, led) = (Arc::clone(&self.door), self.role.clone());
-        let by = Principal::replica(&self.controller_id);
-        door.run_drains(by, move || self.writes_under(Instant::now()), led, stop)
+    pub(crate) async fn run_drains(self: Arc<Self>, rx: watch::Receiver<bool>) {
+        let (by, led) = (Principal::replica(&self.controller_id), self.role.clone());
+        let door = Arc::clone(&self.door);
+        door.run_drains(by, move || self.writes_under(Instant::now()), led, rx)
             .await;
     }
 }

@@ -123,7 +123,6 @@ impl<G: Generation> Objects<G> {
             each(id, laid.object.as_ref());
         }
     }
-
     #[cfg(feature = "controller")]
     pub(crate) fn draining_control_rows(&self) -> Vec<(WorkerId, Option<u32>, bool)> {
         let (_turn, held) = (self.turn.lock(), self.held.read());
