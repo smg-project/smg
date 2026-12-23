@@ -1286,6 +1286,11 @@ fn a_target_source_narrows_canary_coverage_to_shared_match_predicates() {
             false,
         ),
         (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_hdr_ac, "second", c_any),
+            false,
+        ),
+        (
             binding(m_hdr_a, "second", ""),
             binding(m_any, "second", c_b),
             false,
@@ -1333,6 +1338,53 @@ fn a_target_source_narrows_canary_coverage_to_shared_match_predicates() {
     assert_eq!(checked(&binding(max_a, "second", c_b)), None);
     assert_eq!(
         checked(&binding(max_a, "second", c_a)).as_ref(),
+        Some(&refused)
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_validates_large_header_lists_without_rescanning() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin().asking_by_placing_calls();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let many = (0..10_000)
+        .map(|i| format!("\"{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let unrelated = (0..300)
+        .map(|i| format!(r#"{{"match":{{"model":"u{i}"}},"profile":"ring"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let other = (0..2_000)
+        .map(|i| format!("\"other-{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let check = |canary: &str, shared: &str| {
+        let first = format!(
+            r#"{{"match":{{"model":"m","uncached_tokens":{{"min":64}},"header":{{"name":"x-can","values":[{many}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"{canary}}}}}}}"#
+        );
+        let fallback = format!(
+            r#"{{"match":{{"model":"m","header":{{"name":"x-can","values":[{shared},{other}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+        );
+        let bindings = format!("{first},{unrelated},{fallback}");
+        let mut spec = document(&bindings);
+        spec.view.headers = vec!["x-can".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    assert_eq!(check("", "\"0\""), None);
+    assert_eq!(check(r#","values":["0"]"#, "\"0\""), None);
+    assert_eq!(
+        check(r#","values":["0"]"#, "\"0\",\"1\"").as_ref(),
         Some(&refused)
     );
 }

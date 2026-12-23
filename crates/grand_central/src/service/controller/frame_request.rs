@@ -177,17 +177,11 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> RequestMaker
         spec: &'w AppliedSpec,
         canary: u16,
     ) -> Option<(&'w dyn LentRing, &'w [u64])> {
-        if UNKEYED {
-            return None;
-        }
-        let ring = self.canary_ring?;
+        let ring = (!UNKEYED).then_some(self.canary_ring).flatten()?;
         let places = self.frame.canary_ring_places();
-        if places.is_empty() {
-            return None;
-        }
         let (engine, profiles) = (spec.engine(), (Some(usize::from(canary)), None));
         let placed = engine.key_place_of(profiles) || engine.head_rule_of(profiles).is_some();
-        placed.then_some((ring, places))
+        (!places.is_empty() && placed).then_some((ring, places))
     }
 
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {

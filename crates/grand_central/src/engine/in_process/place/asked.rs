@@ -489,14 +489,9 @@ fn frame<G: Generation>(
         && request.ring.is_some()
         && spec.engine().canary_places_apart()
     {
-        asked.canary_ring_positions = canary_places(
-            engine,
-            &document,
-            request,
-            &made,
-            &stated.facts,
-            names_profile.then_some(name),
-        );
+        let named = names_profile.then_some(name);
+        asked.canary_ring_positions =
+            canary_places(engine, &document, request, &made, &stated.facts, named);
     }
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
@@ -596,17 +591,15 @@ fn canary_places(
     let bindings = spec.engine();
     let phase = facts.phase;
     let estimates = bindings.matches_by_estimate() && bindings.estimates_binding(facts, phase);
-    if !estimates {
-        if let Some(name) = named {
-            if !matches!(
-                engine
-                    .named_under(document, request, name)
-                    .map(|(named, _)| named),
-                Ok(None | Some((None, _)))
-            ) {
-                return Vec::new();
-            }
-        }
+    if !estimates
+        && named.is_some_and(|name| {
+            !matches!(
+                engine.named_under(document, request, name),
+                Ok((None | Some((None, _)), _))
+            )
+        })
+    {
+        return Vec::new();
     }
     let taken = |at: u32| -> Option<u16> {
         let canary = bindings.canary_at(at)?;

@@ -1252,24 +1252,39 @@ enum TargetRead<'a> {
     Header(&'a HeaderMatch),
 }
 
-fn target_covered(given: TargetRead<'_>, found: TargetRead<'_>, pair: [&super::Match; 2]) -> bool {
-    let sub = |a: &[String], b: &[String]| a.iter().all(|v| b.contains(v));
-    let ten = pair[0].tenant.as_ref().or(pair[1].tenant.as_ref());
+type MatchSide<'a> = (&'a super::Match, Option<&'a HeaderAsked>);
+
+/// True when `found` reads the number for every request `given` reads it for, among the requests
+/// that both bindings' `header` and `tenant` matches admit. In the closures, a `None` given side
+/// reads every request, and a `None` found side reads none.
+fn target_covered(given: TargetRead<'_>, found: TargetRead<'_>, pair: [MatchSide<'_>; 2]) -> bool {
+    fn set(vals: &[String]) -> BTreeSet<&str> {
+        vals.iter().map(String::as_str).collect()
+    }
+    let sub = |a: &[String], b: &[String]| {
+        let b = set(b);
+        a.iter().all(|v| b.contains(v.as_str()))
+    };
+    let ten = pair[0].0.tenant.as_ref().or(pair[1].0.tenant.as_ref());
     let tenants = |g: Option<&[String]>, f: Option<&[String]>| match ten {
         Some(t) => !g.is_none_or(|g| g.contains(t)) || f.is_some_and(|f| f.contains(t)),
         None => g.zip(f).is_some_and(|(g, f)| sub(g, f)),
     };
     let headers = |name: &str, g: Option<&HeaderMatch>, f: Option<&HeaderMatch>| {
-        let has = |h: Option<&HeaderMatch>, v: &str| {
-            h.is_none_or(|h| h.values.is_empty() || h.values.iter().any(|x| x == v))
-        };
-        let [h0, h1] = pair.map(|m| m.header.as_ref().filter(|h| h.name == name));
-        let base = h0
-            .filter(|h| !h.values.is_empty())
-            .or_else(|| h1.filter(|h| !h.values.is_empty()));
-        if let Some(base) = base {
-            let mut vals = base.values.iter().filter(|v| has(h0, v) && has(h1, v));
-            return vals.all(|v| !has(g, v) || (f.is_some() && has(f, v)));
+        let [h0, h1] = pair.map(|(m, a)| m.header.as_ref().filter(|h| h.name == name).and(a));
+        let [b0, b1] = [h0, h1].map(|h| h.map(HeaderAsked::values).filter(|v| !v.is_empty()));
+        if let Some((base, other)) = match (b0, b1) {
+            (Some(a), Some(b)) if a.len() > b.len() => Some((b, Some(a))),
+            (Some(a), b) | (b, Some(a)) => Some((a, b)),
+            (None, None) => None,
+        } {
+            let (gs, fs) = (g.map(|h| set(&h.values)), f.map(|h| set(&h.values)));
+            let ok =
+                |s: Option<&BTreeSet<_>>, v: &str| s.is_none_or(|s| s.is_empty() || s.contains(v));
+            let mut vals = base
+                .iter()
+                .filter(|v| other.is_none_or(|o| o.binary_search(v).is_ok()));
+            return vals.all(|v| !ok(gs.as_ref(), v) || (fs.is_some() && ok(fs.as_ref(), v)));
         }
         match (g, f) {
             (_, Some(f)) if f.values.is_empty() => h0.is_some() || h1.is_some() || g.is_some(),
@@ -1331,8 +1346,9 @@ fn check_estimated_targets<'a>(
         return Ok(());
     };
     let unfound = |given: usize, found: Option<usize>| {
-        let m = |i: usize| &document.bindings[i].matcher;
-        let pair = [m(given), m(found.unwrap_or(given))];
+        let side = |i: usize| (&document.bindings[i].matcher, asked[i].header.as_ref());
+        let first = side(given);
+        let pair = [first, found.map_or((first.0, None), side)];
         override_at.is_none_or(|at| at == given)
             && !target_covered(reads(given), found.map_or(TargetRead::No, &reads), pair)
     };
@@ -1363,7 +1379,7 @@ fn check_estimated_targets<'a>(
                     .get(second)
                     .is_some_and(|later| !own.apart_from(later))
             };
-            if ends.iter().any(lost) && beside.share_a_request(first, second) && meet() {
+            if beside.share_a_request(first, second) && meet() && ends.iter().any(lost) {
                 return Err(refused());
             }
         }
@@ -1918,8 +1934,7 @@ impl PolicySpec {
                 let second = || second_ring_of(self, &positions, &beside, &rings);
                 rings_apart = by_request && second().is_some();
             }
-            let reads =
-                |at: usize| reads_number(&bindings[at], &self.bindings[at], &positions, &plain);
+            let reads = |i| reads_number(&bindings[i], &self.bindings[i], &positions, &plain);
             check_estimated_targets(self, &beside, &asked, override_at, reads)?;
             // The ring profiles are checked ahead of the rules below; a host that states the
             // deciding profile's places is not asked here.
