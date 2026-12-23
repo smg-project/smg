@@ -80,7 +80,7 @@ use crate::{
             },
             overload,
             pair_index::{PdPairIndex, PdWire},
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
                 PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
@@ -105,9 +105,9 @@ use crate::{
             route_to_endpoint,
         },
         http::router::{
-            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
-            worker_answered, worker_body_too_large, BodyReadError, BodyTokens, RerankResponseSpec,
-            Router,
+            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry,
+            send_with_stale_conn_retry_if, stated_of_body, worker_answered, worker_body_too_large,
+            BodyReadError, BodyTokens, RerankResponseSpec, Router,
         },
         inference_pool::{pool_unsupported_mode, scope_of_extensions, scope_of_meta},
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
@@ -155,6 +155,10 @@ impl DecodeAhead {
 
     fn worker(&self) -> &dyn Worker {
         self.answer.worker().as_ref()
+    }
+
+    fn worker_arc(&self) -> &Arc<dyn Worker> {
+        self.answer.worker()
     }
 
     fn owed_behind_prefill(&self) -> bool {
@@ -975,7 +979,7 @@ impl PDRouter {
             decode.redacted_url()
         );
 
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) =
             overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
                 .or_else(|| {
@@ -1536,7 +1540,7 @@ impl PDRouter {
     }
 
     fn side_timed_out(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         worker: &dyn Worker,
         role: &'static str,
         what: &str,
@@ -1547,12 +1551,19 @@ impl PDRouter {
             "PD {what} timed out: {}",
             cause(e)
         );
-        Self::record_sequential_side(ledger, worker, role, StatusCode::GATEWAY_TIMEOUT);
+        if let Some(ledger) = ledger {
+            ledger.record_outcome(worker, StatusCode::GATEWAY_TIMEOUT.as_u16());
+        }
+        Metrics::record_worker_error(
+            role,
+            metrics_labels::CONNECTION_HTTP,
+            error_type_from_status(StatusCode::GATEWAY_TIMEOUT),
+        );
         request_timeout_response(format!("{what} timed out: {}", cause(e)))
     }
 
     fn side_failed_below_http(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         side: PdSide,
         phase: SidePhase,
         what: &str,
@@ -1568,7 +1579,14 @@ impl PDRouter {
             "PD {what} failed below HTTP: {}",
             cause(e)
         );
-        Self::record_sequential_side(ledger, worker, side.name(), StatusCode::BAD_GATEWAY);
+        if let Some(ledger) = ledger {
+            ledger.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
+        }
+        Metrics::record_worker_error(
+            side.name(),
+            metrics_labels::CONNECTION_HTTP,
+            error_type_from_status(StatusCode::BAD_GATEWAY),
+        );
         side.answer(phase, StatusCode::BAD_GATEWAY, cause(e))
     }
 
@@ -1578,7 +1596,7 @@ impl PDRouter {
         e: &reqwest::Error,
     ) -> Response {
         Self::side_failed_below_http(
-            ledger,
+            Some(ledger),
             PdSide::Prefill,
             SidePhase::Start,
             "Prefill request",
@@ -1593,7 +1611,7 @@ impl PDRouter {
         e: &reqwest::Error,
     ) -> Response {
         Self::side_failed_below_http(
-            ledger,
+            Some(ledger),
             PdSide::Prefill,
             SidePhase::Stream,
             "Prefill response",
@@ -1603,7 +1621,7 @@ impl PDRouter {
     }
 
     fn decode_transport_failed(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         decode: &dyn Worker,
         guard: &WorkerLoadGuard,
         e: &reqwest::Error,
@@ -2194,6 +2212,9 @@ impl PDRouter {
             },
             _ => decode,
         };
+        if !self.worker_registry.is_current_handle(decode.worker_arc()) {
+            return deregistered_decode_response(decode.worker());
+        }
         // The decode's rank is read here, behind the ask: a decode that
         // moved is sent the rank of the row it moved to.
         let decode_request = self.build_post_with_headers(
@@ -2205,10 +2226,32 @@ impl PDRouter {
         );
         let (decode, decode_guard) = decode.sent();
         decode_count.count();
-        let decode_response = match send_with_stale_conn_retry(decode_request).await {
+        let mut stale_on_retry = false;
+        let decode_response = match send_with_stale_conn_retry_if(decode_request, || {
+            let current = self.worker_registry.is_current_handle(&decode);
+            stale_on_retry = !current;
+            current
+        })
+        .await
+        {
             Ok(response) => response,
+            Err(e) if stale_on_retry => {
+                warn!(
+                    worker = Endpoint::redacted_str(decode.url()),
+                    "PD decode request failed below HTTP and its worker was replaced; \
+                     not resending: {}",
+                    cause(&e)
+                );
+                RequestEnd::of(&decode_guard)
+                    .report(StatusCode::SERVICE_UNAVAILABLE.as_u16(), || false);
+                return deregistered_decode_response(decode.as_ref());
+            }
             Err(e) => {
-                return Self::decode_transport_failed(ledger, decode.as_ref(), &decode_guard, &e);
+                let charge = self
+                    .worker_registry
+                    .is_current_handle(&decode)
+                    .then_some(ledger);
+                return Self::decode_transport_failed(charge, decode.as_ref(), &decode_guard, &e);
             }
         };
 
@@ -2302,7 +2345,7 @@ impl PDRouter {
                         Ok(response) => break Err(response),
                         Err(e) => {
                             return Self::decode_transport_failed(
-                                ledger,
+                                Some(ledger),
                                 decode.as_ref(),
                                 &decode_guard,
                                 &e,
@@ -2361,7 +2404,7 @@ impl PDRouter {
                         Ok(response) => response,
                         Err(e) => {
                             return Self::decode_transport_failed(
-                                ledger,
+                                Some(ledger),
                                 decode.as_ref(),
                                 &decode_guard,
                                 &e,
@@ -3605,6 +3648,7 @@ impl RouterTrait for PDRouter {
                         Some(placement::classify_miss(
                             miss,
                             prefills.as_slice(),
+                            prefills.summary(),
                             model_id,
                             false,
                         ))
@@ -3619,6 +3663,15 @@ impl RouterTrait for PDRouter {
                             model_id,
                             refusal,
                         ),
+                        Some(placement::MissVerdict::AllOverloaded(Some(block))) => {
+                            let mut resp = error::create_error(
+                                block.status(),
+                                "no_prefill_servers",
+                                "No available prefill servers to count tokens",
+                            );
+                            resp.headers_mut().extend(block.headers().iter().cloned());
+                            resp
+                        }
                         _ => error::service_unavailable(
                             "no_prefill_servers",
                             "No available prefill servers to count tokens",
@@ -3633,7 +3686,7 @@ impl RouterTrait for PDRouter {
         if let Some(response) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(
                 "PDRouter::route_messages_count_tokens",
@@ -3873,7 +3926,7 @@ mod tests {
         let ledger = AttemptLedger::default();
 
         let response = PDRouter::side_failed_below_http(
-            &ledger,
+            Some(&ledger),
             PdSide::Prefill,
             SidePhase::Start,
             "prefill request",
@@ -3911,7 +3964,7 @@ mod tests {
         let ledger = AttemptLedger::default();
 
         let response = PDRouter::side_failed_below_http(
-            &ledger,
+            Some(&ledger),
             PdSide::Decode,
             SidePhase::Start,
             "decode request",
@@ -9990,7 +10043,7 @@ mod tests {
         spawn_recording_stub(healthy_answer(shape, side)).await.0
     }
 
-    fn healthy_answer(shape: Shape, side: PdSide) -> &'static str {
+    pub(super) fn healthy_answer(shape: Shape, side: PdSide) -> &'static str {
         match (shape, side) {
             (Shape::Sequential, PdSide::Prefill) => {
                 r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#
@@ -10029,7 +10082,7 @@ mod tests {
         }
     }
 
-    async fn chat_through(router: &PDRouter, streamed: bool) -> Response {
+    pub(super) async fn chat_through(router: &PDRouter, streamed: bool) -> Response {
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let request = serde_json::from_value(json!({
             "model": "m",
@@ -11181,14 +11234,14 @@ mod tests {
         assert_eq!(decode.load(), 0);
     }
 
-    struct HeldStub {
-        url: String,
-        hits: Arc<AtomicUsize>,
-        reached: Arc<tokio::sync::Notify>,
-        answers: Arc<tokio::sync::Notify>,
+    pub(super) struct HeldStub {
+        pub(super) url: String,
+        pub(super) hits: Arc<AtomicUsize>,
+        pub(super) reached: Arc<tokio::sync::Notify>,
+        pub(super) answers: Arc<tokio::sync::Notify>,
     }
 
-    async fn spawn_held_stub(reply: &'static str) -> HeldStub {
+    pub(super) async fn spawn_held_stub(reply: &'static str) -> HeldStub {
         let reply: Value = serde_json::from_str(reply).expect("a JSON reply");
         spawn_held_stub_with(move |_| reply.clone()).await
     }
@@ -12324,44 +12377,68 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_for_a_role_that_is_down_is_marked_and_written_at_warn_within_the_allowance()
     {
+        use std::time::Duration;
+
         let errors = Arc::new(AtomicUsize::new(0));
         let refusal_lines = Arc::new(AtomicUsize::new(0));
         let _subscriber = test_subscriber(RefusalLineCounter {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let clock = placement::tests::refusal_log_clock();
         let router = create_test_pd_router();
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
+        let send = || {
+            let (router, tenant) = (&router, &tenant);
+            async move {
+                let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .expect("valid chat request");
+                let response = router
+                    .route_chat(None, tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    placement::NO_AVAILABLE_WORKERS_CODE
+                );
+                assert!(
+                    response.extensions().get::<ReportedRefusal>().is_some(),
+                    "the refusal is marked as reported, so the access log keeps quiet"
+                );
+            }
+        };
 
         let refusals = 5 * allowance;
         for _ in 0..refusals {
-            let chat: ChatCompletionRequest = serde_json::from_value(json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-            }))
-            .expect("valid chat request");
-            let response = router
-                .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
-                .await;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                error::extract_error_code_from_response(&response),
-                placement::NO_AVAILABLE_WORKERS_CODE
-            );
-            assert!(
-                response.extensions().get::<ReportedRefusal>().is_some(),
-                "the refusal is marked as reported, so the access log keeps quiet"
-            );
+            send().await;
         }
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance,
+            "{refusals} refusals inside one second write {allowance} lines"
+        );
+        clock.advance(placement::REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+        send().await;
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance,
+            "the allowance stays spent until the second ends"
+        );
+        clock.advance(Duration::from_millis(1));
+        send().await;
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance + 1,
+            "a new second opens a fresh allowance"
+        );
         assert_eq!(
             errors.load(Ordering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
-        );
-        assert!(
-            refusal_lines.load(Ordering::Relaxed) <= allowance,
-            "{refusals} refusals inside one second write at most {allowance} lines"
         );
     }
 
@@ -12373,6 +12450,7 @@ mod tests {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let _clock = placement::tests::refusal_log_clock();
         let router = pair_router_under(
             false,
             "http://127.0.0.1:9".to_string(),
@@ -12742,3 +12820,7 @@ mod holds;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/usage_frame.rs"]
 mod usage_frame;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/deregistered_decode.rs"]
+mod deregistered_decode;

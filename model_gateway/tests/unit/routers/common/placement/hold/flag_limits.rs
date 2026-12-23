@@ -180,28 +180,81 @@ async fn a_worker_the_engine_holds_no_record_of_is_served_under_the_shed_flag() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn each_flag_excludes_at_the_threshold_and_reopens_just_below_it() {
+async fn each_flag_excludes_at_the_threshold_and_reopens_at_ninety_percent() {
     let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(false));
-    for (at, below) in [((8, 0.1), (7, 0.1)), ((0, 0.8), (0, 0.799))] {
-        let publish = |(queued, usage)| {
-            let mut loads = reports(&[("http://w:2", 0)]);
-            loads.insert(
-                "http://w:1".into(),
-                one_rank_load_reqs_only(queued, usage, 100.0),
-            );
-            feed.publish(&loads);
-        };
-        publish(at);
-        until("w:1 left out", || {
-            placed(&registry, &policies, 4) == ["http://w:2"; 4]
+    let engine = policies.engine().expect("the gateway's engine");
+    let publish = |(queued, usage)| {
+        let mut loads = reports(&[("http://w:2", 0)]);
+        loads.insert(
+            "http://w:1".into(),
+            one_rank_load_reqs_only(queued, usage, 100.0),
+        );
+        feed.publish(&loads);
+    };
+    publish((8, 0.1));
+    until("w:1 left out at waiting limit", || {
+        placed(&registry, &policies, 4) == ["http://w:2"; 4]
+    })
+    .await;
+    publish((7, 0.1));
+    until("w:1 reopened at 7 <= 7.2", || {
+        placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
+    })
+    .await;
+
+    publish((0, 0.8));
+    until("w:1 left out at KV limit", || {
+        placed(&registry, &policies, 4) == ["http://w:2"; 4]
+    })
+    .await;
+    for (still_over, expected_used) in [(0.799, 899.0), (0.721, 821.0)] {
+        publish((0, still_over));
+        until("w:1 report above 90% read", || {
+            usage(engine) == [(2, 0.0, 16.0), (2, expected_used, 1600.0)]
         })
         .await;
-        publish(below);
-        until("w:1 reopened under its limit", || {
-            placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
-        })
-        .await;
+        assert_eq!(
+            placed(&registry, &policies, 4),
+            ["http://w:2"; 4],
+            "w:1 stays overloaded at {still_over}"
+        );
     }
+    publish((0, 0.72));
+    until("w:1 reopened at 90% of KV limit", || {
+        placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
+    })
+    .await;
+
+    let waiting_20 = RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::RoundRobin,
+        worker_overload_waiting_requests: Some(20),
+        ..RouterConfig::default()
+    }
+    .policy_document_in_force()
+    .expect("custom waiting threshold spec");
+    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &waiting_20);
+    let engine = policies.engine().expect("the gateway's engine");
+    feed.publish(&reports(&[("http://w:1", 20), ("http://w:2", 0)]));
+    until("w:1 left out at waiting 20", || {
+        placed(&registry, &policies, 4) == ["http://w:2"; 4]
+    })
+    .await;
+    feed.publish(&reports(&[("http://w:1", 19), ("http://w:2", 0)]));
+    until("w:1 report at 19 read", || {
+        usage(engine) == [(2, 19.0, 40.0), (2, 200.0, 1600.0)]
+    })
+    .await;
+    assert_eq!(
+        placed(&registry, &policies, 4),
+        ["http://w:2"; 4],
+        "w:1 stays overloaded at 19 > 18"
+    );
+    feed.publish(&reports(&[("http://w:1", 18), ("http://w:2", 0)]));
+    until("w:1 reopened at 90% of waiting 20", || {
+        placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

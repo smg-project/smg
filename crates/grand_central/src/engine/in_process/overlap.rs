@@ -36,6 +36,7 @@ use crate::{
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::{HashSeeds, PromptHashes},
+        records::PoolRecords,
         selection::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
@@ -270,6 +271,11 @@ pub trait CacheIndexes: Send + Sync {
         None
     }
 
+    /// Generation of the host's lent token trees; advances when fresh trees replace earlier ones.
+    fn tree_generation(&self) -> u64 {
+        0
+    }
+
     /// The host's string tree of the prompts sent as text to `model`'s workers at `phase`, or
     /// `None` (the default) where it keeps none.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
@@ -332,30 +338,38 @@ struct RecordEpochs {
     flush: u64,
 }
 
+type WorkerEpochs = FxHashMap<WorkerId, u64>;
+type FlushedEpochs = (WorkerEpochs, FxHashMap<Box<str>, WorkerEpochs>);
+
 #[derive(Default)]
 struct FlushEpochs {
     epoch: AtomicU64,
-    by_worker: ArcSwapOption<FxHashMap<WorkerId, u64>>,
+    by_worker: ArcSwapOption<FlushedEpochs>,
     updating: Mutex<()>,
 }
 
 impl FlushEpochs {
     #[cold]
     #[inline(never)]
-    fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
+    fn flushed_after(&self, model: &str, worker: WorkerId, since: u64) -> bool {
         let map = self.by_worker.load();
+        let after = |e: &WorkerEpochs| e.get(&worker).is_some_and(|&at| at > since);
         map.as_deref()
-            .is_some_and(|m| m.get(&worker).is_some_and(|&at| at > since))
+            .is_some_and(|(all, by)| after(all) || by.get(model).is_some_and(after))
     }
 
     /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
     /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
     /// stored ahead of the epoch, which a reader checks first.
-    fn advance(&self, workers: &[WorkerId]) -> u64 {
+    fn advance(&self, model: Option<&str>, workers: &[WorkerId]) -> u64 {
         let next = self.epoch.load(Ordering::Relaxed) + 1;
         let prev = self.by_worker.load();
         let mut map = prev.as_deref().cloned().unwrap_or_default();
-        map.extend(workers.iter().map(|&w| (w, next)));
+        let target = match model {
+            Some(name) => map.1.entry(name.into()).or_default(),
+            None => &mut map.0,
+        };
+        target.extend(workers.iter().map(|&w| (w, next)));
         self.by_worker.store(Some(Arc::new(map)));
         self.epoch.store(next, Ordering::Release);
         next
@@ -476,10 +490,10 @@ impl Affinity {
 
     /// `leaves` is read again after the flush map; see [`PrefixRecord::stands`].
     #[inline(always)]
-    fn stands(&self, worker: WorkerId, epochs: AffinityEpochs) -> bool {
+    fn stands(&self, model: &str, worker: WorkerId, epochs: AffinityEpochs) -> bool {
         self.leaves.load(Ordering::Acquire) == epochs.leaves
             && (self.flushes.epoch.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(worker, epochs.flush)
+                || (!self.flushes.flushed_after(model, worker, epochs.flush)
                     && self.leaves.load(Ordering::Acquire) == epochs.leaves))
     }
 
@@ -497,19 +511,38 @@ impl Affinity {
     /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
     /// queued writes of other workers.
     pub fn forget_prefixes(&self, workers: &[WorkerId]) {
+        self.forget_prefixes_for_model(None, workers);
+    }
+
+    /// Like [`Self::forget_prefixes`], scoped to `model` when `Some`.
+    pub(crate) fn forget_prefixes_for_model(&self, model: Option<&str>, workers: &[WorkerId]) {
         if workers.is_empty() {
             return;
         }
         let _updating = self.flushes.updating.lock();
-        let epoch = self.flushes.advance(workers);
-        for record in self.records.lock().values() {
-            record.forget_many(workers, Some(epoch));
+        let epoch = self.flushes.advance(model, workers);
+        for (recorded, record) in self.records.lock().iter() {
+            if model.is_none_or(|name| recorded.as_ref() == name) {
+                record.forget_many(workers, Some(epoch));
+            }
         }
     }
 
     pub(super) fn keep(&self, standing: &[WorkerId]) {
         let _updating = self.flushes.updating.lock();
         self.leaves.fetch_add(1, Ordering::Release);
+        if standing.is_empty() {
+            let mut records = self.records.lock();
+            let gone: Vec<_> = records.drain().map(|(_, r)| r).collect();
+            for r in &gone {
+                r.retired.store(true, Ordering::Release);
+                r.left.fetch_add(1, Ordering::Release);
+            }
+            self.count_gone(gone.iter());
+            drop(records);
+            self.flushes.by_worker.store(None);
+            return;
+        }
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
@@ -620,6 +653,7 @@ impl Affinity {
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
                 let record = Arc::new(PrefixRecord::new(
+                    model.into(),
                     bound(size),
                     left,
                     generation,
@@ -642,6 +676,7 @@ impl Affinity {
 }
 
 struct PrefixRecord {
+    model: Box<str>,
     predictor: RwLock<PrefixPredictor>,
     boundaries: Option<Box<[u32]>>,
     bound: AtomicUsize,
@@ -778,6 +813,7 @@ impl PrefixRecord {
     const SWEEP: usize = 64;
 
     fn new(
+        model: Box<str>,
         bound: usize,
         left: u64,
         generation: u64,
@@ -786,6 +822,7 @@ impl PrefixRecord {
     ) -> Self {
         let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
+            model,
             predictor: RwLock::new(PrefixPredictor::new(bound)),
             boundaries: boundaries.map(Into::into),
             bound: AtomicUsize::new(bound),
@@ -823,7 +860,9 @@ impl PrefixRecord {
         !self.retired()
             && self.left.load(Ordering::Relaxed) == epochs.left
             && (self.flushed_at.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(target, epochs.flush)
+                || (!self
+                    .flushes
+                    .flushed_after(&self.model, target, epochs.flush)
                     && self.left.load(Ordering::Acquire) == epochs.left))
     }
 
@@ -976,6 +1015,7 @@ struct Placed {
 
 struct Table {
     model: Box<str>,
+    canonical: Option<Box<str>>,
     phase: Phase,
     read_at: u64,
     cap: usize,
@@ -1007,6 +1047,7 @@ struct Table {
     boundaries: Option<Box<[u32]>>,
     names: bool,
     sent: [Option<Arc<TokenTree>>; 2],
+    tree_generation: u64,
     sent_text: Option<Arc<StringTree>>,
     placed: Option<Placed>,
     /// The spec's block size, in tokens: what a tree's match is counted by
@@ -1114,6 +1155,7 @@ impl Table {
         let draw_asks = !LATER && engine.affinity_rows_join(model, phase, workers.len());
         let mut table = Self {
             model: model.into(),
+            canonical: None,
             phase,
             read_at: now,
             cap,
@@ -1145,6 +1187,7 @@ impl Table {
             hashes: false,
             boundaries: None,
             sent: [None, None],
+            tree_generation: 0,
             sent_text: None,
             placed: None,
             block: spec.block_size(),
@@ -1172,6 +1215,7 @@ impl Table {
             id
         });
         let named = named.as_deref().unwrap_or(registered);
+        table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
         let hash = settings.kind == IndexKind::Hash;
         let record = by.map_or_else(
@@ -1285,6 +1329,7 @@ impl Table {
                     |by| by.tree_alone,
                 );
             }
+            table.tree_generation = lent.map_or(0, |indexes| indexes.tree_generation());
             let lends = single || table.side_lent || table.column_lent;
             if lends && (!table.holds || table.tree_alone) {
                 let tree = lent.and_then(|indexes| indexes.token_tree(named, phase));
@@ -1368,6 +1413,14 @@ impl Table {
         self.record
             .as_deref()
             .is_none_or(|record| !record.retired())
+    }
+
+    fn stands_by_trees(&self, affinity: &Affinity) -> bool {
+        (self.sent[0].is_none() && self.sent[1].is_none())
+            || affinity
+                .indexes
+                .get()
+                .is_none_or(|indexes| indexes.tree_generation() == self.tree_generation)
     }
 
     fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
@@ -2041,21 +2094,32 @@ impl Table {
         &self,
         sent: &[TenantId],
         blocks: u32,
-        workers: &[Arc<dyn Worker>],
+        (workers, eligible): (&[Arc<dyn Worker>], Eligible<'_>),
         facts: &RequestFacts<'_>,
         column: &mut Column,
     ) {
         let later = millis(facts.now_micros.saturating_sub(self.read_at));
         column.stand(self.serial, &self.column, workers.len(), later);
-        if blocks == 0 {
+        if blocks == 0 || sent.is_empty() {
             return;
         }
-        for address in sent {
-            self.by_address.rows_at(workers, address, |row| {
-                if let Some(entry) = column.write(row) {
-                    entry.predicted_blocks = blocks;
-                }
-            });
+        let mut run = |mask: Option<&[u64]>| {
+            for address in sent {
+                self.by_address.rows_at(workers, address, |row| {
+                    if let Some(entry) = column.write(row) {
+                        entry.predicted_blocks = blocks;
+                        column.note(row, blocks, mask);
+                    }
+                });
+            }
+        };
+        match eligible {
+            Eligible::All => run(None),
+            Eligible::Bits(bits) => run(Some(bits)),
+            Eligible::Places([]) => run(Some(&[])),
+            Eligible::Places(_) => {
+                with_buffers(|b| run(eligible.mask(workers.len(), &mut b.within, &mut false)));
+            }
         }
     }
 
@@ -2134,7 +2198,7 @@ impl Table {
         &self,
         facts: &RequestFacts<'_>,
         pred: Option<&[u64]>,
-        side: bool,
+        (side, eligible): (bool, Eligible<'_>),
         buffers: &mut Buffers,
         column: &mut Column,
         rows: usize,
@@ -2144,6 +2208,7 @@ impl Table {
             kept,
             keys,
             deepest,
+            within,
             waiting,
             ..
         } = buffers;
@@ -2152,12 +2217,13 @@ impl Table {
         if facts.block_hashes.is_empty() {
             return None;
         }
+        let mut built = false;
         let tokens = facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         if let Some(index) = index.filter(|_| tokens && self.heard_any) {
             index.deepest_into(
                 facts.block_hashes,
-                facts.block_size,
+                facts.block_size_or(self.block),
                 &self.within,
                 self.column.len(),
                 &mut |_| 0,
@@ -2166,10 +2232,14 @@ impl Table {
             if !self.numbered() {
                 kept.clear();
             }
+            let mask = (!kept.is_empty())
+                .then(|| eligible.mask(rows, within, &mut built))
+                .flatten();
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
+                    column.note(row, blocks, mask);
                 }
             }
         }
@@ -2181,12 +2251,16 @@ impl Table {
         let (blocks, read) = with_hashes(facts, pred, |f| {
             self.read_written(record, f, reader, (keys, deepest), waiting)
         });
+        let mask = (!deepest.is_empty())
+            .then(|| eligible.mask(rows, within, &mut built))
+            .flatten();
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
             };
             if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
+                column.note(row, blocks, mask);
             }
         }
         Some(PrefixRead { read })
@@ -2206,6 +2280,40 @@ fn unset(mask: &mut [u64], at: usize) {
 
 fn among(places: Option<&[u32]>, row: u32) -> bool {
     places.is_none_or(|places| places.binary_search(&row).is_ok())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Eligible<'a> {
+    All,
+    Bits(&'a [u64]),
+    Places(&'a [u32]),
+}
+
+impl<'a> Eligible<'a> {
+    pub(super) fn from_places(places: Option<&'a [u32]>, records: &'a PoolRecords) -> Self {
+        match places {
+            None => Self::All,
+            Some([]) => Self::Bits(&[]),
+            Some(p) => records.bits_of(p).map_or(Self::Places(p), Self::Bits),
+        }
+    }
+
+    fn mask(self, rows: usize, own: &'a mut Vec<u64>, built: &mut bool) -> Option<&'a [u64]> {
+        match self {
+            Self::All => None,
+            Self::Bits(bits) => Some(bits),
+            Self::Places([]) => Some(&[]),
+            Self::Places(places) => {
+                if !*built {
+                    own.clear();
+                    own.resize(rows.div_ceil(64), 0);
+                    places.iter().for_each(|&row| set(own, row as usize));
+                    *built = true;
+                }
+                Some(own)
+            }
+        }
+    }
 }
 
 fn untested(holders: &[AffinityHolder], tested: bool) -> &[AffinityHolder] {
@@ -2251,6 +2359,7 @@ pub(super) struct Column {
     read: usize,
     later: u32,
     wrote: Vec<u32>,
+    deepest: u32,
     shown: bool,
 }
 
@@ -2262,6 +2371,7 @@ impl Column {
             read: 0,
             later: 0,
             wrote: Vec::new(),
+            deepest: 0,
             shown: false,
         }
     }
@@ -2274,13 +2384,26 @@ impl Column {
         }
     }
 
+    pub(super) fn deepest(&self) -> u32 {
+        self.deepest
+    }
+
+    #[inline(always)]
+    fn note(&mut self, row: u32, blocks: u32, mask: Option<&[u64]>) {
+        if blocks > self.deepest && mask.is_none_or(|bits| is_set(bits, row as usize)) {
+            self.deepest = blocks;
+        }
+    }
+
     pub(super) fn rest(&mut self) {
         self.shown = false;
+        self.deepest = 0;
     }
 
     #[inline(always)]
     fn stand(&mut self, serial: u64, table: &[AffinityFacts], rows: usize, later: u32) {
         self.shown = true;
+        self.deepest = 0;
         let stands = self.of == serial && self.entries.len() == rows && self.later <= later;
         if stands {
             let aged = self.later;
@@ -2783,8 +2906,9 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
     now: impl FnOnce() -> Instant,
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
+    let sends = |t: &Target, _: &str| sends_to(t);
     decide_hashed_lent::<A>(
-        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends_to, hashed,
+        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends, hashed,
         kept, now, decide,
     )
 }
@@ -2800,7 +2924,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     places: Option<&[u32]>,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
-    sends_to: impl Fn(&Target) -> bool,
+    sends_to: impl Fn(&Target, &str) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     kept: &impl Keeps<'r>,
     now: impl FnOnce() -> Instant,
@@ -2836,9 +2960,11 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
+            let model = table.canonical.as_deref().unwrap_or(&table.model);
+            let sends = |t: &Target| sends_to(t, model);
             let keys = (token_key, text_key);
             table.decide::<A>(
-                workers, facts, places, buffers, keys, sends_to, hashed, kept, now, decide,
+                workers, facts, places, buffers, keys, sends, hashed, kept, now, decide,
             )
         })
     })
@@ -2864,7 +2990,7 @@ pub(super) fn decide_behind<'p, 'h>(
     made: Decision,
 ) -> Decision {
     let refused = Cell::new(false);
-    decide_hashed::<Never>(
+    decide_hashed_lent::<Never>(
         affinity,
         pool,
         spec,
@@ -2874,19 +3000,19 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| {
+        |target, model| {
             if refused.get()
                 || affinity.leaves.load(Ordering::Acquire) != epochs.leaves
                 || !sends_to(target)
             {
                 return false;
             }
-            let stands = affinity.stands(target.id, epochs);
+            let stands = affinity.stands(model, target.id, epochs);
             refused.set(!stands);
             stands
         },
         hashed,
-        &|_, _, _| None,
+        &|_: &RequestFacts<'_>, _: &[AffinityHolder], _: bool| None,
         now,
         |_, _| made,
     )
@@ -2939,9 +3065,10 @@ fn column(
         phase,
         now: facts.now_micros,
     };
-    with_buffers(|buffers| {
-        pool.with_table(&asked, |table| {
-            table.fill(facts, None, true, buffers, column, workers.len())
+    with_buffers(|b| {
+        let all = (true, Eligible::All);
+        pool.with_table(&asked, |t| {
+            t.fill(facts, None, all, b, column, workers.len())
         })
     })
 }
@@ -3009,21 +3136,21 @@ impl<'p, T: SideKeys<'p>> Entry<'p, T> {
 /// The tree holds no lock across `next`, so the other side's walk runs inside this one's.
 fn walk_side<'w>(
     walks: Option<((&Table, &TokenTree), &TokenKey<'_>)>,
-    workers: &'w [Arc<dyn Worker>],
+    workers: (&'w [Arc<dyn Worker>], Eligible<'_>),
     facts: &RequestFacts<'_>,
     column: &mut Column,
     decided: &mut Option<Decision>,
     address: impl Fn(&Decision) -> Option<&'w str>,
-    next: impl FnOnce(&[AffinityFacts], &mut Option<Decision>),
+    next: impl FnOnce(&Column, &mut Option<Decision>),
 ) {
     let Some(((table, sent), key)) = walks else {
-        return next(column.rows(), decided);
+        return next(column, decided);
     };
     sent.match_and_insert_with(&key.tokens, |found| {
         let (matched, _) = tokens_behind(sent, key, found);
         let blocks = table.blocks_of(matched, facts);
         table.fill_sent(&found.matched_tenants, blocks, workers, facts, column);
-        next(column.rows(), decided);
+        next(column, decided);
         decided.as_ref().and_then(&address)
     });
 }
@@ -3060,12 +3187,12 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
-    columns: &mut [Column; 2],
+    (columns, places): (&mut [Column; 2], Eligible<'_>),
     scratch: &mut S,
     token_key: impl SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
+    mut decide: impl FnMut(&mut S, &Column, &[AffinityFacts], &mut Decision),
     mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
@@ -3115,12 +3242,13 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             .zip(prefill_key.as_ref())
             .map(|(table, key)| table.prefill_hashes(key, listed));
         let prefill_pred = prefill_hashes.as_deref();
-        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, col: &mut Column, pred| {
+        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, c: &mut Column, (p, q)| {
             let (rows, table) = (list?.workers.len(), table?);
-            with_buffers(|b| table.fill(listed, pred, true, b, col, rows))
+            with_buffers(|b| table.fill(listed, p, (true, q), b, c, rows))
         };
-        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, prefill_pred);
-        let decode_read = fill(decode_unwalked, decode_list, decode_column, None);
+        let (p, d) = ((prefill_pred, places), (None, Eligible::All));
+        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, p);
+        let decode_read = fill(decode_unwalked, decode_list, decode_column, d);
         let sent = OnceCell::new();
         let sent_for = |decision: &Decision, side| {
             let told = lease_events::stages_hear(decision, side);
@@ -3137,16 +3265,16 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
             Some(decode_workers.get(at)?.url())
         };
-        let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
+        let mut decide_over = |prefills: &Column, decodes: &[AffinityFacts]| {
             let mut decision = undecided();
             decide(scratch, prefills, decodes, &mut decision);
-            turn(scratch, &mut decision, prefills, decodes);
+            turn(scratch, &mut decision, prefills.rows(), decodes);
             decision
         };
         let mut decided = None;
         walk_side(
             prefill_walks,
-            prefill_workers,
+            (prefill_workers, places),
             facts,
             prefill_column,
             &mut decided,
@@ -3154,17 +3282,17 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             |prefills, decided| {
                 walk_side(
                     decode_walks.zip(key),
-                    decode_workers,
+                    (decode_workers, Eligible::All),
                     facts,
                     decode_column,
                     decided,
                     decode_address,
-                    |decodes, decided| *decided = Some(decide_over(prefills, decodes)),
+                    |decodes, decided| *decided = Some(decide_over(prefills, decodes.rows())),
                 );
             },
         );
         let (prefills, decodes) = (prefill_column.rows(), decode_column.rows());
-        let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
+        let decision = decided.unwrap_or_else(|| decide_over(prefill_column, decodes));
         if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
                 with_hashes(listed, prefill_pred, |f| {
@@ -3218,11 +3346,11 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
-    columns: &mut [Column; 2],
+    (columns, places): (&mut [Column; 2], Eligible<'_>),
     scratch: &mut S,
     token_key: impl SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
+    decide: impl FnOnce(&mut S, &Column, &[AffinityFacts], &mut Decision),
     turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
     room: &mut Decision,
 ) {
@@ -3243,9 +3371,9 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
                 prefill_hashes = table
                     .prefill_key(facts, &token_key)
                     .map(|key| table.prefill_hashes(&key, facts));
-                let pred = prefill_hashes.as_deref();
+                let (pred, side) = (prefill_hashes.as_deref(), (true, places));
                 with_buffers(|b| {
-                    table.fill(facts, pred, true, b, prefill_column, list.workers.len())
+                    table.fill(facts, pred, side, b, prefill_column, list.workers.len())
                 })
             })
         }
@@ -3256,8 +3384,9 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
     } else {
         None
     };
-    let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
+    let decode_column = decode_column.rows();
     decide(scratch, prefill_column, decode_column, room);
+    let prefill_column = prefill_column.rows();
     turn(scratch, room, prefill_column, decode_column);
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);
@@ -3440,10 +3569,13 @@ impl PoolAffinity {
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {
         let standing = self.table.load();
         let table = standing.as_deref();
-        if let Some(table) = table.filter(|table| table.is_of(asked.model, asked.phase)) {
+        if let Some(table) = table.filter(|t| {
+            t.is_of(asked.model, asked.phase)
+                && t.stands_by_record()
+                && t.stands_by_trees(asked.affinity)
+        }) {
             let stands = asked.now.saturating_sub(table.read_at) < TABLE_STANDS_MICROS
-                && table.stands_by_index()
-                && table.stands_by_record();
+                && table.stands_by_index();
             // One decision reads a new table; meanwhile the others use the current one.
             if stands || self.reading.swap(true, Ordering::AcqRel) {
                 return with(table);
@@ -3983,7 +4115,8 @@ impl Table {
         decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, None, false, buffers, &mut column, self.column.len());
+        let n = self.column.len();
+        let read = self.fill(facts, None, (false, Eligible::All), buffers, &mut column, n);
         let mut decision = decide(&mut RequestFacts {
             affinity: column.rows(),
             ..*facts
@@ -4049,15 +4182,16 @@ impl Table {
             decision
         };
         let mut decided = None;
+        let w = (workers, Eligible::All);
         sent.match_and_insert_with(&key.tokens, |found| {
             let (matched, _) = tokens_behind(sent, key, found);
             let blocks = self.blocks_of(matched, facts);
-            self.fill_sent(&found.matched_tenants, blocks, workers, facts, &mut column);
+            self.fill_sent(&found.matched_tenants, blocks, w, facts, &mut column);
             let decision = decided.insert(over(&column));
             sent_address(workers, decision, &sends_to)
         });
         let decision = decided.unwrap_or_else(|| {
-            self.fill_sent(&[], 0, workers, facts, &mut column);
+            self.fill_sent(&[], 0, w, facts, &mut column);
             over(&column)
         });
         buffers.column = column;

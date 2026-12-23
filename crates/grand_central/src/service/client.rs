@@ -24,7 +24,7 @@ use crate::service::{
     },
     protocol::{
         frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
-        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
     },
 };
 
@@ -37,7 +37,8 @@ pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
 
-pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE};
+use crate::service::proto::{FlushWorkerCacheRequest, FlushWorkerCacheResponse};
+pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE, MAX_FLUSH_WORKERS};
 
 const SESSION_QUEUE: usize = 16;
 
@@ -584,6 +585,7 @@ fn fit(request: &mut DecideRequest) -> Result<usize, Error> {
 #[derive(Debug)]
 pub struct Watch {
     events: Streaming<WorkerEvent>,
+    caught_up: bool,
 }
 
 impl Watch {
@@ -593,9 +595,15 @@ impl Watch {
         wait: Duration,
     ) -> Result<Self, Error> {
         let response = answered("the watch's open", wait, stub.watch_workers(request)).await??;
+        let caught_up = response.metadata().get(WATCH_CAUGHT_UP).is_some();
         Ok(Self {
             events: response.into_inner(),
+            caught_up,
         })
+    }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        self.caught_up
     }
 
     /// This wait holds no bound of the client's; a silent peer ends it through the channel's
@@ -603,6 +611,17 @@ impl Watch {
     pub async fn next(&mut self) -> Result<Option<WorkerEvent>, Error> {
         Ok(self.events.message().await?)
     }
+}
+
+async fn flush_worker_cache(
+    stub: &mut Stub,
+    request: FlushWorkerCacheRequest,
+    wait: Duration,
+) -> Result<FlushWorkerCacheResponse, Error> {
+    let mut rpc = Request::new(request);
+    rpc.set_timeout(wait);
+    let r = answered("the cache flush", wait, stub.flush_worker_cache(rpc)).await??;
+    Ok(r.into_inner())
 }
 
 /// One gateway's side of the protocol over one channel.
@@ -725,6 +744,14 @@ impl Client {
     /// floor.
     pub async fn watch_workers(&mut self, request: WatchWorkersRequest) -> Result<Watch, Error> {
         Watch::open(&mut self.stub, request, self.wait).await
+    }
+
+    /// Purges controller sent-prefix trees and predictors for `request`'s workers.
+    pub async fn flush_worker_cache(
+        &mut self,
+        request: FlushWorkerCacheRequest,
+    ) -> Result<FlushWorkerCacheResponse, Error> {
+        flush_worker_cache(&mut self.stub, request, self.wait).await
     }
 
     /// Waits, within the client's bound, for the status the controller ended the session with; once

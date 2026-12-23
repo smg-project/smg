@@ -23,9 +23,9 @@ use crate::service::client::Link;
 use crate::{
     document::{spec::AppliedSpec, DerivedKey, DerivedKeys, KeySource, KeySources},
     engine::{
-        decision::{LimitAmount, MAX_TARGETS},
+        decision::{Decision, LimitAmount, ShedReason, MAX_TARGETS},
         decision_engine::{Plain, Request, RequestMaker},
-        framework::{Canary, Plan},
+        framework::{Canary, Plan, ShedOver},
         in_process::lists::LentList,
         prompt_hashes::PromptHashes,
         view::{Constraints, Header, Phase, RequestFacts, WorkerId},
@@ -425,7 +425,7 @@ impl<'r, 'a> Made<'r, 'a> {
         facts
     }
 
-    fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+    pub(super) fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         RequestFacts {
             headers: self.shown_unkeyed(spec),
             priority: self.request.stated_band(spec),
@@ -960,6 +960,21 @@ impl Made<'_, '_> {
 
     pub(super) fn flags(&self) -> AskFlags {
         AskFlags::of(self.request.passed, self.turnless)
+    }
+
+    /// Call right after the decision and before any host callback that can place on this
+    /// thread (such as sampling's explain-ID read), which rewrites `pair::shed_over`.
+    #[inline(always)]
+    pub(super) fn note_shed_over(
+        &self,
+        decision: &Decision,
+        over: impl FnOnce() -> Option<ShedOver>,
+    ) {
+        if let (Some(call), Decision::Shed(shed)) = (self.of_call, decision) {
+            if matches!(shed.reason, ShedReason::Saturated | ShedReason::NoEndpoints) {
+                call.shed_over.set(over());
+            }
+        }
     }
 
     pub(super) fn refused_for(&self, own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {

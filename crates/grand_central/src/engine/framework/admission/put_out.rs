@@ -203,9 +203,8 @@ pub(crate) struct Listed {
     sent: AtomicU8,
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
-    /// A listing must not keep a departed membership alive. `on[1]` keeps the first pick's decode
-    /// membership only for `restore_decode`; `gives` reads `decode`.
-    on: [Option<Weak<WorkerLoad>>; 2],
+    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
+    on: Option<Weak<WorkerLoad>>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -337,6 +336,7 @@ impl Listed {
         Part {
             tokens: (word >> 32) as u32,
             uncached: word as u32,
+            output: 0,
         }
     }
 
@@ -385,13 +385,6 @@ impl Listed {
                 on
             });
             let tokens = Some(SendSize::stated(tokens).tokens());
-            *self.decode.lock() = DecodeState { on, tokens };
-        }
-    }
-
-    pub(crate) fn restore_decode(&self) {
-        if self.pools & DECODES != 0 {
-            let (on, tokens) = (self.on[1].clone(), Some(self.part.tokens));
             *self.decode.lock() = DecodeState { on, tokens };
         }
     }
@@ -510,6 +503,7 @@ impl List {
         let at = usize::try_from(turn % SHARDS as u64).unwrap_or(0);
         let shard = self.shards.get(at)?;
         let live = shard.live.get(class)?;
+        let [first, decode] = on;
         let listed = Arc::new(Listed {
             mark,
             band,
@@ -521,10 +515,10 @@ impl List {
             live_guards: AtomicU32::new(0),
             handoff: Mutex::new(Handoff::Pending),
             decode: Mutex::new(DecodeState {
-                on: on[1].clone(),
+                on: decode,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
-            on,
+            on: first,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
@@ -741,7 +735,7 @@ impl Restated {
     }
 
     /// Credit is capped at `reported` so cleared sends cannot fabricate credit against remaining
-    /// `sent.in_flight` load.
+    /// `candidate.in_flight` load.
     fn without(&self, off: [i64; 3], weighed: impl Fn([f64; 4]) -> f64) -> ((f64, f64), f64) {
         let (reported, sends) = *self.0.lock();
         let left = [0, 1, 2].map(|i| sends[i] - i128::from(off[i]));
@@ -812,7 +806,10 @@ impl LoadLimits {
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
             let sized = asked.filter(|_| rule.pool == pool);
-            if !rule.reads_sends() || !over && sized.is_none() {
+            if !rule.reads_sends() {
+                return sized.is_none_or(|p| rule.room_for(level, stated, (p.tokens, p.output)));
+            }
+            if !over && sized.is_none() {
                 return true;
             }
             let (whole, cap) = stated.read();
@@ -835,7 +832,7 @@ impl LoadLimits {
                 _ => (whole, 0.0),
             };
             // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
-            // credits stay until expiry while `sent.in_flight` drops with the guards.
+            // credits stay until expiry while `candidate.in_flight` drops with the guards.
             let mut added = if booking_free {
                 rule.weighed_units([
                     stays.0 as f64,
@@ -873,6 +870,14 @@ impl LoadLimits {
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {
+                let req = rule.request_terms.load_of(part.tokens, part.output);
+                if req > 0.0 {
+                    let (load, bound, _) = self.own_sides(marks.0, held, added);
+                    let scaled = load + req * self.report_weight(held, added);
+                    if super::reaches(scaled, bound, back_credit) {
+                        return false;
+                    }
+                }
                 let part = rule.added(self.counted(pool, part));
                 if fits(part, cap, 0.0) {
                     fits(held.0 + added + part, marks.0, credit)
@@ -922,7 +927,11 @@ impl LoadLimits {
         } else {
             0
         };
-        let part = Listed::packed(Part { tokens, uncached });
+        let part = Listed::packed(Part {
+            tokens,
+            uncached,
+            output: 0,
+        });
         listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
@@ -935,7 +944,7 @@ impl LoadLimits {
         if listed.holding.load(Acquire) & FIRST == 0 {
             return ([0; 3], None);
         }
-        let on = listed.on[0].as_ref().and_then(Weak::upgrade);
+        let on = listed.on.as_ref().and_then(Weak::upgrade);
         let part = listed.first_part();
         let frees = if self.sized() {
             let whole = Left(part).whole();
@@ -980,7 +989,7 @@ impl LoadLimits {
         (list.holds(band), looks)
     }
 
-    /// [`PutOut::Deferred`] means an unobservable `sent.in_flight` unbook hold or stale refresh is
+    /// [`PutOut::Deferred`] means an unobservable `candidate.in_flight` unbook hold or stale refresh is
     /// active: defer eviction until the post-unbook refresh completes.
     pub(crate) fn put_out_checked(&self, band: i32, arrival: Option<(Part, u8)>) -> PutOut {
         let Some(list) = self.outs.as_deref() else {
@@ -1005,7 +1014,7 @@ impl LoadLimits {
             arrival.map_or(0, |(part, pools)| {
                 let open = pools & self.enforced_queue_pools() & !lacking;
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
-                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), true));
+                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), false));
                 untaken.fold(0, |untaken, pool| untaken | 1 << pool)
             })
         };

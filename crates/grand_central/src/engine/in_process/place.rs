@@ -61,6 +61,7 @@ use crate::{
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
+        selection::SelectionClass,
         sticky_sessions::SessionVerdict,
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
@@ -400,6 +401,19 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
+pub(super) fn picked_local<'d>(
+    own: Loaded<'_, '_>,
+    decision: &'d Decision,
+) -> Result<&'d Pick, Unplaced> {
+    let answer = picked(decision);
+    if let (Decision::Shed(shed), Err(unplaced)) = (decision, answer) {
+        if shed.reason == ShedReason::Saturated && unplaced.refusal().is_none() {
+            super::refusal::note_overload_block(own, shed.trace.profile);
+        }
+    }
+    answer
+}
+
 fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -459,7 +473,10 @@ pub(super) fn walk_naming_side<'a>(
     states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    let pick = picked_own(&decided.decision)?;
+    let pick = match &decided.decision {
+        Decision::Shed(_) => picked_local(engine, &decided.decision)?,
+        other => picked_own(other)?,
+    };
     let mut failed = [[None; 2]; MAX_TARGETS];
     let mut ask = || {
         for (index, target) in pick.targets.iter().enumerate() {
@@ -763,6 +780,34 @@ const _: () = assert!(
         && (SingleFirst::Drawn as u8) < (SingleFirst::Owing as u8)
 );
 
+thread_local! {
+    /// Armed by [`InProcess::with_selection`] across one synchronous placing call.
+    static SELECTION: Cell<Option<Option<SelectionClass>>> = const { Cell::new(None) };
+}
+
+struct SelectionScope(Option<Option<SelectionClass>>);
+
+impl SelectionScope {
+    #[inline]
+    fn arm() -> Self {
+        Self(SELECTION.replace(Some(None)))
+    }
+}
+
+impl Drop for SelectionScope {
+    fn drop(&mut self) {
+        SELECTION.set(self.0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn note_selection(decision: &Decision) {
+    if SELECTION.get().is_some() {
+        SELECTION.set(Some(decision.pick().and_then(Pick::selection)));
+    }
+}
+
 impl InProcess {
     /// Places one request: decides it, and answers the worker it goes to as a [`Placement`] its
     /// caller keeps with the request.
@@ -778,6 +823,7 @@ impl InProcess {
                 engine: self,
                 reason,
                 name: emptied_by,
+                kept: request.refusal_block_kept,
             })
         } else {
             None
@@ -847,6 +893,22 @@ impl InProcess {
             Some(asked) => match asked.never {},
             None => (self.place(request), None),
         }
+    }
+
+    /// Runs one synchronous placing call on this thread and returns its placement with the
+    /// accepted cache-aware [`SelectionClass`] of a classified single first-target pick, if any.
+    #[inline]
+    pub fn with_selection<'a>(
+        placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<SelectionClass>) {
+        let _guard = SelectionScope::arm();
+        let placed = placing();
+        let class = placed
+            .as_ref()
+            .is_ok_and(|placement| placement.decode.is_none() && placement.overlap.of != 0)
+            .then(|| SELECTION.get().flatten())
+            .flatten();
+        (placed, class)
     }
 }
 

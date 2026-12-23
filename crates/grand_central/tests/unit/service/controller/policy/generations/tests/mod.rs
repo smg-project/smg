@@ -5,8 +5,13 @@ mod follow;
 mod lead;
 mod overload_switch;
 mod read;
+mod ring_warm;
 mod rollback;
 mod start;
+
+pub(super) fn after_outside_warm() {
+    ring_warm::after_outside_warm();
+}
 
 use std::{
     path::Path,
@@ -52,16 +57,6 @@ impl Generations {
     /// An unfenced source can always write. Under a shared lease the fence must show a term.
     pub(crate) fn source_writes(&self) -> bool {
         self.lead().is_some()
-    }
-
-    /// Assumes the caller has the turn and the replica leads with a document. No digest guard.
-    pub(crate) fn audit_now(
-        &self,
-        document: impl Into<Vec<u8>>,
-    ) -> Result<(u64, Digest), SpecRejected> {
-        self.audited("", document.into(), Format::Yaml)
-            .expect("no guard, a lead and a standing document")
-            .ran
     }
 }
 
