@@ -14,7 +14,7 @@ use crate::{
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
     stages::{
-        lifecycle::Lifecycle,
+        lifecycle::{EdgeRole, Forwarding, Lifecycle, PluginWalk},
         pickers::Best,
         registry::{PluginHold, StageKind},
     },
@@ -47,6 +47,17 @@ pub trait BoundPlugin: DecisionScope + 'static {
     /// The kinds of lifecycle event the plugin's row lists: the adapter that forwards the lifecycle
     /// hands those and no other.
     fn observes(&self) -> EventSet;
+    /// Lease events whose payload carries prompt size on this transport.
+    fn sized_lease_events(&self) -> EventSet {
+        EventSet::LEASE
+    }
+    /// Whether any lease event this plugin observes carries the lease's prompt size.
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.observes().intersects(self.sized_lease_events())
+    }
+    /// The same for every binding of one plugin, and distinct between the plugins of one build:
+    /// a filter sizes leases only where a scorer or picker forwards them to this id.
+    fn plugin_id(&self) -> usize;
     /// `true` for the first scorer or picker made through one binder, so an event reaches the
     /// plugin once at most through them.
     fn take_observer(&self) -> bool;
@@ -215,6 +226,16 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     fn hears(&self) -> EventSet {
         self.observes
     }
+
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
+        walk.record(
+            self,
+            mask,
+            self.bound.plugin_id(),
+            self.observes,
+            self.bound.sized_lease_events(),
+        );
+    }
 }
 
 /// A filter is not a lifecycle stage of the framework, so a filter-only binding observes nothing,
@@ -275,6 +296,15 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
 
     fn needs(&self) -> Needs {
         stage_needs(&*self.bound, self.fallback.as_ref().map(|f| f.needs()))
+    }
+
+    fn sizes_leases(&self) -> bool {
+        self.fallback.as_deref().is_some_and(Filter::sizes_leases)
+    }
+
+    fn plugins_of(&self, visit: &mut dyn FnMut(usize, bool)) {
+        visit(self.bound.plugin_id(), self.bound.sizes_leases());
+        self.fallback.iter().for_each(|f| f.plugins_of(visit));
     }
 
     fn retain(
@@ -355,6 +385,10 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
 
     fn needs(&self) -> Needs {
         stage_needs(&*self.bound, self.fallback.as_ref().map(|f| f.needs()))
+    }
+
+    fn sizes_leases(&self) -> bool {
+        self.bound.sizes_leases() || self.fallback.as_deref().is_some_and(Scorer::sizes_leases)
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -469,6 +503,10 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
         stage_needs(&*self.bound, self.fallback.as_ref().map(|f| f.needs()))
     }
 
+    fn sizes_leases(&self) -> bool {
+        self.bound.sizes_leases() || self.fallback.as_deref().is_some_and(Picker::sizes_leases)
+    }
+
     fn scope(&self) -> Option<&dyn DecisionScope> {
         Some(self.bound.as_ref())
     }
@@ -554,6 +592,21 @@ macro_rules! forward_lifecycle {
             fn lasting_part(&self) -> Option<&dyn Lifecycle> {
                 let part: &dyn Lifecycle = &self.forwards;
                 (!self.forwards.observes.is_empty()).then_some(part)
+            }
+
+            fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+                to.stage(self, EventSet::ALL);
+            }
+
+            fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
+                if let Some((idx, fresh)) =
+                    walk.adapter(self, mask, self.bound.plugin_id(), self.keeps)
+                {
+                    walk.step(idx, EdgeRole::PRIMARY, fresh, &self.forwards);
+                    if let Some(fallback) = &self.fallback {
+                        walk.step(idx, EdgeRole::FALLBACK, fresh, fallback);
+                    }
+                }
             }
         }
     };
