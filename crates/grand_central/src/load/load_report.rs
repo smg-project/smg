@@ -15,7 +15,7 @@ use crate::{
     document::spec::AcrossRanks,
     engine::view::{permille, LoadRow, Role, SignalSource},
     load::signals::SignalColumn,
-    tracking::dispatch_credit::released_through,
+    tracking::{dispatch_credit::released_through, rank_credit::OverlapBuf},
 };
 
 /// One worker's load row sums request and token counts and averages KV
@@ -378,14 +378,14 @@ pub(crate) struct OverlapCap {
     pub ph: bool,
     pub depth: bool,
 }
-type OverlapScratch = (Vec<OverlapCap>, Vec<(u64, u64)>);
+type OverlapScratch = (Vec<OverlapCap>, OverlapBuf);
 thread_local! {
-    static OVERLAP_SCRATCH: Cell<OverlapScratch> = const { Cell::new((Vec::new(), Vec::new())) };
+    static OVERLAP_SCRATCH: Cell<OverlapScratch> = const { Cell::new((Vec::new(), OverlapBuf::new())) };
 }
 pub(crate) fn with_overlap_caps<R>(
     (view, row, mean): (&OverlapView<'_>, &Candidate, Option<u32>),
     (delay, ttl): (u64, u64),
-    f: impl FnOnce((u64, u64, u64), (&mut Vec<OverlapCap>, &mut Vec<(u64, u64)>)) -> R,
+    f: impl FnOnce((u64, u64, u64), (&mut Vec<OverlapCap>, &mut OverlapBuf)) -> R,
 ) -> Option<R> {
     let i = (row.overlap_slot?.get() - 1) as usize;
     let ranks = view.pages.get(i / OVERLAP_PAGE)?[i % OVERLAP_PAGE].as_deref()?;

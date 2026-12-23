@@ -125,6 +125,408 @@ pub(crate) struct OverlapRead {
     pub ended: u32,
 }
 
+#[cfg(feature = "in-process")]
+pub(crate) use self::overlap::OverlapBuf;
+
+#[cfg(feature = "in-process")]
+mod overlap {
+    use std::cmp::Reverse;
+
+    use crate::load::load_report::OverlapCap;
+
+    #[derive(Clone, Copy, Default)]
+    struct CapWork {
+        used_r: u32,
+        tok_sum: u64,
+        matched: u64,
+        pool: u32,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct OverlapBuf {
+        pub(super) sends: Vec<(u32, u64)>,
+        assign: Vec<u32>,
+        work: Vec<CapWork>,
+        order: Vec<usize>,
+        pool: Vec<usize>,
+        suf: Vec<u64>,
+    }
+
+    impl OverlapBuf {
+        pub(crate) const fn new() -> Self {
+            Self {
+                sends: Vec::new(),
+                assign: Vec::new(),
+                work: Vec::new(),
+                order: Vec::new(),
+                pool: Vec::new(),
+                suf: Vec::new(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct MatchBest {
+        pub delta: i128,
+        pub matched: u64,
+        pub reqs: u64,
+        pub rem: u64,
+    }
+
+    impl MatchBest {
+        #[inline]
+        fn better(self, other: Self) -> bool {
+            (self.delta, Reverse(self.matched), self.reqs)
+                < (other.delta, Reverse(other.matched), other.reqs)
+        }
+    }
+
+    struct Ctx<'a> {
+        caps: &'a [OverlapCap],
+        sends: &'a [(u32, u64)],
+        s_req: u64,
+        p_tot: u64,
+        mean_u: u64,
+        unacct: Option<(u32, u64, u32)>,
+        has_depth: bool,
+        cap_all: u64,
+        cap_cnt: u64,
+    }
+
+    impl Ctx<'_> {
+        #[inline]
+        fn score(&self, m_cnt: u64, m_ph: u64, m_req: u64) -> MatchBest {
+            let matched = m_cnt + m_ph;
+            let ph_left = self.p_tot.saturating_sub(m_ph);
+            let rem = self.unacct.map_or(0, |(inf, k, m)| {
+                let d = (k + self.s_req).saturating_sub(m_req);
+                (u64::from(inf).saturating_sub(d) * u64::from(m)).saturating_sub(ph_left)
+            });
+            MatchBest {
+                delta: i128::from(rem) - i128::from(matched),
+                matched,
+                reqs: m_req,
+                rem,
+            }
+        }
+
+        fn greedy(
+            &self,
+            order: &[usize],
+            prefer_non_ph: bool,
+            assign: &mut [u32],
+            work: &mut [CapWork],
+            pool: &mut Vec<usize>,
+        ) -> MatchBest {
+            let none = self.caps.len() as u32;
+            assign.fill(none);
+            work.fill(CapWork::default());
+            let (mut m_cnt, mut m_ph, mut m_req) = (0u64, 0u64, 0u64);
+            let ph_w = u64::from(prefer_non_ph);
+            for &idx in order {
+                let (b, w) = self.sends[idx];
+                let cur = self.score(m_cnt, m_ph, m_req);
+                let mut best_k = (cur.delta, Reverse(cur.matched), ph_w * m_ph, cur.reqs);
+                let mut best_j = none;
+                for (j, &c) in self.caps.iter().enumerate().skip(b as usize) {
+                    if c.reqs > 0 && work[j].used_r >= c.reqs {
+                        continue;
+                    }
+                    let dm = if c.depth {
+                        w.min(self.mean_u)
+                    } else {
+                        (work[j].tok_sum + w).min(c.cap) - work[j].matched
+                    };
+                    let (nc, np, nr) = if c.ph {
+                        (m_cnt, m_ph + dm, m_req)
+                    } else {
+                        (m_cnt + dm, m_ph, m_req + u64::from(c.reqs > 0))
+                    };
+                    let cs = self.score(nc, np, nr);
+                    let ck = (cs.delta, Reverse(cs.matched), ph_w * np, cs.reqs);
+                    if ck < best_k {
+                        best_k = ck;
+                        best_j = j as u32;
+                    }
+                }
+                if best_j != none {
+                    let j = best_j as usize;
+                    let c = self.caps[j];
+                    assign[idx] = best_j;
+                    if c.reqs > 0 {
+                        work[j].used_r += 1;
+                        m_req += 1;
+                    }
+                    let dm = if c.depth {
+                        w.min(self.mean_u)
+                    } else {
+                        work[j].tok_sum += w;
+                        work[j].tok_sum.min(c.cap) - work[j].matched
+                    };
+                    work[j].matched += dm;
+                    if c.ph {
+                        m_ph += dm;
+                    } else {
+                        m_cnt += dm;
+                    }
+                }
+            }
+            if self.has_depth {
+                pool.clear();
+                for (i, a) in assign.iter_mut().enumerate() {
+                    let cur = *a;
+                    if cur == none || self.caps[cur as usize].depth {
+                        if cur != none {
+                            let j = cur as usize;
+                            work[j].used_r -= 1;
+                            m_req -= 1;
+                            let dm = self.sends[i].1.min(self.mean_u);
+                            work[j].matched -= dm;
+                            m_cnt -= dm;
+                            *a = none;
+                        }
+                        pool.push(i);
+                    }
+                }
+                pool.sort_unstable_by(|&a, &b| {
+                    self.sends[a]
+                        .0
+                        .cmp(&self.sends[b].0)
+                        .then_with(|| self.sends[b].1.cmp(&self.sends[a].1))
+                });
+                for (j, c) in self.caps.iter().enumerate().filter(|(_, c)| c.depth) {
+                    for &i in &*pool {
+                        if work[j].used_r >= c.reqs {
+                            break;
+                        }
+                        if assign[i] == none && self.sends[i].0 <= j as u32 {
+                            assign[i] = j as u32;
+                            work[j].used_r += 1;
+                            m_req += 1;
+                            let dm = self.sends[i].1.min(self.mean_u);
+                            work[j].matched += dm;
+                            m_cnt += dm;
+                        }
+                    }
+                }
+            }
+            self.score(m_cnt, m_ph, m_req)
+        }
+
+        fn dfs(
+            &self,
+            i: usize,
+            (m_cnt, m_ph, m_req, assigned_d): (u64, u64, u64, u32),
+            work: &mut [CapWork],
+            choice: &mut [u32],
+            suf: &[u64],
+            best: &mut (MatchBest, u32),
+        ) {
+            const BUDGET: u32 = 16_384;
+            if best.1 >= BUDGET {
+                return;
+            }
+            best.1 += 1;
+            let m = self.caps.len();
+            if i == self.sends.len() {
+                if self.has_depth {
+                    let (mut avail, mut max_d) = (0u32, 0u32);
+                    for (j, c) in self.caps.iter().enumerate() {
+                        avail += work[j].pool;
+                        if c.depth {
+                            let take = avail.min(c.reqs);
+                            max_d += take;
+                            avail -= take;
+                        }
+                    }
+                    if assigned_d < max_d {
+                        return;
+                    }
+                }
+                let cand = self.score(m_cnt, m_ph, m_req);
+                if cand.better(best.0) {
+                    best.0 = cand;
+                }
+                return;
+            }
+            let rem_s = suf[i];
+            let max_m = m_cnt + m_ph + rem_s.min(self.cap_all.saturating_sub(m_cnt + m_ph));
+            let lb1 = -i128::from(max_m);
+            let lb2 = self.unacct.map_or(lb1, |(inf, k, mu)| {
+                let d = (k + self.s_req).saturating_sub(m_req);
+                let u_lb = u64::from(inf).saturating_sub(d) * u64::from(mu);
+                let max_cnt = m_cnt + rem_s.min(self.cap_cnt.saturating_sub(m_cnt));
+                i128::from(u_lb) - i128::from(self.p_tot) - i128::from(max_cnt)
+            });
+            let lb = lb1.max(lb2);
+            if lb > best.0.delta
+                || (lb == best.0.delta
+                    && (max_m < best.0.matched
+                        || (max_m == best.0.matched && m_req >= best.0.reqs)))
+            {
+                return;
+            }
+            let (b, w) = self.sends[i];
+            let start = if i > 0 && self.sends[i] == self.sends[i - 1] {
+                choice[i - 1] as usize
+            } else {
+                b as usize
+            };
+            for j in start..m {
+                let c = self.caps[j];
+                if (c.reqs > 0 && work[j].used_r >= c.reqs)
+                    || (j > start
+                        && self.caps[j] == self.caps[j - 1]
+                        && work[j - 1].used_r == 0
+                        && work[j - 1].tok_sum == 0)
+                    || ((!self.has_depth || c.reqs > 0) && !c.depth && work[j].matched >= c.cap)
+                {
+                    continue;
+                }
+                choice[i] = j as u32;
+                let old_m = work[j].matched;
+                if c.depth {
+                    let dm = w.min(self.mean_u);
+                    work[j].matched += dm;
+                    work[j].used_r += 1;
+                    work[b as usize].pool += 1;
+                    self.dfs(
+                        i + 1,
+                        (m_cnt + dm, m_ph, m_req + 1, assigned_d + 1),
+                        work,
+                        choice,
+                        suf,
+                        best,
+                    );
+                    work[b as usize].pool -= 1;
+                    work[j].used_r -= 1;
+                    work[j].matched = old_m;
+                } else {
+                    work[j].tok_sum += w;
+                    let new_m = work[j].tok_sum.min(c.cap);
+                    let dm = new_m - old_m;
+                    work[j].matched = new_m;
+                    let dr = u32::from(c.reqs > 0);
+                    work[j].used_r += dr;
+                    let st = if c.ph {
+                        (m_cnt, m_ph + dm, m_req, assigned_d)
+                    } else {
+                        (m_cnt + dm, m_ph, m_req + u64::from(dr), assigned_d)
+                    };
+                    self.dfs(i + 1, st, work, choice, suf, best);
+                    work[j].used_r -= dr;
+                    work[j].matched = old_m;
+                    work[j].tok_sum -= w;
+                }
+            }
+            choice[i] = m as u32;
+            if self.has_depth {
+                work[b as usize].pool += 1;
+            }
+            self.dfs(
+                i + 1,
+                (m_cnt, m_ph, m_req, assigned_d),
+                work,
+                choice,
+                suf,
+                best,
+            );
+            if self.has_depth {
+                work[b as usize].pool -= 1;
+            }
+        }
+    }
+
+    pub(super) fn match_overlap(
+        caps: &[OverlapCap],
+        buf: &mut OverlapBuf,
+        s_req: u64,
+        p_tot: u64,
+        mean: Option<u32>,
+        unacct: Option<(u32, u64, u32)>,
+    ) -> MatchBest {
+        buf.sends
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let (n, m) = (buf.sends.len(), caps.len());
+        buf.assign.resize(n, 0);
+        buf.work.resize(m, CapWork::default());
+        buf.order.clear();
+        buf.order.extend(0..n);
+        buf.order.sort_unstable_by(|&a, &b| {
+            buf.sends[b]
+                .1
+                .cmp(&buf.sends[a].1)
+                .then_with(|| buf.sends[b].0.cmp(&buf.sends[a].0))
+        });
+        let ctx = Ctx {
+            caps,
+            sends: &buf.sends,
+            s_req,
+            p_tot,
+            mean_u: u64::from(mean.unwrap_or(0)),
+            unacct,
+            has_depth: caps.iter().any(|c| c.depth),
+            cap_all: caps.iter().fold(0u64, |a, c| a.saturating_add(c.cap)),
+            cap_cnt: caps
+                .iter()
+                .filter(|c| !c.ph)
+                .fold(0u64, |a, c| a.saturating_add(c.cap)),
+        };
+        let mut best = ctx.greedy(
+            &buf.order,
+            true,
+            &mut buf.assign,
+            &mut buf.work,
+            &mut buf.pool,
+        );
+        if m > 1 {
+            let c2 = ctx.greedy(
+                &buf.order,
+                false,
+                &mut buf.assign,
+                &mut buf.work,
+                &mut buf.pool,
+            );
+            if c2.better(best) {
+                best = c2;
+            }
+            buf.order.clear();
+            buf.order.extend(0..n);
+            for pref in [true, false] {
+                let c = ctx.greedy(
+                    &buf.order,
+                    pref,
+                    &mut buf.assign,
+                    &mut buf.work,
+                    &mut buf.pool,
+                );
+                if c.better(best) {
+                    best = c;
+                }
+            }
+            if n <= 24 {
+                buf.suf.resize(n + 1, 0);
+                buf.suf[n] = 0;
+                for i in (0..n).rev() {
+                    buf.suf[i] = buf.suf[i + 1].saturating_add(buf.sends[i].1);
+                }
+                buf.work.fill(CapWork::default());
+                let mut st = (best, 0u32);
+                ctx.dfs(
+                    0,
+                    (0, 0, 0, 0),
+                    &mut buf.work,
+                    &mut buf.assign,
+                    &buf.suf,
+                    &mut st,
+                );
+                best = st.0;
+            }
+        }
+        best
+    }
+}
+
 #[derive(Debug, Default)]
 struct Dispatches(VecDeque<(u64, SendSize)>);
 
@@ -627,7 +1029,7 @@ impl RankCredit {
     pub(crate) fn read_overlap(
         &self,
         (rel, mean): (u64, Option<u32>),
-        (caps, buckets): (&mut Vec<OverlapCap>, &mut Vec<(u64, u64)>),
+        (caps, buf): (&mut Vec<OverlapCap>, &mut OverlapBuf),
         unacct: Option<(u32, u64, u32)>,
         ec: Option<(u64, u64)>,
     ) -> OverlapRead {
@@ -652,8 +1054,11 @@ impl RankCredit {
         }
         if !empty {
             if win {
-                buckets.clear();
-                buckets.resize(caps.len() - from, (0, 0));
+                buf.sends.clear();
+                let est_n = (self.held_word().0 & REQUEST_MASK) as usize;
+                if buf.sends.capacity() < est_n + 16 {
+                    buf.sends.reserve(est_n + 16);
+                }
                 let mut l = self.lock_lanes();
                 if self.release_from.load(Ordering::Acquire) <= rel {
                     self.released_through().fetch_max(rel, Ordering::SeqCst);
@@ -667,74 +1072,67 @@ impl RankCredit {
             let h = self.held_word();
             (out.sent, out.est) = (self.sent_behind(&h), self.estimated_behind(&h));
         }
-        let (mut m_req, mut ph_freed) = (0u64, 0u64);
+        let p_tot: u64 = caps
+            .iter()
+            .filter(|c| c.ph)
+            .fold(0u64, |acc, c| acc.saturating_add(c.cap));
         if let Some(lanes) = lanes.filter(|_| out.sent.requests > 0) {
             let active = &mut caps[from..];
+            active.sort_unstable_by_key(|c| (c.cutoff, c.ph, c.depth, c.cap, c.reqs));
             let hi = active[active.len() - 1].cutoff;
-            let mut add = |at, w, n| {
-                let b = &mut buckets[active.partition_point(|c| c.cutoff < at)];
-                (b.0, b.1) = (b.0 + w, b.1 + n);
-            };
             if self.folded.load(Ordering::Relaxed) != 0 {
                 let g = *self.folds.lock();
+                let req_cap = active
+                    .iter()
+                    .fold(0usize, |a, c| a.saturating_add(c.reqs as usize))
+                    .min(256);
+                let tok0_cap = active
+                    .iter()
+                    .filter(|c| c.reqs == 0)
+                    .fold(0u64, |a, c| a.saturating_add(c.cap));
                 for f in [g.first, g.second] {
-                    if f.stands() && f.newest_micros <= hi {
+                    if f.stands() && f.newest_micros <= hi && f.sends > 0 {
+                        let b = active.partition_point(|c| c.cutoff < f.newest_micros) as u32;
                         let m_u = |m| u64::from(f.unsized_sends) * u64::from(m);
                         let w = f.tokens + mean.map_or(f.estimates, m_u);
-                        add(f.newest_micros, w, u64::from(f.sends));
+                        let n_f = u64::from(f.sends);
+                        let (q, r) = (w / n_f, w % n_f);
+                        let tok_need = tok0_cap
+                            .checked_div(q)
+                            .map_or(0, |d| d.saturating_add(1).min(256) as usize);
+                        let take = (f.sends as usize).min(req_cap + tok_need + 1);
+                        for idx in 0..take {
+                            buf.sends.push((b, q + u64::from((idx as u64) < r)));
+                        }
                     }
                 }
             }
             for &(at, sz) in lanes.iter().flat_map(|l| &l.0).filter(|&&(at, _)| at <= hi) {
+                let b = active.partition_point(|c| c.cutoff < at) as u32;
                 let u = mean.filter(|_| sz.is_unsized());
-                add(at, u64::from(u.unwrap_or_else(|| sz.read())), 1);
+                buf.sends
+                    .push((b, u64::from(u.unwrap_or_else(|| sz.read()))));
             }
             drop(lanes);
-            let (mut st, mut sr, mut ph_spill) = (0u64, 0u64, 0u64);
-            for (&(bt, br), c) in buckets.iter().zip(active.iter_mut()) {
-                (st, sr) = (st + bt, sr + br);
-                let (r, cap) = if c.reqs == 0 {
-                    (0, c.cap)
-                } else {
-                    let r = sr.min(u64::from(c.reqs));
-                    let cap = if c.depth {
-                        c.cap.min(r.saturating_mul(u64::from(mean.unwrap_or(0))))
-                    } else {
-                        c.cap
-                    };
-                    (r, cap)
-                };
-                let t = st.min(cap);
-                c.cap -= t;
-                m_req += r;
-                out.matched += t;
-                (st, sr) = (st - t, sr - r);
-                if c.ph {
-                    ph_spill += t;
-                } else if r > 0 && sr == 0 && ph_spill > 0 {
-                    let shift = ph_spill.min(cap - t);
-                    (ph_spill, ph_freed) = (ph_spill - shift, ph_freed + shift);
-                }
-                if sr == 0 {
-                    (st, ph_spill) = (0, 0);
-                }
-                if st == 0 {
-                    (sr, ph_spill) = (0, 0);
-                }
+            if !buf.sends.is_empty() {
+                let best = overlap::match_overlap(
+                    active,
+                    buf,
+                    u64::from(out.sent.requests),
+                    p_tot,
+                    mean,
+                    unacct,
+                );
+                out.matched = best.matched;
+                out.matched_reqs = best.reqs as u32;
+                out.rem = best.rem;
+                return out;
             }
         }
-        out.matched_reqs = m_req as u32;
         out.rem = unacct.map_or(0, |(inf, k, m)| {
-            let d = (k + u64::from(out.sent.requests)).saturating_sub(m_req);
-            u64::from(inf).saturating_sub(d) * u64::from(m)
+            let d = k + u64::from(out.sent.requests);
+            (u64::from(inf).saturating_sub(d) * u64::from(m)).saturating_sub(p_tot)
         });
-        let ph_left = caps
-            .iter()
-            .filter(|c| c.ph)
-            .map(|c| c.cap)
-            .sum::<u64>()
-            .saturating_add(ph_freed);
-        out.rem = out.rem.saturating_sub(ph_left);
         out
     }
 

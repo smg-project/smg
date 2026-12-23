@@ -1463,7 +1463,7 @@ fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccount
             depth: false,
         },
     ];
-    let mut buckets = Vec::new();
+    let mut buckets = Default::default();
     let rd = row.read_overlap(
         (100, Some(1_000)),
         (&mut caps, &mut buckets),
@@ -3700,4 +3700,752 @@ async fn empty_credit_fast_path_revalidates_after_reading_done_for_post_window_b
         after_high[0] > after_high[1],
         "settled post-window booking + completion must price 5024 < 5500 peer: {after_high:?}"
     );
+}
+
+#[tokio::test]
+async fn counted_cap_saturating_tokens_retains_leftover_requests_for_later_sibling() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://sat-ret-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://sat-ret-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_s1 = t0 + Duration::from_millis(90);
+    let t_s2 = t0 + Duration::from_millis(95);
+    let t_r1 = t0 + Duration::from_millis(100);
+    let t_r2 = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let snap_for = |r1_tokens: i32, peer_tok: i32| {
+        let grouped_load = WorkerLoadResponse {
+            dp_rank_count: 3,
+            dp_rank_count_unverified: true,
+            sampled_at: Some(t_rel),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    is_placeholder: true,
+                    num_waiting_reqs: 0,
+                    num_waiting_uncached_tokens: 500,
+                    sampled_at: Some(t_rel),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_waiting_reqs: 1,
+                    num_waiting_uncached_tokens: r1_tokens,
+                    sampled_at: Some(t_r1),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    num_waiting_reqs: 1,
+                    num_waiting_uncached_tokens: 4_000,
+                    sampled_at: Some(t_r2),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (grouped.url().to_owned(), grouped_load),
+                (peer.url().to_owned(), reported_load(1, peer_tok, t_r2)),
+            ],
+            |url| registry.get_by_url(url),
+        )
+    };
+
+    for _ in 0..4 {
+        grouped.increment_load();
+    }
+    let spec = least_load_spec(None);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_s1), 4_000);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_s2), 4_000);
+    let facts = RequestFacts::default();
+
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(8_000, 13_500), &clock, now, &facts),
+        Some(1),
+        "4 in-flight, 500 aged ph + R1(1 req, 8000) + R2(1 req, 4000) + two 4000 sends must price 14048 > 13500 peer"
+    );
+    assert_eq!(
+        pick_position(
+            &spec,
+            &workers,
+            &snap_for(8_000, 14_500),
+            &clock,
+            now,
+            &facts
+        ),
+        Some(0),
+        "14048 grouped price must beat 14500 peer"
+    );
+    assert_eq!(
+        pick_position(
+            &spec,
+            &workers,
+            &snap_for(7_999, 13_500),
+            &clock,
+            now,
+            &facts
+        ),
+        Some(1),
+        "R1=7999 must price 14047 > 13500 peer (monotonic into 8000 -> 14048)"
+    );
+}
+
+#[tokio::test]
+async fn equal_cutoff_waiter_and_placeholder_price_identically_in_both_rank_orders() {
+    use crate::load::load_report::OverlapCap;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://eq-order-a.invalid:50051");
+    let peer_room = make_grpc_worker(&registry, "grpc://eq-order-b.invalid:50051");
+    let peer_ll = make_grpc_worker(&registry, "grpc://eq-order-c.invalid:50051");
+    let workers_room = [Arc::clone(&grouped), Arc::clone(&peer_room)];
+    let workers_ll = [Arc::clone(&grouped), Arc::clone(&peer_ll)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_send = t0 + Duration::from_millis(95);
+    let t_cut = t0 + Duration::from_millis(100);
+    let now = t0 + Duration::from_millis(110);
+
+    let room_spec = |cap: f64| {
+        spec_from_json(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "p": {
+                    "filter": [
+                        "healthy",
+                        {
+                            "has-room": {
+                                "used": {
+                                    "load.waiting_uncached_tokens": 1.0,
+                                    "sent.tokens": 1.0
+                                },
+                                "capacity_per_worker": cap
+                            }
+                        }
+                    ],
+                    "score": ["least-requests"],
+                    "pick": "best"
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+        }))
+    };
+
+    for _ in 0..2 {
+        grouped.increment_load();
+    }
+    for _ in 0..10 {
+        peer_room.increment_load();
+    }
+    let facts = RequestFacts::default();
+
+    for waiter_first in [true, false] {
+        let waiter = SchedulerLoadSnapshot {
+            dp_rank: if waiter_first { 1 } else { 2 },
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 100,
+            sampled_at: Some(t_cut),
+            ..Default::default()
+        };
+        let ph = SchedulerLoadSnapshot {
+            dp_rank: if waiter_first { 2 } else { 1 },
+            is_placeholder: true,
+            num_waiting_reqs: 0,
+            num_waiting_uncached_tokens: 4_000,
+            sampled_at: Some(t_cut),
+            ..Default::default()
+        };
+        let mut loads = vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            sampled_at: Some(t_rel),
+            ..Default::default()
+        }];
+        if waiter_first {
+            loads.push(waiter);
+            loads.push(ph);
+        } else {
+            loads.push(ph);
+            loads.push(waiter);
+        }
+        let grouped_load = WorkerLoadResponse {
+            dp_rank_count: 3,
+            dp_rank_count_unverified: true,
+            sampled_at: Some(t_rel),
+            loads,
+            ..Default::default()
+        };
+        let snap_room = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (grouped.url().to_owned(), grouped_load.clone()),
+                (peer_room.url().to_owned(), reported_load(0, 0, t_cut)),
+            ],
+            |url| registry.get_by_url(url),
+        );
+        let snap_ll = |peer_tok: i32| {
+            LoadSnapshot::from_loads_with_sources_for_test(
+                vec![
+                    (grouped.url().to_owned(), grouped_load.clone()),
+                    (peer_ll.url().to_owned(), reported_load(1, peer_tok, t_cut)),
+                ],
+                |url| registry.get_by_url(url),
+            )
+        };
+
+        let room_5k = room_spec(5_000.0);
+        send_to_worker(&room_5k, &grouped, 0, clock.micros(t_send), 4_000);
+        assert_eq!(
+            pick_position(&room_5k, &workers_room, &snap_room, &clock, now, &facts),
+            Some(0),
+            "waiter_first={waiter_first}: has-room must charge 4100 <= 5000 (not 8000)"
+        );
+
+        let room_4k = room_spec(4_000.0);
+        send_to_worker(&room_4k, &grouped, 0, clock.micros(t_send), 4_000);
+        assert_eq!(
+            pick_position(&room_4k, &workers_room, &snap_room, &clock, now, &facts),
+            Some(1),
+            "waiter_first={waiter_first}: has-room 4100 must exceed 4000 capacity"
+        );
+
+        let ll = least_load_spec(None);
+        send_to_worker(&ll, &grouped, 0, clock.micros(t_send), 4_000);
+        assert_eq!(
+            pick_position(&ll, &workers_ll, &snap_ll(4_500), &clock, now, &facts),
+            Some(0),
+            "waiter_first={waiter_first}: least-load must price 4100 < 4500 peer"
+        );
+        assert_eq!(
+            pick_position(&ll, &workers_ll, &snap_ll(4_000), &clock, now, &facts),
+            Some(1),
+            "waiter_first={waiter_first}: least-load 4100 must lose to 4000 peer"
+        );
+    }
+
+    let row = RankCredit::default();
+    row.record(95, SendSize::stated(4_000));
+    let w_cap = OverlapCap {
+        cutoff: 100,
+        cap: 100,
+        reqs: 1,
+        ph: false,
+        depth: false,
+    };
+    let p_cap = OverlapCap {
+        cutoff: 100,
+        cap: 4_000,
+        reqs: 0,
+        ph: true,
+        depth: false,
+    };
+    let mut scratch = Default::default();
+    for mut caps in [vec![w_cap, p_cap], vec![p_cap, w_cap]] {
+        let rd_room = row.read_overlap((80, None), (&mut caps, &mut scratch), None, None);
+        assert_eq!(
+            rd_room.matched, 4_000,
+            "direct has-room read_overlap must match 4000 in both rank orders"
+        );
+    }
+    for mut caps in [vec![w_cap, p_cap], vec![p_cap, w_cap]] {
+        let rd_ll = row.read_overlap(
+            (80, Some(1_024)),
+            (&mut caps, &mut scratch),
+            Some((2, 1, 1_024)),
+            None,
+        );
+        assert_eq!(
+            (rd_ll.matched, rd_ll.rem),
+            (4_000, 0),
+            "direct least-load read_overlap must price 4100 (matched=4000, rem=0) in both rank orders"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_depth_one_ranks_match_two_small_sends_without_dropping_second_request() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://two-d1-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://two-d1-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_s1 = t0 + Duration::from_millis(90);
+    let t_s2 = t0 + Duration::from_millis(95);
+    let t_c1 = t0 + Duration::from_millis(100);
+    let t_c2 = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    for _ in 0..3 {
+        grouped.increment_load();
+    }
+    let spec = least_load_spec(None);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_s1), 512);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_s2), 512);
+    let facts = RequestFacts::default();
+
+    let layouts = [
+        (
+            "two depth-1 equal cutoff",
+            WorkerLoadResponse {
+                dp_rank_count: 3,
+                dp_rank_count_unverified: true,
+                sampled_at: Some(t_rel),
+                loads: vec![
+                    SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        sampled_at: Some(t_rel),
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 1,
+                        is_placeholder: true,
+                        num_waiting_reqs: 1,
+                        sampled_at: Some(t_c1),
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 2,
+                        num_waiting_reqs: 1,
+                        sampled_at: Some(t_c1),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+        (
+            "two depth-1 staggered cutoff",
+            WorkerLoadResponse {
+                dp_rank_count: 3,
+                dp_rank_count_unverified: true,
+                sampled_at: Some(t_rel),
+                loads: vec![
+                    SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        sampled_at: Some(t_rel),
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 1,
+                        is_placeholder: true,
+                        num_waiting_reqs: 1,
+                        sampled_at: Some(t_c1),
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 2,
+                        num_waiting_reqs: 1,
+                        sampled_at: Some(t_c2),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+        (
+            "single depth-2 baseline",
+            WorkerLoadResponse {
+                dp_rank_count: 2,
+                dp_rank_count_unverified: true,
+                sampled_at: Some(t_rel),
+                loads: vec![
+                    SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        sampled_at: Some(t_rel),
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 1,
+                        is_placeholder: true,
+                        num_waiting_reqs: 2,
+                        sampled_at: Some(t_c1),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, load) in layouts {
+        let snap = |peer_tok: i32| {
+            LoadSnapshot::from_loads_with_sources_for_test(
+                vec![
+                    (grouped.url().to_owned(), load.clone()),
+                    (peer.url().to_owned(), reported_load(1, peer_tok, t_c2)),
+                ],
+                |url| registry.get_by_url(url),
+            )
+        };
+        assert_eq!(
+            pick_position(&spec, &workers, &snap(2_500), &clock, now, &facts),
+            Some(1),
+            "{label}: 3 in-flight + two 512 sends must price 3072 > 2500 peer (never 2048)"
+        );
+        assert_eq!(
+            pick_position(&spec, &workers, &snap(3_500), &clock, now, &facts),
+            Some(0),
+            "{label}: 3072 must beat 3500 peer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn advancing_placeholder_cutoff_never_raises_price() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://ph-mono-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://ph-mono-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_s1 = t0 + Duration::from_millis(95);
+    let t_s2 = t0 + Duration::from_millis(102);
+    let t_w = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    for _ in 0..3 {
+        grouped.increment_load();
+    }
+    let spec = least_load_spec(None);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_s1), 2_000);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_s2), 4_000);
+    let facts = RequestFacts::default();
+
+    for ph_ms in [100u64, 104u64] {
+        let t_ph = t0 + Duration::from_millis(ph_ms);
+        let grouped_load = WorkerLoadResponse {
+            dp_rank_count: 3,
+            dp_rank_count_unverified: true,
+            sampled_at: Some(t_rel),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    sampled_at: Some(t_rel),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    is_placeholder: true,
+                    num_waiting_reqs: 0,
+                    num_waiting_uncached_tokens: 4_000,
+                    sampled_at: Some(t_ph),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    num_waiting_reqs: 1,
+                    num_waiting_uncached_tokens: 4_000,
+                    sampled_at: Some(t_w),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let snap = |peer_tok: i32| {
+            LoadSnapshot::from_loads_with_sources_for_test(
+                vec![
+                    (grouped.url().to_owned(), grouped_load.clone()),
+                    (peer.url().to_owned(), reported_load(1, peer_tok, t_w)),
+                ],
+                |url| registry.get_by_url(url),
+            )
+        };
+        assert_eq!(
+            pick_position(&spec, &workers, &snap(8_500), &clock, now, &facts),
+            Some(0),
+            "placeholder cutoff {ph_ms}ms must price 8000 < 8500 peer (never 9024)"
+        );
+        assert_eq!(
+            pick_position(&spec, &workers, &snap(7_500), &clock, now, &facts),
+            Some(1),
+            "placeholder cutoff {ph_ms}ms must lose to 7500 peer"
+        );
+    }
+}
+
+#[test]
+fn read_overlap_preserves_order_invariance_monotonicity_and_valid_assignment_bound() {
+    use crate::load::load_report::OverlapCap;
+
+    const MEAN: u32 = 1_024;
+    const REL: u64 = 80;
+    const SEND_WEIGHTS: [u32; 8] = [100, 512, 999, 1_024, 1_500, 2_000, 3_999, 4_000];
+    const CAP_VALS: [u64; 6] = [100, 500, 1_500, 2_500, 4_000, 8_000];
+    const CUTS: [u64; 4] = [92, 98, 104, 110];
+
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut scratch = Default::default();
+    let price_of = |row: &RankCredit,
+                    caps: &[OverlapCap],
+                    inf: Option<(u32, u64)>,
+                    s_tok: u64,
+                    scratch: &mut _|
+     -> (u64, u64, u32, u64) {
+        let mut c = caps.to_vec();
+        let q: u64 = c.iter().map(|x| x.cap).sum();
+        let mean = inf.map(|_| MEAN);
+        let unacct = inf.map(|(i, k)| (i, k, MEAN));
+        let rd = row.read_overlap((REL, mean), (&mut c, scratch), unacct, None);
+        let price = q + s_tok + rd.rem - rd.matched;
+        (price, rd.matched, rd.matched_reqs, rd.rem)
+    };
+
+    let min_valid_price =
+        |sends: &[(u64, u32)], caps: &[OverlapCap], inf: u32, k: u64| -> (u64, u64) {
+            let q: u64 = caps.iter().map(|c| c.cap).sum();
+            let s_tok: u64 = sends.iter().map(|&(_, w)| u64::from(w)).sum();
+            let s_req = sends.len() as u64;
+            let p_tot: u64 = caps.iter().filter(|c| c.ph).map(|c| c.cap).sum();
+            let mut st = [(0u32, 0u64, 0u64); 4];
+            fn walk(
+                idx: usize,
+                sends: &[(u64, u32)],
+                caps: &[OverlapCap],
+                st: &mut [(u32, u64, u64); 4],
+                out: &mut (u64, u64),
+                params: (u64, u64, u64, u64, u32, u64),
+            ) {
+                let (q, s_tok, s_req, p_tot, inf, k) = params;
+                if idx == sends.len() {
+                    let (mut matched, mut m_req, mut m_ph) = (0u64, 0u64, 0u64);
+                    for (j, c) in caps.iter().enumerate() {
+                        let mj = if c.depth { st[j].2 } else { st[j].1.min(c.cap) };
+                        matched += mj;
+                        if c.reqs > 0 {
+                            m_req += u64::from(st[j].0);
+                        }
+                        if c.ph {
+                            m_ph += mj;
+                        }
+                    }
+                    let d = (k + s_req).saturating_sub(m_req);
+                    let rem = (u64::from(inf).saturating_sub(d) * u64::from(MEAN))
+                        .saturating_sub(p_tot - m_ph);
+                    out.0 = out.0.min(q + s_tok + rem - matched);
+                    out.1 = out.1.max(matched);
+                    return;
+                }
+                let (at, w) = sends[idx];
+                let w64 = u64::from(w);
+                walk(idx + 1, sends, caps, st, out, params);
+                for (j, c) in caps.iter().enumerate() {
+                    if c.cutoff <= REL || at > c.cutoff {
+                        continue;
+                    }
+                    if c.reqs > 0 && st[j].0 >= c.reqs {
+                        continue;
+                    }
+                    if c.reqs > 0 {
+                        st[j].0 += 1;
+                    }
+                    if c.depth {
+                        st[j].2 += w64.min(u64::from(MEAN));
+                    } else {
+                        st[j].1 += w64;
+                    }
+                    walk(idx + 1, sends, caps, st, out, params);
+                    if c.depth {
+                        st[j].2 -= w64.min(u64::from(MEAN));
+                    } else {
+                        st[j].1 -= w64;
+                    }
+                    if c.reqs > 0 {
+                        st[j].0 -= 1;
+                    }
+                }
+            }
+            let mut out = (u64::MAX, 0u64);
+            walk(
+                0,
+                sends,
+                caps,
+                &mut st,
+                &mut out,
+                (q, s_tok, s_req, p_tot, inf, k),
+            );
+            out
+        };
+
+    for trial in 0..10_000usize {
+        let small_oracle = trial < 1_500;
+        let n = if small_oracle {
+            (next() % 4) as usize + 1
+        } else {
+            (next() % 6) as usize + 1
+        };
+        let m_active = if small_oracle {
+            (next() % 3) as usize + 1
+        } else {
+            (next() % 4) as usize + 1
+        };
+
+        let row = RankCredit::default();
+        let mut sends = Vec::with_capacity(n);
+        let mut s_tok = 0u64;
+        for _ in 0..n {
+            let at = REL + 1 + (next() % 32);
+            let w = SEND_WEIGHTS[(next() as usize) % SEND_WEIGHTS.len()];
+            row.record(at, SendSize::stated(w));
+            sends.push((at, w));
+            s_tok += u64::from(w);
+        }
+
+        let mut caps = Vec::with_capacity(m_active + 1);
+        if next() % 3 == 0 && !small_oracle {
+            caps.push(OverlapCap {
+                cutoff: REL,
+                cap: CAP_VALS[(next() as usize) % 3],
+                reqs: 0,
+                ph: true,
+                depth: false,
+            });
+        }
+        for _ in 0..m_active {
+            let cutoff = CUTS[(next() as usize) % CUTS.len()];
+            let cap = match next() % 4 {
+                0 => OverlapCap {
+                    cutoff,
+                    cap: CAP_VALS[(next() as usize) % CAP_VALS.len()],
+                    reqs: 0,
+                    ph: true,
+                    depth: false,
+                },
+                1 => OverlapCap {
+                    cutoff,
+                    cap: CAP_VALS[(next() as usize) % CAP_VALS.len()],
+                    reqs: (next() % 2) as u32 + 1,
+                    ph: false,
+                    depth: false,
+                },
+                2 => {
+                    let reqs = (next() % 2) as u32 + 1;
+                    OverlapCap {
+                        cutoff,
+                        cap: u64::from(reqs) * u64::from(MEAN),
+                        reqs,
+                        ph: false,
+                        depth: true,
+                    }
+                }
+                _ => OverlapCap {
+                    cutoff,
+                    cap: CAP_VALS[(next() as usize) % 4],
+                    reqs: 0,
+                    ph: false,
+                    depth: false,
+                },
+            };
+            caps.push(cap);
+        }
+        caps.sort_by_key(|c| c.cutoff);
+
+        let k: u64 = caps.iter().map(|c| u64::from(c.reqs)).sum();
+        let inf = k as u32 + (next() % (n as u64 + 3)) as u32;
+        let base = price_of(&row, &caps, Some((inf, k)), s_tok, &mut scratch);
+
+        // (a) Rank-order invariance for equal cutoffs (reverse every equal-cutoff group).
+        let mut perm = caps.clone();
+        let mut i = 0;
+        while i < perm.len() {
+            let mut j = i + 1;
+            while j < perm.len() && perm[j].cutoff == perm[i].cutoff {
+                j += 1;
+            }
+            perm[i..j].reverse();
+            i = j;
+        }
+        let rev = price_of(&row, &perm, Some((inf, k)), s_tok, &mut scratch);
+        assert_eq!(
+            rev, base,
+            "trial {trial}: equal-cutoff rank order must not change least-load result"
+        );
+
+        let has_depth_any = caps.iter().any(|c| c.depth);
+        let base_room = (!has_depth_any).then(|| price_of(&row, &caps, None, s_tok, &mut scratch));
+        if let Some(br) = base_room {
+            let rr = price_of(&row, &perm, None, s_tok, &mut scratch);
+            assert_eq!(
+                rr, br,
+                "trial {trial}: equal-cutoff rank order must not change has-room result"
+            );
+        }
+
+        // (b) Monotonicity when advancing cutoffs.
+        let all_ge_mean = sends.iter().all(|&(_, w)| w >= MEAN);
+        for j in 0..caps.len() {
+            if caps[j].cutoff <= REL {
+                continue;
+            }
+            let mut adv = caps.clone();
+            adv[j].cutoff += 8;
+            adv.sort_by_key(|c| c.cutoff);
+            let next_res = price_of(&row, &adv, Some((inf, k)), s_tok, &mut scratch);
+            if !caps[j].depth || all_ge_mean {
+                assert!(
+                    next_res.0 <= base.0,
+                    "trial {trial} cap {j}: advancing cutoff raised price {} -> {} (caps={caps:?}, sends={sends:?}, inf={inf})",
+                    base.0,
+                    next_res.0
+                );
+            }
+            if let Some(br) = base_room {
+                let nr = price_of(&row, &adv, None, s_tok, &mut scratch);
+                assert!(
+                    nr.1 >= br.1,
+                    "trial {trial} cap {j}: advancing cutoff lowered has-room matched {} -> {}",
+                    br.1,
+                    nr.1
+                );
+            }
+        }
+
+        // (c) Monotonicity when raising depth on any depth-only cap.
+        for j in 0..caps.len() {
+            if caps[j].depth {
+                let mut deeper = caps.clone();
+                deeper[j].reqs += 1;
+                deeper[j].cap += u64::from(MEAN);
+                let deep_res = price_of(&row, &deeper, Some((inf, k + 1)), s_tok, &mut scratch);
+                assert!(
+                    deep_res.0 >= base.0,
+                    "trial {trial} cap {j}: raising depth lowered price {} -> {} (caps={caps:?}, sends={sends:?}, inf={inf})",
+                    base.0,
+                    deep_res.0
+                );
+            }
+        }
+
+        // (d) Never pricing below any valid discrete send-to-rank assignment.
+        if small_oracle {
+            let (min_p, max_m) = min_valid_price(&sends, &caps, inf, k);
+            assert!(
+                base.0 >= min_p,
+                "trial {trial}: price {} fell below minimum valid assignment price {min_p} (caps={caps:?}, sends={sends:?}, inf={inf})",
+                base.0
+            );
+            if let Some(br) = base_room {
+                assert!(
+                    br.1 <= max_m,
+                    "trial {trial}: has-room matched {} exceeded max valid assignment {max_m}",
+                    br.1
+                );
+            }
+        }
+    }
 }
