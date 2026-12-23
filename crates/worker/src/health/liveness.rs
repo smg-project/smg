@@ -581,19 +581,16 @@ pub fn is_connection_code(code: tonic::Code) -> bool {
 
 pub(crate) const LOCAL_DIAL_ABORT_PROBE_SKIP: &str = "health probe skipped: local dial abort";
 
-pub(crate) fn is_local_dial_abort(status: &tonic::Status) -> bool {
-    let msg = status.message();
-    status.code() == tonic::Code::Unavailable
-        && (msg.ends_with(": dial ended without an outcome")
-            || msg.ends_with(": dial produced a connection on another runtime"))
-        && std::error::Error::source(status)
-            .and_then(|e| e.downcast_ref::<std::io::Error>())
-            .is_some_and(|io| {
-                io.kind() == std::io::ErrorKind::Interrupted
-                    && io.get_ref().is_some_and(|e| {
-                        !e.is::<std::io::Error>() && e.source().is_none() && e.to_string() == msg
-                    })
-            })
+pub(crate) fn is_local_dial_abort(s: &tonic::Status) -> bool {
+    use std::{error::Error, io};
+    let (m, src) = (s.message(), Error::source(s));
+    let io = src.and_then(|e| e.downcast_ref::<io::Error>());
+    let i = io.filter(|e| e.kind() == io::ErrorKind::Interrupted);
+    s.code() == tonic::Code::Unavailable
+        && (m.ends_with(": dial ended without an outcome")
+            || m.ends_with(": dial produced a connection on another runtime"))
+        && i.and_then(io::Error::get_ref)
+            .is_some_and(|e| !e.is::<io::Error>() && e.source().is_none() && e.to_string() == m)
 }
 
 #[cfg(test)]

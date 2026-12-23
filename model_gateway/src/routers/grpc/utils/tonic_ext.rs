@@ -92,14 +92,13 @@ fn is_message_size_refusal(status: &tonic::Status) -> bool {
 }
 
 fn is_local_dial_abort(status: &tonic::Status) -> bool {
+    let src = std::error::Error::source(status).and_then(|e| e.downcast_ref::<std::io::Error>());
     status.code() == Code::Unavailable
         && matches!(
             dial_failure_without_peer(status),
             Some("dial ended without an outcome" | "dial produced a connection on another runtime")
         )
-        && std::error::Error::source(status)
-            .and_then(|e| e.downcast_ref::<std::io::Error>())
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)
+        && src.is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)
 }
 
 /// Another worker's answer would be as large, so do not retry; recheck tonic 0.14's private
@@ -194,6 +193,7 @@ impl TonicStatusExt for tonic::Status {
             Code::Cancelled => REASON_TRANSPORT_DISCONNECT,
             Code::DeadlineExceeded => REASON_DEADLINE,
             Code::ResourceExhausted => REASON_OVERLOADED,
+            Code::Unavailable if is_local_dial_abort(self) => REASON_INTERNAL,
             Code::Unavailable => REASON_ENGINE_UNAVAILABLE,
             Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => {
                 REASON_INVALID_REQUEST

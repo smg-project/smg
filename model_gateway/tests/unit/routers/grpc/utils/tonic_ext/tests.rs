@@ -515,7 +515,10 @@ fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
     use tokio::{net::TcpListener, runtime::Builder};
     use tower::Service;
 
-    use crate::routers::grpc::utils::stream_failure::UpstreamClass;
+    use crate::{
+        observability::metrics::metrics_labels,
+        routers::grpc::utils::{metrics::error_reason_for_response, stream_failure::UpstreamClass},
+    };
 
     let rt_peer = Builder::new_multi_thread()
         .worker_threads(1)
@@ -593,7 +596,16 @@ fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
     assert!(status.is_no_answer());
     assert_eq!(status.breaker_status(), None);
     assert_eq!(status.end_status(), None);
-    assert_eq!(UpstreamClass::of(&status).breaker_sample, None);
+    assert_eq!(status.error_reason(), metrics_labels::REASON_INTERNAL);
+    assert_eq!(
+        error_reason_for_response(
+            &status.to_http_error("unavailable", status.client_message().to_string())
+        ),
+        metrics_labels::REASON_INTERNAL
+    );
+    let abort_class = UpstreamClass::of(&status);
+    assert_eq!(abort_class.breaker_sample, None);
+    assert_eq!(abort_class.reason, metrics_labels::REASON_INTERNAL);
 
     let nobody = RefusedAddress::reserve();
     let closed = format!("grpc://{}", nobody.addr());
@@ -603,23 +615,44 @@ fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
     let refused_status = tonic::Status::from_error(Box::new(tonic::ConnectError(refused)));
     assert_eq!(refused_status.code(), Code::Unavailable);
     assert_eq!(refused_status.breaker_status(), Some(503));
-    assert_eq!(UpstreamClass::of(&refused_status).breaker_sample, Some(503));
+    assert_eq!(
+        refused_status.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
+    let refused_class = UpstreamClass::of(&refused_status);
+    assert_eq!(refused_class.breaker_sample, Some(503));
+    assert_eq!(
+        refused_class.reason,
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
 
     let connect_interrupted = tonic::Status::from_error(Box::new(tonic::ConnectError(Box::new(
         io::Error::new(io::ErrorKind::Interrupted, "eintr"),
     ))));
     assert_eq!(connect_interrupted.code(), Code::Unavailable);
     assert_eq!(connect_interrupted.breaker_status(), Some(503));
+    assert_eq!(
+        connect_interrupted.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
 
     let mut raw_eintr = tonic::Status::unavailable("dial ended without an outcome");
     raw_eintr.set_source(std::sync::Arc::new(io::Error::from_raw_os_error(4)));
     assert_eq!(raw_eintr.breaker_status(), Some(503));
+    assert_eq!(
+        raw_eintr.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
 
     let mut bare_interrupted = tonic::Status::unavailable("dial ended without an outcome");
     bare_interrupted.set_source(std::sync::Arc::new(io::Error::from(
         io::ErrorKind::Interrupted,
     )));
     assert_eq!(bare_interrupted.breaker_status(), Some(503));
+    assert_eq!(
+        bare_interrupted.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
 
     let mut unmarked_io_other =
         tonic::Status::unavailable("127.0.0.1:1: dial ended without an outcome");
@@ -628,6 +661,10 @@ fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
         io::Error::other("127.0.0.1:1: dial ended without an outcome"),
     )));
     assert_eq!(unmarked_io_other.breaker_status(), Some(503));
+    assert_eq!(
+        unmarked_io_other.error_reason(),
+        metrics_labels::REASON_ENGINE_UNAVAILABLE
+    );
 
     for wire_msg in [
         "dial ended without an outcome",
@@ -635,6 +672,11 @@ fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
     ] {
         let wire = tonic::Status::unavailable(wire_msg);
         assert_eq!(wire.breaker_status(), Some(503), "{wire_msg}");
+        assert_eq!(
+            wire.error_reason(),
+            metrics_labels::REASON_ENGINE_UNAVAILABLE,
+            "{wire_msg}"
+        );
     }
 
     drop(ch);

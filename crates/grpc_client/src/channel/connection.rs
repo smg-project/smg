@@ -12,7 +12,7 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     task::{Context, Poll, Wake, Waker},
@@ -24,7 +24,6 @@ use h2::{
     Ping, PingPong,
 };
 use rustls::pki_types::ServerName;
-use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -91,7 +90,7 @@ pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
     pub(super) end: Arc<End>,
-    current_thread_runtime: Option<tokio::runtime::Id>,
+    pub(super) pinned: Option<tokio::runtime::Id>,
 }
 
 pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
@@ -99,16 +98,8 @@ pub(super) fn current_thread_runtime_id() -> Option<tokio::runtime::Id> {
     (h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread).then(|| h.id())
 }
 
-pub(super) fn current_connection(requests: SendRequest<Bytes>, end: Arc<End>) -> Connection {
-    Connection {
-        requests,
-        end,
-        current_thread_runtime: current_thread_runtime_id(),
-    }
-}
-
 pub(super) fn usable_on_current(c: &Connection) -> bool {
-    c.current_thread_runtime
+    c.pinned
         .is_none_or(|id| tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == id))
 }
 
@@ -120,7 +111,7 @@ pub(super) fn usable_on_current(c: &Connection) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
-    pub(super) confirmed: AtomicBool,
+    pub(super) confirm_gen: AtomicU64,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
 }
@@ -211,12 +202,9 @@ impl DialFailure {
 
     pub(super) fn aborted(peer: &dyn fmt::Display, reason: &str) -> tonic::Status {
         warn!("{peer}: {reason}");
-        let err = Self {
-            with_peer: format!("{peer}: {reason}"),
-            without_peer: reason.into(),
-        };
-        let mut status = tonic::Status::unavailable(err.with_peer.as_str());
-        status.set_source(Arc::new(io::Error::new(io::ErrorKind::Interrupted, err)));
+        let err = Self::at(peer, &io::Error::new(io::ErrorKind::Interrupted, reason));
+        let mut status = tonic::Status::unavailable(err.to_string());
+        status.set_source(Arc::new(err));
         status
     }
 
@@ -411,10 +399,14 @@ where
         ended.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(shared) = owner.and_then(|w| w.upgrade()) {
-            shared.notify(&ended, TransportState::Failed);
+            shared.notify(&ended, None);
         }
     });
-    Ok(current_connection(requests, end))
+    Ok(Connection {
+        requests,
+        end,
+        pinned: current_thread_runtime_id(),
+    })
 }
 
 #[cfg(feature = "test-util")]
