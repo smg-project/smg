@@ -1155,7 +1155,7 @@ fn an_unadmitted_single_draw_does_not_disable_prefill_load_limits_on_the_same_li
 }
 
 #[test]
-fn a_targeted_restate_after_readiness_panic_syncs_report_refused_bitmap() {
+fn a_veto_moved_by_a_targeted_restate_holds_on_ordinary_verdicts_until_a_sweep_writes_the_bitmap() {
     use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
     use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
@@ -1214,25 +1214,55 @@ fn a_targeted_restate_after_readiness_panic_syncs_report_refused_bitmap() {
         model: MODEL,
         ..RequestFacts::default()
     };
+    let avoids_bad = || {
+        (0..64).all(|_| {
+            let placed = engine.place(&stated(&members, Prompt::NONE));
+            placed.expect("places healthy worker").id() != bad
+        })
+    };
+    assert!(
+        matches!(
+            loaded.drawn_verdicts(&facts, own, None, Instant::now()),
+            DrawnVerdicts::Fallback
+        ),
+        "a targeted restate writes no bitmap: its veto leaves the draw on the ordinary verdicts"
+    );
+    assert!(
+        avoids_bad(),
+        "vetoed worker must not be selected after targeted restate"
+    );
+    engine.admitted_swept(Instant::now());
     match loaded.drawn_verdicts(&facts, own, None, Instant::now()) {
         DrawnVerdicts::Refused(set) => {
-            assert!(
-                set.is_refused(0),
-                "targeted restate must sync worker 0 into RefusedSet"
-            );
+            assert!(set.is_refused(0), "the sweep must refuse worker 0's row");
         }
-        _ => panic!("expected RefusedSet after targeted restate"),
+        _ => panic!("expected RefusedSet after the sweep"),
     }
-    for _ in 0..64 {
-        let placed = engine
-            .place(&stated(&members, Prompt::NONE))
-            .expect("places healthy worker");
-        assert_ne!(
-            placed.id(),
-            bad,
-            "vetoed worker must not be selected after targeted restate"
-        );
-    }
+    assert!(
+        avoids_bad(),
+        "vetoed worker must not be selected from the bitmap"
+    );
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    feed.publish(&ok_reports);
+    engine.reported(&Arc::clone(&channel.borrow()), Instant::now());
+    mask.store(0, SeqCst);
+    let _ = admitted.restated_of(&target, &loaded.clock, Instant::now());
+    assert!(
+        matches!(
+            loaded.drawn_verdicts(&facts, own, None, Instant::now()),
+            DrawnVerdicts::Fallback
+        ),
+        "a targeted restate that lifts the last veto leaves the bitmap's refused row to a sweep"
+    );
+    engine.admitted_swept(Instant::now());
+    assert!(
+        matches!(
+            loaded.drawn_verdicts(&facts, own, None, Instant::now()),
+            DrawnVerdicts::AllClear
+        ),
+        "the sweep must open worker 0's row"
+    );
 }
 
 #[test]
@@ -1292,14 +1322,28 @@ fn a_non_draw_policy_does_not_register_a_report_refused_bitmap() {
         model: MODEL,
         ..RequestFacts::default()
     };
+    assert!(
+        matches!(
+            drawn_loaded.drawn_verdicts(&facts, own_b, None, Instant::now()),
+            DrawnVerdicts::Fallback
+        ),
+        "new draw list joining under existing veto must use Fallback before off-path sync"
+    );
+    for _ in 0..16 {
+        let placed = drawn_engine
+            .place(&stated(&members_b, Prompt::NONE))
+            .expect("fallback places healthy worker");
+        assert_ne!(placed.id(), bad);
+    }
+    drawn_engine.reported(&snapshot_of(&reports), Instant::now());
     match drawn_loaded.drawn_verdicts(&facts, own_b, None, Instant::now()) {
         DrawnVerdicts::Refused(set) => {
             assert!(
                 set.is_refused(0),
-                "new draw list joining under existing veto syncs worker 0 into RefusedSet"
+                "off-path publication syncs worker 0 into RefusedSet for list_b"
             );
         }
-        _ => panic!("expected RefusedSet for draw list joining under existing veto"),
+        _ => panic!("expected RefusedSet after off-path publication on list_b"),
     }
     for _ in 0..32 {
         let placed = drawn_engine
@@ -1403,11 +1447,21 @@ fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
     assert_ne!(placed_b.id(), tried[0]);
     assert_ne!(placed_b.id(), vetoed);
     let own_b = loaded.members_of(members_b.lent());
+    assert_eq!(
+        variant(loaded.drawn_verdicts(&facts, own_b, None, Instant::now())),
+        "Fallback",
+        "retry-initialized list joining under existing veto must use Fallback before off-path sync"
+    );
+    let placed_b_fallback = engine
+        .place(&stated(&members_b, Prompt::NONE))
+        .expect("plain fallback avoids vetoed worker on members_b");
+    assert_ne!(placed_b_fallback.id(), vetoed);
+    engine.reported(&snapshot_of(&reports), Instant::now());
     match loaded.drawn_verdicts(&facts, own_b, None, Instant::now()) {
         DrawnVerdicts::Refused(set) => {
             assert!(
                 set.is_refused(2),
-                "retry-initialized list joining under existing veto must sync worker 2"
+                "off-path publication must sync worker 2 into retry-initialized RefusedSet"
             );
             assert!(!set.is_refused(0));
         }
@@ -1573,6 +1627,212 @@ fn a_failed_join_after_rebinding_keeps_report_refused_dirty_until_senders_sync()
             ),
         }
     }
+}
+
+#[test]
+fn a_first_request_under_a_report_veto_falls_back_until_a_publication_builds_its_bitmap() {
+    use std::cell::Cell;
+
+    use smg_worker::runtime::PoolRoutingSummary;
+
+    use crate::engine::{
+        framework::{
+            admission::{report_refused_probes, report_refused_registered},
+            DRAW_BOUND,
+        },
+        in_process::admitted::DrawnVerdicts,
+        records::RECORDS_WRITTEN,
+    };
+
+    fn refused_rows(verdicts: DrawnVerdicts<'_>) -> Option<Vec<usize>> {
+        match verdicts {
+            DrawnVerdicts::Refused(set) => {
+                Some((0..40).filter(|&row| set.is_refused(row)).collect())
+            }
+            DrawnVerdicts::None | DrawnVerdicts::AllClear | DrawnVerdicts::Fallback => None,
+        }
+    }
+
+    crate::same_seeds_each_run(13_666);
+    let engine = hosted(engine_of(&report_only_spec(false)));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let list = pool(32);
+    let vetoed = [0, 3].map(|row: usize| worker_id(list[row].as_ref()));
+    let reports: HashMap<_, _> = (0..32)
+        .map(|row| {
+            let kv = if row == 0 || row == 3 { 0.95 } else { 0.2 };
+            (list[row].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+        })
+        .collect();
+    let report = || engine.reported(&snapshot_of(&reports), Instant::now());
+    // The most rows that one of `count` plain requests writes; none may go to a vetoed worker.
+    let most_written = |members: &PublishedList, count: usize| {
+        let written = (0..count).map(|_| {
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let placed = engine.place(&stated(members, Prompt::NONE));
+            let placed = placed.expect("a worker with room").id();
+            assert!(!vetoed.contains(&placed), "a vetoed worker took a request");
+            RECORDS_WRITTEN.with(Cell::get)
+        });
+        written.max().expect("a request")
+    };
+
+    let members_a =
+        PublishedList::with_summary(Arc::clone(&list), PoolRoutingSummary::from_workers(&list));
+    let _ = engine
+        .place(&stated(&members_a, Prompt::NONE))
+        .expect("joins list_a");
+    let ((), probes) = report_refused_probes(report);
+    assert_eq!(
+        probes, 32,
+        "the first publication under a veto builds list_a's bitmap"
+    );
+    let loaded = engine.loaded();
+    let admitted = loaded.document.spec.engine().admitted().expect("admitted");
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    let own_a = loaded.members_of(members_a.lent());
+    assert_eq!(
+        refused_rows(loaded.drawn_verdicts(&facts, own_a, None, Instant::now())),
+        Some(vec![0, 3])
+    );
+
+    let members_b =
+        PublishedList::with_summary(Arc::clone(&list), PoolRoutingSummary::from_workers(&list));
+    let (written, probes) = report_refused_probes(|| most_written(&members_b, 1));
+    assert_eq!(
+        probes, 0,
+        "a first request under a veto reads no worker for a bitmap"
+    );
+    assert!(
+        written <= 2 + DRAW_BOUND,
+        "a first request under a veto draws by the ordinary verdicts, yet it wrote {written} rows"
+    );
+    let own_b = loaded.members_of(members_b.lent());
+    let (_, word) = own_b.load_limits[0].get().expect("the single slot");
+    let cell = word.as_ref().and_then(|(_, _, cell)| cell.as_ref());
+    assert!(
+        cell.expect("a drawn list's cell").get().is_none(),
+        "a first request builds no bitmap"
+    );
+    assert_eq!(
+        report_refused_registered(admitted),
+        (2, true),
+        "a bitmap is registered with its list's own key array, not with a copy"
+    );
+    for own in [own_a, own_b] {
+        assert!(
+            matches!(
+                loaded.drawn_verdicts(&facts, own, None, Instant::now()),
+                DrawnVerdicts::Fallback
+            ),
+            "the draws ask the ordinary verdicts until a publication builds list_b's bitmap"
+        );
+    }
+    assert!(most_written(&members_b, 64) <= 2 + DRAW_BOUND);
+
+    let ((), probes) = report_refused_probes(report);
+    assert_eq!(
+        probes, 64,
+        "a publication builds list_b's bitmap and rewrites list_a's"
+    );
+    for own in [own_a, own_b] {
+        assert_eq!(
+            refused_rows(loaded.drawn_verdicts(&facts, own, None, Instant::now())),
+            Some(vec![0, 3])
+        );
+    }
+    assert!(most_written(&members_b, 64) <= 2 + DRAW_BOUND);
+
+    let mut wider = list.to_vec();
+    wider.push(ready_worker("http://worker-32:8000", MODEL));
+    let wider: Arc<[Arc<dyn Worker>]> = Arc::from(wider);
+    let members_c =
+        PublishedList::with_summary(Arc::clone(&wider), PoolRoutingSummary::from_workers(&wider));
+    let (written, probes) = report_refused_probes(|| most_written(&members_c, 1));
+    assert_eq!(
+        probes, 0,
+        "a first request that brings a new worker reads none for a bitmap"
+    );
+    assert!(written <= 2 + DRAW_BOUND, "it wrote {written} rows");
+    let own_c = loaded.members_of(members_c.lent());
+    for own in [own_a, own_b, own_c] {
+        assert!(
+            matches!(
+                loaded.drawn_verdicts(&facts, own, None, Instant::now()),
+                DrawnVerdicts::Fallback
+            ),
+            "the draws ask the ordinary verdicts until a sweep builds list_c's bitmap"
+        );
+    }
+    let ((), probes) = report_refused_probes(|| drop(engine.admitted_swept(Instant::now())));
+    assert_eq!(
+        probes,
+        32 + 32 + 33,
+        "a sweep builds list_c's bitmap and rewrites the other two"
+    );
+    for own in [own_a, own_b, own_c] {
+        assert_eq!(
+            refused_rows(loaded.drawn_verdicts(&facts, own, None, Instant::now())),
+            Some(vec![0, 3])
+        );
+    }
+    assert!(most_written(&members_c, 64) <= 2 + DRAW_BOUND);
+
+    drop(members_c);
+    drop(engine.admitted_swept(Instant::now()));
+    assert_eq!(
+        report_refused_registered(admitted),
+        (2, true),
+        "a sweep forgets the bitmap of a list that is gone"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_engines_task_builds_the_bitmap_that_a_first_request_left_unbuilt() {
+    use smg_worker::runtime::PoolRoutingSummary;
+
+    use crate::engine::in_process::admitted::DrawnVerdicts;
+
+    let (engine, feed, task) = reported(&report_only_spec(false));
+    let list = pool(8);
+    let reports: HashMap<_, _> = (0..8)
+        .map(|row| {
+            let kv = if row == 2 { 0.95 } else { 0.2 };
+            (list[row].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+        })
+        .collect();
+    feed.publish(&reports);
+    // The task's first step takes its channel and keeps the snapshot.
+    sleep(Duration::from_millis(1)).await;
+    let members =
+        PublishedList::with_summary(Arc::clone(&list), PoolRoutingSummary::from_workers(&list));
+    let placed = engine.place(&stated(&members, Prompt::NONE));
+    let placed = placed.expect("a worker with room").id();
+    assert_ne!(placed, worker_id(list[2].as_ref()));
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    assert!(
+        matches!(
+            loaded.drawn_verdicts(&facts, own, None, Instant::now()),
+            DrawnVerdicts::Fallback
+        ),
+        "the first request reads no worker for the bitmap"
+    );
+    tokio::task::yield_now().await;
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    match loaded.drawn_verdicts(&facts, own, None, Instant::now()) {
+        DrawnVerdicts::Refused(set) => assert!(set.is_refused(2) && !set.is_refused(0)),
+        _ => panic!("the task builds the bitmap behind the first request, ahead of its upkeep"),
+    }
+    task.abort();
 }
 
 #[derive(Debug)]

@@ -30,8 +30,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, WorkerVerdicts,
-                DECODES, FIRST,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, ReportRefused,
+                WorkerVerdicts, DECODES, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -44,9 +44,9 @@ use crate::{
 };
 
 /// `None` where no binding of the model names an admission that is on.
-pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool, Option<Arc<RefusedSet>>)>;
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool, Option<Arc<ReportRefused>>)>;
 
-type CachedLimits<'m> = (&'m Arc<LoadLimits>, bool, Option<&'m RefusedSet>);
+type CachedLimits<'m> = (&'m Arc<LoadLimits>, bool, Option<&'m ReportRefused>);
 
 pub(super) type Pools<'m, 'a> = (&'a [&'m PoolMembers], Option<LentList<'m>>);
 
@@ -248,7 +248,7 @@ impl<'d> Loaded<'_, 'd> {
         if !limits.report_only_single() {
             return DrawnVerdicts::Fallback;
         }
-        let Some(set) = refused else {
+        let Some(cell) = refused else {
             return DrawnVerdicts::Fallback;
         };
         let zero = limits.pool0_vetoed_zero();
@@ -258,7 +258,8 @@ impl<'d> Loaded<'_, 'd> {
         if zero {
             return DrawnVerdicts::AllClear;
         }
-        DrawnVerdicts::Refused(set)
+        cell.get()
+            .map_or(DrawnVerdicts::Fallback, DrawnVerdicts::Refused)
     }
 
     #[inline]
@@ -427,7 +428,7 @@ impl<'d> Loaded<'_, 'd> {
                 let slot = PoolMembers::load_limits_slot(p, place.1);
                 batch[p].load_limits[slot].get().is_none()
             };
-            let commit = |p: usize, refused: Option<Arc<RefusedSet>>| {
+            let commit = |p: usize, refused: Option<Arc<ReportRefused>>| {
                 let slot = PoolMembers::load_limits_slot(p, place.1);
                 let word = Some((Arc::clone(&load_limits), every && catches, refused));
                 if !batch[p].workers.is_empty() && !matches!(place.1, Phase::Single) {
@@ -446,6 +447,9 @@ impl<'d> Loaded<'_, 'd> {
                 want_refused,
                 (check, commit),
             );
+            if load_limits.report_refused_dirty() {
+                self.object.loads.unbuilt.notify_one();
+            }
         }
         batch
             .iter()
@@ -1039,6 +1043,12 @@ impl InProcess {
         if let Some(admitted) = document.spec.engine().admitted() {
             self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
+        }
+    }
+
+    pub(super) fn admitted_unbuilt(&self) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.build_report_refused();
         }
     }
 

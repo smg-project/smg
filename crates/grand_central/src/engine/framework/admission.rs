@@ -2505,7 +2505,7 @@ type Listed = (
     Weak<[Arc<dyn Worker>]>,
     Option<Weak<()>>,
     u64,
-    Box<[(u32, Key)]>,
+    Arc<[(u32, Key)]>,
 );
 
 fn listed_live((workers, token, ..): &Listed) -> bool {
@@ -2578,11 +2578,20 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
+/// A drawn list's bitmap of the rows its reports refuse, unset until a pass off the request
+/// path first builds it.
+pub(crate) type ReportRefused = OnceLock<RefusedSet>;
+
+/// A registered bitmap beside its list's own `(place, key)` pairs.
+type Registered = (Weak<ReportRefused>, Arc<[(u32, Key)]>);
+
+/// A request's pass (`build` false) reads no worker here: it clears the flag only where no
+/// worker is vetoed and no row refused, and leaves the rest to the engine's task.
 fn sync_report_refused(
-    known: &mut [Known],
+    known: &[Known],
     workers: &FxHashMap<Key, Held>,
     dirty: &FxHashMap<Key, u16>,
-    whole: bool,
+    build: bool,
 ) {
     use crate::engine::RefusedPlaces as _;
 
@@ -2594,47 +2603,61 @@ fn sync_report_refused(
         if !limits.report_only_single || limits.filtered_pools & 1 == 0 {
             continue;
         }
-        if whole {
-            entry.report_refused.retain(|(s, _)| s.strong_count() != 0);
-        }
         if !limits.report_refused_dirty.load(Relaxed) {
             continue;
         }
-        if entry.report_refused.is_empty() {
-            limits.report_refused_dirty.store(false, Release);
+        let none_vetoed = limits.hears_no_report() || limits.pool0_vetoed.load(Relaxed) == 0;
+        if !build {
+            let refuses = |(cell, _): &Registered| {
+                let cell = cell.upgrade();
+                cell.is_some_and(|cell| cell.get().is_some_and(|set| set.refused_count() != 0))
+            };
+            if none_vetoed && !entry.report_refused.iter().any(refuses) {
+                limits.report_refused_dirty.store(false, Release);
+            }
             continue;
         }
-        let no_report = limits.hears_no_report();
-        let none_vetoed = !no_report && limits.pool0_vetoed.load(Relaxed) == 0;
         let is_over = |key: &Key| {
-            !no_report
-                && !none_vetoed
-                && workers
-                    .get(key)
-                    .and_then(|h| {
-                        h.of.iter()
-                            .find(|m| m.pool == 0 && Arc::ptr_eq(&m.load_limits, limits))
-                    })
-                    .is_some_and(|m| limits.is_vetoed_level0(m.since.load.over.load(SeqCst)))
+            #[cfg(test)]
+            tests::count_report_refused_probe();
+            workers
+                .get(key)
+                .and_then(|h| {
+                    h.of.iter()
+                        .find(|m| m.pool == 0 && Arc::ptr_eq(&m.load_limits, limits))
+                })
+                .is_some_and(|m| limits.is_vetoed_level0(m.since.load.over.load(SeqCst)))
         };
-        for (set_weak, keys) in &entry.report_refused {
-            let Some(set) = set_weak.upgrade() else {
+        for (cell, keys) in &entry.report_refused {
+            let Some(cell) = cell.upgrade() else {
                 continue;
             };
-            if no_report || none_vetoed {
+            let Some(set) = cell.get() else {
+                if !none_vetoed {
+                    let built = RefusedSet::new(keys.len());
+                    for &(place, key) in &**keys {
+                        if is_over(&key) {
+                            built.refuse(place as usize);
+                        }
+                    }
+                    let _ = cell.set(built);
+                }
+                continue;
+            };
+            if none_vetoed {
                 if set.refused_count() == 0 {
                     continue;
                 }
-                for pos in 0..keys.len() {
-                    set.open(pos);
+                for &(place, _) in &**keys {
+                    set.open(place as usize);
                 }
                 continue;
             }
-            for (pos, key) in keys.iter().enumerate() {
-                if is_over(key) {
-                    set.refuse(pos);
+            for &(place, key) in &**keys {
+                if is_over(&key) {
+                    set.refuse(place as usize);
                 } else {
-                    set.open(pos);
+                    set.open(place as usize);
                 }
             }
         }
@@ -2648,7 +2671,7 @@ struct Known {
     model: Arc<str>,
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
-    report_refused: Vec<(Weak<RefusedSet>, Box<[Key]>)>,
+    report_refused: Vec<Registered>,
     said: Box<[edges::Said]>,
 }
 
@@ -3535,7 +3558,7 @@ impl Admitted {
         want_refused: bool,
         (mut should_join, mut commit): (
             impl FnMut(usize) -> bool,
-            impl FnMut(usize, Option<Arc<RefusedSet>>),
+            impl FnMut(usize, Option<Arc<ReportRefused>>),
         ),
     ) -> (bool, u64) {
         let DeferredDrops {
@@ -3634,7 +3657,7 @@ impl Admitted {
         (workers, live, ids, cut, labels): JoinList<'_>,
         want_refused: bool,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
-    ) -> Option<Arc<RefusedSet>> {
+    ) -> Option<Arc<ReportRefused>> {
         let Kept {
             known,
             workers: held,
@@ -3653,7 +3676,7 @@ impl Admitted {
         let keys = (0..).zip(ids.iter().copied().zip(ranks));
         let listed = keys.zip(workers.iter());
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
-        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        let keys: Arc<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         let mut resumed_parked = Vec::new();
         for ((_, key), worker) in members {
@@ -3701,15 +3724,14 @@ impl Admitted {
             && cut.is_none()
             && !keys.is_empty())
         .then(|| {
-            let set = Arc::new(RefusedSet::new(keys.len()));
-            let row_keys: Box<[Key]> = keys.iter().map(|(_, key)| *key).collect();
+            let cell = Arc::new(ReportRefused::new());
             known[known_idx]
                 .report_refused
-                .push((Arc::downgrade(&set), row_keys));
+                .push((Arc::downgrade(&cell), Arc::clone(&keys)));
             if load_limits.pool0_vetoed.load(Relaxed) != 0 {
                 load_limits.report_refused_dirty.store(true, SeqCst);
             }
-            set
+            cell
         });
         let (listed, token) = (Arc::downgrade(workers), live.map(Arc::downgrade));
         let same = |(w, t, kept_labels, _): &Listed| {
@@ -3787,6 +3809,12 @@ impl Admitted {
         drop(kept);
         drop(defer);
         faults
+    }
+
+    /// For the engine's task, behind a first request that left a list's bitmap unbuilt.
+    pub(crate) fn build_report_refused(&self) {
+        let kept = self.kept.lock();
+        sync_report_refused(&kept.known, &kept.workers, &kept.dirty, true);
     }
 
     /// Once a second, refresh health and list membership. Sweep ended eviction
@@ -3948,6 +3976,7 @@ impl Admitted {
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
+        let builds = matches!(update, Update::Publication | Update::Sweep);
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
         let (given, published, is_sweep, mut first_panic) = match update {
@@ -3966,13 +3995,16 @@ impl Admitted {
                 let listed = every.any(listed_live);
                 let unasked = !listed && known.load_limits.never_listed();
                 let number = known.load_limits.number();
+                known
+                    .report_refused
+                    .retain(|(cell, _)| cell.strong_count() != 0);
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|entry| {
                         if listed_live(entry) {
                             return true;
                         }
                         if entry.0.strong_count() != 0 {
-                            for &(_, key) in &entry.3 {
+                            for &(_, key) in &*entry.3 {
                                 expired_lists
                                     .entry((number, pool, key))
                                     .or_default()
@@ -4213,7 +4245,7 @@ impl Admitted {
                 reopened = true;
             }
         }
-        sync_report_refused(known, workers, dirty, whole);
+        sync_report_refused(known, workers, dirty, builds);
         self.latched(known);
         self.valid_through.store(through, Release);
         for key in cleared {
@@ -4951,7 +4983,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
-    on_set_step,
+    on_set_step, report_refused_probes, report_refused_registered,
 };
 
 #[cfg(test)]
