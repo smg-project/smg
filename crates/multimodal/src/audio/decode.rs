@@ -13,6 +13,7 @@ use std::{
 use bytes::Bytes;
 use symphonia::{
     core::{
+        audio::{sample::Sample, Audio, AudioBuffer, GenericAudioBufferRef},
         codecs::audio::{well_known::CODEC_ID_VORBIS, AudioCodecParameters, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::{probe::Hint, FormatOptions, TrackType},
@@ -286,21 +287,160 @@ fn decode_audio_mono_f32_symphonia_only(
                 error,
             )
         })?;
-        if channels == 1 {
-            let start = mono.len();
-            mono.resize(start + additional_samples, 0.0);
-            audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
-        } else {
-            interleaved.resize(interleaved_samples, 0.0);
-            audio_buf.copy_to_slice_interleaved(&mut interleaved);
-            mix_to_mono(&mut mono, &interleaved, channels);
-        }
+        append_symphonia_mono(
+            &audio_buf,
+            channels,
+            additional_samples,
+            interleaved_samples,
+            &mut mono,
+            &mut interleaved,
+        );
     }
 
     let sample_rate = sample_rate.ok_or_else(|| {
         TransformError::ShapeError("decoded audio is missing sample rate".to_string())
     })?;
     finish_decoded_audio(mono, sample_rate)
+}
+
+const PLANAR_MIX_MAX_CHANNELS: usize = 8;
+// Exact powers of two: matches Symphonia's `FromSample` (`s as f32 / 32_768.0` and
+// `(s as f64 / 2_147_483_648.0) as f32`) bit-for-bit across all 65,536 i16 and 2^32 i32 values.
+const S16_TO_F32_SCALE: f32 = 1.0 / 32_768.0;
+const S32_TO_F32_SCALE: f32 = 1.0 / 2_147_483_648.0;
+
+#[cfg(test)]
+mod symphonia_planar_test {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DIRECT: Cell<usize> = const { Cell::new(0) };
+        static FALLBACK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_direct() {
+        DIRECT.set(DIRECT.get() + 1);
+    }
+
+    pub(super) fn record_fallback() {
+        FALLBACK.set(FALLBACK.get() + 1);
+    }
+
+    pub(super) fn take() -> (usize, usize) {
+        (DIRECT.replace(0), FALLBACK.replace(0))
+    }
+}
+
+#[inline(always)]
+fn append_planar_with<S: Sample>(
+    buf: &AudioBuffer<S>,
+    channels: usize,
+    frames: usize,
+    mono: &mut Vec<f32>,
+    to_f32: impl Fn(S) -> f32 + Copy,
+) -> bool {
+    if frames == 0 {
+        return true;
+    }
+    if buf.num_planes() != channels || channels > PLANAR_MIX_MAX_CHANNELS {
+        return false;
+    }
+    match channels {
+        1 => {
+            let Some(c0) = buf.plane(0).filter(|p| p.len() == frames) else {
+                return false;
+            };
+            mono.extend(c0.iter().map(|&s| to_f32(s)));
+            true
+        }
+        2 => {
+            let (Some(c0), Some(c1)) = (
+                buf.plane(0).filter(|p| p.len() == frames),
+                buf.plane(1).filter(|p| p.len() == frames),
+            ) else {
+                return false;
+            };
+            mono.extend(
+                c0.iter()
+                    .zip(c1)
+                    .map(|(&l, &r)| (to_f32(l) + to_f32(r)) * 0.5),
+            );
+            true
+        }
+        _ => {
+            let mut planes: [&[S]; PLANAR_MIX_MAX_CHANNELS] = [&[]; PLANAR_MIX_MAX_CHANNELS];
+            for (ch, slot) in planes[..channels].iter_mut().enumerate() {
+                let Some(plane) = buf.plane(ch).filter(|p| p.len() == frames) else {
+                    return false;
+                };
+                *slot = plane;
+            }
+            let active = &planes[..channels];
+            let count = channels as f32;
+            mono.extend(
+                (0..frames)
+                    .map(|i| active.iter().map(|plane| to_f32(plane[i])).sum::<f32>() / count),
+            );
+            true
+        }
+    }
+}
+
+/// Extracts mono `f32` samples directly from Symphonia's planar `F32`, `S32`, and `S16` buffers,
+/// falling back to `copy_to_slice_interleaved` + `mix_to_mono` for other formats or `> 8` channels.
+fn append_symphonia_mono(
+    audio_buf: &GenericAudioBufferRef<'_>,
+    channels: usize,
+    additional_samples: usize,
+    interleaved_samples: usize,
+    mono: &mut Vec<f32>,
+    interleaved: &mut Vec<f32>,
+) {
+    let direct = match audio_buf {
+        GenericAudioBufferRef::F32(buf) => {
+            if channels == 1 {
+                if buf.num_planes() == 1 {
+                    if let Some(c0) = buf.plane(0).filter(|p| p.len() == additional_samples) {
+                        mono.extend_from_slice(c0);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                append_planar_with(buf, channels, additional_samples, mono, |s| s)
+            }
+        }
+        GenericAudioBufferRef::S32(buf) => {
+            append_planar_with(buf, channels, additional_samples, mono, |s| {
+                (s as f32) * S32_TO_F32_SCALE
+            })
+        }
+        GenericAudioBufferRef::S16(buf) => {
+            append_planar_with(buf, channels, additional_samples, mono, |s| {
+                f32::from(s) * S16_TO_F32_SCALE
+            })
+        }
+        _ => false,
+    };
+    if direct {
+        #[cfg(test)]
+        symphonia_planar_test::record_direct();
+        return;
+    }
+    #[cfg(test)]
+    symphonia_planar_test::record_fallback();
+    if channels == 1 {
+        let start = mono.len();
+        mono.resize(start + additional_samples, 0.0);
+        audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
+    } else {
+        interleaved.resize(interleaved_samples, 0.0);
+        audio_buf.copy_to_slice_interleaved(&mut interleaved[..]);
+        mix_to_mono(mono, interleaved, channels);
+    }
 }
 
 /// RIFF/WAVE packet size used by Symphonia (`symphonia-format-riff/src/common.rs`).
