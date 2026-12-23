@@ -1037,7 +1037,9 @@ pub(crate) mod fast_json {
 
         fn read_opt_input_ids(&mut self) -> Option<Option<InputIds>> {
             let saved = self.0;
-            if self.sep(b'[').is_some() {
+            if let Some(rest) = self.0.strip_prefix('[') {
+                self.0 = rest;
+                self.skip_ws();
                 let mut ids = Vec::new();
                 while let Some(Some((v, _))) = self.read_opt_num(false) {
                     let (Ok(id), Some(m)) = (i32::try_from(v), self.next_or_end(b']')) else {
@@ -1063,17 +1065,21 @@ pub(crate) mod fast_json {
         }
 
         fn read_session_params(&mut self) -> Option<Option<HashMap<String, Value>>> {
+            self.skip_ws();
             if self.0.strip_prefix("null").map(|r| self.0 = r).is_some() {
                 return Some(None);
             }
             self.sep(b'{')?;
             let mut map = HashMap::new();
-            let mut more = self.0.strip_prefix('}').map(|x| self.0 = x).is_none();
-            while more {
-                let k = self.read_key()?;
-                (!k.starts_with("$serde_json::private::")).then_some(())?;
-                map.insert(k.into_owned(), self.read_val::<126>()?);
-                more = self.next_or_end(b'}')?;
+            if self.0.strip_prefix('}').map(|x| self.0 = x).is_none() {
+                loop {
+                    let k = self.read_key()?;
+                    (!k.starts_with("$serde_json::private::")).then_some(())?;
+                    map.insert(k.into_owned(), self.read_val::<126>()?);
+                    if !self.next_or_end(b'}')? {
+                        break;
+                    }
+                }
             }
             Some(Some(map))
         }
@@ -1309,10 +1315,9 @@ pub(crate) mod fast_json {
         }
     }
 
-    use std::{str::from_utf8, task::Poll};
+    use std::task::Poll;
 
     use crate::{
-        common::default_unknown_model,
         completion::fast_json::{scan_qstr, skip_ws_b},
         validated::{check, poll_stock_ready, ValidatedJson},
     };
@@ -1341,64 +1346,43 @@ pub(crate) mod fast_json {
     }
 
     #[derive(Default)]
-    struct HotScan([(usize, usize); 2], SpNums, (u8, u32), usize, u64);
-
-    #[inline(always)]
-    fn read_num_b(b: &[u8], frac: bool) -> Option<(u64, usize, bool, &[u8])> {
-        let (&b0, mut i, mut f) = (b.first()?, 1usize, 0usize);
-        let neg = frac && b0 == b'-';
-        let (b, b0) = if neg { (&b[1..], *b.get(1)?) } else { (b, b0) };
-        let mut v = u64::from(b0.checked_sub(b'0').filter(|&d| d < 10)?);
-        while b0 != b'0' && b.get(i).is_some_and(u8::is_ascii_digit) {
-            (i < 9).then(|| (v, i) = (v * 10 + u64::from(b[i] - b'0'), i + 1))?;
-        }
-        if frac && b.get(i) == Some(&b'.') {
-            while b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                (f < 4 && i < 10)
-                    .then(|| (v, f, i) = (v * 10 + u64::from(b[i + 1] - b'0'), f + 1, i + 1))?;
-            }
-            (f > 0).then(|| i += 1)?;
-        }
-        let end = !matches!(b.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E'));
-        end.then_some((v, f, neg, &b[i..]))
+    struct HotScan {
+        spans: [(usize, usize); 2],
+        nums: SpNums,
+        sp: (u8, u32),
+        cold_off: usize,
+        seen: u64,
     }
 
     #[inline(always)]
-    fn scan_sp_hot(s: &mut &[u8], o: &mut HotScan) -> Option<bool> {
+    fn scan_sp_hot<'a>(t: &'a str, s: &mut &'a [u8], o: &mut HotScan) -> Option<bool> {
         use SamplingField as S;
-        let mut sp_seen = 0u32;
+        let (base, mut sp_seen) = (t.as_ptr() as usize, 0u32);
         loop {
-            let (is_max, bit, u) = if let Some(u) = strip_key_b(s, b"\"max_new_tokens\":") {
-                (true, S::MaxNewTokens.bit(), u)
+            if let Some(u) = strip_key_b(s, b"\"max_new_tokens\":") {
+                (sp_seen & S::MaxNewTokens.bit() == 0).then(|| sp_seen |= S::MaxNewTokens.bit())?;
+                let mut c = Cursor(&t[u.as_ptr() as usize - base..]);
+                let v = c.read_opt_num(false)?.map(|(x, _)| x as u32);
+                (o.nums.1, *s) = (v, c.0.as_bytes());
             } else if let Some(u) = strip_key_b(s, b"\"temperature\":") {
-                (false, S::Temperature.bit(), u)
+                (sp_seen & S::Temperature.bit() == 0).then(|| sp_seen |= S::Temperature.bit())?;
+                let mut c = Cursor(&t[u.as_ptr() as usize - base..]);
+                (o.nums.0, *s) = (c.read_opt_f32()?, c.0.as_bytes());
             } else {
-                break;
-            };
-            (sp_seen & bit == 0).then_some(())?;
-            let Some((v, f, neg, r)) = read_num_b(u, !is_max) else {
-                break;
-            };
-            (sp_seen, *s) = (sp_seen | bit, r);
-            if is_max {
-                o.1 .1 = Some(v as u32);
-            } else {
-                let x = (v as f64 / [1., 10., 1e2, 1e3, 1e4][f]) as f32;
-                o.1 .0 = Some(if neg { -x } else { x });
+                o.sp = (2, sp_seen);
+                return Some(false);
             }
             if !next_b(s)? {
                 return Some(true);
             }
         }
-        o.2 = (2, sp_seen);
-        Some(false)
     }
 
     #[inline(never)]
-    fn scan_hot(bytes: &[u8], out: &mut HotScan) -> Option<bool> {
-        let base = bytes.as_ptr() as usize;
+    fn scan_hot(text: &str, out: &mut HotScan) -> Option<bool> {
+        let (bytes, base) = (text.as_bytes(), text.as_ptr() as usize);
         let bail = |o: &mut HotScan, s: &[u8], seen| {
-            (o.3, o.4) = (s.as_ptr() as usize - base, seen);
+            (o.cold_off, o.seen) = (s.as_ptr() as usize - base, seen);
             Some(false)
         };
         let mut s = skip_ws_b(skip_ws_b(bytes).strip_prefix(b"{")?);
@@ -1414,14 +1398,10 @@ pub(crate) mod fast_json {
                         return bail(out, s, seen);
                     };
                     (seen & bit == 0).then_some(())?;
-                    match if v.len() < 16 && v.starts_with(b"\"\"") {
-                        Some(Ok((&v[..0], &v[2..])))
-                    } else {
-                        scan_qstr(v)
-                    } {
+                    match scan_qstr(v) {
                         Some(Ok((val, a))) => {
                             let o = val.as_ptr() as usize - base;
-                            (seen, out.0[idx], s) = (seen | bit, (o, o + val.len()), a);
+                            (seen, out.spans[idx], s) = (seen | bit, (o, o + val.len()), a);
                         }
                         None | Some(Err(true)) => return bail(out, s, seen),
                         Some(Err(false)) => return None,
@@ -1433,12 +1413,12 @@ pub(crate) mod fast_json {
                     };
                     (seen & SP_BIT == 0).then_some(())?;
                     if let Some(a) = v.strip_prefix(b"null") {
-                        (seen, out.2 .0, s) = (seen | SP_BIT, 0, a);
+                        (seen, out.sp.0, s) = (seen | SP_BIT, 0, a);
                     } else if let Some(a) = v.strip_prefix(b"{") {
-                        (seen, out.2 .0, s) = (seen | SP_BIT, 1, skip_ws_b(a));
+                        (seen, out.sp.0, s) = (seen | SP_BIT, 1, skip_ws_b(a));
                         if let Some(after) = s.strip_prefix(b"}") {
                             s = after;
-                        } else if !scan_sp_hot(&mut s, out)? {
+                        } else if !scan_sp_hot(text, &mut s, out)? {
                             return bail(out, s, seen);
                         }
                     } else {
@@ -1451,28 +1431,35 @@ pub(crate) mod fast_json {
                 break;
             }
         }
-        (out.3, out.4) = (usize::MAX, seen);
+        (out.cold_off, out.seen) = (usize::MAX, seen);
         let valid = seen & T_BIT != 0
-            && out.0[1].0 != out.0[1].1
-            && !out.1 .0.is_some_and(|v| !(v.is_finite() && v >= 0.0));
+            && out.spans[1].0 != out.spans[1].1
+            && !out.nums.0.is_some_and(|v| !(v.is_finite() && v >= 0.0));
         skip_ws_b(s).is_empty().then_some(valid)
+    }
+
+    #[inline(always)]
+    fn slice_opt(t: &str, seen: u64, bit: u64, sp: (usize, usize)) -> Option<String> {
+        (seen & bit != 0).then(|| t[sp.0..sp.1].to_owned())
     }
 
     #[cold]
     #[inline(never)]
     fn fill_cold(text: &str, o: &HotScan, slot: &mut GeneratePoll) -> bool {
-        let take = |k, (a, b): (usize, usize)| (o.4 & k != 0).then(|| text[a..b].to_owned());
-        let m = take(M_BIT, o.0[0]).unwrap_or_default();
-        let p = take(T_BIT, o.0[1]);
+        let [ms, ts] = o.spans;
+        let m = slice_opt(text, o.seen, M_BIT, ms).unwrap_or_default();
+        let p = slice_opt(text, o.seen, T_BIT, ts);
         *slot = Poll::Ready(Ok(ValidatedJson(gen_with::<false>(m, p, (None, None)))));
         if let Poll::Ready(Ok(ValidatedJson(req))) = slot {
-            let _ = (o.2 .0 != 0).then(|| write_hot_sp(&mut req.sampling_params, o.1));
-            let mut seen = o.4;
-            let tail = text.get(o.3..).and_then(|s| {
+            if o.sp.0 != 0 {
+                write_hot_sp(&mut req.sampling_params, o.nums);
+            }
+            let mut seen = o.seen;
+            let tail = text.get(o.cold_off..).and_then(|s| {
                 let (mut cur, mut more) = (Cursor(s), true);
-                if o.2 .0 == 2 {
+                if o.sp.0 == 2 {
                     let k = cur.read_key()?;
-                    cur.sp(k, req.sampling_params.as_mut()?, o.2 .1)?;
+                    cur.sp(k, req.sampling_params.as_mut()?, o.sp.1)?;
                     more = cur.next_or_end(b'}')?;
                 }
                 while more {
@@ -1483,8 +1470,10 @@ pub(crate) mod fast_json {
                 cur.skip_ws();
                 cur.0.is_empty().then_some(())
             });
-            if o.3 == usize::MAX || tail.is_some() {
-                let _ = (seen & M_BIT == 0).then(|| req.model = default_unknown_model());
+            if o.cold_off == usize::MAX || tail.is_some() {
+                if seen & M_BIT == 0 {
+                    req.model = crate::common::default_unknown_model();
+                }
                 return true;
             }
         }
@@ -1499,16 +1488,18 @@ pub(crate) mod fast_json {
 
     /// Direct `Poll::Ready` fill path for [`GenerateRequest`], writing the hot
     /// `model`/`text`/`sampling_params` request directly into the caller's
-    /// return slot and outlining cold optional/fallback paths to avoid full
-    /// [`GenerateRequest`] initialization on the hot path.
+    /// return slot and outlining cold optional parsing into `fill_cold` to
+    /// skip full [`GenerateRequest`] initialization on the hot path.
     #[inline(always)]
     pub(crate) fn typed_poll_generate(bytes: axum::body::Bytes) -> GeneratePoll {
-        let (b, mut out) = (bytes.as_ref(), HotScan::default());
-        let Some((text, is_hot)) = from_utf8(b)
-            .ok()
-            .filter(|_| matches!(b, [b'{' | 0..=b' ', .., b'}' | 0..=b' ']))
-            .and_then(|t| scan_hot(b, &mut out).map(|h| (t, h)))
-        else {
+        let b: &[u8] = &bytes;
+        let ok = (b.first() == Some(&b'{') && b.last() == Some(&b'}'))
+            || matches!(b.trim_ascii(), [b'{', .., b'}']);
+        let Some(text) = ok.then(|| std::str::from_utf8(b).ok()).flatten() else {
+            return poll_stock_ready(bytes);
+        };
+        let mut out = HotScan::default();
+        let Some(is_hot) = scan_hot(text, &mut out) else {
             return poll_stock_ready(bytes);
         };
         if !is_hot {
@@ -1524,13 +1515,11 @@ pub(crate) mod fast_json {
             }
             return poll_stock_ready(bytes);
         }
-        let m = if out.4 & M_BIT != 0 {
-            text[out.0[0].0..out.0[0].1].to_owned()
-        } else {
-            default_unknown_model()
-        };
-        let p = text[out.0[1].0..out.0[1].1].to_owned();
-        let (sp, nums, z) = (out.2 .0, out.1, (None, None));
+        let [ms, ts] = out.spans;
+        let m = slice_opt(text, out.seen, M_BIT, ms)
+            .unwrap_or_else(crate::common::default_unknown_model);
+        let p = text[ts.0..ts.1].to_owned();
+        let (sp, nums, z) = (out.sp.0, out.nums, (None, None));
         drop(bytes);
         let res = if sp == 0 {
             Poll::Ready(Ok(ValidatedJson(gen_with::<false>(m, Some(p), z))))
