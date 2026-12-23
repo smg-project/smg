@@ -178,9 +178,10 @@ impl History {
         self.first = 0;
     }
 
-    pub(crate) fn fits_refill(&self, q: &VecDeque<EncodedBatch>, owed: &[EncodedBatch]) -> bool {
-        let bytes: usize = q.iter().chain(owed).map(|b| b.len() + ENTRY_OVERHEAD).sum();
-        q.len() + owed.len() <= self.max_batches && bytes <= self.max_bytes
+    pub(crate) fn fits_refill(&self, q: &[&EncodedBatch], owed: &[EncodedBatch]) -> bool {
+        let qb: usize = q.iter().map(|b| b.len() + ENTRY_OVERHEAD).sum();
+        let ob: usize = owed.iter().map(|b| b.len() + ENTRY_OVERHEAD).sum();
+        q.len() + owed.len() <= self.max_batches && qb + ob <= self.max_bytes
     }
 
     pub(crate) fn after(&self, cursor: u64) -> Result<Vec<EncodedBatch>, Window> {
