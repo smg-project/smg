@@ -2279,7 +2279,7 @@ impl Leases {
         }
         let pair = found.decode.map(|side| {
             #[cfg(feature = "controller")]
-            let side = side.replayed(dispatch.side, dispatch.target_index);
+            let side = side.replayed(dispatch.side, dispatch.target_index, record.issued_at, at);
             (side, counts.of_side(&side))
         });
         let booked = counts.of(record.target);
@@ -2289,7 +2289,7 @@ impl Leases {
         #[cfg(feature = "controller")]
         if let (Some(offer), Some((store, one))) = (offer, store) {
             let ended = found.decode.and_then(|decode| match dispatch.side {
-                // Expiry unbooked prefill; replay recounts only decode until prefill dispatches.
+                // The prefill holds no part on the listing until its own dispatch, if one comes.
                 Side::Decode => Some(Side::Prefill),
                 _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
             });
@@ -2341,7 +2341,12 @@ impl Leases {
             decode.side.state = LeaseState::ISSUED;
             #[cfg(feature = "controller")]
             {
-                decode.side = decode.side.replayed(dispatch.side, dispatch.target_index);
+                decode.side = decode.side.replayed(
+                    dispatch.side,
+                    dispatch.target_index,
+                    held.record.issued_at,
+                    at,
+                );
             }
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);

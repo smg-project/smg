@@ -60,10 +60,25 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
     }
+    let engine = issuing(world, &found.record.lease);
+    tell_once(world, found, said, listed, engine);
+}
+
+fn tell_once(
+    world: &StoreSnapshot,
+    found: &Sides,
+    said: Said,
+    listed: &impl Fn(WorkerId, u16) -> bool,
+    issuing: Option<Stood<'_>>,
+) {
     let booked = found.record.picked.booked();
-    let replayed = found.decode.and_then(DecodeSide::replayed_at);
+    let replayed = found.decode.and_then(|decode| {
+        decode
+            .replayed_at()
+            .or_else(|| decode.reissued_at(found.record.issued_at))
+    });
     let hearers = Hearers {
-        issuing: issuing(world, &found.record.lease),
+        issuing,
         sends: world.spec().engine(),
         listed,
         dispatched: |side| {
@@ -391,6 +406,24 @@ fn end_released(world: &StoreSnapshot, found: &Sides, said: &Said) {
     });
 }
 
+struct CountOnUnwind<'a, L: Fn(WorkerId, u16) -> bool> {
+    world: &'a StoreSnapshot,
+    again: &'a Sides,
+    said: Said,
+    listed: &'a L,
+    armed: bool,
+}
+
+impl<L: Fn(WorkerId, u16) -> bool> Drop for CountOnUnwind<'_, L> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.armed {
+            tell_once(self.world, self.again, self.said, self.listed, None);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn tell_again(
@@ -401,19 +434,28 @@ fn tell_again(
     listed: &impl Fn(WorkerId, u16) -> bool,
 ) {
     let engine = issuing(world, &found.record.lease);
-    let again = issued_again(world, engine, found, said, at, listed);
-    tell(world, &again, said, listed);
+    let again = found.issued_again();
+    let mut unwind = CountOnUnwind {
+        world,
+        again: &again,
+        said,
+        listed,
+        armed: false,
+    };
+    issued_again(world, engine, &again, said, at, listed, &mut unwind.armed);
+    unwind.armed = false;
+    tell_once(world, &again, said, listed, engine);
 }
 
 fn issued_again(
     world: &StoreSnapshot,
     engine: Option<Stood<'_>>,
-    found: &Sides,
+    again: &Sides,
     said: Said,
     at: Instant,
     listed: &impl Fn(WorkerId, u16) -> bool,
-) -> Sides {
-    let again = found.issued_again();
+    armed: &mut bool,
+) {
     let index_zero = matches!(
         said,
         Said::Dispatched(d, _) if d.side == Side::Decode && d.target_index == 0
@@ -439,6 +481,7 @@ fn issued_again(
             }
         }
     });
+    *armed = true;
     if let Some(engine) = engine {
         again.with_issues(|lease, decision| {
             if lease_events::stages_hear(decision, lease.side) {
@@ -446,7 +489,6 @@ fn issued_again(
             }
         });
     }
-    again
 }
 
 /// A stage reads a date far behind its newest issue as a clock that went back, so a later issue

@@ -258,7 +258,7 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
 
 #[cfg(feature = "controller")]
 #[test]
-fn a_replayed_decode_is_not_restored_and_a_restored_decode_is_not_replayed() {
+fn the_replayed_and_restored_marks_do_not_read_as_each_other() {
     let store = hosted(MemoryStore::new());
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
     let (id, t0) = (LeaseId(1), Instant::now());
@@ -298,5 +298,60 @@ fn a_replayed_decode_is_not_restored_and_a_restored_decode_is_not_replayed() {
         restored.replayed_at(),
         None,
         "a restored decode must not carry the replayed mark"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_prefill_replayed_decode_dates_only_index_zero_without_setting_issued_after() {
+    let store = hosted(MemoryStore::new());
+    let (p, d0, d1) = (
+        ready(&store, "http://p:1"),
+        ready(&store, "http://d:1"),
+        ready(&store, "http://d:2"),
+    );
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    let (record, decode) = pair(id.0, p, &[d0, d1], t0);
+    store.issue_pair(record, decode).expect("the key is free");
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    let reissued = end + Duration::from_secs(5);
+    assert!(store.dispatched(
+        GatewayId(1),
+        id,
+        Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            since_decision_micros: 0,
+        },
+        reissued,
+    ));
+    let held = store.sides(GatewayId(1), id).expect("pair on file");
+    let decode = held.decode.expect("decode side");
+    assert_eq!(decode.picked.issued_after(), 0);
+    let dated = decode
+        .reissued_at(held.record.issued_at)
+        .expect("reissue instant recorded");
+    assert!(dated <= reissued && reissued.duration_since(dated) < Duration::from_micros(2));
+
+    assert!(store.dispatched(
+        GatewayId(1),
+        id,
+        Dispatch {
+            side: Side::Decode,
+            target_index: 1,
+            since_decision_micros: 0,
+        },
+        reissued + Duration::from_secs(1),
+    ));
+    let moved = store
+        .sides(GatewayId(1), id)
+        .and_then(|sides| sides.decode)
+        .expect("moved decode");
+    assert_eq!(
+        moved.reissued_at(held.record.issued_at),
+        None,
+        "an alternate decode target is dated by its own dispatch, not prefill reissue"
     );
 }
