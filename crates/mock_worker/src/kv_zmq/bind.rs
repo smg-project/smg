@@ -3,13 +3,10 @@ use zeromq::{prelude::Socket, PubSocket, RouterSocket};
 
 use super::KvZmqConfig;
 
+pub(super) type Sock = (PubSocket, Option<RouterSocket>);
+
 /// Bound PUB and optional replay ROUTER sockets, decoupled from transport types.
-pub struct BoundPublisher {
-    endpoint: String,
-    replay_endpoint: Option<String>,
-    pub(super) publisher: PubSocket,
-    pub(super) replay: Option<RouterSocket>,
-}
+pub struct BoundPublisher(String, Option<String>, pub(super) Sock);
 
 fn advertised(ep: &str) -> String {
     ep.replace("tcp://0.0.0.0:", "tcp://127.0.0.1:")
@@ -18,11 +15,11 @@ fn advertised(ep: &str) -> String {
 
 impl BoundPublisher {
     pub fn endpoint(&self) -> &str {
-        &self.endpoint
+        &self.0
     }
 
     pub fn replay_endpoint(&self) -> Option<&str> {
-        self.replay_endpoint.as_deref()
+        self.1.as_deref()
     }
 
     /// Build the handshake [`KvEventsConfig`], rewriting wildcard bind hosts to loopback.
@@ -30,8 +27,8 @@ impl BoundPublisher {
         KvEventsConfig {
             enable_kv_cache_events: true,
             publisher: "zmq".to_string(),
-            endpoint: advertised(&self.endpoint),
-            replay_endpoint: self.replay_endpoint.as_deref().map(advertised),
+            endpoint: advertised(&self.0),
+            replay_endpoint: self.1.as_deref().map(advertised),
             buffer_steps: u32::try_from(cfg.buffer_steps.max(1)).unwrap_or(u32::MAX),
             hwm: 0,
             max_queue_size: 0,
@@ -40,46 +37,40 @@ impl BoundPublisher {
     }
 
     pub async fn close(self) {
-        let _ = self.publisher.close().await;
-        if let Some(router) = self.replay {
+        let _ = self.2 .0.close().await;
+        if let Some(router) = self.2 .1 {
             let _ = router.close().await;
+        }
+    }
+}
+
+async fn bind_endpoints(pub_ep: &str, rep_ep: Option<&str>) -> Result<BoundPublisher, String> {
+    let mut p = PubSocket::new();
+    let ep = match p.bind(pub_ep).await {
+        Ok(b) => b.to_string(),
+        Err(e) => return Err(format!("kv-events publisher failed to bind {pub_ep}: {e}")),
+    };
+    let Some(rep) = rep_ep else {
+        return Ok(BoundPublisher(ep, None, (p, None)));
+    };
+    let mut r = RouterSocket::new();
+    match r.bind(rep).await {
+        Ok(b) => Ok(BoundPublisher(ep, Some(b.to_string()), (p, Some(r)))),
+        Err(e) => {
+            let _ = p.close().await;
+            Err(format!("kv-events replay failed to bind {rep}: {e}"))
         }
     }
 }
 
 /// Bind PUB and optional replay ROUTER sockets on the configured host and ports.
 pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
-    let (mut publisher, ep) = (PubSocket::new(), cfg.pub_endpoint());
-    let endpoint = match publisher.bind(&ep).await {
-        Ok(b) => b.to_string(),
-        Err(e) => return Err(format!("kv-events publisher failed to bind {ep}: {e}")),
-    };
-    let (mut replay, mut replay_endpoint) = (None, None);
-    if let Some(ep) = cfg.replay_endpoint() {
-        let mut router = RouterSocket::new();
-        match router.bind(&ep).await {
-            Ok(b) => (replay, replay_endpoint) = (Some(router), Some(b.to_string())),
-            Err(e) => {
-                let _ = publisher.close().await;
-                return Err(format!("kv-events replay failed to bind {ep}: {e}"));
-            }
-        }
-    }
-    Ok(BoundPublisher {
-        endpoint,
-        replay_endpoint,
-        publisher,
-        replay,
-    })
+    bind_endpoints(&cfg.pub_endpoint(), cfg.replay_endpoint().as_deref()).await
 }
 
 /// Bind a PUB socket and optional replay ROUTER socket on `tcp://127.0.0.1:0`.
 pub async fn bind_ephemeral(replay: bool) -> Result<BoundPublisher, String> {
-    bind(&KvZmqConfig {
-        replay_port: replay.then_some(0),
-        ..Default::default()
-    })
-    .await
+    bind_endpoints("tcp://127.0.0.1:0", replay.then_some("tcp://127.0.0.1:0")).await
 }
 
 #[cfg(test)]
@@ -254,12 +245,11 @@ mod tests {
         );
         bound_v4.close().await;
 
-        let synth_v6 = BoundPublisher {
-            endpoint: "tcp://[::]:19100".to_string(),
-            replay_endpoint: Some("tcp://[::]:19110".to_string()),
-            publisher: PubSocket::new(),
-            replay: None,
-        };
+        let synth_v6 = BoundPublisher(
+            "tcp://[::]:19100".to_string(),
+            Some("tcp://[::]:19110".to_string()),
+            (PubSocket::new(), None),
+        );
         let hs_v6_synth = synth_v6.handshake_config(&cfg);
         assert_eq!(hs_v6_synth.endpoint, "tcp://[::1]:19100");
         assert_eq!(
@@ -688,9 +678,9 @@ mod tests {
             (vec![group("full_attention", 64)], "invalid sliding_window"),
             (
                 vec![KvCacheGroup::full_attention(), group("mla_attention", 0)],
-                "2 main",
+                "at most one group is the main-attention group",
             ),
-            (vec![group("mamba", 0)], "0 main"),
+            (vec![group("mamba", 0)], "starts with a window group"),
         ];
         for (groups, expected) in invalid_cases {
             let pub_port = alloc_non_ephemeral_port(2);

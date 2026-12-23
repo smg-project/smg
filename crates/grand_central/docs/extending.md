@@ -655,8 +655,7 @@ It reads its parameters there, and it can ask two things more.
 
 - Where the profile sets `sent_report_delay_ms`, the report that ends a send is sampled at least that long after it.
 
-- In a standalone controller's decision the report is its load monitor's.
-  A spec that holds a stage that keeps reports is given none yet, so there no report ends a send.
+- In a standalone controller's decision the report is its load monitor's, kept after the load task tells any stage that keeps reports.
 
 - A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones.
   A folded send counts on, and stops counting when the newest send of its fold does.
@@ -863,7 +862,10 @@ stages.scorer_with("least-pending", |build| {
   It reads the fallback's answer once, where it is made.
   A load report told to such a stage goes to the fallback alone: the plugin hears none of it.
 
-- A controller tells none yet: under it a spec that holds such a stage reads no load report, in any of its profiles.
+- A standalone controller delivers each worker's new report from its load task, across worker updates and spec reloads, before keeping that snapshot for decisions.
+
+- On a controller, `keeps_loads` callbacks run serially outside the holder's turn and store locks.
+  Reading worker rows from `on_signal` does not deadlock concurrent writes, though blocking delays later callbacks.
 
 - At each load snapshot it takes, `InProcess` tells the reports whose sample instant is new, before it keeps the snapshot for its decisions.
   It tells them for the workers its task follows in the host's registry.

@@ -917,34 +917,32 @@ impl Config {
         self.bootstrap_base_port?.checked_add(index)
     }
 
-    pub(crate) fn check_kv_zmq_ports(&self, min_slots: u64) -> Result<(), String> {
-        let replay = self.kv_events_zmq_replay_base_port;
+    pub(crate) fn check_kv_zmq_ports(&self, n: u64) -> Result<Option<(u16, Option<u16>)>, String> {
+        let rb = self.kv_events_zmq_replay_base_port;
         let Some(pub_base) = self.kv_events_zmq_base_port else {
             let e = "--kv-events-zmq-replay-base-port requires --kv-events-zmq-base-port";
-            return replay.map_or(Ok(()), |_| Err(e.into()));
+            return rb.map_or(Ok(None), |_| Err(e.into()));
         };
         if !self.engine.prefix_cache {
             return Err("--kv-events-zmq-base-port needs --prefix-cache true".into());
         } else if self.grpc_dp_size > 1 {
             return Err("--grpc-dp-size above 1 does not publish ZMQ KV events".into());
-        } else if pub_base == 0 || replay == Some(0) {
+        } else if pub_base == 0 || rb == Some(0) {
             return Err("--kv-events-zmq-{base,replay-base}-port must be non-zero".into());
         }
         let (g, z) = (self.grpc_count, self.zmq_count);
         let z_slots = u64::from(z > 0) * (u64::from(self.zmq_start_index) + u64::from(z));
         // Reserve 0..zmq_start_index for lower sibling ranks sharing the same host/bases.
-        let slots = (u64::from(g.max(u16::from(z == 0))) + z_slots).max(min_slots);
+        let slots = (u64::from(g.max(u16::from(z == 0))) + z_slots).max(n);
         let (ps, last, max) = (u64::from(pub_base), slots - 1, u64::from(u16::MAX));
-        let (pe, rr) = match replay.map(u64::from) {
+        let (pe, rr) = match rb.map(u64::from) {
             None => (ps + last * 2 + u64::from(self.kv_events_replay), None),
             Some(r) => (ps + last, self.kv_events_replay.then_some((r, r + last))),
         };
-        let reason = if pe > max || rr.is_some_and(|(_, re)| re > max) {
-            "port overflows u16"
-        } else if rr.is_some_and(|(rs, re)| ps <= re && rs <= pe) {
-            "PUB/replay overlap"
-        } else {
-            return Ok(());
+        let reason = match rr {
+            _ if pe > max || rr.is_some_and(|(_, re)| re > max) => "port overflows u16",
+            Some((rs, re)) if ps <= re && rs <= pe => "PUB/replay overlap",
+            _ => return Ok(Some((pub_base, rb))),
         };
         let r = rr.map(|(a, b)| format!(", --kv-events-zmq-replay-base-port {a}..={b}"));
         let s = r.as_deref().unwrap_or("");
@@ -954,11 +952,10 @@ impl Config {
 
     /// ZMQ KV-event publisher config for flat slot `index` (gRPC workers first, then ZMQ ranks).
     pub fn try_kv_zmq_for(&self, index: u32, dp_rank: i32) -> Result<Option<KvZmqConfig>, String> {
-        self.check_kv_zmq_ports(u64::from(index) + 1)?;
-        let (Some(base), true) = (self.kv_events_zmq_base_port, self.realistic) else {
+        let slot = u64::from(index);
+        let (Some((base, r)), true) = (self.check_kv_zmq_ports(slot + 1)?, self.realistic) else {
             return Ok(None);
         };
-        let (r, slot) = (self.kv_events_zmq_replay_base_port, u64::from(index));
         let port = (u64::from(base) + slot * (u64::from(r.is_none()) + 1)) as u16;
         let rp = r.map_or_else(|| u64::from(port) + 1, |rb| u64::from(rb) + slot) as u16;
         let several_ranks = index >= self.grpc_count as u32 && (dp_rank > 0 || self.zmq_count > 1);
@@ -1089,26 +1086,7 @@ fn parse_kv_cache_groups(raw: String, flag: &str) -> Result<Vec<KvCacheGroup>, S
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if groups.is_empty() || groups.len() > 8 {
-        return Err(format!("{flag} takes one to eight groups"));
-    }
-    let main = groups
-        .iter()
-        .filter(|group| KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str()))
-        .count();
-    if main > 1 {
-        return Err(format!(
-            "{flag}: at most one group is the main-attention group (one of {}), at any index; got {main}",
-            KvCacheGroup::MAIN_KINDS.join(", ")
-        ));
-    }
-    if main == 0 && !KvCacheGroup::WINDOW_KINDS.contains(&groups[0].kind.as_str()) {
-        return Err(format!(
-            "{flag}: a model without a main-attention group starts with a window group (one of {}), not {}",
-            KvCacheGroup::WINDOW_KINDS.join(", "),
-            groups[0].kind
-        ));
-    }
+    KvCacheGroup::validate(&groups).map_err(|e| format!("{flag}: {e}"))?;
     Ok(groups)
 }
 
@@ -1221,10 +1199,8 @@ pub fn usage() -> String {
                                 or Messages request adds where it stands; set, the generate\n\
                                 routes take a body past 2 MiB (default 0)\n\
        --kv-events-zmq-base-port <port>  ZMQ KV-event publishers (needs --prefix-cache true):\n\
-                                stride-2 (base+2i PUB, base+2i+1 ROUTER), or base+i with\n\
-                                --kv-events-zmq-replay-base-port\n\
-       --kv-events-zmq-replay-base-port <port>  contiguous ROUTER replay base (replay_base+i;\n\
-                                needs --kv-events-zmq-base-port)\n\
+                                stride-2 (base+2i/+1), or base+i with replay-base below\n\
+       --kv-events-zmq-replay-base-port <port>  contiguous replay base (replay_base+i)\n\
        --kv-events-replay <bool>  serve replay requests on the ROUTER port (default true)\n\
        --kv-events-topic <s>    topic frame (default empty, as vLLM)\n\
        --kv-events-buffer-steps <n>  batches kept for replay (default 10000)\n\
@@ -1864,6 +1840,10 @@ mod tests {
             (
                 "full_attention,mla_attention",
                 "at most one group is the main-attention group",
+            ),
+            (
+                "full_attention,mamba,mamba,mamba,mamba,mamba,mamba,mamba,mamba",
+                "takes one to eight groups",
             ),
         ] {
             let err = with(&["--kv-cache-groups", spec]).expect_err(spec);

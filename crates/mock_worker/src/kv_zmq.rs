@@ -141,17 +141,16 @@ fn check_compat(prefix_cache: bool, g: &[KvCacheGroup], wire: Wire) -> io::Resul
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
 
-pub(crate) async fn run_logged(e: Engine, (c, b): Bound, stop: impl Future<Output = ()>) {
-    if let Err(err) = run_until(e, c, b, stop).await {
-        tracing::error!("{err}");
-    }
+pub(crate) async fn run_logged<T>(e: Engine, (c, b): Bound, s: impl Future<Output = T>) {
+    let res = run_until(e, c, b, futures::FutureExt::map(s, |_| ())).await;
+    let _ = res.inspect_err(|err| tracing::error!("{err}"));
 }
 
 /// Bind the sockets and publish the engine's events until its event channel
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        run_logged(engine, (cfg, bound), std::future::pending()).await;
+        run_logged(engine, (cfg, bound), std::future::pending::<()>()).await;
     }
 }
 
@@ -168,8 +167,7 @@ pub async fn run_until(
     mut bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let (en, gs) = (engine.kv_enabled(), engine.kv_cache_groups_config());
-    if let Err(e) = check_compat(en, gs, cfg.wire) {
+    if let Err(e) = check_compat(engine.kv_enabled(), engine.kv_groups(), cfg.wire) {
         bound.close().await;
         return Err(e);
     }
@@ -184,7 +182,7 @@ pub async fn run_until(
     tokio::select! {
         biased;
         () = shutdown => {}
-        () = run(engine, cfg, &mut bound.publisher, &mut bound.replay) => {}
+        () = run(engine, cfg, &mut bound.2 .0, &mut bound.2 .1) => {}
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
@@ -217,18 +215,9 @@ async fn run(
     }
     'outer: loop {
         tokio::select! {
-            biased;
             item = events.next() => {
                 let Some(item) = item else { break };
-                if item.generation != generation {
-                    generation = item.generation;
-                    state.restart();
-                }
-                for message in state.released(&item) {
-                    if let Err(e) = publisher.send(message).await {
-                        tracing::warn!("kv-events publish failed: {e}");
-                    }
-                }
+                forward(&mut state, &mut generation, publisher, &item).await;
             }
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
@@ -239,18 +228,9 @@ async fn run(
                     let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
                     loop {
                         tokio::select! {
-                            biased;
                             ev = events.next() => {
                                 let Some(item) = ev else { break 'outer };
-                                if item.generation != generation {
-                                    generation = item.generation;
-                                    state.restart();
-                                }
-                                for message in state.released(&item) {
-                                    if let Err(e) = publisher.send(message).await {
-                                        tracing::warn!("kv-events publish failed: {e}");
-                                    }
-                                }
+                                forward(&mut state, &mut generation, publisher, &item).await;
                             }
                             res = &mut send => {
                                 let Err(e) = res else { break };
@@ -262,6 +242,17 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+async fn forward(s: &mut Publisher, g: &mut u64, p: &mut PubSocket, item: &Published) {
+    if item.generation != *g {
+        *g = item.generation;
+        s.restart();
+    }
+    for msg in s.released(item) {
+        let res = p.send(msg).await;
+        let _ = res.inspect_err(|e| tracing::warn!("kv-events publish failed: {e}"));
     }
 }
 

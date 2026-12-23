@@ -456,21 +456,28 @@ impl KvCacheGroup {
 
     pub(crate) fn validate(groups: &[Self]) -> Result<(), String> {
         if !(1..=8).contains(&groups.len()) {
-            return Err(format!("1..=8 cache groups required, got {}", groups.len()));
+            return Err(format!("takes one to eight groups, got {}", groups.len()));
         }
-        let mut main = 0usize;
-        for g in groups {
+        let main = groups.iter().try_fold(0usize, |m, g| {
             let k = g.kind.as_str();
             let w = Self::WINDOW_KINDS.contains(&k);
             match (w, Self::UNWINDOWED_KINDS.contains(&k), g.sliding_window > 0) {
-                (false, false, _) => return Err(format!("unknown cache group kind {k:?}")),
-                (w, _, has) if w != has => return Err(format!("invalid sliding_window for {k}")),
-                _ => main += usize::from(Self::MAIN_KINDS.contains(&k)),
+                (false, false, _) => Err(format!("unknown cache group kind {k:?}")),
+                (w, _, has) if w != has => Err(format!("invalid sliding_window for {k}")),
+                _ => Ok(m + usize::from(Self::MAIN_KINDS.contains(&k))),
             }
+        })?;
+        let first = groups[0].kind.as_str();
+        let (m, w) = (Self::MAIN_KINDS.join(", "), Self::WINDOW_KINDS.join(", "));
+        match (main, Self::WINDOW_KINDS.contains(&first)) {
+            (2.., _) => Err(format!(
+                "at most one group is the main-attention group (one of {m}), at any index; got {main}"
+            )),
+            (0, false) => Err(format!(
+                "a model without a main-attention group starts with a window group (one of {w}), not {first}"
+            )),
+            _ => Ok(()),
         }
-        let ok = main <= 1 && (main > 0 || Self::WINDOW_KINDS.contains(&groups[0].kind.as_str()));
-        ok.then_some(())
-            .ok_or_else(|| format!("invalid cache group layout ({main} main)"))
     }
 
     fn retains(&self, index: usize, boundary_block: usize, block_size: usize) -> bool {
@@ -1444,7 +1451,7 @@ impl Engine {
         self.shared.prefix_cache
     }
 
-    pub(crate) fn kv_cache_groups_config(&self) -> &[KvCacheGroup] {
+    pub(crate) fn kv_groups(&self) -> &[KvCacheGroup] {
         &self.shared.kv_cache_groups
     }
 

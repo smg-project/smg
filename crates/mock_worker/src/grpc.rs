@@ -267,7 +267,7 @@ async fn serve_on(
     }
     let kv_zmq = match addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port)) {
         Some(i) => cfg.try_kv_zmq_for(u32::from(i), 0),
-        None => cfg.check_kv_zmq_ports(1).map(|()| None),
+        None => cfg.check_kv_zmq_ports(1).map(|_| None),
     };
     // Bound before the worker joins the fleet and serves, as an engine's bootstrap server is up
     // when its health answers.
@@ -297,9 +297,8 @@ async fn serve_on(
     let ranks = Rank::spawn_all(&cfg, &name);
     let (kv_stop, kv_stop_rx) = oneshot::channel();
     let kv_task = ranks.first().zip(kv_bound).map(|(r, kv)| {
-        let stop = futures::FutureExt::map(kv_stop_rx, |_| ());
         #[expect(clippy::disallowed_methods, reason = "joined before serve_on returns")]
-        tokio::spawn(kv_zmq::run_logged(r.engine.clone(), kv, stop))
+        tokio::spawn(kv_zmq::run_logged(r.engine.clone(), kv, kv_stop_rx))
     });
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
