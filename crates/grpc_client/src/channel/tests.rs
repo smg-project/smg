@@ -3567,6 +3567,392 @@ async fn prepare_sibling_reports_out_of_range_on_instance_change_even_when_sibli
     accept_task.abort();
 }
 
+#[tokio::test]
+async fn direct_kv_subscription_rejects_unverified_replacement_after_same_vip_redial() {
+    use std::sync::PoisonError;
+
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let handles_srv = Arc::clone(&handles);
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let gate_srv = Arc::clone(&gate);
+    #[expect(clippy::disallowed_methods, reason = "test same-VIP redial server")]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let gate_conn = Arc::clone(&gate_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            let h = tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                let mut held = Vec::new();
+                while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    if conn_idx == 2 {
+                        let gate_pair = gate_conn
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        if let Some((tx, rx)) = gate_pair {
+                            let _ = tx.send(());
+                            held.push(respond);
+                            let _ = rx.await;
+                            break;
+                        }
+                    }
+                    let id = if conn_idx == 1 { "pod-a" } else { "pod-b" };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+            });
+            handles_srv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(h);
+        }
+    });
+
+    let mut primary =
+        Channel::unconnected(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT).expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects to pod-a");
+
+    let sub_ch = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test direct KV subscription")]
+    let sub_task = tokio::spawn(async move { sub_ch.kv_channel(Some(true)).await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("sibling probe entered")
+        .expect("entered signal");
+
+    // Cut pod-a primary and redial behind the same VIP onto pod-b while sibling probe is paused.
+    handles
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(0)
+        .abort();
+    primary
+        .shared
+        .live()
+        .expect("live primary")
+        .end
+        .closed
+        .store(true, Ordering::Release);
+    if call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .is_err()
+    {
+        call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+            .await
+            .expect("primary redials to pod-b");
+    }
+
+    let err = tokio::time::timeout(Duration::from_secs(5), sub_task)
+        .await
+        .expect("direct subscription finishes")
+        .expect("direct subscription joins")
+        .map(|_| ())
+        .expect_err("direct KV subscription must reject unverified replacement primary after same-VIP redial");
+    assert_eq!(
+        err.code(),
+        tonic::Code::Unavailable,
+        "same-VIP redial mid-probe must return Unavailable to force re-verification: {err:?}"
+    );
+
+    let retry_err = primary
+        .kv_channel(Some(true))
+        .await
+        .map(|_| ())
+        .expect_err("retry against pod-b must report instance change");
+    assert_eq!(
+        retry_err.code(),
+        tonic::Code::OutOfRange,
+        "re-verification against pod-b must emit OutOfRange before cursor replay: {retry_err:?}"
+    );
+
+    drop(release_tx);
+    accept_task.abort();
+    for h in handles
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain(..)
+    {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn late_sibling_probe_failure_cannot_teardown_verified_sibling() {
+    use std::sync::PoisonError;
+
+    use http_body_util::BodyExt as _;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (fail_tx, fail_rx) = oneshot::channel::<()>();
+    let (finish_hold_tx, finish_hold_rx) = oneshot::channel::<()>();
+    let probe_gate = Arc::new(Mutex::new(Some((entered_tx, fail_rx))));
+    let hold_gate = Arc::new(Mutex::new(Some(finish_hold_rx)));
+    let probe_gate_srv = Arc::clone(&probe_gate);
+    let hold_gate_srv = Arc::clone(&hold_gate);
+    #[expect(clippy::disallowed_methods, reason = "test concurrent probe server")]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let p_gate = Arc::clone(&probe_gate_srv);
+            let h_gate = Arc::clone(&hold_gate_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                let mut sib_probes = 0usize;
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let path = req.uri().path().to_owned();
+                    if conn_idx == 2 && path == "/grpc.health.v1.Health/Check" {
+                        sib_probes += 1;
+                        if sib_probes == 1 {
+                            if let Some((tx, rx)) =
+                                p_gate.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                let _ = tx.send(());
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "delayed probe reset"
+                                )]
+                                tokio::spawn(async move {
+                                    let _ = rx.await;
+                                    respond.send_reset(h2::Reason::CANCEL);
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    if path.ends_with("/Hold") {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(&[0; 5]), false);
+                            let rx = h_gate.lock().unwrap_or_else(PoisonError::into_inner).take();
+                            #[expect(clippy::disallowed_methods, reason = "held test stream")]
+                            tokio::spawn(async move {
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                                let _ = send.send_data(Bytes::from_static(&[0; 5]), false);
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                let _ = send.send_trailers(trailers);
+                            });
+                        }
+                        continue;
+                    }
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects");
+
+    let ch1 = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test late-failing probe task")]
+    let late = tokio::spawn(async move { ch1.kv_channel(Some(true)).await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("probe 1 entered")
+        .expect("entered signal");
+
+    let mut verified = primary
+        .kv_channel(Some(true))
+        .await
+        .expect("caller 2 verifies sibling");
+    assert!(
+        !Arc::ptr_eq(&verified.shared, &primary.shared),
+        "caller 2 must isolate onto the sibling"
+    );
+    assert_eq!(verified.shared.dials.load(Ordering::Acquire), 1);
+
+    let hold_resp = call(
+        &mut verified,
+        request("/s/Hold", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("verified sibling opens stream");
+    let mut body = hold_resp.into_body();
+    let frame1 = body.frame().await.expect("frame 1").expect("ok frame 1");
+    assert!(frame1.is_data());
+
+    let _ = fail_tx.send(());
+    let late_res = tokio::time::timeout(Duration::from_secs(5), late)
+        .await
+        .expect("late probe finishes")
+        .expect("late probe joins")
+        .map(|_| ());
+    assert!(
+        late_res.is_ok(),
+        "late probe failure must complete cleanly without error: {late_res:?}"
+    );
+
+    assert!(
+        primary.shared.peer().mode == super::SiblingMode::Verified,
+        "late probe failure must not overwrite Verified mode with Shared"
+    );
+
+    let _ = finish_hold_tx.send(());
+    let frame2 = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("second frame arrives on verified sibling stream")
+        .expect("stream not terminated early")
+        .expect("verified sibling stream must not be aborted by late probe failure");
+    assert!(frame2.is_data());
+
+    call(
+        &mut verified,
+        request("/s/Ping", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("verified sibling stays healthy for subsequent calls");
+    assert_eq!(
+        verified.shared.dials.load(Ordering::Acquire),
+        1,
+        "verified sibling must not be torn down or redialed"
+    );
+
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn transient_sibling_probe_error_logs_redacted_peer_and_retries_isolation() {
+    use tracing::subscriber::NoSubscriber;
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(Capture(Arc::clone(&logs)));
+    let _second = tracing::Dispatch::new(NoSubscriber::default());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server with transient sibling refusal"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            if idx == 2 {
+                drop(io);
+                continue;
+            }
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let primary = Channel::unconnected_with(
+        &format!("grpc://user:top-secret-pw@{addr}"),
+        DEFAULT_CONNECT_TIMEOUT,
+        &dial,
+    )
+    .expect("channel");
+
+    assert_eq!(
+        primary.prepare_sibling().await.map_err(|e| e.code()),
+        Ok(false),
+        "transient sibling probe error must fall back cleanly to shared primary channel"
+    );
+    let round1 = primary
+        .kv_channel(Some(true))
+        .await
+        .expect("round 1 subscribe stays on primary");
+    assert!(
+        Arc::ptr_eq(&round1.shared, &primary.shared),
+        "round 1 after Ok(false) prepare must subscribe on primary"
+    );
+
+    assert_eq!(
+        primary.prepare_sibling().await.map_err(|e| e.code()),
+        Ok(true),
+        "subsequent prepare_sibling must retry and isolate after transient sibling probe error"
+    );
+    let round2 = primary
+        .kv_channel(Some(true))
+        .await
+        .expect("round 2 subscribe isolates on sibling");
+    assert!(
+        !Arc::ptr_eq(&round2.shared, &primary.shared),
+        "round 2 after Ok(true) prepare must subscribe on isolated sibling"
+    );
+
+    let captured = logs.lock().expect("captured logs");
+    let peer = addr.to_string();
+    assert!(
+        captured
+            .iter()
+            .any(|m| m.contains("KV sibling identity probe") && m.contains(&peer)),
+        "transient probe failure must warn with redacted peer {peer}: {captured:?}"
+    );
+    for msg in captured.iter() {
+        assert!(
+            !msg.contains("top-secret-pw") && !msg.contains("user"),
+            "log line must redact URL userinfo: {msg}"
+        );
+    }
+
+    accept_task.abort();
+}
+
 struct StalledWriteIo {
     dropped: Arc<AtomicBool>,
 }

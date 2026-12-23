@@ -919,14 +919,28 @@ impl Rounds {
         let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
         // ZMQ stays rank-pinned; shared gRPC streams name no rank.
         let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
-        let isolated = tokio::select!(
-            p = backend_client.prepare_kv_events_channel() => match p {
-                Ok(i) => { if !i { liveness::on_sibling_ended(sub.roster.load().all(), false); } i }
-                Err(e) if e.code() == tonic::Code::OutOfRange => { liveness::on_sibling_ended(sub.roster.load().all(), true); return Round::Again; }
-                Err(e) => { warn!(worker_url = %Endpoint::redacted_str(worker_url), error = %e, "Failed to prepare KV event channel, retrying"); return Round::Backoff; }
-            },
+        let prepared = tokio::select! {
+            p = backend_client.prepare_kv_events_channel() => p,
             _ = &mut *shutdown_rx => return Round::Shutdown,
-        );
+        };
+        let isolated = match prepared {
+            Ok(isolated) => isolated,
+            Err(e) if e.code() == tonic::Code::OutOfRange => {
+                liveness::on_sibling_ended(sub.roster.load().all(), true);
+                return Round::Again;
+            }
+            Err(e) => {
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    error = %e,
+                    "Failed to prepare KV event channel, retrying"
+                );
+                return Round::Backoff;
+            }
+        };
+        if !isolated {
+            liveness::on_sibling_ended(sub.roster.load().all(), false);
+        }
         let g = isolated.then(|| Arc::new(AtomicU64::new(0)));
         kv_contact(None, g.as_ref(), &sub.roster);
         let subscribed = subscribe_with_resync(
