@@ -8340,14 +8340,16 @@ mod pool_tests {
         };
         let depth_ok = depth_body(127);
         let depth_err = depth_body(128);
-        let elem_depth_body = |depth: usize| -> String {
+        let elem_depth_body = |key: &str, depth: usize| -> String {
             let (open, close) = ("[".repeat(depth - 6), "]".repeat(depth - 6));
             format!(
-                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"x":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"{key}":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
             )
         };
-        let elem_depth_ok = elem_depth_body(127);
-        let elem_depth_err = elem_depth_body(128);
+        let elem_depth_ok = elem_depth_body("x", 127);
+        let elem_depth_err = elem_depth_body("x", 128);
+        let elem_depth_esc_ok = elem_depth_body(r"\u0078", 127);
+        let elem_depth_esc_err = elem_depth_body(r"\u0078", 128);
         assert!(
             stock::<CreateMessageRequest>(Bytes::copy_from_slice(elem_depth_ok.as_bytes())).is_ok()
         );
@@ -8388,8 +8390,25 @@ mod pool_tests {
             "A".repeat(2500)
         );
         let singleton_rows: String = (0..130).map(|_| "[0]").collect::<Vec<_>>().join(",");
+        let pair_rows: String = (0..130).map(|_| "[0,1]").collect::<Vec<_>>().join(",");
         let tool_use_singletons = format!(
-            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"m","input":{{"rows":[{singleton_rows}]}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"m","input":{{"rows":[{singleton_rows}],"pairs":[{pair_rows}]}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+        );
+        let many_reversed_msgs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
+            "p".repeat(4000),
+            (0..200)
+                .map(|_| r#"{"content":"hi","role":"user"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let many_unknown_objs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}}],{}}}"#,
+            "p".repeat(4000),
+            (0..200)
+                .map(|i| format!(r#""k{i}":{{}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
         );
         let structured_blocks = r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"Check Boston\n\"now\"","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"step 1","signature":"sig"},{"type":"thinking","thinking":"step 2","signature":null},{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"location":"Boston, MA","unit":"celsius","nums":[0,42,-1,0.5,1e2],"flags":{"a":true,"b":false,"c":null}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","is_error":false,"content":[{"type":"text","text":"18 C"}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}]}"#;
         let objs130: String = (0..130)
@@ -8461,7 +8480,10 @@ mod pool_tests {
             structured_blocks,
             tool_use_130.as_str(),
             tool_use_singletons.as_str(),
+            many_reversed_msgs.as_str(),
+            many_unknown_objs.as_str(),
             elem_depth_ok.as_str(),
+            elem_depth_esc_ok.as_str(),
             cold_block_depth_ok.as_str(),
             tr_inner_cc_depth_ok.as_str(),
             text_space_after_colon,
@@ -8484,6 +8506,11 @@ mod pool_tests {
                 assert!(rows
                     .iter()
                     .all(|r| r.as_array().is_some_and(|a| a.capacity() == 1)));
+                let pairs = tu.input["pairs"].as_array().expect("pairs array");
+                assert_eq!(pairs.len(), 130);
+                assert!(pairs
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|a| a.capacity() == 2)));
             } else {
                 panic!("expected ToolUse block");
             }
@@ -8497,6 +8524,7 @@ mod pool_tests {
         for fall_none in [
             &large_plain_then_deep_ext,
             &elem_depth_err,
+            &elem_depth_esc_err,
             &dup_key_depth_128,
             &cold_block_depth_err,
             &tr_inner_cc_depth_err,
@@ -8525,6 +8553,10 @@ mod pool_tests {
             (plain_first_long_text.as_bytes(), 0),
             (plain_first_big_image.as_bytes(), 0),
             (tool_use_singletons.as_bytes(), 0),
+            (elem_depth_esc_ok.as_bytes(), 0),
+            (elem_depth_esc_err.as_bytes(), 1),
+            (many_reversed_msgs.as_bytes(), 0),
+            (many_unknown_objs.as_bytes(), 0),
             (structured_blocks.as_bytes(), 0),
             (tool_use_130.as_bytes(), 0),
             (dup_key_depth_128.as_bytes(), 1),

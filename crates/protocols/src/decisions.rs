@@ -1022,12 +1022,17 @@ pub(crate) mod fast_json {
                     if !self.open(b'[', b']')? {
                         return Some(Value::Array(Vec::new()));
                     }
-                    let first = self.value(r)?;
+                    let v0 = self.value(r)?;
                     if !self.more(b']')? {
-                        return Some(Value::Array(vec![first]));
+                        return Some(Value::Array(vec![v0]));
+                    }
+                    let v1 = self.value(r)?;
+                    if !self.more(b']')? {
+                        return Some(Value::Array(vec![v0, v1]));
                     }
                     let mut v = Vec::with_capacity(4);
-                    v.push(first);
+                    v.push(v0);
+                    v.push(v1);
                     loop {
                         v.push(self.value(r)?);
                         if !self.more(b']')? {

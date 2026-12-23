@@ -190,25 +190,6 @@ impl<T> Sink<T> for Vec<T> {
     }
 }
 
-#[cfg(feature = "axum")]
-pub(crate) struct One<T>(pub(crate) T);
-#[cfg(feature = "axum")]
-impl<'de, T: ByKind + Deserialize<'de>> Deserialize<'de> for One<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (mut items, mut before) = (FirstSlot(None), None);
-        let seed = Item::<T, Outer, _> {
-            items: &mut items,
-            before: &mut before,
-            of: PhantomData,
-        };
-        seed.deserialize(d)?;
-        items
-            .0
-            .ok_or_else(|| de::Error::missing_field(T::KEY))
-            .map(Self)
-    }
-}
-
 struct FirstSlot<T>(Option<T>);
 
 impl<T> Sink<T> for FirstSlot<T> {

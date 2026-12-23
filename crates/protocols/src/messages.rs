@@ -440,6 +440,14 @@ pub(crate) mod fast_json {
         }
     }
 
+    struct OneBlock(InputContentBlock);
+
+    impl<'de> Deserialize<'de> for OneBlock {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::kind_read::one(d).map(Self)
+        }
+    }
+
     #[inline(always)]
     fn swar_zero(v: u64) -> u64 {
         v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
@@ -680,7 +688,7 @@ pub(crate) mod fast_json {
                                 .flatten()
                                 .or_else(|| {
                                     c.2 = NO_DEFER;
-                                    c.resume(BLOCK_ELEM_DEPTH - 2, stream_one::<InputVal>)
+                                    c.resume(BLOCK_ELEM_DEPTH - 1, stream_one::<InputVal>)
                                         .map(|v| v.0)
                                 })?;
                             input = Some(v);
@@ -768,7 +776,7 @@ pub(crate) mod fast_json {
                         return None;
                     }
                     (cur.2, cur.0) = (NO_DEFER, start);
-                    cur.resume(BLOCK_ELEM_DEPTH, stream_one::<crate::kind_read::One<_>>)
+                    cur.resume(BLOCK_ELEM_DEPTH, stream_one::<OneBlock>)
                         .map(|o| o.0)
                 })
             });
@@ -846,6 +854,7 @@ pub(crate) mod fast_json {
             let (val, offset) = read(start)?;
             let slice = bytes.get(..offset)?;
             (!(obj && (!big || !defer) && offset >= limit * 2)
+                || few_opens(slice, limit)
                 || exceeds_depth(slice, limit, false) == DepthScan::Ok)
                 .then_some(())?;
             self.0 = start.get(offset..)?;
@@ -865,12 +874,14 @@ pub(crate) mod fast_json {
     }
 
     #[inline(never)]
-    fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
+    fn few_opens(slice: &[u8], limit: usize) -> bool {
         let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
         let (chunks, rem) = slice.as_chunks::<224>();
-        if !bound && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit {
-            return DepthScan::Ok;
-        }
+        chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
         let end = if bound {
             slice.len().min(MAX_RESUME_BYTES + 1)
         } else {
