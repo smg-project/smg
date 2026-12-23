@@ -655,6 +655,25 @@ impl Format {
         &self.extra_stop_tokens
     }
 
+    /// Whether the terminal's text holds one of [`Self::stop_tokens`]: the stop itself, or a
+    /// close marker that a template writes with the stop after it.
+    pub(crate) fn holds_a_stop(&self, index: usize) -> bool {
+        let text = self.terminals[index].text.as_str();
+        let mut stops = self.stop_tokens.iter().chain(&self.extra_stop_tokens);
+        stops.any(|stop| text.contains(stop.as_str()))
+    }
+
+    /// The stops that [`Engine::past_the_end`](crate::Engine::past_the_end) finds in the text of
+    /// a table with a state marked [`Self::framing`]: those that are no terminals. A caller that
+    /// decodes for such an engine must not let the decoder hide them.
+    pub fn stops_found_in_text(&self) -> &[String] {
+        if self.states.iter().any(|state| state.framing) {
+            &self.extra_stop_tokens
+        } else {
+            &[]
+        }
+    }
+
     #[must_use]
     pub(crate) fn stops_the_engine_at<'t>(
         mut self,

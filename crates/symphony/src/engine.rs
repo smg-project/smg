@@ -1232,8 +1232,7 @@ impl Engine {
             });
             return;
         }
-        let is_stop =
-            self.past_the_end && self.format.is_stop_token(self.format.terminal_text(index));
+        let is_stop = self.past_the_end && self.format.holds_a_stop(index);
         self.terminal_step(index, out);
         if is_stop {
             self.passed_the_stop = true;
@@ -2321,6 +2320,43 @@ mod tests {
         } else {
             format
         }
+    }
+
+    #[test]
+    fn past_the_end_a_close_marker_that_holds_the_stop_ends_the_turn() {
+        // A response template's close with the stop after it is one marker of its table.
+        let read = |past_the_end: bool| {
+            let format = Format::new("answer")
+                .terminal("open", "<answer>")
+                .terminal("close", "</answer><eos>")
+                .state("outside", Emits::Content)
+                .state("answer", Emits::Content)
+                .transition("outside", "open", "answer")
+                .transition("answer", "close", "outside")
+                .framing("outside")
+                .stop_tokens(["<eos>"]);
+            let mut engine = Engine::with_call_ids(Arc::new(format), weather_declared(), ids());
+            if past_the_end {
+                engine = engine.past_the_end();
+            }
+            let mut out = Events::new();
+            for input in [
+                Input::Delta {
+                    token_ids: &[],
+                    text: "<answer>OK</answer><eos>tail",
+                    spans: &[],
+                },
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+            ] {
+                engine.feed(input, &mut out).expect("in order");
+            }
+            let [content, ..] = kinds(&out.into_owned().drain());
+            content
+        };
+        assert_eq!(read(false), "OK");
+        assert_eq!(read(true), "OKtail");
     }
 
     fn kinds(events: &[Event]) -> [String; 4] {
