@@ -338,6 +338,11 @@ Capacity notes:
 - **Wide lane-map step (`2^20` runs or `4096` offset):** reaching `run_id = 1,048,576` (`2^20`) or
   `offset >= 4096` permanently widens affected workers' `ChainBlockMap` from `12` to `16 B/slot`
   (`+33%` lane-map RAM).
+- **Tracked lane-map step (twin creation):** filing a second engine hash onto an already-held
+  position (such as a parentless retry re-rooted onto a matching root block) allocates a per-key
+  generation table (`HashMap<SequenceHash, u32>`, `17 B/bucket`, `~19–39 B/held block` at
+  `7/16–7/8` load — roughly doubling compact lane-map RAM) and routes that lane's stores and
+  removals through the tracked path until `apply_cleared` or `remove_worker`.
 - **Per-shard hard caps:** stores past any limit below are declined with
   `ApplyError::ArenaCapReached` and increment `cap_refusals`:
   - **Per-run child cap:** `196,608` live children (`2^18` table slots at 3/4 load), capping

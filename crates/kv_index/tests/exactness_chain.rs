@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kv_index::{
-    ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash, ShardedChainIndex,
-    StoredBlock,
+    ApplyError, ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash,
+    ShardedChainIndex, StoredBlock,
 };
 use rustc_hash::FxHashMap;
 
@@ -29,6 +29,9 @@ struct Harness {
     events: usize,
     stored_blocks: usize,
     holes: usize,
+    stale_parent_rejections: usize,
+    twin_removals_hit: usize,
+    dropped_stale: BTreeSet<(u32, SequenceHash)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,6 +70,9 @@ impl Harness {
             events: 0,
             stored_blocks: 0,
             holes: 0,
+            stale_parent_rejections: 0,
+            twin_removals_hit: 0,
+            dropped_stale: BTreeSet::new(),
         };
         for _ in 0..workers {
             harness.add_worker();
@@ -143,6 +149,9 @@ impl Harness {
             "store outcome differs: production {produced:?}, reference {referenced:?}"
         );
         if produced.is_ok() {
+            for block in &blocks[start..] {
+                self.dropped_stale.remove(&(worker, block.seq_hash));
+            }
             self.stored_blocks += blocks.len() - start;
             self.held.push(Held { worker, contents });
         }
@@ -166,6 +175,9 @@ impl Harness {
         let map = self.maps.get_mut(&worker).expect("worker map");
         self.production.apply_removed(worker, hashes, map);
         self.reference.apply_removed(worker, hashes);
+        for &hash in hashes {
+            self.dropped_stale.remove(&(worker, hash));
+        }
         self.events += 1;
     }
 
@@ -250,6 +262,7 @@ impl Harness {
         self.production.apply_cleared(worker, map);
         self.reference.apply_cleared(worker);
         self.held.retain(|h| h.worker != worker);
+        self.dropped_stale.retain(|&(w, _)| w != worker);
         self.events += 1;
     }
 
@@ -263,6 +276,7 @@ impl Harness {
         self.production.remove_worker(worker, map);
         self.reference.remove_worker(worker);
         self.held.retain(|h| h.worker != worker);
+        self.dropped_stale.retain(|&(w, _)| w != worker);
         self.add_worker();
         self.events += 1;
     }
@@ -272,9 +286,32 @@ impl Harness {
         worker: u32,
         blocks: &[StoredBlock],
         parent: Option<SequenceHash>,
+        allow_stale_parent: bool,
     ) -> bool {
         let map = self.maps.get_mut(&worker).expect("worker map");
+        let had_stale_parent = allow_stale_parent
+            && parent
+                .is_some_and(|p| map.contains_key(p) && !self.production.is_held(worker, map, p));
+        let was_dropped = allow_stale_parent
+            && parent
+                .is_some_and(|p| !map.contains_key(p) && self.dropped_stale.contains(&(worker, p)));
         let produced = self.production.apply_stored(worker, blocks, parent, map);
+        if had_stale_parent || was_dropped {
+            assert!(
+                matches!(
+                    produced,
+                    Err(ApplyError::ParentBlockNotFound | ApplyError::WorkerNotTracked)
+                ),
+                "stale parent accepted after {} events: {produced:?}",
+                self.events
+            );
+            if had_stale_parent {
+                self.stale_parent_rejections += 1;
+                self.dropped_stale.extend(parent.map(|p| (worker, p)));
+            }
+            self.events += 1;
+            return false;
+        }
         let referenced = self.reference.apply_stored(worker, blocks, parent);
         assert_eq!(
             produced.is_ok(),
@@ -284,6 +321,9 @@ impl Harness {
         );
         self.events += 1;
         if produced.is_ok() {
+            for block in blocks {
+                self.dropped_stale.remove(&(worker, block.seq_hash));
+            }
             self.stored_blocks += blocks.len();
         }
         produced.is_ok()
@@ -291,7 +331,7 @@ impl Harness {
 
     /// The engine names a parent whether or not the index holds it; where it does not, both
     /// indexers reject the store, and the gateway's fallback files the tail without a parent.
-    fn store_tail_under_named_parent(&mut self) {
+    fn store_tail_under_named_parent(&mut self, allow_stale_parent: bool) {
         let Some(index) = self.pick_held() else {
             return;
         };
@@ -307,22 +347,24 @@ impl Harness {
         let blocks = blocks_of(&contents);
         let cut = self.rng.range(1, blocks.len() - 1);
         let parent = Some(blocks[cut - 1].seq_hash);
-        if !self.store_blocks(worker, &blocks[cut..], parent) && self.rng.chance(3, 4) {
-            self.store_blocks(worker, &blocks[cut..], None);
+        if !self.store_blocks(worker, &blocks[cut..], parent, allow_stale_parent)
+            && self.rng.chance(3, 4)
+        {
+            self.store_blocks(worker, &blocks[cut..], None, allow_stale_parent);
         }
     }
 
-    fn restore_whole_chain(&mut self) {
+    fn restore_whole_chain(&mut self, allow_stale_parent: bool) {
         let Some(index) = self.pick_held() else {
             return;
         };
         let worker = self.held[index].worker;
         let contents = self.held[index].contents.clone();
         let blocks = blocks_of(&contents);
-        self.store_blocks(worker, &blocks, None);
+        self.store_blocks(worker, &blocks, None, allow_stale_parent);
     }
 
-    fn store_again(&mut self) {
+    fn store_again(&mut self, allow_stale_parent: bool) {
         let Some(index) = self.pick_held() else {
             return;
         };
@@ -332,10 +374,10 @@ impl Harness {
         let from = self.rng.below(blocks.len());
         let to = (from + self.rng.range(1, 4)).min(blocks.len());
         let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
-        self.store_blocks(worker, &blocks[from..to], parent);
+        self.store_blocks(worker, &blocks[from..to], parent, allow_stale_parent);
     }
 
-    fn store_twins(&mut self, salt: u64) -> Vec<SequenceHash> {
+    fn store_twins(&mut self, salt: u64) -> Vec<(u32, SequenceHash)> {
         let Some(index) = self.pick_held() else {
             return Vec::new();
         };
@@ -352,8 +394,8 @@ impl Harness {
             })
             .collect();
         let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
-        if self.store_blocks(worker, &twins, parent) {
-            twins.iter().map(|b| b.seq_hash).collect()
+        if self.store_blocks(worker, &twins, parent, true) {
+            twins.iter().map(|b| (worker, b.seq_hash)).collect()
         } else {
             Vec::new()
         }
@@ -363,15 +405,13 @@ impl Harness {
         let roll = self.rng.below(1000);
         match roll {
             0..=599 => self.step(),
-            600..=729 => self.store_tail_under_named_parent(),
-            730..=809 => self.restore_whole_chain(),
-            810..=889 => self.store_again(),
+            600..=729 => self.store_tail_under_named_parent(twins),
+            730..=809 => self.restore_whole_chain(twins),
+            810..=889 => self.store_again(twins),
             890..=949 => {
                 if twins {
                     let salt = self.rng.next();
-                    let worker = self.held.last().map_or(0, |h| h.worker);
-                    let names = self.store_twins(salt);
-                    twin_names.extend(names.into_iter().map(|n| (worker, n)));
+                    twin_names.extend(self.store_twins(salt));
                 } else {
                     self.remove_middle();
                 }
@@ -380,7 +420,10 @@ impl Harness {
                 if !twin_names.is_empty() && self.rng.chance(1, 2) {
                     let at = self.rng.below(twin_names.len());
                     let (worker, name) = twin_names.swap_remove(at);
-                    if self.maps.contains_key(&worker) {
+                    if let Some(map) = self.maps.get(&worker) {
+                        if map.contains_key(name) {
+                            self.twin_removals_hit += 1;
+                        }
                         self.remove(worker, &[name]);
                     }
                 } else {
@@ -816,57 +859,102 @@ fn wild_event_sequences_match_the_reference_at_every_step() {
     }
 }
 
+fn run_twins_seed(seed: u64, events: usize, label: &str) -> Harness {
+    let mut harness = Harness::new(seed, 6);
+    let mut twin_names = Vec::new();
+    while harness.events < events {
+        let before = harness.events;
+        harness.step_wild(true, &mut twin_names);
+        if harness.events == before {
+            continue;
+        }
+        if harness.events.is_multiple_of(16) {
+            let produced = harness.production.debug_blocks();
+            let expected = harness.reference.blocks();
+            let phantom: Vec<_> = produced.difference(&expected).take(4).collect();
+            assert!(
+                phantom.is_empty(),
+                "{label}: production holds blocks the reference does not after {} events: {phantom:?}",
+                harness.events
+            );
+            for (&worker, map) in &harness.maps {
+                assert!(
+                    harness.production.worker_block_count(worker) <= map.len(),
+                    "{label}: worker {worker} credited beyond its lane map after {} events",
+                    harness.events
+                );
+            }
+        }
+        if harness.events.is_multiple_of(64) {
+            for _ in 0..4 {
+                let Some(index) = harness.pick_held() else {
+                    break;
+                };
+                let query = harness.held[index].contents.clone();
+                let produced = harness.production_scores(&query);
+                let expected = harness.reference.find_matches(&query);
+                for (worker, score) in &produced {
+                    assert!(
+                        expected.get(worker).is_some_and(|e| e >= score),
+                        "{label}: worker {worker} scores {score} in production against {:?} in the reference after {} events",
+                        expected.get(worker),
+                        harness.events
+                    );
+                }
+            }
+        }
+    }
+    harness
+}
+
+#[test]
+fn twins_replay_seed_49755_does_not_skip_stale_twin_prefix() {
+    let harness = run_twins_seed(49755, 500, "twins regression seed 49755");
+    assert!(
+        harness.production.stats().engine_conflicts > 0,
+        "twins regression seed 49755: the corpus produced no twin"
+    );
+}
+
+#[test]
+fn twins_replay_seed_22180_keeps_restored_prefix_on_stale_twin_removal() {
+    let harness = run_twins_seed(22180, 500, "twins regression seed 22180");
+    assert!(
+        harness.production.stats().engine_conflicts > 0,
+        "twins regression seed 22180: the corpus produced no twin"
+    );
+}
+
+#[test]
+fn twins_replay_seed_106771_rejects_stale_twin_parent_consistently() {
+    let harness = run_twins_seed(106771, 500, "twins regression seed 106771");
+    assert!(
+        harness.production.stats().engine_conflicts > 0,
+        "twins regression seed 106771: the corpus produced no twin"
+    );
+    assert!(
+        harness.stale_parent_rejections > 0,
+        "twins regression seed 106771: expected stale-parent rejection"
+    );
+}
+
+#[test]
+fn twins_replay_seed_58356_removes_twins_from_owning_worker() {
+    let harness = run_twins_seed(58356, 6, "twins regression seed 58356");
+    assert!(
+        harness.twin_removals_hit > 0,
+        "twins regression seed 58356: expected twin removal on owning worker"
+    );
+}
+
 #[test]
 fn twins_never_panic_and_never_overstate_the_reference() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
     let seeds = env_or("KV_INDEX_WILD_SEEDS", 6);
     let base = env_or("KV_INDEX_EXACTNESS_SEED", 20261006);
     for seed in 0..seeds {
-        let mut harness = Harness::new(base.wrapping_add(seed.wrapping_mul(0x51f1)), 6);
-        let mut twin_names = Vec::new();
         let label = format!("twins seed {seed}");
-        while harness.events < events {
-            let before = harness.events;
-            harness.step_wild(true, &mut twin_names);
-            if harness.events == before {
-                continue;
-            }
-            if harness.events.is_multiple_of(16) {
-                let produced = harness.production.debug_blocks();
-                let expected = harness.reference.blocks();
-                let phantom: Vec<_> = produced.difference(&expected).take(4).collect();
-                assert!(
-                    phantom.is_empty(),
-                    "{label}: production holds blocks the reference does not after {} events: {phantom:?}",
-                    harness.events
-                );
-                for (&worker, map) in &harness.maps {
-                    assert!(
-                        harness.production.worker_block_count(worker) <= map.len(),
-                        "{label}: worker {worker} credited beyond its lane map after {} events",
-                        harness.events
-                    );
-                }
-            }
-            if harness.events.is_multiple_of(64) {
-                for _ in 0..4 {
-                    let Some(index) = harness.pick_held() else {
-                        break;
-                    };
-                    let query = harness.held[index].contents.clone();
-                    let produced = harness.production_scores(&query);
-                    let expected = harness.reference.find_matches(&query);
-                    for (worker, score) in &produced {
-                        assert!(
-                            expected.get(worker).is_some_and(|e| e >= score),
-                            "{label}: worker {worker} scores {score} in production against {:?} in the reference after {} events",
-                            expected.get(worker),
-                            harness.events
-                        );
-                    }
-                }
-            }
-        }
+        let harness = run_twins_seed(base.wrapping_add(seed.wrapping_mul(0x51f1)), events, &label);
         assert!(
             harness.production.stats().engine_conflicts > 0,
             "{label}: the corpus produced no twin"
