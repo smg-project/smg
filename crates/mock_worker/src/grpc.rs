@@ -1504,10 +1504,8 @@ impl MockScheduler {
         }
         let req = request.publisher_incarnation;
         if req != 0 && !ranks.iter().any(|(_, r)| r.engine.kv_incarnation() == req) {
-            return Err(Status::out_of_range(format!(
-                "mock-worker: publisher incarnation {req} does not match any active rank; \
-                 resubscribe from zero"
-            )));
+            let msg = format!("mock-worker: incarnation {req} stale; resubscribe from zero");
+            return Err(Status::out_of_range(msg));
         }
         if ranks.len() > 1 && request.start_sequence_number != 0 {
             // One cursor names one rank's sequence; resuming every rank at it would silently skip

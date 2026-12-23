@@ -545,13 +545,9 @@ pub struct LoadSnapshot {
 
 fn next_incarnation(previous: u64) -> u64 {
     use std::hash::{BuildHasher, RandomState};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    loop {
-        let id = RandomState::new().hash_one((COUNTER.fetch_add(1, Ordering::Relaxed), previous));
-        if id != 0 && id != previous {
-            return id;
-        }
-    }
+    Some(RandomState::new().hash_one(previous))
+        .filter(|&id| id != 0 && id != previous)
+        .unwrap_or_else(|| previous.wrapping_add(1).max(1))
 }
 
 struct EngineShared {
@@ -650,6 +646,7 @@ struct Faults {
     load_muted: AtomicBool,
     generation: AtomicU64,
     restarts: AtomicU64,
+    restart_notice: AtomicBool,
     fail: Mutex<Option<RequestFault>>,
     failed_total: AtomicU64,
     cut_total: Arc<AtomicU64>,
@@ -1446,7 +1443,7 @@ impl Engine {
     /// between the two; the gateway dedups any overlap by `sequence_number`.
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
         let live_rx = self.shared.kv_tx.subscribe();
-        let replay: Vec<Arc<common::KvEventBatch>> = {
+        let (replay, min_generation) = {
             let buf = self
                 .shared
                 .kv_replay
@@ -1454,26 +1451,26 @@ impl Engine {
                 .unwrap_or_else(|p| p.into_inner());
             let first = buf.partition_point(|b| b.sequence_number <= start_seq);
             let mut items: Vec<_> = buf.range(first..).cloned().collect();
-            if buf.is_empty() && self.shared.faults.restarts.load(Ordering::Acquire) > 0 {
+            // Emit seq 0 until a restarted rank publishes so resumes clear stale blocks.
+            if self.shared.faults.restart_notice.load(Ordering::Relaxed) {
                 items.push(Arc::new(common::KvEventBatch {
-                    sequence_number: 0,
                     timestamp: unix_seconds(),
                     dp_rank: Some(self.shared.dp_rank),
                     publisher_incarnation: self.kv_incarnation(),
                     ..Default::default()
                 }));
             }
-            items
+            (items, self.shared.faults.generation.load(Ordering::Relaxed))
         };
         let replay_stream = stream::iter(
             replay
                 .into_iter()
                 .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
         );
-        let live_stream = stream::unfold(live_rx, |mut rx| async move {
+        let live_stream = stream::unfold(live_rx, move |mut rx| async move {
             loop {
                 match rx.recv().await {
-                    Ok(item) if item.dropped => continue,
+                    Ok(item) if item.dropped || item.generation < min_generation => continue,
                     Ok(item) => return Some((Ok(Arc::unwrap_or_clone(item.batch)), rx)),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return None,
@@ -1642,6 +1639,7 @@ async fn run(
             let batch = Arc::new(batch);
             let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+                shared.faults.restart_notice.store(false, Ordering::Relaxed);
                 buf.push_back(Arc::clone(&batch));
                 let mut evicted = None;
                 while buf.len() > params.kv_replay_capacity {
@@ -1798,15 +1796,8 @@ fn handle_msg(
         EngineMsg::Reset => state.reset(),
         EngineMsg::RestartPublisher(ack) => {
             state.restart_publisher();
-            shared
-                .kv_incarnation
-                .update(Ordering::AcqRel, Ordering::Acquire, next_incarnation);
-            shared.faults.restarts.fetch_add(1, Ordering::Release);
-            shared
-                .kv_replay
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+            let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+            buf.clear();
             // A batch that waits for its pair belongs to the old sequence.
             *shared
                 .faults
@@ -1814,6 +1805,10 @@ fn handle_msg(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
             shared.faults.generation.fetch_add(1, Ordering::Relaxed);
+            shared.faults.restarts.fetch_add(1, Ordering::Relaxed);
+            shared.faults.restart_notice.store(true, Ordering::Relaxed);
+            let next = next_incarnation(shared.kv_incarnation.load(Ordering::Relaxed));
+            shared.kv_incarnation.store(next, Ordering::Release);
             let _ = ack.send(());
         }
     }
@@ -7264,6 +7259,134 @@ mod tests {
         assert_eq!(
             replayed.sequence_number, 1,
             "only the new generation is replayable"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_replay_capacity_resume_after_restart_does_not_emit_seq_zero() {
+        let engine = Engine::spawn(EngineParams {
+            kv_replay_capacity: 0,
+            ..EngineParams::default()
+        });
+        engine.restart_publisher().await;
+        let inc_b = engine.kv_incarnation();
+        let mut live_stream = engine.subscribe_kv(0);
+        let notice = next_batch(&mut live_stream, Duration::from_secs(5))
+            .await
+            .expect("seq-0 notice before first post-restart batch");
+        assert_eq!(
+            (notice.sequence_number, notice.publisher_incarnation),
+            (0, inc_b)
+        );
+        let _rx1 = submit(&engine, "a", vec![4; 64]);
+        let first = next_batch(&mut live_stream, Duration::from_secs(5))
+            .await
+            .expect("first post-restart batch");
+        assert_eq!(
+            (first.sequence_number, first.publisher_incarnation),
+            (1, inc_b)
+        );
+        let mut resumed = engine.subscribe_kv(first.sequence_number);
+        let _rx2 = submit(&engine, "b", vec![5; 64]);
+        let second = next_batch(&mut resumed, Duration::from_secs(5))
+            .await
+            .expect("second post-restart batch");
+        assert_eq!(
+            (second.sequence_number, second.publisher_incarnation),
+            (2, inc_b),
+            "valid same-incarnation resume after real batch must not emit a false seq-0 restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_pre_restart_batch_is_discarded_after_resubscribe() {
+        let engine = live();
+        let inc_a = engine.kv_incarnation();
+        engine.fault_delay_ms(250);
+        let mut rx1 = submit(&engine, "a", vec![6; 64]);
+        let token = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
+            .await
+            .expect("a token")
+            .expect("stream open");
+        assert!(matches!(token, GenEvent::Token { .. }));
+        engine.restart_publisher().await;
+        let inc_b = engine.kv_incarnation();
+        assert_ne!(inc_b, inc_a);
+        engine.fault_delay_ms(0);
+        let mut resumed = engine.subscribe_kv(0);
+        let notice = next_batch(&mut resumed, Duration::from_secs(5))
+            .await
+            .expect("post-restart seq-0 notice");
+        assert_eq!(
+            (notice.sequence_number, notice.publisher_incarnation),
+            (0, inc_b)
+        );
+        let leaked = next_batch(&mut resumed, Duration::from_millis(350)).await;
+        assert!(
+            leaked.is_none(),
+            "delayed pre-restart batch must not leak after resubscribe: {leaked:?}"
+        );
+        let _rx2 = submit(&engine, "b", vec![7; 64]);
+        let after = next_batch(&mut resumed, Duration::from_secs(5))
+            .await
+            .expect("post-restart live batch");
+        assert_eq!(
+            (after.sequence_number, after.publisher_incarnation),
+            (1, inc_b)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_publisher_holds_replay_lock_across_incarnation_rotation() {
+        let engine = live();
+        let mut live_stream = engine.subscribe_kv(0);
+        let _rx = submit(&engine, "a", vec![4; 64]);
+        let before = next_batch(&mut live_stream, Duration::from_secs(5))
+            .await
+            .expect("initial batch");
+        let inc_a = before.publisher_incarnation;
+
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = {
+            use std::sync::mpsc::channel;
+            channel()
+        };
+        let shared = Arc::clone(&engine.shared);
+        let holder = std::thread::spawn(move || {
+            let guard = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        locked_rx.await.expect("holder acquired replay lock");
+
+        let (ack, applied) = oneshot::channel();
+        engine
+            .tx
+            .send(EngineMsg::RestartPublisher(ack))
+            .expect("engine actor alive");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            engine.kv_incarnation(),
+            inc_a,
+            "incarnation must not rotate before restart_publisher acquires kv_replay"
+        );
+
+        let _ = release_tx.send(());
+        holder.join().expect("holder thread");
+        tokio::time::timeout(Duration::from_secs(2), applied)
+            .await
+            .expect("restart applied in time")
+            .expect("restart ack");
+        let inc_b = engine.kv_incarnation();
+        assert_ne!(inc_b, inc_a);
+        let mut resumed = engine.subscribe_kv(0);
+        let notice = next_batch(&mut resumed, Duration::from_secs(5))
+            .await
+            .expect("post-restart seq-0 notice");
+        assert_eq!(
+            (notice.sequence_number, notice.publisher_incarnation),
+            (0, inc_b)
         );
     }
 
