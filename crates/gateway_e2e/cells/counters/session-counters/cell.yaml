@@ -1,0 +1,33 @@
+shows: After three keys, the session table's gauge counts each new key once and no pinned hit, drops every key at expiry, and counts an expired key again.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Three keys: one sent three times, one twice, one once. The engine's
+  # sessions rule counts no hits by branch: its table's gauge is its count.
+  - send: { as: key-0, count: 3, headers: { x-session-id: talk-0 } }
+  - send: { as: key-1, count: 2, headers: { x-session-id: talk-1 } }
+  - send: { as: key-2, headers: { x-session-id: talk-2 } }
+  # Six requests, three keys: the three pinned hits add no entry.
+  - until:
+      metric: { name: smg_manual_policy_cache_entries, is: 3 }
+  # Past the one-second TTL and at least one sweep: every key expires.
+  - until:
+      metric: { name: smg_manual_policy_cache_entries, is: 0 }
+      within_ms: 5000
+  - send: { as: back, headers: { x-session-id: talk-0 } }
+
+expect:
+  - answers: { of: key-0, status: 200, one_worker: true }
+  - answers: { of: key-1, status: 200, one_worker: true }
+  - answers: { of: key-2, status: 200 }
+  - answers: { of: back, status: 200 }
+  # talk-0 is a new key again once it expired.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      is: 7

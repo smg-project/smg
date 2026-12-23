@@ -1,0 +1,63 @@
+shows: A tenant over its rate is refused with 429 policy_rate_limit_exceeded though it asks for the top queue's band, while another tenant is served.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Until the load limit counts the worker: see the README (#11676). Its
+  # own tenant keeps the two tenants' budgets whole.
+  - send:
+      as: prime
+      headers: { x-smg-tenant-id: prime, x-smg-priority: bulk }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: within
+      count: 2
+      headers: { x-smg-tenant-id: first, x-smg-priority: interactive }
+  - send:
+      as: over
+      headers: { x-smg-tenant-id: first, x-smg-priority: interactive }
+  - send:
+      as: other
+      headers: { x-smg-tenant-id: second, x-smg-priority: interactive }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: within
+      status: 200
+  # The rate is checked before a band is queued: a band never buys budget.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 20, max: 30 }
+  - answers:
+      of: other
+      status: 200
+  - received: { a: 4 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: refused, amount: requests }
+      is: 1
+  # Only the three within budget reach the queues' band, and pass.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: passed }
+      is: 3

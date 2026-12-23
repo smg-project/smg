@@ -1,14 +1,3 @@
-//! The exact SSE bytes of Messages streams, pinned per scenario: text, text
-//! under Symphony (the answer over several chunks: the first delta opens the
-//! block through the content-block machine, the following ones go straight
-//! from the borrowed text to the frame), thinking then text, a tool call and a
-//! length stop, driven over scripted
-//! engine frames and compared byte for byte with
-//! `fixtures/messages_<scenario>.sse`. The fixtures hold the bytes the
-//! per-event copies produced, so any change to the wire format of a Messages
-//! event, intended or not, fails here. Set `SMG_RECORD_SSE_FIXTURES=1` to
-//! rewrite them from the current code.
-
 use std::sync::Arc;
 
 use futures::StreamExt as _;
@@ -30,13 +19,9 @@ struct MessagesScenario {
     name: &'static str,
     with_tools: bool,
     thinking: bool,
-    /// Use Qwen call framing instead of a bare JSON call.
     qwen_framing: bool,
-    /// The served model; a Kimi name gives the tool call its deterministic id.
     model: &'static str,
     frames: Vec<proto::GenerateResponse>,
-    /// A substring the scenario's bytes must carry, so the scenario keeps
-    /// exercising the path it was written for.
     must_contain: &'static str,
 }
 
@@ -110,7 +95,6 @@ fn scenarios() -> Vec<MessagesScenario> {
     ]
 }
 
-/// The SSE bytes of one scenario.
 async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
     let (stream, server) = scripted_stream(scenario.frames.clone(), "0").await;
     let dispatch = context::DispatchMetadata {
@@ -118,11 +102,10 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
         model: scenario.model.to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let spec = MessagesResponseSpec {
         prompt_tokens: 0,
-        // The `length` scenario's one token is its whole budget: the recorded
-        // bytes say `max_tokens`.
         max_tokens: 1,
         context_window: None,
         thinking_requested: scenario.thinking,
@@ -146,6 +129,7 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
             forced_ids: utils::CallIdFamily::of(scenario.model).map(|family| (family, 0)),
             ..Assignment::plain()
         },
+        stop_rest: None,
         first_tool_call_only: false,
     };
     let (tx, mut rx) = sse_channel();
@@ -178,14 +162,6 @@ async fn messages_stream_bytes_match_the_recorded_fixtures() {
     }
 }
 
-/// As the chat stream packs its frames: `message_start` leaves at once, before
-/// the engine is read (as it always has); the frame carrying the first token
-/// (the block's start and its delta) leaves on its own as soon as the message
-/// is processed, and after it the events the engine has ready at one poll
-/// leave as one frame: the second delta, ready with the first, leaves alone
-/// once the first frame is out (the loop does not wait for more); the two
-/// after the gate share a frame; the stream's tail (the block's stop,
-/// `message_delta`, `message_stop`), written after the read, is one frame.
 #[tokio::test]
 async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messages_stream() {
     let (gate, gated) = oneshot::channel();
@@ -206,6 +182,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
         model: "fixture-model".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {
@@ -225,8 +202,6 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
     };
     let reader = async {
         let mut frames = Vec::new();
-        // The start event, then the two messages ready at once: the reader
-        // parks at the gate only after their three frames left.
         for _ in 0..3 {
             frames.push(rx.recv().await.expect("a frame").expect("a write"));
         }
@@ -276,16 +251,8 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
     );
 }
 
-/// The first token's frame reaches the connection before the reading runs
-/// on into a burst: the body that drives the reading hands the frame to the
-/// connection and answers the connection's next pull with pending, because
-/// the packed read yields twice at the hand-off (`next_packed`). With one
-/// yield that pull would run the reading on through the engine messages
-/// ready behind the first token and return the burst's frame instead: the
-/// first text delta would reach the client behind the burst.
 #[tokio::test]
 async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is_read() {
-    // Four chunks ready at once: the first token, then a burst behind it.
     let (stream, server) = scripted_stream(
         vec![
             chunk(0, "a"),
@@ -316,8 +283,6 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
         ReadingEnd::Complete
     };
     let mut body = DrivenBody::new(Box::pin(reading), rx);
-    // `message_start` (the body's own yield follows it), then the frame
-    // carrying the block's start and the first delta.
     let mut frames = Vec::new();
     loop {
         let frame = body
@@ -341,9 +306,6 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
         frames[1].contains("event: content_block_start"),
         "the first token's frame opens the block: {frames:?}"
     );
-    // The pull after it: pending, so the connection writes the first
-    // token's frame before the reading runs on. With one yield at the
-    // hand-off it is the burst's frame.
     let next = pull(&mut body).await;
     assert!(
         next.is_pending(),
@@ -365,13 +327,6 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
     );
 }
 
-/// A tool call whose arguments do not open an object (a model that writes an
-/// array where the tool's schema asks for one): the stream's `tool_use` block
-/// keeps the empty object it started with and no `input_json_delta` is
-/// written, as the buffered answer's `input` is an empty object too, so a
-/// client that replays the streamed answer replays an object. A call whose
-/// arguments open an object streams them as written. Both tool routes:
-/// Symphony's Qwen3 table and the model's own tool parser.
 #[tokio::test]
 async fn a_tool_call_whose_arguments_are_not_an_object_streams_an_empty_input() {
     let array_under_symphony = MessagesScenario {

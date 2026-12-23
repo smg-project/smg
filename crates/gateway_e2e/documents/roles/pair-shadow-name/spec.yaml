@@ -1,0 +1,6 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin }, trial: { pick: random } }
+bindings:
+  - plan: pd-pair
+    profile: { prefill: main, decode: main }
+    shadow: trial

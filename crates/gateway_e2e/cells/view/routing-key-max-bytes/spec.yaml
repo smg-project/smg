@@ -1,0 +1,16 @@
+# The x-conv header gives the key up to 8 bytes; a longer value is passed
+# over, and x-user is read.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv, max_bytes: 8 }, { header: x-user }]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  # The key comes from view.routing_key, so the rule names no header.
+  pin: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: pin

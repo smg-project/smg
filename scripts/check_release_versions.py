@@ -14,9 +14,12 @@ copy carries (cargo's caret): at a patch step, or at its own breaking step when 
 public API carries the dependency. A crate whose wire files changed (the proto files a
 dependent builds messages from) steps past its own caret whatever its commits ask: a field
 more breaks a dependent's published copy, which would resolve to a patch of it. Then the
-files that must mirror the gateway's version. Issues are listed with the bump conventional
-commits ask for (``feat!:`` or
-``BREAKING CHANGE``: major; ``feat:``: minor; otherwise patch), stepped past the
+files that must mirror the gateway's version, and every tracked Cargo.lock outside the root
+that records a workspace crate by path: it must record the crate's manifest version, or a
+``--locked`` build of it fails (cargo refreshes it, not this check). Issues are listed with
+the bump conventional commits ask for (``!`` or ``BREAKING CHANGE``: the
+version's breaking step — major from 1.0 on, minor at 0.y, patch at 0.0.z;
+``feat:``: minor; otherwise patch — taking the highest step), stepped past the
 versions release tags carry, and, on request, applied.
 
 Usage:
@@ -111,6 +114,7 @@ CRATES = (
     crate("engine-zmq-adapter", "crates/engine_zmq_adapter", "engine-zmq-adapter"),
     crate("engine-servicer", "crates/engine_servicer", "engine-servicer"),
     crate("smg-grand-central", "crates/grand_central", "smg-grand-central"),
+    crate("smg-gateway-api", "crates/gateway_api", "smg-gateway-api"),
     crate("smg-client", "clients/rust"),
     crate("openapi-gen", "clients/openapi-gen"),
     crate(GATEWAY, "model_gateway"),
@@ -125,13 +129,15 @@ PACKAGES = (
 
 MIRRORS = (
     Mirror("smg-python", "bindings/python/Cargo.toml", "cargo"),
-    Mirror("smg-golang", "bindings/golang/Cargo.toml", "cargo"),
     Mirror("smg pyproject", "bindings/python/pyproject.toml", "pyproject"),
     # smg.__version__ as the installed package reports it; `make bump-version` writes it, this check reads it
     Mirror("smg version.py", "bindings/python/src/smg/version.py", "python"),
     Mirror("helm chart", "deploy/helm/smg/Chart.yaml", "helm"),
     Mirror("engine-docker", ".github/workflows/release-engine-docker.yml", "workflow"),
 )
+# Mirrors only older release lines hold (the Go SDK of release/1.16 and 1.17): a version-only
+# bump may rewrite them, and nothing here reads or writes them.
+RETIRED_MIRRORS = (Mirror("smg-golang", "bindings/golang/Cargo.toml", "cargo"),)
 
 
 class Fatal(Exception):
@@ -145,6 +151,8 @@ RELEASE_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$")
 CUT_VERSION = re.compile(r"^\d+\.\d+\.\d+(-rc\.\d+)?$")  # what a cut writes: a final or a candidate
 # what main reads between cuts: the next development version (1.15.0-dev once release/1.14 is cut)
 DEV_VERSION = re.compile(r"^(\d+\.\d+\.\d+)-dev$")
+# what a component manifest may carry: a final, a candidate, or main's development version
+MANIFEST_VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-rc\.\d+|-dev)?$")
 FINAL_TAG = re.compile(r"^v\d+\.\d+\.\d+$")
 TOML_VERSION = re.compile(r'^version\s*=\s*"([^"]*)"', re.M)
 TOML_WORKSPACE_VERSION = re.compile(
@@ -243,17 +251,18 @@ def write_workspace_dep_version(root_toml: str, dep_key: str, old: str, new: str
 # --- the bump conventional commits ask for ------------------------------------
 
 BREAKING_SUBJECT = re.compile(r"^[a-z]+(\([^)]*\))?!:")
-FEAT_SUBJECT = re.compile(r"^feat(\([^)]*\))?:")
+FEAT_SUBJECT = re.compile(r"^feat(\([^)]*\))?!?:")
 
 
-def bump_level(commits: Iterable[tuple[str, str]]) -> str:
-    """major on a breaking subject or footer, minor on a feat, patch otherwise."""
+def bump_level(commits: Iterable[tuple[str, str]], version: str) -> str:
+    """The highest step conventional commits ask for: ``breaking_level(version)`` on a breaking
+    subject or footer, ``minor`` on a ``feat``, ``patch`` otherwise."""
     level = "patch"
     for subject, body in commits:
         if BREAKING_SUBJECT.search(subject) or "BREAKING CHANGE" in body:
-            return "major"
+            level = max(level, breaking_level(version), key=LEVELS.index)
         if FEAT_SUBJECT.search(subject):
-            level = "minor"
+            level = max(level, "minor", key=LEVELS.index)
     return level
 
 
@@ -292,6 +301,9 @@ _GIT_LOCATION_VARS = (
     "GIT_REPLACE_REF_BASE",
     "GIT_NO_REPLACE_OBJECTS",
 )
+
+
+TEXT_DIFF_OPTIONS = ("--no-color", "--text", "--no-ext-diff", "--no-textconv")
 
 
 class Repo:
@@ -429,7 +441,7 @@ class Repo:
         return self.git("diff", "--name-status", "-M", f"{tag}..HEAD", "--", *paths).splitlines()
 
     def diff_since(self, tag: str, paths: Sequence[str]) -> str:
-        return self.git("diff", "-M", f"{tag}..HEAD", "--", *paths)
+        return self.git("diff", *TEXT_DIFF_OPTIONS, "-M", f"{tag}..HEAD", "--", *paths)
 
     def commits_since(self, tag: str, paths: Sequence[str]) -> list[tuple[str, str]]:
         """(subject, body) of every non-merge commit since the tag touching the paths."""
@@ -446,6 +458,39 @@ class Repo:
         (self.root / path).write_text(text, encoding="utf-8")
 
 
+def parse_toml(text: str, path: str, ref: str | None = None) -> dict:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        location = f"{path} at {ref}" if ref else path
+        raise Fatal(f"{location} is not TOML: {error}") from None
+
+
+def standalone_locks(
+    repo: Repo, crates: Sequence[Component] = CRATES, ref: str | None = None
+) -> dict[str, dict[str, str]]:
+    """Every tracked Cargo.lock outside the root (in the working tree, or at ``ref``) that records a
+    workspace crate by path (a workspace of its own, such as a benchmark harness), with the version
+    it records for each such crate."""
+    names = {c.name for c in crates}
+    tracked = (
+        repo.git("ls-tree", "-r", "-z", "--name-only", ref) if ref else repo.git("ls-files", "-z")
+    )
+    locks: dict[str, dict[str, str]] = {}
+    for lock in tracked.split("\0"):
+        if not lock.endswith("/Cargo.lock"):
+            continue
+        text = repo.git("show", f"{ref}:{lock}") if ref else repo.read(lock)
+        packages = parse_toml(text, lock, ref).get("package", [])
+        # a package with no source is the lock's own or one it reaches by path; a registry's is not ours
+        recorded = {
+            p["name"]: p["version"] for p in packages if "source" not in p and p["name"] in names
+        }
+        if recorded:
+            locks[lock] = recorded
+    return locks
+
+
 # --- one component's verdict --------------------------------------------------
 
 
@@ -457,6 +502,8 @@ class Verdict:
     version: str = ""
     tag_version: str | None = None  # None = not at the tag: a new component
     tagged: dict[str, str] = field(default_factory=dict)  # version -> the release tag carrying it
+    # published versions (newest first) whose wire files differ from HEAD's
+    wire_conflicts: dict[str, str] = field(default_factory=dict)
     carried_by: str | None = None  # the release tag, not the given one, that carries the version
     unbumped: bool = False  # the version is a release tag's, carried there with other code
     level: str | None = None  # the bump asked for when the version was not bumped
@@ -472,12 +519,12 @@ class Verdict:
 
 
 def version_file_has_other_changes(repo: Repo, tag: str, file: str) -> bool:
-    """Whether the version file changed beyond its version line (a pure rename is no change)."""
+    """Whether the version file changed beyond its version lines (a pure rename is no change)."""
     paths = with_legacy(file)
     if not any(repo.changed_since(tag, paths)):
         return False
     version_line = re.compile(
-        r"^[+-]\s*version\s*=" if file.endswith(".toml") else r"^[+-].*__version__"
+        r"^[+-]\s*version\s*=" if file.endswith((".toml", ".lock")) else r"^[+-].*__version__"
     )
     for line in repo.diff_since(tag, paths).splitlines():
         if line[:1] in ("+", "-") and not (len(line) >= 3 and set(line[:3]) <= {"+", "-"}):
@@ -494,14 +541,17 @@ def component_paths(repo: Repo, component: Component) -> list[str]:
 
 def files_changed(repo: Repo, tag: str, component: Component) -> int:
     """The component's files changed since the tag, the targets of its symlinks among them; pure
-    renames and a version-only edit of the component's own version file do not count (a manifest
-    of the same name a link reaches is content)."""
+    renames, a version-only edit of the component's own version file and of a lock file under it
+    (a bump's refresh) do not count (a manifest of the same name a link reaches is content)."""
     version_files = with_legacy(component.version_file)
-    count = sum(
-        1
-        for line in repo.changed_since(tag, component_paths(repo, component))
-        if not line.startswith("R100") and line.rsplit("\t", 1)[-1] not in version_files
-    )
+    count = 0
+    for line in repo.changed_since(tag, component_paths(repo, component)):
+        path = line.rsplit("\t", 1)[-1]
+        if line.startswith("R100") or path in version_files:
+            continue
+        if path.endswith("/Cargo.lock") and not version_file_has_other_changes(repo, tag, path):
+            continue
+        count += 1
     if version_file_has_other_changes(repo, tag, component.version_file):
         count += 1
     return count
@@ -547,11 +597,17 @@ def check(
         return verdict  # a table entry this tree never had
     kind = manifest_kind(component)
     verdict.version = read_version(kind, repo.read(component.version_file), component.version_file)
+    if not MANIFEST_VERSION.match(verdict.version):
+        raise Fatal(
+            f"{component.version_file}: invalid version '{verdict.version}'"
+            " (expected X.Y.Z, X.Y.Z-rc.N or X.Y.Z-dev)"
+        )
     for path in with_legacy(component.version_file):
         text = repo.show(tag, path)
         if text is not None:
             verdict.tag_version = read_version(kind, text, f"{path} at {tag}")
             break
+    verdict.wire_conflicts = wire_conflicts(repo, tag, component, verdict)
     # The release tag whose copy of the component carries HEAD's version: the given tag, or one
     # another line made (a patch of an older line synced to main, a cut before that patch). The
     # version is bumped only when no tag carries it, or the carrier's code is this code already.
@@ -562,13 +618,14 @@ def check(
         verdict.files_changed = files_changed(repo, carrier, component)
     alone = None
     if verdict.files_changed == 0 and carrier is None:
-        # A version written by hand over the comparison tag's own files can still sit inside the
-        # caret of a version another line published with other wire files: the files are counted
-        # against that line's copy, and the bumped path below asks for the step. The comparison
+        # A version written by hand over the comparison tag's own files can still overlap the
+        # caret of a version another line published with other wire files: scan newest first until
+        # one has non-rename file changes, and count the files against that copy. The comparison
         # tag's own copy is this code, a rename aside, so it is no candidate here.
-        alone = published_inside(repo, tag, component, verdict, own=False)
-        if alone is not None:
-            verdict.files_changed = files_changed(repo, tagged[alone], component)
+        for candidate in overlapping_wire_conflicts(verdict, own=False):
+            if changed := files_changed(repo, verdict.wire_conflicts[candidate], component):
+                alone, verdict.files_changed = candidate, changed
+                break
     if verdict.files_changed == 0:
         # Changed since the comparison tag, at a version another line's tag carries with this very
         # code: nothing to publish, but the workspace pin still has to follow the version (the
@@ -582,12 +639,14 @@ def check(
     if verdict.unbumped:
         # The published copy of this version is the carrier's, the given tag or another line's.
         verdict.wire = wire_changed(repo, carrier, component)
-        verdict.level = bump_level(repo.commits_since(tag, component_paths(repo, component)))
+        verdict.level = bump_level(
+            repo.commits_since(tag, component_paths(repo, component)), verdict.version
+        )
         if verdict.wire:
             verdict.level = LEVELS[
                 max(LEVELS.index(verdict.level), LEVELS.index(breaking_level(verdict.version)))
             ]
-    elif inside := alone or published_inside(repo, tag, component, verdict):
+    elif inside := alone or published_inside(verdict):
         # Bumped, to a version a published one's caret accepts: a dependent's published copy
         # resolves to it and builds messages that gained a field.
         verdict.wire = True
@@ -605,27 +664,48 @@ def wire_changed(repo: Repo, tag: str, component: Component) -> bool:
     return bool(component.wire) and bool(repo.changed_since(tag, component.wire))
 
 
-def published_inside(
-    repo: Repo, tag: str, component: Component, verdict: Verdict, *, own: bool = True
-) -> str | None:
-    """The newest published version whose caret accepts the version written by hand while the
-    wire files differ from that version's own: the given tag's, or the version of a tag another
-    release line made. A dependent's published copy on that line resolves to the new version.
-    With ``own`` false the given tag's version is no candidate."""
+def wire_conflicts(repo: Repo, tag: str, component: Component, verdict: Verdict) -> dict[str, str]:
+    """Published versions (newest first) whose wire files differ from HEAD's."""
+    if not component.wire:
+        return {}
     published = dict(verdict.tagged)
     if verdict.tag_version is not None:
-        if own:
-            published[verdict.tag_version] = tag
-        else:
-            published.pop(verdict.tag_version, None)
-    for version in sorted(
-        published, key=lambda v: version_key(v) or (-1, 0, 0, 0, 0), reverse=True
-    ):
-        if caret_accepts(version, verdict.version) and wire_changed(
-            repo, published[version], component
-        ):
-            return version
-    return None
+        published[verdict.tag_version] = tag
+    return {
+        version: published[version]
+        for version in sorted(
+            published, key=lambda v: version_key(v) or (-1, 0, 0, 0, 0), reverse=True
+        )
+        if wire_changed(repo, published[version], component)
+    }
+
+
+def wire_caret_overlaps(published: str, version: str) -> bool:
+    """Whether ``^published`` accepts ``version`` or (when both are stable ``X.Y.Z``)
+    ``^version`` accepts ``published``."""
+    return caret_accepts(published, version) or (
+        bool(SEMVER.match(published))
+        and bool(SEMVER.match(version))
+        and caret_accepts(version, published)
+    )
+
+
+def overlapping_wire_conflicts(verdict: Verdict, *, own: bool = True) -> Iterable[str]:
+    """Published versions (newest first) whose wire files differ from HEAD's and whose caret
+    overlaps ``verdict.version``. With ``own`` false the given tag's version is skipped."""
+    for version in verdict.wire_conflicts:
+        if not own and version == verdict.tag_version:
+            continue
+        if wire_caret_overlaps(version, verdict.version):
+            yield version
+
+
+def published_inside(verdict: Verdict, *, own: bool = True) -> str | None:
+    """The newest published version whose caret overlaps the version written by hand while the
+    wire files differ from that version's own: the given tag's, or the version of a tag another
+    release line made. A dependent resolves to incompatible wire files either way.
+    With ``own`` false the given tag's version is no candidate."""
+    return next(iter(overlapping_wire_conflicts(verdict, own=own)), None)
 
 
 # --- the report, the proposal, the fixes --------------------------------------
@@ -671,6 +751,8 @@ class Plan:
     )
     # a plan only: the cut version was read from main's development version, not given as VERSION_OVERRIDE
     cut_version_derived: bool = False
+    # the standalone lock files, with the version each records for a workspace crate
+    locks: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def gateway_set(self) -> bool:
@@ -684,17 +766,47 @@ class Plan:
             + sum(1 for v in self.verdicts if v.workspace_version is not None)
             + sum(len(v.requirements) for v in self.verdicts)
             + len(self.mirrors)
+            + len(self.stale_locks())
         )
 
+    def stale_locks(self, fixed: bool = False) -> list[str]:
+        """The standalone lock files that record a crate at another version than its manifest, as
+        the manifests read now or, with ``fixed``, once the fixes are written."""
+        verdicts = {v.component.name: v for v in self.verdicts}
+
+        def manifest(name: str) -> str:
+            verdict = verdicts[name]
+            return self.new_version(verdict) if fixed and verdict.unbumped else verdict.version
+
+        return [
+            lock
+            for lock, recorded in self.locks.items()
+            if any(manifest(name) != version for name, version in recorded.items())
+        ]
+
     def proposal(self, verdict: Verdict) -> tuple[str, list[str]]:
-        """The version to write, and the versions stepped past because a release tag carries them."""
+        """The version to write, and the versions stepped past because a release tag carries them
+        or their caret overlaps other wire files."""
         if self.override and verdict.component.name == GATEWAY:
             return self.override, []
         new, stepped = bumped(verdict.version, verdict.level or "patch"), []
-        while new in verdict.tagged:
-            stepped.append(f"v{new} is {verdict.tagged[new]}'s")
-            new = bumped(new, "patch")
-        return new, stepped
+        while True:
+            if conflict := next(
+                (v for v in verdict.wire_conflicts if wire_caret_overlaps(v, new)), None
+            ):
+                tag = verdict.wire_conflicts[conflict]
+                note = (
+                    f"^{conflict} is {tag}'s with other wire files"
+                    if caret_accepts(conflict, new)
+                    else f"^{new} accepts v{conflict} ({tag}'s) with other wire files"
+                )
+                stepped.append(note)
+                new = bumped(new, breaking_level(new))
+            elif new in verdict.tagged:
+                stepped.append(f"v{new} is {verdict.tagged[new]}'s")
+                new = bumped(new, "patch")
+            else:
+                return new, stepped
 
     def new_version(self, verdict: Verdict) -> str:
         return self.proposal(verdict)[0]
@@ -711,9 +823,14 @@ def report(verdict: Verdict, out: Out) -> None:
             f" {verdict.dependency} [{out.level(verdict.level)}]"
         )
     elif verdict.inside:
+        why = (
+            f"v{verdict.version} is inside ^{verdict.inside}"
+            if caret_accepts(verdict.inside, verdict.version)
+            else f"^{verdict.version} accepts v{verdict.inside}"
+        )
         out.line(
-            f"  {warn} {name} {where} — {n}, its wire files among them, but v{verdict.version}"
-            f" is inside ^{verdict.inside} [{out.level(verdict.level)}]"
+            f"  {warn} {name} {where} — {n}, its wire files among them, but {why}"
+            f" [{out.level(verdict.level)}]"
         )
     elif verdict.unbumped:
         carried = f", {verdict.carried_by}'s" if verdict.carried_by else ""
@@ -761,10 +878,10 @@ LEVELS = ("patch", "minor", "major")
 def breaking_level(version: str) -> str:
     """The step that leaves a version's own caret: major from 1.0 on, minor at 0.y, patch at 0.0.z.
     A candidate steps as its line does (the suffix carries no level), so a plan from one candidate
-    to the next reads a carried dependency crossing its caret as a final would."""
+    to the next reads a breaking commit or a carried dependency as a final would."""
     if not CUT_VERSION.match(version):
         raise Fatal(
-            f"the dependency rule only steps X.Y.Z versions and their candidates, got: {version}"
+            f"breaking step only supports X.Y.Z versions and their candidates, got: {version}"
         )
     major, minor, _ = (int(part) for part in version.split("-")[0].split("."))
     return "major" if major else "minor" if minor else "patch"
@@ -778,10 +895,7 @@ def manifest_at(repo: Repo, ref: str, component: Component) -> dict:
     )
     if text is None:
         return {}
-    try:
-        return tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        raise Fatal(f"{component.version_file} at {ref} is not TOML: {error}") from None
+    return parse_toml(text, component.version_file, ref)
 
 
 def dependency_entries(manifest: dict) -> list[tuple[str, object]]:
@@ -833,11 +947,9 @@ def direct_requirements(
     the requirement. A direct entry names the package (its ``package =``, else its key), not the
     root's workspace key. Read from the working tree, as cargo reads it and as the fix leaves it."""
     try:
-        manifest = tomllib.loads(repo.read(component.version_file))
+        manifest = parse_toml(repo.read(component.version_file), component.version_file)
     except FileNotFoundError:
         return []
-    except tomllib.TOMLDecodeError as error:
-        raise Fatal(f"{component.version_file} is not TOML: {error}") from None
     packages = {
         c.name for c in crates
     }  # a direct entry names the package: its `package =`, else its key
@@ -1100,11 +1212,13 @@ def examine(
     packages: Sequence[Component] = PACKAGES,
     mirrors: Sequence[Mirror] = MIRRORS,
     cut_version: str | None = None,
+    judge_locks: bool = True,
 ) -> Plan:
     """Walk the components and the mirrors, printing each verdict as the shell did.
 
     With ``cut_version`` (a plan) the gateway and its mirrors are measured against that version, as the cut
-    writes it unconditionally (``make bump-version`` first), not against the checker's own step.
+    writes it unconditionally (``make bump-version`` first), not against the checker's own step. A plan does
+    not judge the standalone lock files: the bump refreshes them once it has written the versions.
     """
     root_toml = repo.read("Cargo.toml")
     tagged = tagged_versions(repo, (*crates, *packages))
@@ -1142,6 +1256,17 @@ def examine(
             out.line(
                 f"  {out.paint('green', '✓')} {out.paint('bold', mirror.label)} ({mirror.file}) — v{carried}"
             )
+    manifests = {v.component.name: v.version for v in verdicts}
+    if judge_locks:
+        plan.locks = standalone_locks(repo, crates)
+    for lock, recorded in plan.locks.items():
+        for name, version in recorded.items():
+            if version == manifests[name]:
+                out.line(f"  {out.paint('green', '✓')} {lock} — {name} v{version}")
+            else:
+                out.line(
+                    f"  {out.paint('red', '✗')} {lock} — {name} v{version}, expected v{manifests[name]}"
+                )
 
     def count(kind: str, changed: bool) -> int:
         # a verdict with a pin to sync is "with changes" too: the Summary matches the list above
@@ -1204,6 +1329,11 @@ def propose(plan: Plan, out: Out, title: str = "Proposed fixes:") -> None:
         )
     for mirror, carried in plan.mirrors:
         out.line(f"  {sync} {mirror.label} v{carried} → v{plan.gateway_target} ({mirror.file})")
+    for lock in plan.stale_locks(fixed=True):
+        manifest = f"{lock.removesuffix('Cargo.lock')}Cargo.toml"
+        out.line(
+            f"  {out.paint('blue', 'refresh')} {lock}: run cargo update --workspace --manifest-path {manifest}"
+        )
 
 
 def show_plan(plan: Plan, tag: str, out: Out) -> None:
@@ -1365,7 +1495,15 @@ def run(
                 read_version("cargo", repo.read(gateway.version_file), gateway.version_file)
             )
         plan = examine(
-            repo, tag, None, silent, crates, packages, mirrors, cut_version=override or derived
+            repo,
+            tag,
+            None,
+            silent,
+            crates,
+            packages,
+            mirrors,
+            cut_version=override or derived,
+            judge_locks=False,
         )
         plan.cut_version_derived = derived is not None
         show_plan(plan, tag, out)

@@ -1,32 +1,3 @@
-//! One validation of a policy spec by its `index:` keys: the overlap check
-//! reads each key once, so a row grows with the keys and not by their
-//! square. Ids: `engine/spec/validate_index/<keys>` at a thousand,
-//! four thousand and nine thousand keys. The last is a document under the
-//! size a spec document may have, 128 KiB (`MAX_DOCUMENT_BYTES`, the bound of
-//! every document a source hands the controller), at the 13 to 14 bytes a
-//! key this one writes.
-//!
-//! A bench target of its own: no pull-request gate reads it, and a row
-//! added to the gated `decision` binary would move that binary
-//! (`.github/bench-gates/grand-central-engine.toml`).
-//!
-//! Under the feature `in-process`, one apply on a running engine whose
-//! document grew to its size by one profile a generation, as a supplied
-//! spec may. Ids:
-//! `engine/spec/apply_grown/<profiles>` at ten, a hundred and a thousand
-//! profiles. A row is the check of the document and its apply: the engine
-//! keeps every profile, each made under a generation of its own, and holds
-//! nothing for an earlier generation.
-//!
-//! Under the same feature, one apply of the routing settings' document
-//! with labelled models, each a profile of its own, on an engine that took
-//! the models one a generation, as a gateway registers them. Ids:
-//! `engine/spec/apply_labelled/<models>` at ten, a hundred and a thousand
-//! models. A row is the check of the document and its apply, which builds
-//! each profile's stages and compares them with the standing ones.
-//!
-//! A row's engine is built where the row runs: a filter that leaves a row
-//! out builds none of it.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a document that fails to parse is a bug the unit tests catch"
@@ -37,13 +8,10 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smg_grand_central::document::PolicySpec;
 
-/// The size a spec document may have, in bytes: the controller's
-/// `MAX_DOCUMENT_BYTES`, private to the crate, so written again here. A case
-/// of the controller's generations pins the number by the refusal's words.
+/// Must match the controller's `MAX_DOCUMENT_BYTES`, available with the `operator` feature.
 const FILE_BOUND: usize = 128 << 10;
 
-/// A document of `entries` index keys, a `prefix*` and a `*suffix` by turns
-/// of two literal lengths, so no two overlap; with the bytes it writes.
+/// Use different literal lengths for prefixes and suffixes to avoid an overlap rejection.
 fn indexed(entries: usize) -> (PolicySpec, usize) {
     let keys: Vec<String> = (0..entries)
         .map(|n| {
@@ -64,7 +32,6 @@ fn indexed(entries: usize) -> (PolicySpec, usize) {
 
 fn spec_validate_index(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/spec");
-    // Ten samples: a row is one loop over the keys, the same at every run.
     group.sample_size(10);
     for entries in [1_000, 4_000, 9_000] {
         let (spec, bytes) = indexed(entries);
@@ -80,9 +47,6 @@ fn spec_validate_index(c: &mut Criterion) {
     group.finish();
 }
 
-/// The `round_robin` preset's document under `generation`, with `profiles`
-/// profiles in all: the preset's own and a copy of it for each further one,
-/// bound to a model of its own.
 #[cfg(feature = "in-process")]
 fn grown(profiles: usize, generation: u64) -> PolicySpec {
     use smg_grand_central::document::ProfileNames;
@@ -101,9 +65,6 @@ fn grown(profiles: usize, generation: u64) -> PolicySpec {
     document
 }
 
-/// The routing settings' document under `generation`, with `models`
-/// labelled models, each under round robin, beside a main policy of
-/// `random`.
 #[cfg(feature = "in-process")]
 fn labelled(models: usize, generation: u64) -> PolicySpec {
     use smg_grand_central::document::RoutingSettings;
@@ -117,11 +78,6 @@ fn labelled(models: usize, generation: u64) -> PolicySpec {
     document
 }
 
-/// One apply on an engine whose document, made by `sized`, grew to `size`
-/// by one a generation: under the row `id` of the group. The engine is
-/// built inside the row. The apply keeps every profile: the first
-/// document's were made under one generation, each later one under a
-/// generation of its own.
 #[cfg(feature = "in-process")]
 fn apply_row(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
@@ -152,9 +108,6 @@ fn apply_row(
     });
 }
 
-/// One apply on an engine whose document grew to its size by one profile
-/// a generation: a supplied spec's, and the routing settings' with a
-/// labelled model for each.
 #[cfg(feature = "in-process")]
 fn spec_apply_grown(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/spec");

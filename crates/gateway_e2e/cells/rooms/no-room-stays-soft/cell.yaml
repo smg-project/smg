@@ -1,0 +1,22 @@
+shows: Where no worker has room, a has-room rule keeps every worker and refuses nothing, so the scorer sends every request to b.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Both run four, over a room of one. a's queue makes b the pick.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 3 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 3 }
+  - until:
+      report_read: { worker: b, running: 4, waiting: 0 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 0, b: 6 }

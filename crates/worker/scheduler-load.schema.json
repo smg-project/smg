@@ -89,6 +89,22 @@
       ],
       "format": "double"
     },
+    "estimated_running_prefill_tokens": {
+      "description": "Estimated running prefill work; absent on older engines.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "estimated_prefill_token_rate": {
+      "description": "Token-work decay rate, sampled with the running estimate.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
     "cache_hit_rate": {
       "type": "number",
       "format": "double",

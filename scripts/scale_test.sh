@@ -297,9 +297,11 @@ sample "idle" 5
 # ---- optional load phase ----
 if [[ "$RPS" -gt 0 ]]; then
   echo "==> load: ${RPS} rps for ${DURATION}s against /v1/chat/completions"
-  python3 "$ROOT/scripts/scale_load.py" \
-    --url "http://127.0.0.1:$GW_PORT/v1/chat/completions" \
-    --model "$MODEL" --rps "$RPS" --duration "$DURATION" &
+  LOAD_ARGS=(--url "http://127.0.0.1:$GW_PORT/v1/chat/completions"
+    --model "$MODEL" --rps "$RPS" --duration "$DURATION")
+  # Without a tokenizer, a gRPC-only fleet has no request that can succeed.
+  ((GRPC > 0 && HTTP == 0)) && LOAD_ARGS+=(--failures-expected)
+  python3 "$ROOT/scripts/scale_load.py" "${LOAD_ARGS[@]}" &
   LOAD_PID=$!
   sample "load" "$DURATION"
   if ! wait "$LOAD_PID"; then

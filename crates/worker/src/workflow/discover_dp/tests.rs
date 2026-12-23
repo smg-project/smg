@@ -1,5 +1,3 @@
-//! The DP read's cases.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -31,7 +29,6 @@ use crate::{
     },
 };
 
-/// The shape `labels` hold, for labels that name a usable DP size.
 fn shape(labels: &HashMap<String, String>) -> DpInfo {
     dp_info_from_labels(labels)
         .expect("a usable DP size")
@@ -70,9 +67,6 @@ fn dp_info_from_labels_unknown_model_when_absent() {
 
 #[test]
 fn zmq_dp_info_uses_the_spec_dp_size() {
-    // Nothing to read over ZMQ: an ungrouped worker is dp_size 1 and a
-    // grouped one reports its spec size, so the creation gets a dp_info to
-    // expand.
     let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/engine.ipc");
     let info = zmq_dp_info(&spec, &labels_of(&[("model_id", "m")]));
     assert_eq!(info.dp_size, 1);
@@ -85,8 +79,6 @@ fn zmq_dp_info_uses_the_spec_dp_size() {
     assert_eq!(zmq_dp_info(&spec, &HashMap::new()).dp_size, 1);
 }
 
-/// Labels that name no DP size hold no shape, and that is no error: an
-/// engine of one rank, or one that takes no rank pin, names none.
 #[test]
 fn dp_info_from_labels_holds_none_where_no_dp_size_is_named() {
     for labels in [labels_of(&[]), labels_of(&[("served_model_name", "m")])] {
@@ -97,8 +89,6 @@ fn dp_info_from_labels_holds_none_where_no_dp_size_is_named() {
     }
 }
 
-/// A DP size that is named and cannot be used is an error, which names what
-/// was wrong with it.
 #[test]
 fn dp_info_from_labels_rejects_a_dp_size_it_cannot_use() {
     assert!(dp_info_from_labels(&labels_of(&[("dp_size", "0")])).is_err());
@@ -109,8 +99,6 @@ fn dp_info_from_labels_rejects_a_dp_size_it_cannot_use() {
     assert!(dp_info_from_labels(&overflow).is_err());
 }
 
-/// The DP width reads the same from a server info's flattened labels,
-/// whichever way the server splits it.
 #[test]
 fn dp_info_from_labels_reads_a_flattened_server_info() {
     for (dp_size, attn_dp_size) in [(4, None), (1, Some(4))] {
@@ -118,8 +106,6 @@ fn dp_info_from_labels_reads_a_flattened_server_info() {
     }
 }
 
-/// The labels the metadata read leaves of a server info that names these
-/// sizes and a model path.
 fn server_info_labels(dp_size: usize, attn_dp_size: Option<usize>) -> HashMap<String, String> {
     let body = serde_json::json!({
         "model_path": "org/model-a",
@@ -130,8 +116,6 @@ fn server_info_labels(dp_size: usize, attn_dp_size: Option<usize>) -> HashMap<St
     flat_labels(&info)
 }
 
-/// A local registration on a host whose settings name nothing of the DP
-/// read: there is no setting for it.
 fn local_context(
     spec: WorkerSpec,
     connection_mode: ConnectionMode,
@@ -153,8 +137,6 @@ fn local_context(
     (host, WorkflowContext::new(WorkflowInstanceId::new(), data))
 }
 
-/// A runtime whose row of the table says its server info reports the DP
-/// size (`true`), or one whose row says it does not.
 fn a_runtime(reports_dp: bool) -> RuntimeType {
     HTTP_RUNTIMES
         .iter()
@@ -163,9 +145,6 @@ fn a_runtime(reports_dp: bool) -> RuntimeType {
         .unwrap()
 }
 
-/// An HTTP worker at an address that refuses every connection, of
-/// `runtime`: a step that asks it anything fails. The address is refused
-/// while the reservation handed back lives, so a case binds it by name.
 fn refused_http_context(
     runtime: Option<&str>,
 ) -> (
@@ -178,7 +157,6 @@ fn refused_http_context(
     (refused, ctx)
 }
 
-/// A load answer of one engine that holds a row for each of `ranks`.
 fn loads_of(ranks: &[usize]) -> serde_json::Value {
     let rows: Vec<_> = ranks
         .iter()
@@ -187,8 +165,6 @@ fn loads_of(ranks: &[usize]) -> serde_json::Value {
     json!({ "loads": rows })
 }
 
-/// An engine whose load route answers every read with `status` and `body`,
-/// and the count of its reads. Any other path of it is a 404.
 async fn engine_with_loads(
     status: StatusCode,
     body: serde_json::Value,
@@ -204,8 +180,6 @@ async fn engine_with_loads(
     (serve_router(router).await, reads)
 }
 
-/// An HTTP worker at `base` of the runtime whose row reports the DP size,
-/// whose server info counted `ranks`.
 fn http_context(
     base: &str,
     ranks: usize,
@@ -217,8 +191,6 @@ fn http_context(
     ctx
 }
 
-/// A gRPC worker's shape is read from the labels the metadata read left, on
-/// a host given no setting for it: no connection is asked for.
 #[tokio::test]
 async fn a_grpc_workers_shape_is_read_from_its_labels() {
     let (host, mut ctx) = local_context(
@@ -240,8 +212,6 @@ async fn a_grpc_workers_shape_is_read_from_its_labels() {
     assert_eq!(host.connects(), 0);
 }
 
-/// A gRPC worker whose labels hold no DP size registers as one plain worker:
-/// the step passes and leaves no shape.
 #[tokio::test]
 async fn a_grpc_worker_with_no_dp_size_passes_with_no_shape() {
     let (_, mut ctx) = local_context(
@@ -309,8 +279,6 @@ async fn an_http_width_hint_still_requires_loads_for_every_rank() {
     }
 }
 
-/// A grouped role has no rank workers to read loads for. The engine's DP
-/// report is still available to other metadata consumers.
 #[tokio::test]
 async fn a_grouped_prefill_skips_the_rank_load_probe() {
     let (base, reads) = engine_with_loads(StatusCode::OK, loads_of(&[0, 1])).await;
@@ -335,14 +303,12 @@ async fn a_grouped_prefill_skips_the_rank_load_probe() {
     assert_eq!(workers[0].dp_size(), Some(4));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-    // With no reported width the grouped worker stays unpinned.
     ctx.data.discovered_labels.clear();
     DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
     assert!(ctx.data.dp_info.is_none());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
-/// A ZMQ worker's shape is its spec's, with the model its labels name.
 #[tokio::test]
 async fn a_zmq_workers_shape_is_its_specs() {
     let mut spec = WorkerSpec::new("ipc:///tmp/engine-a.sock");
@@ -357,13 +323,6 @@ async fn a_zmq_workers_shape_is_its_specs() {
     assert_eq!((dp_info.dp_size, dp_info.model_id.as_str()), (4, "m"));
 }
 
-/// An HTTP worker's shape is read from the labels the metadata read left of
-/// its server info, for a runtime whose row says the size stands there, on
-/// a host given no setting for it. A worker of several ranks is asked its
-/// load route once, and keeps its shape where the answer holds a row for
-/// every rank, in whatever order. The route is asked over HTTP however the
-/// worker's address was registered: with its scheme, with a slash behind
-/// it, or bare, as service discovery registers a `host:port`.
 #[tokio::test]
 async fn an_http_workers_shape_is_read_from_its_labels() {
     let (base, reads) = engine_with_loads(StatusCode::OK, loads_of(&[3, 0, 2, 1])).await;
@@ -384,13 +343,6 @@ async fn an_http_workers_shape_is_read_from_its_labels() {
     }
 }
 
-/// An HTTP worker of several ranks is left with no shape, and so registers
-/// as one plain worker, where one read of its load route does not hold a
-/// row for every rank. The route is not served, or answers what is no load
-/// report. Its answer names no rank, misses one, or is a roll-up whose rows
-/// name their own workers. Or the read learned nothing: a server error, a
-/// refused key, an address that refuses the connection. The step passes
-/// each time, and the route is read once.
 #[tokio::test]
 async fn an_http_worker_keeps_no_shape_where_its_load_route_misses_a_rank() {
     let rollup = json!({"loads": [
@@ -429,11 +381,6 @@ async fn an_http_worker_keeps_no_shape_where_its_load_route_misses_a_rank() {
     assert!(ctx.data.dp_info.is_none());
 }
 
-/// Only an HTTP worker that counts several ranks is asked its load route. A
-/// gRPC worker and a ZMQ worker keep the shape their labels and their spec
-/// hold, an HTTP worker of one rank keeps its width of one, and an HTTP
-/// worker whose runtime reports no size has no shape. None of them reads
-/// the route, which here would answer that it is not served.
 #[tokio::test]
 async fn only_an_http_worker_of_several_ranks_is_asked_its_load_route() {
     let (base, reads) = engine_with_loads(StatusCode::NOT_FOUND, json!({})).await;
@@ -469,10 +416,6 @@ async fn only_an_http_worker_of_several_ranks_is_asked_its_load_route() {
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
-/// An HTTP worker whose host keeps its own load source for it is not asked
-/// its load route, and keeps its ranks: the host's source serves each
-/// rank's load, whatever the route would answer. Here the route is not
-/// served, and the source's calls fail: neither is read.
 #[tokio::test]
 async fn an_http_worker_whose_host_keeps_a_load_source_keeps_its_ranks_unasked() {
     let (base, reads) = engine_with_loads(StatusCode::NOT_FOUND, json!({})).await;
@@ -487,10 +430,6 @@ async fn an_http_worker_whose_host_keeps_a_load_source_keeps_its_ranks_unasked()
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
-/// A worker registered with a key is asked its load route with that key.
-/// An engine that answers its loads to the key alone keeps the worker's
-/// ranks where the registration holds the key, and leaves one plain worker
-/// where it holds none or another. Each registration reads the route once.
 #[tokio::test]
 async fn an_http_worker_registered_with_a_key_reads_its_load_route_with_it() {
     use http::{header::AUTHORIZATION, HeaderMap};
@@ -531,10 +470,6 @@ async fn an_http_worker_registered_with_a_key_reads_its_load_route_with_it() {
     }
 }
 
-/// Each outcome of the one read that leaves no shape has its own words, and
-/// an answer with a row for every rank lacks nothing. The warning names the
-/// engine with its credentials masked, the route, what was read and how the
-/// rank workers come back.
 #[test]
 fn the_plain_worker_warning_names_the_engine_the_route_and_what_was_read() {
     let answer =
@@ -571,25 +506,19 @@ fn the_plain_worker_warning_names_the_engine_the_route_and_what_was_read() {
     );
 }
 
-/// The gauges an engine of the runtime whose row reports the DP size serves
-/// on its `/metrics` page: nine requests wait.
 const GAUGES: &str = "sglang:num_running_reqs{model=\"m\"} 2.0\n\
      sglang:num_queue_reqs{model=\"m\"} 9.0\n\
      sglang:token_usage{model=\"m\"} 0.5\n";
 
-/// An engine of two ranks that serves no load route registers as one plain
-/// worker, and that worker is one the load monitor can read: one tick takes
-/// its report from the engine's gauges and holds it back at the host's
-/// threshold. Two rank workers would have had no report and no veto.
 #[tokio::test]
 async fn an_engine_with_no_load_route_registers_plain_and_is_held_back_at_the_threshold() {
     let gauges = axum::routing::get(|| async { GAUGES });
     let base = serve_router(axum::Router::new().route("/metrics", gauges)).await;
     let settings = RegistrationSettings {
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(9),
             token_usage: None,
-        },
+        }),
         ..registration_settings()
     };
     let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
@@ -650,11 +579,6 @@ async fn an_engine_with_no_load_route_registers_plain_and_is_held_back_at_the_th
     assert_eq!(waiting, Some(9), "the report is the engine's gauges");
 }
 
-/// An HTTP worker is left with no shape where its runtime's row says the
-/// size does not stand in its server info, where its runtime has no row, or
-/// where no runtime was detected, whatever its labels hold: a host that
-/// fronts an engine of four ranks answers with that engine's labels, and
-/// registers as one worker.
 #[tokio::test]
 async fn an_http_worker_whose_runtime_reports_no_dp_size_has_no_shape_whatever_its_labels() {
     let silent = a_runtime(false);
@@ -669,10 +593,6 @@ async fn an_http_worker_whose_runtime_reports_no_dp_size_has_no_shape_whatever_i
     }
 }
 
-/// An HTTP worker whose labels hold no DP size, because its server info
-/// could not be read or names none, registers as one plain worker: the step
-/// passes and leaves no shape, and so it does for a size that cannot be
-/// used. No outcome of the read fails the registration.
 #[tokio::test]
 async fn an_http_worker_with_no_usable_dp_size_passes_with_no_shape() {
     for labels in [
@@ -691,7 +611,6 @@ async fn an_http_worker_with_no_usable_dp_size_passes_with_no_shape() {
     }
 }
 
-/// A worker that is not local is skipped.
 #[tokio::test]
 async fn a_worker_that_is_not_local_is_skipped() {
     let (_, mut ctx) = local_context(
@@ -708,18 +627,18 @@ async fn a_worker_that_is_not_local_is_skipped() {
     assert!(ctx.data.dp_info.is_none());
 }
 
-/// Revoking a plaintext `InferencePool` policy while the vLLM DP fallback's
-/// `connect_grpc` is in flight must abort before sending `get_loads` and fail
-/// `DiscoverDpInfoStep` with a non-retryable `POOL_TLS_SUPERSEDED` error.
 #[tokio::test]
-async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_during_connect() {
+async fn the_vllm_rank_check_stops_on_revocation_during_connect_or_get_loads() {
     use std::collections::HashSet;
 
     use crate::{
         common_proto::KvEventBatch,
         connection::{
             backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-            engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+            engine::{
+                AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream,
+                ZmqLink,
+            },
             http_client::WorkerHttpClientCache,
         },
         inference_pool::{
@@ -730,13 +649,15 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
         worker::{ProfileOptions, WorkerLoadResponse},
     };
 
-    #[derive(Debug)]
-    struct CountingLoadEngine {
+    #[derive(Clone, Debug)]
+    struct Probe {
+        registry: Arc<PoolBackendTlsRegistry>,
         load_calls: Arc<AtomicUsize>,
+        revoke_on_connect: bool,
     }
 
     #[async_trait]
-    impl EngineConnection for CountingLoadEngine {
+    impl EngineConnection for Probe {
         fn carries_admin_calls(&self) -> bool {
             false
         }
@@ -751,9 +672,8 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
 
         async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
             self.load_calls.fetch_add(1, Ordering::SeqCst);
-            Err(tonic::Status::unimplemented(
-                "must not be called after policy revocation",
-            ))
+            self.registry.replace(HashMap::new());
+            Err(tonic::Status::unavailable("rank check failed"))
         }
 
         async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
@@ -783,31 +703,22 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
             Err(tonic::Status::unimplemented("unused"))
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
     }
 
-    #[derive(Debug)]
-    struct RevokingConnector {
-        registry: Arc<PoolBackendTlsRegistry>,
-        load_calls: Arc<AtomicUsize>,
-    }
-
     #[async_trait]
-    impl EngineConnector for RevokingConnector {
+    impl EngineConnector for Probe {
         async fn connect_grpc(
             &self,
             _: &str,
             _: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, String> {
-            self.registry
-                .replace_snapshot(HashMap::new(), HashSet::new());
-            Ok(Arc::new(CountingLoadEngine {
-                load_calls: Arc::clone(&self.load_calls),
-            }))
+            if self.revoke_on_connect {
+                self.registry.replace(HashMap::new());
+            }
+            Ok(Arc::new(self.clone()))
         }
 
         async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -853,56 +764,103 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
         }
     }
 
-    let inner = ProbingHost::new(false, ScriptedConnector::default());
-    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
-    inner
-        .pool_backend_tls()
-        .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
-    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(inner.pool_backend_tls()), pool_key);
+    type Registration = WorkerRegistrationWorkflowData<RevokingHost>;
 
-    let load_calls = Arc::new(AtomicUsize::new(0));
-    let connector: Arc<dyn EngineConnector> = Arc::new(RevokingConnector {
-        registry: Arc::clone(inner.pool_backend_tls()),
-        load_calls: Arc::clone(&load_calls),
-    });
-    let host = Arc::new(RevokingHost { inner, connector });
+    for (revoke_on_connect, calls) in [(true, 0), (false, 1)] {
+        let inner = ProbingHost::new(false, ScriptedConnector::default());
+        let pool_key = InferencePoolKey::new("ml", "grpc-pool").expect("a pool");
+        inner
+            .pool_backend_tls()
+            .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(inner.pool_backend_tls()), pool_key);
 
-    let mut spec = WorkerSpec::new("grpc://10.0.0.9:50051");
-    spec.dp_size = Some(2);
-    spec.labels.insert(
-        DISCOVERY_PROVIDER_LABEL.to_string(),
-        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
-    );
-    spec.labels
-        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/grpc-pool".to_string());
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let connector = Arc::new(Probe {
+            registry: Arc::clone(inner.pool_backend_tls()),
+            load_calls: Arc::clone(&load_calls),
+            revoke_on_connect,
+        });
+        let host = Arc::new(RevokingHost { inner, connector });
 
-    let mut data = WorkerRegistrationWorkflowData::new(
-        spec,
-        WorkerRegistrationMode::Upsert,
-        Arc::clone(&host),
-        WorkerJobAsker::Api,
-    );
-    data.worker_kind = Some(WorkerKind::Local);
-    data.connection_mode = Some(ConnectionMode::Grpc);
-    data.detected_runtime_type = Some("vllm".to_string());
-    data.pool_tls_policy_guard = Some(guard);
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let mut spec = WorkerSpec::new("grpc://10.0.0.9:50051");
+        spec.dp_size = Some(2);
+        spec.labels.insert(
+            DISCOVERY_PROVIDER_LABEL.to_string(),
+            INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+        );
+        spec.labels
+            .insert(INFERENCE_POOL_LABEL.to_string(), "ml/grpc-pool".to_string());
 
-    let err = DiscoverDpInfoStep
-        .execute(&mut ctx)
-        .await
-        .expect_err("revoking plaintext during vLLM DP fallback connect must fail closed");
-    assert!(err.to_string().contains(POOL_TLS_SUPERSEDED), "{err}");
-    assert!(
-        !<DiscoverDpInfoStep as StepExecutor<WorkerRegistrationWorkflowData<RevokingHost>>>::is_retryable(
-            &DiscoverDpInfoStep,
-            &err
-        ),
-        "superseded error in DiscoverDpInfoStep must be non-retryable"
+        let mut data = WorkerRegistrationWorkflowData::new(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&host),
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Grpc);
+        data.detected_runtime_type = Some("vllm".to_string());
+        data.pool_tls_policy_guard = Some(guard);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+        let err = DiscoverDpInfoStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("a revoked policy forbids the single-worker fallback");
+        assert!(err.to_string().contains(POOL_TLS_SUPERSEDED), "{err}");
+        assert!(
+            !<DiscoverDpInfoStep as StepExecutor<Registration>>::is_retryable(
+                &DiscoverDpInfoStep,
+                &err
+            ),
+            "superseded error in DiscoverDpInfoStep must be non-retryable"
+        );
+        assert_eq!(load_calls.load(Ordering::SeqCst), calls);
+    }
+}
+
+#[tokio::test]
+async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
+    use crate::identity::metadata::{KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_TLS};
+
+    let loads = serde_json::from_value(loads_of(&[0, 1])).unwrap();
+    let endpoint = Arc::new(ScriptedAnswers::answering_loads(loads));
+    let dial = EngineDial::for_key(Some("secret"));
+
+    let tls_connector = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(RuntimeType::Vllm, Arc::clone(&endpoint));
+    let tls_host = ProbingHost::new(false, tls_connector);
+    assert_eq!(
+        vllm_fallback_width(tls_host.as_ref(), "grpcs://worker-a:9000", 2, &dial).await,
+        Ok(Some(2))
     );
     assert_eq!(
-        load_calls.load(Ordering::SeqCst),
-        0,
-        "get_loads RPC must never be sent after mid-connect policy revocation"
+        tls_host.grpc_dials(),
+        [(
+            "grpcs://worker-a:9000".to_owned(),
+            Some("secret".to_owned())
+        )]
     );
+
+    let plain_connector =
+        ScriptedConnector::default().with_engine(RuntimeType::Vllm, Arc::clone(&endpoint));
+    let plain_host = ProbingHost::new(false, plain_connector);
+    let plain_err = vllm_fallback_width(plain_host.as_ref(), "grpcs://worker-a:9000", 2, &dial)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain_host.connects(), 0);
+
+    let upper_host = ProbingHost::new(
+        false,
+        ScriptedConnector::default()
+            .with_tls()
+            .with_engine(RuntimeType::Vllm, endpoint),
+    );
+    let upper_err = vllm_fallback_width(upper_host.as_ref(), "GRPCS://worker-a:9000", 2, &dial)
+        .await
+        .expect_err("uppercase GRPCS:// is refused even with TLS");
+    assert_eq!(upper_err, KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL);
+    assert_eq!(upper_host.connects(), 0);
 }

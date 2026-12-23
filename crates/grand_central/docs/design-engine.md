@@ -34,9 +34,8 @@ Where an apply builds that stage anew, the new stage of the plugin's name takes 
 A kept profile that names the plugin elsewhere forwards none.
 
 Stages read the headers and key the host supplies for each request.
-A validation's own stages read four values of the view: the block size, the boundaries, the bound of block hashes and the age limit of load reports (`check_profile`, `document/spec/validate/profile.rs`).
-A host's stage factory receives neither the header list nor the routing key.
-Of the view it is handed the age limit of load reports alone (`StageBuild::load_report_reader`, `stages/registry.rs`).
+A validation's own stages read three values of the view: the block size, the boundaries and the bound of block hashes (`check_profile`, `document/spec/validate/profile.rs`).
+A host's stage factory receives neither the header list nor the routing key, and no other value of the view (`StageBuild`, `stages/registry.rs`).
 The keep's own premise holds here too: a factory builds from what it is handed.
 
 A stage that reads a request's header reads it by its place in the list of the document its decision runs under.
@@ -68,6 +67,7 @@ Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
 A word of a lease issued under an earlier document is told by one rule, in a gateway's own process and on a controller: the stages kept since the lease's document hear it where they name it (`Lifecycle::hears`), every count of sends in force takes a dispatch, the session table hears it, and a stage built since hears nothing.
+A part its request booked on an admission's load limits ends in the lease's own document, which the engine reaches by the lease's generation while that document lives or still holds a booking: a dispatch ends it there with no send, and the document in force counts no booking of an earlier one.
 A pair's decode was counted where its side was issued, by the counts then in force, and its dispatch enters none (section 6).
 Either host keeps one session table for its engine's life, so a lease's word reaches the table its claim was made in.
 On a controller the document in force at a word is the one its store's standing world holds, and a lease of a generation above it tells no stage (section 10.2).
@@ -185,6 +185,8 @@ A host builds one with the list at hand.
 One built with facts reads its workers there.
 So a host whose registry makes a generation's value under its own guard builds it behind the guard, at the list's first lending, in a once-cell of that value, and a lending reads that one cell.
 The controller's holder keeps each role's list so.
+To let a nonempty list stand (rest, drawn picks, and counted states), the host passes a `PoolRoutingSummary` over exactly its workers to `PublishedList::with_summary` or `PublishedList::stating_with_summary`; a list published with no summary is read object by object.
+The host builds those summaries with the generation, under its guard, by `PoolRoutingSummary::by_worker_type`, which blocks on nothing, so no request builds one.
 
 The fill makes the list's records.
 
@@ -257,7 +259,7 @@ Rows written ready stand as they are for the next decision that writes them read
 A draw, the one held prefill of a decode decided again and a decode its host counts the request on leave no rows standing.
 The load report comes from the load snapshot, a kept report included (decision 12), and is as old as its sample.
 A snapshot's reports are converted once for a list and cached.
-Until the list holds them, a record written alone takes its report by one read of the snapshot, which looks among the kept reports too where it holds no entry of the worker: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
+Until the list holds them, a record written alone takes its report by one read of the snapshot, which gives a kept report too: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
 A record's `report_age_ms` is its report's age at the decision: a plugin's view shows it, and a stage of a host's own reads its row whole.
 The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows.
 A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone.
@@ -272,7 +274,8 @@ So does a ring's profile on an encode side: the encode pass holds a key to the e
 A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
-The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
+Availability is read in constant time from `smg-worker`'s per-pool routing summary (`PoolRoutingSummary`), with no per-worker scan after unrelated publications, and a host's admission reads its workers as it did.
+A host must attach the summary built over that list's workers (`PublishedList::with_summary` or `PublishedList::stating_with_summary`): a build with debug assertions checks its length, and a nonempty list with no summary never stands.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -281,8 +284,8 @@ A decision whose records do not rest reads no worker object's routing state eith
 The list keeps the handle of each worker's own state from its making (`Worker::runtime_state`).
 The record is written ready, and its count of requests in flight is one load of that state (`PoolRecords::counted`).
 Where no stage of the document reads a count of sessions, a write from those states over rows that stand names no worker object for its records.
-A list that holds a worker of a host's own type, or a worker under a published veto, is read object by object.
-The decision reads the process's word of published states once, ahead of its records: a state published behind that read is read by the next decision.
+A list published with no summary, holding a worker of a host's own type, or holding a worker under a published veto is read object by object.
+The decision reads the pool's routing summary once, ahead of its records: a state published behind that read is read by the next decision.
 A read of one record reads its own worker's object, as before, and asks no worker of the list.
 
 The field `engine` numbers the list's data-parallel engines: records that state one number are ranks of one engine.
@@ -650,14 +653,11 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    The request takes no turn of the whole list, as under classic.
    The rule is asked of the pick all the same, and where it refuses the pick the call decides again among the workers it took.
 
-   Over a list every worker of which publishes its state available, none of them is read for the pick of a rule that takes a third of the list's workers or more.
+   Over a list published with its routing summary every worker of which publishes its state available, none of them is read for the pick of a rule regardless of how many workers the rule takes.
    The set of the workers the rule takes is named by the list's own records, and the pick is that set's turn: the same rotation, stepped once.
-   A list with a worker that publishes a veto or no state keeps the read of each.
+   A list with no summary, or with a worker that publishes a veto or no state, keeps the read of each.
 
-   A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
-   From that share on the question costs a request less than the reads it saves.
-   A rule that takes fewer asks the list nothing and reads its own workers, as before.
-   It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.
+   Every such rule asks the list whether it rests via its O(1) routing summary, so even a narrow rule skips the pass at rest and falls back to scanning only its own workers when a veto holds.
 
    It is still one pick, and step 2 holds for it.
    Where none of the workers it takes is eligible, the request takes the full path among them.
@@ -684,7 +684,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
 
-   The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
+   The built-in `prefix-affinity`, `warmup-slice`, `least-load`, `resident-work` and `session-affinity` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
@@ -846,21 +846,46 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    Under 16 it draws only where no filter refuses a worker: the request names no worker tried or excluded, is held to no places and stands under no veto of its host, and every worker of the list publishes its routing state available; a request with a session key is not drawn under 16, and neither is a list that holds the ranks of a data-parallel engine.
    Every other decision under 16 has every record written and is the whole pass's.
    The two workers such a draw hands out are the two the whole pass hands out for that seed, in that order; a worker whose state moved since the list said so ends the draw at once where the draw asks about it, and the whole pass decides as if nothing had been drawn.
-   A prefill and decode pair whose two sides both pick of two is decided on a draw of each side: the two records each side's draw names are written.
+
+   When both sides use power of two, each compares at most two candidates and writes a record for each place it tries.
    A pair whose two sides pick under `random` or `passthrough` is drawn so too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs reads a count a worker object holds): the prefill side's one record and the decode side's four at most are written, with no read of a worker object.
-   A drawn pair asks its host's admission of the places its draws name alone, once a place, where a draw writes that place's record.
-   Where the host refuses no place of either list, the drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
-   A place the host would refuse that no draw names is not asked about: the pair is the draws', its trace counts every prefill of the list as a survivor, and the whole pass, which draws over the places the host admits, may name another pair for that seed.
+
+   A drawn pair asks the host's gate only for the places it tries, once per place.
+   With no refusals at the gates or in the sets, the targets and trace match the whole pass for that seed.
+   Without a set, a draw can miss a refusal and pick a different pair from the whole pass.
+   The trace counts every prefill unless the prefill draw excludes a place or retries.
+
    From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
-   The trace of a pair whose prefill draw went past a refused place counts no survivors.
    Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
-   Where the draws give up, the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
-   That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
-   The trace of that decision keeps the request's seed, from which the whole decision replays.
+
+   Only an eligible power-of-two pair borrows refusal views from the worker snapshot (`PairAdmission::refused_places`).
+   Each view must match its list in size and order.
+   Prefills use theirs only with `has-capacity`, decodes only with `has-room`.
+   Each side draws among the places left open and still checks each drawn place at the gate.
+
+   An exact view matches the whole pass when every other filter keeps every open place and the draw needs no retries.
+   A hint with one open place draws that place alone if its filters keep it.
+   An all-open or all-refused view uses live draws by position.
+   With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open.
+
+   Prefills draw from the request seed and decodes from a stream seeded by its first value.
+   A lost rank shrinks the next draw's range.
+   With a view, a place that fails a filter spends the refusal budget once across hinted and live draws.
+   Live draws use the remaining budget when the view reports zero open ranks or eight draws hit missing ranks or previously refused places.
+   A live draw that repeats a refused place draws a fresh rank among the untried places.
+   After a retry, ties use the side's stream past the draws.
+
+   If the draws give up, the whole pass reuses the gate answers and checks the remaining places.
+   After a filter rejects a place or a draw loses a rank, that pass masks the seed so spent values cannot bias the pick.
+   The trace keeps the original seed.
+
    A drawn pair of either kind asks both lists again behind its draws, whose host's answers take their own time: a worker that turned not available meanwhile leaves the pair to the whole pass.
    A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class and the draws do not give up behind a place the host's admission refuses; and where the document names no shadow and reads neither signal cells nor affinity.
    Every other pair has every record of both lists written.
-   Where the draws give up behind a place the host's admission refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
+
+   If a draw fails after either side's gate filter rejects a place, the prefill list uses the whole pass for a tenth of a second.
+   Losing a rank alone or discarding a completed pick after availability changes leaves later draws enabled.
+
    A request whose session key holds no pin is decided on a draw too, where its sessions rule leaves a new key to a profile whose picker takes turns and whose filters are one test of a worker's record.
    The worker the list's counter points at has its record written first, with no turn taken.
    Where the filters keep that worker, the workers the draw then takes have theirs written, and so has a worker that another request claimed for the key meanwhile.
@@ -868,10 +893,9 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    For a request held to places no worker is drawn first.
    Where its profile is one that draws and its filters are one test of a worker's record, over a list of 16 workers or more, and its places are a third of the list or fewer, the records of the workers at its places are written and no other worker is read: every stage of such a profile reads one record at a time, and the pass opens with the places.
    They are written over the records the thread wrote for its last decision that read the whole list, so the first such decision of a thread, and the first behind a new snapshot of load reports, writes every worker's record.
-   The decision's two looks at the list read the records at the places alone.
+   The decision's look at the list reads the records at the places alone.
    Where a hard filter refuses every place, its rule asks whether a worker at a place is over its thresholds or doubted.
-   Under a report age limit, a decision by rank asks whether every report at a place is current.
-   A worker at no place opens no pass of that rule and sends no request to the whole pass.
+   A worker at no place opens no pass of that rule.
    A host's own filter is handed the whole list, so a profile that holds one has every record written.
    A record written on its own costs about twice a record of the whole write, so a request held to more of its list is written whole.
    For every other request held to places every worker's record is written.

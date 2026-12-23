@@ -1,0 +1,22 @@
+shows: A request that states no priority is in the default band, while the stock table still reads a header that states one.
+
+workers:
+  - name: a
+
+script:
+  # No header: band 100. The stock table maps bulk to -100.
+  - send: { as: plain, count: 3 }
+  - send: { as: bulk, count: 2, headers: { x-smg-priority: bulk } }
+
+expect:
+  - answers: { of: plain, status: 200 }
+  - answers: { of: bulk, status: 200 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "100", result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "-100", result: passed }
+      is: 2
+  - received: { a: 5 }

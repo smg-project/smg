@@ -1,0 +1,28 @@
+shows: A refused request with a new session key pins nothing, so the session table still holds the one key a good request pinned.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: pinned, count: 2, headers: { x-session-id: talk-1 } }
+  - send:
+      as: refused
+      count: 3
+      headers: { x-session-id: "new-${n}" }
+      body: { model: mock-model, max_tokens: 1 }
+
+expect:
+  - answers:
+      of: pinned
+      status: 200
+      one_worker: true
+  - answers:
+      of: refused
+      status: 400
+      code: missing_required_parameter
+  # The gauge reads the table's keys: talk-1 alone. Each refused key that
+  # was pinned would add one.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

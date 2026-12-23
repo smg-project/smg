@@ -8,18 +8,12 @@
 
 use std::net::IpAddr;
 
-use super::{
-    endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme},
-    metadata::join_base,
-};
+use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
-/// Why the door refuses an address.
+/// Why a worker address is refused: the address in a form safe to show, and the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlRefusal {
-    /// The address as a refusal may show it: masked, its scheme alone, or
-    /// nothing of it.
     pub named: String,
-    /// The reason. It names no part of the address behind its scheme.
     pub reason: String,
 }
 
@@ -32,13 +26,32 @@ impl UrlRefusal {
     }
 }
 
+/// Host-level switches extending the URL door's fixed rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DoorSettings {
+    pub grpcs: bool,
+}
+
+impl DoorSettings {
+    #[must_use]
+    pub const fn with_grpcs(mut self, grpcs: bool) -> Self {
+        self.grpcs = grpcs;
+        self
+    }
+}
+
 /// Why the door refuses `url`, `None` when it takes it. The door takes an
 /// address that is not empty, starts with an allowed scheme, holds a host the
 /// URL library reads, and is one address to both of its readers
 /// (`read_two_ways`: the URL library a client dials by and this crate's own
-/// type every line names by), as written and in the form routes are joined
-/// to.
+/// type every line names by), as written and without trailing HTTP slashes.
 pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
+    worker_url_refusal_under(url, DoorSettings::default())
+}
+
+/// [`worker_url_refusal`] evaluated under explicit `settings`.
+pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<UrlRefusal> {
     if url.is_empty() {
         return Some(UrlRefusal::new(url, "URL cannot be empty"));
     }
@@ -48,19 +61,13 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     // matches schemes case-sensitively, so a mixed-case scheme would be
     // rewritten downstream and diverge from the reservation key — the
     // same orphan failure as a schemeless URL.
-    const ALLOWED_SCHEMES: &[&str] = &["http", "https", "grpc", "ipc", "tcp"];
+    const ALLOWED_SCHEMES: &[&str] = &["http", "https", "grpc", "grpcs", "ipc", "tcp"];
     let scheme = url.split_once("://").map_or("", |(s, _)| s);
-    // A gRPC worker over TLS is refused by name, with the reason: the gRPC
-    // client's channel speaks plain HTTP/2 over TCP, and no build of it
-    // holds a root store to validate an engine's certificate against, so no
-    // `grpcs://` worker ever completed a handshake a host could trust; the
-    // refusal belongs here, at start-up, not at the first call.
-    if scheme == "grpcs" {
+    // Refuse grpcs:// by name when this host has not enabled TLS on its gRPC connector.
+    if scheme == "grpcs" && !settings.grpcs {
         return Some(UrlRefusal::new(
             named_in_a_refusal(url),
-            "grpcs:// workers are not supported: the gateway's gRPC channel speaks plain \
-             HTTP/2 and holds no certificate store to validate an engine's certificate"
-                .to_string(),
+            "grpcs:// workers are not supported without TLS configured on this host",
         ));
     }
     // A refusal names the address through the address type's masking: it
@@ -75,8 +82,12 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     // it when it is one (RFC 3986 scheme characters): the prefix before a
     // `://` further into a URL could be a userinfo, and is left out.
     if !ALLOWED_SCHEMES.contains(&scheme) {
-        let rule =
-            "URL must start with a lowercase http://, https://, grpc://, ipc://, or tcp:// scheme";
+        let rule = if settings.grpcs {
+            "URL must start with a lowercase http://, https://, grpc://, grpcs://, ipc://, \
+             or tcp:// scheme"
+        } else {
+            "URL must start with a lowercase http://, https://, grpc://, ipc://, or tcp:// scheme"
+        };
         let is_a_scheme = !scheme.is_empty()
             && scheme
                 .chars()
@@ -117,13 +128,7 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
             ));
         }
     };
-    // A tcp:// worker URL is what the ZMQ sockets bind, where a userinfo
-    // (`user:secret@`) has no meaning at all: refused, by the adapter's own
-    // reading (an `@` anywhere after the scheme), so that nothing the
-    // validator passes is refused at registration instead, whatever the
-    // `Endpoint` grammar makes of the rest of the string. (A gRPC worker
-    // URL's userinfo is accepted: a host names it in a warning of its own,
-    // at start-up and at registration, where a log line is seen.)
+    // The ZMQ adapter's own reading, so registration refuses no tcp:// address this door passes.
     if url
         .strip_prefix("tcp://")
         .is_some_and(|authority| authority.contains('@'))
@@ -134,55 +139,31 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
              host and port",
         ));
     }
-    // Routes join to the address less its trailing slashes (`join_base`),
-    // and a line may name the worker by that form, so both readers find one
-    // host and one port there too. A client reads one authority in both
-    // forms. The address type reads a rank in the second that the first
-    // does not show: `http://token@8080/` is a userinfo and a host as
-    // written, and its base is a host and its rank.
-    let base = join_base(url);
+    // An endpoint key drops trailing slashes even in a query. A request
+    // keeps them there, but the key must never look like a ranked address.
+    let base = url.trim_end_matches('/');
     let read_apart = read_two_ways(url, &dialled).or_else(|| {
-        (base.len() != url.len())
+        (matches!(scheme, "http" | "https") && base.len() != url.len())
             .then(|| read_two_ways(base, &dialled))
             .flatten()
     });
     if let Some(reason) = read_apart {
-        // No part of the address is shown. What one reading takes for a
-        // host the other may take for a credential, and the address type's
-        // rendering trusts its own reading: `http://token@8080` is a host
-        // and its rank to it, written whole.
+        // No part of the address is shown: what one reading takes for a host the other may take for
+        // a credential.
         return Some(UrlRefusal::new(format!("{scheme}://***"), reason));
     }
     None
 }
 
-/// Why the worker URL door refuses `url`, `None` when it takes it: the
-/// reason of [`worker_url_refusal`] alone, without the door's naming of the
-/// address. A reason names no part of the address behind its scheme: the
-/// door refuses what its two readers read apart, and there one reader's
-/// host or port is the other's credential. A scheme the door does not know
-/// is named as written, and no reader takes a scheme for a credential.
-fn refusal_reason(url: &str) -> Option<String> {
-    worker_url_refusal(url).map(|refusal| refusal.reason)
+/// Why a worker address a discovery manifest lists is refused, `None` when it is accepted: the
+/// reason alone, which names no part of the address behind its scheme.
+pub fn listed_worker_url_refusal(url: &str) -> Option<String> {
+    listed_worker_url_refusal_under(url, DoorSettings::default())
 }
 
-/// Why the worker URL door refuses an address a discovery manifest lists,
-/// `None` when the door takes it: the door's reason alone, so a manifest's
-/// refusal names no part of the address behind its scheme.
-///
-/// A scheme is a known one at the start of the address, as the address type
-/// reads it ([`Scheme::split_from`]) and the registration keeps it, and it
-/// is stored lowercase however the manifest spells it. An address with none
-/// may hold a `://` further in, in a path or a query, and the registration
-/// writes `http://` or `grpc://` before it, by what the engine answers.
-/// Such an address is asked under `http://`: what the door refuses under
-/// `grpc://` it refuses under `http://`, where a client reads a host in
-/// more forms and ends an authority at one character more. One the URL
-/// library cannot read under `http://` is asked under `grpc://`: no HTTP
-/// client builds it, so the registration stores it there or not at all.
-/// What stands behind the scheme is asked as given: the manifest's reader
-/// asks of the address as written, and again as it is kept.
-pub fn listed_worker_url_refusal(url: &str) -> Option<String> {
+/// [`listed_worker_url_refusal`] evaluated under explicit `settings`.
+pub fn listed_worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<String> {
+    let refusal_reason = |u: &str| worker_url_refusal_under(u, settings).map(|r| r.reason);
     match Scheme::split_from(url) {
         Some((scheme, rest)) => refusal_reason(&format!("{}{rest}", scheme.as_prefix())),
         None => {
@@ -196,11 +177,6 @@ pub fn listed_worker_url_refusal(url: &str) -> Option<String> {
     }
 }
 
-/// How a refusal of the worker URL door names the address: by the address
-/// type's masked rendering, and by its scheme alone when that rendering reads a
-/// rank. No caller's address carries a rank, and what stands before the `@`
-/// may be a credential the rendering takes for a host: `tcp://token@8080`
-/// is a host and its rank to it, written whole.
 fn named_in_a_refusal(url: &str) -> String {
     match Endpoint::parse_with_rank(url) {
         Ok((ranked, Some(_))) => {
@@ -210,23 +186,6 @@ fn named_in_a_refusal(url: &str) -> String {
     }
 }
 
-/// Why a worker URL the URL library took is refused all the same, `None`
-/// when this crate's address type reads it as the library does.
-///
-/// The address is read twice after this door. The health probe and the gRPC
-/// channel dial what a URL client reads, `dialled` here. Every log line,
-/// masked name and identity key follows [`Endpoint`]. Where the two part, a
-/// line names one host and the client dials another:
-/// `http://10.0.0.5:8000@2130706433` is rank 2130706433 of `10.0.0.5:8000`
-/// to the address type, and the host 127.0.0.1 behind a userinfo to a
-/// client. So the door takes an address only when both read one host and
-/// one port in it, and the userinfo the address type reads holds no
-/// character at which a client ends the authority. A rank suffix is the
-/// registration's own, appended to a data-parallel worker's address after
-/// this door, never a caller's.
-///
-/// Neither the refusal nor its reason names a part of the address: what
-/// one reading takes for a host the other may take for a credential.
 fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
     let named = match Endpoint::parse(url) {
         Ok(named) => named,
@@ -250,9 +209,8 @@ fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
         (Some(::url::Host::Ipv6(dialled)), EndpointHost::Ip(IpAddr::V6(named))) => {
             dialled == *named
         }
-        // A client reads an IPv4 address in more notations than the
-        // address type does (`2130706433`, `0x7f.1`): one host, when the
-        // name is that address to the library.
+        // A client reads an IPv4 address in more notations than the address type does
+        // (`2130706433`, `0x7f.1`).
         (Some(::url::Host::Ipv4(dialled)), EndpointHost::Name(named)) => {
             matches!(::url::Host::parse(named), Ok(::url::Host::Ipv4(same)) if same == dialled)
         }
@@ -261,12 +219,6 @@ fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
         (Some(::url::Host::Domain(dialled)), EndpointHost::Ip(named)) => {
             dialled.parse::<IpAddr>().is_ok_and(|ip| ip == *named)
         }
-        // One name, whatever its case; or the form the library gives the
-        // name: an internationalized or a percent-encoded one under `http`
-        // and `https`, one kept as text with its bytes outside ASCII
-        // percent-encoded under `grpc` and `tcp`. The library keeps the
-        // ASCII case of that text and the address type lowers it, so the
-        // third compare takes no account of it either.
         (Some(::url::Host::Domain(dialled)), EndpointHost::Name(named)) => {
             dialled.eq_ignore_ascii_case(named)
                 || matches!(
@@ -280,8 +232,6 @@ fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
         }
         _ => false,
     };
-    // A client fills a missing port from the scheme and drops one that
-    // equals the scheme's own.
     let same_port = match (dialled.port(), named.port()) {
         (dialled, named) if dialled == named => true,
         (None, Some(named)) => dialled.port_or_known_default() == Some(named),
@@ -293,15 +243,6 @@ fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
              would name another; percent-encode an '@' or a '\\' inside a userinfo",
         );
     }
-    // The two also end the authority apart. A client ends it at the first
-    // `/`, `?` or `#`, and under `http` and `https` at a backslash too. The
-    // address type ends it at the first `/`, `?` or `#` behind a
-    // bracketed host: it reads on past a backslash, and past all four
-    // before the first `]` of an authority that opens with a bracket. With
-    // one host and port on both sides (`http://w:1\@w:1`,
-    // `http://[u@w:1/]@w:1`) the two still part: a client joins every route
-    // under the rest as a path, and the address type reads a userinfo
-    // that is not there. So the userinfo it reads holds none of them.
     let ends_a_clients_authority = |c: char| {
         matches!(c, '/' | '?' | '#') || (c == '\\' && matches!(dialled.scheme(), "http" | "https"))
     };
@@ -310,4 +251,92 @@ fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
          reads as a userinfo, and joins its routes under the rest as a path; percent-encode \
          a '/', a '?', a '#' or a '\\' inside a userinfo",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WITH_GRPCS: DoorSettings = DoorSettings { grpcs: true };
+
+    #[test]
+    fn default_door_refuses_grpcs_with_masked_userinfo() {
+        let refusal = worker_url_refusal("grpcs://user:secret@worker:50051").expect("refused");
+        assert_eq!(refusal.named, "grpcs://***@worker:50051");
+        assert!(refusal
+            .reason
+            .contains("grpcs:// workers are not supported"));
+        assert!(!refusal.reason.contains("secret"));
+        let listed =
+            listed_worker_url_refusal("grpcs://user:secret@worker:50051").expect("refused");
+        assert!(listed.contains("grpcs:// workers are not supported"));
+        assert!(!listed.contains("secret"));
+    }
+
+    #[test]
+    fn door_with_grpcs_accepts_valid_grpcs_urls() {
+        let settings = DoorSettings::default().with_grpcs(true);
+        assert_eq!(settings, WITH_GRPCS);
+        for url in [
+            "grpcs://worker:50051",
+            "grpcs://127.0.0.1:50051",
+            "grpcs://[::1]:50051",
+            "grpcs://worker.ns.svc:8443/",
+        ] {
+            assert_eq!(worker_url_refusal_under(url, settings), None, "{url}");
+            assert_eq!(
+                listed_worker_url_refusal_under(url, settings),
+                None,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            listed_worker_url_refusal_under("GRPCS://worker:50051", settings),
+            None
+        );
+    }
+
+    #[test]
+    fn door_with_grpcs_still_enforces_other_rules() {
+        for (url, expected) in [
+            ("grpcs://", "URL must have a valid host"),
+            ("GRPCS://worker:50051", "scheme 'GRPCS://' is not allowed"),
+            ("grpcs://worker:50051@7", "a rank suffix"),
+        ] {
+            let refusal = worker_url_refusal_under(url, WITH_GRPCS).expect("refused");
+            assert!(
+                refusal.reason.contains(expected),
+                "{url}: {}",
+                refusal.reason
+            );
+        }
+    }
+
+    #[test]
+    fn default_door_refusal_and_scheme_list_reflect_tls_configuration() {
+        let refusal = worker_url_refusal("grpcs://worker:50051").expect("refused");
+        assert!(
+            refusal.reason.contains("without TLS configured"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            !refusal.reason.contains("holds no certificate store"),
+            "{}",
+            refusal.reason
+        );
+        let upper_default = worker_url_refusal("GRPCS://worker:50051").expect("refused");
+        assert!(
+            !upper_default.reason.contains("grpcs://"),
+            "{}",
+            upper_default.reason
+        );
+        let upper_tls =
+            worker_url_refusal_under("GRPCS://worker:50051", WITH_GRPCS).expect("refused");
+        assert!(
+            upper_tls.reason.contains("grpcs://"),
+            "{}",
+            upper_tls.reason
+        );
+    }
 }

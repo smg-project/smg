@@ -1,0 +1,30 @@
+shows: Two scorers that rank a and c first each give b the greatest sum, so b serves every request.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # Queues of 0, 4 and 10 score 1, 0.6 and 0. Resident tokens of 100,000,
+  # 40,000 and 1,000 score 0, about 0.61 and 1. The sums: 1, about 1.21, 1.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_resident_tokens: 100000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 10, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 10 }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_resident_tokens: 40000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  # A send no report shows yet counts 1,024 resident tokens: ten of them
+  # still leave b's sum near 1.1.
+  - send: { as: burst, count: 10 }
+
+expect:
+  # The queue alone sends every request to `a`, the resident tokens to `c`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 10 }
+  - received: { a: 0, b: 10, c: 0 }

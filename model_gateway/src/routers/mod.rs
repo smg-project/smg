@@ -1,5 +1,3 @@
-//! Router implementations
-
 use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
@@ -43,13 +41,11 @@ pub(crate) mod provider_support;
 
 pub use common::body_policy::BodyPolicy;
 pub use factory::RouterFactory;
-// Re-export HTTP routers for convenience
 pub use http::{pd_router, pd_types, router};
 
 pub(crate) const PD_PREFILL_QUEUE_FULL: &str = "pd_prefill_queue_full";
 pub(crate) const PD_PREFILL_QUEUE_TIMEOUT: &str = "pd_prefill_queue_timeout";
 
-/// The client answer when the Prefill admission queue has no room.
 pub(crate) fn prefill_queue_full() -> Response {
     final_queue_refusal(error::too_many_requests(
         PD_PREFILL_QUEUE_FULL,
@@ -57,8 +53,6 @@ pub(crate) fn prefill_queue_full() -> Response {
     ))
 }
 
-/// The client answer when a queued request waited out its Prefill admission
-/// timeout.
 pub(crate) fn prefill_queue_timeout() -> Response {
     final_queue_refusal(error::too_many_requests(
         PD_PREFILL_QUEUE_TIMEOUT,
@@ -66,9 +60,7 @@ pub(crate) fn prefill_queue_timeout() -> Response {
     ))
 }
 
-/// A queue refusal asks the client to back off as long as the gateway's
-/// admission and selection queues do, and is final for the gateway's own
-/// retries, which would wait in the same queue again.
+/// Disable gateway retries because they would wait in the same queue again.
 fn final_queue_refusal(mut response: Response) -> Response {
     response
         .headers_mut()
@@ -77,22 +69,16 @@ fn final_queue_refusal(mut response: Response) -> Response {
     response
 }
 
-/// Core trait for all router implementations
-///
-/// This trait provides a unified interface for routing requests,
-/// regardless of whether it's a regular router or PD router.
+/// A router's handler for each endpoint; an endpoint a router does not implement answers 501.
 #[async_trait]
 pub trait RouterTrait: Send + Sync + Debug {
-    /// Get a reference to self as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
 
-    /// Buffering is always correct and is the default; override only when
-    /// the family forwards bodies verbatim.
+    /// Buffering is always correct; override only when the family forwards bodies verbatim.
     fn request_body_policy(&self) -> BodyPolicy {
         BodyPolicy::MustBuffer(self.router_type())
     }
 
-    /// Route a health generate request
     async fn health_generate(&self, _req: Request<Body>) -> Response {
         error::not_implemented(
             "health_generate_not_implemented",
@@ -100,12 +86,10 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Get server information
     async fn get_server_info(&self, _req: Request<Body>) -> Response {
         error::not_implemented("server_info_not_implemented", "Server info not implemented")
     }
 
-    /// Get model information
     async fn get_model_info(&self, _req: Request<Body>) -> Response {
         error::not_implemented(
             "model_info_not_implemented",
@@ -113,11 +97,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a generate request
-    ///
-    /// Typed-JSON route methods take the parsed body by value: the dispatching
-    /// router owns it and can free it as soon as the upstream bytes exist,
-    /// instead of the handler pinning a copy for the whole response.
     async fn route_generate(
         &self,
         _headers: Option<&HeaderMap>,
@@ -131,9 +110,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a chat completion request. The request comes in the `Arc` its
-    /// handler built: a router that shares the request with its pipeline
-    /// moves the pointer, and one that forwards the body takes it out once.
+    /// Route an OpenAI-compatible chat completions request (`/v1/chat/completions`).
     async fn route_chat(
         &self,
         _headers: Option<&HeaderMap>,
@@ -147,7 +124,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a completion request
     async fn route_completion(
         &self,
         _headers: Option<&HeaderMap>,
@@ -161,7 +137,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a responses request
     async fn route_responses(
         &self,
         _headers: Option<&HeaderMap>,
@@ -175,8 +150,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Cancel a background response by id, for the caller `tenant_meta`
-    /// describes (a response of another tenant answers as an unknown id does).
+    /// A response of another tenant answers as an unknown id does.
     async fn cancel_response(
         &self,
         _headers: Option<&HeaderMap>,
@@ -211,7 +185,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         error::not_implemented("classify_not_implemented", "Classify not implemented")
     }
 
-    /// Route OpenAI Decisions requests on regular HTTP workers.
     async fn route_decisions(
         &self,
         _headers: Option<&HeaderMap>,
@@ -225,7 +198,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route native SystemOne requests on regular HTTP workers.
     async fn route_systemone(
         &self,
         _headers: Option<&HeaderMap>,
@@ -239,12 +211,8 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route audio transcription requests (OpenAI-compatible /v1/audio/transcriptions).
-    ///
-    /// Unlike the JSON-bodied endpoints, `/v1/audio/transcriptions` uses
-    /// multipart/form-data: the server handler parses the form, packs text
-    /// fields into `body` and the audio part into `audio`, and routers forward
-    /// both to a worker capable of audio transcription.
+    /// Route an OpenAI-compatible `/v1/audio/transcriptions` request, its multipart form split into
+    /// text fields (`body`) and the file (`audio`).
     async fn route_audio_transcriptions(
         &self,
         _headers: Option<&HeaderMap>,
@@ -259,9 +227,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route rerank requests. Regular HTTP workers serve them at their own
-    /// `/v1/rerank`; the default names that contract for the router kinds
-    /// that have no rerank path.
+    /// Route a rerank request (`POST /v1/rerank`), which only HTTP workers serve.
     async fn route_rerank(
         &self,
         _headers: Option<&HeaderMap>,
@@ -276,8 +242,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route Anthropic Messages API requests (/v1/messages). The request
-    /// comes in the `Arc` its handler built, as a chat request does.
+    /// Route an Anthropic Messages API request (`/v1/messages`).
     async fn route_messages(
         &self,
         _headers: Option<&HeaderMap>,
@@ -319,11 +284,8 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a realtime session create request (/v1/realtime/sessions)
-    ///
-    /// `caller` is the route meta of the set-up's request, lent by its
-    /// handler. A router that places the set-up by Grand Central states the
-    /// caller there, and no other router reads it.
+    /// For Grand Central placement, supply `caller` when the spec reads caller data or limits
+    /// tokens.
     async fn route_realtime_session(
         &self,
         _headers: Option<&HeaderMap>,
@@ -362,7 +324,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a realtime WebSocket upgrade request
+    /// Route a realtime WebSocket upgrade request.
     async fn route_realtime_ws(&self, _req: Request<Body>, _model_id: &str) -> Response {
         error::not_implemented(
             "realtime_websocket_not_implemented",
@@ -370,7 +332,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a realtime WebRTC upgrade request
+    /// Route a realtime WebRTC call: the SDP offer a client posts to `/v1/realtime/calls`.
     async fn route_realtime_webrtc(&self, _req: Request<Body>, _model_id: &str) -> Response {
         error::not_implemented(
             "realtime_webrtc_not_implemented",
@@ -378,10 +340,8 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Get router type name
     fn router_type(&self) -> &'static str;
 
-    /// Check if this is a PD router
     fn is_pd_mode(&self) -> bool {
         matches!(self.router_type(), "pd" | "grpc_pd")
     }

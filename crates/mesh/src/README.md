@@ -87,7 +87,7 @@ file of its own.
 | `--mesh-host <ip>` | Bind address of the mesh listener; an IP literal, IPv6 with or without brackets. Default `0.0.0.0`. |
 | `--mesh-port <port>` | The listener's port, default `39527`; must differ from `--port`, `--prometheus-port`, `--health-check-port` and `--admin-port`, and cannot be `0`. |
 | `--mesh-advertise-host <ip>` | The address peers dial for this node; required when `--mesh-host` is unspecified (`0.0.0.0`, `::`). Advertised with `--mesh-port`. |
-| `--mesh-peer-urls <ip:port> ...` | Give separate or comma-separated addresses. With no live peer, the node tries each in turn with independent retry delays doubling from 1 s to 60 s. |
+| `--mesh-peer-urls <ip:port> ...` | Give separate or comma-separated addresses. Each entry is dialed under its own retry backoff (1 s to 60 s) until it answers live or a live member is held at that address, even while other live members exist. With no live peer, the node tries every entry in turn. |
 | `--mesh-tls-ca-cert`, `--mesh-tls-cert`, `--mesh-tls-key` | Mutual TLS between members: all three or none. The listener then serves TLS with the node certificate and requires a peer certificate from the CA; every dial presents this node's certificate. The node certificate carries the node's IP as a SAN. |
 
 A member whose mesh port is held by another process, or whose TLS material
@@ -115,7 +115,7 @@ The gateway wires these (`model_gateway/src/mesh/wiring.rs`):
 
 | Prefix | Kind, merge | Content | Gateway adapter |
 |---|---|---|---|
-| `worker:` | CRDT, last writer wins | `WorkerState` of every worker a member registered locally (id, model, URL, health, load, spec, owner); a tombstone when it is removed. Peers import them into their worker registry. | `adapters/worker_sync.rs` |
+| `worker:` | CRDT, last writer wins | A gateway publishes `WorkerState` for eligible local workers (id, model, URL, health, version, spec, owner). Load stays local. A tombstone marks removal. | `adapters/worker_sync.rs` |
 | `rl:` | CRDT, epoch-max-wins | One rate-limit shard per member and counter (`rl:<counter>:<node>`): a window epoch and a count; totals are the sum of the shards at the newest epoch. The engine is available to the embedding application; the gateway registers no `rl:` namespace today (its rate limits are per gateway). | — |
 | `config:` | CRDT, last writer wins | Built into every `MeshKV` for the embedding application; the gateway writes nothing there today. | — |
 | `td:` | stream, broadcast | Per-model deltas of the cache-aware prefix tree, one entry per model and round. | `adapters/tree_sync.rs` |
@@ -136,9 +136,9 @@ The mesh reports, by level (source file in parentheses):
 | Level | Line | Meaning |
 |---|---|---|
 | info | `Member <name> is <Status> at version <n> (<how>)` | A member's status changed in this node's table, and `<how>` says what changed it: it joined the table; `a peer's table` (the table a probe carried) held a higher version, or a `Leaving` entry at the version of a held `Suspected` one; or `its own word`, the member's answer to this node's probe, differed from what was held; or a pod event the gateway's discovery watcher applied, `a ready pod at <addr>` (a join, a member back to ready, or a member's address moved: `; was <Status> at <addr>` names the address held before), `a pod not ready`, `a deleted pod`, or `answered as <name>` for a retired pod alias or the previous member at a reused socket (`gossip_service.rs`, `gossip_controller.rs`, the gateway's `mesh/discovery/kubernetes.rs`). Nothing is written while nothing changes. |
-| warn | `Failed to connect to peer <name> at <addr>: <error>, now try ping-req` | A direct probe failed; up to three live members are asked to probe the peer in turn (`gossip_controller.rs`). A pair that cannot talk while a third member reaches both shows up here and nowhere else. |
+| warn | `Failed to connect to peer <name> at <addr>: <error>, now try ping-req` | A direct member probe failed; up to three `Alive` members are asked to probe the peer in turn (`gossip_controller.rs`). A pair that cannot talk while a third member reaches both shows up here and nowhere else. |
 | info | `Broadcasting node status to <n> alive nodes, new_state: ...` | This node's verdict on a member that answered neither a probe nor a relayed one (`gossip_controller.rs`). |
-| warn | `Error connecting to peer <name> (attempt <n>): <error>. Next retry in <delay>` | A failed probe and the backoff. |
+| warn | `Error connecting to peer <name> (attempt <n>): <error>. Next retry in <delay>` | A failed probe or join dial and the backoff (`debug` for a join peer's later retries while live members exist). |
 | info | `Cluster state updated. Current nodes: <n>` | A received probe changed the membership table (`gossip_service.rs`). |
 | info | `Starting sync_stream connection to peer <name> at address <addr>` / `Sync stream connection to <name> established` | This node dialed a sync stream. |
 | info | `Sync stream connection to <name> has finished, removing` | That stream ended; it is dialed again on a later round. |

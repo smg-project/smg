@@ -1,0 +1,20 @@
+# The binding keeps the one worker that states 65536, and its profile
+# vetoes an overloaded worker. The binding says nothing of overload, so
+# where every worker it may take is vetoed, the picker takes them all.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  flags:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: flags
+    admission: worker_load

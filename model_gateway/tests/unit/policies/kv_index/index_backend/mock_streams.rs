@@ -1,21 +1,3 @@
-//! Engine streams for the index tests and the decision bench, generated
-//! in-process by the mock engine (`mock_worker::engine`, the simulator the
-//! mock fleet runs). A seeded mix of shared chat-template prefixes,
-//! multi-turn sessions and prompts nobody shares drives one or two engines
-//! whose prefix cache fills, evicts and announces every change as KV events:
-//! stores chained to their parents, prefixes shared across requests and
-//! ranks, a cache that turns over many times in a few hundred requests. Each
-//! batch leaves its engine on a publisher wire, vLLM's or SGLang's event
-//! layout by the mock worker's own encoder, and comes back through the
-//! relay's decoder and normalizer, so what reaches the index is what reaches
-//! it in production, with nothing recorded and checked in.
-//!
-//! Beside the payloads the generator keeps the engine's own truth: at
-//! checkpoints, taken when the engine has published everything it produced,
-//! the keys of the blocks any rank holds on any tier. The index's prefix
-//! match for a prompt must equal the engine's at every one of them: the hit
-//! a routing decision predicts against the hit the engine serves.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::Duration,
@@ -38,46 +20,21 @@ use smg_grpc_client::common_proto::{
 };
 use tokio::{runtime::Builder, sync::mpsc, time::timeout};
 
-/// The engines' page size in tokens.
 pub const BLOCK: usize = 16;
-/// KV capacity in blocks: a few hundred requests turn it over many times.
 const CAPACITY_BLOCKS: u64 = 256;
-/// Blocks the host tier holds before it evicts, oldest write-back first.
 const HOST_BLOCKS: usize = 96;
-/// Requests in flight at once.
 const IN_FLIGHT: usize = 6;
-/// Checkpoints asked for per stream, spread over the completed requests.
 const CHECKPOINTS: usize = 32;
-/// Sessions kept at once; a new one beyond this replaces one at random.
 const SESSIONS: usize = 48;
-/// A session this long, in blocks, ends; the next turn starts a new one.
 const SESSION_BLOCKS: usize = 96;
-/// Simulated time the engines get to finish every request.
 const SIMULATED_LIMIT: Duration = Duration::from_secs(3600);
 
-/// The engines and the wire a stream comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// One vLLM engine on vLLM's event layout (unsigned hashes; medium,
-    /// cache group and spec kind on every event; the rank in the batch),
-    /// with vLLM's second physical copies of blocks two requests computed
-    /// at once (see [`SecondCopies`]), restarted once part-way
-    /// (`AllBlocksCleared`).
     Vllm,
-    /// One SGLang engine on SGLang's layout (signed hashes, one removal per
-    /// node, no medium, no rank), scheduling prefill first.
     Sglang,
-    /// Two data-parallel ranks of one vLLM worker, their streams merged by
-    /// receive order. Sessions stick to a rank but a quarter of their turns
-    /// cross over, so both ranks hold the same blocks and a block's last
-    /// copy may leave from either.
     TwoRank,
-    /// Two attention-DP ranks of one SGLang worker on SGLang's layout, each
-    /// batch naming its rank; otherwise as [`Shape::TwoRank`].
     SglangTwoRank,
-    /// One SGLang engine with a host tier: a block leaving the device is
-    /// written back to the host first and evicted from there later, so the
-    /// index must hold a block until its last copy on any tier goes.
     HostTier,
 }
 
@@ -92,7 +49,6 @@ impl Shape {
         }
     }
 
-    /// The publisher layout.
     fn wire(self) -> Wire {
         match self {
             Shape::Vllm | Shape::TwoRank => Wire::Vllm,
@@ -108,21 +64,17 @@ impl Shape {
     }
 }
 
-/// One publisher payload as the wire carries it, and the rank it came from.
 pub struct Payload {
     pub rank: usize,
     pub bytes: Vec<u8>,
 }
 
-/// The engine's truth once `after` payloads are applied: the keys of the
-/// blocks any rank holds on any tier, as [`Engine::block_keys`] names them.
+/// `held` covers all ranks and tiers once the first `after` payloads have been applied.
 pub struct Checkpoint {
     pub after: usize,
     pub held: HashSet<u64>,
 }
 
-/// A generated stream: its payloads in receive order, every prompt the
-/// requests carried, and the checkpoints.
 pub struct Stream {
     pub payloads: Vec<Payload>,
     pub prompts: Vec<Vec<u32>>,
@@ -130,8 +82,6 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// `requests` seeded requests through the shape's engines, on a paused
-    /// clock: the engines' pass times are simulated, not slept.
     pub fn generate(shape: Shape, seed: u64, requests: usize) -> Self {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -145,8 +95,7 @@ impl Stream {
         })
     }
 
-    /// The stream as the relay forwards it to one worker: every payload
-    /// decoded and normalized in order, one normalizer for every rank.
+    /// As in the relay, one normalizer handles all ranks in receive order for this worker.
     pub fn normalized(&self) -> Vec<KvEventBatch> {
         let mut normalizer = Normalizer::new();
         let mut event_id = 0;
@@ -162,8 +111,6 @@ impl Stream {
             .collect()
     }
 
-    /// The engine's prefix match for a prompt against a checkpoint's blocks:
-    /// its leading full blocks held, as the engine counts a cache hit.
     pub fn prefix_match(held: &HashSet<u64>, prompt: &[u32]) -> usize {
         Engine::block_keys(prompt, BLOCK)
             .iter()
@@ -172,7 +119,6 @@ impl Stream {
     }
 }
 
-/// SplitMix64: one seed, one request mix.
 struct Rng(u64);
 
 impl Rng {
@@ -188,7 +134,6 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 
-    /// Uniform in `[lo, hi]`.
     fn range(&mut self, lo: usize, hi: usize) -> usize {
         lo + self.below(hi - lo + 1)
     }
@@ -198,7 +143,6 @@ impl Rng {
     }
 }
 
-/// Token ids of block `position` of token stream `stream`: distinct per pair.
 fn tokens(stream: u64, position: usize) -> Vec<u32> {
     (0..BLOCK as u32)
         .map(|i| {
@@ -211,31 +155,24 @@ fn tokens(stream: u64, position: usize) -> Vec<u32> {
         .collect()
 }
 
-/// A conversation: the tokens its next turn continues from, its rank, and a
-/// generation so a turn finishing after the slot was reused does not land.
+/// The generation keeps late completions from updating a reused session slot.
 struct Session {
     tokens: Vec<u32>,
     rank: usize,
     generation: u64,
 }
 
-/// A request the engine is running: the session (slot, generation) it
-/// extends, and its prompt, which with the output becomes the session's
-/// next starting point.
 struct InFlight {
     session: Option<(usize, u64)>,
     prompt: Vec<u32>,
 }
 
-/// A drawn request: its rank, its prompt, and the session (slot, generation)
-/// it extends.
 struct Draw {
     rank: usize,
     prompt: Vec<u32>,
     session: Option<(usize, u64)>,
 }
 
-/// A request's index and output tokens, once it is done.
 type Completion = LocalBoxFuture<'static, (usize, Vec<u32>)>;
 
 struct Generator {
@@ -245,13 +182,11 @@ struct Generator {
     prefixes: Vec<Vec<u32>>,
     sessions: Vec<Session>,
     generations: u64,
-    /// The next token stream nobody has used (see [`tokens`]).
     next_stream: u64,
     engines: Vec<Engine>,
     in_flight: HashMap<usize, InFlight>,
     submitted: usize,
     completed: usize,
-    /// The last sequence number received from each rank.
     received: Vec<u64>,
     checkpoint_due: bool,
     host: Option<HostTier>,
@@ -339,7 +274,6 @@ impl Generator {
                 }
             }
         }
-        // The final truth is read once everything produced has been received.
         while !self.caught_up() {
             let Some((rank, Ok(batch))) = kv.next().await else {
                 break;
@@ -347,8 +281,7 @@ impl Generator {
             self.receive(rank, batch);
         }
         self.checkpoint();
-        // Dropping the handles ends the engines; their streams end once the
-        // publishers have released what they still hold.
+        // Dropping engine handles ends the streams once the publishers release what they hold.
         self.engines.clear();
         while let Some((rank, Ok(batch))) = kv.next().await {
             self.receive(rank, batch);
@@ -356,9 +289,6 @@ impl Generator {
         self.stream
     }
 
-    /// A batch from `rank`: the second copies folded in, the host tier's
-    /// write-back ahead of it, then the batch on the shape's wire; a due
-    /// checkpoint once the engines are caught up.
     fn receive(&mut self, rank: usize, mut batch: KvEventBatch) {
         self.received[rank] = batch.sequence_number;
         if let Some(copies) = &mut self.copies {
@@ -367,9 +297,7 @@ impl Generator {
         if let Some(bytes) = self.host.as_mut().and_then(|host| host.write_back(&batch)) {
             self.stream.payloads.push(Payload { rank, bytes });
         }
-        // Full-attention events carry no sparse spans.
-        // A worker of several ranks names each batch's rank; one of one rank
-        // leaves it to the wire (vLLM's 0, SGLang's nil).
+        // Single-rank batches use the wire default (vLLM 0, SGLang nil).
         let named = (self.shape.ranks() > 1).then_some(rank as i32);
         let bytes = encode_batch(&batch, named, self.shape.wire(), &[]);
         self.stream.payloads.push(Payload { rank, bytes });
@@ -379,11 +307,7 @@ impl Generator {
         }
     }
 
-    /// Whether every batch the engines produced has been received. The
-    /// actor publishes a pass's batch, its cache mirror and its load
-    /// snapshot together after the pass's simulated time, so an equal count
-    /// means the engine's cache is exactly what the received batches
-    /// describe.
+    /// When counts match on every rank, the mirror reflects exactly the batches received.
     fn caught_up(&self) -> bool {
         self.engines
             .iter()
@@ -413,9 +337,6 @@ impl Generator {
         self.stream.checkpoints.push(Checkpoint { after, held });
     }
 
-    /// A request finished: its session continues from prompt and output; a
-    /// checkpoint falls due every so many completions; the vLLM run restarts
-    /// its engine once part-way.
     fn finish(&mut self, index: usize, output: Vec<u32>) {
         self.completed += 1;
         let flight = self.in_flight.remove(&index).expect("a request in flight");
@@ -440,7 +361,6 @@ impl Generator {
         }
     }
 
-    /// Keep [`IN_FLIGHT`] requests running until every request is submitted.
     fn fill(&mut self, completions: &mut FuturesUnordered<Completion>) {
         while self.submitted < self.requests && self.in_flight.len() < IN_FLIGHT {
             let index = self.submitted;
@@ -477,9 +397,6 @@ impl Generator {
         }
     }
 
-    /// The next request: a turn on a session (55 in 100), a new session (30),
-    /// or a prompt nobody shares (15); with its rank and the session it
-    /// extends.
     fn draw(&mut self) -> Draw {
         let roll = self.rng.below(100);
         if roll < 55 {
@@ -493,10 +410,6 @@ impl Generator {
         self.novel()
     }
 
-    /// A new turn on a session: its tokens so far (the previous turns and
-    /// their outputs), one to six blocks of new user tokens and a partial
-    /// block. A session that has grown long is replaced by a new one in its
-    /// slot. On two ranks a quarter of the turns go to the other rank.
     fn next_turn(&mut self) -> Option<Draw> {
         if self.sessions.is_empty() {
             return None;
@@ -518,7 +431,6 @@ impl Generator {
         })
     }
 
-    /// A new session in a free slot, or in place of one at random.
     fn new_session(&mut self) -> Draw {
         let slot = if self.sessions.len() < SESSIONS {
             self.sessions.len()
@@ -528,8 +440,6 @@ impl Generator {
         self.new_session_at(slot)
     }
 
-    /// A new session on a shared prefix (three in four) or on its own: one
-    /// to twelve blocks of body and a partial block, on a random rank.
     fn new_session_at(&mut self, slot: usize) -> Draw {
         let mut prompt = if self.rng.chance(3, 4) {
             self.prefixes[self.rng.below(self.prefixes.len())].clone()
@@ -556,7 +466,6 @@ impl Generator {
         }
     }
 
-    /// A prompt nobody shares: one to sixteen blocks and a partial block.
     fn novel(&mut self) -> Draw {
         let mut prompt = Vec::new();
         self.append_blocks(&mut prompt, 1, 16);
@@ -567,8 +476,6 @@ impl Generator {
         }
     }
 
-    /// `lo` to `hi` fresh blocks and a partial block (none to all but one of
-    /// its tokens) onto `prompt`.
     fn append_blocks(&mut self, prompt: &mut Vec<u32>, lo: usize, hi: usize) {
         let stream = self.next_stream;
         self.next_stream += 1;
@@ -581,18 +488,10 @@ impl Generator {
     }
 }
 
-/// A host tier behind an engine, as a hierarchical cache keeps one: a block
-/// the device evicts is written back to the host first (two in three, when
-/// its parent is held somewhere or it is a root), on a batch of its own
-/// ahead of the device's; the host evicts its oldest write-backs beyond its
-/// capacity. Its events ride SGLang's layout with `medium: "CPU"`.
 struct HostTier {
     rng: Rng,
-    /// Tokens and parent of every block the device stored, by engine hash.
     blocks: HashMap<i64, (Vec<u32>, Option<i64>)>,
-    /// What the device holds, by the stream so far.
     device: HashSet<i64>,
-    /// What the host holds, and the order it was written back in.
     held: HashSet<i64>,
     order: VecDeque<i64>,
 }
@@ -608,7 +507,6 @@ impl HostTier {
         }
     }
 
-    /// The host batch a device batch calls for, to go ahead of it.
     fn write_back(&mut self, batch: &KvEventBatch) -> Option<Vec<u8>> {
         let mut events = Vec::new();
         for event in &batch.events {
@@ -650,8 +548,6 @@ impl HostTier {
         Some(rmp_serde::to_vec_named(&batch).expect("a msgpack event batch"))
     }
 
-    /// The host store for a block the device is evicting, when it is
-    /// written back.
     fn write_back_one(&mut self, hash: i64) -> Option<Value> {
         if self.held.contains(&hash) || !self.rng.chance(2, 3) {
             return None;
@@ -683,21 +579,12 @@ impl HostTier {
     }
 }
 
-/// vLLM's second physical copies: when two requests in flight compute the
-/// same prefix the engine keeps two blocks under one hash, publishes the
-/// second inside the later request's longer store (its first blocks second
-/// copies, the rest first copies) and removes each copy on its own. The mock
-/// engine keeps one block per hash, so this layer gives a quarter of the
-/// chained stores one to four second copies up the parent chain and removes
-/// each some batches later. A block with a copy here is held whatever the
-/// device did with the first.
+/// When concurrent vLLM requests compute the same prefix, a later store can start with second
+/// copies under the same hashes, followed by new blocks.
 struct SecondCopies {
     rng: Rng,
-    /// Tokens and parent of every block the device stored, by engine hash.
     blocks: HashMap<i64, (Vec<u32>, Option<i64>)>,
-    /// What the device holds, by the stream so far.
     device: HashSet<i64>,
-    /// Blocks whose second copy is held, with the batch count it goes at.
     second: BTreeMap<i64, usize>,
     batches: usize,
 }
@@ -713,8 +600,6 @@ impl SecondCopies {
         }
     }
 
-    /// Rewrite a device batch: second copies at the head of some stores,
-    /// the due removals appended.
     fn transform(&mut self, batch: &mut KvEventBatch) {
         self.batches += 1;
         for event in &mut batch.events {
@@ -764,9 +649,6 @@ impl SecondCopies {
         });
     }
 
-    /// One to four blocks up from the store's parent, all on the device and
-    /// without a second copy yet, become the store's first blocks; the store
-    /// then hangs off the block above them.
     fn prepend_second_copies(&mut self, stored: &mut KvBlocksStored) {
         let Some(parent) = stored.parent_block_hash else {
             return;

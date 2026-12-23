@@ -11,8 +11,6 @@ use crate::{
     worker_host::Members,
 };
 
-/// The row `id` as a door reads it by id, held against the door's read
-/// by key: the key's row where it is that incarnation's.
 fn read(replica: &Replica, id: WorkerId) -> Option<WorkerRow> {
     let objects = &replica.objects;
     let by_id = objects.read_row(id);
@@ -21,9 +19,6 @@ fn read(replica: &Replica, id: WorkerId) -> Option<WorkerRow> {
     by_id
 }
 
-/// A door reads off the object the row each write left: a registration,
-/// a change in place, a patch, a key's next life and a removal, by id
-/// and by key.
 #[test]
 fn a_door_reads_the_row_each_write_left() {
     let replica = Replica::new();
@@ -46,11 +41,7 @@ fn a_door_reads_the_row_each_write_left() {
     assert_eq!(read(&replica, second), None);
 }
 
-/// No read starts with a read of the store. A row a writer outside the
-/// holder left in the table is in no read until the holder lays it,
-/// here by its pass over a cut's rows.
-/// It is in each read behind that: by id, by key, among
-/// its engine's rows, in a first copy and in a lone read.
+/// Direct store writes bypass the holder's turn. These reads need an object in the holder.
 #[test]
 fn a_row_written_around_the_holder_is_read_once_the_holder_lays_it() {
     type Read = fn(&Replica) -> Option<WorkerRow>;
@@ -68,12 +59,10 @@ fn a_row_written_around_the_holder_is_read_once_the_holder_lays_it() {
     ];
     for (name, read) in reads {
         let replica = Replica::new();
-        // The store's own write, which takes no turn of the holder.
         replica
             .store
             .upsert_by(facts(1, "gold"), Registrant::Control);
         assert_eq!(read(&replica), None, "{name}: no object, so no row");
-        // The holder's pass over a cut's rows, run over the store's.
         lay_standing(&replica.objects, &replica.store);
         let row = read(&replica);
         assert!(row.is_some(), "{name}");
@@ -81,10 +70,6 @@ fn a_row_written_around_the_holder_is_read_once_the_holder_lays_it() {
     }
 }
 
-/// An engine's rows by the holder's index of ranks are the rows a pass
-/// over the table gives: each row whose facts name the engine, a plain
-/// row beside its ranks among them. A row that dials the engine's URL
-/// and names no engine is not one of them.
 #[test]
 fn an_engines_rows_are_the_rows_that_name_it() {
     const E: &str = "http://e:8000";
@@ -97,8 +82,6 @@ fn an_engines_rows_are_the_rows_that_name_it() {
         dp_size: width,
         ..facts(1, "gold")
     };
-    // The engine whole beside two of its ranks, and a row under
-    // another URL that names no engine.
     replica.upsert(stated(E.to_owned(), E, 0, 1));
     replica.upsert(stated(format!("{E}@0"), E, 0, 2));
     replica.upsert(stated(format!("{E}@1"), E, 1, 2));
@@ -119,10 +102,6 @@ fn an_engines_rows_are_the_rows_that_name_it() {
     assert!(read(A).is_empty(), "the row under it names no engine");
 }
 
-/// A record a door reads carries the status its object states, by id,
-/// by key and among its engine's records: here an object the holder
-/// readied, and then a status written into the table around the
-/// object, which no read carries.
 #[test]
 fn a_record_carries_the_status_its_object_states() {
     let store = MemoryStore::default();
@@ -139,21 +118,12 @@ fn a_record_carries_the_status_its_object_states() {
     assert_eq!(read(), [Some(WorkerStatus::Ready); 3]);
     let told = objects.told_row(&store, id).map(|row| row.status);
     assert_eq!(told, Some(WorkerStatus::Ready), "the table is told");
-    // A status written into the table around the object.
     store
         .set_status(id, WorkerStatus::NotReady, 1)
         .expect("a status");
     assert_eq!(read(), [Some(WorkerStatus::Ready); 3]);
 }
 
-/// A first copy cut from the objects states the place and the epoch
-/// its store stands at and one row for each member, by key. Behind a
-/// registration, a change in place, a patch, a told status, a key's
-/// next life, a second key and a removal.
-///
-/// The store keeps no row of a member its holder wrote. Its own cut,
-/// the cases' road, states the same place and epoch and no row, and
-/// its three other reads give none of a member that stands.
 #[test]
 fn a_first_copy_states_a_row_a_member_and_the_store_keeps_none() {
     const B: &str = "http://b:8000";
@@ -198,10 +168,7 @@ fn a_first_copy_states_a_row_a_member_and_the_store_keeps_none() {
     same("a removal", &[other]);
 }
 
-/// A first copy carries the status the journal told of a row, where a
-/// door's read carries its object's. An object stands ahead of the
-/// journal between a driver's move and the tell: here a move with no
-/// tell behind it. Every row's copy and a lone read's alike.
+/// If a driver change precedes its journal entry, full and lone copies still use journaled status.
 #[test]
 fn a_first_copy_carries_the_status_the_journal_told() {
     let replica = Replica::new();
@@ -216,7 +183,6 @@ fn a_first_copy_carries_the_status_the_journal_told() {
         [cut, lone].map(|rows| rows.first().map(|row| row.status))
     };
     assert_eq!(copies(), [Some(WorkerStatus::Ready); 2]);
-    // A driver's move, not told.
     let object = replica.object(A).expect("the row's object");
     let object = objects.registry().get(&object).expect("it stands");
     object.set_status(ObjectStatus::NotReady);
@@ -225,10 +191,106 @@ fn a_first_copy_carries_the_status_the_journal_told() {
     assert_eq!(copies(), [Some(WorkerStatus::Ready); 2], "the journal's");
 }
 
-/// The two holds of a first copy, measured over 512 rows. The store's
-/// membership lock: held by the told read for a place and one status a
-/// row. The holder's turn: held by the holder's cut for the call bar
-/// its sort, the told read inside it.
+#[cfg(feature = "discovery")]
+#[test]
+fn discovery_endpoint_index_prunes_removed_ranks_and_empty_buckets() {
+    use smg_worker::identity::endpoint::endpoint_key;
+
+    use crate::worker_host::DISCOVERY;
+
+    let other = "http://other:8000";
+    let key_other = endpoint_key(other).expect("other key");
+    let other_maker = Registrant::provider(DISCOVERY, other).expect("other discovery registrant");
+
+    for base in ["http://a:8000", "http://a:8000/"] {
+        let replica = Replica::new();
+        let (store, objects) = (&replica.store, &replica.objects);
+        let key = endpoint_key(base).expect("canonical key");
+        let maker = Registrant::provider(DISCOVERY, base).expect("discovery registrant");
+        let rank_facts = |rank: u16| WorkerFacts {
+            key: format!("{base}@{rank}"),
+            engine: base.to_owned(),
+            dp_rank: rank,
+            dp_size: 2,
+            ..facts(1, "gold")
+        };
+
+        let row0 = objects
+            .upsert(store, rank_facts(0), maker.clone())
+            .expect("rank 0")
+            .id();
+        let row1 = objects
+            .upsert(store, rank_facts(1), maker)
+            .expect("rank 1")
+            .id();
+        let other_row = objects
+            .upsert(
+                store,
+                WorkerFacts {
+                    key: other.to_owned(),
+                    engine: other.to_owned(),
+                    ..facts(1, "gold")
+                },
+                other_maker.clone(),
+            )
+            .expect("other row")
+            .id();
+        objects
+            .upsert(
+                store,
+                WorkerFacts {
+                    key: "http://control:8000".to_owned(),
+                    engine: "http://control:8000".to_owned(),
+                    ..facts(1, "gold")
+                },
+                Registrant::Control,
+            )
+            .expect("control row");
+
+        {
+            let held = objects.held.read();
+            assert_eq!(held.by_endpoint.get(&key), Some(&vec![row0, row1]));
+            assert_eq!(held.by_endpoint.get(&key_other), Some(&vec![other_row]));
+            assert_eq!(held.by_endpoint.len(), 2);
+        }
+
+        let mut visited = Vec::new();
+        objects.with_discovery_workers(
+            &HashSet::from([key.clone()]),
+            Vec::new(),
+            |urls, k, w| {
+                assert_eq!(k, &key);
+                urls.push(w.url().to_owned());
+            },
+            |urls| visited = urls,
+        );
+        visited.sort();
+        assert_eq!(visited, vec![format!("{base}@0"), format!("{base}@1")]);
+
+        objects.remove(store, row0, 1).expect("remove rank 0");
+        {
+            let held = objects.held.read();
+            assert_eq!(
+                held.by_endpoint.get(&key),
+                Some(&vec![row1]),
+                "{base}: only rank 1 must remain indexed after removing rank 0"
+            );
+            assert_eq!(held.by_endpoint.get(&key_other), Some(&vec![other_row]));
+        }
+
+        objects.remove(store, row1, 1).expect("remove rank 1");
+        {
+            let held = objects.held.read();
+            assert!(
+                !held.by_endpoint.contains_key(&key),
+                "{base}: endpoint bucket must be removed once its last rank leaves"
+            );
+            assert_eq!(held.by_endpoint.get(&key_other), Some(&vec![other_row]));
+            assert_eq!(held.by_endpoint.len(), 1);
+        }
+    }
+}
+
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn the_two_holds_of_a_first_copy_measured() {
@@ -264,27 +326,17 @@ fn the_two_holds_of_a_first_copy_measured() {
     });
 }
 
-/// The cases' readers of a store's rows off the holder that wrote them: what no
-/// product reader says. A product reader states one row with its object's
-/// status ([`Objects::read_row`]), and the one that states the status the log
-/// told cuts every row ([`Objects::checkpoint`]).
 impl<G: Generation> Objects<G> {
-    /// The row under `id` with the status the log told of it: one row of the
-    /// holder's own cut.
     pub(crate) fn told_row(&self, store: &MemoryStore, id: WorkerId) -> Option<WorkerRow> {
         let rows = self.checkpoint(store).rows;
         rows.into_iter().find(|row| row.id == id)
     }
 
-    /// The row under the registration key `key`, as [`Self::told_row`]
-    /// reads one.
     pub(crate) fn told_row_under(&self, store: &MemoryStore, key: &str) -> Option<WorkerRow> {
         let rows = self.checkpoint(store).rows;
         rows.into_iter().find(|row| row.facts.key == key)
     }
 
-    /// Every row with the epoch it stands at, by registration key: the
-    /// holder's own cut in the shape the cases' road answered.
     pub(crate) fn all_rows(&self, store: &MemoryStore) -> (u64, Vec<WorkerRow>) {
         let cut = self.checkpoint(store);
         (cut.epoch, cut.rows)

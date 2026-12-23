@@ -1,16 +1,5 @@
-//! The classic rows of a pool whose every usable worker is over its overload
-//! thresholds: a pool of workers, the requests a router holds on each and
-//! its state, the policy the pool runs under, whether shedding is on, and a
-//! list of requests. The gateway answers such a pool by one rule under every
-//! policy, so one sheet holds it and a row names its policy.
-//!
-//! A ring row (`ring_key`) is a request placed by its routing key on the
-//! hash ring. Two rings put one key on different workers, so such a row
-//! lists its workers in the key's ring order and every number in it counts
-//! in that order: `0` is the key's own worker and `1` the ring's next
-//! member, on whatever ring replays the row. Such a row is replayed twice:
-//! on this crate's own ring, and on a ring the request's caller lends,
-//! built in the row's order ([`replay_on_a_lent_ring`]).
+//! A ring row lists its workers in the key's ring order and every number in it counts in that
+//! order: `0` is the key's own worker, `1` the ring's next member.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -26,25 +15,16 @@ use smg_grand_central::{
 
 use crate::{verdict, Outcome, Recorded, Replayed, Rows};
 
-/// What a sheet's head names these rows: the rule they record, under every
-/// policy.
 pub const POLICY: &str = "all_vetoed";
 
-/// What the router holds of a worker besides its requests.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Ready, under its thresholds, doubted by the liveness tracker.
     Stalled,
-    /// Ready, over its thresholds and doubted by the liveness tracker.
     StalledOver,
-    /// Ready and under its thresholds, behind an open circuit breaker.
     Breaker,
-    /// Not ready.
     Down,
 }
 
@@ -59,7 +39,6 @@ impl State {
     }
 }
 
-/// One worker of a row: the requests the host holds on it and its state.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct WorkerState {
     in_flight: u32,
@@ -69,30 +48,19 @@ struct WorkerState {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its routing key, if it carries one, and the workers an
-    /// earlier attempt of it already tried.
     Pick {
         key: Option<String>,
         tried: Vec<usize>,
     },
-    /// The requests the host holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// Each worker's state, from here on.
     States(Vec<State>),
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// The policy, in the spelling the gateway's configuration and this
-    /// crate's presets share.
     policy: String,
-    /// Whether a pool over on every worker is shed: the binding's
-    /// `overload.shed_when_all_vetoed`.
     shed: bool,
-    /// A ring row's routing key: the row lists its workers in this key's
-    /// ring order, the key's own worker first and then each next member,
-    /// and its loads, states, tried lists and answers count in that order.
     #[serde(default)]
     ring_key: Option<String>,
     workers: Vec<WorkerState>,
@@ -101,9 +69,6 @@ pub struct Row {
 }
 
 impl Row {
-    /// The row's preset under the row's shed word. The recorder runs the
-    /// manual policy under its `min_load` assignment, so that no row starts
-    /// with a draw.
     fn spec(&self) -> Result<PolicySpec, String> {
         let mut spec = PolicySpec::preset(&self.policy).map_err(|err| err.to_string())?;
         let binding = spec.bindings.first_mut().expect("the preset's binding");
@@ -121,19 +86,14 @@ impl Row {
     }
 }
 
-/// The worker the row lists at `i`, as the view names it.
 fn id(i: usize) -> WorkerId {
     WorkerId(1_000 + i as u64)
 }
 
-/// The address of the worker a ring row lists at `i`, under a lent ring.
 fn address(i: usize) -> String {
     format!("worker-{i}")
 }
 
-/// A caller's hash ring over a ring row's workers, as many as it counts:
-/// it reaches them in the row's own order from wherever a key stands, the
-/// order the recorder found for the row's key on the gateway's ring.
 #[derive(Debug)]
 struct InRowOrder(usize);
 
@@ -147,26 +107,16 @@ impl LentRing for InRowOrder {
     }
 }
 
-/// The engine of the row's policy over the row's pool in its starting state,
-/// with the host's side of a dispatch.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
-    /// Where each worker of the row stands in the pool: the row's own
-    /// order, or the key's ring order on this crate's ring for a ring row.
     places: Vec<usize>,
-    /// The ring the row's requests are lent, built in the row's order:
-    /// the pool's rows then carry their addresses' ids.
     lent: Option<InRowOrder>,
     scratch: Scratch,
-    /// The host's clock, microseconds: each request has its own instant.
     clock: u64,
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// row's policy. Under `lent` its requests are lent a ring built in the
-    /// row's order.
     fn new(row: &Row, lent: bool) -> Result<Self, String> {
         let engine = row.spec()?.validate().map_err(|err| err.to_string())?;
         let places = match &row.ring_key {
@@ -200,10 +150,6 @@ impl Bed {
         })
     }
 
-    /// One request decided and, when it is placed, dispatched as a host
-    /// commits it. The answer is the worker's place in the row, or a number
-    /// past the last worker for a request placed nowhere: the count of the
-    /// workers for a shed as saturated, the count plus one for any other.
     fn pick(&mut self, key: Option<&str>, tried: &[usize], seed: u64) -> usize {
         self.clock += 1_000;
         let tried: Vec<WorkerId> = tried
@@ -249,7 +195,6 @@ impl Bed {
             .expect("a worker of the row")
     }
 
-    /// One step of the row; a request answers where it was placed.
     fn step(&mut self, step: &Step, seed: u64) -> Option<usize> {
         match step {
             Step::Pick { key, tried } => return Some(self.pick(key.as_deref(), tried, seed)),
@@ -270,10 +215,6 @@ impl Bed {
     }
 }
 
-/// The ring order of `key` over the row's pool on this crate's ring: the
-/// worker the key lands on with every worker free and idle, then with the
-/// members found so far down, as the recorder found it on the gateway's
-/// ring. Each probe runs on a fresh engine of the row's policy.
 fn ring_order(row: &Row, key: &str) -> Result<Vec<usize>, String> {
     let workers = row.workers.len();
     let mut order = Vec::with_capacity(workers);
@@ -307,9 +248,6 @@ fn ring_order(row: &Row, key: &str) -> Result<Vec<usize>, String> {
     Ok(order)
 }
 
-/// The row run once from a fresh engine: where each request was placed, or
-/// the validator's words. `draw` separates the seeds of a drawn row's runs;
-/// a sequence row is run `0`.
 fn run(row: &Row, draw: u64, lent: bool) -> Result<Vec<usize>, String> {
     let mut bed = Bed::new(row, lent)?;
     Ok(row
@@ -320,8 +258,6 @@ fn run(row: &Row, draw: u64, lent: bool) -> Result<Vec<usize>, String> {
         .collect())
 }
 
-/// This crate's outcome for the row, in the shape of the recorded one, or
-/// its refusal of the row's policy.
 fn replay(row: &Row, lent: bool) -> Replayed {
     match &row.outcome {
         Outcome::Sequence(_) => match run(row, 0, lent) {
@@ -329,20 +265,15 @@ fn replay(row: &Row, lent: bool) -> Replayed {
             Err(why) => Replayed::Refused(why),
         },
         Outcome::Counts { draws, .. } => {
-            // Each draw runs the row from a fresh engine, as the recorder
-            // ran it from a fresh policy. The row's last request is the one
-            // counted; a drawn row places every request.
             let mut counts = vec![0u32; row.workers.len()];
             for draw in 1..=u64::from(*draws) {
                 match run(row, draw, lent) {
                     Ok(picked) => {
-                        let last = *picked.last().expect("a drawn row ends with a request");
-                        match counts.get_mut(last) {
-                            Some(count) => *count += 1,
-                            None => {
-                                return Replayed::Ran(Outcome::Sequence(picked));
-                            }
+                        if picked.iter().any(|&at| at >= counts.len()) {
+                            return Replayed::Ran(Outcome::Sequence(picked));
                         }
+                        let last = *picked.last().expect("a drawn row ends with a request");
+                        counts[last] += 1;
                     }
                     Err(why) => return Replayed::Refused(why),
                 }
@@ -366,19 +297,47 @@ impl Recorded for Row {
         &self.outcome
     }
 
+    fn accepts(&self, here: &Outcome) -> bool {
+        if !crate::overload_apart(&self.name) {
+            return crate::same_outcome(&self.outcome, here);
+        }
+        let workers = self.workers.len();
+        match (&self.outcome, here) {
+            (Outcome::Sequence(recorded), Outcome::Sequence(picks)) => {
+                recorded.len() == picks.len()
+                    && recorded.iter().chain(picks).all(|&at| at < workers)
+            }
+            (
+                Outcome::Counts {
+                    draws,
+                    counts: recorded,
+                },
+                Outcome::Counts {
+                    draws: runs,
+                    counts,
+                },
+            ) => {
+                draws == runs
+                    && [recorded, counts].into_iter().all(|by_worker| {
+                        by_worker.len() == workers
+                            && by_worker.iter().copied().map(u64::from).sum::<u64>()
+                                == u64::from(*draws)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn replay(&self) -> Replayed {
         replay(self, false)
     }
 }
 
-/// The ring rows of a sheet replayed on a ring their requests' caller
-/// lends, built in each row's order: how many they are, and each one whose
-/// answer is not the recorded one.
 pub fn replay_on_a_lent_ring(text: &str) -> (usize, Vec<String>) {
     let sheet: Rows<Row> = serde_json::from_str(text).expect("a sheet of these rows");
     let ring_rows = sheet.rows.iter().filter(|row| row.ring_key.is_some());
     let verdicts: Vec<Option<String>> = ring_rows
-        .map(|row| verdict(&row.outcome, &replay(row, true)))
+        .map(|row| verdict(row, &replay(row, true)))
         .collect();
     (verdicts.len(), verdicts.into_iter().flatten().collect())
 }

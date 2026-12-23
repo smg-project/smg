@@ -36,10 +36,17 @@ test('monitors interfaces and policy, without treating test and documentation ed
   assert.ok(apiPath('scripts/api_review.cjs'));
   assert.ok(apiPath('crates/grand_central/contracts/smg-policy.wit.in'));
   assert.ok(apiPath('crates/wasm/src/interface/spec.wit'));
-  assert.equal(apiPath('bindings/golang/client_test.go'), false);
+  assert.equal(apiPath('model_gateway/src/routers/grpc/common/stages/worker_selection/tests/hints.rs'), false);
   assert.equal(apiPath('model_gateway/tests/api/chat.rs'), false);
   assert.equal(apiPath('bindings/python/README.md'), false);
   assert.equal(apiPath('crates/kv_index/src/lib.rs'), false);
+});
+
+test('the Go SDK that release/1.16 and release/1.17 still carry stays an API surface', () => {
+  assert.ok(apiPath('bindings/golang/client.go'));
+  assert.ok(apiPath('bindings/golang/src/lib.rs'));
+  assert.equal(apiPath('bindings/golang/client_test.go'), false);
+  assert.equal(apiPath('bindings/golang/README.md'), false);
 });
 
 test('only a designated non-author approval on the current head counts; comments are not decisions', () => {

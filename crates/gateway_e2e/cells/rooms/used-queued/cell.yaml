@@ -1,0 +1,23 @@
+shows: A has-room rule on queued requests passes over the worker whose stated queue of 5 is over its room of 4.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Both run the same, so only the queue tells them apart. 4 waiting is at
+  # the capacity, which is room.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 5 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 4 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 5 }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 4 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 0, b: 6 }

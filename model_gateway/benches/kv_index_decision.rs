@@ -1,42 +1,4 @@
-//! T6, the routing decision's cost: what one request pays in `cache_aware`'s
-//! `select_worker` (block hashing, the KV index lookup, the selection) against
-//! an index populated to 128 workers.
-//!
-//! The index is fed through the KV event monitor's own apply path: the mock
-//! engine's vLLM-shaped stream (`mock_streams`, the exactness tests' generator)
-//! into every worker, then a synthetic fleet state shaped like Mooncake
-//! conversation traffic (sessions of 8 to 512 blocks, most starting with one of
-//! a few shared chat-template prefixes, each session resident on one to four
-//! workers, every worker filled to its block budget). Requests are new turns on
-//! resident sessions, prefixes of them, and novel prompts on a shared prefix.
-//!
-//! Two measurements: the criterion sample of one decision, and the
-//! contract's condition, a sustained loop at `T6_RATE` decisions per second
-//! (default 10,000) for `T6_SECS` seconds (default 12, the first 2 discarded)
-//! on whatever core the process is pinned to, reporting p50/p99/p999 over the
-//! decisions with the lookup's and the hashing's own distributions beside
-//! them. `T6_WORKERS` (128) and `T6_BLOCKS_PER_WORKER` (8192) size the fleet.
-//!
-//! The decision's configuration comes from the environment too, one table row
-//! per run. `T6_SELECTION` names the selection policy (`cache-aware-default`).
-//! `T6_TEMPERATURE`, `T6_DECAY` and `T6_ACCOUNTING_MS` set
-//! `--selection-temperature`, `--overlap-decay` and
-//! `--selection-accounting-ttl-ms` (all 0). `T6_FEED=1` publishes a load
-//! report for every worker and puts requests in flight on them, so the
-//! expected wait scores the candidates as it does over engines that report.
-//! `T6_INDEX=tree` routes on the approximate token tree of a fleet without KV
-//! events, filled by routing every session once. `T6_HYBRID=1` makes every
-//! worker a hybrid model's (a sliding-window tail and a state block stored
-//! beside each chain), so every holder's overlap passes the cache groups'
-//! rule in the decision. `T6_THREADS` (1) runs that
-//! many decision loops on the one policy, each at `T6_RATE`, the row taking
-//! the latencies of all of them. A configuration other than the default has
-//! its own criterion id (`decision/chain/temperature-0.1/fed`), so criterion's
-//! change report compares runs of one configuration.
-//!
-//! Run with (one pinned core, outside the measurement set; a core per loop
-//! with `T6_THREADS`):
-//!   taskset -c 100 cargo bench -p smg --features test-util --bench kv_index_decision
+//! Run: `taskset -c 100 cargo bench -p smg --features test-util --bench kv_index_decision`.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -76,8 +38,6 @@ use smg_worker::{
     load::state::{one_rank_load, TestFeed},
 };
 
-/// The exactness tests' stream generator, by path: the mock engine's streams
-/// through the relay's decoder and normalizer.
 #[path = "../tests/unit/policies/kv_index/index_backend/mock_streams.rs"]
 #[expect(
     dead_code,
@@ -96,8 +56,6 @@ fn env_or<T: FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-/// The decision under measurement, read from the environment (see the
-/// module docs).
 struct Variant {
     selection: String,
     temperature: f32,
@@ -106,9 +64,6 @@ struct Variant {
     feed: bool,
     tree: bool,
     threads: usize,
-    /// Every worker is a hybrid model's: beside each chain's main-group
-    /// stores, its sliding-window group's tail and its state group's last
-    /// block, so every holder's overlap passes the cache groups' rule.
     hybrid: bool,
 }
 
@@ -144,10 +99,6 @@ impl Variant {
         }
     }
 
-    /// The criterion id: `decision/chain` (or `decision/tree`) for the
-    /// default policy configuration, as before, with each setting that
-    /// differs from it appended, so criterion compares a run with the last
-    /// run of the same configuration.
     fn criterion_id(&self) -> String {
         let mut id = format!("decision/{}", self.index());
         if self.selection != cost::DEFAULT_POLICY {
@@ -172,7 +123,6 @@ impl Variant {
     }
 }
 
-/// SplitMix64: a deterministic fleet and request stream.
 struct Rng(u64);
 
 impl Rng {
@@ -188,7 +138,6 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 
-    /// Log-uniform in `[lo, hi]`.
     fn log_uniform(&mut self, lo: usize, hi: usize) -> usize {
         let (lo_f, hi_f) = ((lo as f64).ln(), (hi as f64).ln());
         let unit = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
@@ -196,7 +145,6 @@ impl Rng {
     }
 }
 
-/// Token ids of block `position` of stream `stream`: distinct per pair.
 fn tokens(stream: u64, position: usize) -> Vec<u32> {
     (0..BLOCK as u32)
         .map(|i| {
@@ -209,8 +157,6 @@ fn tokens(stream: u64, position: usize) -> Vec<u32> {
         .collect()
 }
 
-/// A resident chain: its token blocks and the engine hashes an engine would
-/// publish (the chain hash of the contents so far, shared by every holder).
 struct Chain {
     token_blocks: Vec<Vec<u32>>,
     hashes: Vec<i64>,
@@ -236,8 +182,6 @@ impl Chain {
         self.token_blocks[..blocks].concat()
     }
 
-    /// The chain's stores and, for a hybrid model's worker, the stores of its
-    /// other cache groups after them.
     fn events(&self, variant: &Variant) -> Vec<KvCacheEvent> {
         let mut events = self.stores();
         if variant.hybrid {
@@ -246,11 +190,6 @@ impl Chain {
         events
     }
 
-    /// The stores of a hybrid model's other cache groups for this chain, as
-    /// an engine publishes them under its default retention: the
-    /// sliding-window group (four blocks of window) keeps the four blocks
-    /// ending at the chain's end, the state group the last block; hashes
-    /// only, no tokens.
     fn group_stores(&self) -> Vec<KvCacheEvent> {
         let len = self.token_blocks.len();
         let store = |group: u32, kind: &str, window: Option<u32>, from: usize| KvCacheEvent {
@@ -281,7 +220,6 @@ impl Chain {
         ]
     }
 
-    /// Stores of at most 16 blocks each, chained by parent, as vLLM publishes.
     fn stores(&self) -> Vec<KvCacheEvent> {
         (0..self.token_blocks.len())
             .step_by(16)
@@ -307,7 +245,6 @@ impl Chain {
     }
 }
 
-/// The fleet's sessions: shared chat-template prefixes, then conversations.
 struct Sessions {
     prefixes: Vec<Vec<Vec<u32>>>,
     chains: Vec<Chain>,
@@ -337,8 +274,6 @@ impl Sessions {
     }
 }
 
-/// The engine stream every worker starts from: the mock engine's vLLM-shaped
-/// run, as the relay forwards it.
 fn engine_batches() -> Vec<KvEventBatch> {
     mock_streams::Stream::generate(mock_streams::Shape::Vllm, 1, 320).normalized()
 }
@@ -356,8 +291,6 @@ fn rss_mb() -> f64 {
         .map_or(f64::NAN, |kb| kb / 1024.0)
 }
 
-/// A populated gateway: the policy with its monitor and index, the workers,
-/// and the request stream.
 struct Setup {
     policy: CacheAwarePolicy,
     index: Arc<KvIndex>,
@@ -366,13 +299,9 @@ struct Setup {
     memberships: usize,
     index_mb: f64,
     fill_secs: f64,
-    /// The published load reports, while the run lasts (`T6_FEED`).
     _feed: Option<TestFeed>,
 }
 
-/// A load report for every worker (queued token-work, running requests, KV
-/// pressure, a live rate on three of four) and up to three requests in flight
-/// on each, as `policy_selection`'s fed pool has them.
 fn feed_loads(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>], rng: &mut Rng) -> TestFeed {
     let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
     let reports: HashMap<String, WorkerLoadResponse> = workers
@@ -402,7 +331,6 @@ fn feed_loads(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>], rng: &mut 
 fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Setup {
     let rss_before = rss_mb();
     let started = Instant::now();
-    // One seed: the same fleet and the same requests, run to run.
     let mut rng = Rng(1);
     let sessions = Sessions::generate(&mut rng, worker_count * 48);
     let engine_stream = engine_batches();
@@ -421,13 +349,9 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
             ) as Arc<dyn Worker>
         })
         .collect();
-    // A registered worker carries a published state, which the routing reads
-    // answer from; the fleet reads like one.
     for worker in &workers {
         worker.republish_state();
     }
-    // Every session lives on one to four workers; each worker is filled to
-    // its budget from the sessions assigned to it, the engine stream first.
     let mut assigned: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
     for (s, _) in sessions.chains.iter().enumerate() {
         let holders = 1 + rng.below(4);
@@ -448,7 +372,6 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
             let chain = match sessions_here.pop() {
                 Some(s) => &sessions.chains[s],
                 None => {
-                    // A chain only this worker holds.
                     next_unique += 1;
                     let len = rng.log_uniform(8, 256).min(budget.max(8));
                     let stream = 1_000_000 + (w as u64) * 1_000_000 + next_unique;
@@ -489,10 +412,7 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
     });
     policy.init_workers(&workers);
     if variant.tree {
-        // The index is filled all the same, so both fleets draw the same
-        // requests; the tree fleet's decision never reads it. Every session
-        // routed once: the tree holds each where the policy placed it, as a
-        // fleet without KV events learns its sessions.
+        // Fill the chain index to keep the request draws identical, but leave it disconnected.
         let rss_before_tree = rss_mb();
         memberships = 0;
         for chain in &sessions.chains {
@@ -515,9 +435,6 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
         .feed
         .then(|| feed_loads(&policy, &workers, &mut Rng(2)));
 
-    // Requests: a new turn on a resident session (its chain plus 1 to 16 new
-    // blocks), a prefix of a resident session, or a novel prompt on a shared
-    // chat-template prefix.
     let requests: Vec<Vec<u32>> = (0..8192)
         .map(|r| {
             let draw = rng.below(10);
@@ -587,9 +504,7 @@ fn dist(mut samples: Vec<u64>) -> Dist {
     }
 }
 
-/// The contract's condition: one decision every `1 / rate` seconds on this
-/// core, for `secs` seconds, the first two discarded as warm-up. Returns the
-/// decision latencies and the achieved rate.
+/// Exclude the first two seconds from latency samples (ns) but include them in the achieved rate.
 fn sustained(
     setup: &Setup,
     rate: u64,
@@ -624,16 +539,12 @@ fn sustained(
         }
         next += interval;
         if next < Instant::now() - interval {
-            // Fell behind by more than a tick: resume the schedule from now.
             next = Instant::now();
         }
     }
     (samples, decisions as f64 / start.elapsed().as_secs_f64())
 }
 
-/// [`sustained`] decisions on `threads` loops at once over the one policy,
-/// each at `rate` and from its own place in the request stream: the
-/// latencies of all of them, and the rate they achieved together.
 fn sustained_decisions(setup: &Setup, threads: usize, rate: u64, secs: u64) -> (Vec<u64>, f64) {
     if threads == 1 {
         return sustained(setup, rate, secs, 0, decide);
@@ -673,8 +584,6 @@ fn hashing(_: &Setup, tokens: &[u32]) {
 fn report(setup: &Setup, variant: &Variant, rate: u64, secs: u64) {
     let (decision, achieved) = sustained_decisions(setup, variant.threads, rate, secs);
     let decision = dist(decision);
-    // The index lookup is the chain fleet's; the tree fleet's is inside the
-    // decision.
     let lookup = if variant.tree {
         "- | - | -".to_string()
     } else {

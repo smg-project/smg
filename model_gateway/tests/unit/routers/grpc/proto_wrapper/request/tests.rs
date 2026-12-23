@@ -1,9 +1,5 @@
 use super::*;
 
-/// The prefill side's request says its embeddings come from an encode
-/// worker while it carries encode rendezvous rooms; its pixel-free decode
-/// clone, whose rooms are cleared, waits on the prefill's handoff instead,
-/// and a request with no rooms never did.
 #[test]
 fn a_request_awaits_encode_only_while_it_carries_encode_rooms() {
     let mut request = ProtoGenerateRequest::TokenSpeed(Box::default());
@@ -32,7 +28,6 @@ fn a_request_awaits_encode_only_while_it_carries_encode_rooms() {
     assert!(request.awaits_encode(), "the prefill side still does");
 }
 
-/// The bytes prost writes for the request, whichever its wire.
 fn encoded(request: &ProtoGenerateRequest) -> Vec<u8> {
     use prost::Message;
     match request {
@@ -44,8 +39,6 @@ fn encoded(request: &ProtoGenerateRequest) -> Vec<u8> {
     }
 }
 
-/// One generate request a wire, its prompt the ids `ids` beside the text
-/// `text`.
 fn tokenized_wires(text: &str, ids: &[u32]) -> [ProtoGenerateRequest; 5] {
     let request_id = "wire".to_string();
     [
@@ -97,9 +90,6 @@ fn tokenized_wires(text: &str, ids: &[u32]) -> [ProtoGenerateRequest; 5] {
     ]
 }
 
-/// Holds the count against prost's read of `request`: the length `wire_len`
-/// returns, the length of the bytes written, and a request that reads
-/// behind the count as it read before it.
 fn assert_counted(mut request: ProtoGenerateRequest, case: &str) {
     let before = encoded(&request);
     let counted = request.counted_wire_len();
@@ -117,15 +107,9 @@ fn assert_counted(mut request: ProtoGenerateRequest, case: &str) {
     );
 }
 
-/// The release metric's count of a generate request's wire size is prost's
-/// read of it to the byte on every wire: for ids of one, two and three
-/// bytes, at every prompt length around the lengths where the length of the
-/// packed ids or of the prompt message grows by a byte, whatever text stands
-/// beside the ids.
 #[test]
 fn the_counted_wire_size_is_prosts_at_every_prompt_length() {
-    // An id of each width with its two stretches of lengths: around 2^7 and
-    // around 2^14 bytes of packed ids.
+    // Per id width, lengths whose packed ids cross 2^7 and 2^14 bytes, where the prefix grows.
     const SWEEPS: [(u32, [usize; 4]); 3] = [
         (7, [0, 140, 16_350, 16_390]),
         (300, [50, 70, 8_170, 8_200]),
@@ -148,10 +132,6 @@ fn the_counted_wire_size_is_prosts_at_every_prompt_length() {
     }
 }
 
-/// The count reads an id of every width as prost does: the last id of each
-/// width and the first of the next, alone and in turn, and lists longer
-/// than one run of the count with a wider id in neither run, in the first,
-/// in the second and in both.
 #[test]
 fn the_counted_wire_size_is_prosts_for_ids_of_every_width() {
     const EDGES: [u32; 10] = [
@@ -174,7 +154,6 @@ fn the_counted_wire_size_is_prosts_for_ids_of_every_width() {
         "the edges in turn".to_string(),
         EDGES.iter().copied().cycle().take(1_000).collect(),
     ));
-    // 70,000 ids are two runs of the count; these are of one to three bytes.
     let narrow: Vec<u32> = (0..70_000_u32).map(|i| (i * 7_919) % 20_000).collect();
     let mut wide_first = narrow.clone();
     if let Some(first) = wide_first.first_mut() {
@@ -210,8 +189,6 @@ fn the_counted_wire_size_is_prosts_for_ids_of_every_width() {
     }
 }
 
-/// A request with no tokenized prompt (a text prompt, where the wire has
-/// one, or no prompt at all) is counted by prost's read as it stands.
 #[test]
 fn the_counted_wire_size_of_a_request_without_prompt_ids_is_prosts() {
     let text = "a text prompt".to_string();
@@ -237,9 +214,6 @@ fn the_counted_wire_size_of_a_request_without_prompt_ids_is_prosts() {
     }
 }
 
-/// A request of the SGLang wire that carries the control of one prepared
-/// attempt whose time left reads `timeout_ms`, with sampling bounds of its
-/// own.
 fn prepared_request(timeout_ms: u64) -> sglang::GenerateRequest {
     use prost::Message;
     use smg_grpc_client::sglang_managed::proto::InputBinding;
@@ -265,7 +239,6 @@ fn prepared_request(timeout_ms: u64) -> sglang::GenerateRequest {
     }
 }
 
-/// The message a wrapped request of the SGLang wire holds.
 fn sglang_of(request: &ProtoGenerateRequest) -> &sglang::GenerateRequest {
     let ProtoGenerateRequest::Sglang(request) = request else {
         panic!("expected a request of the SGLang wire");
@@ -273,7 +246,6 @@ fn sglang_of(request: &ProtoGenerateRequest) -> &sglang::GenerateRequest {
     request
 }
 
-/// One request of every wire but SGLang, each with `client` as its id.
 fn requests_of_the_other_wires() -> [ProtoGenerateRequest; 4] {
     [
         ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
@@ -295,7 +267,6 @@ fn requests_of_the_other_wires() -> [ProtoGenerateRequest; 4] {
     ]
 }
 
-/// The bytes a wrapped request puts on its wire.
 fn wire_bytes(request: &ProtoGenerateRequest) -> Vec<u8> {
     use prost::Message;
     match request {
@@ -307,9 +278,6 @@ fn wire_bytes(request: &ProtoGenerateRequest) -> Vec<u8> {
     }
 }
 
-/// The split of a prepared pair caps the prefill side at one new token and
-/// keeps the decode side's sampling bounds, the refresh restamps the time
-/// left on the decode side, and a pair without a control passes untouched.
 #[test]
 fn split_prepared_preserves_decode_min_tokens_and_refreshes_timeout() {
     use prost::Message;
@@ -343,7 +311,6 @@ fn split_prepared_preserves_decode_min_tokens_and_refreshes_timeout() {
         .expect_err("expired deadline must be rejected");
     assert_eq!(expired.code(), tonic::Code::DeadlineExceeded);
 
-    // Ordinary PD requests have empty prepared_control and bypass splitting untouched.
     let plain = || {
         ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
             request_id: "client".into(),
@@ -359,8 +326,6 @@ fn split_prepared_preserves_decode_min_tokens_and_refreshes_timeout() {
     assert_eq!(plain_d.request_id(), "client");
 }
 
-/// A control that does not parse, one without a binding and one whose
-/// time left reads zero are each refused before either request changes.
 #[test]
 fn split_prepared_refuses_a_bad_control_with_its_code_and_words() {
     use prost::Message;
@@ -404,9 +369,6 @@ fn split_prepared_refuses_a_bad_control_with_its_code_and_words() {
     );
 }
 
-/// A pair that is not of the SGLang wire on both sides is no prepared pair:
-/// the split answers `None` and changes neither side, also where one side is
-/// of the SGLang wire and carries a control.
 #[test]
 fn split_prepared_leaves_a_pair_of_another_wire_as_it_stands() {
     let controlled = || ProtoGenerateRequest::Sglang(Box::new(prepared_request(90_000)));
@@ -426,11 +388,6 @@ fn split_prepared_leaves_a_pair_of_another_wire_as_it_stands() {
     }
 }
 
-/// The decode side of a prepared pair is cloned without the prompt its split
-/// clears: the ids and the text stay on the prefill side alone, and the split
-/// pair puts the bytes of a pair cloned whole on its wire. A request without
-/// a control, or of another wire, is cloned as `clone_without_mm_pixels`
-/// clones it.
 #[test]
 fn a_prepared_decode_side_is_cloned_without_the_prompt_its_split_clears() {
     let prompted = |mut request: sglang::GenerateRequest| {
@@ -469,9 +426,6 @@ fn a_prepared_decode_side_is_cloned_without_the_prompt_its_split_clears() {
     }
 }
 
-/// A request of another wire carries no prepared control: the attach lays
-/// nothing on it and refuses nothing, where the SGLang wire refuses the same
-/// call for a deadline that has passed.
 #[test]
 fn attach_prepared_layout_lays_nothing_on_another_wire() {
     for mut other in requests_of_the_other_wires() {
@@ -491,4 +445,66 @@ fn attach_prepared_layout_lays_nothing_on_another_wire() {
         (tonic::Code::DeadlineExceeded, "prepared request expired")
     );
     assert!(sglang_of(&decode).prepared_input.is_empty());
+}
+
+fn stopping_wires(stop: &[&str]) -> [ProtoGenerateRequest; 5] {
+    let stop: Vec<String> = stop.iter().map(|stop| (*stop).to_string()).collect();
+    let stop_token_ids = vec![7];
+    [
+        ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+            sampling_params: Some(sglang::SamplingParams {
+                stop: stop.clone(),
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            sampling_params: Some(vllm::SamplingParams {
+                stop: stop.clone(),
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Trtllm(Box::new(trtllm::GenerateRequest {
+            stop: stop.clone(),
+            stop_token_ids: stop_token_ids.clone(),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed::GenerateRequest {
+            sampling_params: Some(tokenspeed::SamplingParams {
+                stop,
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Mlx(Box::new(mlx::GenerateRequest {
+            sampling_params: Some(mlx::SamplingParams {
+                stop_token_ids,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    ]
+}
+
+#[test]
+fn taking_the_string_stops_leaves_the_request_as_one_built_without_them() {
+    let carried = ["STOP", "END"];
+    for (mut request, bare) in stopping_wires(&carried)
+        .into_iter()
+        .zip(stopping_wires(&[]))
+    {
+        let carries = !matches!(request, ProtoGenerateRequest::Mlx(_));
+        let expected: &[&str] = if carries { &carried } else { &[] };
+        assert_eq!(request.take_stop_strings(), expected, "every string stop");
+        assert_eq!(
+            wire_bytes(&request),
+            wire_bytes(&bare),
+            "the stop ids stay, the strings go"
+        );
+        assert!(request.take_stop_strings().is_empty(), "none is left");
+    }
 }

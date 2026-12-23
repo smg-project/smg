@@ -1,14 +1,5 @@
-//! Where a worker's RL control routes live. For an HTTP worker that is the
-//! worker itself; for a gRPC or ZMQ worker it is the URL the engine advertised
-//! (label `rl.control_url`), with a wildcard bind host swapped for the host the
-//! gateway already reaches the worker on.
-
-/// Resolve an advertised control URL against the worker's own base URL.
-///
-/// An engine does not advertise a wildcard bind, but an operator may label
-/// one (`http://0.0.0.0:P`); the only host the gateway knows is reachable is
-/// the worker's own, so use it. A worker with no host of its own (an `ipc://`
-/// ZMQ worker) leaves the label as it is.
+/// An operator may label a wildcard bind host; the only host known reachable is the worker's own,
+/// so use it, and a worker with no host (`ipc://`) keeps the label.
 pub fn resolve_control_url(advertised: &str, worker_url: &str) -> String {
     let advertised = advertised.trim().trim_end_matches('/');
     let Some((scheme, rest)) = advertised.split_once("://") else {

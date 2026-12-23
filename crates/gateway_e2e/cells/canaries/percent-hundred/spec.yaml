@@ -1,0 +1,15 @@
+# At 100 the canary's draw, modulo 100, is always under the share, so next
+# decides every request. Its round robin takes the workers in turn, where
+# stable's passthrough would keep to one.
+apiVersion: smg.policy/v1
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 100

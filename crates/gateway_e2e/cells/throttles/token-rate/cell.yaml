@@ -1,0 +1,44 @@
+shows: With a rate of one request a second, bursting to three, the gateway passes three, refuses the rest, and passes one more a second later.
+
+gateway:
+  # The bucket starts with 3 tokens and refills one a second. An answer
+  # frees its slot, not its token.
+  args: [--max-concurrent-requests, "3", --rate-limit-tokens-per-second, "1", --queue-size, "0"]
+
+workers:
+  - name: a
+
+script:
+  # One after another, each answered at once: no token comes back.
+  - send: { as: burst, count: 3 }
+  - send: { as: past-burst, count: 2 }
+  - wait: { ms: 1200 }
+  # A token and a fifth have come by now: one passes.
+  - send: { as: refilled }
+  - send: { as: past-refill }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 3 }
+  # An empty rate budget is refused with the code of a full limit and no queue.
+  - answers:
+      of: past-burst
+      status: 429
+      code: admission_queue_full
+      worker: { a: 0 }
+  - answers:
+      of: refilled
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: past-refill
+      status: 429
+      code: admission_queue_full
+      worker: { a: 0 }
+  - received: { a: 4 }
+  - metric:
+      name: smg_http_rate_limit_total
+      labels: { result: rejected }
+      is: 3

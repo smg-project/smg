@@ -1,0 +1,73 @@
+shows: The canary takes about a quarter of the unkeyed requests, the shadow picks only for the rest, and one worker receives all 400.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests put b at the binding's load limit.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: chats, count: &requests 400 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: worker_load, model: mock-model, role: single, load_limit: "0" }
+        is: 0.5
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+      worker: { a: *requests }
+  - received: { a: *requests, b: 0 }
+  # Each unkeyed request gets a fresh draw. At 25%, about one run in a billion misses this range.
+  # At 50%, about 200 requests take the canary and break the upper bound.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      min: 51
+      max: 155
+  - metric:
+      name: smg_worker_selection_total
+      is: *requests
+  # Only next and stable can make live picks. In a difference, labels select the last term.
+  - metric:
+      name: >-
+        smg_worker_selection_total{}
+        - smg_worker_selection_total{policy="next"}
+        - smg_worker_selection_total
+      labels: { policy: stable }
+      is: 0
+  # Each stable pick gets one shadow. For an odd count, either worker can get twin's extra turn.
+  - metric:
+      name: smg_worker_selection_total{policy="stable"} - smg_policy_shadow_decisions_total
+      is: 0
+  - metric:
+      name: >-
+        smg_policy_shadow_decisions_total{}
+        - smg_policy_shadow_decisions_total{binding="0",side="single",kind="agreed"}
+        - smg_policy_shadow_decisions_total
+      labels: &other_target { binding: "0", side: single, kind: other-target }
+      is: 0
+  - metric:
+      name: >-
+        smg_policy_shadow_decisions_total{binding="0",side="single",kind="agreed"}
+        - smg_policy_shadow_decisions_total
+      labels: *other_target
+      min: -1
+      max: 1
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: skipped }
+      is: 0
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-outcome }
+      is: 0
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: *requests

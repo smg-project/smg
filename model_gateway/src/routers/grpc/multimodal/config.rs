@@ -1,21 +1,23 @@
-//! Multimodal model configuration: the shared config-file registry and the
-//! per-router component bundle (media connector + model registry).
-
 use std::{
     collections::HashMap,
     fmt,
+    future::Future,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use anyhow::{Context, Result};
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry as MapEntry, DashMap};
 use llm_multimodal::{
     registry::{ModelRegistryError, RegistryResult},
     vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY,
     AudioPreProcessor, EncoderDtype, MediaConnector, MediaConnectorConfig, Modality,
     ModelProcessorSpec, ModelRegistry, PreProcessorConfig, TransparencyPolicy, VisionPreProcessor,
 };
+use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::worker::MmProcessingMode;
 use parking_lot::RwLock;
 use smg_worker::{
@@ -34,31 +36,17 @@ use super::{
 };
 use crate::{observability::metrics::Metrics, policies::PolicyRegistry};
 
-/// Cached model configuration files loaded from the tokenizer directory.
 #[derive(Debug)]
 pub(crate) struct MultimodalModelConfig {
-    /// Model config.json (HuggingFace format)
     pub config: serde_json::Value,
-    /// Preprocessor config (preprocessor_config.json)
     pub preprocessor_config: PreProcessorConfig,
-    /// Video-specific preprocessor config, when provided by the model repo.
     pub video_preprocessor_config: Option<PreProcessorConfig>,
-    /// The vision processors built from these configs, by the name of the
-    /// spec that built them (see [`Self::vision_processors`]).
     vision_processors: DashMap<&'static str, Arc<VisionProcessors>>,
     audio_processors: DashMap<&'static str, AudioProcessor>,
-    /// The pixel cache's fingerprints of these configs, one per tokenizer,
-    /// model, wire dtype and transparency policy a request named (see
-    /// [`Self::image_fingerprint`]).
     image_fingerprints: RwLock<Vec<ImageFingerprint>>,
-    /// These configs as each runtime with an overlay reads them, built by
-    /// the first request that resolves that runtime (see
-    /// [`Self::for_runtime`]).
     runtime_overlays: RwLock<Vec<(RuntimeType, Option<Arc<MultimodalModelConfig>>)>>,
 }
 
-/// One pixel-cache fingerprint of a loaded config, with the request
-/// parameters it was hashed for.
 #[derive(Debug)]
 struct ImageFingerprint {
     tokenizer_id: Box<str>,
@@ -100,17 +88,8 @@ impl MultimodalModelConfig {
         }
     }
 
-    /// These configs as a worker of `runtime` reads them: the crate's
-    /// selectors of that engine's readings that the spec's processors read,
-    /// laid over the preprocessor configs; `None` where the runtime reads the
-    /// configs as they stand or the spec reads none of its selectors for
-    /// these configs. The worker media pipeline lays it once when it is
-    /// built, the router's pipeline per request through
-    /// [`Self::for_runtime`]. `loader` is `Some` where the engine's loader
-    /// laid the source images out before this pipeline saw them (a worker's
-    /// pipeline) and says whether the operator's processor kwargs set
-    /// `do_resize`; the router's pipeline has no loader ahead of it, so what
-    /// a loader did stays off its overlay.
+    /// `loader` is `Some` (whether the operator's kwargs set `do_resize`) only where the engine's
+    /// loader laid the images out before this pipeline; the router's pipeline passes `None`.
     pub(crate) fn runtime_overlay(
         &self,
         spec: &dyn ModelProcessorSpec,
@@ -165,12 +144,6 @@ impl MultimodalModelConfig {
         Some(Self::new(self.config.clone(), image, video))
     }
 
-    /// The overlay of these configs for a request whose workers all run
-    /// `runtime` ([`Self::runtime_overlay`] with no loader ahead of the
-    /// router's pipeline), built by the first such request and shared by
-    /// every later one; `None`, with nothing built or looked up, where the
-    /// runtime has no overlay or the spec reads no selector the router lays
-    /// for these configs.
     pub(crate) fn for_runtime(
         &self,
         spec: &dyn ModelProcessorSpec,
@@ -190,7 +163,6 @@ impl MultimodalModelConfig {
         let built = self.runtime_overlay(spec, runtime, None).map(Arc::new);
         let mut overlays = self.runtime_overlays.write();
         match overlays.iter().find(|(built_for, _)| *built_for == runtime) {
-            // A request that raced this one stored its build first: share it.
             Some((_, first)) => first.clone(),
             None => {
                 overlays.push((runtime, built.clone()));
@@ -199,13 +171,6 @@ impl MultimodalModelConfig {
         }
     }
 
-    /// The pixel cache's fingerprint of these configs for `model_id` behind
-    /// `tokenizer_id`, served over `image_wire_dtype` under `transparency`:
-    /// `hash` runs for the first request with that combination and every
-    /// later one reads its value back, as nothing the fingerprint covers
-    /// changes while a config is loaded (a reload is a new config with no
-    /// entries). A deployment names one combination, so the read is a
-    /// comparison or two under the read lock, no allocation.
     pub(crate) fn image_fingerprint(
         &self,
         tokenizer_id: &str,
@@ -239,10 +204,6 @@ impl MultimodalModelConfig {
         Ok(value)
     }
 
-    /// The vision processors `spec` builds from these configs: built by the
-    /// first request that needs them and shared by every later one, so each
-    /// processor resolves the configs once per loaded model rather than once
-    /// per request.
     pub(crate) fn vision_processors(&self, spec: &dyn ModelProcessorSpec) -> Arc<VisionProcessors> {
         // `DashMap::entry` takes a shard write lock even on hits.
         if let Some(built) = self.vision_processors.get(spec.name()) {
@@ -254,7 +215,6 @@ impl MultimodalModelConfig {
             .clone()
     }
 
-    /// Builds `spec`'s audio processor once per config, caching errors too.
     pub(crate) fn audio_processor(
         &self,
         spec: &dyn ModelProcessorSpec,
@@ -269,7 +229,6 @@ impl MultimodalModelConfig {
             .processor()
     }
 
-    /// These configs with `processors` standing for what `spec` would build.
     #[cfg(test)]
     pub(crate) fn with_vision_processors(
         self,
@@ -281,16 +240,10 @@ impl MultimodalModelConfig {
     }
 }
 
-/// Whether a worker of `runtime` reads some family's media other than its
-/// configs say, so that [`MultimodalModelConfig::runtime_overlay`] lays the
-/// crate's selector of that reading.
 fn has_runtime_overlay(runtime: RuntimeType) -> bool {
     runtime == RuntimeType::Sglang
 }
 
-/// The vision processors one spec builds from a model's configs: the image
-/// processor from the image preprocessor config, the video processor from the
-/// video one, or the error the spec reported building either.
 pub(crate) struct VisionProcessors {
     spec: &'static str,
     image: RegistryResult<Arc<dyn VisionPreProcessor>>,
@@ -298,7 +251,6 @@ pub(crate) struct VisionProcessors {
 }
 
 impl VisionProcessors {
-    /// Build processors that consume the geometry selected during media fetching.
     fn build(spec: &dyn ModelProcessorSpec, model_config: &MultimodalModelConfig) -> Self {
         let build = |modality| {
             let mut config = preprocessor_config_for(model_config, modality).clone();
@@ -330,8 +282,6 @@ impl VisionProcessors {
         }
     }
 
-    /// One processor standing for both of a spec's, for tests that observe
-    /// its calls.
     #[cfg(test)]
     pub(crate) fn of(spec: &'static str, processor: Arc<dyn VisionPreProcessor>) -> Self {
         Self {
@@ -341,12 +291,10 @@ impl VisionProcessors {
         }
     }
 
-    /// The image processor, or why the spec has none.
     pub(crate) fn image(&self) -> Result<&Arc<dyn VisionPreProcessor>> {
         self.processor(&self.image, Modality::Image)
     }
 
-    /// The video processor, or why the spec has none.
     pub(crate) fn video(&self) -> Result<&Arc<dyn VisionPreProcessor>> {
         self.processor(&self.video, Modality::Video)
     }
@@ -420,40 +368,200 @@ impl fmt::Debug for AudioProcessor {
     }
 }
 
+enum ConfigEntry {
+    Cached {
+        config: Arc<MultimodalModelConfig>,
+        load_epoch: Option<u64>,
+    },
+    Loading {
+        epoch: u64,
+        active: usize,
+    },
+}
+
+enum LoadSlot<'a> {
+    Hit(Arc<MultimodalModelConfig>),
+    InFlight(InFlightLoad<'a>),
+}
+
+enum CommitOutcome {
+    Cached,
+    Reused,
+    SkippedEvicted,
+}
+
+struct InFlightLoad<'a> {
+    registry: &'a MultimodalConfigRegistry,
+    tokenizer_id: &'a str,
+    epoch: u64,
+    armed: bool,
+}
+
+impl InFlightLoad<'_> {
+    fn commit(
+        mut self,
+        model_config: Arc<MultimodalModelConfig>,
+    ) -> (Arc<MultimodalModelConfig>, CommitOutcome) {
+        // Check tokenizer liveness outside `entries`'s shard lock so no lock nesting exists.
+        if !self.registry.is_tokenizer_registered(self.tokenizer_id) {
+            return (model_config, CommitOutcome::SkippedEvicted);
+        }
+        self.armed = false;
+        let Some(mut entry) = self.registry.entries.get_mut(self.tokenizer_id) else {
+            return (model_config, CommitOutcome::SkippedEvicted);
+        };
+        match &mut *entry {
+            ConfigEntry::Loading { epoch, .. } if *epoch == self.epoch => {
+                *entry = ConfigEntry::Cached {
+                    config: Arc::clone(&model_config),
+                    load_epoch: Some(self.epoch),
+                };
+                (model_config, CommitOutcome::Cached)
+            }
+            ConfigEntry::Cached { config, load_epoch } if *load_epoch == Some(self.epoch) => {
+                (Arc::clone(config), CommitOutcome::Reused)
+            }
+            _ => (model_config, CommitOutcome::SkippedEvicted),
+        }
+    }
+}
+
+impl Drop for InFlightLoad<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.registry
+            .entries
+            .remove_if_mut(self.tokenizer_id, |_, entry| match entry {
+                ConfigEntry::Loading { epoch, active } if *epoch == self.epoch => {
+                    *active -= 1;
+                    *active == 0
+                }
+                _ => false,
+            });
+    }
+}
+
+/// Config-resolution policy recorded at registration, separate from unregistered entries.
+#[derive(Debug, Clone)]
+enum RegisteredConfigSource {
+    /// Resolve `config.json` and processor configs from this Hub commit and `subdir` (`""` = root).
+    PinnedHub { revision: String, subdir: String },
+    /// Resolve `config.json` only and never derive from `tekken.json` (`ConfigJson`, `None`, or a
+    /// worker bundle without a preloaded multimodal config).
+    ConfigJsonOnly,
+}
+
 /// Shared cache of multimodal model configuration files keyed by tokenizer UUID.
 ///
 /// Sources of data:
-/// 1. Preloaded from `GetTokenizer` bundles during tokenizer registration.
+/// 1. Preloaded from `GetTokenizer` bundles or tekken-only snapshots during tokenizer registration.
 /// 2. Lazy-loaded from local disk / HF on first multimodal request.
 pub struct MultimodalConfigRegistry {
-    configs: DashMap<String, Arc<MultimodalModelConfig>>,
+    entries: DashMap<String, ConfigEntry>,
+    next_epoch: AtomicU64,
+    tokenizer_registry: Option<Arc<TokenizerRegistry>>,
+    config_sources: DashMap<String, RegisteredConfigSource>,
 }
 
 impl MultimodalConfigRegistry {
+    /// Build a registry without tokenizer liveness checks, for the worker path and tests.
     pub(crate) fn new() -> Self {
         Self {
-            configs: DashMap::new(),
+            entries: DashMap::new(),
+            next_epoch: AtomicU64::new(1),
+            tokenizer_registry: None,
+            config_sources: DashMap::new(),
         }
     }
 
+    pub(crate) fn with_tokenizer_registry(tokenizer_registry: Arc<TokenizerRegistry>) -> Self {
+        Self {
+            entries: DashMap::new(),
+            next_epoch: AtomicU64::new(1),
+            tokenizer_registry: Some(tokenizer_registry),
+            config_sources: DashMap::new(),
+        }
+    }
+
+    fn is_tokenizer_registered(&self, tokenizer_id: &str) -> bool {
+        self.tokenizer_registry
+            .as_ref()
+            .is_none_or(|registry| registry.contains_id(tokenizer_id))
+    }
+
     pub(crate) fn get(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
-        self.configs.get(tokenizer_id).map(|r| r.clone())
+        match self.entries.get(tokenizer_id).as_deref() {
+            Some(ConfigEntry::Cached { config, .. }) => Some(Arc::clone(config)),
+            Some(ConfigEntry::Loading { .. }) | None => None,
+        }
     }
 
     pub(crate) fn insert(&self, tokenizer_id: String, config: Arc<MultimodalModelConfig>) {
-        self.configs.insert(tokenizer_id, config);
+        self.entries.insert(
+            tokenizer_id,
+            ConfigEntry::Cached {
+                config,
+                load_epoch: None,
+            },
+        );
     }
 
-    /// Drop the cached config for a tokenizer. Called when a tokenizer is
-    /// removed so stale entries don't accumulate across re-registrations
-    /// (tokenizer IDs are regenerated on each registration via `Uuid::now_v7`).
+    /// Record the pinned Hub `revision` and `subdir` (`""` for root) for lazy config loading.
+    pub(crate) fn register_pinned_hub_config(
+        &self,
+        tokenizer_id: String,
+        revision: String,
+        subdir: String,
+    ) {
+        self.config_sources.insert(
+            tokenizer_id,
+            RegisteredConfigSource::PinnedHub { revision, subdir },
+        );
+    }
+
+    /// Restrict lazy loading for `tokenizer_id` to `config.json` only (no `tekken.json` fallback).
+    pub(crate) fn register_config_json_only(&self, tokenizer_id: String) {
+        self.config_sources
+            .insert(tokenizer_id, RegisteredConfigSource::ConfigJsonOnly);
+    }
+
+    /// Drop the cached config for a tokenizer. Called when a tokenizer is removed so stale
+    /// entries do not accumulate: tokenizer IDs are regenerated on each registration.
+    /// Callers take the tokenizer out of the attached `TokenizerRegistry` first: a load begun
+    /// between the two removals would pass `commit`'s liveness check and cache an orphan.
     pub(crate) fn remove(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
-        self.configs.remove(tokenizer_id).map(|(_, v)| v)
+        self.config_sources.remove(tokenizer_id);
+        match self.entries.remove(tokenizer_id) {
+            Some((_, ConfigEntry::Cached { config, .. })) => Some(config),
+            Some((_, ConfigEntry::Loading { .. })) | None => None,
+        }
     }
 
-    /// Return a cached config if present; otherwise load from `tokenizer_source`
-    /// (local dir or HF cache/download via `llm_multimodal::hub`), cache under
-    /// `tokenizer_id`, and return it.
+    fn begin_load<'a>(&'a self, tokenizer_id: &'a str) -> LoadSlot<'a> {
+        let epoch = match self.entries.entry(tokenizer_id.to_owned()) {
+            MapEntry::Occupied(mut occupied) => match occupied.get_mut() {
+                ConfigEntry::Cached { config, .. } => return LoadSlot::Hit(Arc::clone(config)),
+                ConfigEntry::Loading { epoch, active } => {
+                    *active += 1;
+                    *epoch
+                }
+            },
+            MapEntry::Vacant(vacant) => {
+                let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+                vacant.insert(ConfigEntry::Loading { epoch, active: 1 });
+                epoch
+            }
+        };
+        LoadSlot::InFlight(InFlightLoad {
+            registry: self,
+            tokenizer_id,
+            epoch,
+            armed: true,
+        })
+    }
+
     pub(crate) async fn get_or_load(
         &self,
         tokenizer_id: &str,
@@ -464,23 +572,60 @@ impl MultimodalConfigRegistry {
             return Ok(cached);
         }
 
+        let registered_source = self
+            .config_sources
+            .get(tokenizer_id)
+            .map(|entry| entry.clone());
+        // Box the cold miss path off per-request futures so a growing loader
+        // does not bump their jemalloc size class.
+        Box::pin(
+            self.get_or_load_with(tokenizer_id, tokenizer_source, || async {
+                match registered_source {
+                    Some(RegisteredConfigSource::PinnedHub { revision, subdir }) => {
+                        llm_multimodal::hub::resolve_pinned_model_config_dir(
+                            tokenizer_source,
+                            &revision,
+                            &subdir,
+                        )
+                        .await
+                    }
+                    Some(RegisteredConfigSource::ConfigJsonOnly) => {
+                        llm_multimodal::hub::resolve_model_config_json_dir(tokenizer_source).await
+                    }
+                    None => llm_multimodal::hub::resolve_model_config_dir(tokenizer_source).await,
+                }
+            }),
+        )
+        .await
+    }
+
+    async fn get_or_load_with<F, Fut>(
+        &self,
+        tokenizer_id: &str,
+        tokenizer_source: &str,
+        resolve_dir: F,
+    ) -> Result<Arc<MultimodalModelConfig>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<std::path::PathBuf>>,
+    {
+        let load = match self.begin_load(tokenizer_id) {
+            LoadSlot::Hit(cached) => {
+                debug!(%tokenizer_id, "multimodal config cache hit");
+                return Ok(cached);
+            }
+            LoadSlot::InFlight(load) => load,
+        };
+
         debug!(
             %tokenizer_id,
             %tokenizer_source,
             "multimodal config cache miss, loading"
         );
 
-        // The load runs once per tokenizer and is the largest future this
-        // path may await; boxed, so the per-request futures that may reach a
-        // miss carry a pointer to it, not its state (a jemalloc size class per
-        // request on every path, two on Messages, when the loader grows).
-        let base_dir = Box::pin(llm_multimodal::hub::resolve_model_config_dir(
-            tokenizer_source,
-        ))
-        .await
-        .map_err(|error| {
-            // This sentence is the client's: the source's path stays in the
-            // cause under it, which only the log writes.
+        let base_dir = resolve_dir().await.map_err(|error| {
+            // This sentence is the client's: the source's path stays in the cause under it, which
+            // only the log writes.
             let sentence = if llm_multimodal::hub::LocalSourceWithoutConfig::is(&error) {
                 "Failed to resolve model config directory: the model's local source has no config.json"
                     .to_string()
@@ -490,53 +635,102 @@ impl MultimodalConfigRegistry {
             error.context(sentence)
         })?;
 
-        // From here the configuration is one this gateway holds, in the
-        // model's directory or in its hub cache: a failure to read or parse
-        // it is the deployment's own whatever the request holds, and carries
-        // the mark the preparation's stage answers by. Failures to resolve
-        // the directory left above, unmarked.
-        let config_path = base_dir.join("config.json");
-        let config: serde_json::Value = std::fs::read_to_string(&config_path)
-            .with_context(|| {
+        // From here the configuration is one this gateway holds, in the model's directory or in
+        // its hub cache: a failure to read or parse it is the deployment's own whatever the
+        // request holds, and carries the mark the preparation's stage answers by. Failures to
+        // resolve the directory, above, are unmarked.
+        let model_config = Arc::new(load_multimodal_config_from_dir(
+            &base_dir,
+            // Derive from `tekken.json` only when registration recorded no config source.
+            !self.config_sources.contains_key(tokenizer_id),
+        )?);
+
+        let (model_config, outcome) = load.commit(model_config);
+        match outcome {
+            CommitOutcome::Cached => debug!(%tokenizer_id, "multimodal config loaded and cached"),
+            CommitOutcome::Reused => {
+                debug!(%tokenizer_id, "multimodal config loaded; reusing cached entry");
+            }
+            CommitOutcome::SkippedEvicted => {
+                debug!(
+                    %tokenizer_id,
+                    "multimodal config loaded after eviction; skipping cache"
+                );
+            }
+        }
+        Ok(model_config)
+    }
+}
+
+/// Derive Mistral3/Pixtral from `tekken.json`'s `image` (or legacy `multimodal`) block, or an
+/// empty no-spec config for a text-only checkpoint so subsequent image requests hit the cache.
+pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalModelConfig> {
+    Ok(
+        match llm_multimodal::mistral3_config_from_tekken_file(path)? {
+            Some((config, preprocessor_config)) => {
+                MultimodalModelConfig::new(config, preprocessor_config, None)
+            }
+            None => MultimodalModelConfig::new(
+                serde_json::json!({}),
+                PreProcessorConfig::default(),
+                None,
+            ),
+        },
+    )
+}
+
+/// Load `config.json` and optional processor configs from `base_dir`, or derive Mistral3/Pixtral
+/// from `tekken.json` when `allow_tekken_fallback` is true and `config.json` is absent.
+/// A processor config without `config.json` beside it is ignored; `tekken.json` owns image config.
+fn load_multimodal_config_from_dir(
+    base_dir: &Path,
+    allow_tekken_fallback: bool,
+) -> Result<MultimodalModelConfig> {
+    let config_path = base_dir.join("config.json");
+    let tekken_path = base_dir.join("tekken.json");
+    if allow_tekken_fallback && !config_path.exists() && tekken_path.exists() {
+        return multimodal_config_from_tekken(&tekken_path).with_context(|| {
+            DeploymentFault(format!(
+                "Failed to parse tekken.json at {}",
+                tekken_path.display()
+            ))
+        });
+    }
+
+    let config: serde_json::Value = std::fs::read_to_string(&config_path)
+        .with_context(|| {
+            DeploymentFault(format!(
+                "Failed to read config.json at {}",
+                config_path.display()
+            ))
+        })
+        .and_then(|s| {
+            serde_json::from_str(&s).with_context(|| {
                 DeploymentFault(format!(
-                    "Failed to read config.json at {}",
+                    "Failed to parse config.json at {}",
                     config_path.display()
                 ))
             })
-            .and_then(|s| {
-                serde_json::from_str(&s).with_context(|| {
-                    DeploymentFault(format!(
-                        "Failed to parse config.json at {}",
-                        config_path.display()
-                    ))
-                })
-            })?;
+        })?;
 
-        // preprocessor_config.json is optional — each vision processor supplies
-        // its own model-specific defaults, so missing/unparsable files fall
-        // back to `PreProcessorConfig::default()`. This matches the bundle
-        // preload path in `try_load_multimodal_config`.
-        let preprocessor_config = load_image_preprocessor_config(&base_dir).unwrap_or_else(|| {
-            debug!(
-                path = %base_dir.display(),
-                "No image preprocessor config found; using PreProcessorConfig defaults"
-            );
-            PreProcessorConfig::default()
-        });
-        let video_preprocessor_config = load_video_preprocessor_config(&base_dir);
+    // preprocessor_config.json is optional: each vision processor supplies its own
+    // model-specific defaults, so a missing or unparsable file falls back to
+    // `PreProcessorConfig::default()`, as the bundle preload path in
+    // `try_load_multimodal_config` does.
+    let preprocessor_config = load_image_preprocessor_config(base_dir).unwrap_or_else(|| {
+        debug!(
+            path = %base_dir.display(),
+            "No image preprocessor config found; using PreProcessorConfig defaults"
+        );
+        PreProcessorConfig::default()
+    });
+    let video_preprocessor_config = load_video_preprocessor_config(base_dir);
 
-        let model_config = Arc::new(MultimodalModelConfig::new(
-            config,
-            preprocessor_config,
-            video_preprocessor_config,
-        ));
-
-        self.configs
-            .insert(tokenizer_id.to_string(), model_config.clone());
-
-        debug!(%tokenizer_id, "multimodal config loaded and cached");
-        Ok(model_config)
-    }
+    Ok(MultimodalModelConfig::new(
+        config,
+        preprocessor_config,
+        video_preprocessor_config,
+    ))
 }
 
 impl Default for MultimodalConfigRegistry {
@@ -618,8 +812,8 @@ pub(crate) fn load_video_preprocessor_config(base_dir: &Path) -> Option<PreProce
 }
 
 pub(crate) fn load_image_preprocessor_config(base_dir: &Path) -> Option<PreProcessorConfig> {
-    // Native policy files are authoritative. A malformed file must not select
-    // an unrelated generic policy. The native processor rejects empty defaults.
+    // Native policy files are authoritative. A malformed file must not select an unrelated
+    // generic policy. The native processor rejects empty defaults.
     let native_path = base_dir.join("image_preprocessing.json");
     if native_path.exists() {
         return load_preprocessor_config_file(&native_path, "image_preprocessing.json");
@@ -627,8 +821,6 @@ pub(crate) fn load_image_preprocessor_config(base_dir: &Path) -> Option<PreProce
     with_feature_extractor_section(load_image_processor_section(base_dir), base_dir)
 }
 
-/// The image processor's config: the flat `preprocessor_config.json`, else
-/// the `image_processor` section of `processor_config.json`.
 fn load_image_processor_section(base_dir: &Path) -> Option<PreProcessorConfig> {
     let image_path = base_dir.join("preprocessor_config.json");
     if let Some(config) = load_preprocessor_config_file(&image_path, "preprocessor_config.json") {
@@ -645,9 +837,6 @@ fn load_image_processor_section(base_dir: &Path) -> Option<PreProcessorConfig> {
     {
         Some(config) => config,
         None => {
-            // Symmetric with load_video_preprocessor_config: a present but
-            // unreadable file silently degrading to defaults is the worst
-            // outcome — wrong normalization with nothing in the logs.
             warn!(
                 path = %processor_path.display(),
                 "Failed to read or parse processor_config.json for the image fallback"
@@ -667,14 +856,6 @@ fn load_image_processor_section(base_dir: &Path) -> Option<PreProcessorConfig> {
         .ok()
 }
 
-/// A `processor_config.json` that nests the audio feature extractor next to
-/// the image and video processors keeps the extractor's parameters
-/// (`sampling_rate`, `samples_per_token`, ...) in its `feature_extractor`
-/// section. Audio processors read them from the preprocessor config's
-/// extras, where a flat `preprocessor_config.json` would have put them, so
-/// the section's entries are merged in under the keys the image config does
-/// not set; a model with the section and no image config gets the defaults
-/// plus the section.
 fn with_feature_extractor_section(
     config: Option<PreProcessorConfig>,
     base_dir: &Path,
@@ -699,42 +880,22 @@ fn with_feature_extractor_section(
     Some(config)
 }
 
-/// Shared multimodal components injected at router creation time.
 pub(crate) struct MultimodalComponents {
     pub media_connector: Arc<MediaConnector>,
     pub model_registry: Arc<ModelRegistry>,
-    /// Shared reference to the app-level multimodal config cache.
     pub config_registry: Arc<MultimodalConfigRegistry>,
-    /// Optional host-DRAM cache of preprocessed per-image encoder inputs.
     pub pixel_cache: Option<Arc<PixelCache>>,
-    /// Router-configured per-modality media-count limits replacing spec limits.
     pub modality_limit_overrides: HashMap<Modality, usize>,
-    /// Where media is fetched and preprocessed for vLLM gRPC workers.
     pub processing: MmProcessingMode,
-    /// Worker admission must cover sibling fetches and blocking decoders on error.
     pub drain_fetches_on_error: bool,
-    /// Cap on preprocessed media bytes in flight; `None` leaves it unbounded.
     pub inflight: Option<Arc<MultimodalInflight>>,
-    /// The engine's own video frame budget, for the specs that sample a clip
-    /// the way its loader does (the worker-side pipeline knows it; `None`
-    /// keeps each spec's own constant).
     pub video_frame_budget: Option<usize>,
-    /// The rate the engine's start states for a clip, for a spec whose
-    /// sampler walks a clip at a rate the way the engine's loader for it does
-    /// (the worker-side pipeline knows it; `None` keeps the spec's default).
     pub video_start_fps: Option<f64>,
-    /// The role whose workers take a request's pixels in the router's mode
-    /// (`Mode::pixels_go_to`); the regular workers unless the router says
-    /// otherwise.
     pub pixels_go_to: WorkerType,
-    /// Shared policy registry wired by the gRPC router so media-ref capability
-    /// resolution reads the live [`PdPairingMode`] (including controller-pushed
-    /// policy specs) when checking for compatible prefill/decode pairs.
     pub policy_registry: Option<Arc<PolicyRegistry>>,
 }
 
 impl MultimodalComponents {
-    /// Create multimodal components with a media connector of their own.
     #[cfg(test)]
     pub fn new(
         config_registry: Arc<MultimodalConfigRegistry>,
@@ -751,13 +912,8 @@ impl MultimodalComponents {
         )
     }
 
-    /// Create multimodal components with default registries and a reference
-    /// to the shared `MultimodalConfigRegistry` owned by `AppContext`.
-    /// `settings` is the resolved flag > env > default bundle. The media
-    /// connector is taken from `shared_connector` where one is set there, and
-    /// set there when these components build, so every call that shares one
-    /// `shared_connector` must pass the same `settings`: a connector taken
-    /// from it enforces the settings it was built from.
+    /// Every call that shares one `shared_connector` must pass the same `settings`: a connector
+    /// taken from it enforces the settings it was built from.
     pub fn with_shared_connector(
         config_registry: Arc<MultimodalConfigRegistry>,
         image_limit_override: Option<usize>,
@@ -765,9 +921,6 @@ impl MultimodalComponents {
         settings: &MultimodalSettings,
         shared_connector: &OnceLock<Arc<MediaConnector>>,
     ) -> Result<Self> {
-        // The router fetches client-supplied media URLs itself here: the
-        // connector's host policy (the allow-list and the address policy)
-        // comes from the same resolved settings as the placement mode.
         let connector_config = MediaConnectorConfig {
             allowed_domains: settings.allowed_media_domains.value.clone(),
             allow_private_hosts: settings.allow_private_media_hosts.value,
@@ -778,8 +931,6 @@ impl MultimodalComponents {
             fetch_retry: settings.media_fetch_retry_config(),
             ..MediaConnectorConfig::default()
         };
-        // The line shows the allow-list as the connector enforces it (trimmed,
-        // a list with no names being none), not as it was spelled.
         tracing::info!(
             allowed_media_domains =
                 ?llm_multimodal::effective_allowed_domains(connector_config.allowed_domains.as_deref()),
@@ -817,8 +968,6 @@ impl MultimodalComponents {
             source = settings.processing.source.as_str(),
             "multimodal processing mode"
         );
-        // The switch is the way back to the two-pass write: say where it
-        // stands and who set it, so a rollback that did not take is seen.
         tracing::info!(
             on = settings.one_pass_wire.value,
             source = settings.one_pass_wire.source.as_str(),
@@ -829,10 +978,6 @@ impl MultimodalComponents {
         let inflight = max_inflight_bytes
             .map(|bytes| {
                 let inflight = MultimodalInflight::new(bytes);
-                // Zero is not how an operator asks for no limit: it would
-                // refuse every request carrying media. Leaving the setting
-                // off is, so a budget too small to admit anything is more
-                // likely a mistake than an intent to serve nothing.
                 anyhow::ensure!(
                     inflight.budget_bytes() > 0,
                     "multimodal_max_inflight_bytes is {bytes}, too little to admit any request \
@@ -842,9 +987,7 @@ impl MultimodalComponents {
             })
             .transpose()?;
 
-        // The next router of the context takes it: set only here, where the
-        // components built, so a components build that fails leaves no
-        // connector behind.
+        // Set only here, after the fallible steps, so a failed build leaves no connector behind.
         let media_connector = Arc::clone(shared_connector.get_or_init(|| media_connector));
         Ok(Self {
             media_connector,
@@ -864,9 +1007,6 @@ impl MultimodalComponents {
         })
     }
 
-    /// Live PD pairing mode for checking compatible prefill/decode pairs in
-    /// the routing snapshot; falls back to [`PdPairingMode::default`] when no
-    /// policy registry is attached (for example, standalone unit harnesses).
     pub(crate) fn pd_pairing_mode(&self) -> PdPairingMode {
         self.policy_registry
             .as_ref()

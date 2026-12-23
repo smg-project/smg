@@ -2,7 +2,7 @@
 
 use std::sync::mpsc;
 
-use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wfaas::WorkflowInstanceId;
 
@@ -15,7 +15,6 @@ use crate::{
     workflow::{host::testing::ProbingHost, runtimes::GRPC_RUNTIMES},
 };
 
-/// A host whose connector reaches no engine.
 fn host(upstream_http2: bool) -> Arc<ProbingHost> {
     ProbingHost::new(upstream_http2, ScriptedConnector::default())
 }
@@ -34,14 +33,18 @@ fn local_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
+fn is_retryable(error: &WorkflowError) -> bool {
+    <DetectConnectionModeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
+        &DetectConnectionModeStep,
+        error,
+    )
+}
+
 /// axum::serve answers HTTP/1.1 and prior-knowledge h2c on one listener.
 async fn spawn_dual_protocol_server() -> String {
     serve(axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }))).await
 }
 
-/// [`spawn_dual_protocol_server`] for a worker whose health route asks for
-/// `key`: it answers 401 to a request that does not carry the key as a
-/// bearer token.
 async fn spawn_keyed_server(key: &'static str) -> String {
     let health = move |headers: HeaderMap| async move {
         let sent = headers.get(AUTHORIZATION);
@@ -55,7 +58,6 @@ async fn spawn_keyed_server(key: &'static str) -> String {
     serve(axum::Router::new().route("/health", axum::routing::get(health))).await
 }
 
-/// `app` served on a listener of its own, at the URL answered.
 async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -71,15 +73,10 @@ async fn serve(app: axum::Router) -> String {
     format!("http://{addr}")
 }
 
-/// HTTP/1.1-only server: drops a connection that opens with the HTTP/2
-/// preface and answers every HTTP/1.1 request 200.
 async fn spawn_http1_only_server() -> String {
     spawn_http1_only_server_asking(None).await
 }
 
-/// [`spawn_http1_only_server`] for a worker that asks for `key`, where it
-/// is one: an HTTP/1.1 request that does not carry the key as a bearer
-/// token is answered 401.
 async fn spawn_http1_only_server_asking(key: Option<&'static str>) -> String {
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
     const REFUSED: &[u8] =
@@ -196,11 +193,6 @@ async fn declared_http2_true_fails_against_an_http1_worker() {
     assert_eq!(ctx.data.http2, None);
 }
 
-/// The step's lines and its failure message name the worker masked: a
-/// worker registered with credentials at a port nobody listens on fails
-/// its probe, and neither the failure message nor any line the step
-/// wrote carries the credentials. The capture is the tracing subscriber
-/// itself, so the rendering is read as a log reader would.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_probe_names_the_worker_masked_in_its_lines_and_its_message() {
@@ -226,12 +218,6 @@ async fn a_failed_probe_names_the_worker_masked_in_its_lines_and_its_message() {
     assert!(logs_contain(&format!("http://***@127.0.0.1:{port}")));
 }
 
-/// An engine whose health route asks for the worker's API key is reached:
-/// each probe sends the key the registration states, as every later request
-/// to the worker does. The three probes are the one of a fixed version and
-/// the two a negotiation sends, and each row holds one of them. With no key
-/// or with another the step fails as it did, by the status, and neither its
-/// message nor a line it wrote holds a key. Both keys are made up.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn an_engine_whose_health_asks_for_the_key_is_reached_with_it() {
@@ -281,9 +267,6 @@ async fn bare_host_port_negotiates_too() {
     assert_eq!(ctx.data.http2, Some(true));
 }
 
-/// A bare address that no HTTP server answers and a gRPC engine does is
-/// detected as gRPC, through the host's connector, and settles no HTTP
-/// version.
 #[tokio::test]
 async fn a_bare_address_only_a_grpc_engine_answers_is_detected_as_grpc() {
     let refused = RefusedAddress::reserve();
@@ -311,8 +294,6 @@ fn grpc_engine(healthy: bool) -> ScriptedConnector {
     ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], engine)
 }
 
-/// The host's own key is withheld from a bare address that answers gRPC, which registers as
-/// gRPC. A key given through the API is refused there, and the refusal is not retried.
 #[tokio::test]
 async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_key() {
     let refused = RefusedAddress::reserve();
@@ -327,29 +308,90 @@ async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_
         assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Grpc));
         assert_eq!(ctx.data.config.api_key, None);
     }
-    let host = ProbingHost::withholding_its_key(grpc_engine(true));
-    let mut ctx = local_context(host, spec.clone());
-    let err = DetectConnectionModeStep
-        .execute(&mut ctx)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("authenticated TLS"), "{err}");
-    assert!(!<DetectConnectionModeStep as StepExecutor<
-        WorkerRegistrationWorkflowData<ProbingHost>,
-    >>::is_retryable(&DetectConnectionModeStep, &err));
-    let mut ctx = local_context(ProbingHost::new(false, grpc_engine(true)), spec);
-    ctx.data.asker = WorkerJobAsker::Discovery;
-    let err = DetectConnectionModeStep
-        .execute(&mut ctx)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("answers gRPC"), "{err}");
+    for healthy in [true, false] {
+        for (host, asker) in [
+            (
+                ProbingHost::withholding_its_key(grpc_engine(healthy)),
+                WorkerJobAsker::Api,
+            ),
+            (
+                ProbingHost::new(false, grpc_engine(healthy)),
+                WorkerJobAsker::Discovery,
+            ),
+        ] {
+            let mut ctx = local_context(host, spec.clone());
+            ctx.data.asker = asker;
+            let err = DetectConnectionModeStep
+                .execute(&mut ctx)
+                .await
+                .expect_err("a required key cannot be sent over gRPC");
+            assert!(
+                err.to_string().contains(KEYED_GRPC_NEEDS_EXPLICIT_URL),
+                "{err}"
+            );
+            assert!(!is_retryable(&err));
+        }
+    }
 }
 
-/// A gRPC engine still loading answers no gRPC probe, and its port answers HTTP/1.1 with
-/// nothing: no request carries the key, nor the address's userinfo.
 #[tokio::test]
-async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
+async fn a_failed_bare_probe_explains_when_grpc_gets_a_key_and_still_retries() {
+    let refused = RefusedAddress::reserve();
+    for code in [tonic::Code::Unauthenticated, tonic::Code::Unavailable] {
+        for key in [Some("worker-secret"), None] {
+            let engine = Arc::new(ScriptedAnswers::answering_health(Err(code)));
+            let connector = ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], engine);
+            let mut spec = WorkerSpec::new(format!("127.0.0.1:{}", refused.port()));
+            spec.api_key = key.map(str::to_owned);
+            let mut ctx = local_context(ProbingHost::new(false, connector), spec);
+            let err = DetectConnectionModeStep
+                .execute(&mut ctx)
+                .await
+                .expect_err("both probes fail");
+            let message = err.to_string();
+            assert_eq!(message.contains("explicit grpc://"), key.is_some(), "{err}");
+            assert!(!message.contains("worker-secret"), "{err}");
+            assert!(is_retryable(&err));
+        }
+    }
+}
+
+#[tokio::test]
+async fn neither_an_unhealthy_grpc_reply_nor_a_415_allows_sending_the_key() {
+    let (sent, received) = mpsc::channel();
+    let answer = move |headers: HeaderMap| {
+        let _ = sent.send(headers.get(AUTHORIZATION).cloned());
+        async { StatusCode::UNSUPPORTED_MEDIA_TYPE }
+    };
+    let base = serve(axum::Router::new().fallback(answer)).await;
+    let mut spec = WorkerSpec::new(base.trim_start_matches("http://"));
+    spec.api_key = Some("host-key".to_owned());
+    let gateway = ProbingHost::withholding_its_key(grpc_engine(false));
+    let mut ctx = local_context(gateway, spec.clone());
+    ctx.data.asker = WorkerJobAsker::Discovery;
+
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("the engine is still loading");
+
+    let requests: Vec<_> = received.try_iter().collect();
+    assert_eq!(requests.len(), 0, "{requests:?}");
+    assert!(err.to_string().contains("not healthy"), "{err}");
+    assert_eq!(ctx.data.config.api_key.as_deref(), Some("host-key"));
+    assert!(is_retryable(&err));
+
+    let mut ctx = local_context(host(true), spec);
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("neither HTTP version identified a worker");
+    assert!(err.to_string().contains("415"), "{err}");
+    assert_eq!(received.try_iter().collect::<Vec<_>>(), [None, None]);
+}
+
+#[tokio::test]
+async fn a_silent_port_gets_neither_the_key_nor_the_userinfo() {
     for userinfo in ["", "user:secret@"] {
         let heads = keyed_heads_of_a_silent_port(userinfo).await;
         assert!(!heads.is_empty());
@@ -360,8 +402,6 @@ async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
     }
 }
 
-/// The requests a keyed registration at the bare address `userinfo` + a port that reads
-/// each request and answers nothing sent there, in lower case, a loading gRPC engine behind it.
 async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -383,20 +423,17 @@ async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
     let mut spec = WorkerSpec::new(format!("{userinfo}{addr}"));
     spec.api_key = Some("host-key".to_owned());
     spec.health.timeout_secs = Some(1);
-    let mut ctx = local_context(ProbingHost::new(false, grpc_engine(false)), spec);
+    let mut ctx = local_context(host(false), spec);
 
     let err = DetectConnectionModeStep
         .execute(&mut ctx)
         .await
         .unwrap_err();
 
-    assert!(err.to_string().contains("not healthy"), "{err}");
+    assert!(err.to_string().contains("gRPC not reachable"), "{err}");
     received.try_iter().collect()
 }
 
-/// A gRPC engine still loading answers no gRPC probe, but its HTTP/2 server answers a GET the
-/// way a gRPC server does. On either HTTP version the keyless request reads it as gRPC, and no
-/// request carries the key or the address's userinfo.
 #[tokio::test]
 async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     for upstream_http2 in [false, true] {
@@ -415,15 +452,14 @@ async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
         let mut spec = WorkerSpec::new(format!("user:secret@{addr}"));
         spec.api_key = Some("host-key".to_owned());
         spec.health.timeout_secs = Some(1);
-        let host = ProbingHost::new(upstream_http2, grpc_engine(false));
-        let mut ctx = local_context(host, spec);
+        let mut ctx = local_context(host(upstream_http2), spec);
 
         let err = DetectConnectionModeStep
             .execute(&mut ctx)
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("not healthy"), "{err}");
+        assert!(err.to_string().contains("a gRPC server's"), "{err}");
         let requests: Vec<_> = received.try_iter().collect();
         assert!(!requests.is_empty(), "upstream_http2 {upstream_http2}");
         for (uri, headers) in &requests {
@@ -437,17 +473,13 @@ async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     }
 }
 
-/// At a keyed bare address with a path, the keyed request goes to the route the keyless request
-/// found an HTTP server at, `/health` joined to the path, as the worker's later health checks do.
-/// A keyed bare address with a query or a fragment is refused before any request: the keyless
-/// request may not carry either, so it could not show where the keyed one goes.
 #[tokio::test]
 async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
     let (sent, received) = mpsc::channel();
     let answer = move |uri: http::Uri, headers: HeaderMap| {
         let _ = sent.send((
             uri.path_and_query().map(ToString::to_string),
-            headers.contains_key(AUTHORIZATION),
+            headers.get(AUTHORIZATION).cloned(),
         ));
         async { StatusCode::OK }
     };
@@ -463,12 +495,13 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
     let mut ctx = keyed_context(format!("{addr}/prefix"));
     let result = DetectConnectionModeStep.execute(&mut ctx).await;
     assert_eq!(result.expect("registers"), StepResult::Success);
+    let bearer = Some(HeaderValue::from_static("Bearer host-key"));
     let requests: Vec<_> = received.try_iter().collect();
     assert_eq!(
         requests,
         [
-            (Some("/prefix/health".to_owned()), false),
-            (Some("/prefix/health".to_owned()), true),
+            (Some("/prefix/health".to_owned()), None),
+            (Some("/prefix/health".to_owned()), bearer.clone()),
         ]
     );
 
@@ -479,12 +512,10 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must name its transport"), "{err}");
-        // A keyed worker cannot register under either gRPC scheme, so the refusal names neither.
-        assert!(!err.to_string().contains("grpc://"), "{err}");
+        // Only plaintext gRPC supports a worker key.
+        assert!(err.to_string().contains("grpc://"), "{err}");
         assert!(!err.to_string().contains("grpcs://"), "{err}");
-        assert!(!<DetectConnectionModeStep as StepExecutor<
-            WorkerRegistrationWorkflowData<ProbingHost>,
-        >>::is_retryable(&DetectConnectionModeStep, &err));
+        assert!(!is_retryable(&err));
         assert_eq!(received.try_iter().count(), 0, "{url}");
     }
 
@@ -494,11 +525,76 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
         result.expect("an explicit transport registers"),
         StepResult::Success
     );
+    let requests: Vec<_> = received.try_iter().collect();
+    assert_eq!(
+        requests,
+        [(Some("/prefix/health?token=v".to_owned()), bearer)]
+    );
 }
 
-/// A worker that speaks HTTP/2 prior knowledge alone and asks for the key registers from a
-/// bare address under `upstream_http2`: the keyless request that finds an HTTP server there
-/// goes over HTTP/2 too.
+#[tokio::test]
+async fn an_http_worker_keeps_its_prefix_and_query_after_registration() {
+    use crate::workflow::{CreateLocalWorkerStep, DetectRuntimeStep, DiscoverMetadataStep};
+
+    for (suffix, query) in [
+        ("?token=v", "?token=v"),
+        ("#local", ""),
+        ("/?token=a%2Fb/", "?token=a%2Fb/"),
+        ("?token=v#local", "?token=v"),
+    ] {
+        let answer = move |uri: http::Uri, headers: HeaderMap| async move {
+            if uri.query() != query.strip_prefix('?')
+                || headers.get(AUTHORIZATION) != Some(&HeaderValue::from_static("Bearer host-key"))
+            {
+                return (StatusCode::UNAUTHORIZED, "");
+            }
+            match uri.path() {
+                "/prefix/health" | "/prefix/flush_cache" => (StatusCode::OK, ""),
+                "/prefix/v1/models" => {
+                    (StatusCode::OK, r#"{"data":[{"id":"m","owned_by":"vllm"}]}"#)
+                }
+                "/prefix/version" => (StatusCode::OK, r#"{"version":"1.2"}"#),
+                _ => (StatusCode::NOT_FOUND, ""),
+            }
+        };
+        let base = serve(axum::Router::new().fallback(answer)).await;
+        let mut spec = WorkerSpec::new(format!("{base}/prefix{suffix}"));
+        spec.api_key = Some("host-key".to_owned());
+        let mut ctx = local_context(host(false), spec);
+
+        DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .expect("health");
+        DetectRuntimeStep.execute(&mut ctx).await.expect("models");
+        DiscoverMetadataStep
+            .execute(&mut ctx)
+            .await
+            .expect("metadata");
+        let labels = &ctx.data.discovered_labels;
+        assert_eq!(
+            labels.get("served_model_name").map(String::as_str),
+            Some("m")
+        );
+        assert_eq!(labels.get("version").map(String::as_str), Some("1.2"));
+        CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect("worker");
+        let worker = &ctx.data.actual_workers.as_ref().expect("workers")[0];
+        worker.check_health_async().await.expect("routine health");
+        worker.flush_cache().await.expect("admin route");
+        assert_eq!(
+            worker.endpoint_url("/generate"),
+            format!("{base}/prefix/generate{query}")
+        );
+        assert_eq!(
+            worker.endpoint_url("get_model_info#local"),
+            format!("{base}/prefix/get_model_info{query}")
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
     const KEY: &str = "made-up-key-of-this-case";
@@ -542,8 +638,53 @@ async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
     assert_eq!(ctx.data.http2, Some(true));
 }
 
-/// An explicit gRPC address is asked over gRPC alone. With no engine that
-/// answers there the step fails, and its message names the address masked.
+#[tokio::test]
+async fn a_host_requiring_http1_refuses_keyed_bare_http2_only_without_sending_key_on_http1() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{extract::Request, Router};
+    use http::Version;
+
+    use crate::workflow::host::testing::serve_router;
+
+    const KEY: &str = "made-up-key-of-this-case";
+    let saw_key_on_http1 = Arc::new(AtomicBool::new(false));
+    let saw_key = Arc::clone(&saw_key_on_http1);
+    let router = Router::new().fallback(move |request: Request| {
+        let saw_key = Arc::clone(&saw_key);
+        async move {
+            if request.version() != Version::HTTP_2 {
+                if request.headers().contains_key("authorization") {
+                    saw_key.store(true, Ordering::Release);
+                }
+                return StatusCode::HTTP_VERSION_NOT_SUPPORTED;
+            }
+            StatusCode::OK
+        }
+    });
+    let base = serve_router(router).await;
+    let bare = base.trim_start_matches("http://").to_owned();
+    let mut spec = WorkerSpec::new(bare);
+    spec.api_key = Some(KEY.to_owned());
+    let probing = ProbingHost::requiring_http1(ScriptedConnector::default());
+    let mut ctx = local_context(probing, spec);
+
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("HTTP/2-only bare worker must be refused when HTTP/1.1 is required");
+    assert!(
+        err.to_string().contains("HTTP/1.1"),
+        "expected HTTP/1.1 error: {err}"
+    );
+    assert!(
+        !saw_key_on_http1.load(Ordering::Acquire),
+        "API key must not be sent over HTTP/1.1 when keyless HTTP/1.1 preflight fails"
+    );
+    assert_eq!(ctx.data.connection_mode, None);
+    assert_eq!(ctx.data.http2, None);
+}
+
 #[tokio::test]
 async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     let spec = WorkerSpec::new("grpc://user:secret@worker-a:9000");
@@ -564,6 +705,42 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     assert!(message.contains("gRPC not reachable"), "{message}");
     assert!(!message.contains("secret"), "{message}");
     assert_eq!(ctx.data.connection_mode, None);
+}
+
+#[tokio::test]
+async fn an_invalid_grpc_key_stops_registration_before_any_probe() {
+    for (key, valid) in [
+        (None, true),
+        (Some(""), true),
+        (Some("made-up-key"), true),
+        (Some("made-up-key\n"), false),
+        (Some("made-up-key "), false),
+        (Some("made-up-key\t"), false),
+        (Some("made-up\u{7f}key"), false),
+    ] {
+        let mut spec = WorkerSpec::new("grpc://worker-a:9000");
+        spec.api_key = key.map(str::to_owned);
+        let host = ProbingHost::new(false, grpc_engine(true));
+        let mut ctx = local_context(Arc::clone(&host), spec);
+        let result = DetectConnectionModeStep.execute(&mut ctx).await;
+        if valid {
+            assert_eq!(result.expect("the engine answers"), StepResult::Success);
+            assert!(host.connects() > 0);
+        } else {
+            assert_eq!(host.connects(), 0, "an invalid key reached the engine");
+            let err = result.expect_err("the key cannot be sent");
+            assert!(
+                err.to_string().contains("cannot travel in a gRPC header"),
+                "{err}"
+            );
+            assert!(!err.to_string().contains("made-up"), "{err}");
+            assert!(!<DetectConnectionModeStep as StepExecutor<
+                WorkerRegistrationWorkflowData<ProbingHost>,
+            >>::is_retryable(
+                &DetectConnectionModeStep, &err
+            ));
+        }
+    }
 }
 
 #[tokio::test]
@@ -787,7 +964,6 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
         spec
     };
 
-    // 1. Missing policy fails closed without contacting the server.
     let host = host(false);
     let mut ctx = local_context(Arc::clone(&host), make_spec());
     let err = DetectConnectionModeStep
@@ -800,7 +976,6 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
         "{err}"
     );
 
-    // 2. Wrong client cert fails the mTLS handshake.
     let (bad_client_cert, bad_client_key) =
         issue_leaf(&wrong_ca, &wrong_ca_key, "wrong-client", false, None);
     let mut bad_client_pem = bad_client_cert.to_pem().unwrap();
@@ -817,7 +992,6 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
     let mut ctx = local_context(Arc::clone(&host), make_spec());
     assert!(DetectConnectionModeStep.execute(&mut ctx).await.is_err());
 
-    // 3. Valid CA + sni_hostname + trusted client identity succeeds over mTLS.
     let (good_client_cert, good_client_key) =
         issue_leaf(&client_ca, &client_ca_key, "smg-gateway", false, None);
     let mut good_client_pem = good_client_cert.to_pem().unwrap();
@@ -858,12 +1032,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         },
     };
 
-    let is_retryable = |error: &WorkflowError| {
-        <DetectConnectionModeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
-            &DetectConnectionModeStep,
-            error,
-        )
-    };
     let host = host(false);
     let pool_key = InferencePoolKey::new("ml", "llama").unwrap();
     let policy_b = Arc::new(BackendTlsPolicyConfig {
@@ -874,8 +1042,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
     host.pool_backend_tls()
         .replace(HashMap::from([(pool_key, Arc::clone(&policy_b))]));
 
-    // 1. Queued https:// registration stamped for an old digest fails with a
-    //    non-retryable error so discovery can immediately enqueue the new policy.
     let mut https_spec = WorkerSpec::new("https://127.0.0.1:9");
     https_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -895,8 +1061,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "superseded digest error must be non-retryable: {err:?}"
     );
 
-    // 2. Queued plaintext http:// InferencePool registration is refused with a
-    //    non-retryable error once the pool requires TLS (never dials plaintext).
     let mut http_spec = WorkerSpec::new("http://127.0.0.1:9");
     http_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -915,8 +1079,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "plaintext-refused-under-TLS error must be non-retryable: {plain_err:?}"
     );
 
-    // 3. Queued plaintext grpc:// InferencePool registration is also refused
-    //    with a non-retryable error when the pool is not explicitly plaintext.
     let mut grpc_spec = WorkerSpec::new("grpc://127.0.0.1:9");
     grpc_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -937,8 +1099,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "gRPC plaintext-refused error must be non-retryable: {grpc_err:?}"
     );
 
-    // 4. Down-pipeline steps (DetectRuntimeStep, DiscoverMetadataStep,
-    //    DiscoverDpInfoStep) also treat superseded guard errors as non-retryable.
     assert!(!<DetectRuntimeStep as StepExecutor<
         WorkerRegistrationWorkflowData<ProbingHost>,
     >>::is_retryable(&DetectRuntimeStep, &err));
@@ -949,10 +1109,98 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         WorkerRegistrationWorkflowData<ProbingHost>,
     >>::is_retryable(&DiscoverDpInfoStep, &err));
 
-    // 5. Transient probe failures remain retryable.
     let transient = WorkflowError::StepFailed {
         step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
         message: "HTTP health check failed: connection refused".to_string(),
     };
     assert!(is_retryable(&transient));
+}
+
+#[tokio::test]
+async fn keyed_grpcs_connection_detection_honors_connector_tls() {
+    let mut spec = WorkerSpec::new("grpcs://worker-a:9000");
+    spec.api_key = Some("worker-secret".to_owned());
+
+    let tls_host = ProbingHost::new(false, grpc_engine(true).with_tls());
+    let mut tls_ctx = local_context(Arc::clone(&tls_host), spec.clone());
+    assert_eq!(
+        DetectConnectionModeStep
+            .execute(&mut tls_ctx)
+            .await
+            .expect("TLS-capable connector detects keyed grpcs://"),
+        StepResult::Success
+    );
+    assert_eq!(tls_ctx.data.connection_mode, Some(ConnectionMode::Grpc));
+    let dials = tls_host.grpc_dials();
+    assert!(!dials.is_empty());
+    assert_eq!(dials.len(), tls_host.connects());
+    assert!(
+        dials.iter().all(|(url, key)| {
+            url == "grpcs://worker-a:9000" && key.as_deref() == Some("worker-secret")
+        }),
+        "{dials:?}"
+    );
+
+    let plain_host = ProbingHost::new(false, grpc_engine(true));
+    let mut plain_ctx = local_context(Arc::clone(&plain_host), spec);
+    let plain_err = DetectConnectionModeStep
+        .execute(&mut plain_ctx)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs://");
+    assert!(
+        plain_err.to_string().contains(KEYED_GRPC_NEEDS_TLS),
+        "{plain_err}"
+    );
+    assert!(!is_retryable(&plain_err));
+    assert_eq!(plain_host.connects(), 0);
+
+    let refused_host = ProbingHost::new(false, grpc_engine(true).with_tls());
+    for (url, dp_base, key, reason) in [
+        (
+            "GRPCS://worker-a:9000",
+            None,
+            "worker-secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "GRPC://worker-a:9000",
+            None,
+            "worker-secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "grpcs://worker-a:9000@0",
+            Some("grpc://worker-a:9000"),
+            "worker-secret",
+            KEYED_GRPC_TLS_DOWNGRADE,
+        ),
+        ("grpcs://worker-a:9000", None, "worker-secret ", UNSENT_KEY),
+    ] {
+        let mut bad = WorkerSpec::new(url);
+        bad.dp_base_url = dp_base.map(str::to_owned);
+        bad.api_key = Some(key.to_owned());
+        let mut ctx = local_context(Arc::clone(&refused_host), bad);
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains(reason), "{url}: {err}");
+        assert!(!is_retryable(&err), "{url}: {err}");
+    }
+    assert_eq!(refused_host.connects(), 0);
+
+    let keyed_http = spawn_keyed_server("worker-secret").await;
+    let mut http_spec = WorkerSpec::new(keyed_http);
+    http_spec.api_key = Some("worker-secret".to_owned());
+    let http_host = ProbingHost::new(false, ScriptedConnector::default().with_tls());
+    let mut http_ctx = local_context(Arc::clone(&http_host), http_spec);
+    assert_eq!(
+        DetectConnectionModeStep
+            .execute(&mut http_ctx)
+            .await
+            .expect("a TLS host keeps a keyed http:// worker on HTTP"),
+        StepResult::Success
+    );
+    assert_eq!(http_ctx.data.connection_mode, Some(ConnectionMode::Http));
+    assert_eq!(http_host.connects(), 0);
 }

@@ -1,21 +1,15 @@
-//! The records a link keeps behind its locks: the session pins a link lists
-//! ([`Pins`], [`Pinned`]), the registration key of each worker a page can
-//! name ([`Keys`]), a request's id as the link keeps it ([`Id`]), the sides
-//! of the leases the link holds for its host ([`Held`], [`Decode`]) with the
-//! lease a frame ends ([`ended`]), and the ids of the asks a session's end
-//! left unanswered ([`Unanswered`]).
-//!
-//! The state that holds them, and its operations, stand in the parent. So
-//! does an asker's record of an ask that outlived its wait ([`Kept`]).
-//!
-//! [`Kept`]: super::Kept
-
 use std::{
     borrow::Borrow,
     collections::VecDeque,
     hash::{Hash, Hasher},
     mem,
-    sync::Arc,
+    sync::{
+        atomic::{
+            AtomicU8,
+            Ordering::{AcqRel, Acquire},
+        },
+        Arc,
+    },
     time::Duration,
 };
 
@@ -31,9 +25,6 @@ use crate::{
     tracking::lease::REMEMBERED_FOR,
 };
 
-/// Where a keyed request, or a keyed side of a pair, was sent last: the
-/// worker and the rank its `Dispatched` named, and the instant of that
-/// report.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pinned {
     worker: u64,
@@ -41,14 +32,8 @@ pub(super) struct Pinned {
     pub(super) at: Instant,
 }
 
-/// The session pins a link lists: for each session key, where its last request was sent
-/// ([`Pinned`]). A pin follows the dispatch and stays after the request ends, however long the
-/// session idles; the controller restores none past its rules' idle time.
-///
-/// A dispatch writes the younger of two generations. Once that holds [`PIN_GENERATION`] keys and a
-/// key outside it is sent, it replaces the older one, whose keys leave, so the two hold 65,536
-/// keys at most, what a hello counts. That turn frees the older map whole; no pass walks the
-/// table. The pins live in the link's state, under the lock a report already takes.
+/// A dispatch writes the younger of two generations; once it holds [`PIN_GENERATION`] keys and a
+/// new key is sent, it replaces the older, so no pass walks the table.
 #[derive(Debug, Default)]
 pub(super) struct Pins {
     pub(super) young: FxHashMap<u64, Pinned>,
@@ -56,8 +41,6 @@ pub(super) struct Pins {
 }
 
 impl Pins {
-    /// A request of the session `key` was sent to `to` at `now`: a single,
-    /// or one side of a pair under that side's own key.
     pub(super) fn sent(&mut self, key: u64, to: (u64, u32), now: Instant) {
         if self.young.len() >= PIN_GENERATION && !self.young.contains_key(&key) {
             let next = FxHashMap::with_capacity_and_hasher(PIN_GENERATION, Default::default());
@@ -72,11 +55,8 @@ impl Pins {
         self.young.insert(key, pinned);
     }
 
-    /// What a hello's pages say of the pins at `now`: each key once, by
-    /// its newest dispatch, with the time since it. A time longer than the
-    /// page's field can say, 49.7 days, is stated at the field's most: a
-    /// controller reads that as this long or longer. The model is stated
-    /// empty: a session's key holds its model already.
+    /// A time longer than the page's field can say, 49.7 days, is stated at the field's most; a
+    /// controller reads that as this long or longer.
     pub(super) fn listed(&self, now: Instant) -> Vec<Pin> {
         let older = self.old.iter();
         let older = older.filter(|(key, _)| !self.young.contains_key(*key));
@@ -94,14 +74,6 @@ impl Pins {
     }
 }
 
-/// The registration key fingerprint of each worker a page can name, by worker id, as the link's
-/// keeper laid its row ([`super::Link::key_row`], [`super::Link::key_rows`]). A hello's pages state
-/// it beside the worker of a side and of a pin, so a controller that lists no worker under the id
-/// finds it by the key. A held side or a pin can name a worker that left the list, so its key stays
-/// in two generations as in [`Pins`], each turning at [`KEYS_LEFT`]: the keys of at least the last
-/// [`KEYS_LEFT`] workers that left, at most twice as many. A worker the keys do not hold is stated
-/// with no key; its side or pin is restored by its id alone. The keys have their own lock, taken by
-/// the keeper's writes and a hello's reads, on no request's path. A keeperless link holds none.
 #[derive(Debug, Default)]
 pub(super) struct Keys {
     listed: FxHashMap<u64, u64>,
@@ -109,8 +81,7 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    /// The key the row of `worker` stated, and 0 for a worker the keys do
-    /// not hold.
+    /// Returns 0 for a worker the keys do not hold.
     pub(super) fn of(&self, worker: u64) -> u64 {
         let [young, old] = &self.left;
         let listed = self.listed.get(&worker);
@@ -118,7 +89,6 @@ impl Keys {
         key.copied().unwrap_or(0)
     }
 
-    /// `worker` left the list, with the key its row stated.
     fn leaves(&mut self, worker: u64, key: u64) {
         let [young, old] = &mut self.left;
         if young.len() >= KEYS_LEFT {
@@ -127,11 +97,6 @@ impl Keys {
         young.insert(worker, key);
     }
 
-    /// One event of the keeper's watch ([`Link::key_row`]): the worker
-    /// `left` stands in the list no more, and the worker `laid` entered it
-    /// with its key. A worker the list did not hold leaves no key behind.
-    ///
-    /// [`Link::key_row`]: super::Link::key_row
     pub(super) fn row(&mut self, left: Option<u64>, laid: Option<(u64, u64)>) {
         if let Some(left) = left {
             if let Some(key) = self.listed.remove(&left) {
@@ -143,11 +108,6 @@ impl Keys {
         }
     }
 
-    /// A snapshot of the keeper's watch ([`Link::key_rows`]): `listed` is
-    /// its list of workers whole. Every worker the keys listed that it
-    /// does not hold left the list.
-    ///
-    /// [`Link::key_rows`]: super::Link::key_rows
     pub(super) fn rows(&mut self, listed: FxHashMap<u64, u64>) {
         let before = mem::replace(&mut self.listed, listed);
         for (worker, key) in before {
@@ -158,12 +118,8 @@ impl Keys {
     }
 }
 
-/// A request's id as the link keeps it: the key of its pending ask, its
-/// asker's handle, and each side its answer books hold one. An id of
-/// [`ID_KEPT`] bytes or fewer is kept in place, so the link allocates
-/// nothing for it. A longer one is shared. Two ids are equal where their
-/// bytes are, and an id hashes as its bytes do: a table keyed by ids is
-/// read by an id's bytes.
+/// An id of [`ID_KEPT`] bytes or fewer is kept in place, a longer one is shared; an id hashes as
+/// its bytes do, so a table keyed by ids is read by an id's bytes.
 #[derive(Clone, Debug)]
 pub(super) enum Id {
     Kept { length: u8, bytes: [u8; ID_KEPT] },
@@ -210,128 +166,237 @@ impl Borrow<[u8]> for Id {
     }
 }
 
-/// One side of a lease the link holds for its host: what a page says of
-/// it. A single's lease is one side. A pair's is two under one id, its
-/// prefill and its decode ([`Decode`]).
 #[derive(Clone, Debug)]
 pub(super) struct Held {
     pub(super) lease: Lease,
     request: Id,
-    // The side's targets in its pick, each by its worker and rank: a
-    // dispatch names one by its index.
     targets: [(u64, u32); MAX_TARGETS],
-    // The index its `Dispatched` named, once that report was made.
     pub(super) sent: Option<u32>,
-    // When its asker took the side's answer. A pair's decode no dispatch
-    // was reported of is dated anew as its prefill leaves: the span it
-    // lapses by counts from there. A dispatched side keeps its date.
+    // When its asker took the side's answer. A pair's decode with no dispatch reported is dated
+    // anew as its prefill leaves ([`Held::dated_anew`]); a dispatched side keeps its date.
     pub(super) made: Instant,
-    // A pair's decode that its first decision named and no call issued.
     chosen: bool,
-    // The mark of the wait that its host took for the request being put
-    // out, where it took one ([`Held::waits`]): the frame by which its
-    // controller names the lease takes it.
     wait: Option<Arc<Mark>>,
 }
 
-/// A pair's decode side the link holds, beside the pair's prefill.
+#[derive(Clone, Debug)]
+pub(super) struct DecodeGate(Arc<AtomicU8>);
+
+impl DecodeGate {
+    const OPEN: u8 = 0;
+    const ACCEPTED: u8 = 1;
+    const CALLER_CANCELLED: u8 = 2;
+    const SESSION_CLOSED: u8 = 3;
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(Self::OPEN)))
+    }
+
+    pub(super) fn accept(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::ACCEPTED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn cancel_by_caller(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::CALLER_CANCELLED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    fn cancel_by_session(&self) -> Result<(), u8> {
+        self.0
+            .compare_exchange(Self::OPEN, Self::SESSION_CLOSED, AcqRel, Acquire)
+            .map(|_| ())
+    }
+
+    fn state(&self) -> u8 {
+        self.0.load(Acquire)
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.state() == Self::OPEN
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ProvisionalDecode {
+    call: u64,
+    session: u64,
+    previous: Option<Held>,
+    gate: DecodeGate,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Decode {
     pub(super) side: Held,
-    // The decodes the first decision named, where it issued none: the side
-    // holds them again once an ask takes a call's issue back.
     named: Option<[(u64, u32); MAX_TARGETS]>,
+    provisional: Option<Box<ProvisionalDecode>>,
 }
 
 impl Decode {
-    /// A pair's decode as an answer books it: `side`, beside the decodes
-    /// its first decision named where it issued none ([`Held::named`]).
     #[inline]
     pub(super) fn of(side: Held) -> Self {
         let named = side.named();
-        Self { side, named }
-    }
-
-    /// A decode call's answer takes the side's place, where the side
-    /// stands chosen ([`Held::still_chosen`]). A side that a call issued
-    /// or a dispatch booked stays, and `called` is let go. The side that
-    /// takes the place keeps the mark of the wait that the pair's host
-    /// took ([`Held::replaced_by`]): the pair is one request.
-    #[inline]
-    pub(super) fn called(&mut self, called: Held) {
-        if self.side.still_chosen() {
-            self.side.replaced_by(called);
+        Self {
+            side,
+            named,
+            provisional: None,
         }
     }
 
-    /// The pair's host takes the wait for its request being put out, as
-    /// its decode side bears it ([`Held::waits_as`]): `prefill` is the
-    /// mark that the pair's prefill bears, where the link holds that side.
+    #[inline]
+    pub(super) fn called(&mut self, called: Held, call: u64, session: u64) -> Option<DecodeGate> {
+        if !self.side.still_chosen() {
+            return None;
+        }
+        let gate = DecodeGate::new();
+        let previous = Some(self.side.replaced_by(called));
+        self.provisional = Some(Box::new(ProvisionalDecode {
+            call,
+            session,
+            previous,
+            gate: gate.clone(),
+        }));
+        Some(gate)
+    }
+
+    fn restore_previous(&mut self, prev: Held, prefill: bool) -> Held {
+        let replaced = self.side.replaced_by(prev);
+        if !prefill {
+            self.side.dated_anew();
+        }
+        replaced
+    }
+
+    pub(super) fn cancel_provisional(
+        &mut self,
+        session: u64,
+        id: &[u8],
+        prefill: bool,
+    ) -> Option<(u64, DecodeGate)> {
+        if self.side.sent.is_some() || self.side.request.as_slice() != id {
+            return None;
+        }
+        let p = self.provisional.as_mut().filter(|p| p.session == session)?;
+        if p.gate.state() != DecodeGate::CALLER_CANCELLED && !p.gate.cancel_by_caller() {
+            return None;
+        }
+        let (call, gate, prev) = (p.call, p.gate.clone(), p.previous.take());
+        if let Some(prev) = prev {
+            let _ = self.restore_previous(prev, prefill);
+        }
+        Some((call, gate))
+    }
+
+    pub(super) fn reconcile_provisional(
+        &mut self,
+        open_session: Option<u64>,
+        prefill: bool,
+    ) -> (Option<Id>, bool) {
+        if self.side.sent.is_some() {
+            self.provisional = None;
+            return (None, false);
+        }
+        let Some(p) = self.provisional.as_mut() else {
+            return (None, false);
+        };
+        let state = if open_session == Some(p.session) {
+            p.gate.state()
+        } else {
+            match p.gate.cancel_by_session() {
+                Ok(()) => {
+                    let cancelled = self
+                        .provisional
+                        .take()
+                        .and_then(|p| p.previous)
+                        .map(|prev| self.restore_previous(prev, prefill).request);
+                    return (cancelled, !prefill && self.side.still_chosen());
+                }
+                Err(state) => state,
+            }
+        };
+        match state {
+            DecodeGate::OPEN => {}
+            DecodeGate::CALLER_CANCELLED => {
+                if let Some(prev) = p.previous.take() {
+                    let _ = self.restore_previous(prev, prefill);
+                }
+            }
+            _ => self.provisional = None,
+        }
+        (None, false)
+    }
+
+    #[inline]
+    pub(super) fn restore(&mut self, call: u64, prefill: bool) -> bool {
+        if self.side.sent.is_some() {
+            self.provisional = None;
+            return false;
+        }
+        let Some(p) = self.provisional.take_if(|p| p.call == call) else {
+            return false;
+        };
+        if p.gate.state() != DecodeGate::CALLER_CANCELLED && !p.gate.cancel_by_caller() {
+            return false;
+        }
+        if let Some(prev) = p.previous {
+            let _ = self.restore_previous(prev, prefill);
+        }
+        true
+    }
+
     #[inline]
     pub(super) fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
         self.side.waits_as(prefill)
     }
 
-    /// The mark of the wait that the pair's host took, where the side
-    /// bears one ([`Held::wait`]).
     #[inline]
     pub(super) fn wait(&self) -> Option<Arc<Mark>> {
         self.side.wait()
     }
 
-    /// The pair's prefill left: whether the decode stays behind it. A side
-    /// that stands chosen leaves with its prefill. Any other stays, and
-    /// counts its span from here where no dispatch of it was reported
-    /// ([`Held::dated_anew`]).
+    #[inline]
+    pub(super) fn take_wait(&mut self) -> Option<Arc<Mark>> {
+        self.side.take_wait()
+    }
+
     #[inline]
     #[must_use]
     pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
-        if self.side.still_chosen() {
+        if self.side.still_chosen() && self.provisional.is_none() {
             return false;
         }
         self.side.dated_anew();
         true
     }
 
-    /// Whether a controller can file nothing of the side at `now`
-    /// ([`Held::lapsed`]).
     #[inline]
     pub(super) fn lapsed(&self, now: Instant) -> bool {
         self.side.lapsed(now)
     }
 
-    /// The side as a hello lists it: a copy.
     #[inline]
     pub(super) fn listed(&self) -> Held {
         self.side.clone()
     }
 
-    /// A `Dispatched` names the target at `index` of the side's pick
-    /// ([`Held::dispatched`]).
     #[inline]
     pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
-        self.side.dispatched(index)
+        let target = self.side.dispatched(index)?;
+        self.provisional = None;
+        Some(target)
     }
 
-    /// A decode call asked again takes back the issue of an earlier call
-    /// that no dispatch named (`DecideRequest.again`): the side stands
-    /// chosen again, on the decodes the first decision named.
     pub(super) fn taken_back(&mut self) {
         if let Some(named) = self.named {
+            self.provisional = None;
             self.side.chosen_again(named);
         }
     }
 }
 
 impl Held {
-    /// The sides `decision` books for the request `request`, by their
-    /// lease's id: the lease's own side, then a pair's decode side. A
-    /// single's lease is its own side alone. A pair's pick is its prefill
-    /// and its decode: issued beside it, or chosen where the pick issues
-    /// the prefill alone and names a decode beside its first target. A
-    /// decode call's answer is the decode side alone. `None` for a
-    /// decision a page lists nothing of: a shed, an encode's lease, and one
-    /// whose pick holds no first target.
     pub(super) fn of(
         decision: &Decision,
         request: &Id,
@@ -347,7 +412,6 @@ impl Held {
             _ => return None,
         };
         let made = Instant::now();
-        // A decode side stands on the decode beside each target.
         let side = |lease: Lease, decode: bool| {
             let mut targets = [(0, 0); MAX_TARGETS];
             for (kept, target) in targets.iter_mut().zip(&pick.targets) {
@@ -374,9 +438,8 @@ impl Held {
             (Side::Single, None) => (side(*own, false), None),
             (Side::Decode, None) => (None, side(*own, true)),
             (Side::Prefill, issued) => {
-                // The side no lease was issued for is stated under the
-                // prefill's, as its controller files it. The link knows no
-                // session key of it.
+                // The side no lease was issued for is stated under the prefill's, as its controller
+                // files it.
                 let named = Lease {
                     side: Side::Decode.into(),
                     session_key: 0,
@@ -394,31 +457,18 @@ impl Held {
         listed.then_some((own.id, sides.0, sides.1))
     }
 
-    /// The worker and the rank at `index` of the pick, where it holds a
-    /// target there.
     fn target(&self, index: u32) -> Option<(u64, u32)> {
         let target = *self.targets.get(usize::try_from(index).ok()?)?;
         (target.0 != 0).then_some(target)
     }
 
-    /// Whether a controller can file nothing of the lease at `now`: no
-    /// dispatch of it was reported, and its dispatch deadline passed
-    /// longer ago than a file remembers a lease behind that end
-    /// ([`REMEMBERED_FOR`]). A `Dispatched` said later files nothing, at
-    /// the leader that issued the lease or at one that restored it.
+    /// A controller can file nothing of the lease: no dispatch was reported and its dispatch
+    /// deadline passed longer ago than [`REMEMBERED_FOR`].
     pub(super) fn lapsed(&self, now: Instant) -> bool {
         let span = Duration::from_millis(self.lease.dispatch_ttl_ms.into()) + REMEMBERED_FOR;
         self.sent.is_none() && now.saturating_duration_since(self.made) > span
     }
 
-    /// What a page says of the side at `now`: dispatched on the worker
-    /// its report named, or waiting on the first target of its pick. That
-    /// is the one a `Dispatched` names by index 0, where a controller that
-    /// did not issue the lease files it. A decode no call issued is stated
-    /// chosen until its dispatch. The worker's key is stated where the
-    /// hello is made, off the link's keys ([`Shared::hello`]).
-    ///
-    /// [`Shared::hello`]: super::session::Shared::hello
     pub(super) fn asserted(&self, now: Instant) -> LeaseAssertion {
         let index = self.sent.unwrap_or(0);
         let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
@@ -434,17 +484,12 @@ impl Held {
         }
     }
 
-    /// The side's host takes the wait for its request being put out: the
-    /// mark of that wait, which the side keeps until it leaves the link. A
-    /// host that takes the wait again is handed the same mark.
     pub(super) fn waits(&mut self) -> Arc<Mark> {
         Arc::clone(self.wait.get_or_insert_with(|| Arc::new(Mark::new())))
     }
 
-    /// [`Self::waits`] for a pair's decode side. A pair is one request, and
-    /// its host takes one wait for it: the side bears `prefill`, the mark
-    /// its prefill bears, and a mark of its own where the prefill left the
-    /// link.
+    /// A pair is one request and its host takes one wait for it: the side bears `prefill`'s mark,
+    /// and a mark of its own where the prefill left the link.
     fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
         match prefill {
             Some(mark) => Arc::clone(self.wait.insert(mark)),
@@ -452,34 +497,29 @@ impl Held {
         }
     }
 
-    /// `called` takes the side's place ([`Decode::called`]) and bears the
-    /// mark of the wait that the side bore, where its host took one.
-    fn replaced_by(&mut self, called: Self) {
+    fn replaced_by(&mut self, called: Self) -> Self {
         let wait = self.wait.take();
-        *self = called;
+        let previous = mem::replace(self, called);
         self.wait = wait;
+        previous
     }
 
-    /// The mark of the wait that the side's host took, where it took one.
     pub(super) fn wait(&self) -> Option<Arc<Mark>> {
         self.wait.clone()
     }
 
-    /// Whether the side still stands chosen: a pair's decode that its
-    /// first decision named, that no call issued and no dispatch booked.
-    fn still_chosen(&self) -> bool {
+    pub(super) fn take_wait(&mut self) -> Option<Arc<Mark>> {
+        self.wait.take()
+    }
+
+    pub(super) fn still_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
     }
 
-    /// The decodes a chosen side stands on, as its first decision named
-    /// them: `None` for a side that decision did not name so.
     fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
         self.chosen.then_some(self.targets)
     }
 
-    /// The side stands chosen again on `named`, the decodes its first
-    /// decision named ([`Decode::taken_back`]). A side a dispatch was
-    /// reported of stays as it is.
     fn chosen_again(&mut self, named: [(u64, u32); MAX_TARGETS]) {
         if self.sent.is_none() {
             self.targets = named;
@@ -487,28 +527,16 @@ impl Held {
         }
     }
 
-    /// Whether the side is a single's lease.
     pub(super) fn single(&self) -> bool {
         self.lease.side() == Side::Single
     }
 
-    /// A pair's prefill left ([`State::left`]): its decode counts its span
-    /// from here, where no dispatch of it was reported. A dispatched side
-    /// keeps its date.
-    ///
-    /// [`State::left`]: super::State::left
     fn dated_anew(&mut self) {
         if self.sent.is_none() {
             self.made = Instant::now();
         }
     }
 
-    /// A `Dispatched` names the target at `index` of the side's pick
-    /// ([`Shared::report`]): the side is marked sent there. The answer is
-    /// the session key its lease states, and that target. `None`, and no
-    /// mark, where the pick holds no target at the index.
-    ///
-    /// [`Shared::report`]: super::session::Shared::report
     pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
         let target = self.target(index)?;
         self.sent = Some(index);
@@ -516,9 +544,6 @@ impl Held {
     }
 }
 
-/// The lease `frame` ends, and the side of it: a completion's, or a
-/// release's that names a lease. A release that names no side ends both
-/// sides of a pair.
 pub(super) fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
     match frame {
         gateway_frame::Frame::Completed(ended) => Some((ended.lease_id, ended.side())),
@@ -532,14 +557,9 @@ pub(super) fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
     }
 }
 
-/// The ids of the asks a session's end left with no answer read, for the
-/// word of an ask sent again (`DecideRequest.again`). It holds
-/// [`UNANSWERED`] ids at most, and drops the one it kept first for a new
-/// one. The ids of one end are kept in no order of their own.
 #[derive(Debug, Default)]
 pub(super) struct Unanswered {
     pub(super) ids: FxHashSet<Id>,
-    // The same ids, the oldest first.
     pub(super) oldest_first: VecDeque<Id>,
 }
 
@@ -556,15 +576,12 @@ impl Unanswered {
         self.oldest_first.push_back(id.clone());
     }
 
-    /// Lets the id go: an ask under it left with the word.
     pub(super) fn forget(&mut self, id: &[u8]) {
         if self.ids.remove(id) {
             self.oldest_first.retain(|kept| kept.as_slice() != id);
         }
     }
 
-    /// Whether a session's end left an ask under `id` with no answer
-    /// read: the next ask under it leaves with the word.
     pub(super) fn contains(&self, id: &Id) -> bool {
         self.ids.contains(id)
     }

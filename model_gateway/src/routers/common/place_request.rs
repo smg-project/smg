@@ -1,38 +1,16 @@
-//! What a placement function states of its request to Grand Central.
-//!
-//! The placement functions take one [`PlacementInputs`] from their route:
-//! what a classic policy reads of a request. Where the engine decides, they
-//! ask it with a [`PlaceRequest`] instead. This file fills that request from
-//! the same inputs, each under the name the engine reads it by, and from
-//! what the route states for the engine alone ([`Stated`]), which a classic
-//! placement is handed nothing of.
-//!
-//! A request pinned to a wire stays on it by its demand: a retry pinned to
-//! its retained plan's wire, and a first attempt its route pins. One
-//! function gives each runtime and transport this gateway dials a number
-//! ([`wire_number`]): Grand Central's table of a host's numbers. The
-//! gateway states that number of every worker of a list it lends
-//! ([`stated_facts`]) and as the demand of a pinned request
-//! ([`place_request`]), and the engine compares the two and reads no more
-//! of them. Two workers have one number exactly where a retained plan's
-//! wire holds them alike ([`WireConstraint::admits`]). The number crosses
-//! in no frame: a controller numbers its rows itself, and a request asked
-//! of one goes out under the controller's number of the pinned workers.
-//!
-//! Beside its wire a worker is stated what an encode request's decision
-//! reads of it: whether it takes images, and whether it processes media by
-//! reference and by whose pipeline ([`stated_facts`]).
-//!
-//! A request names the profile that decides it by a header
-//! ([`named_profile`]). The placement hands the engine that name beside the
-//! request, under a spec in force that lets a request name one.
+//! `stated_facts` and `place_request` must use the same nonzero `wire_number` for each runtime and
+//! transport; zero means no pin.
 
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc, OnceLock,
+use std::{
+    borrow::Cow,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
 };
 
 use axum::http::{HeaderMap, HeaderName};
+use parking_lot::RwLock;
 pub(crate) use smg_grand_central::engine::wire_number;
 use smg_grand_central::{
     document::AppliedSpec,
@@ -41,59 +19,32 @@ use smg_grand_central::{
         PromptEntry, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
     },
 };
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    registry::{RoutingPool, RoutingSnapshot},
+};
 use tracing::warn;
 
-use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
+use super::placement::{PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
     config::RouterConfig,
     middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
-    policies::{CacheNamespace, PolicyRegistry},
+    policies::{keyed_prefill_tokens, CacheNamespace, PolicyRegistry},
     routers::grpc::multimodal,
     tenant::RouteRequestMeta,
 };
 
-/// What this gateway states of a request's caller where Grand Central
-/// decides: the caller's tenant, as the gateway's own check resolved it.
-/// The gateway's catalog says it states it
-/// ([`RouterConfig::stage_table`](crate::config::RouterConfig::stage_table)).
-/// It states no priority: the engine makes a request's priority itself,
-/// from the request's headers and its tenant, by the spec in force.
-///
-/// It reads a request's tenant only where the spec in force reads it: a
-/// binding matches by it, a canary names its requests by their tenants, an
-/// admission counts or orders by it, or an entry of the spec's `tenants`
-/// writes a priority or a cap under a tenant's id
-/// ([`Engine::asks_of_callers`](smg_grand_central::engine::Engine::asks_of_callers)).
-/// A tenant is stated by the
-/// fingerprint of its key, hashed at that read. Under a spec that reads
-/// none, a request pays
-/// one test of one word, in the engine's arm, and nothing of its caller is
-/// looked up: a classic placement never makes the call that asks
-/// ([`Stated`]).
-///
-/// The same word says whether an admission of the spec in force states a
-/// limit of tokens ([`AppliedSpec::limits_tokens`]). A route that holds its
-/// request's body and charges it to a tenant then states the body's own
-/// size beside its caller ([`Self::states_sized`]), and under every other
-/// spec the body is not walked for it. A route that would send a body on
-/// unread hands the request back to be read ([`Self::states_unread`]).
 #[derive(Default)]
 pub(crate) struct Callers {
-    /// What the spec in force asks: [`Self::TENANTS`], [`Self::SIZES`],
-    /// both, or zero for none.
     asked: AtomicU8,
     tenants: ServingTenants,
-    /// The serving keys in force, which a reload swaps; until set, the
-    /// keys of the configuration.
-    serving_keys: OnceLock<AuthConfig>,
+    serving_keys: RwLock<Option<AuthConfig>>,
 }
 
 impl Callers {
-    /// The spec in force reads a request's tenant.
     const TENANTS: u8 = 1;
-    /// An admission of the spec in force states a limit of tokens.
     const SIZES: u8 = 4;
+    const OUTPUT_LIMIT: u8 = 8;
 
     pub(crate) fn from_config(config: &RouterConfig) -> Self {
         Self {
@@ -102,7 +53,6 @@ impl Callers {
         }
     }
 
-    /// Refresh the caller and size flags and check the queues of the new spec.
     pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
         if self.set_flags(spec) {
             self.warn_of_queue_out_of_reach(spec);
@@ -110,25 +60,13 @@ impl Callers {
     }
 
     /// Store both flags together and report whether the spec reads priority.
-    /// A rejected push restores the flags without repeating any warning.
     pub(crate) fn set_flags(&self, spec: &AppliedSpec) -> bool {
         let (word, bands) = Self::word_of(spec);
         self.asked.store(word, Ordering::Release);
         bands
     }
 
-    /// Adds what `spec` reads of a caller to the word, ahead of the put
-    /// that brings `spec` in force. [`Self::read_spec`] behind the put
-    /// leaves that spec's word alone. A request whose facts a route
-    /// builds between the two states each fact that either spec reads,
-    /// so it does not meet the new spec without the tenant that it
-    /// reads: it would take the cap of `"*"` where its own tenant's is
-    /// lower. A request whose facts were built ahead of this call, and
-    /// which is decided behind the put, states what the old spec read.
-    /// The rule: a new spec applies to requests built after it. Where the
-    /// new spec caps a tenant the old one did not read, such a request
-    /// states no tenant and counts against the `"*"` entry, never against
-    /// no cap.
+    /// Call before applying a spec; after success, call `read_spec` with the new spec alone.
     pub(crate) fn read_spec_too(&self, spec: &AppliedSpec) {
         let (word, _) = Self::word_of(spec);
         self.asked.fetch_or(word, Ordering::AcqRel);
@@ -138,14 +76,15 @@ impl Callers {
         let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        (tenants | sizes, bands)
+        let output = u8::from(spec.reads_output_limit()) * Self::OUTPUT_LIMIT;
+        (tenants | sizes | output, bands)
     }
 
-    /// A reload can refile waiting tickets by their original band, so the warning covers new requests.
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
         let in_force = self
             .serving_keys
-            .get()
+            .read()
+            .as_ref()
             .map(|keys| self.tenants.served_by(keys));
         let tenants = in_force.as_ref().unwrap_or(&self.tenants);
         let (unlisted, keys) = tenants.candidates(None);
@@ -165,25 +104,15 @@ impl Callers {
         );
     }
 
-    /// Checks each later spec against the tenants of `keys`, the serving
-    /// keys a reload swaps. Taken once: a second one is not taken.
     pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
-        let _ = self.serving_keys.set(keys);
+        *self.serving_keys.write() = Some(keys);
     }
 
-    /// `stated` with the tenant of the request's caller where the spec in
-    /// force reads it, read off `caller`, its route's meta: what a route's
-    /// [`Stated`] call answers.
     #[inline]
     pub(crate) fn states(&self, stated: Stated, caller: Option<&RouteRequestMeta>) -> Stated {
         self.states_by(stated, || caller)
     }
 
-    /// [`Self::states`] for a route that looks its request's meta up:
-    /// `caller` is called only under a spec that reads a caller or
-    /// limits tokens, the specs whose word is not zero. A request that
-    /// skips the read and meets a later spec that caps tenants counts
-    /// against its `"*"` entry ([`Self::read_spec_too`]).
     #[inline]
     pub(crate) fn states_by<'m>(
         &self,
@@ -196,12 +125,6 @@ impl Callers {
         }
     }
 
-    /// [`Self::states`] for a route that holds its request's body. Under a
-    /// spec with a limit of tokens the record states the body's own size
-    /// too: `tokens`, the route's count of the body, is called under such
-    /// a spec and under no other. The test is the one [`Self::states`]
-    /// makes: a spec that asks nothing pays that one word for the caller
-    /// and the size together.
     #[inline]
     pub(crate) fn states_sized(
         &self,
@@ -216,11 +139,8 @@ impl Callers {
         }
     }
 
-    /// [`Self::states_by`] for a route that would send its request's body
-    /// on unread. `None` under a spec with a limit of tokens: the limit
-    /// charges the body's own size, which a header must not set, so the
-    /// route hands the request back to be read. The test is the one
-    /// [`Self::states`] makes.
+    /// Under a token limit, return `None`. The route must hand the request back to read
+    /// the body because a header must never set the size charged to the tenant.
     #[inline]
     pub(crate) fn states_unread<'m>(
         &self,
@@ -229,26 +149,16 @@ impl Callers {
     ) -> Option<Stated> {
         match self.asked.load(Ordering::Relaxed) {
             0 => Some(stated),
-            asked if asked & Self::SIZES != 0 => None,
+            asked if asked & (Self::SIZES | Self::OUTPUT_LIMIT) != 0 => None,
             asked => Some(Self::read(stated, asked, caller())),
         }
     }
 
-    /// Whether an admission of the spec in force states a limit of tokens:
-    /// the bit [`Self::read_spec`] stores. A route reads an HTTP answer's
-    /// usage for its request's end under such a spec and under no other.
     #[inline]
     pub(crate) fn limits_tokens(&self) -> bool {
         self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
     }
 
-    /// [`Self::states`] under a spec that reads a tenant or limits tokens,
-    /// `asked` saying which. A request whose route hands no meta states no
-    /// caller: it is of no tenant. The number the gateway states is 0,
-    /// which says that it states none: the engine makes the request's
-    /// priority. Under a spec that asks a body's size alone the tenant
-    /// stays zero too. Out of line: a spec that asks nothing never comes
-    /// here.
     #[cold]
     #[inline(never)]
     fn read(stated: Stated, asked: u8, caller: Option<&RouteRequestMeta>) -> Stated {
@@ -264,13 +174,6 @@ impl Callers {
     }
 }
 
-/// The call a route hands its placement ([`Stated`]) for a request whose
-/// caller it holds: `stated`, the route's own call, with the caller's
-/// tenant where the spec in force reads it ([`Callers::states`]). It is
-/// read off `caller`, the route's meta of the request, where the placement
-/// makes the call: in the engine's arm. A classic placement never makes
-/// it, and pays the references that ride with the call: `policies` and
-/// `caller`.
 pub(crate) fn stating<'a>(
     policies: &'a PolicyRegistry,
     caller: Option<&'a RouteRequestMeta>,
@@ -279,25 +182,10 @@ pub(crate) fn stating<'a>(
     move || policies.callers().states(stated(), caller)
 }
 
-/// The header by which a request names the profile that decides it
-/// ([`named_profile`]). No worker is sent it: the routers' list of the
-/// request headers a worker is sent does not name it
-/// ([`should_forward_request_header`](super::header_utils::should_forward_request_header)).
+/// `should_forward_request_header` excludes this header from requests to workers.
 pub(crate) static PROFILE_HEADER: HeaderName = HeaderName::from_static("x-smg-policy-profile");
 
-/// The profile a request names: the bytes of its [`PROFILE_HEADER`], whole,
-/// as its client wrote them, and no bytes where it states none. The engine
-/// places the request under that profile where its binding says
-/// `override: allowed`: in this process ([`InProcess::place_overriding`]),
-/// and where the gateway asks its controller
-/// ([`InProcess::place_asked_overriding`]).
-///
-/// The engine reads the header, by the name this gateway gives it
-/// ([`InProcess::named_profile`]): under a spec in force that lets a
-/// request name its profile, and under no other. A value longer than the
-/// engine's contract takes is the name of no profile there, so this
-/// gateway's own engine and its controller answer such a request alike. A
-/// classic placement never makes the call.
+/// Longer values than 256 bytes become `0xff`, which names no profile.
 #[inline]
 #[must_use]
 pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMap>) -> &'a [u8] {
@@ -305,45 +193,40 @@ pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMa
     read.unwrap_or_default()
 }
 
-/// The workers at the engines a request's failed attempts were sent to,
-/// each by the id the engine knows it by ([`tried_ids`]): every rank of a
-/// tried engine is among them. A first attempt leaves it empty and
-/// allocates nothing.
 pub(crate) type TriedIds = Vec<WorkerId>;
 
-/// Writes into `ids` the workers of `workers` at the engines `tried` names
-/// ([`PlacementInputs::tried`]), each by the id the engine knows it by: the
-/// fingerprint of the worker's address.
-///
-/// A route names a tried engine by its base URL, which the ranks of a
-/// DP-aware worker share: such an engine names every worker at it, as
-/// classic placement steps aside from all of them. An engine that left the
-/// list names nobody. A first attempt reads no worker.
-pub(crate) fn tried_ids(workers: &[Arc<dyn Worker>], tried: &[String], ids: &mut TriedIds) {
+/// `snapshot` is the generation the placement's lists are of: an engine those lists still hold is
+/// found though it left since.
+pub(crate) fn tried_ids(
+    snapshot: &RoutingSnapshot,
+    pool: RoutingPool,
+    tried: &[String],
+    ids: &mut TriedIds,
+) {
     ids.clear();
-    if tried.is_empty() {
-        return;
+    for (at, engine) in tried.iter().enumerate() {
+        if tried[..at].contains(engine) {
+            continue;
+        }
+        let ranks = snapshot.ranks_at(pool, engine).iter();
+        ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
     }
-    ids.extend(
-        workers
-            .iter()
-            .filter(|worker| was_tried(worker.as_ref(), tried))
-            .map(|worker| worker_id(worker.as_ref())),
-    );
 }
 
-/// A request's entry in the trees the gateway lends the engine: the key
-/// the classic policy matches and writes its own trees by, under the
-/// request's cache partition. A request with token ids names its entry in
-/// the token tree, at the tree's page ([`CacheNamespace::keyed_tokens`]).
-/// One that holds its prompt as text alone names its entry in the string
-/// tree ([`CacheNamespace::keyed_text`]): token ids win, as in the classic
-/// policy's selection. A request that holds neither names none.
+/// Keys must match classic selection under the same `CacheNamespace`; token IDs take precedence
+/// over text.
 impl PromptEntry for PlacementInputs<'_> {
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let (tokens, marker) =
             CacheNamespace::keyed_tokens(self.cache_namespace, self.tokens?, page);
         Some(TokenKey::of(tokens, marker))
+    }
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        let prefix = self.prefill_image_prefix?;
+        let (tokens, marker) =
+            keyed_prefill_tokens(self.cache_namespace, self.tokens?, prefix, page)?;
+        Some(TokenKey::of(Cow::Owned(tokens), marker))
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {
@@ -355,36 +238,8 @@ impl PromptEntry for PlacementInputs<'_> {
     }
 }
 
-/// What this gateway states of each worker of `workers` beside its object,
-/// one a worker in the list's order. A list is lent with them, made once a
-/// list at its first lending: the engine reads them where it makes its
-/// value of the list, under each document.
-///
-/// - The number of the runtime and transport the worker is dialed on
-///   ([`wire_number`]).
-/// - Whether it takes images: yes, unless its registration says that it
-///   runs with no vision encoder
-///   ([`multimodal::worker_language_model_only`]). A decode is held to that
-///   word on the one runtime whose decode the classic encode stage holds to
-///   it, and takes images on every other runtime it states: the engine
-///   applies no rule of a runtime's own. A decode that states no runtime
-///   is stated to take none. The encode route sends it no request that
-///   carries an item, and the classic lines count it in no pair an encoder
-///   serves: stated to take images, it would stand among the decodes the
-///   engine's encode pass prefers for a request that forwards an image.
-/// - Whether it processes media by reference, and by this gateway's own
-///   pipeline ([`multimodal::worker_accepts_media_refs`],
-///   [`multimodal::pipeline_admits`] for [`PipelinePin::Only`]).
-///
-/// The engine's stock stages read the wire's number for every request
-/// pinned to a wire. They read the three facts of the last two points for
-/// an encode request alone: a single request and a pair state no media
-/// and no demand for it ([`place_request`]). A plugin's view of a
-/// candidate carries the word on images for every request: a stage of a
-/// host's own that reads it reads that word where it read none before. The
-/// word is this gateway's, by its encode route's rule. It is not the
-/// registration's for a decode of a runtime the rule holds to no label,
-/// nor for one that states no runtime.
+/// Classic encode excludes decodes with no runtime from pairs serving items, so mark them as
+/// lacking vision.
 #[must_use]
 pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     let stated = |worker: &Arc<dyn Worker>| {
@@ -394,8 +249,6 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
         facts.demands.runtime = wire_number(runtime, *worker.connection_mode());
         let decode = *worker.worker_type() == WorkerType::Decode;
         let held_to_no_word = decode && !runtime.decode_held_to_vision();
-        // A decode that states no runtime takes no request that carries an
-        // item: no images are stated of it.
         let unstated = decode && !runtime.is_specified();
         facts.vision =
             !unstated && (held_to_no_word || !multimodal::worker_language_model_only(worker));
@@ -406,72 +259,8 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     workers.iter().map(stated).collect()
 }
 
-/// The request `inputs` and `stated` state for `model_id` over `lists`, as
-/// the engine reads it. `tried` are the workers at the engines the
-/// request's failed attempts were sent to ([`tried_ids`]), and `wire` the
-/// wire the request is pinned to, where it is pinned to one.
-///
-/// - The prompt's text and token ids, and the two seeds of its cache
-///   partition. The engine hashes the prompt under them, where a classic
-///   policy keys its trees under the partition's marker.
-/// - The prompt's entry in the tree or the placement map the gateway lends
-///   the engine for it ([`PromptEntry`]): the inputs themselves, which name
-///   the classic policy's key, by the prompt's token ids or by its text.
-///   The engine asks for it where a decision reads that tree or that map,
-///   and of no other request.
-/// - The headers, and the body's `rid` as the request states it
-///   ([`PlacementInputs::rid`]). The engine derives the request's routing
-///   value from the sources its document names, and takes the id's retry
-///   and turn suffixes off by its document's own rule. The key classic
-///   placement derives of the id ([`PlacementInputs::rid_key`]) is not
-///   handed: it lost its suffixes once, and stands only under the sticky
-///   override.
-/// - The name of the header that holds the gateway's own id of the request
-///   ([`request_id::OWN_REQUEST_ID`]): the id the response's `x-request-id`
-///   header shows. The gateway restates it on the request under a policy
-///   spec that keeps a sample or issues session ids
-///   ([`request_id::restate`]), and under no other. The engine reads the
-///   id there, off the same headers, where the request states no id of its
-///   own: it finds a kept decision by the id. Under a spec that issues
-///   session ids the value a call lends its request derives the request's
-///   session id of it, under the name stated here (`with_single_request`
-///   and `with_pair_request` in the placement). This function reads the
-///   header for no request. No route hands the id on by a word of its own,
-///   and a request whose route hands no headers holds none.
-/// - The route's own rule for a worker (the candidate filter). The engine
-///   asks it of the worker it picked, where classic placement narrows the
-///   list by it. Under a picker that takes turns it asks a single
-///   request's rule of the whole list first, and turns the request among
-///   the workers the rule takes.
-/// - The retry number, as the count of engines the request tried: the
-///   inputs hold no other. It is the retry number where each attempt took
-///   an engine of its own, and less where an engine was tried twice. A
-///   pair's failed attempt can name two engines, so a pair's caller states
-///   the number over this request's.
-/// - The most tokens the answer may hold, as the route states the body's
-///   limit for the engine alone ([`Stated::max_output_tokens`]). Zero
-///   states none: a body with no limit, a route that parsed no body.
-/// - The wire the request is pinned to, as the one hard demand it states:
-///   the number of the wire's runtime and transport ([`wire_number`]). The
-///   engine holds the request to the workers that state the same number
-///   ([`stated_facts`]), a pair's request a side at a time, and decides
-///   among them. A request pinned to no wire states no demand here.
-/// - The caller's tenant, by its key's fingerprint, as the route states it
-///   for the engine alone ([`Stated::tenant`]): where the spec in force
-///   reads it ([`Callers`]), and zero under every other spec. A route
-///   states no priority, so [`Stated::priority`] is 0 here: the engine
-///   makes a request's priority by the spec in force.
-/// - The size of the request's body, as the route states it for the engine
-///   alone ([`Stated::body_tokens`]): under a spec with a limit of tokens,
-///   where the gateway's own limiter charges the route, and zero everywhere
-///   else. It rides beside the prompt, which stays what the stages place
-///   the request by.
-///
-/// Neither the inputs nor what a route states hold a media count or a
-/// budget, so this function states none. The maker of an encode request
-/// adds three things to what it returns: its items, the request's media by
-/// count, and the pipeline its references are pinned to, as one more
-/// demand (`with_pair_request` in the placement).
+/// The classic sticky `rid_key` lacks retry and turn suffixes and must never substitute for a
+/// missing `rid`.
 #[must_use]
 pub(crate) fn place_request<'a>(
     model_id: &'a str,
@@ -493,6 +282,7 @@ pub(crate) fn place_request<'a>(
     request.headers = headers;
     request.request_id = inputs.rid;
     request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
         .candidate_filter
@@ -506,9 +296,7 @@ pub(crate) fn place_request<'a>(
     request
 }
 
-/// The two seeds of a request's cache partition, and the plain ones for a
-/// request with none: the seed its workers hash the partition's blocks
-/// under, and the partition's whole identity.
+/// The event seed must match worker block hashing.
 fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
     namespace.map_or(HashSeeds::PLAIN, |namespace| {
         let mut seeds = HashSeeds::PLAIN;
@@ -523,16 +311,27 @@ fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
 pub(crate) mod callers;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/place_request/refusal_statuses.rs"]
+mod refusal_statuses;
+
+#[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
     use smg_grand_central::engine::{Demands, LentList, ListCell};
-    use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType},
+        registry::Generation,
+    };
 
     use super::*;
     use crate::{
         policies::{CacheAwarePolicy, SelectWorkerInfo, TEXT_MARKER_LEN},
-        routers::grpc::backend_client::BasicWorkerBuilder,
+        routers::{
+            common::snapshot::test_support::counted, grpc::backend_client::BasicWorkerBuilder,
+        },
     };
 
     const MODEL: &str = "m";
@@ -545,11 +344,6 @@ mod tests {
         Arc::new(BasicWorkerBuilder::new(url).dp_config(rank, 2).build())
     }
 
-    /// Each input a placement function takes reaches the engine under the
-    /// field that names it, over the list its caller hands, with the output
-    /// limit and the body's size its route states for the engine alone and
-    /// the name of the header that holds the gateway's own id of the
-    /// request, and the request states nothing else.
     #[test]
     fn a_request_states_what_its_placement_inputs_hold() {
         let tokens = [7_u32, 8, 9];
@@ -569,7 +363,8 @@ mod tests {
         let filter = |candidate: &dyn Worker| candidate.url() == "http://b:1";
         let engines = ["http://a:1".to_owned()];
         let mut ids = TriedIds::new();
-        tried_ids(&fleet, &engines, &mut ids);
+        let snapshot = RoutingSnapshot::of(Arc::clone(&fleet));
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &engines, &mut ids);
         let inputs = PlacementInputs {
             text: Some("a prompt"),
             tokens: Some(&tokens),
@@ -577,6 +372,7 @@ mod tests {
             rid_key: Some("session-7"),
             rid: Some("session-7_t2"),
             cache_namespace: Some(namespace),
+            prefill_image_prefix: None,
             candidate_filter: Some(&filter),
             tried: &engines,
             hold: None,
@@ -613,22 +409,31 @@ mod tests {
             Some(&b"conv"[..])
         );
         assert_eq!(request.headers.header("x-absent"), None);
-        // The id as the request states it, and not the key classic derives.
         assert_eq!(request.request_id, Some("session-7_t2"));
         assert_eq!(request.attempt, 1);
+        assert!(!request.asked_again);
         assert_eq!(request.tried, [worker_id(fleet[0].as_ref())]);
-        // The candidate filter is the route's rule: the same function.
+
+        let again_inputs = PlacementInputs {
+            asked_again: true,
+            tried: &[],
+            ..inputs
+        };
+        let again_req = place_request(
+            MODEL,
+            WorkerLists::Single(lent),
+            &again_inputs,
+            &[],
+            None,
+            stated,
+        );
+        assert_eq!(again_req.attempt, 0);
+        assert!(again_req.asked_again);
         let admits = request.admits.expect("a rule");
         assert!(!admits(fleet[0].as_ref()) && admits(fleet[1].as_ref()));
 
-        // The body's output limit, as the route stated it for the engine,
-        // and the body's own size, apart from the prompt of three ids.
         assert_eq!(request.max_output_tokens, 256);
         assert_eq!(request.body_tokens, 48);
-        // The gateway's own id of the request, by the name of the header
-        // that holds it and by no word: the engine reads the value off the
-        // request's headers, and finds none where the route hands no
-        // headers or they hold none.
         let own = request_id::OWN_REQUEST_ID.as_str();
         assert_eq!(request.explain_id, None);
         assert_eq!(request.explain_id_header, Some(own));
@@ -650,13 +455,10 @@ mod tests {
         assert_eq!(request_of_none.explain_id, None);
         assert_eq!(request_of_none.headers.header(own), None);
 
-        // What neither the inputs nor the route's statement hold is not
-        // stated.
         assert!(request.tenant.is_none() && request.priority == 0 && !request.streaming);
         assert_eq!(request.budget_micros, 0);
         assert!(request.demands.is_none() && request.encode.is_none() && !request.decode_again);
 
-        // A prompt of text alone is hashed under its partition's seeds too.
         let worded = PlacementInputs {
             tokens: None,
             ..inputs
@@ -668,9 +470,6 @@ mod tests {
         assert_eq!(request.max_output_tokens, 0, "a route that states no limit");
         assert_eq!(request.body_tokens, 0, "a route that states no size");
 
-        // A request pinned to a wire states the number of that wire's
-        // runtime and transport as its one demand. What else the wire holds
-        // of a retained plan is the route's own rule to keep.
         let pinned = WireConstraint {
             runtime: RuntimeType::Vllm,
             connection: ConnectionMode::Grpc,
@@ -693,14 +492,6 @@ mod tests {
         assert!(request.admits.is_some() && request.attempt == 1);
     }
 
-    /// One number names one wire. Two workers have one number exactly where
-    /// a pinned wire holds them alike ([`WireConstraint::admits`]), over
-    /// every runtime and transport, and no number is zero, which states
-    /// none. Each pair states the number written here. The gateway states
-    /// that number of each worker of a list, in the list's order. A worker
-    /// whose registration says nothing else is stated to process no media
-    /// by reference, and to take images unless it is a decode that states
-    /// no runtime.
     #[test]
     fn one_number_names_one_wire() {
         const RUNTIMES: [RuntimeType; 8] = [
@@ -718,14 +509,12 @@ mod tests {
             (ConnectionMode::Grpc, "grpc"),
             (ConnectionMode::Zmq, "zmq"),
         ];
-        // Each pair's number: a runtime after a runtime of the list above,
-        // over its three transports in theirs.
+        // In `RUNTIMES` order, with `CONNECTIONS` varying fastest.
         const NUMBERS: [u32; 24] = [
             0x001, 0x002, 0x003, 0x101, 0x102, 0x103, 0x201, 0x202, 0x203, 0x301, 0x302, 0x303,
             0x401, 0x402, 0x403, 0x501, 0x502, 0x503, 0x601, 0x602, 0x603, 0x701, 0x702, 0x703,
         ];
-        // Every runtime and transport by its name and no rest: one added
-        // later does not build until the two lists above name it.
+        // Keep these matches exhaustive so new variants prompt updates to the tables.
         let listed = |runtime: RuntimeType, connection: ConnectionMode| {
             match runtime {
                 RuntimeType::Unspecified
@@ -784,14 +573,6 @@ mod tests {
         }
     }
 
-    /// Beside its wire a worker is stated what an encode request's decision
-    /// reads of it, each as the classic encode stage reads it of the
-    /// worker's registration. It takes images unless its registration says
-    /// that it runs with no vision encoder, and a decode is held to that
-    /// word on one runtime alone. A decode that states no runtime is stated
-    /// to take none. It processes media by reference where its
-    /// registration names a processor, and by the gateway's own pipeline
-    /// where it names that one.
     #[test]
     fn a_worker_is_stated_its_vision_and_its_references() {
         use smg_worker::identity::basic::WorkerType;
@@ -822,7 +603,6 @@ mod tests {
                 assert_eq!(built(role, runtime, &blind), (false, false, false));
             }
         }
-        // A decode is held to the word on the one runtime.
         assert_eq!(
             built(WorkerType::Decode, vllm, &blind),
             (false, false, false)
@@ -832,8 +612,6 @@ mod tests {
             (true, false, false)
         );
         assert_eq!(built(WorkerType::Decode, vllm, &[]), (true, false, false));
-        // A decode that states no runtime is stated to take none, whatever
-        // its registration says. A prefill that states none keeps its word.
         let unstated = RuntimeType::Unspecified;
         assert_eq!(
             built(WorkerType::Decode, unstated, &[]),
@@ -848,27 +626,9 @@ mod tests {
         let hosted = [(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)];
         assert_eq!(built(WorkerType::Encode, vllm, &own), (true, true, false));
         assert_eq!(built(WorkerType::Encode, vllm, &hosted), (true, true, true));
-        // The other runtime processes no reference by a processor of its
-        // own.
         assert_eq!(built(WorkerType::Encode, other, &own), (true, false, false));
     }
 
-    /// A request's entry in a lent token tree is the key the classic policy
-    /// keys its own tree by ([`CacheNamespace::keyed_tokens`]): the token
-    /// ids behind the partition's marker, which fills whole pages of the
-    /// tree asked for, and the ids alone for a request in no partition. A
-    /// request that holds no token ids names no token entry.
-    ///
-    /// The classic policy keys its tree by the same function at its own
-    /// page (`model_gateway/src/policies/cache_aware.rs`, `keyed_tokens`,
-    /// read by `select_worker_with_tokens`).
-    ///
-    /// A request that holds its prompt as text alone names its entry in a
-    /// lent string tree, and it is the key the classic policy's own
-    /// function gives the same text (`keyed_text`, read by
-    /// `select_worker_with_text`): the text behind the partition's marker,
-    /// and the text alone for a request in no partition. Token ids win, and
-    /// a request that holds neither names no entry.
     #[test]
     fn a_requests_entry_is_the_classic_policys_key() {
         let tokens: Vec<u32> = (0..40).collect();
@@ -903,6 +663,97 @@ mod tests {
             ..PlacementInputs::default()
         };
         assert_eq!(key_of(&plain, 16), Some((tokens.clone(), 0)));
+        let plain_request = place_request(
+            MODEL,
+            WorkerLists::None,
+            &plain,
+            &[],
+            None,
+            Stated::nothing(),
+        );
+        let plain_entry = plain_request.prompt.entry.expect("entry");
+        let borrowed = plain_entry.token_key(16).expect("token key");
+        assert!(
+            matches!(borrowed.tokens, Cow::Borrowed(_)),
+            "text-only token key must borrow with zero allocation"
+        );
+        assert!(std::ptr::eq(borrowed.tokens.as_ptr(), tokens.as_ptr()));
+        assert!(
+            plain_entry.prefill_token_key(16).is_none(),
+            "text-only prompt must produce no prefill image override"
+        );
+
+        let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
+        let image_prefix: crate::policies::PrefillImagePrefix = vec![(4, marker)].into();
+        let with_image = PlacementInputs {
+            tokens: Some(&tokens),
+            prefill_image_prefix: Some(&image_prefix),
+            ..PlacementInputs::default()
+        };
+        let image_req = place_request(
+            MODEL,
+            WorkerLists::None,
+            &with_image,
+            &[],
+            None,
+            Stated::nothing(),
+        );
+        let image_entry = image_req.prompt.entry.expect("entry");
+        let decode_key = image_entry.token_key(16).expect("decode key");
+        assert!(matches!(decode_key.tokens, Cow::Borrowed(_)));
+        assert_eq!(decode_key.tokens.as_ref(), tokens.as_slice());
+        for page in [1, 16, 64] {
+            let prefill_key = image_entry.prefill_token_key(page).expect("prefill key");
+            assert_eq!(prefill_key.marker, 0);
+            let mut expected = tokens.clone();
+            expected[4..8].copy_from_slice(&marker);
+            assert_eq!(prefill_key.tokens.as_ref(), expected.as_slice());
+
+            let namespaced = PlacementInputs {
+                cache_namespace: Some(namespace),
+                ..with_image
+            };
+            let ns_req = place_request(
+                MODEL,
+                WorkerLists::None,
+                &namespaced,
+                &[],
+                None,
+                Stated::nothing(),
+            );
+            let ns_key = ns_req
+                .prompt
+                .entry
+                .expect("entry")
+                .prefill_token_key(page)
+                .expect("namespaced prefill key");
+            let ns_marker = CacheNamespace::token_marker_len(page);
+            assert_eq!(ns_key.marker, ns_marker);
+            assert_eq!(
+                ns_key.tokens.as_ref(),
+                namespace.prefixed_tokens(&expected, page).as_slice()
+            );
+        }
+
+        let oob: crate::policies::PrefillImagePrefix = vec![(tokens.len() - 2, marker)].into();
+        let oob_inputs = PlacementInputs {
+            tokens: Some(&tokens),
+            prefill_image_prefix: Some(&oob),
+            ..PlacementInputs::default()
+        };
+        assert!(place_request(
+            MODEL,
+            WorkerLists::None,
+            &oob_inputs,
+            &[],
+            None,
+            Stated::nothing()
+        )
+        .prompt
+        .entry
+        .expect("entry")
+        .prefill_token_key(16)
+        .is_none());
 
         let worded = PlacementInputs {
             text: Some("a prompt"),
@@ -918,7 +769,6 @@ mod tests {
             let key = entry.text_key()?;
             Some((key.text.into_owned(), key.marker))
         };
-        // The classic policy's own key for the same text and partition.
         let classic = |cache_namespace: Option<CacheNamespace>, text: &str| {
             let info = SelectWorkerInfo {
                 request_text: Some(text),
@@ -931,7 +781,6 @@ mod tests {
         let keyed = namespace.prefixed_text("a prompt");
         assert_eq!(text_of(&worded), Some((keyed, TEXT_MARKER_LEN)));
         assert_eq!(text_of(&worded), classic(Some(namespace), "a prompt"));
-        // A text of several bytes a char, and one that forges a marker.
         for text in ["a prompt", "un prompt d'été", "\u{1}0123\u{1}forged"] {
             let plain = PlacementInputs {
                 text: Some(text),
@@ -959,9 +808,6 @@ mod tests {
         assert_eq!(text_of(&PlacementInputs::default()), None, "no prompt");
     }
 
-    /// A first attempt that hands nothing states its model alone, as the
-    /// engine's own first attempt does: no key classic derived stands in
-    /// for an id the request does not state.
     #[test]
     fn a_request_with_no_input_states_its_model_alone() {
         let (first, nothing) = (PlacementInputs::default(), Stated::nothing());
@@ -983,8 +829,6 @@ mod tests {
         assert!(request.request_id.is_none());
     }
 
-    /// The retry number is the count of engines tried, and the most the
-    /// engine's counter holds behind it.
     #[test]
     fn the_retry_number_counts_the_engines_tried() {
         let engines: Vec<String> = (0..256).map(|at| format!("http://e{at}:1")).collect();
@@ -1008,10 +852,6 @@ mod tests {
         assert_eq!(attempt(&engines), 255, "no engine past the counter's last");
     }
 
-    /// A tried engine names every worker at its base URL, by the id the
-    /// engine knows each by. An engine outside the list names nobody,
-    /// wherever it stands among the tried, and the buffer is written anew
-    /// at each call.
     #[test]
     fn a_tried_engine_names_the_workers_at_its_base_url() {
         let fleet = [
@@ -1021,31 +861,59 @@ mod tests {
             worker("http://c:1"),
         ];
         let id = |at: usize| worker_id(fleet[at].as_ref());
+        let snapshot = RoutingSnapshot::of(Arc::from(fleet.clone()));
+        let tried_ids = |tried: &[String], ids: &mut TriedIds| {
+            tried_ids(&snapshot, RoutingPool::HttpRegular, tried, ids);
+        };
         let mut ids = TriedIds::new();
 
-        tried_ids(&fleet, &["http://b:1".to_owned()], &mut ids);
+        tried_ids(&["http://b:1".to_owned()], &mut ids);
         assert_eq!(ids, [id(1), id(2)], "both ranks of the tried engine");
         assert_ne!(id(1), id(2));
 
         let two = ["http://c:1".to_owned(), "http://gone:1".to_owned()];
-        tried_ids(&fleet, &two, &mut ids);
+        tried_ids(&two, &mut ids);
         assert_eq!(ids, [id(3)]);
 
         let behind = ["http://gone:1".to_owned(), "http://a:1".to_owned()];
-        tried_ids(&fleet, &behind, &mut ids);
+        tried_ids(&behind, &mut ids);
         assert_eq!(ids, [id(0)], "an engine named behind one that left");
 
-        tried_ids(&fleet, &[], &mut ids);
+        tried_ids(&[], &mut ids);
         assert!(ids.is_empty());
     }
 
-    /// The profile a request names is the bytes of its header, whole, under
-    /// a spec that lets a request name its profile: no letter is turned,
-    /// nothing is cut off it, and a byte that is no text stays. The longest
-    /// name the engine's contract takes is handed as it is, and a longer
-    /// one as the one byte no name holds. A request that states no such
-    /// header, or hands no headers, names nothing. Under a spec that says
-    /// no such word the header is not read. No worker is sent the header.
+    #[test]
+    fn a_retry_finds_its_tried_workers_without_walking_the_list() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut members: Vec<_> = (0..64)
+            .map(|at| {
+                let unrelated = BasicWorkerBuilder::new(format!("http://w{at}:1")).build();
+                counted(unrelated, Arc::clone(&reads))
+            })
+            .collect();
+        members.push(ranked("http://b:1", 0));
+        members.push(ranked("http://b:1", 1));
+        let snapshot = RoutingSnapshot::of(Arc::from(members));
+        reads.store(0, Ordering::Relaxed);
+        let ranks = snapshot.ranks_at(RoutingPool::HttpRegular, "http://b:1");
+        let id = |at: usize| worker_id(ranks[at].as_ref());
+        let mut ids = TriedIds::new();
+
+        let tried = ["http://b:1".to_owned()];
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &tried, &mut ids);
+        assert_eq!(ids, [id(0), id(1)], "both ranks of the tried engine");
+        let twice = ["http://b:1".to_owned(), "http://b:1".to_owned()];
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &twice, &mut ids);
+        assert_eq!(ids, [id(0), id(1)], "an engine tried twice, once");
+        tried_ids(&snapshot, RoutingPool::HttpDecode, &tried, &mut ids);
+        assert!(ids.is_empty(), "an engine outside the pool names nobody");
+        let gone = ["http://gone:1".to_owned()];
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &gone, &mut ids);
+        assert!(ids.is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "unrelated workers read");
+    }
+
     #[test]
     fn a_requests_profile_is_its_headers_bytes_under_a_spec_that_takes_names() {
         use smg_grand_central::document::PolicySpec;

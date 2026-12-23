@@ -1,0 +1,45 @@
+shows: Before a gRPC worker an input-token budget of 120 is charged the exact prompt count, so three prompts of 40 fit and the fourth is refused.
+
+workers:
+  # The realistic engine reports the prompt ids it was sent, which the
+  # charge is set to at a good end; the canned engine reports one.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+
+script:
+  # On gRPC the gateway tokenizes each prompt: 40 words, 40 tokens. The third
+  # fills the budget, so a charge of the 4 output tokens too would refuse it.
+  - send: { as: fits, count: 3, prompt_tokens: 40 }
+  - send: { as: fourth, prompt_tokens: 40 }
+
+expect:
+  # The HTTP estimate of 1.3 tokens a word, 52, would refuse the third.
+  - answers: { of: fits, status: 200 }
+  # The budget lacks 40 tokens: 20 seconds of refill, less the time gone.
+  - answers:
+      of: fourth
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 18, max: 20 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: refused, amount: input_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: passed }
+      is: 3
+  # The three good ends charge 120 tokens. A repeated prompt takes its first
+  # two blocks of 16 from the cache and computes the block holding its last
+  # token again.
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: input, kind: uncached }
+      is: 56
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: input, kind: cached }
+      is: 64

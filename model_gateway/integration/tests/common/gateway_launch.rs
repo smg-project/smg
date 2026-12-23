@@ -1,11 +1,3 @@
-//! The launcher the gateway's start-up tests share: the built binary on
-//! fresh loopback ports, run until it exits, a watched port is bound or its
-//! health route answers, within a deadline; what became of it is read from
-//! [`Launch`]. Declared by path at the root of the start-up binary
-//! (`startup_tests.rs`) and reached as `crate::gateway_launch` by its tests;
-//! `runtime_worker_threads_startup_test.rs` includes it by path too. It stays
-//! out of `smg-test-harness` because `CARGO_BIN_EXE_smg-test-gateway` is defined only for
-//! the gateway's own test targets.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -27,57 +19,31 @@ use std::{
 
 use tokio::net::TcpSocket;
 
-/// The loopback address every listener of a launched gateway binds.
 pub const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// How long a gateway gets to refuse or to serve; one that does neither is
-/// killed at this deadline.
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What ends a launch's polling, short of the gateway's exit or the
-/// deadline; the gateway is killed at that point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Until {
-    /// A watched port accepts a connection: the signal a refusal case must
-    /// never see, so the gateway is killed as soon as it shows.
     Bound,
-    /// The gateway answers `GET /health` with 200 on the first watched port:
-    /// the proof that the gateway itself serves there, where a bare connect
-    /// would also pass for another process on the port ([`free_ports`]
-    /// keeps a picked port from one on Linux alone). The kill at the first
-    /// answer takes the lines the gateway's writer thread has not written
-    /// yet: a case that reads a line of the log keeps its gateway
-    /// ([`Gateway`]) and waits for the line ([`log_with_line`]).
+    /// The kill at the first answer takes lines the gateway's writer thread has not written yet; a
+    /// case that reads a log line keeps its gateway and waits with [`log_with_line`].
     Served,
 }
 
-/// What became of a launched gateway.
 pub struct Launch {
-    /// The exit status; `None` when the gateway had to be killed.
     pub status: Option<ExitStatus>,
-    /// The first watched port that accepted a connection, if any did:
-    /// latched on a bare connect, so a bind that precedes an exit is not
-    /// missed.
     pub bound: Option<u16>,
-    /// Whether the gateway answered `GET /health` with 200 on the first
-    /// watched port (read only until [`Until::Served`]).
     pub served: bool,
-    /// Its stdout and stderr.
     pub log: String,
 }
 
-/// The launches of one test binary run one at a time: a port a test picked
-/// with [`free_ports`] for its gateway to bind must not be taken meanwhile by
-/// another test's gateway, or by a listener it holds, which a poll of that
-/// port would read as the first gateway's bind. [`launch`] holds the guard; a
-/// test that picks its own ports and runs [`launch_with`] holds it itself,
-/// from the first to the last. The ports picked under the guard are let go
-/// with it.
+/// Launches run one at a time so a port a test picked is not taken meanwhile by another test's
+/// gateway; the ports picked under the guard are let go with it.
 pub fn serial() -> Serial {
     static SERIAL: Mutex<()> = Mutex::new(());
     Serial(SERIAL.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// The guard of [`serial`].
 #[must_use = "launches run one at a time, and picked ports are kept, only while the guard lives"]
 pub struct Serial(MutexGuard<'static, ()>);
 
@@ -90,27 +56,10 @@ impl Drop for Serial {
     }
 }
 
-/// The sockets behind the ports [`free_ports`] keeps, until the guard of
-/// [`serial`] they were picked under is let go.
 static PICKED: Mutex<Vec<TcpSocket>> = Mutex::new(Vec::new());
 
-/// `N` distinct free ports for the gateway the caller launches: each picked
-/// by a socket that binds port 0 with `SO_REUSEADDR` and never listens, the
-/// sockets bound at once so the kernel hands out different ports.
-///
-/// On Linux the sockets are kept until the caller lets go of [`serial`]. The
-/// kernel then hands a kept port to no other socket that asks for a free one
-/// and to no connection as its source port, a connect to it is refused, and
-/// the gateway, whose listeners set `SO_REUSEADDR` too, binds it and listens
-/// on it as on a free port. Released instead, a port was now and then handed
-/// to another process on a busy host before the gateway bound it, and the
-/// gateway was refused on a port its test did not hold. The crate's
-/// `RefusedAddress` holds a port the same way for a worker that never
-/// answers; held without `SO_REUSEADDR`, as its port is, a port could not be
-/// bound by the gateway.
-///
-/// Elsewhere a second socket cannot bind a port the first still holds, so
-/// the sockets are let go here and the gateway binds the ports moments later.
+/// On Linux the sockets are kept until [`serial`] is let go, so no other socket gets the port and a
+/// connect to it is refused; the gateway's `SO_REUSEADDR` listeners still bind it.
 pub fn free_ports<const N: usize>() -> [u16; N] {
     let sockets: [TcpSocket; N] = std::array::from_fn(|_| {
         let socket = TcpSocket::new_v4().expect("a TCP socket");
@@ -130,10 +79,8 @@ pub fn free_ports<const N: usize>() -> [u16; N] {
     ports
 }
 
-/// The common flags: the HTTP listener on `port`, the metrics listener on
-/// `metrics_port`, both on the loopback, and the log level whose lines the
-/// tests' verdicts read (`RUST_LOG` outranks it in the gateway, so the
-/// launchers remove it from the child's environment).
+/// `RUST_LOG` outranks the log level in the gateway, so the launchers remove it from the child's
+/// environment.
 pub fn base_args(port: u16, metrics_port: u16) -> Vec<String> {
     let ip = IP.to_string();
     [
@@ -153,10 +100,6 @@ pub fn base_args(port: u16, metrics_port: u16) -> Vec<String> {
     .to_vec()
 }
 
-/// Runs the gateway with the common flags on two fresh ports plus `args`,
-/// its output in `log_path`, until it exits, `until` is met (both ports are
-/// watched for a bind; the health probe goes to the HTTP port) or
-/// [`EXIT_TIMEOUT`] passes.
 pub fn launch(args: &[&str], until: Until, log_path: &Path) -> Launch {
     let _serial = serial();
     let [port, metrics_port] = free_ports();
@@ -216,11 +159,6 @@ pub fn launch_with(args: &[String], watch: &[u16], until: Until, log_path: &Path
     }
 }
 
-/// The log at `log_path` once it holds `line`, or the log as it stands when
-/// `timeout` passes first. A gateway's lines reach its log a moment after
-/// the event they report (its writer thread batches them, and is late on a
-/// busy host), so a verdict on a line waits for it, as the launches wait for
-/// a port, rather than reading the file once.
 pub fn log_with_line(log_path: &Path, line: &str, timeout: Duration) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -235,23 +173,12 @@ pub fn log_with_line(log_path: &Path, line: &str, timeout: Duration) -> Result<S
     }
 }
 
-/// A gateway a test starts and keeps running until it drops it, for the
-/// tests that drive a serving gateway (a request to its control plane, a
-/// file it reads again) rather than read its start-up refusals.
 pub struct Gateway {
     child: Child,
-    /// Its stdout and stderr, as a file: read with [`Gateway::log`] or
-    /// waited on with [`log_with_line`].
     pub log: PathBuf,
 }
 
 impl Gateway {
-    /// Starts the gateway with `args` as its complete flag list and a bare
-    /// environment (`PATH` alone: a credential must come from the flags or
-    /// the files they name), its output in `log`, and waits until
-    /// `GET /health` answers 200 on `addr`. A gateway that exits first, or
-    /// does not serve within [`EXIT_TIMEOUT`], fails the test with its log.
-    /// The caller holds [`serial`] from the moment it picked the ports.
     pub fn start(args: &[String], addr: SocketAddr, log: &Path) -> Self {
         let file = File::create(log).expect("log file");
         let child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
@@ -288,7 +215,6 @@ impl Gateway {
         }
     }
 
-    /// The log as it stands.
     pub fn log(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
@@ -301,9 +227,6 @@ impl Drop for Gateway {
     }
 }
 
-/// Whether the serving layer accepts `key` on a keyed serving route: the
-/// layer alone answers 401, and the route behind it answers for itself (a
-/// body error, since the probe sends none).
 pub fn serving_accepts(addr: SocketAddr, key: Option<&str>) -> bool {
     request(addr, "POST", "/v1/tokenize", key, None)
         .expect("the gateway answers")
@@ -311,9 +234,6 @@ pub fn serving_accepts(addr: SocketAddr, key: Option<&str>) -> bool {
         != 401
 }
 
-/// One `method path` request to `addr` over a connection closed with the
-/// response, with `key` as the bearer and `body` as a JSON body when given:
-/// the status and the response body, or `None` when nothing answered.
 pub fn request(
     addr: SocketAddr,
     method: &str,
@@ -350,8 +270,6 @@ pub fn request(
     Some((status, body))
 }
 
-/// Whether the gateway answers `GET /health` with 200 over `stream`, a
-/// connection to its port.
 fn answers_health(mut stream: TcpStream) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     if stream
@@ -365,8 +283,6 @@ fn answers_health(mut stream: TcpStream) -> bool {
     head[..read].starts_with(b"HTTP/1.1 200")
 }
 
-/// A connection to `addr` with the tests' read timeout; `None` when the
-/// kernel refuses it.
 pub fn connect(addr: SocketAddr) -> Option<TcpStream> {
     let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     stream
@@ -375,10 +291,6 @@ pub fn connect(addr: SocketAddr) -> Option<TcpStream> {
     Some(stream)
 }
 
-/// What a keep-alive GET for `path` got back: the response (the head and the
-/// `Content-Length` body), the connection closed or reset before a byte of
-/// response arrived, or the read timing out with the connection still open
-/// (which is not a closure, and fails a case that expects one).
 #[derive(Debug)]
 pub enum Reply {
     Answered(String),
@@ -386,8 +298,6 @@ pub enum Reply {
     TimedOut,
 }
 
-/// One keep-alive `GET path` on `stream` (no `Connection: close`), and what
-/// it got back.
 pub fn keep_alive_get<S: Read + Write>(stream: &mut S, path: &str) -> Reply {
     let _ = stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes());
     let mut bytes = Vec::new();
@@ -429,17 +339,10 @@ pub fn keep_alive_get<S: Read + Write>(stream: &mut S, path: &str) -> Reply {
     Reply::Answered(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Whether a reply is a 200.
 pub fn answered_200(reply: Reply) -> bool {
     matches!(reply, Reply::Answered(response) if response.starts_with("HTTP/1.1 200"))
 }
 
-/// A connection the gateway serves and keeps on `addr`: connected and answered
-/// 200 on `GET /health` within `within`, retried while the gateway refuses (a
-/// permit on its way back). The read answer proves the connection holds a
-/// permit, where a bare connect returns before the acceptor has admitted it.
-/// At the deadline the panic carries the gateway's log at `log`: a leaked
-/// permit shows as its refusal lines, which the retries alone would hide.
 pub fn served_connection(addr: SocketAddr, within: Duration, log: &Path) -> TcpStream {
     let deadline = Instant::now() + within;
     loop {

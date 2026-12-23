@@ -1,0 +1,23 @@
+shows: A has-room rule of capacity one and no headroom keeps the worker at one running and passes over the one at two.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  # A bound read under rather than at would leave no worker with room, and
+  # the rule, soft, would keep both: a and b would serve in turn.
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 6 }
+  - received: { a: 6, b: 0 }

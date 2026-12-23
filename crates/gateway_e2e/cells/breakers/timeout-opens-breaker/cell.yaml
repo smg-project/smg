@@ -1,0 +1,22 @@
+shows: One timed-out answer opens a breaker of threshold 1, and round-robin then sends every request to the other worker.
+
+# Every answer of slow takes longer than the gateway waits, so it ends 504.
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: fast
+
+script:
+  # Two in turn: one reaches each worker, whichever comes first.
+  - send: { as: trip, count: 2 }
+  - send: { as: after, count: 8 }
+
+expect:
+  - answers: { of: trip, status: { 200: 1, 504: 1 } }
+  - answers: { of: trip, only: 504, status: 504, code: call_upstream_timeout }
+  # Round-robin alone would give slow four of these.
+  - answers: { of: after, status: 200, worker: { fast: 8 } }
+  - received: { slow: 1, fast: 9 }

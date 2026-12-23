@@ -1,0 +1,9 @@
+# A worker has room while it holds at most 10000 resident tokens.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.resident_tokens: 1 }
+          capacity_per_worker: 10000
+    pick: round-robin

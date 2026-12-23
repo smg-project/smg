@@ -1,0 +1,29 @@
+shows: When the only labelled worker is overloaded, the request falls back to it and never to an idle unlabelled worker.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the spec's load limit.
+  - state_load: { worker: long, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: long, running: 1, waiting: 8 }
+  - send: { as: over, count: 4 }
+
+expect:
+  - answers:
+      of: over
+      status: 200
+      worker: { long: 4 }
+  - received: { long: 4, a: 0, b: 0 }
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 4
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0

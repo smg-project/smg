@@ -1,6 +1,3 @@
-//! The registration of a worker as a workflow: the steps of it that stand in
-//! this crate, in this crate's order.
-
 use std::{sync::Arc, time::Duration};
 
 use wfaas::{BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, WorkflowDefinition};
@@ -16,43 +13,33 @@ use super::{
 };
 use crate::settings::RegistrationSettings;
 
-/// The id of the registration workflow.
 pub const WORKER_REGISTRATION_WORKFLOW: &str = "worker_registration";
-/// The id of the step that settles how a worker is spoken to: HTTP, and in
-/// which version, or gRPC.
+/// The id of the step that settles how a worker is spoken to: HTTP (and which version) or gRPC.
 pub const DETECT_CONNECTION_MODE_STEP: &str = "detect_connection_mode";
 /// The id of the step that tells which runtime a worker runs.
 pub const DETECT_RUNTIME_STEP: &str = "detect_backend";
-/// The id of the step that reads what a worker's engine reports about
-/// itself.
+pub(super) const DETECT_RUNTIME_TIMEOUT_SECS: u64 = 10;
+/// The id of the step that reads what a worker's engine reports about itself.
 pub const DISCOVER_METADATA_STEP: &str = "discover_metadata";
 /// The id of the step that reads a worker's data-parallel (DP) shape.
 pub const DISCOVER_DP_STEP: &str = "discover_dp_info";
 
-/// The host's steps that this crate's steps of a registration wait on, one
-/// field a gate. A gate names a step the host adds to the workflow; the
-/// engine refuses a definition whose gate names a step nobody added.
+/// The engine refuses a definition whose gate names a step nobody added.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegistrationGates {
-    /// The host's step that ends before the connection detection starts, for
-    /// a host that settles something about the worker first. With none, the
-    /// detection opens the workflow.
+    /// With none, the connection detection opens the workflow.
     pub detection: Option<&'static str>,
-    /// The host's step that ends before creation starts. With none, creation
-    /// waits on the DP read. The named step must itself wait on the DP read,
-    /// directly or through a chain of the host's own steps: creation reads
-    /// the DP shape, and a step beside the DP read races it for the run's data.
+    /// The step must itself wait on the DP read, since creation reads the DP shape and a step
+    /// beside the DP read races it for the run's data.
     pub creation: Option<&'static str>,
 }
 
 /// How many times a step that polls a starting worker tries.
 ///
-/// Startup detection polls the starting worker every
-/// `startup_check_interval_secs` until `startup_timeout_secs` elapses. The
-/// attempt budget is derived from that cadence (reserving 10% of the timeout
-/// for workflow overhead like step transitions) so the two knobs stay
-/// consistent: total wait ≈ attempts × check interval ≈ startup timeout. A
-/// floor keeps a very short timeout retrying a few times.
+/// Startup detection polls every `startup_check_interval_secs` until `startup_timeout_secs`
+/// elapses. The budget is derived from that cadence, reserving 10% of the timeout for
+/// workflow overhead such as step transitions: attempts × interval ≈ the timeout. A floor
+/// keeps a very short timeout retrying a few times.
 pub fn startup_attempts(settings: &RegistrationSettings) -> u32 {
     const EFFECTIVE_TIMEOUT_FACTOR: f64 = 0.9;
     const MIN_ATTEMPTS: u32 = 3;
@@ -62,25 +49,8 @@ pub fn startup_attempts(settings: &RegistrationSettings) -> u32 {
     ((effective_timeout / interval_secs).ceil() as u32).max(MIN_ATTEMPTS)
 }
 
-/// The worker side of a registration: the connection detection, polled at
-/// the startup cadence of `settings`, the runtime detection behind it with
-/// the same budget of attempts, the metadata read, the DP read, and then
-/// creation. The DP read asks the worker nothing: it takes the shape from
-/// the labels the metadata read left and from the spec, on every
-/// registration. Creation waits on the DP read or the host's creation gate.
-///
-/// The startup delay, the time a worker is left alone before its first
-/// probe, stands on the step that opens the workflow. With
-/// `gates.detection` named that step is the host's, and the host sets the
-/// delay there; the detection then waits on it and carries none. With no
-/// gate the detection opens the workflow and carries the delay.
-///
-/// The engine runs a step on a copy of the run's data and writes the whole
-/// copy back, unless the step skipped. Two steps that wait on one step can
-/// run at once, and the copy written last then replaces what the other
-/// step wrote. So a host hangs each step of its own that writes the data
-/// in this one chain, never beside a step of it: ahead of creation as its
-/// gate, behind creation, or behind another step of its own.
+/// The engine writes each step's whole data copy back unless the step skipped, so a host hangs each
+/// data-writing step in this chain; one beside it may touch only workers these steps skip.
 pub fn worker_registration_workflow<H: WorkflowHost>(
     settings: &RegistrationSettings,
     gates: RegistrationGates,
@@ -92,7 +62,6 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
     )
     .with_retry(RetryPolicy {
         max_attempts: startup_attempts(settings),
-        // Poll the starting worker at the configured startup cadence.
         backoff: BackoffStrategy::Fixed(Duration::from_secs(settings.startup_check_interval_secs)),
     })
     .with_timeout(Duration::from_secs(settings.startup_timeout_secs))
@@ -122,8 +91,8 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
                     max: Duration::from_secs(5),
                 },
             })
-            .with_timeout(Duration::from_secs(10))
-            .with_failure_action(FailureAction::ContinueNextStep)
+            .with_timeout(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS))
+            .with_failure_action(FailureAction::FailWorkflow)
             .depends_on(&[DETECT_CONNECTION_MODE_STEP]),
         )
         .add_step(

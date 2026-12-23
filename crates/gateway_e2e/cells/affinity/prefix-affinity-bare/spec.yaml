@@ -1,0 +1,12 @@
+# The bare prefix-affinity scorer ahead of least load: a prompt held by one worker goes back there.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

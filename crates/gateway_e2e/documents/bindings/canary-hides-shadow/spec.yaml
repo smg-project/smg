@@ -1,0 +1,9 @@
+apiVersion: smg.policy/v1
+profiles:
+  main: { pick: round-robin }
+  trial: { pick: random }
+  mirror: { pick: passthrough }
+bindings:
+  - profile: main
+    shadow: mirror
+    canary: { profile: trial, percent: 100 }

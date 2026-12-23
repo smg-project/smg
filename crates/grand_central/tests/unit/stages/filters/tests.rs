@@ -4,8 +4,8 @@ use crate::{
     stages::scorers::tests::{candidate, kept},
 };
 
-/// The five filters of `filters.rs` a set names, by bit: what the cases of the
-/// folded test walk, here and in the engine's.
+mod busy_checks;
+
 pub(crate) fn filters_of(set: u8) -> Vec<Box<dyn Filter>> {
     let all: [fn() -> Box<dyn Filter>; 5] = [
         || Box::new(Healthy),
@@ -109,10 +109,6 @@ fn the_fast_capacity_test_agrees_with_the_full_pass() {
 
 #[test]
 fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
-    // One row every filter keeps, then a row each refusal takes alone:
-    // the four health bits, the overload bit, the capacity bit, the
-    // room bit, a row the request tried, one the host excluded and one
-    // the host's mask names.
     let mut pool: Vec<Candidate> = (0..11)
         .map(|position| Candidate {
             has_capacity: true,
@@ -120,8 +116,6 @@ fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
             ..candidate(position, 0)
         })
         .collect();
-    // The ready row holds the session hit: a flag of the row's word that
-    // none of these filters reads.
     pool[0].session_hit = true;
     pool[1].health.healthy = false;
     pool[2].health.breaker_open = true;
@@ -171,8 +165,6 @@ fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
                 let folded = tests.keeps(&facts, c, cx) && !(masked && cx.masks(c.position));
                 assert_eq!(folded, each, "set {set:#07b}, row {}, {cx:?}", c.position);
                 refused[c.position as usize] += u32::from(!each);
-                // The set less its soft tests answers as the filters that
-                // say they are hard, each asked.
                 let mut hard = filters.iter().filter(|f| !f.soft());
                 let each = hard.all(|f| f.keep(&facts, c, cx));
                 let folded = tests.hard().keeps(&facts, c, cx) && !(masked && cx.masks(c.position));
@@ -180,8 +172,6 @@ fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
             }
         }
     }
-    // The ready row is kept under every set and scope, and each other
-    // row is refused under some.
     assert_eq!(refused[0], 0);
     assert!(refused[1..].iter().all(|&times| times > 0), "{refused:?}");
 }
@@ -189,9 +179,8 @@ fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
 #[test]
 fn a_rows_eight_flags_are_one_word() {
     use std::{array, mem::offset_of};
-    // Every flag of the health record is named: one it gains does not
-    // compile here until `row_word`'s packing and the masks are looked
-    // at again.
+    // Every flag of the health record is named, so a new flag fails to compile until `row_word`'s
+    // packing and the masks are revisited.
     let none = Health::default();
     let Health {
         healthy: _,
@@ -216,7 +205,6 @@ fn a_rows_eight_flags_are_one_word() {
         ],
         array::from_fn::<usize, 8, _>(|i| at + i),
     );
-    // And the word holds each flag in its own byte, in that order.
     let health = |health| Candidate {
         health,
         ..Candidate::default()
@@ -262,8 +250,6 @@ fn a_rows_eight_flags_are_one_word() {
 
 #[test]
 fn a_filter_of_a_hosts_folds_its_profile_into_no_row_test() {
-    /// A host's filter around the health filter: the same word on every
-    /// row, and a type the engine does not hold.
     #[derive(Debug)]
     struct Hosted(Healthy);
     impl Filter for Hosted {
@@ -297,8 +283,6 @@ fn the_healthy_filter_reads_the_hosts_mask_beside_the_rows_own_bits() {
         ..Constraints::default()
     };
     assert!(!cx.masks(0) && cx.masks(1) && cx.masks(3) && !cx.masks(4));
-    // Row by row and over the whole pool, one answer: a row's own bits
-    // refuse it, and so does the mask.
     let row_by_row: Vec<u32> = pool
         .iter()
         .filter(|row| Healthy.keep(&facts, row, &cx))
@@ -308,7 +292,6 @@ fn the_healthy_filter_reads_the_hosts_mask_beside_the_rows_own_bits() {
     Healthy.retain(&facts, &pool, &cx, &mut whole);
     assert_eq!(row_by_row, [0, 2, 5]);
     assert_eq!(whole, row_by_row);
-    // Under no veto the mask refuses nobody.
     let mut whole = kept(6);
     Healthy.retain(&facts, &pool, &Constraints::default(), &mut whole);
     assert_eq!(whole, [0, 1, 2, 3, 5]);

@@ -1,0 +1,25 @@
+shows: With strip_lineage, every turn and retry of a conversation shares the key of the conversation and stays on its worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # conv, then conv_t0_r1 to conv_t3_r1, then conv_t0 to conv_t3: each keys
+  # as conv. Read whole, eight keys would be placed in turn.
+  - send: { as: conversation, headers: { x-conv: conv } }
+  - send: { as: retries, count: 4, headers: { x-conv: "conv_t${n}_r1" } }
+  - send: { as: turns, count: 4, headers: { x-conv: "conv_t${n}" } }
+  # A suffix that is no turn stays: a new key each time, in turn.
+  - send: { as: others, count: 4, headers: { x-conv: "conv_x${n}" } }
+
+expect:
+  - answers: { of: conversation, status: 200 }
+  - answers: { of: retries, status: 200, one_worker: true }
+  - answers: { of: turns, status: 200, one_worker: true }
+  - answers: { of: others, status: 200, worker: { a: 2, b: 2 } }
+  # conv and the four others: a retry or a turn keyed apart from conv
+  # would add a key.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 5

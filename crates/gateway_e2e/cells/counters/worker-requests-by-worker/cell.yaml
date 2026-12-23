@@ -1,0 +1,33 @@
+shows: The gateway's request counter of each worker reads exactly what that worker received of the gateway, and none of the requests sent to it directly.
+
+workers:
+  - name: a
+    args: [--context-length, "32768"]
+  - name: b
+    args: [--context-length, "32768"]
+  - name: long
+    args: [--context-length, "65536"]
+
+script:
+  - send: { as: turns, count: 6 }
+  - send: { as: pinned, count: 3, headers: { x-pin: long } }
+  # Past the gateway: `b` counts these itself, and the gateway does not.
+  - send: { as: direct, to: b, count: 4 }
+
+expect:
+  - answers: { of: turns, status: 200, worker: { a: 2, b: 2, long: 2 }, in_turn: true }
+  - answers: { of: pinned, status: 200, worker: { long: 3 } }
+  - answers: { of: direct, status: 200 }
+  - received: { a: 2, b: 2, long: 5 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${a}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${b}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${long}" }
+      is: 5

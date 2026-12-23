@@ -1,12 +1,5 @@
-//! A seat's holder counts picks and sheds before it takes the ring lock.
-//! The lock holds a push or a scan of the seat's recent decisions.
-//!
-//! The engine in a gateway's own process counts on each calling thread and
-//! keeps one ring a document (`InProcess::explained`).
-//!
-//! Its child modules:
-//! - `json`: a kept decision as JSON, under the contract's field names.
-//! - `shadow`: a binding's shadow profile next to a live decision.
+//! A seat's holder counts picks and sheds before locking the ring for one push; a reader locks it
+//! for one scan.
 
 #![cfg_attr(
     not(any(test, feature = "in-process")),
@@ -33,54 +26,34 @@ use crate::{
 mod json;
 pub(crate) mod shadow;
 
-/// The maximum records a decider holds.
 const SLOTS: usize = 1_024;
 
-/// The decision a door returned, kept by gateway and request fingerprint.
+/// A sampled decision keyed by gateway and request fingerprint. The record omits the raw
+/// request ID, routing value, session key, headers, prompt and credentials.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecisionRecord {
-    /// The decision and its trace, which carries the generation. A request
-    /// that one pick of a picker decided in a gateway's own process is kept
-    /// as that pick: its trace is a drawn pick's, with one target and no
-    /// survivor counted.
+    /// The trace carries the generation. When one pick decides an in-process request,
+    /// its drawn pick trace has one target and no survivors counted.
     pub decision: Decision,
-    /// The position in that generation of the binding the decision ran
-    /// under, if one matched. A decode decided after its prefill ran
-    /// under its pair's binding, whatever phase the call stated.
+    /// A decode decided after prefill uses the pair's binding regardless of the stated phase.
     pub binding: Option<u32>,
-    /// The instant the request was taken.
     pub at: Instant,
-    /// What the binding's shadow said beside the decision, where one
-    /// was due.
     pub shadow: Option<ShadowKind>,
-    /// The first target of the shadow's pick.
     pub shadow_target: Option<WorkerId>,
-    /// What the decode side's shadow said beside a pair's decode, where
-    /// one was due. A pair's prefill side reads in `shadow`.
     pub decode_shadow: Option<ShadowKind>,
-    /// The first target of the decode side's shadow.
     pub decode_shadow_target: Option<WorkerId>,
     gateway: GatewayId,
     request: u64,
 }
 
-/// The names of a sampled decision, from the generation that decided.
+/// The plan, profile, picker, filter and scorer names a decision ran under, from its generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecisionNames {
-    /// The binding's plan, spelled as in the policy document.
     pub plan: &'static str,
-    /// The profile named by the trace. This and the stage names are empty
-    /// where the decision was made ahead of every profile, or the trace's
-    /// profile is outside a pair's binding. Under the `single` plan the
-    /// trace's profile is named whichever profile the binding names: a
-    /// request may name its own there (`override: allowed`).
     pub profile: String,
-    /// The profile's picker.
     pub picker: String,
-    /// The profile's filters, in their declared order.
     pub filters: Vec<String>,
-    /// The profile's scorers, in their declared order.
     pub scorers: Vec<String>,
 }
 
@@ -105,15 +78,7 @@ impl DecisionRecord {
         let Some(at) = trace.made_under() else {
             return Some(names);
         };
-        // A single request may name its profile, and its binding's canary
-        // may decide it: its trace then names a profile of the document
-        // that is not the binding's own.
-        let named = || {
-            let named = engine.profiles().get(usize::from(at));
-            let named = named.filter(|_| binding.plan == Plan::Single);
-            named.map(|profile| &**profile)
-        };
-        if let Some(profile) = engine.profile_under(binding, at).or_else(named) {
+        if let Some(profile) = engine.profile_under(binding, at) {
             names.profile.clone_from(&profile.name);
             profile.picker.name().clone_into(&mut names.picker);
             names.filters = profile
@@ -131,9 +96,7 @@ impl DecisionRecord {
     }
 }
 
-/// A decider's count toward its next sample, kept under one term and
-/// generation. An engine that has no term counts under the number of its
-/// document.
+/// A decider without a term uses its document number as the sampling term.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SampleCount {
     term: u64,
@@ -142,8 +105,6 @@ pub(crate) struct SampleCount {
 }
 
 impl SampleCount {
-    /// A count that has counted nothing: what a thread's own count starts
-    /// as.
     #[cfg(feature = "in-process")]
     pub(crate) const NEW: Self = Self {
         term: 0,
@@ -157,8 +118,6 @@ impl SampleCount {
         matches!(decision, Decision::Pick(_) | Decision::Shed(_)) && self.steps(term, engine)
     }
 
-    /// Counts one pick or shed its caller holds, as [`Self::keeps`] counts
-    /// one: for a pick that is counted ahead of the decision that names it.
     pub(crate) fn steps(&mut self, term: u64, engine: &Engine) -> bool {
         let generation = engine.generation();
         if self.term != term || self.generation != generation {
@@ -177,8 +136,6 @@ impl SampleCount {
     }
 }
 
-/// A seat's recent decisions. The seat's holder counts separately and
-/// takes the ring lock to push. A reader takes it for one scan.
 #[derive(Debug, Default)]
 pub(crate) struct Samples {
     records: VecDeque<DecisionRecord>,
@@ -186,11 +143,6 @@ pub(crate) struct Samples {
 }
 
 impl Samples {
-    /// Pushes one record, allocating the ring on its first write. A new
-    /// lead starts with an empty ring. `binding` is the position of the
-    /// binding the decision ran under. The argument behind it is the
-    /// instant the request was taken, the gateway that asked and the
-    /// request's id as stated.
     #[cold]
     pub(crate) fn push(
         &mut self,
@@ -217,7 +169,6 @@ impl Samples {
         if self.records.len() == SLOTS {
             self.records.pop_front();
         }
-        // A single's shadow, or a pair's by its two sides.
         let [prefill, decode] = sides;
         self.records.push_back(DecisionRecord {
             decision: *decision,
@@ -232,7 +183,6 @@ impl Samples {
         });
     }
 
-    /// The last record of this key at the seat, from the lead being read.
     pub(crate) fn find(
         &self,
         term: u64,

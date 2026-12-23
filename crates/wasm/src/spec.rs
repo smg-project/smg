@@ -1,8 +1,3 @@
-//! WebAssembly Interface Bindings and Type Conversions
-//!
-//! Contains wasmtime component bindings generated from interface definitions,
-//! and helper functions to convert between Axum HTTP types and interface types.
-
 use axum::http::{header, HeaderMap, HeaderValue};
 
 wasmtime::component::bindgen!({
@@ -12,7 +7,7 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
-/// Build WebAssembly headers from Axum HeaderMap
+/// The entries of `headers` as WASM headers, leaving out any whose value is not visible ASCII.
 pub fn build_wasm_headers_from_axum_headers(
     headers: &HeaderMap,
 ) -> Vec<smg::gateway::middleware_types::Header> {
@@ -28,12 +23,12 @@ pub fn build_wasm_headers_from_axum_headers(
     wasm_headers
 }
 
-/// Apply ModifyAction header modifications to Axum HeaderMap
+/// Applies `modify` to `headers`: sets, then appends, then removes the headers it names, skipping
+/// any name or value that does not parse.
 pub fn apply_modify_action_to_headers(
     headers: &mut HeaderMap,
     modify: &smg::gateway::middleware_types::ModifyAction,
 ) {
-    // Apply headers_set
     for header_mod in &modify.headers_set {
         if let (Ok(name), Ok(value)) = (
             header_mod.name.parse::<header::HeaderName>(),
@@ -42,7 +37,6 @@ pub fn apply_modify_action_to_headers(
             headers.insert(name, value);
         }
     }
-    // Apply headers_add
     for header_mod in &modify.headers_add {
         if let (Ok(name), Ok(value)) = (
             header_mod.name.parse::<header::HeaderName>(),
@@ -51,7 +45,6 @@ pub fn apply_modify_action_to_headers(
             headers.append(name, value);
         }
     }
-    // Apply headers_remove
     for name_str in &modify.headers_remove {
         if let Ok(name) = name_str.parse::<header::HeaderName>() {
             headers.remove(name);

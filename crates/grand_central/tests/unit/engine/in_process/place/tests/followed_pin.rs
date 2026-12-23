@@ -1,8 +1,3 @@
-//! A keyed request that follows its key's pin by the short path: no request
-//! is made and no lease is issued, under a document whose session table
-//! alone takes a word of one. Its placement owes that table its send all
-//! the same, as a leased one does.
-
 use super::{
     binding_labels::{holding, six},
     overriding::went,
@@ -16,20 +11,14 @@ use crate::{
     tracking::lease::TransportClass,
 };
 
-/// The key every case of this file states.
 const KEY: &str = "talk-1";
 
-/// What a case says of a placement's request to its engine: its send, or
-/// its end alone.
 type Word = fn(&mut Placement<'_>);
 
-/// An end with nothing amiss.
 fn fine() -> Outcome {
     Outcome::reported(200, TransportClass::Ok)
 }
 
-/// The session of [`KEY`] under the cases' model, as a request made states
-/// it.
 fn session() -> Session {
     let facts = RequestFacts {
         model: MODEL,
@@ -40,14 +29,11 @@ fn session() -> Session {
     facts.session()
 }
 
-/// What the engine's table holds of [`KEY`]: its pins and when it forgets
-/// the key.
 fn held(engine: &InProcess) -> Option<(SessionPins, SessionExpiry)> {
     let spec = engine.standing_spec();
     spec.engine().sessions().held(session())
 }
 
-/// The `manual` preset, its rule edited by `edit`.
 fn manual(edit: impl FnOnce(&mut SessionsSpec)) -> &'static InProcess {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
@@ -55,13 +41,8 @@ fn manual(edit: impl FnOnce(&mut SessionsSpec)) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// What a stage beside the session table was told at each lease's issue:
-/// the session the lease states, and the table's word of its pick.
 type Told = Arc<Mutex<Vec<(Session, SessionVerdict)>>>;
 
-/// A picker that takes every word of a lease and keeps what each issue
-/// states of its session. No binding of the cases names its profile, so
-/// it picks for no request.
 #[derive(Debug)]
 struct Listens(Told);
 
@@ -93,10 +74,6 @@ impl Picker for Listens {
     }
 }
 
-/// The `manual` preset beside a profile no binding names, whose picker
-/// takes every word of a lease ([`Listens`]): a stage beside the session
-/// table hears each lease of the document. What it was told comes with
-/// the engine.
 fn heard_beside() -> (&'static InProcess, Told) {
     let told = Told::default();
     let lent = Arc::clone(&told);
@@ -120,7 +97,6 @@ fn heard_beside() -> (&'static InProcess, Told) {
     (engine, told)
 }
 
-/// A request of [`KEY`] over `members`.
 fn keyed(members: &PublishedList) -> PlaceRequest<'_> {
     const HEADERS: [(&str, &str); 1] = [(MANUAL_SESSION_HEADER, KEY)];
     PlaceRequest {
@@ -129,8 +105,6 @@ fn keyed(members: &PublishedList) -> PlaceRequest<'_> {
     }
 }
 
-/// Places a first request of [`KEY`] and says its send: the key's claim is
-/// confirmed, and the key stands settled on the worker answered.
 fn pinned(engine: &'static InProcess, members: &PublishedList) -> WorkerId {
     let mut first = engine.place(&keyed(members)).expect("a placement");
     assert!(first.owes_events(), "a claim's lease is owed its send");
@@ -138,10 +112,6 @@ fn pinned(engine: &'static InProcess, members: &PublishedList) -> WorkerId {
     first.id()
 }
 
-/// A key's first request claims a worker under a lease, and its send
-/// confirms the claim. Each request of the key behind it follows the pin by
-/// the short path: the same worker, and no lease. Its placement owes its
-/// send and then its end, as a leased one does, and nothing behind the end.
 #[test]
 fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
     let engine = manual(|_| {});
@@ -163,17 +133,10 @@ fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
     assert_eq!(pins, Some([home, WorkerId(0)]));
 }
 
-/// A placement names the routing value its document derived in the clear,
-/// and a request that follows its key's pin with none made names it too.
-/// Here the view takes the key from the request's own id, which leaves
-/// so: the first request, made and leased, and each one that follows the
-/// pin name the one value.
 #[test]
 fn a_followed_pin_names_the_key_its_document_derived() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.rule_mut(0);
-    rule.expect("the stock rule").sticky_header = String::new();
     document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
@@ -196,15 +159,6 @@ fn a_followed_pin_names_the_key_its_document_derived() {
     assert_eq!(next.routing_key, Some(KEY), "the followed pin names it");
 }
 
-/// The table reads the same behind a followed pin as behind the leased
-/// road's dispatch, by a read of the table both ways. Under a rule with no
-/// TTL the key's entry holds no date a read moves, so the two are compared
-/// whole. A first attempt follows the pin by the short path, and its send
-/// writes nothing while the key stands settled: the entry reads the same
-/// ahead of the send and behind it. A later attempt of the same key is made
-/// and leased, as every keyed request was, and its dispatch leaves the
-/// entry as it stood too. The two placements name one worker, one profile
-/// and one overlap.
 #[test]
 fn a_followed_pin_leaves_the_table_as_the_leased_road_leaves_it() {
     let engine = manual(|rule| (rule.ttl_s, rule.sweep_s) = (u32::MAX, u32::MAX));
@@ -236,9 +190,6 @@ fn a_followed_pin_leaves_the_table_as_the_leased_road_leaves_it() {
     assert_eq!(held(engine), stood, "its dispatch leaves the entry too");
 }
 
-/// A key whose claim no send confirmed is not settled: its next request is
-/// made and leased, and follows the claim as before. Its send confirms the
-/// claim, and the request behind it takes the short path.
 #[test]
 fn a_key_whose_claim_stands_is_made_and_leased() {
     let engine = manual(|_| {});
@@ -256,11 +207,6 @@ fn a_key_whose_claim_stands_is_made_and_leased() {
     );
 }
 
-/// A pin whose worker is not eligible is not followed by the short path:
-/// the request is made, and the rule places the key on another worker under
-/// a lease, as before. Two such workers. One whose breaker is open cannot
-/// be sent to. One under the overload veto is ready all the same: the
-/// follow's own test of the pin is all that leaves it.
 #[test]
 fn a_pin_that_is_not_eligible_takes_the_whole_pass() {
     let left = |veto: fn(&Arc<dyn Worker>), what: &str| {
@@ -285,16 +231,6 @@ fn a_pin_that_is_not_eligible_takes_the_whole_pass() {
     left(overload, "the overload veto");
 }
 
-/// A claim that lands between a followed request and its send is answered
-/// by that send, as a lease's dispatch answers it. The key holds two pins,
-/// and a first attempt follows the first of them. A later attempt that
-/// tried both claims a third worker, and under the rule's recovery the
-/// claim takes the first pin's place. The followed request's send puts its
-/// worker back among the pins: the key was served there. Where the later
-/// attempt's commit then fails, the key keeps the worker that served it.
-///
-/// An end said of a send that was never said says the send first, as a
-/// lease's end does: the table reads the same behind either word.
 #[test]
 fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
     let words: [(&str, Word); 2] = [
@@ -309,8 +245,6 @@ fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
         let members = PublishedList::new(Arc::clone(&list));
         let pins = || held(engine).map(|(pins, _)| pins);
 
-        // Two pins: the key's first worker, and the one a request moved to
-        // while the first stood under the overload veto.
         let home = pinned(engine, &members);
         let at = list
             .iter()
@@ -331,8 +265,6 @@ fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
         assert_eq!(followed.id(), home, "the first pin is followed");
         assert!(!followed.leased(), "under no lease");
 
-        // A later attempt that tried both pins: the rule claims a third
-        // worker.
         let tried = [home, second];
         let retry = PlaceRequest {
             attempt: 1,
@@ -354,8 +286,7 @@ fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
             "{what} puts the worker the request went to back"
         );
 
-        // The later attempt's commit fails, as its lease's release says
-        // it: the claim goes, and the key keeps the worker that served it.
+        // Model the lease release after a failed retry commit by removing its claim.
         let spec = engine.standing_spec();
         let table = spec.engine().sessions();
         table.move_claim(session(), third, WorkerId(0), 0);
@@ -363,16 +294,6 @@ fn a_claim_between_a_follow_and_its_send_is_answered_by_the_send() {
     }
 }
 
-/// The short path follows a pin only where its place and its document let
-/// it. A rule that holds a cap counts a key's requests, a document that
-/// keeps a sample keeps a decision whole, and a stage beside the session
-/// table that takes a word of every lease is told each. Under each of the
-/// three the key's every request is made and leased, and keeps its worker.
-///
-/// The stage is told each lease as a request made states it: with its
-/// key's session, and the table's word of the pick. A pin followed ahead
-/// of a making would be leased under such a document too, as a pick the
-/// short path notes, and that lease states no session.
 #[test]
 fn a_place_or_a_document_that_asks_more_makes_every_keyed_request() {
     let capped = manual(|rule| rule.inflight_cap = 4);
@@ -411,12 +332,6 @@ fn a_place_or_a_document_that_asks_more_makes_every_keyed_request() {
     );
 }
 
-/// A document that holds a labelled place beside the rule's place asks
-/// every request a decision first: no request of it is asked its key ahead
-/// of its maker, so none follows a pin with no request made. A keyed
-/// request of the rule's place is made and leased there, as before, and
-/// keeps its worker. A request of the labelled place is made and held to
-/// the workers that carry its label, in turn.
 #[test]
 fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     let preset = PolicySpec::preset("manual").expect("a built-in preset");
@@ -462,14 +377,6 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     );
 }
 
-/// A document may hold both kinds of a rule's place: one where the rule's
-/// assignment decides a request with no key, and one where the profile's
-/// picker does. A keyed request of the first follows its settled pin. One
-/// of the second is made and leased, as before: its place lets no pin be
-/// followed ahead of a making. Both hold over one list whose word is the
-/// second model's: a request of the first finds its place by its model.
-/// Its session is made from its own name, and not from the fingerprint
-/// the list keeps of the second model's: its first request claims.
 #[test]
 fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
     let preset = PolicySpec::preset("manual").expect("a built-in preset");
@@ -497,7 +404,6 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
         headers: &HEADERS,
         ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
     };
-    // The picker's place, whose model's word the list keeps.
     let mut turn = engine.place(&of("turns-1")).expect("a placement");
     assert!(turn.owes_events(), "a claim's lease is owed its send");
     turn.sent(Side::Single);
@@ -507,7 +413,6 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
         assert!(next.leased(), "a picker's place: made and leased");
         next.sent(Side::Single);
     }
-    // The rule's own place, of another model than the list's word.
     let mut home = engine.place(&of(MODEL)).expect("a placement");
     assert!(home.leased(), "a claim's lease is owed its send");
     home.sent(Side::Single);
@@ -517,5 +422,118 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
         assert!(!next.leased(), "a followed pin holds no lease");
         assert!(next.owes_events(), "and owes its send");
         next.sent(Side::Single);
+    }
+}
+
+#[test]
+fn a_followed_pin_reports_its_send_once_through_every_end() {
+    #[derive(Clone, Copy)]
+    enum EndKind {
+        DroppedUnsent,
+        SentThenEnded,
+        EndedUnsent,
+        SideDroppedUnsent,
+        SideSentThenDropped,
+    }
+
+    let cases = [
+        (EndKind::DroppedUnsent, false, "dropped unsent"),
+        (EndKind::SentThenEnded, true, "sent then ended"),
+        (EndKind::EndedUnsent, true, "ended unsent"),
+        (EndKind::SideDroppedUnsent, false, "side dropped unsent"),
+        (EndKind::SideSentThenDropped, true, "side sent then dropped"),
+    ];
+    for (kind, expects_send, label) in cases {
+        let engine = manual(|rule| rule.recovery = Recovery::Original);
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        let pins = || held(engine).map(|(pins, _)| pins);
+
+        let home = pinned(engine, &members);
+        let at = list
+            .iter()
+            .position(|worker| worker_id(worker.as_ref()) == home)
+            .expect("pinned worker stands in the list");
+        assert!(list[at].set_overloaded(true));
+        let mut moved = engine.place(&keyed(&members)).expect("a placement");
+        moved.sent(Side::Single);
+        let second = moved.id();
+        assert!(list[at].set_overloaded(false));
+        assert_eq!(pins(), Some([home, second]));
+
+        let mut followed = engine.place(&keyed(&members)).expect("a placement");
+        assert_eq!(followed.id(), home);
+        assert!(!followed.leased() && followed.owes_events());
+
+        let tried = [home, second];
+        let retry = PlaceRequest {
+            attempt: 1,
+            tried: &tried,
+            ..keyed(&members)
+        };
+        let claimed = engine.place(&retry).expect("a placement");
+        let third = claimed.id();
+        assert_eq!(pins(), Some([second, third]));
+
+        let forget_home = || {
+            engine
+                .standing_spec()
+                .engine()
+                .sessions()
+                .forget_workers(&[home]);
+            assert_eq!(
+                pins(),
+                Some([third, WorkerId(0)]),
+                "{label}: home forgotten"
+            );
+        };
+
+        match kind {
+            EndKind::DroppedUnsent => drop(followed),
+            EndKind::SentThenEnded => {
+                followed.sent(Side::Single);
+                assert!(followed.owes_events());
+                assert_eq!(pins(), Some([third, home]), "{label}: sent restores pin");
+                forget_home();
+                followed.sent(Side::Single);
+                followed.ended(Side::Single, fine());
+                assert!(!followed.owes_events());
+                drop(followed);
+            }
+            EndKind::EndedUnsent => {
+                followed.ended(Side::Single, fine());
+                assert!(!followed.owes_events());
+                assert_eq!(pins(), Some([third, home]), "{label}: end restores pin");
+                forget_home();
+                followed.sent(Side::Single);
+                followed.ended(Side::Single, fine());
+                drop(followed);
+            }
+            EndKind::SideDroppedUnsent => {
+                let (side, decode) = followed.kept().sides();
+                assert!(decode.is_none());
+                drop(side);
+            }
+            EndKind::SideSentThenDropped => {
+                let (mut side, decode) = followed.kept().sides();
+                assert!(decode.is_none());
+                side.sent();
+                assert_eq!(
+                    pins(),
+                    Some([third, home]),
+                    "{label}: side sent restores pin"
+                );
+                forget_home();
+                side.sent();
+                drop(side);
+            }
+        }
+
+        let expected = if expects_send {
+            Some([third, WorkerId(0)])
+        } else {
+            Some([second, third])
+        };
+        assert_eq!(pins(), expected, "{label}");
     }
 }

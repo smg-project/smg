@@ -13,13 +13,10 @@ use crate::{
 };
 
 impl WorkerObjects {
-    /// [`Self::stating`] the default thresholds of a start, for a case that
-    /// sets no others.
     pub(in crate::service::controller) fn new(store: Arc<MemoryStore>) -> Self {
         Self::stating(store, Config::DEFAULT_WORKER_OVERLOAD, FoundDial::default())
     }
 
-    /// The holder, for a case that reads what stands.
     pub(in crate::service::controller) fn objects(&self) -> &Objects<Members> {
         &self.objects
     }
@@ -38,23 +35,17 @@ fn facts(incarnation: u64, dp_size: u16) -> WorkerFacts {
     }
 }
 
-/// A replica's store and its worker objects.
 fn replica() -> (Arc<MemoryStore>, WorkerObjects) {
     let store = Arc::new(MemoryStore::default());
     let workers = WorkerObjects::new(Arc::clone(&store));
     (store, workers)
 }
 
-/// Lay `facts` through the holder, as a registration call lays them.
 fn register(store: &MemoryStore, workers: &WorkerObjects, facts: WorkerFacts) {
     let change = workers.objects().upsert(store, facts, Registrant::Control);
     assert!(change.is_some(), "the store took the registration");
 }
 
-/// The indexes a replica's worker objects hand its store lend the trees
-/// of sent prefixes its holder was handed: the ones the holder tells a
-/// row that leaves. The engine is lent a model's tree for a single
-/// request, and none for a side's phase.
 #[test]
 fn the_replicas_indexes_lend_the_trees_its_holder_tells() {
     use crate::engine::Phase;
@@ -70,14 +61,6 @@ fn the_replicas_indexes_lend_the_trees_its_holder_tells() {
     assert!(indexes.token_tree("m", Phase::Decode).is_none());
 }
 
-/// A replica's object states its row's overload thresholds, each over
-/// the program's default, which its start states. The start's own
-/// default is the worker crate's two numbers, and the count is the
-/// document's. Its usage is the 64-bit 0.8 an engine reports. A start
-/// that states its own two has them stated by the object of a row that
-/// names none, and a row's own count stands over the start's as over
-/// the default. A signal a start states none for has no default: the
-/// object of a row that names none for it states none.
 #[test]
 fn an_object_states_its_rows_thresholds_over_the_programs_default() {
     const STRICT: &str = "http://strict:8000";
@@ -133,16 +116,10 @@ fn an_object_states_its_rows_thresholds_over_the_programs_default() {
     }
 }
 
-/// Two moves in a row end with the table at the object's newest
-/// status. The second move stands on the object until its tell: the
-/// replica's holder copies no status of its store's table back onto
-/// an object. With such a copy the second move is lost: the object
-/// goes back to the first status, and its tell finds nothing to tell.
 #[test]
 fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
     let (store, workers) = replica();
     let holder = workers.objects();
-    // A row each probe moves.
     let stated = WorkerFacts {
         health: HealthPolicy {
             failure_threshold: 1,
@@ -157,8 +134,6 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
     let registry = holder.registry().as_ref();
     let object = || registry.get(&id).expect("it stands");
     let revision = object().revision();
-    // One probe, judged by the registry's own state machine as the
-    // health adapter hands it on: the object alone moves.
     let probe = |passed: bool| {
         HealthSink::probe_outcome(registry, &id, passed, revision, object().status())
     };
@@ -170,11 +145,9 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
     };
     let table = || holder.told_row(&store, row).map(|row| row.status);
     let statuses = || (table(), object().status());
-    // The first move, told.
     assert!(tell(probe(true)).moved().is_some());
     let ready = (Some(WorkerStatus::Ready), ObjectStatus::Ready);
     assert_eq!(statuses(), ready);
-    // The second move stands on the object, and its tell has not run.
     let second = probe(false);
     let trails = (Some(WorkerStatus::Ready), ObjectStatus::NotReady);
     assert_eq!(statuses(), trails, "the table trails until the tell");
@@ -187,16 +160,16 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
     assert_eq!(statuses(), down);
 }
 
-/// A mock engine that serves `model` behind a port of its own: its
-/// address, what stops it and its task.
-///
-/// The engine starts from fresh overrides. The mock worker keeps what a
-/// case told an engine to answer under the engine's port, for the life of
-/// the process, and the system hands a port out again. An engine that took
-/// the overrides that stand would answer as a finished engine of another
-/// case was told to: with no model info, where that case left it so. A case
-/// that asks the port's overrides behind this call is handed these.
+/// Starts from fresh overrides: the mock worker keeps overrides per port for the life of the
+/// process, and a port is handed out again, so a stale override would carry over.
 pub(crate) async fn engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet<()>) {
+    engine_asking(model, None).await
+}
+
+pub(crate) async fn engine_asking(
+    model: &str,
+    key: Option<&str>,
+) -> (String, oneshot::Sender<()>, JoinSet<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("the port's address");
     mock_worker::overrides::fresh_for_port(addr.port());
@@ -208,6 +181,7 @@ pub(crate) async fn engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet
         loads_like: mock_worker::engine::LoadsLike::Vllm,
         realistic: true,
         model_id: model.to_string(),
+        grpc_api_key: key.map(|key| mock_worker::config::ApiKey(key.to_owned())),
         ..mock_worker::config::Config::default()
     };
     let (stop, stopped) = oneshot::channel::<()>();
@@ -222,8 +196,6 @@ pub(crate) async fn engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet
     (format!("http://{addr}"), stop, task)
 }
 
-/// The facts of a gRPC worker under `key` whose engine answers at
-/// `engine`.
 fn grpc_worker(key: &str, engine: &str) -> WorkerFacts {
     WorkerFacts {
         key: key.to_string(),
@@ -237,9 +209,6 @@ fn grpc_worker(key: &str, engine: &str) -> WorkerFacts {
     }
 }
 
-/// A row of a gRPC worker builds an object that reaches its engine. The
-/// holder hands each object the gRPC connector, and the object's own
-/// connection reads the engine's health, its model's labels and its load.
 #[tokio::test]
 async fn a_rows_object_reaches_its_engine_over_the_controllers_connector() {
     let (url, stop, _engine) = engine("served").await;
@@ -261,10 +230,6 @@ async fn a_rows_object_reaches_its_engine_over_the_controllers_connector() {
     drop(stop);
 }
 
-/// A row whose engine's address moved reads the new engine. The row
-/// keeps its key, so its object is replaced in place, and the replacement
-/// connects for itself: the standing object's connection is the old
-/// engine's.
 #[tokio::test]
 async fn a_row_whose_engine_moved_reads_the_new_engine() {
     const KEY: &str = "http://worker:8000";
@@ -272,7 +237,6 @@ async fn a_row_whose_engine_moved_reads_the_new_engine() {
     let (second, _stop_second, _second_engine) = engine("second").await;
     let (store, workers) = replica();
     let registry = workers.objects().registry();
-    // The model the engine behind the row's object says it serves.
     let served = || async {
         let object = registry.get_by_url(KEY).expect("the row's object");
         let connection = object
@@ -292,11 +256,6 @@ async fn a_row_whose_engine_moved_reads_the_new_engine() {
     assert!(labels.values().any(|value| value == "second"), "{labels:?}");
 }
 
-/// The replica dials every row that dials over HTTP with one client of
-/// its own, which the first such row's lay builds: a row a control call
-/// wrote and a row its discovery made, where the start gave no client
-/// identity and no CA, hold the same one. So no object builds a client of
-/// its own at its first poll. A gRPC row's object holds none.
 #[test]
 fn the_replicas_http_rows_hold_one_client_from_their_lay() {
     use crate::worker_host::DISCOVERY;
@@ -329,10 +288,6 @@ fn the_replicas_http_rows_hold_one_client_from_their_lay() {
     assert!(held(GRPC).is_none(), "a gRPC row's object");
 }
 
-/// A row the replica's discovery made keeps the start's found client where
-/// the start gave one. A row a control call wrote takes the replica's own,
-/// which the found clients are not: what the start gave for the workers
-/// its discovery finds reaches no other worker.
 #[test]
 fn a_found_row_keeps_the_starts_found_client_beside_the_replicas_own() {
     use smg_worker::worker::HttpPoolConfig;
@@ -369,12 +324,6 @@ fn a_found_row_keeps_the_starts_found_client_beside_the_replicas_own() {
     assert!(!Arc::ptr_eq(&held(URL), &found_client), "a control call's");
 }
 
-/// The replica's clients let a pooled connection idle for
-/// [`POOL_IDLE_TIMEOUT_SECS`] and no longer, as the worker crate's own
-/// client does: the client a default pool takes is the one of a pool that
-/// states that timeout, and not the one of a pool that states none. So a
-/// worker that left keeps no connection in the pool the workers that stay
-/// share. The found clients come from the same maker.
 #[test]
 fn the_replicas_clients_end_a_connection_that_idles() {
     use smg_worker::worker::HttpPoolConfig;

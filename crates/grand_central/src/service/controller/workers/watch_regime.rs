@@ -1,30 +1,5 @@
-//! `WatchRegime`: the overload word of each model and zone, told to an
-//! autoscaler at an interval.
-//!
-//! A frame is one pair, a model and a zone, as this leader holds it: the
-//! word, and the numbers beside it. The word counts the overload verdicts
-//! that stand over the pair's counted members: the workers that pass the
-//! test a decision makes of a row before the overload veto
-//! ([`Health::routable_ignoring_overload`](crate::engine::view::Health::routable_ignoring_overload)).
-//! The veto refuses none of them, some of them, or every one. The word
-//! reads no window and no queue, so it turns where the decisions turn: a
-//! decision over a pool whose every usable worker is refused sheds or lifts
-//! the veto. A pair holds a model's workers of every role.
-//!
-//! One tick is one pass ([`read`]) over the load monitor's snapshot as a
-//! deciding thread holds it and over every worker object, once, in the
-//! holder's turn. An object is read as a decision reads it
-//! ([`records::object_stated`]) and its report as a record states it
-//! ([`load_row`]). No decision waits for a pass: it holds the objects as
-//! a decision's own read holds them, shared, and it writes nothing. It
-//! copies no card of a worker: a model's id is copied where a pair is
-//! made.
-//!
-//! A stream holds one tick's frames at most: a tick that falls due while
-//! its reader has not taken the last one's frames is skipped. It ends
-//! `ABORTED` where its replica no longer leads the term its open read. A
-//! principal holds [`STREAMS_MAX`] streams, and a stream's place goes back
-//! where the transport lets the stream go, whatever ended it.
+//! `WatchRegime` reports the leader's overload verdicts to autoscalers by model and zone, across
+//! all roles.
 
 use std::{
     collections::BTreeMap,
@@ -52,39 +27,24 @@ use super::{
     worker_wire,
 };
 use crate::{
-    engine::{
-        records,
-        view::{LoadRow, SignalSource},
-    },
+    engine::{records, view::LoadRow},
     load::load_row,
     service::proto::{self, OverloadRegime},
     store::GatewayId,
     worker_host::{Members, Objects},
 };
 
-/// The streams one principal holds open at a replica: a watch's number.
 pub(crate) const STREAMS_MAX: usize = WATCHES_MAX;
 
-/// The longest interval a stream asks for.
 const INTERVAL_MAX: Duration = Duration::from_secs(60);
 
-/// The stream's last word.
 const LOST: &str = "this replica no longer leads under the WatchRegime stream's term";
 
-/// The interval a stream that asks for none is told at, and the shortest
-/// any stream is given: the load monitor's, one second at the least. Under
-/// a monitor that polls by the second or slower the reports move no
-/// faster. One that polls faster than the second brings reports faster
-/// than a stream is told: a stream's pace stays a second at the least.
 fn least(poll: Duration) -> Duration {
     poll.max(Duration::from_secs(1))
 }
 
-/// What `request` asks for, or the refusal of a field by its name: its
-/// models in order, none for every model that holds a worker, and the
-/// interval its frames leave at. The models are held to a watch's bounds,
-/// and a model is named once. No interval is the shortest one, `least`,
-/// and a shorter one is raised to it.
+/// The upper bound applies to the requested interval.
 fn asked(
     request: &proto::RegimeRequest,
     least: Duration,
@@ -108,25 +68,17 @@ fn asked(
     Ok((models, every.max(least)))
 }
 
-/// Who holds a stream open: each principal, with how many. It holds two
-/// bounds, and a peer sets neither: [`STREAMS_MAX`] streams a principal,
-/// and the rows it was built for. It is a table of a watch's shape and not
-/// the watch's own: that one lets its feed's kept rows go at its last seat.
+/// Keep seats separate from worker watches, which release retained feed rows when their last seat
+/// goes away.
 #[derive(Debug)]
 pub(crate) struct Seats {
-    /// A principal's open streams, under the key a `Session` seats it by.
-    /// No row stands at zero.
+    /// Use the session's gateway key. Keep no zero counts.
     held: Mutex<FxHashMap<GatewayId, usize>>,
-    /// The ceiling of rows.
     principals: usize,
-    /// The shortest interval a stream is given ([`least`]).
     least: Duration,
 }
 
 impl Seats {
-    /// A table of at most `principals` rows, whose streams are told every
-    /// second at the fastest until the bind states the load monitor's
-    /// interval.
     pub(crate) fn new(principals: usize) -> Self {
         Self {
             held: Mutex::new(FxHashMap::default()),
@@ -135,20 +87,14 @@ impl Seats {
         }
     }
 
-    /// The load monitor polls every `poll`: the table's streams are told
-    /// no faster from here on ([`least`]).
     pub(crate) fn polled_every(&mut self, poll: Duration) {
         self.least = least(poll);
     }
 
-    /// What `request` asks for under the table's shortest interval, or the
-    /// refusal of a field by its name ([`asked`]).
     fn asked(&self, request: &proto::RegimeRequest) -> Result<(Vec<String>, Duration), Status> {
         asked(request, self.least)
     }
 
-    /// A seat for one more stream of `by`, or the refusal by name. The
-    /// table has no gauge: the refusal and its line are its signal.
     fn seat(&self, by: &Principal) -> Result<GatewayId, Status> {
         let of = by.gateway();
         let mut held = self.held.lock();
@@ -168,7 +114,6 @@ impl Seats {
         Err(Status::resource_exhausted(why))
     }
 
-    /// Gives one seat of `of` back.
     fn left(&self, of: GatewayId) {
         let mut held = self.held.lock();
         match held.get_mut(&of) {
@@ -180,17 +125,12 @@ impl Seats {
     }
 }
 
-/// One pair's sums over its counted members. Each sum stops at its
-/// field's width.
 #[derive(Default)]
 struct Pair {
     counted: u32,
-    /// The counted members the overload veto refuses.
     refused: u32,
     queued: u32,
     in_flight: u32,
-    /// The free places and the windows of the counted members whose report
-    /// states a window.
     free: u64,
     window: u64,
     /// The ages of the counted members' reports, in milliseconds.
@@ -198,8 +138,6 @@ struct Pair {
 }
 
 impl Pair {
-    /// Count the overload veto and this controller's in-flight requests
-    /// even when the monitor has no report for the member.
     fn count(&mut self, overloaded: bool, in_flight: u32, report: Option<&LoadRow>) {
         self.counted = self.counted.saturating_add(1);
         self.refused = self.refused.saturating_add(u32::from(overloaded));
@@ -216,10 +154,8 @@ impl Pair {
         self.ages.push(row.report_age_ms);
     }
 
-    /// The pair's frame. Every counted member refused, or none counted,
-    /// is saturated. The median of an even count of reports is the lower
-    /// of the two in the middle. The headroom is zero where no counted
-    /// member's report states a window: capacity unknown.
+    /// Saturated means all counted workers were refused, including the empty case; with no reported
+    /// window, headroom is zero.
     fn frame(mut self, model: String, zone: String, generation: u64) -> proto::Regime {
         let regime = if self.refused == self.counted {
             OverloadRegime::Saturated
@@ -249,21 +185,8 @@ impl Pair {
     }
 }
 
-/// One tick's frames at `now`, by model and then by zone: a frame each
-/// pair of a model of `models` and a zone that holds a worker, and one
-/// frame of no zone for a model of `models` that holds none. `models` is
-/// sorted, and none is every model that holds a worker. `loads` is the
-/// load monitor's snapshot and `generation` the standing generation's
-/// number.
-///
-/// A worker is counted where its object passes the test a decision makes
-/// of a row before the overload veto. One with no report is counted, and
-/// adds to no sum of the reports. A worker is a member of the pairs of the
-/// models the registry lists it under
-/// ([`worker_model_ids`](smg_worker::registry::worker_model_ids)): each
-/// model once, however often its registration states it, and the
-/// registry's own id for a worker that names none. Its cards are read in
-/// place.
+/// Match [`worker_model_ids`](smg_worker::registry::worker_model_ids): each distinct model id a
+/// worker advertises, or `worker.model_id()` if it lists none.
 pub(crate) fn read(
     objects: &Objects<Members>,
     loads: &LoadSnapshot,
@@ -271,8 +194,6 @@ pub(crate) fn read(
     generation: u64,
     now: Instant,
 ) -> Vec<proto::Regime> {
-    // A model's pairs by zone, behind the place in the pass of the worker
-    // that was its member last.
     let mut pairs: BTreeMap<String, (u32, BTreeMap<String, Pair>)> = BTreeMap::new();
     for model in models {
         pairs.entry(model.clone()).or_default();
@@ -281,19 +202,15 @@ pub(crate) fn read(
     objects.each_zoned(|worker, zone| {
         nth += 1;
         let (health, in_flight) = records::object_stated(worker);
-        // A counted worker's report, where the monitor holds one: no
-        // value at all for a worker that is not counted.
+        // Outer `None` excludes the worker from counts. Inner `None` counts it without report data.
         let counted = health.routable_ignoring_overload().then(|| {
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
                 let role = records::stated_role(&worker.metadata().spec);
-                load_row(report, role, now, sampled_at, SignalSource::Poll)
+                load_row(report, role, now, sampled_at, report.source.into())
             })
         });
         let zone = zone.unwrap_or_default();
-        // The worker as a member of `model`: once, so a model it states
-        // again finds the worker's own place and is passed. A key is
-        // copied where its model or its zone is new.
         let mut member = |model: &str| {
             let (last, zones) = match pairs.get_mut(model) {
                 Some(held) => held,
@@ -310,9 +227,6 @@ pub(crate) fn read(
                 pair.count(health.overloaded, in_flight, report.as_ref());
             }
         };
-        // The models the registry lists the worker under: its cards, read
-        // in place, and the registry's own id for a worker that states
-        // none.
         let mut stated = false;
         worker.any_model(&mut |card| {
             stated = true;
@@ -336,34 +250,19 @@ pub(crate) fn read(
     frames
 }
 
-/// Wakes a sleeping stream at the role's word that its replica does not
-/// lead. Resolved, it is the stream's end.
 type Wake = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// One open `WatchRegime` stream: a tick's frames at its interval, until
-/// its replica no longer leads the term its open read.
 pub(crate) struct Regimes {
     shared: Arc<Shared>,
-    /// The principal the stream's seat is held for.
     of: GatewayId,
-    /// The term the open read.
     term: u64,
     models: Vec<String>,
     ticks: Interval,
     lost: Wake,
-    /// The frames of the last tick the reader has not taken.
     frames: vec::IntoIter<proto::Regime>,
     ended: bool,
 }
 
-/// Opens a stream for `by`, admitted under `term`, as `request` asks. One
-/// line at info says the open, as a membership write's line says a write:
-/// no frame says one.
-///
-/// # Errors
-///
-/// The refusal of a field by its name, or of a stream past a ceiling of the
-/// table.
 pub(crate) fn open(
     shared: &Arc<Shared>,
     term: u64,
@@ -380,8 +279,6 @@ pub(crate) fn open(
         models = models.len(),
         "a regime stream opens"
     );
-    // The role's word as it stands at the open is seen: the stream ends at
-    // a word told from here on that this replica does not lead.
     let mut role = shared.role.clone();
     role.mark_unchanged();
     let lost = Box::pin(unconstrained(async move {
@@ -391,8 +288,6 @@ pub(crate) fn open(
             }
         }
     }));
-    // The first tick is due at once. A tick that falls due while the
-    // reader has not come back is skipped.
     let mut ticks = interval(every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     Ok(Regimes {
@@ -419,10 +314,8 @@ impl Stream for Regimes {
             if let Some(frame) = this.frames.next() {
                 return Poll::Ready(Some(Ok(frame)));
             }
-            // The word that this replica does not lead ends the stream
-            // between two ticks. The fence is read at each tick, before
-            // the rows. Either is the stream's last word: the next poll
-            // ends it.
+            // Drain buffered frames first; check the opening term at the fence before reading rows
+            // on each tick.
             let lost = this.lost.as_mut().poll(cx).is_ready();
             if !lost && this.ticks.poll_tick(cx).is_pending() {
                 return Poll::Pending;

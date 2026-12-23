@@ -1,10 +1,3 @@
-//! Client-disconnect propagation for the HTTP router's streaming relays.
-//!
-//! When a streaming client drops the response body, the relay must drop the
-//! upstream reqwest stream promptly — closing the worker connection so the
-//! engine aborts generation — instead of only noticing on the next upstream
-//! chunk, which may never arrive during a long prefill or a stalled upstream.
-
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -37,8 +30,6 @@ use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use super::streaming_chat_request;
 use crate::common::test_app::{create_test_app_context, create_test_app_context_with_config};
 
-/// Sends on drop, so the test observes the moment the upstream response body
-/// is dropped — i.e. the gateway actually closed the worker connection.
 struct DropSignal(Option<oneshot::Sender<()>>);
 
 impl Drop for DropSignal {
@@ -49,14 +40,8 @@ impl Drop for DropSignal {
     }
 }
 
-/// The bound on a step the gateway owes at once: the routed response and the
-/// first relayed chunk. A relay that never streams fails its test within this
-/// bound instead of hanging the binary.
 const RELAY_STEP: Duration = Duration::from_secs(10);
 
-/// Upstream that answers with SSE headers, optionally one chunk, then stalls
-/// forever. Returns the base URL and a receiver that completes when the
-/// stalled response body is dropped.
 #[expect(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -72,8 +57,7 @@ async fn spawn_stalling_upstream(send_first_chunk: bool) -> (String, oneshot::Re
             let signal = signal.lock().unwrap().take();
             let head =
                 send_first_chunk.then(|| Ok::<Event, Infallible>(Event::default().data("head")));
-            // `map` owns `signal`, so the DropSignal fires exactly when this
-            // body stream is dropped by the server end of the connection.
+            // Keep `signal` in `map` for exactly the lifetime of the body stream.
             let body = stream::iter(head)
                 .chain(stream::pending::<Result<Event, Infallible>>())
                 .map(move |item| {
@@ -97,9 +81,6 @@ async fn spawn_stalling_upstream(send_first_chunk: bool) -> (String, oneshot::Re
     (format!("http://{addr}"), dropped_rx)
 }
 
-/// Upstream that answers any chat request at once with a small JSON body:
-/// the prefill side of a disaggregated pair, whose answer the router reads
-/// before it relays the decode stream.
 #[expect(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -118,7 +99,6 @@ async fn spawn_prompt_upstream() -> String {
     format!("http://{addr}")
 }
 
-/// The port an upstream URL names.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -127,10 +107,6 @@ fn port_of(url: &str) -> u16 {
     url.rsplit(':').next().unwrap().parse().unwrap()
 }
 
-/// Build a disaggregated router over one prefill worker and one decode
-/// worker, each the given upstream. The context states the pair mode: a
-/// gateway of one router builds this router under no other, and a run with
-/// Grand Central on plans a pair for that mode and none for the regular one.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -164,7 +140,6 @@ async fn pd_router_for(prefill_url: &str, decode_url: &str) -> PDRouter {
     PDRouter::new(&ctx).await.unwrap()
 }
 
-/// Build an HTTP router whose only worker is the given upstream.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -188,9 +163,6 @@ fn tenant_meta() -> smg::middleware::TenantRequestMeta {
     RouteRequestMeta::new(TenantKey::from("test-tenant"))
 }
 
-/// Client disconnects while the upstream has produced no chunk yet (the
-/// prefill window). The relay must not wait for a first token that may be
-/// tens of seconds away — or never come.
 #[tokio::test]
 async fn chat_relay_closes_upstream_when_client_disconnects_during_prefill() {
     let (upstream_url, dropped_rx) = spawn_stalling_upstream(false).await;
@@ -209,8 +181,6 @@ async fn chat_relay_closes_upstream_when_client_disconnects_during_prefill() {
     .expect("no routed response within the bound: the relay never started");
     assert_eq!(response.status(), 200);
 
-    // Client disconnect: the response body (and its relay channel receiver)
-    // is dropped before any chunk arrived.
     drop(response);
 
     timeout(Duration::from_secs(5), dropped_rx)
@@ -219,8 +189,6 @@ async fn chat_relay_closes_upstream_when_client_disconnects_during_prefill() {
         .expect("drop signal sender vanished without firing");
 }
 
-/// Client disconnects mid-stream while the upstream is stalled between
-/// chunks. The relay is parked in `stream.next()` and must still notice.
 #[tokio::test]
 async fn chat_relay_closes_upstream_when_client_disconnects_mid_stream() {
     let (upstream_url, mut dropped_rx) = spawn_stalling_upstream(true).await;
@@ -248,7 +216,6 @@ async fn chat_relay_closes_upstream_when_client_disconnects_mid_stream() {
         "expected a first streamed chunk, got {first:?}"
     );
 
-    // Upstream must stay attached while the client is still reading.
     assert!(
         dropped_rx.try_recv().is_err(),
         "upstream body dropped while the client was still connected"
@@ -262,9 +229,6 @@ async fn chat_relay_closes_upstream_when_client_disconnects_mid_stream() {
         .expect("drop signal sender vanished without firing");
 }
 
-/// Same contract for the transcription relay, which additionally carries
-/// stream-outcome attribution: a client disconnect must still drop the
-/// upstream stream promptly.
 #[tokio::test]
 async fn transcription_relay_closes_upstream_when_client_disconnects() {
     let (upstream_url, mut dropped_rx) = spawn_stalling_upstream(true).await;
@@ -310,10 +274,6 @@ async fn transcription_relay_closes_upstream_when_client_disconnects() {
         .expect("drop signal sender vanished without firing");
 }
 
-/// The decode side of a disaggregated pair: the client disconnects while the
-/// decode worker has produced no chunk yet (the prefill side answered at
-/// once). The decode relay must end its upstream read, as the regular relay
-/// does, instead of waiting for a first token that may never come.
 #[tokio::test]
 async fn pd_decode_relay_closes_upstream_when_client_disconnects_during_prefill() {
     let prefill_url = spawn_prompt_upstream().await;
@@ -333,8 +293,6 @@ async fn pd_decode_relay_closes_upstream_when_client_disconnects_during_prefill(
     .expect("no routed response within the bound: the relay never started");
     assert_eq!(response.status(), 200);
 
-    // Client disconnect: the response body (and its relay channel receiver)
-    // is dropped before any decode chunk arrived.
     drop(response);
 
     timeout(Duration::from_secs(5), dropped_rx)

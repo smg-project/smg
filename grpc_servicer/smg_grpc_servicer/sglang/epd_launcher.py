@@ -303,7 +303,7 @@ def launcher(config):
             """Plan text-only stand-in warmup; managed P/D has no frontend encoder dispatch."""
             from smg_grpc_servicer.sglang.warmup import warmup_inputs as sglang_warmup_inputs
 
-            return sglang_warmup_inputs(args, facts)
+            return sglang_warmup_inputs(args, facts, prefill_step=self._prefill_step)
 
         def launch(self, args, handshake_port, facts):
             """Attach the managed Prefill bootstrap listener, then delegate to ``SglangLauncher.launch``."""

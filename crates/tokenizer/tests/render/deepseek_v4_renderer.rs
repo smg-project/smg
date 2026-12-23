@@ -11,6 +11,12 @@
 //! and the ids (checked with the real one: `DEEPSEEK_V4_MODEL_DIR` or a
 //! one-time download into `.tokenizer_cache/deepseek_v4/`; offline, the id
 //! check prints a skip notice and passes).
+//!
+//! One deliberate difference: the engine reads `reasoning_effort: "medium"`
+//! as `low`, where DeepSeek's API reads it as `high`
+//! (<https://api-docs.deepseek.com/api/create-chat-completion/>), and the
+//! gateway follows the API. A `medium` case is held to the engine's prompt
+//! for the same request at `high` ([`expected`]).
 
 use std::{collections::HashMap, fs};
 
@@ -86,6 +92,27 @@ fn render(tok: &HuggingFaceTokenizer, case: &Case) -> String {
         .unwrap_or_else(|e| panic!("case {}: render failed: {e}", case.name))
 }
 
+/// The engine's prompt and ids the gateway must reproduce for `case`: the
+/// recorded ones, except for a `medium` effort, which DeepSeek's API reads as
+/// `high`: the same request's at `high` (`kw_effort_medium` is held to
+/// `kw_effort_high`, `top_effort_medium` to `top_effort_high`).
+#[expect(clippy::panic, reason = "test helper — panics are intentional")]
+fn expected<'a>(case: &'a Case, fixtures: &'a Fixtures) -> &'a Case {
+    let medium = gateway_template_kwargs(case)
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        == Some("medium");
+    if !medium {
+        return case;
+    }
+    let high = case.name.replace("medium", "high");
+    fixtures
+        .cases
+        .iter()
+        .find(|other| other.name == high && other.messages == case.messages)
+        .unwrap_or_else(|| panic!("case {}: no `high` twin {high}", case.name))
+}
+
 #[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
 fn fixtures() -> Fixtures {
     let fixtures: Fixtures = serde_json::from_str(RENDER_FIXTURES)
@@ -116,10 +143,11 @@ fn deepseek_v4_render_text_matches_the_engines_prompts() {
     let tokenizer_path = temp.path().join("tokenizer.json");
     let tok = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().expect("UTF-8 path"))
         .expect("the minimal tokenizer should load");
-    for case in &fixtures().cases {
+    let fixtures = fixtures();
+    for case in &fixtures.cases {
         assert_eq!(
             render(&tok, case),
-            case.text,
+            expected(case, &fixtures).text,
             "case {}: prompt differs from the engine's",
             case.name
         );
@@ -143,11 +171,13 @@ fn deepseek_v4_render_ids_match_the_engines_tokenize() {
     let tokenizer_path = model_dir.join("tokenizer.json");
     let tok = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().expect("UTF-8 path"))
         .expect("the DeepSeek-V4 tokenizer should load");
-    for case in &fixtures().cases {
+    let fixtures = fixtures();
+    for case in &fixtures.cases {
         let name = &case.name;
         let text = render(&tok, case);
+        let expected = expected(case, &fixtures);
         assert_eq!(
-            text, case.text,
+            text, expected.text,
             "case {name}: prompt differs from the engine's"
         );
         let encoded = tok
@@ -155,7 +185,7 @@ fn deepseek_v4_render_ids_match_the_engines_tokenize() {
             .unwrap_or_else(|e| panic!("case {name}: encode failed: {e}"));
         assert_eq!(
             encoded.token_ids(),
-            case.ids.as_slice(),
+            expected.ids.as_slice(),
             "case {name}: token ids differ from the engine's /tokenize"
         );
     }

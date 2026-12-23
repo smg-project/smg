@@ -1,0 +1,16 @@
+# Requests that carry an x-tier header, of any value, use the profile
+# carried; every other request uses rest. A header match with no values
+# asks the header's presence alone.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  carried:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier } }
+    profile: carried
+  - match: { model: "*" }
+    profile: rest

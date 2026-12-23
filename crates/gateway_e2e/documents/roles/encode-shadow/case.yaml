@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[0].shadow.encode"
+  - "is not a profile on the prefill or the decode side of a pair"

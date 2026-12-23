@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+import sys
 import threading
 import time
 import urllib.error
@@ -44,6 +45,11 @@ def main() -> None:
     ap.add_argument("--rps", type=int, default=200)
     ap.add_argument("--duration", type=int, default=20)
     ap.add_argument("--concurrency", type=int, default=0)
+    ap.add_argument(
+        "--failures-expected",
+        action="store_true",
+        help="exit 0 even when no request succeeds",
+    )
     args = ap.parse_args()
 
     concurrency = args.concurrency or min(512, max(8, args.rps))
@@ -95,6 +101,8 @@ def main() -> None:
         print(
             f"load: achieved_rps={ok / elapsed:.0f} p50={p50 * 1000:.0f}ms p99={p99 * 1000:.0f}ms"
         )
+    if ok == 0 and not args.failures_expected:
+        sys.exit("no request succeeded")
 
 
 if __name__ == "__main__":

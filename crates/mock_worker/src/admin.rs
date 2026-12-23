@@ -1,64 +1,5 @@
-//! Process-wide admin API for the simulated fleet: the ground truth a routing
-//! benchmark needs that real engines do not expose, and the fault hooks a
-//! recovery test switches on.
-//!
-//! - `GET /admin/fleet`: every worker of the process: a realistic engine with
-//!   its cache size and load and, in a canned process, each listener with its
-//!   name, its mode and the generation requests it received; with the shared
-//!   KV tier on (`--global-l3-blocks`), the blocks it holds and the tokens
-//!   restored from it.
-//! - `GET /admin/requests?since=<seq>&limit=<n>`: admitted-request records
-//!   (`request_id`, serving worker, prompt/cached/oracle tokens and the
-//!   cached tokens restored from the shared tier, queue wait), oldest first,
-//!   `seq` strictly greater than `since`.
-//! - `GET /admin/received/{worker}?since=<seq>&limit=<n>`: one receipt for
-//!   each generation request that reached the worker (`all`: every worker),
-//!   oldest first, `seq` strictly greater than `since`.
-//! - `GET /admin/cache/{worker}`: the worker's cached block keys.
-//! - `POST /admin/reset/{worker}` and `POST /admin/reset`: clear one or every
-//!   cache and publish `AllBlocksCleared` (an engine restart, to the index).
-//! - `POST /admin/fault/{worker}/drop?batches=N`, `.../duplicate?batches=N`,
-//!   `.../swap?pairs=N`, `.../cut-streams`, `.../delay?ms=D`,
-//!   `.../load-lag?ms=D`, `.../load-freeze?on=B`, `.../restart-publisher`,
-//!   `.../pause`, `.../resume`,
-//!   `.../fail?status=S[&count=N|&secs=T][&after_tokens=K][&stall_ms=M]` and
-//!   `GET /admin/fault/{worker}`: the fault hooks (see the README).
-//! - `POST /admin/fault/{worker}/load-fail?status=S`: the worker's load
-//!   polls are answered with S instead of a report (see the README).
-//! - `POST /admin/fault/{worker}/load-mute?on=B`: the worker pushes no
-//!   load report while B is `true` (see the README).
-//! - `GET /admin/ops/{worker}`: what the gateway's admin fan-out reached on
-//!   the worker: its flushes, its profiling runs and the last trace written,
-//!   and the generation requests the worker received or was told to stop
-//!   (`all`: every worker).
-//! - `POST /admin/load/{worker}` with the fields of a load report: what the
-//!   worker states in every load report from then on, in the place of its
-//!   own counts (`all`: every worker); `GET` reads what is stated and
-//!   `DELETE` clears it (see the README).
-//! - `POST /admin/truth/{worker}` with `{"token_ids": [...]}`: what the
-//!   worker would serve from cache for that prompt right now;
-//!   `GET /admin/truth`: per worker, what it served over every admitted
-//!   request; with the shared KV tier on, both give the tier's share as
-//!   `restored_tokens`.
-//! - `POST /admin/script/{worker}` with one scripted answer or an array of
-//!   them: what the worker's next requests get, in order (`all`: whichever
-//!   worker gets the request), or, with a `key` or `input_ids`, what every
-//!   worker answers to that prompt; `GET` reads the queue length and the hit
-//!   and miss counts, `DELETE` drops the queue ([`crate::script`]); a name no
-//!   worker of the process has is a 404 for a request that is otherwise
-//!   valid, as on the fault routes.
-//! - `GET /admin/zmq/{worker}`: a ZMQ rank's `batch_messages` (the output
-//!   messages that carried request outputs) and `outputs` (the outputs in
-//!   them) since it connected, and its side of the wave protocol when it is
-//!   a rank of a lockstep group: `parks` (the waves it drained and parked
-//!   on), `wakes` (the wave starts it accepted) and `wave` (its current
-//!   wave); cumulative, a reset does not clear them; a rank name, not `all`.
-//!
-//! Worker names are `grpc:<port>` / `http:<port>` / `zmq:<index>`; `all`
-//! addresses every worker on the routes that take it.
-
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
     time::{Duration, Instant},
@@ -127,10 +68,6 @@ fn router(state: Arc<AdminState>) -> Router {
             "/admin/script/{worker}",
             get(script_status).post(script_enqueue).delete(script_clear),
         )
-        // What a gRPC worker reports about itself, by port: whether its
-        // health check answers serving, and the info the gateway turns into
-        // labels. For beds that change an engine's reported settings between
-        // two health transitions.
         .route("/admin/serving/{port}", get(serving_get).post(serving_set))
         .route("/admin/zmq/{worker}", get(zmq_rank))
         .route("/admin/info/{port}", get(info_get).post(info_patch))
@@ -141,8 +78,6 @@ async fn serving_get(Path(port): Path<u16>) -> Json<Value> {
     Json(json!({ "port": port, "serving": for_port(port).serving() }))
 }
 
-/// Body `{"serving": true|false}`: whether the worker's gRPC health check
-/// answers healthy from now on.
 async fn serving_set(Path(port): Path<u16>, Json(body): Json<Value>) -> Response {
     match body.get("serving").and_then(Value::as_bool) {
         Some(serving) => {
@@ -157,9 +92,6 @@ async fn info_get(Path(port): Path<u16>) -> Json<Value> {
     Json(Value::Object(for_port(port).info().into_iter().collect()))
 }
 
-/// Body: a JSON object merged into the info the worker reports (its gRPC
-/// `server_args`, and `supports_vision` of its model info); a `null` removes
-/// a key. Answers the info as it is now.
 async fn info_patch(Path(port): Path<u16>, Json(body): Json<Value>) -> Response {
     match body.as_object() {
         Some(patch) => {
@@ -171,11 +103,6 @@ async fn info_patch(Path(port): Path<u16>, Json(body): Json<Value>) -> Response 
     }
 }
 
-/// Body: one scripted answer or an array of them ([`script::Answer::parse`]
-/// names the fields). Each goes to the end of the worker's queue (`all`: the
-/// queue every worker falls back to), under its prompt's key when it has
-/// one, or under the text a prompt must hold (`prompt_contains`). Answers
-/// the worker's script state.
 async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
     let items: Vec<&Value> = match &body {
         Value::Array(items) => items.iter().collect(),
@@ -193,20 +120,14 @@ async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> 
     worker_state(script::enqueue(&worker, answers))
 }
 
-/// The worker's queued answers, the ones filed under a text, its hits and
-/// misses, and the keyed answers of the process.
 async fn script_status(Path(worker): Path<String>) -> Response {
     worker_state(script::status(&worker))
 }
 
-/// Drop the worker's queued answers and the ones filed under a text (`all`:
-/// every worker's); keyed answers stay.
 async fn script_clear(Path(worker): Path<String>) -> Response {
     worker_state(script::clear(&worker))
 }
 
-/// A script or load route's answer: the state, or 404 for a name no worker
-/// of the process has (the fault routes' answer to the same mistake).
 fn worker_state(state: Option<Value>) -> Response {
     match state {
         Some(state) => Json(state).into_response(),
@@ -214,26 +135,18 @@ fn worker_state(state: Option<Value>) -> Response {
     }
 }
 
-/// What is stated for the worker's load reports: its name with the body
-/// last posted, `null` where none stands (`all`: every worker's).
 async fn load_status(Path(worker): Path<String>) -> Response {
     worker_state(stated_load::status(&worker))
 }
 
-/// Body: the fields of a load report the worker states from now on, in the
-/// place of its own counts ([`stated_load`] names them). It replaces what
-/// was stated before; a body it refuses is a 400 with the reason, and what
-/// was stated stands.
 async fn load_set(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
     replace_load(&worker, Some(body))
 }
 
-/// The worker reports its own counts again (`all`: every worker).
 async fn load_clear(Path(worker): Path<String>) -> Response {
     replace_load(&worker, None)
 }
 
-/// Sets or clears what is stated and answers as [`load_status`] does.
 fn replace_load(worker: &str, body: Option<Value>) -> Response {
     match stated_load::replace(worker, body) {
         Ok(state) => worker_state(state),
@@ -241,15 +154,10 @@ fn replace_load(worker: &str, body: Option<Value>) -> Response {
     }
 }
 
-/// Serve the admin API on `port` until the process exits.
 pub async fn serve(cfg: Arc<Config>, host: String, port: u16) {
     serve_until(cfg, host, port, pending()).await;
 }
 
-/// Serve the admin API on `port` until `shutdown` resolves (the drain of a
-/// termination signal): the requests in flight are answered, no new one is
-/// accepted. A port another listener holds stops the server before it
-/// serves: the bind failure is logged and the future returns.
 pub async fn serve_until(
     cfg: Arc<Config>,
     host: String,
@@ -266,14 +174,10 @@ pub async fn serve_until(
     serve_with_listener_until(cfg, listener, shutdown).await;
 }
 
-/// Serve the admin API on an already-bound listener until the process exits.
-/// A test that needs a free port binds port 0 and reads it back instead of
-/// probing one and binding it later: nothing takes the port in between.
 pub async fn serve_with_listener(cfg: Arc<Config>, listener: TcpListener) {
     serve_with_listener_until(cfg, listener, pending()).await;
 }
 
-/// [`serve_with_listener`] with the shutdown of [`serve_until`].
 pub async fn serve_with_listener_until(
     cfg: Arc<Config>,
     listener: TcpListener,
@@ -298,16 +202,12 @@ fn find(name: &str) -> Option<Engine> {
         .find(|e| e.name() == name)
 }
 
-/// Whether the engine named `engine` is `worker`'s: its own engine, or one
-/// of its data-parallel ranks (`<worker>:r<k>`).
 fn is_engine_of(worker: &str, engine: &str) -> bool {
     engine
         .strip_prefix(worker)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(":r"))
 }
 
-/// The engines a `{worker}` path segment addresses: one by name, each rank
-/// of a data-parallel worker by the worker's name, or `all`.
 fn select(worker: &str) -> Result<Vec<Engine>, Response> {
     let mut engines = engine::fleet_engines();
     if worker != "all" {
@@ -373,7 +273,6 @@ fn param<T: std::str::FromStr>(q: &HashMap<String, String>, name: &str) -> Resul
     })
 }
 
-/// A query parameter that may be absent; present, it must parse.
 fn optional<T: std::str::FromStr>(
     q: &HashMap<String, String>,
     name: &str,
@@ -387,7 +286,6 @@ fn optional<T: std::str::FromStr>(
     }
 }
 
-/// The `status` a hook answers with: 0 (none) or an error status.
 fn check_status(status: u16) -> Result<(), String> {
     if status == 0 || (400..=599).contains(&status) {
         return Ok(());
@@ -397,15 +295,6 @@ fn check_status(status: u16) -> Result<(), String> {
     ))
 }
 
-/// The request fault a `fail` query arms, or `None` to clear it:
-/// `status=S` (0, or 400 to 599) answered instead of serving, for the next
-/// `count=N` requests or every request for `secs=T` (neither: until cleared),
-/// after a `stall_ms=M` hold; `after_tokens=K` serves K tokens first and cuts
-/// the stream with S (on the gRPC wire, `status=422` is the engine's report
-/// that it could not continue the request under its constraint). `finish=error`
-/// ends the stream as an engine that failed the request does, a `Complete`
-/// with finish reason `error` after K tokens (0 when unset), with no status
-/// needed. `status=0` alone clears; with `stall_ms` it stalls and then serves.
 fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, String> {
     let status: u16 = optional(q, "status")?.unwrap_or(0);
     let count: Option<u32> = optional(q, "count")?;
@@ -456,21 +345,12 @@ async fn fleet(State(state): State<Arc<AdminState>>) -> Json<Value> {
     Json(fleet)
 }
 
-/// One row per worker of the process, in name order: a realistic engine with
-/// its load (a data-parallel rank is a row of its own, named `<worker>:r<k>`)
-/// and, in a canned process, each listener with its name, its mode and the
-/// generation requests it received (an HTTP or gRPC worker's own count, since
-/// no engine stands behind it). A listener registers its name when it starts,
-/// before a realistic engine spawns (a ZMQ rank's after its handshake), so a
-/// realistic process lists its engines alone and a canned fleet counts here as
-/// it serves; an engine no listener claims is listed after them.
 fn fleet_rows(cfg: &Config) -> Vec<Value> {
     let engines = engine::fleet_engines();
     let mut listed = vec![false; engines.len()];
     let mut rows = Vec::with_capacity(engines.len());
-    // The names first, then every worker's count in one read of the registry
-    // (not one a row): a worker registers its count before its name, so each
-    // name read here has its count there.
+    // HTTP and gRPC register counts before names. Read names first so one registry
+    // read finds the counts for all those canned listeners.
     let workers = script::registered();
     let received: HashMap<String, u64> = if cfg.realistic {
         HashMap::new()
@@ -491,7 +371,6 @@ fn fleet_rows(cfg: &Config) -> Vec<Value> {
         }
         if !found && !cfg.realistic {
             let mut row = json!({ "worker": worker, "engine": "canned" });
-            // A ZMQ rank keeps no such count: its row stays without the key.
             if let Some(requests) = received.get(&worker) {
                 row["requests"] = json!(requests);
             }
@@ -524,7 +403,6 @@ fn engine_row(e: &Engine, cfg: &Config) -> Value {
     })
 }
 
-/// `since` and `limit` of a paged list: 0 and 100,000 where unset.
 fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     let since = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0u64);
     let limit = q
@@ -534,9 +412,6 @@ fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     (since, limit)
 }
 
-/// The receipts of the generation requests that reached the worker (`all`:
-/// every worker), paged as `GET /admin/requests` is. A ZMQ rank, which
-/// counts no `requests`, is a known name with no receipts.
 async fn received(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -579,8 +454,6 @@ async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     }))
 }
 
-/// Per worker, the requests its fault hook answered with a status before
-/// admission (they left no record) and the streams it cut after output.
 fn injected_failures() -> Value {
     let workers: serde_json::Map<String, Value> = engine::fleet_engines()
         .iter()
@@ -595,12 +468,7 @@ fn injected_failures() -> Value {
     Value::Object(workers)
 }
 
-/// What a ZMQ rank has pushed since it connected: the messages that carried
-/// request outputs and the outputs in them, cumulative (a reset does not
-/// clear them), so a test tells an engine's step of many outputs from one
-/// message per token; and the waves a rank of a lockstep group parked on,
-/// the wave starts it accepted and its current wave, so a test tells a park
-/// from a wake.
+/// A rank name is required (`all` is invalid). Counts start at connection and survive resets.
 async fn zmq_rank(Path(worker): Path<String>) -> Response {
     match rank_output_counts(&worker) {
         Some(counts) => {
@@ -632,22 +500,20 @@ async fn cache(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_one(Path(worker): Path<String>) -> Response {
+    if worker == "all" {
+        return reset_all().await.into_response();
+    }
+    if worker.starts_with("http:") {
+        let reset = AdminOps::find(&worker)
+            .and_then(|ops| ops.reset_http().map(|name| json!({ "reset": [name] })));
+        return worker_state(reset);
+    }
     match select(&worker) {
-        Ok(engines) => {
-            let names: Vec<String> = engines
-                .iter()
-                .map(|e| {
-                    e.reset();
-                    e.name().to_string()
-                })
-                .collect();
-            Json(json!({ "reset": names })).into_response()
-        }
+        Ok(engines) => reset_fleet(&engines, &[]).into_response(),
         Err(response) => response,
     }
 }
 
-/// The flush and profile operations the gateway fanned out to the worker.
 async fn ops_status(Path(worker): Path<String>) -> Response {
     if worker == "all" {
         let workers: Vec<Value> = AdminOps::all().iter().map(|ops| ops.status()).collect();
@@ -660,12 +526,23 @@ async fn ops_status(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_all() -> Json<Value> {
-    let names: Vec<String> = engine::fleet_engines()
+    reset_fleet(&engine::fleet_engines(), &AdminOps::all())
+}
+
+fn reset_fleet(engines: &[Engine], workers: &[Arc<AdminOps>]) -> Json<Value> {
+    let http: Vec<_> = workers.iter().filter_map(|ops| ops.reset_http()).collect();
+    let handled: HashSet<_> = http.iter().copied().collect();
+    for engine in engines {
+        if !handled.contains(engine.name()) {
+            engine.reset();
+        }
+    }
+    let mut seen = HashSet::new();
+    let names: Vec<_> = engines
         .iter()
-        .map(|e| {
-            e.reset();
-            e.name().to_string()
-        })
+        .map(Engine::name)
+        .chain(http)
+        .filter(|name| seen.insert(*name))
         .collect();
     Json(json!({ "reset": names }))
 }
@@ -691,7 +568,6 @@ async fn fault_drop(
     apply(&worker, |e| e.fault_drop(batches))
 }
 
-/// The next `batches` event batches go out twice.
 async fn fault_duplicate(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -703,7 +579,6 @@ async fn fault_duplicate(
     apply(&worker, |e| e.fault_duplicate(batches))
 }
 
-/// The next `pairs` pairs of event batches go out second batch first.
 async fn fault_swap(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -715,7 +590,6 @@ async fn fault_swap(
     apply(&worker, |e| e.fault_swap(pairs))
 }
 
-/// The worker's open event streams end with `UNAVAILABLE`.
 async fn fault_cut_streams(Path(worker): Path<String>) -> Response {
     apply(&worker, Engine::fault_cut_streams)
 }
@@ -753,7 +627,6 @@ async fn fault_cold_shape(
     apply(&worker, |e| e.fault_cold_shape_ms(ms))
 }
 
-/// The worker's load reports state its counts of `ms` milliseconds ago.
 async fn fault_load_lag(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -765,8 +638,6 @@ async fn fault_load_lag(
     apply(&worker, |e| e.fault_load_lag_ms(ms))
 }
 
-/// The worker's load reports stand as they read now (`on=true`), or follow
-/// its engine again (`on=false`).
 async fn fault_load_freeze(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -817,8 +688,6 @@ async fn fault_fail(
     apply(&worker, |e| e.fault_fail(fault))
 }
 
-/// The worker's load polls are answered with `status` (400-599) instead of
-/// a report; 0 clears.
 async fn fault_load_fail(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -833,8 +702,6 @@ async fn fault_load_fail(
     apply(&worker, |e| e.fault_load_fail(status))
 }
 
-/// The worker pushes no load report (`on=true`), or pushes it again
-/// (`on=false`).
 async fn fault_load_mute(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -850,7 +717,6 @@ async fn fault_resume(Path(worker): Path<String>) -> Response {
     apply(&worker, Engine::resume)
 }
 
-/// Run `hook` on the addressed engines and answer with their fault state.
 fn apply(worker: &str, hook: impl Fn(&Engine)) -> Response {
     match select(worker) {
         Ok(engines) => {
@@ -895,8 +761,6 @@ async fn truth_prompt(Path(worker): Path<String>, Json(body): Json<Value>) -> Re
     }
 }
 
-/// Per worker, what it actually served over every admitted request, and
-/// what its fault hook refused or cut.
 async fn truth_served() -> Json<Value> {
     let mut totals: BTreeMap<String, (u64, u64, u64, u64, u64)> = BTreeMap::new();
     for r in engine::records_since(0, usize::MAX) {
@@ -938,10 +802,64 @@ async fn truth_served() -> Json<Value> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::{config::Role, grpc::serve_with_listener, tls::install_crypto_provider};
+    use crate::{
+        config::Role,
+        engine::{GenEvent, NewRequest},
+        grpc::serve_with_listener,
+        tls::install_crypto_provider,
+    };
+
+    async fn cached_tokens(engine: &Engine) -> u32 {
+        let (events, mut answers) = mpsc::unbounded_channel();
+        engine.submit(NewRequest {
+            request_id: "cache".to_string(),
+            prompt_token_ids: vec![1; 32],
+            max_new: 1,
+            choice: 0,
+            events,
+        });
+        match answers.recv().await.expect("the engine answers") {
+            GenEvent::Token { cached_tokens, .. } | GenEvent::Done { cached_tokens, .. } => {
+                cached_tokens
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_reset_includes_a_replacement_after_the_engine_snapshot() {
+        let (ops, _, _) = AdminOps::register_http(18_101);
+        let name = ops.name();
+        let snapshot = [
+            ops.start_http_engine(Default::default()),
+            Engine::spawn_named(Default::default(), "grpc:other:r0".to_string(), false),
+        ];
+        let (_, current, _) = AdminOps::register_http(18_101);
+        let replacement = ops.start_http_engine(Default::default());
+        let engines = [
+            ("draining listener", &snapshot[0]),
+            ("gRPC rank", &snapshot[1]),
+            ("replacement", &replacement),
+        ];
+        for (label, engine) in engines {
+            assert_eq!(cached_tokens(engine).await, 0, "{label}");
+            assert!(cached_tokens(engine).await > 0, "{label}");
+        }
+        ops.count_request();
+        current.admit();
+        current.finish();
+        assert_eq!(ops.status()["peak_in_flight"], 1);
+
+        let workers = [Arc::clone(&ops), AdminOps::register("grpc:other")];
+        let Json(result) = reset_fleet(&snapshot, &workers);
+        assert_eq!(result["reset"], json!([name, "grpc:other:r0"]));
+        assert_eq!(ops.status()["peak_in_flight"], 0);
+        for (label, engine) in engines {
+            assert_eq!(cached_tokens(engine).await, 0, "{label}");
+        }
+    }
 
     fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -950,20 +868,14 @@ mod tests {
             .collect()
     }
 
-    /// A listener whose bootstrap port is taken stops before it serves, and
-    /// the fleet never lists it: a worker joins the registries and spawns its
-    /// engine once that port is bound.
     #[tokio::test]
     async fn a_listener_that_cannot_bind_its_bootstrap_port_never_joins_the_fleet() {
         let taken = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a port to occupy");
         let taken_port = taken.local_addr().expect("address").port();
-        // The worker's port is drawn from the OS and kept while its name is
-        // new to the registries, which are process-wide and never forget a
-        // name: a port an earlier test's worker served would read as
-        // registered here. The listener is held through the check, so no
-        // other test takes the port meanwhile.
+        // Process-wide registries retain names from earlier tests. Pick an unused name and
+        // keep the port bound until handing it to the worker so another test cannot take it.
         let (listener, port) = loop {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -985,7 +897,6 @@ mod tests {
             bootstrap_base_port: Some(taken_port),
             ..Config::default()
         });
-        // The worker stops at the bind: serving returns instead of running on.
         tokio::time::timeout(
             Duration::from_secs(10),
             serve_with_listener(Arc::clone(&cfg), listener),
@@ -1009,8 +920,6 @@ mod tests {
         drop(taken);
     }
 
-    /// The admin API serves a listener its caller bound: the port the caller
-    /// read back answers, and the shutdown ends the server.
     #[tokio::test]
     async fn the_admin_api_serves_a_listener_the_caller_bound_until_its_shutdown() {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1048,9 +957,6 @@ mod tests {
             .expect("the server task");
     }
 
-    /// A port another listener holds stops the server before it serves: the
-    /// bind failure is logged and the future returns, which is why a test
-    /// binds the admin listener itself and reads the port back.
     #[tokio::test]
     async fn a_taken_admin_port_stops_the_server_before_it_serves() {
         let taken = TcpListener::bind("127.0.0.1:0")
@@ -1071,11 +977,8 @@ mod tests {
         drop(taken);
     }
 
-    /// A hook addressed to a data-parallel worker by the worker's own name
-    /// reaches each of its ranks, and a rank's name that rank alone.
     #[tokio::test]
     async fn a_workers_name_addresses_each_of_its_ranks() {
-        // The fleet is process-wide; the names below are this test's own.
         let ranks = ["grpc:hooked-dp:r0", "grpc:hooked-dp:r1"]
             .map(|name| Engine::spawn_named(engine::EngineParams::default(), name.into(), true));
         let paused = || ranks.each_ref().map(|rank| rank.fault_status().paused);
@@ -1089,7 +992,6 @@ mod tests {
         let answer = fault_resume(Path("grpc:hooked-dp:r1".to_string())).await;
         assert_eq!(answer.status(), StatusCode::OK);
         assert_eq!(paused(), [true, false]);
-        // A name that only begins like the worker's addresses none of them.
         let answer = fault_resume(Path("grpc:hooked".to_string())).await;
         assert_eq!(answer.status(), StatusCode::NOT_FOUND);
         assert_eq!(paused(), [true, false]);
@@ -1099,7 +1001,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_fleet_lists_canned_listeners_beside_the_engines() {
-        // The registries are process-wide; the names below are this test's own.
         script::register("http:fleet-canned");
         script::register("grpc:fleet-real");
         script::register("grpc:fleet-dp");
@@ -1119,7 +1020,6 @@ mod tests {
                 "grpc:fleet-dp:r1".into(),
                 true,
             ),
-            // No listener registered this name: the engine is listed after the claimed ones.
             Engine::spawn_named(
                 engine::EngineParams::default(),
                 "grpc:fleet-orphan".into(),
@@ -1144,15 +1044,12 @@ mod tests {
         assert_eq!(real["engine"], "realistic");
         assert_eq!(real["num_running_reqs"], 0);
         assert_eq!(real["block_size"], json!(cfg.engine.block_size));
-        // A data-parallel worker lists its ranks, each once, and no canned row of its own.
         assert_eq!(row("grpc:fleet-dp:r0")["engine"], "realistic");
         assert_eq!(row("grpc:fleet-dp:r1")["engine"], "realistic");
         let named = |name: &str| rows.iter().filter(|row| row["worker"] == name).count();
         assert_eq!((named("grpc:fleet-dp"), named("grpc:fleet-real")), (0, 1));
         assert_eq!(named("grpc:fleet-orphan"), 1);
         assert_eq!(row("grpc:fleet-orphan")["engine"], "realistic");
-        // A realistic process lists its engines alone: a listener registers before
-        // its engine spawns, so a name without an engine is not a canned worker there.
         let realistic = fleet_rows(&Config {
             realistic: true,
             ..Config::default()
@@ -1166,8 +1063,6 @@ mod tests {
         drop(engines);
     }
 
-    /// The fleet reports the shared KV tier beside the workers while the tier
-    /// is on, and has no such key while it is off.
     #[tokio::test]
     async fn the_fleet_reports_the_shared_tier_while_it_is_on() {
         let with_tier = |global_l3_blocks| {

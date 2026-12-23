@@ -1,26 +1,10 @@
-//! Per-request Gateway API `InferencePool` scope and fail-closed backend TLS.
-//!
-//! When built with `--features gateway-api`, `GatewayApiDispatcher` attaches
-//! one `Arc<InferencePoolScope>` extension to every request targeting an
-//! `InferencePool`. Middleware copies the `Arc` into [`RouteRequestMeta`], and
-//! every router enforces two invariants:
-//!
-//! - **Pool isolation (I1):** only workers carrying both the matching
-//!   `smg.ai/inference-pool` label and `smg.ai/discovery-provider=inference-pool`
-//!   may be selected or dialed.
-//! - **Backend TLS (I2):** when a scope carries a `PoolTlsContext`, outbound
-//!   HTTP sends must use the policy's TLS client (pinning Pod IP addresses to
-//!   the policy's SNI hostname) and fail closed with `502` on any mismatch or
-//!   unsupported transport.
-//!
-//! When built without `--features gateway-api`, [`InferencePoolScope`] is an
-//! uninhabited shim and the lookup helpers return a constant `None`, so call
-//! sites stay free of `#[cfg]` noise at zero runtime cost.
+//! Gateway API `InferencePool` scope: only workers with both pool labels may be selected, and a
+//! scope with a `PoolTlsContext` must use its TLS client and fail closed with 502.
 
 use std::{fmt, sync::Arc};
 
 use axum::{http::Extensions, response::Response};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, inference_pool::InferencePoolKey};
 #[cfg(feature = "gateway-api")]
 use {
     parking_lot::Mutex,
@@ -30,10 +14,7 @@ use {
             http_client::{WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
         },
         identity::basic::{is_tls_policy_current, RuntimeType},
-        inference_pool::{
-            worker_in_inference_pool, InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER,
-        },
-        labels::DISCOVERY_PROVIDER_LABEL,
+        inference_pool::{is_inference_pool_spec, worker_in_inference_pool},
     },
     std::{collections::HashMap, net::SocketAddr},
     tracing::{error, warn},
@@ -45,15 +26,12 @@ use crate::{
     tenant::RouteRequestMeta,
 };
 
-/// Upper bound on per-target strong `reqwest::Client` entries held inside a
-/// [`PoolTlsContext`] before clearing and refilling on demand.
+/// Upper bound on cached strong clients before clearing and refilling on demand.
 #[cfg(feature = "gateway-api")]
 pub(crate) const MAX_POOL_TLS_CLIENTS: usize = 4096;
 
-/// Target identity for strong client memoization inside [`PoolTlsContext`].
-///
-/// [`WorkerHttpClientCache`] stores weak references; holding strong handles
-/// here keeps connection pools warm across requests to the same Pod or host.
+/// [`WorkerHttpClientCache`] stores weak references; holding strong handles here keeps connection
+/// pools warm.
 #[cfg(feature = "gateway-api")]
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 enum PoolTlsTarget {
@@ -61,7 +39,7 @@ enum PoolTlsTarget {
     Host(String, u16),
 }
 
-/// Validated, snapshot-cached backend TLS policy for an `InferencePool` scope.
+/// A validated backend TLS policy for an `InferencePool` scope, caching the clients built for it.
 #[cfg(feature = "gateway-api")]
 pub struct PoolTlsContext {
     policy: BackendTlsPolicyConfig,
@@ -80,8 +58,7 @@ impl fmt::Debug for PoolTlsContext {
 
 #[cfg(feature = "gateway-api")]
 impl PoolTlsContext {
-    /// Validates `policy` once with [`build_client_config`] and wraps it in a
-    /// reusable context.
+    /// Validates `policy` once with [`build_client_config`] and wraps it in a reusable context.
     pub fn new(policy: BackendTlsPolicyConfig) -> Result<Self, String> {
         build_client_config(&policy, false).map_err(|err| err.to_string())?;
         Ok(Self {
@@ -121,8 +98,7 @@ impl PoolTlsContext {
     }
 }
 
-/// Request-scoped Gateway API `InferencePool` target and optional backend TLS
-/// context.
+/// Request-scoped Gateway API `InferencePool` target and optional backend TLS context.
 #[cfg(feature = "gateway-api")]
 #[derive(Debug)]
 pub struct InferencePoolScope {
@@ -147,24 +123,15 @@ impl InferencePoolScope {
         self.tls.as_ref()
     }
 
-    /// Whether `worker` belongs to this `InferencePool`, was registered by
-    /// `InferencePool` discovery, and is a self-hosted (non-external) backend.
-    ///
-    /// Allocates nothing. Checking both labels and `runtime_type` prevents
-    /// hand-labelled admin, classic Kubernetes, mesh-imported, or third-party
-    /// external workers from joining a pool scope.
+    /// Check both labels so a hand-labelled worker cannot join.
     #[inline]
     pub fn accepts(&self, worker: &dyn Worker) -> bool {
         let spec = &worker.metadata().spec;
         spec.runtime_type != RuntimeType::External
-            && spec
-                .labels
-                .get(DISCOVERY_PROVIDER_LABEL)
-                .is_some_and(|provider| provider == INFERENCE_POOL_DISCOVERY_PROVIDER)
+            && is_inference_pool_spec(spec)
             && worker_in_inference_pool(worker, &self.key)
     }
 
-    /// Whether this scope requires backend TLS enforcement.
     #[inline]
     pub fn has_tls(&self) -> bool {
         self.tls.is_some()
@@ -185,6 +152,10 @@ pub enum InferencePoolScope {}
 
 #[cfg(not(feature = "gateway-api"))]
 impl InferencePoolScope {
+    pub fn key(&self) -> &InferencePoolKey {
+        match *self {}
+    }
+
     #[inline(always)]
     pub fn accepts(&self, _worker: &dyn Worker) -> bool {
         match *self {}
@@ -203,8 +174,8 @@ impl fmt::Display for InferencePoolScope {
     }
 }
 
-/// Reads the `InferencePoolScope` from raw request extensions, falling back to
-/// the request's [`RouteRequestMeta`] extension.
+/// Reads the `InferencePoolScope` from raw request extensions, falling back to the request's
+/// [`RouteRequestMeta`] extension.
 #[inline(always)]
 pub fn scope_of_extensions(extensions: &Extensions) -> Option<&InferencePoolScope> {
     #[cfg(feature = "gateway-api")]
@@ -238,11 +209,6 @@ pub fn scope_of_meta(meta: Option<&RouteRequestMeta>) -> Option<&InferencePoolSc
     }
 }
 
-/// Runs `f` with `inputs` whose `candidate_filter` enforces `scope.accepts`
-/// composed with any existing filter.
-///
-/// With `scope == None`, calls `f(inputs)` directly with the same filter
-/// pointer and no extra work.
 #[inline]
 pub(crate) fn with_pool_filter<R>(
     inputs: PlacementInputs<'_>,
@@ -261,7 +227,6 @@ pub(crate) fn with_pool_filter<R>(
     })
 }
 
-/// Resolved outbound HTTP client and request URL for a single worker send.
 pub(crate) enum Outbound {
     Worker {
         client: Arc<reqwest::Client>,
@@ -275,7 +240,6 @@ pub(crate) enum Outbound {
 }
 
 impl Outbound {
-    /// Direct worker client and endpoint URL without pool TLS rewriting.
     #[inline]
     pub(crate) fn worker(worker: &dyn Worker, route: &str) -> Self {
         Self::Worker {
@@ -303,9 +267,8 @@ impl Outbound {
     }
 }
 
-/// Resolves the HTTP client and target URL for sending `route` to `worker`,
-/// acting as both the post-selection pool-isolation backstop (I1) and the
-/// fail-closed `BackendTLSPolicy` enforcer (I2).
+/// Acts as the post-selection pool-isolation backstop and the fail-closed `BackendTLSPolicy`
+/// enforcer.
 #[cfg(feature = "gateway-api")]
 pub(crate) fn outbound(
     worker: &dyn Worker,
@@ -507,39 +470,36 @@ pub(crate) fn outbound(
     }
 }
 
-/// `503 inference_pool_unavailable`
 pub(crate) fn pool_unavailable(message: impl Into<String>) -> Response {
-    error::service_unavailable("inference_pool_unavailable", message)
+    use super::common::retry::mark_non_retryable;
+
+    let mut response = error::service_unavailable("inference_pool_unavailable", message);
+    mark_non_retryable(&mut response);
+    response
 }
 
-/// `503 inference_pool_unsupported_mode`
 pub(crate) fn pool_unsupported_mode(message: impl Into<String>) -> Response {
     error::service_unavailable("inference_pool_unsupported_mode", message)
 }
 
-/// `502 backend_tls_unsupported`
 pub(crate) fn backend_tls_unsupported(message: impl Into<String>) -> Response {
     error::bad_gateway("backend_tls_unsupported", message)
 }
 
-/// `502 backend_tls_failed`
 #[cfg(feature = "gateway-api")]
 pub(crate) fn backend_tls_failed(message: impl Into<String>) -> Response {
     error::bad_gateway("backend_tls_failed", message)
 }
 
-/// `502 backend_tls_host_mismatch`
 #[cfg(feature = "gateway-api")]
 pub(crate) fn backend_tls_host_mismatch(message: impl Into<String>) -> Response {
     error::bad_gateway("backend_tls_host_mismatch", message)
 }
 
-/// `501 inference_pool_route_unsupported`
 pub(crate) fn pool_route_unsupported(message: impl Into<String>) -> Response {
     error::not_implemented("inference_pool_route_unsupported", message)
 }
 
-/// `404 route_not_available_for_inference_pool`
 #[cfg(feature = "gateway-api")]
 pub(crate) fn pool_route_not_available(message: impl Into<String>) -> Response {
     error::not_found("route_not_available_for_inference_pool", message)

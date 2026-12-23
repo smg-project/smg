@@ -1,0 +1,27 @@
+shows: A worker vetoed by one report takes its turn again from the next report that states it under, and takes every request once the other is over.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - send: { as: over, count: 4 }
+  # Seven waiting requests, one under the spec's load limit of eight: the
+  # veto is judged again at each report, so it lifts with this one.
+  - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
+  - until:
+      report_read: { worker: a, waiting: 7 }
+  - send: { as: back, count: 4 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: swapped, count: 4 }
+
+expect:
+  - answers: { of: over, status: 200, worker: { b: 4 } }
+  - answers: { of: back, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: swapped, status: 200, worker: { a: 4 } }
+  - received: { a: 6, b: 6 }

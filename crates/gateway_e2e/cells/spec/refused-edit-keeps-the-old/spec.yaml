@@ -1,0 +1,10 @@
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: rr

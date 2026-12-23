@@ -11,17 +11,26 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use tower::ServiceExt;
+use tracing::Level;
 use tracing_subscriber::Layer;
 
 use super::*;
 use crate::{
-    middleware::HttpMetricsLayer,
+    middleware::{scheduler::SchedulerError, HttpMetricsLayer},
     observability::{
-        inflight_tracker::InFlightRequestTracker, logging::test_support::test_subscriber,
+        inflight_tracker::InFlightRequestTracker,
+        logging::test_support::{test_subscriber, ResponseLines},
+    },
+    routers::{
+        common::{
+            attempt_ledger::mark_upstream_answer,
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+            placement::{preempted, PREEMPTED_CODE},
+        },
+        error::{service_unavailable, too_many_requests, HOLD_FULL_CODE, POLICY_RATE_LIMIT_CODE},
     },
 };
 
-/// Counts how often any span is entered on this thread's subscriber.
 struct EnterCounter(Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> Layer<S> for EnterCounter {
@@ -72,8 +81,7 @@ async fn a_streamed_body_does_not_enter_the_request_span_per_frame() {
     );
 }
 
-/// Counts the events of one level on this thread's subscriber.
-struct LevelCounter(tracing::Level, Arc<AtomicUsize>);
+struct LevelCounter(Level, Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> Layer<S> for LevelCounter {
     fn on_event(
@@ -87,12 +95,10 @@ impl<S: tracing::Subscriber> Layer<S> for LevelCounter {
     }
 }
 
-/// A 503 the refusing stage reported itself is not logged again at ERROR
-/// by the access log; an unmarked 503 still is.
 #[tokio::test]
 async fn a_reported_refusal_is_not_logged_again_at_error() {
     let errors = Arc::new(AtomicUsize::new(0));
-    let _subscriber = test_subscriber(LevelCounter(tracing::Level::ERROR, errors.clone()));
+    let _subscriber = test_subscriber(LevelCounter(Level::ERROR, errors.clone()));
     let refused = || async {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
@@ -130,8 +136,129 @@ async fn a_reported_refusal_is_not_logged_again_at_error() {
     }
 }
 
-/// Every field a span is opened with, recorded later, or carried by an
-/// event on this thread's subscriber, as `name=value`.
+#[tokio::test]
+async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
+    let reported = || async {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.extensions_mut().insert(ReportedRefusal);
+        response
+    };
+    let worker_hold_full = || async {
+        let mut response = service_unavailable(HOLD_FULL_CODE, "full");
+        mark_upstream_answer(&mut response);
+        response
+    };
+    let reported_shed = || async {
+        let mut response =
+            service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded");
+        response.extensions_mut().insert(ReportedRefusal);
+        response
+    };
+    let unreported_shed =
+        || async { service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded") };
+    let worker_shed = || async {
+        let mut response =
+            service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded");
+        mark_upstream_answer(&mut response);
+        response
+    };
+    let app = Router::new()
+        .route(
+            "/hold_full",
+            get(|| async { service_unavailable(HOLD_FULL_CODE, "full") }),
+        )
+        .route("/preempted", get(|| async { preempted(None) }))
+        .route(
+            "/scheduler_preempted",
+            get(|| async { SchedulerError::Preempted }),
+        )
+        .route("/worker_hold_full", get(worker_hold_full))
+        .route("/reported_shed", get(reported_shed))
+        .route("/unreported_shed", get(unreported_shed))
+        .route("/worker_shed", get(worker_shed))
+        .route(
+            "/relayed_preempted",
+            get(|| async {
+                let header = [(HEADER_X_SMG_PREEMPTED, "true")];
+                (StatusCode::SERVICE_UNAVAILABLE, header)
+            }),
+        )
+        .route(
+            "/no_workers",
+            get(|| async { service_unavailable("no_available_workers", "none") }),
+        )
+        .route(
+            "/rate_limited",
+            get(|| async { too_many_requests(POLICY_RATE_LIMIT_CODE, "limited") }),
+        )
+        .route("/reported", get(reported))
+        .layer(create_logging_layer(AccessLogFields::NONE))
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+    let refused = (Level::WARN, "request refused by policy");
+    let failed = (Level::ERROR, "request failed with server error");
+    let client_error = (Level::WARN, "request failed with client error");
+    let reported = (
+        Level::DEBUG,
+        "request refused; reported by the refusing router",
+    );
+    for (path, (level, message), span_failed, code) in [
+        ("/hold_full", refused, false, Some(HOLD_FULL_CODE)),
+        ("/preempted", refused, false, Some(PREEMPTED_CODE)),
+        (
+            "/scheduler_preempted",
+            refused,
+            false,
+            Some("scheduler_preempted"),
+        ),
+        ("/worker_hold_full", failed, true, None),
+        ("/relayed_preempted", failed, true, None),
+        ("/no_workers", failed, true, None),
+        ("/rate_limited", client_error, false, None),
+        ("/reported", reported, true, None),
+        ("/reported_shed", reported, false, None),
+        (
+            "/unreported_shed",
+            refused,
+            false,
+            Some(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE),
+        ),
+        ("/worker_shed", failed, true, None),
+    ] {
+        let lines = ResponseLines::default();
+        let fields = Fields::default();
+        let _subscriber = test_subscriber(lines.clone().and_then(fields.clone()));
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            lines.lines(),
+            [(level, message.to_owned())],
+            "access log lines for {path}"
+        );
+        let recorded = fields.0.lock().expect("fields").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .any(|field| field.starts_with("otel.status_code=")),
+            span_failed,
+            "span status for {path}: {recorded:?}"
+        );
+        if let Some(code) = code {
+            assert!(
+                recorded.contains(&format!("error_code={code:?}")),
+                "the refusal's code is missing for {path}: {recorded:?}"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Fields(Arc<Mutex<Vec<String>>>);
 
@@ -175,9 +302,8 @@ impl<S: tracing::Subscriber> Layer<S> for Fields {
     }
 }
 
-/// The access log keeps the request's path and never its query string: a
-/// credential a client mistakenly puts in the URL stays out of the logs,
-/// even though the request itself is refused.
+/// The access log keeps the request's path and never its query string, so a credential put in the
+/// URL stays out of the logs.
 #[tokio::test]
 async fn the_access_log_carries_the_path_without_the_query_string() {
     let fields = Fields::default();

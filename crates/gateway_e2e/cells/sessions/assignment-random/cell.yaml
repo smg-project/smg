@@ -1,0 +1,19 @@
+shows: Under random assignment each of three keys stays on one worker for all eight of its requests, where the profile alone would alternate them.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One request after the other: never two of a key in flight.
+  - send: { as: key-1, count: 8, headers: { x-session-id: talk-1 } }
+  - send: { as: key-2, count: 8, headers: { x-session-id: talk-2 } }
+  - send: { as: key-3, count: 8, headers: { x-session-id: talk-3 } }
+
+expect:
+  - answers: { of: key-1, status: 200, one_worker: true }
+  - answers: { of: key-2, status: 200, one_worker: true }
+  - answers: { of: key-3, status: 200, one_worker: true }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 3

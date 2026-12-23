@@ -1,6 +1,3 @@
-//! The snapshot: what a served controller tells an operator of the plugins
-//! its host handed it, a row a plugin of each kind this crate holds.
-
 #[cfg(feature = "wasm")]
 use std::sync::Arc;
 use std::{net::SocketAddr, time::Duration};
@@ -26,10 +23,6 @@ use crate::{
     support::grpc_plugin::{Behaviour, TestPlugin, ALL},
 };
 
-/// The plugins slice of a controller bound over `catalog`, as its control
-/// scope answers an operator. The controller is served on a runtime of this
-/// call alone: the plugins were loaded outside it, and their holder drops
-/// them outside it.
 fn told(catalog: StageRegistry) -> Vec<proto::PluginState> {
     let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
     let listener = Listener::of("served".to_owned(), loopback, Scope::ALL.to_vec(), None);
@@ -85,19 +78,9 @@ fn told(catalog: StageRegistry) -> Vec<proto::PluginState> {
     answer.plugins
 }
 
-/// The WebAssembly kind's part: three guests of one component, each loaded
-/// as a filter and a scorer, decided twice (a budget gone on arrival, then
-/// a decision its stages answer) and handed to `catalog` behind what it
-/// holds. `laws` gains the row the slice owes each: the SHA-256 of the
-/// component the host handed, its counts, and a breaker that so few
-/// failures leave closed. The first guest declines its filter: no fault
-/// drops its instance, so one stands. The second traps in its filter, and
-/// the third spins in its score until its fuel is out, which the slow
-/// calibration ends ahead of any clock: a budget hit beside the gone
-/// budget. The close of a decision makes an instance a fault dropped
-/// again, under a frame on the wall clock that a held runner can end: such
-/// a row is owed one instance where this thread holds one, and none where
-/// it holds none. The case keeps the guests past the controller.
+/// Keep the returned guests alive past the controller. A decline leaves the instance warm. After a
+/// trap or fuel exhaustion, close tries to rebuild it, but a stalled runner can exhaust the
+/// wall-clock limit.
 #[cfg(feature = "wasm")]
 fn guests_handed(
     catalog: &mut StageRegistry,
@@ -128,8 +111,6 @@ fn guests_handed(
     let candidates = pool(4);
     let mut gone = facts(2);
     gone.budget_micros = 0;
-    // A guest's name, what it does, and its declines, traps and calls out
-    // of fuel.
     let rows = [
         ("declining", mode::DECLINE_FILTER, 1, 0, 0),
         ("trapping", mode::TRAP_IN_FILTER, 0, 1, 0),
@@ -139,8 +120,7 @@ fn guests_handed(
         .map(|(name, does, declines, traps, spent)| {
             let mut row = wasm::PluginSpec::new(name, component.clone());
             row.config = vec![does];
-            // A thousand times below a host's speed, under a frame of a
-            // second: the fuel ends a spin, and no honest call nears it.
+            // Let fuel stop the spin before the clock while leaving ordinary calls ample fuel.
             row.fuel_per_micro = 1;
             row.budget_micros = 1_000_000;
             let guest = guest_loaded(&guests, &row);
@@ -154,7 +134,6 @@ fn guests_handed(
                 1.0,
             )];
             let engine = single_engine(profile);
-            // The gone budget first: nothing decides behind a fault.
             decide_with(&engine, &gone, &candidates);
             decide(&engine, &candidates, 1);
             let counted = guest.stats();
@@ -187,15 +166,6 @@ fn guests_handed(
         .collect()
 }
 
-/// A served controller tells a row of each plugin its host handed it, in
-/// the order of the hand-over and no order of names, and reads each kind
-/// off that kind's own counts: no kind is told by its name alone. The
-/// remote plugin shows no digest, the stream of the one thread that loaded
-/// it and decided, no trap, its Busy as a decline a stage, and the budget
-/// that was gone on arrival, the failure that opened its breaker. A build
-/// with the WebAssembly kind hands three guests too (`guests_handed`). A
-/// kind this crate gains is handed here: a read that knows nothing of it
-/// tells its name alone, and its row fails this case.
 #[test]
 fn a_served_controller_tells_a_row_of_each_kind_of_plugin_it_was_handed() {
     let served = TestPlugin::serve();

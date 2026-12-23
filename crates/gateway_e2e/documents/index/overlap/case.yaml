@@ -1,0 +1,9 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "index keys"
+  - "pre*"
+  - "*end"
+  - "match the same models and neither is more specific"

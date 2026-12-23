@@ -44,7 +44,7 @@ class JitCacheSetupTests(unittest.TestCase):
         nvcc.chmod(0o755)
 
         for pkg, ver in {
-            "vllm": "0.31.0",
+            "vllm": "0.35.0",
             "torch": "2.13.0+cu130",
             "triton": "3.8.0",
             "flashinfer-python": "0.7.0",
@@ -126,7 +126,7 @@ class JitCacheSetupTests(unittest.TestCase):
         ):
             self.assertTrue(Path(exported[key]).is_dir(), key)
         manifest = (entry / "manifest.txt").read_text()
-        self.assertIn("pkg.vllm=0.31.0", manifest)
+        self.assertIn("pkg.vllm=0.35.0", manifest)
         self.assertIn("trust_tier=untrusted", manifest)
         self.assertIn("gpu_arch=sm90-drv580", manifest)
 

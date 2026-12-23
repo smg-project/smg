@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
@@ -19,7 +21,7 @@ use crate::{
     },
     service::replication::{Event, Log},
     store::{
-        membership::{self, FactPastBound},
+        membership::{self, FactPastBound, Incarnations},
         HealthPolicy, MembershipChange, MemoryStore, Position, Registrant, Signals, WorkerFacts,
         WorkerRow, WorkerStatus,
     },
@@ -28,10 +30,6 @@ use crate::{
 
 const URL: &str = "http://worker:8000";
 
-/// The reads and the writes of a turn over a store alone, which every
-/// turn of these cases is: the store's own table, where no holder
-/// states or decides a record. `$store` names the turn's field that
-/// holds the store.
 macro_rules! over_the_table {
     ($store:tt) => {
         fn asks_events(&self, facts: &WorkerFacts) -> bool {
@@ -98,13 +96,10 @@ pub(crate) use self::{
     window::check_window,
 };
 
-/// A door over a store alone, with no election, no log and no holder:
-/// each call runs the door's rules over the store's own writes. The
-/// cases of the rules write through it, and so does a case elsewhere
-/// that needs a row written as a door writes one.
 pub(crate) struct StoreDoor {
     store: Arc<MemoryStore>,
     base: u64,
+    lives: Incarnations,
 }
 
 impl StoreDoor {
@@ -112,6 +107,7 @@ impl StoreDoor {
         Self {
             store,
             base: membership::base(),
+            lives: Incarnations::after(0),
         }
     }
 }
@@ -120,7 +116,7 @@ impl Turn for StoreDoor {
     over_the_table!(store);
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        Ok(membership::life(0, self.base, self.store.epoch()))
+        Ok(self.lives.next(0, self.base).expect("room for a new life"))
     }
 
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -147,7 +143,7 @@ impl MembershipWriter for StoreDoor {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         stating(built, over, found::stated, |rows| {
-            lay(self, maker, expect, rows)
+            lay(self, maker, expect, rows, |_| Ok(()))
         })
     }
 
@@ -170,15 +166,11 @@ impl MembershipWriter for StoreDoor {
     }
 }
 
-/// A door over a store and the holder of its worker objects, with no
-/// election and no log: each call runs the door's rules, reads a row
-/// off the worker objects and writes through the holder, as a
-/// controller's door does. So the object of a row it wrote stands when
-/// it answers.
 pub(crate) struct HolderDoor {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
     base: u64,
+    lives: Incarnations,
 }
 
 impl HolderDoor {
@@ -187,6 +179,7 @@ impl HolderDoor {
             store,
             objects,
             base: membership::base(),
+            lives: Incarnations::after(0),
         }
     }
 }
@@ -208,6 +201,11 @@ impl Turn for HolderDoor {
         self.objects.records_of(engine)
     }
 
+    #[cfg(feature = "discovery")]
+    fn discovery_rows_at(&self, endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        self.objects.discovery_records_at(endpoint)
+    }
+
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
         self.objects.upsert(&self.store, facts, maker)
     }
@@ -225,7 +223,7 @@ impl Turn for HolderDoor {
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        Ok(membership::life(0, self.base, self.store.epoch()))
+        Ok(self.lives.next(0, self.base).expect("room for a new life"))
     }
 
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -252,7 +250,7 @@ impl MembershipWriter for HolderDoor {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         stating(built, over, found::stated, |rows| {
-            lay(self, maker, expect, rows)
+            lay(self, maker, expect, rows, |_| Ok(()))
         })
     }
 
@@ -292,9 +290,6 @@ fn stated() -> WorkerFacts {
     }
 }
 
-/// A door as the cases reach it: the trait, and the registration's
-/// write over rows of stated facts, where a case states facts no built
-/// worker would.
 pub(crate) trait Rows: MembershipWriter {
     fn rows(
         &self,
@@ -303,19 +298,10 @@ pub(crate) trait Rows: MembershipWriter {
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>;
 
-    /// The row under `id` as the door's store states it: a door over a
-    /// store alone reads the store's table, a holder's door reads its
-    /// holder's facts with the status the log told. One body of checks
-    /// runs at both doors and reads at each a row as the store's table
-    /// stated it. A reader reached through a trait object carries no
-    /// caller's line, so no rule by a line's text could part the checks.
     fn read(&self, id: WorkerId) -> Option<WorkerRow>;
 
-    /// The row under the registration key `url`, as [`Self::read`] reads
-    /// one.
     fn read_under(&self, url: &str) -> Option<WorkerRow>;
 
-    /// Every row with the epoch it stands at, by registration key.
     fn read_all(&self) -> (u64, Vec<WorkerRow>);
 }
 
@@ -326,7 +312,7 @@ impl Rows for StoreDoor {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        lay(self, maker, expect, rows)
+        lay(self, maker, expect, rows, |_| Ok(()))
     }
 
     fn read(&self, id: WorkerId) -> Option<WorkerRow> {
@@ -343,7 +329,6 @@ impl Rows for StoreDoor {
 }
 
 pub(crate) trait FindOne: Rows {
-    /// One row, upserted.
     fn found_one(
         &self,
         maker: &Registrant,
@@ -353,7 +338,6 @@ pub(crate) trait FindOne: Rows {
         self.found_one_over(maker, Precondition::Any, url, state)
     }
 
-    /// One row, laid over what its registration expects.
     fn found_one_over(
         &self,
         maker: &Registrant,
@@ -428,9 +412,6 @@ fn find_rows_over(
 
 type Open = fn() -> (Arc<MemoryStore>, Box<dyn Rows>);
 
-/// A row waits for its connect signal where its checks are off and it
-/// stands in a status that signal moves: every one but ready and
-/// draining. A checked row waits for none, whatever it stands in.
 #[test]
 fn a_row_awaits_its_connect_signal_with_its_checks_off_unless_ready_or_draining() {
     let row = |probes, status| WorkerRow {
@@ -501,7 +482,8 @@ fn a_fact_past_its_bound_writes_nothing() {
             &[Stated {
                 url: URL,
                 state: &|_| invalid.clone()
-            }]
+            }],
+            |_| Ok(())
         ),
         Err(no.clone())
     );
@@ -513,7 +495,8 @@ fn a_fact_past_its_bound_writes_nothing() {
             &[Stated {
                 url: URL,
                 state: &|_| stated()
-            }]
+            }],
+            |_| Ok(())
         ),
         Err(MembershipWriteRefused::Past(FactPastBound {
             fact: "row",
@@ -659,9 +642,6 @@ fn the_facts_are_stated_over_the_row_that_stands() {
     assert_eq!(store.by_key("http://another"), None);
 }
 
-/// The cases in which a decision reads what the door wrote. The engine
-/// over worker lists decides over the lists a holder lends, once the
-/// holder has laid the rows the door wrote.
 #[cfg(feature = "in-process")]
 mod decided {
     use std::{sync::Arc, time::Instant};
@@ -691,7 +671,6 @@ mod decided {
 
     const MODEL: &str = "model-a";
 
-    /// A request stated ahead, with the lists its host hands for it.
     struct Asks<'a>(Request<'a>, WorkerLists<'a>);
 
     impl RequestMaker for Asks<'_> {
@@ -710,7 +689,6 @@ mod decided {
         }
     }
 
-    /// A request for [`MODEL`] at `phase`.
     fn request(phase: Phase) -> Request<'static> {
         Request {
             id: b"request",
@@ -724,16 +702,10 @@ mod decided {
         }
     }
 
-    /// A holder with a registry of its own. It lays the rows of a store
-    /// where a case has it lay them, as a cut laid whole does, and builds
-    /// each object in its row's status.
     fn holder() -> Objects<Members> {
         Objects::new(Arc::new(WorkerRegistry::new()))
     }
 
-    /// What `engine` decides for `asked` over `lists`: a whole decision.
-    /// `Asks` states no request plain ([`RequestMaker::plain`]), so
-    /// every request is decided whole and none is answered a place.
     fn decided(engine: &InProcess, asked: Request<'_>, lists: WorkerLists<'_>) -> DecideOutcome {
         let asks = Asks(asked, lists);
         match engine.decide_at(&asks, Instant::now).expect("an answer") {
@@ -742,8 +714,6 @@ mod decided {
         }
     }
 
-    /// A worker of a runtime that names its transfer backend by a label,
-    /// at `url` in `role`, of `version`.
     fn partner(url: &str, role: WorkerType, version: &str) -> Arc<dyn Worker> {
         Arc::new(
             <BasicWorkerBuilder>::new(url)
@@ -756,13 +726,6 @@ mod decided {
         )
     }
 
-    /// A registration that states the pairing descriptor its worker
-    /// derived lays it in the row, and the same registration again
-    /// writes nothing. One that moves the version label moves the
-    /// descriptor in place, and under the strict rule the next decision
-    /// over the holder's lists reads it: the classes pair no prefill
-    /// with the decode, the pair's request is shed, and it is placed
-    /// once the prefill follows.
     #[test]
     fn a_pairing_a_registration_moves_is_read_by_the_next_decision() {
         const DECODE: &str = "http://decode:8000";
@@ -775,8 +738,6 @@ mod decided {
         let engine = InProcess::new(applied);
         let prefill = partner(URL, WorkerType::Prefill, "1");
         let decode = partner(DECODE, WorkerType::Decode, "1");
-        // A registration of a built worker, which states the worker's
-        // facts over the standing row's and the descriptor it derived.
         let state = |built: &Arc<dyn Worker>, expect: Precondition| {
             door.found(&Registrant::Control, expect, built.url(), &|standing| {
                 WorkerFacts {
@@ -785,7 +746,6 @@ mod decided {
                 }
             })
         };
-        // Each row is laid, and a check's word makes it ready.
         let ready = |built: &Arc<dyn Worker>| {
             let wrote = state(built, Precondition::Absent);
             assert!(wrote.is_ok(), "{wrote:?}");
@@ -802,10 +762,6 @@ mod decided {
         let again = state(&decode, Precondition::Any);
         assert_eq!(again, Ok(MembershipWriteOutcome::Unmoved(row.id)));
         let holder = holder();
-        // A pair's request, decided over the two lists the holder lends
-        // once it has laid the store's rows, under the classes it hands
-        // beside them: whether the prefill and the decode pair, and the
-        // pair the decision picked or what it was shed under.
         let placed = || {
             lay_standing(&holder, &store);
             let registry = holder.registry();
@@ -839,8 +795,6 @@ mod decided {
             Ok((first.id, Some(row.id)));
         assert_eq!(placed(), (true, the_pair));
 
-        // The decode comes back on another version: the classes pair
-        // no prefill with it.
         let rebuilt = partner(DECODE, WorkerType::Decode, "2");
         let wrote = state(&rebuilt, Precondition::Any);
         assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(row.id)));
@@ -858,17 +812,12 @@ mod decided {
             (false, Err((ShedReason::NoEndpoints, "partnered")))
         );
 
-        // The prefill follows, and the same request is placed again.
         let followed = partner(URL, WorkerType::Prefill, "2");
         let wrote = state(&followed, Precondition::Any);
         assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(first.id)));
         assert_eq!(placed(), (true, the_pair));
     }
 
-    /// A pair's worker as a provider's pass finds it, at `url` in
-    /// `role`: its operator's pairing protocol stands on its spec, where
-    /// the Kubernetes provider writes a pod's label, and a label names
-    /// its transfer backend.
     fn found_side(
         url: &str,
         role: WorkerType,
@@ -887,15 +836,6 @@ mod decided {
         )
     }
 
-    /// Two found workers pair as their own pairing facts do. A door that
-    /// reads a built worker alone lays no descriptor in its row, and
-    /// lays the protocol the worker's spec holds among the row's labels.
-    /// The holder's classes read what the object built of each row
-    /// offers. So under the lenient rule a prefill and a decode whose
-    /// operators' protocols differ pair with nobody, and neither do two
-    /// of unlike transports: a pair's request is shed. One protocol on
-    /// both sides settles a pair of two transports, as the workers' own
-    /// rule has it, and the request is placed on the two.
     #[test]
     fn two_found_workers_pair_as_their_own_pairing_facts_do() {
         const DECODE: &str = "http://decode:8000";
@@ -967,12 +907,6 @@ mod decided {
         assert_eq!(paired, [false, false, true, true]);
     }
 
-    /// A registration that turns a worker's vision off is written in
-    /// place, as one that changes a demand fact is: the door reads the
-    /// bit as a hard demand, and the worker keeps its id and its
-    /// status. Once the holder has laid the row again, a request that
-    /// needs vision is decided over nobody, and one that needs none is
-    /// placed on the same worker.
     #[test]
     fn a_changed_vision_is_written_in_place_and_the_worker_takes_no_image() {
         let (store, door) = door();
@@ -984,7 +918,6 @@ mod decided {
         };
         door.found(&maker, Precondition::Any, URL, &|_| seeing(true))
             .expect("registered");
-        // Its checks are on: a check's word makes the row ready.
         let pending = store.by_key(URL).expect("the registered row");
         store
             .set_status(pending.id, WorkerStatus::Ready, pending.revision)
@@ -995,8 +928,6 @@ mod decided {
         let applied = AppliedSpec::validate(&document).expect("the document validates");
         let engine = InProcess::new(applied);
         let holder = holder();
-        // A request that states whether it needs vision, decided over
-        // the list the holder lends once it has laid the store's rows.
         let decide = |vision: bool| {
             lay_standing(&holder, &store);
             let registry = holder.registry();
@@ -1032,4 +963,124 @@ mod decided {
         let target = plain.decision.pick().expect("the request needs no vision");
         assert_eq!(target.targets.first().map(|target| target.id), Some(old.id));
     }
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only() {
+    use smg_service_discovery::DISCOVERY_ID_LABEL;
+    use smg_worker::{
+        identity::basic::ConnectionMode, labels::DISCOVERY_PROVIDER_LABEL, registry::WorkerRegistry,
+    };
+
+    use crate::worker_host::DISCOVERY;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let door = HolderDoor::new(Arc::clone(&store), Arc::clone(&objects));
+    let maker = Registrant::provider(DISCOVERY, "worker:8000").expect("discovery maker");
+
+    let built_rank = |base: &str, rank: usize, id: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(base)
+                .dp_config(rank, 2)
+                .label(DISCOVERY_PROVIDER_LABEL, "file")
+                .label(DISCOVERY_ID_LABEL, id)
+                .build(),
+        )
+    };
+    let built_single =
+        |url: &str, mode: ConnectionMode, provider: &str, id: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                <BasicWorkerBuilder>::new(url)
+                    .connection_mode(mode)
+                    .label(DISCOVERY_PROVIDER_LABEL, provider)
+                    .label(DISCOVERY_ID_LABEL, id)
+                    .build(),
+            )
+        };
+
+    let http_ranks = vec![
+        built_rank("http://worker:8000", 0, "pod-1"),
+        built_rank("http://worker:8000", 1, "pod-1"),
+    ];
+    door.found_rows(&maker, Precondition::Any, &http_ranks, None)
+        .expect("initial HTTP DP ranks");
+    assert_eq!(objects.all_rows(&store).1.len(), 2);
+
+    let grpc_single = vec![built_single(
+        "grpc://worker:8000",
+        ConnectionMode::Grpc,
+        "file",
+        "pod-1",
+    )];
+    door.found_rows(&maker, Precondition::Any, &grpc_single, None)
+        .expect("gRPC replacement retires HTTP DP ranks");
+    let urls: Vec<String> = objects
+        .all_rows(&store)
+        .1
+        .into_iter()
+        .map(|row| row.facts.key)
+        .collect();
+    assert_eq!(urls, ["grpc://worker:8000"]);
+
+    let other_id_http = vec![built_single(
+        "http://other:8000",
+        ConnectionMode::Http,
+        "file",
+        "pod-old",
+    )];
+    let other_maker = Registrant::provider(DISCOVERY, "other:8000").expect("other maker");
+    door.found_rows(&other_maker, Precondition::Any, &other_id_http, None)
+        .expect("other HTTP row");
+    let other_id_grpc = vec![built_single(
+        "grpc://other:8000",
+        ConnectionMode::Grpc,
+        "file",
+        "pod-new",
+    )];
+    door.found_rows(&other_maker, Precondition::Any, &other_id_grpc, None)
+        .expect("different discovery ID does not retire previous transport");
+    assert!(objects.read_row_under("http://other:8000").is_some());
+    assert!(objects.read_row_under("grpc://other:8000").is_some());
+
+    let control_http = vec![built_single(
+        "http://ctrl:8000",
+        ConnectionMode::Http,
+        "file",
+        "pod-ctrl",
+    )];
+    door.found_rows(&Registrant::Control, Precondition::Any, &control_http, None)
+        .expect("control HTTP row");
+    let ctrl_maker = Registrant::provider(DISCOVERY, "ctrl:8000").expect("ctrl maker");
+    let disc_grpc = vec![built_single(
+        "grpc://ctrl:8000",
+        ConnectionMode::Grpc,
+        "file",
+        "pod-ctrl",
+    )];
+    door.found_rows(&ctrl_maker, Precondition::Any, &disc_grpc, None)
+        .expect("discovery replacement does not retire control row");
+    assert!(objects.read_row_under("http://ctrl:8000").is_some());
+    assert!(objects.read_row_under("grpc://ctrl:8000").is_some());
+
+    let provider_maker = Registrant::provider(DISCOVERY, "prov:8000").expect("provider maker");
+    let file_http = vec![built_single(
+        "http://prov:8000",
+        ConnectionMode::Http,
+        "file",
+        "pod-shared",
+    )];
+    door.found_rows(&provider_maker, Precondition::Any, &file_http, None)
+        .expect("file provider HTTP row");
+    let k8s_grpc = vec![built_single(
+        "grpc://prov:8000",
+        ConnectionMode::Grpc,
+        "k8s",
+        "pod-shared",
+    )];
+    door.found_rows(&provider_maker, Precondition::Any, &k8s_grpc, None)
+        .expect("different discovery provider does not retire previous transport");
+    assert!(objects.read_row_under("http://prov:8000").is_some());
+    assert!(objects.read_row_under("grpc://prov:8000").is_some());
 }

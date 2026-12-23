@@ -1,0 +1,21 @@
+shows: A warm-up slice that outweighs least-load still diverts no request while the model's index holds no block.
+
+workers:
+  - name: a
+  - name: b
+
+# No block arrives, so neither worker grows the one block that would end
+# its warming: the slice is ruled out by the empty index, not by age.
+script:
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - send: { as: misses, count: 16 }
+
+expect:
+  - answers: { of: misses, status: 200, worker: { a: 16 } }
+  - received: { a: 16, b: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 16

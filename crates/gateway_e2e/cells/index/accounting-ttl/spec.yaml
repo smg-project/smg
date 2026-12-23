@@ -1,0 +1,14 @@
+# Prefix affinity with an accounting time beside least-load. The time is
+# read only where the model's index of cache events holds a block, and the
+# HTTP mock workers send no cache events.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, accounting_ttl_ms: 200 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

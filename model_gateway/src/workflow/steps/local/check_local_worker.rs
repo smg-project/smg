@@ -1,5 +1,3 @@
-//! Check a local registration against the gateway's settings and workers.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -34,11 +32,10 @@ use crate::{
     workflow::data::WorkerWorkflowData,
 };
 
-/// The id of the gateway's check on the local line.
 pub(crate) const CHECK_LOCAL_WORKER_STEP: &str = "check_local_worker";
 
-/// Checks the new workers before they enter the registry and records which
-/// table's failure counters registration will publish.
+/// Checks precede registry insertion, so concurrent registrations may each log the
+/// parser or alias diagnostic for a model's first worker.
 pub struct CheckLocalWorkerStep;
 
 #[async_trait]
@@ -65,7 +62,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         let config = &context.data.config;
         let connection_mode = first.connection_mode();
 
-        // An unknown override would leave the model's output unparsed.
         validate_parser_overrides(&model_card, &config.url).map_err(|message| {
             WorkflowError::StepFailed {
                 step_id: StepId::new("create_worker"),
@@ -141,22 +137,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
     }
 }
 
-/// A registration that worker-side media placement cannot use is said
-/// once, here, with the worker's address: an engine with a vision
-/// encoder that does not process media references never receives a
-/// media reference under `--mm-processing worker` (a request with
-/// per-item hints it still serves, through the router's pipeline, unless
-/// every media-processing worker of the model applies the hints). The
-/// line says what follows for the model, read from its pool (the
-/// registered workers and the ones registering with it): with a capable
-/// worker beside this one the references are served (selection picks
-/// that worker); without one the model's requests that forward media
-/// references are refused (`no_media_ref_capable_worker`) and
-/// `/readiness` names the model until such a worker registers.
-/// The registration itself is not refused. A model on the
-/// encode-prefill-decode pipeline (an encode worker among its
-/// registered workers or these) is not warned about: references never
-/// travel on it, and selection answers with the fix that applies there.
 fn warn_about_media_processing(workers: &[Arc<dyn Worker>], registry: &WorkerRegistry) {
     for worker in workers {
         let registered = registry.get_by_model(worker.model_id());
@@ -185,19 +165,14 @@ fn warn_about_media_processing(workers: &[Arc<dyn Worker>], registry: &WorkerReg
     }
 }
 
-/// Warn when a new worker's parser overrides disagree with an already
-/// registered worker serving the same model. Resolution stays deterministic
-/// (lexicographically smallest name wins), but only one format parses
-/// correctly — operators should see the conflict at deploy time.
 pub(super) fn warn_on_conflicting_parser_overrides(
     card: &ModelCard,
     worker_url: &str,
     registry: &WorkerRegistry,
 ) {
     for existing in registry.get_by_model(&card.id).iter() {
-        // The worker itself (every rank of it), replaced at its address: its
-        // old card is still registered while the new one is checked. The
-        // base URL carries no trailing slash; the address as given may.
+        // A replacement can still see its old card at every rank. Use the same trailing
+        // slash rules as the registered base URL to avoid reporting a conflict with itself.
         if existing.base_url() == join_base(worker_url) {
             continue;
         }
@@ -231,10 +206,6 @@ pub(super) fn warn_on_conflicting_parser_overrides(
     }
 }
 
-/// Reject a card the registry cannot take as it came. First a control character in its id or
-/// parser names, with the door's sentence (`control_character_refusal`): the door checked the
-/// strings a request carried, and these may be the worker's own report. Then parser-override
-/// names must select a supported Symphony parser or response template.
 pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> Result<(), String> {
     if let Some(refusal) = control_character_refusal(logged_strings(card)) {
         return Err(refusal);
@@ -253,7 +224,6 @@ pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> R
     })
 }
 
-/// The overrides creation resolved from the worker's card and labels.
 fn card_names(card: &ModelCard) -> Names {
     Names {
         table: symphony::formats::table_for_card(
@@ -266,8 +236,7 @@ fn card_names(card: &ModelCard) -> Names {
     }
 }
 
-/// The table whose failure counters registration publishes for a gRPC or ZMQ worker.
-/// HTTP workers forward engine responses without reading them in the gateway.
+/// HTTP forwards engine responses unparsed, so registration publishes no table failure counters.
 fn symphony_table_of(
     card: &ModelCard,
     connection_mode: ConnectionMode,
@@ -285,16 +254,10 @@ fn symphony_table_of(
     Some(table_label_read(&names, &card.id))
 }
 
-/// The gateway's flags read a model ahead of the registry for every
-/// worker without a format selector, except a `--reasoning-parser` alone that selects a table
-/// (`regular::symphony::names::flags_read_first`): the registry's table reads a model it knows then
-/// (`regular::symphony::names::reads`). When that name selects another table than the registry's,
-/// the registration of the model's first worker says so: `Some(message)` while no worker of the
-/// model is registered, naming the model, both tables and the one used; `None` for the model's
-/// later workers, a worker whose labels select a reader or whose card marks a table
-/// ([`mark_reads_over_the_names`]), a model the registry does not know, flags
-/// that read first, select nothing or name the registry's own table. Workers of one model registering at the same moment may each say it, as the override
-/// check above may: the registry gains the worker a step later.
+/// Without a card mark or worker selector, gateway flags precede the registry unless
+/// `--reasoning-parser` alone names a table. Report the conflict only if the registry knows
+/// the model, selects a different table and no worker of the model is registered.
+/// See [`mark_reads_over_the_names`] for marked cards.
 fn registry_reads_over_the_flags(
     card: &ModelCard,
     worker_url: &str,
@@ -318,16 +281,6 @@ fn registry_reads_over_the_flags(
     ))
 }
 
-/// The table the facts of a gRPC or ZMQ worker's card mark
-/// (`symphony::formats::table_for_card`) reads the model ahead of every parser name
-/// (`regular::symphony::names::read_over_by_the_mark`): a name of the worker's card or a flag of
-/// the gateway that is set and does not select that table is not asked for the model. The
-/// registration says so: `Some(message)` naming the model, the table and each name not asked, the
-/// worker's own at every worker that carries them and, at the registration that brings the
-/// model's first mark, the names its registered workers carry and the gateway's flags, which
-/// every model shares. The model's mark is the walk's: the card in hand or the card of a
-/// registered worker of the model (`ParserResolver::card_names_among`). `None` for a model no
-/// card marks, names that select the marked table, no name at all, an HTTP worker.
 fn mark_reads_over_the_names(
     card: &ModelCard,
     worker_url: &str,
@@ -339,8 +292,6 @@ fn mark_reads_over_the_names(
         return None;
     }
     let labels = card_names(card);
-    // The model's mark is the walk's: the card in hand, or the card of a registered worker of
-    // the model, whose names the walk offers too.
     let registered = registry.get_by_model(&card.id);
     let kept = ParserResolver::card_names_among(&registered, &card.id);
     let table = labels.table.or(kept.table)?;
@@ -361,8 +312,6 @@ fn mark_reads_over_the_names(
             "the worker's reasoning_parser",
         ));
     }
-    // The registration that brings the model's first mark says what the model's requests stop
-    // asking from then on: the names its registered workers carry and the gateway's flags.
     if kept.table.is_none() && read_over_by_the_mark(&kept, table) {
         not_asked.extend(set(
             &kept,
@@ -390,14 +339,6 @@ fn mark_reads_over_the_names(
     ))
 }
 
-/// A gRPC or ZMQ model that no parser name is set for, the registry
-/// does not know is read by the registry's table for a
-/// `--model-alias` of it that the registry knows, the first in sorted order
-/// (`regular::symphony::names::read_by_alias`). The registration of the
-/// model's first worker says which alias gives which table, and, where another such alias of the
-/// model names another table, a second message names each with its table: `None` for the model's
-/// later workers, a model read any other way, an HTTP worker. Workers
-/// of one model registering at the same moment may each say it, as the checks above may.
 fn read_by_an_alias(
     card: &ModelCard,
     connection_mode: ConnectionMode,
@@ -442,18 +383,6 @@ fn read_by_an_alias(
     Some((read, set_aside))
 }
 
-/// Reject a ZMQ worker whose TCP handshake address is unusable or already
-/// claimed.
-///
-/// Both failures strand the worker the same way — its handshake bind fails on
-/// every connect attempt with a bare transport error, hours after a
-/// registration that reported success — so both are named here instead.
-///
-/// *Unusable*: the base URL is not an `ipc://` path, or the
-/// `zmq_handshake_address` override is not a `tcp://` address.
-///
-/// *Claimed*: the handshake port is a hash of the ipc path, so a collision
-/// between two worker URLs is deterministic and permanent.
 fn validate_zmq_handshake_address(
     registry: &WorkerRegistry,
     url: &str,
@@ -466,15 +395,12 @@ fn validate_zmq_handshake_address(
     let handshake = zmq_handshake_address(url, handshake_override)?;
     for existing in registry.get_all() {
         let metadata = existing.metadata();
-        // Sockets are bound against the base URL (a dp-expanded worker carries
-        // a `@rank` suffix on `spec.url` but binds the base).
+        // Ranks bind the base URL even when `spec.url` ends in `@rank`.
         let existing_url = metadata.base_url();
         if *existing.connection_mode() != ConnectionMode::Zmq || existing_url == url {
             continue;
         }
-        // A peer that reached the registry with an unusable address (some other
-        // path registered it) has no address to collide with — that is its own
-        // problem, not a reason to reject this registration.
+        // A peer with an invalid handshake address has no address to collide with.
         let Ok(existing_handshake) =
             zmq_handshake_address(existing_url, metadata.spec.zmq_handshake_address.as_deref())
         else {

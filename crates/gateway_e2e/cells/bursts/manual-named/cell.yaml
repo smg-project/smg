@@ -1,0 +1,35 @@
+shows: Under a manual profile ten requests that leave together naming the key pinned to `b` all go to `b`, and ten naming a new key all go to one worker.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `a` and `c` state they are overloaded, so the key `to-b` is pinned to `b`.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: c, waiting: 8 }
+  - send: { as: primer, headers: { x-smg-routing-key: to-b } }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  - send: { as: pinned, count: 10, at_once: true, headers: { x-smg-routing-key: to-b } }
+  # A new key: the first of the ten claims its pin, and the nine follow it.
+  - send: { as: fresh, count: 10, at_once: true, headers: { x-smg-routing-key: fresh } }
+
+expect:
+  - answers: { of: primer, status: 200, worker: { b: 1 } }
+  # A random placement of each request would reach `a` or `c`.
+  - answers: { of: pinned, status: 200, worker: { b: 10 } }
+  - answers: { of: fresh, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: by-rule }
+      is: 21

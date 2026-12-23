@@ -1,9 +1,13 @@
+mod credentials;
+#[cfg(feature = "engine-port")]
+mod policy;
+
 use std::{
     future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -11,6 +15,7 @@ use std::{
 };
 
 use http_body::Frame;
+use smg_worker::worker::{EngineDial, TransportState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
@@ -19,14 +24,15 @@ use tokio::{
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
+    bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
-    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
+    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
 };
-use crate::{tokenspeed_proto, TokenSpeedSchedulerClient};
+use crate::{tokenspeed_proto, NoopTraceInjector, TokenSpeedSchedulerClient};
 
 #[test]
 fn default_connect_timeout_is_below_the_kernel_syn_ceiling() {
@@ -53,6 +59,245 @@ fn an_endpoint_without_a_plain_http_origin_is_refused_before_any_dial() {
         !refused.contains("secret"),
         "the refusal carries the userinfo: {refused}"
     );
+    let default_port = Channel::unconnected("grpcs://worker", DEFAULT_CONNECT_TIMEOUT)
+        .err()
+        .expect("default https port")
+        .to_string();
+    assert!(default_port.starts_with("worker:443: "), "{default_port}");
+}
+
+#[test]
+fn grpc_tls_config_validates_pem_and_sni_without_leaking_key_material() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    assert!(GrpcTlsConfig::from_pem(&[], None).is_err());
+    assert!(GrpcTlsConfig::from_pem(&[Vec::new()], None).is_err());
+    assert!(GrpcTlsConfig::from_pem(&[b"not a pem".to_vec()], None).is_err());
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let cfg = GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), None).expect("ca only");
+    assert_eq!(format!("{cfg:?}"), "GrpcTlsConfig");
+    assert!(cfg.clone().with_sni_hostname("engine.internal").is_ok());
+    assert!(cfg.clone().with_sni_hostname("127.0.0.1").is_err());
+    assert!(cfg.with_sni_hostname("bad host!").is_err());
+
+    let marker = "TOP_SECRET_KEY_BYTES_12345";
+    let begin_key = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let end_key = concat!("-----END ", "PRIVATE KEY-----");
+    let bad_key = format!("{}\n{begin_key}\n{marker}\n{end_key}\n", ca_cert.pem());
+    let err = GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(bad_key.as_bytes()))
+        .expect_err("malformed private key")
+        .to_string();
+    assert!(!err.contains(marker), "error leaked key bytes: {err}");
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let other_key = KeyPair::generate().expect("other key");
+    let leaf_cert = CertificateParams::default()
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+
+    // Cert without private key.
+    assert!(GrpcTlsConfig::from_pem(
+        std::slice::from_ref(&ca_pem),
+        Some(leaf_cert.pem().as_bytes())
+    )
+    .is_err());
+    // Private key without cert.
+    assert!(GrpcTlsConfig::from_pem(
+        std::slice::from_ref(&ca_pem),
+        Some(leaf_key.serialize_pem().as_bytes()),
+    )
+    .is_err());
+    // Mismatched cert and key.
+    let mismatch = format!("{}{}", leaf_cert.pem(), other_key.serialize_pem());
+    assert!(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(mismatch.as_bytes())).is_err()
+    );
+    // Multiple private keys.
+    let two_keys = format!(
+        "{}{}{}",
+        leaf_cert.pem(),
+        leaf_key.serialize_pem(),
+        other_key.serialize_pem()
+    );
+    assert!(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(two_keys.as_bytes())).is_err()
+    );
+    // Matching cert + key succeeds and accepts grpcs:// origin with userinfo stripped.
+    let valid_id = format!("{}{}", leaf_cert.pem(), leaf_key.serialize_pem());
+    let mtls = GrpcTlsConfig::from_pem(&[ca_pem.clone(), ca_pem], Some(valid_id.as_bytes()))
+        .expect("valid mTLS config with repeated CA bundle");
+    let shared = super::Shared::unconnected_tls(
+        "grpcs://user:secret@worker:8443",
+        DEFAULT_CONNECT_TIMEOUT,
+        None,
+        Some(mtls.clone()),
+        None,
+    )
+    .expect("grpcs origin with tls");
+    assert_eq!(shared.origin.scheme_str(), Some("https"));
+    assert_eq!(
+        shared.origin.authority().map(|a| a.as_str()),
+        Some("worker:8443")
+    );
+    let ipv6 = super::Shared::unconnected_tls(
+        "grpcs://[::1]:8443",
+        DEFAULT_CONNECT_TIMEOUT,
+        None,
+        Some(mtls),
+        None,
+    )
+    .expect("grpcs IPv6 origin with tls");
+    assert_eq!(
+        ipv6.origin.authority().map(|a| a.as_str()),
+        Some("[::1]:8443")
+    );
+}
+
+#[test]
+fn grpc_tls_config_rejects_mixed_valid_and_malformed_pem_bundles() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_cert = CertificateParams::default()
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+    let valid_id = format!("{}{}", leaf_cert.pem(), leaf_key.serialize_pem());
+
+    let begin_cert = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let end_cert = concat!("-----END ", "CERTIFICATE-----");
+    let cases = [
+        (
+            "indented begin",
+            format!("{ca_pem}  {begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        (
+            "indented end",
+            format!("{ca_pem}{begin_cert}\nAAAA\n  {end_cert}\n"),
+        ),
+        (
+            "both boundaries indented",
+            format!("{ca_pem}  {begin_cert}\n!!!not-base64!!!\n  {end_cert}\n"),
+        ),
+        (
+            "nested begin",
+            format!("{ca_pem}{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        ("unclosed begin", format!("{ca_pem}{begin_cert}\nAAAA\n")),
+        (
+            "mismatched end",
+            format!("{ca_pem}{begin_cert}\nAAAA\n-----END OTHER-----\n"),
+        ),
+    ];
+    for (name, malformed_ca) in &cases {
+        assert!(
+            GrpcTlsConfig::from_pem(&[malformed_ca.as_bytes().to_vec()], None).is_err(),
+            "CA bundle with {name} must be rejected"
+        );
+    }
+    for (name, suffix) in [
+        (
+            "indented begin",
+            format!("  {begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        (
+            "both boundaries indented",
+            format!("  {begin_cert}\n!!!not-base64!!!\n  {end_cert}\n"),
+        ),
+        (
+            "nested begin",
+            format!("{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        ("unclosed begin", format!("{begin_cert}\nAAAA\n")),
+    ] {
+        let malformed_id = format!("{valid_id}{suffix}");
+        assert!(
+            GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(malformed_id.as_bytes()))
+                .is_err(),
+            "client identity with {name} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn grpc_tls_config_validates_client_intermediate_certificates() {
+    use rcgen::{BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let root_issuer = Issuer::new(ca_params, ca_key);
+
+    let mut inter_params = CertificateParams::default();
+    inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Critical inhibitAnyPolicy (2.5.29.54 = INTEGER 0) that EndEntityCert rejects.
+    let mut inhibit_any =
+        CustomExtension::from_oid_content(&[2, 5, 29, 54], vec![0x02, 0x01, 0x00]);
+    inhibit_any.set_criticality(true);
+    inter_params.custom_extensions.push(inhibit_any);
+    let inter_key = KeyPair::generate().expect("inter key");
+    let inter_pem = inter_params
+        .signed_by(&inter_key, &root_issuer)
+        .expect("inter cert")
+        .pem();
+    let inter_issuer = Issuer::new(inter_params, inter_key);
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_pem = CertificateParams::default()
+        .signed_by(&leaf_key, &inter_issuer)
+        .expect("leaf cert")
+        .pem();
+    let leaf_id = format!("{leaf_pem}{}", leaf_key.serialize_pem());
+
+    let valid_chain = format!("{leaf_id}{inter_pem}");
+    assert!(
+        GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(valid_chain.as_bytes()))
+            .is_ok(),
+        "valid intermediate CA with critical inhibitAnyPolicy must be accepted"
+    );
+
+    let begin_cert = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let end_cert = concat!("-----END ", "CERTIFICATE-----");
+    for bad_b64 in ["AQIDBA==", "MAIwAA=="] {
+        let bad_chain = format!("{leaf_id}\n{begin_cert}\n{bad_b64}\n{end_cert}\n");
+        let Err(err) =
+            GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(bad_chain.as_bytes()))
+        else {
+            panic!("malformed intermediate ({bad_b64}) must be rejected");
+        };
+        assert!(!err.to_string().contains(bad_b64), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn connect_channel_handles_oversized_connect_timeout_without_panicking() {
+    let refused = testing::refused_endpoint();
+    for timeout in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+        let err = super::connect_channel_with_timeout(&refused.url, timeout)
+            .await
+            .err()
+            .expect("refused endpoint fails without panicking on oversized timeout");
+        assert!(!err.to_string().is_empty());
+    }
 }
 
 /// The origin's authority, the `:authority` of every call, is the host and
@@ -114,8 +359,6 @@ fn normalize_passes_https_through() {
 
 #[test]
 fn normalize_passes_unknown_scheme_through() {
-    // The channel will refuse this, but normalize is not a validator —
-    // it only rewrites gRPC schemes.
     assert_eq!(
         normalize_grpc_endpoint("tcp://worker:9000"),
         "tcp://worker:9000"
@@ -137,18 +380,12 @@ fn normalize_handles_path_after_authority() {
 
 #[test]
 fn normalize_is_case_sensitive_on_scheme() {
-    // Schemes are conventionally lowercase; the URI parser is case
-    // sensitive, so we don't rewrite uppercased gRPC.
     assert_eq!(
         normalize_grpc_endpoint("GRPC://worker:8080"),
         "GRPC://worker:8080"
     );
 }
 
-// --- the test's own peers and channels ----------------------------------
-
-/// `drive` with a connection end of its own, for a connection the test
-/// drives itself.
 async fn drive_alone<IO>(
     connection: h2::client::Connection<IO, Bytes>,
     pings: h2::PingPong,
@@ -161,8 +398,6 @@ where
     drive(connection, pings, interval, timeout, &End::default()).await
 }
 
-/// A channel over `io` with the given receive windows, the connection
-/// driven with the production keep-alive; the peer is the test's.
 async fn channel_over<IO>(io: IO, stream_window: u32, connection_window: u32) -> Channel
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -177,7 +412,6 @@ where
     .await
 }
 
-/// `channel_over` with the keep-alive of the test's choice.
 async fn channel_over_with<IO>(
     io: IO,
     stream_window: u32,
@@ -198,18 +432,16 @@ where
     tokio::spawn(async move {
         let _ = drive(driver, pings, interval, timeout, &ended).await;
     });
-    Channel {
-        shared: Arc::new(Shared {
-            origin: "http://unused.invalid".parse().expect("uri"),
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            live: Mutex::new(Some(Connection { requests, end })),
-            dial: tokio::sync::Mutex::new(None),
-            dials: AtomicU64::new(0),
-        }),
-    }
+    let channel = Channel::unconnected("http://unused.invalid", DEFAULT_CONNECT_TIMEOUT)
+        .expect("a plain origin");
+    *channel
+        .shared
+        .live
+        .lock()
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
+    channel
 }
 
-/// A gRPC request on `path` with `body`.
 fn request(path: &str, body: tonic::body::Body) -> http::Request<tonic::body::Body> {
     http::Request::post(path)
         .header("content-type", "application/grpc")
@@ -218,7 +450,6 @@ fn request(path: &str, body: tonic::body::Body) -> http::Request<tonic::body::Bo
         .expect("request")
 }
 
-/// One call on `channel`, readiness first as tonic's clients do.
 async fn call(
     channel: &mut Channel,
     request: http::Request<tonic::body::Body>,
@@ -227,7 +458,6 @@ async fn call(
     channel.call(request).await
 }
 
-/// A body of one data frame.
 struct OneFrame(Option<Bytes>);
 
 impl http_body::Body for OneFrame {
@@ -246,9 +476,6 @@ impl http_body::Body for OneFrame {
     }
 }
 
-/// Serve `io` as a gRPC peer that answers every request with an OK
-/// status and one empty message, over h2's server API; `on_request` reads
-/// each request as it arrives. Ends with the connection.
 async fn serve_grpc_ok(io: TcpStream, on_request: impl Fn(&http::Request<h2::RecvStream>)) {
     let mut connection = h2::server::handshake(io).await.expect("h2 handshake");
     while let Some(Ok((request, mut respond))) = connection.accept().await {
@@ -261,7 +488,6 @@ async fn serve_grpc_ok(io: TcpStream, on_request: impl Fn(&http::Request<h2::Rec
         let mut send = respond
             .send_response(response, false)
             .expect("send headers");
-        // A gRPC frame of an empty message: uncompressed, length 0.
         send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
             .expect("send the message");
         let mut trailers = http::HeaderMap::new();
@@ -273,17 +499,11 @@ async fn serve_grpc_ok(io: TcpStream, on_request: impl Fn(&http::Request<h2::Rec
     }
 }
 
-/// A loopback gRPC peer that answers OK on every connection until it is
-/// stopped; counts its connections and its requests, and records the
-/// runtime's live task count and the `:authority` at each request.
 struct OkPeer {
     url: String,
-    /// One task per accepted connection: their count is the peer's connection count.
     connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     requests: Arc<AtomicUsize>,
     tasks_at_request: Arc<AtomicUsize>,
-    /// Each request's `:authority`, as the peer decoded it from the HEADERS
-    /// frame (h2's server rebuilds the request's URI from the pseudo-headers).
     authorities: Arc<Mutex<Vec<String>>>,
     serving: tokio::task::JoinHandle<()>,
 }
@@ -353,7 +573,6 @@ impl OkPeer {
             .len()
     }
 
-    /// The `:authority` of each request so far, in order.
     fn authorities(&self) -> Vec<String> {
         self.authorities
             .lock()
@@ -361,8 +580,6 @@ impl OkPeer {
             .clone()
     }
 
-    /// The peer stops listening and closes its connections; done once the
-    /// runtime has dropped their tasks (the listener's port is free then).
     async fn stop(self) -> String {
         self.serving.abort();
         let _ = self.serving.await;
@@ -376,12 +593,6 @@ impl OkPeer {
     }
 }
 
-// --- no task per call ----------------------------------------------------
-
-/// A call spawns nothing: the runtime's live tasks are the peer's and the
-/// connection's, before, during and after the call. (tonic's channel
-/// added a worker task per connection; hyper's client a task per
-/// request.) The answer is polled by the caller, there being nobody else.
 #[tokio::test]
 async fn a_call_spawns_no_task() {
     let peer = OkPeer::start("127.0.0.1:0").await;
@@ -405,7 +616,6 @@ async fn a_call_spawns_no_task() {
     assert_eq!(peer.connections(), 1);
 }
 
-/// Says why the bracketed dial was not exercised on this host.
 #[expect(
     clippy::print_stderr,
     reason = "a host without IPv6 loopback is told why the test ended early"
@@ -414,9 +624,6 @@ fn no_ipv6_loopback(error: &io::Error) {
     eprintln!("no IPv6 loopback on this host ({error}); the bracketed dial is not exercised here");
 }
 
-/// An origin written as a bracketed IPv6 literal (the form discovery
-/// gives a worker on an IPv6 pod address) dials the address inside the
-/// brackets: `Uri::host()` keeps them, the resolver cannot take them.
 #[tokio::test]
 async fn a_bracketed_ipv6_origin_dials_the_address_inside_the_brackets() {
     if let Err(error) = TcpListener::bind("[::1]:0").await {
@@ -430,15 +637,10 @@ async fn a_bracketed_ipv6_origin_dials_the_address_inside_the_brackets() {
         .expect("the peer on the IPv6 loopback accepts the dial");
     client.health_check().await.expect("the peer answers OK");
     assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
-    // The brackets stay on the wire, as the origin wrote them.
     assert_eq!(peer.authorities(), [peer.url.trim_start_matches("http://")]);
     peer.stop().await;
 }
 
-/// The `:authority` of every call is the origin's host and port: a worker
-/// URL's userinfo (`grpc://user:secret@host:port`) reaches the wire in no
-/// header. The peer reads the authority of each request as h2's server
-/// rebuilt it from the HEADERS frame, so what it records is what was sent.
 #[tokio::test]
 async fn the_authority_on_the_wire_is_the_host_and_port_without_the_userinfo() {
     let peer = OkPeer::start("127.0.0.1:0").await;
@@ -455,9 +657,151 @@ async fn the_authority_on_the_wire_is_the_host_and_port_without_the_userinfo() {
     peer.stop().await;
 }
 
-/// A request body that fails on its first frame (an encoder refusing a
-/// message) ends the call with the body's error at once, the stream
-/// reset: nothing waits for an answer the peer cannot give.
+async fn header_peer() -> (String, Arc<Mutex<Vec<http::HeaderMap>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("the bound address")
+    );
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heard);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only peer, ended with the test's runtime"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let kept = Arc::clone(&kept);
+            #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+            tokio::spawn(serve_grpc_ok(stream, move |request| {
+                kept.lock()
+                    .expect("the heard headers")
+                    .push(request.headers().clone());
+            }));
+        }
+    });
+    (url, heard)
+}
+
+#[tokio::test]
+async fn a_keyed_channel_sends_the_key_on_every_call_and_a_bare_one_sends_none() {
+    let (url, heard) = header_peer().await;
+    let dial = EngineDial::default().with_api_key("made-up-key");
+    let keyed = TokenSpeedSchedulerClient::connect_with(&url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("the peer accepts the dial");
+    keyed.health_check().await.expect("the peer answers OK");
+    keyed.health_check().await.expect("the peer answers OK");
+    let bare = TokenSpeedSchedulerClient::connect(&url)
+        .await
+        .expect("the peer accepts the dial");
+    bare.health_check().await.expect("the peer answers OK");
+
+    let heard = heard.lock().expect("the heard headers").clone();
+    let [first, second, plain] = heard.as_slice() else {
+        panic!("three requests, heard {}", heard.len());
+    };
+    for keyed in [first, second] {
+        let key = keyed
+            .get(http::header::AUTHORIZATION)
+            .expect("the key rides the call");
+        assert_eq!(key, "Bearer made-up-key");
+        let mut less = keyed.clone();
+        less.remove(http::header::AUTHORIZATION);
+        assert_eq!(&less, plain);
+    }
+    assert!(
+        plain.get(http::header::AUTHORIZATION).is_none(),
+        "{plain:?}"
+    );
+}
+
+#[test]
+fn the_key_is_made_once_a_channel_and_marked_sensitive() {
+    let channel = |key| {
+        let dial = EngineDial::for_key(key);
+        Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+    };
+    let keyed = channel(Some("made-up-key")).expect("valid key");
+    let made = keyed.shared.authorization.as_ref().expect("key's header");
+    assert!(made.is_sensitive());
+    assert!(!format!("{made:?}").contains("made-up-key"), "{made:?}");
+    for key in [None, Some("")] {
+        let bare = channel(key).expect("anonymous");
+        assert!(bare.shared.authorization.is_none());
+    }
+    for key in [
+        "made-up-key ",
+        "made-up-key\t",
+        "made-up\nkey",
+        "made-up\u{7f}",
+    ] {
+        let refused = channel(Some(key)).err().expect("invalid header");
+        assert!(!refused.to_string().contains("made-up"));
+    }
+}
+
+#[tokio::test]
+async fn connect_channel_rejects_malformed_key_before_dialing() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None).expect("tls");
+
+    for bad_key in ["made-up-key ", "made-up\nkey"] {
+        let dial = EngineDial::for_key(Some(bad_key));
+        let plain =
+            super::connect_channel_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+                .await
+                .err()
+                .expect("connect_channel_with rejects malformed key");
+        assert!(!plain.to_string().contains("made-up"), "{plain}");
+
+        let secure = super::connect_channel_with_tls(
+            &format!("grpcs://{addr}"),
+            DEFAULT_CONNECT_TIMEOUT,
+            &dial,
+            Some(tls.clone()),
+        )
+        .await
+        .err()
+        .expect("connect_channel_with_tls rejects malformed key");
+        assert!(!secure.to_string().contains("made-up"), "{secure}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "malformed key must fail before dialing the peer"
+    );
+}
+
+#[test]
+fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() {
+    for key in ["made-up-key ", "made-up-key\t", "made-up\nkey"] {
+        let Err(refused) = bearer(key) else {
+            panic!("a key that is no header value was taken");
+        };
+        let text = format!("{refused} {refused:?}");
+        assert!(!text.contains("made-up"), "{text}");
+        assert!(text.contains("API key"), "{text}");
+        assert!(!super::is_key_independent_connect_failure(
+            &refused.to_string()
+        ));
+    }
+    assert!(super::is_key_independent_connect_failure(
+        "no connection to 127.0.0.1:9000 within 10s"
+    ));
+}
+
 #[tokio::test]
 async fn a_request_body_that_fails_ends_the_call_with_its_error() {
     struct Refusing;
@@ -491,11 +835,6 @@ async fn a_request_body_that_fails_ends_the_call_with_its_error() {
     peer.stop().await;
 }
 
-// --- reconnect -----------------------------------------------------------
-
-/// A connection the peer closed fails the next call with a transport
-/// failure and is re-dialled under the call after that: once, however
-/// many callers find it dead.
 #[tokio::test]
 async fn a_dead_connection_is_redialled_once_under_the_next_calls() {
     let peer = OkPeer::start("127.0.0.1:0").await;
@@ -504,10 +843,6 @@ async fn a_dead_connection_is_redialled_once_under_the_next_calls() {
         .expect("the peer accepts the dial");
     client.health_check().await.expect("the peer answers OK");
     let url = peer.stop().await;
-    // The call after the close fails one of two ways, by what the
-    // connection's task has read by then: the call went out on the dying
-    // connection (a transport failure), or the connection was already
-    // known dead and the re-dial was refused (the connect error).
     let failure = tokio::time::timeout(Duration::from_secs(10), client.health_check())
         .await
         .expect("the call ends with the connection")
@@ -533,10 +868,6 @@ async fn a_dead_connection_is_redialled_once_under_the_next_calls() {
     );
 }
 
-// --- the request on the wire ---------------------------------------------
-
-/// Read one frame from `reader`: (kind, flags, stream id, payload); `None`
-/// when the peer closed before a frame.
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Option<(u8, u8, u32, Vec<u8>)> {
@@ -552,8 +883,6 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     Some((header[3], header[4], id, payload))
 }
 
-/// Write one frame to `writer`; a write the peer no longer takes is let go
-/// (the client closes its side after a GOAWAY).
 async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     kind: u8,
@@ -571,9 +900,6 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     let _ = writer.flush().await;
 }
 
-/// A one-message request is one HEADERS frame and one DATA frame that
-/// ends the stream: the message's frame carries END_STREAM, with no empty
-/// frame after it.
 #[tokio::test]
 async fn a_one_message_request_is_one_data_frame_that_ends_the_stream() {
     const DATA: u8 = 0x0;
@@ -591,7 +917,6 @@ async fn a_one_message_request_is_one_data_frame_that_ends_the_stream() {
         let (mut stream, _) = listener.accept().await.expect("accept");
         let mut preface = [0u8; 24];
         stream.read_exact(&mut preface).await.expect("the preface");
-        // The server's SETTINGS, so the client's request goes out.
         stream
             .write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
             .await
@@ -627,9 +952,6 @@ async fn a_one_message_request_is_one_data_frame_that_ends_the_stream() {
     );
 }
 
-/// The client's side of a pipe that keeps where each of its writes ended
-/// in the byte stream; a vectored write is taken whole, as a socket takes
-/// it.
 struct WriteEnds {
     io: DuplexStream,
     written: usize,
@@ -681,10 +1003,9 @@ impl tokio::io::AsyncWrite for WriteEnds {
     }
 }
 
-/// The HEADERS and the DATA of a one-message request leave in one write:
-/// h2 gives a stream no send capacity before it has written the stream's
-/// HEADERS, so a body write that waited for capacity let the connection
-/// write the HEADERS alone and the DATA in a second write.
+/// h2 gives a stream no send capacity before it has written the stream's HEADERS, so a body write
+/// that waited for capacity let the connection write the HEADERS alone and the DATA in a second
+/// write.
 #[tokio::test]
 async fn a_one_message_request_leaves_in_one_write() {
     const HEADERS: u8 = 0x1;
@@ -704,7 +1025,6 @@ async fn a_one_message_request_leaves_in_one_write() {
             .read_exact(&mut preface)
             .await
             .expect("the preface");
-        // The server's SETTINGS, so the client's request goes out.
         write_frame(&mut server_io, 0x4, 0, 0, &[]).await;
         let mut read = preface.len();
         let mut headers_at = None;
@@ -741,9 +1061,6 @@ async fn a_one_message_request_leaves_in_one_write() {
     );
 }
 
-/// A peer that answers before it has read the request (here: a
-/// trailers-only status at once, the body never read) is heard: the
-/// call's answer is the peer's status, not the stalled write's end.
 #[tokio::test]
 async fn a_peer_that_answers_before_reading_the_request_is_heard() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -781,16 +1098,6 @@ async fn a_peer_that_answers_before_reading_the_request_is_heard() {
     );
 }
 
-// --- HTTP/2 window on the wire ------------------------------------------
-//
-// What reaches the peer can only be checked on the wire. h2 sizes its
-// budget for sub-256-byte DATA frames from the window
-// (`max(window / 2, 25_600)`), which is what turns a backlog of streamed
-// token frames into `GOAWAY ENHANCE_YOUR_CALM too_many_data_frames`.
-
-/// Read `SETTINGS_INITIAL_WINDOW_SIZE` and `SETTINGS_HEADER_TABLE_SIZE` from
-/// the client's first frame. `None` means the client omitted one, which h2
-/// does at its default (65535, 4096).
 #[tokio::test]
 async fn the_channel_advertises_its_stream_window_and_header_table() {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -807,8 +1114,6 @@ async fn the_channel_advertises_its_stream_window_and_header_table() {
         assert_eq!(kind, 0x4, "first frame must be SETTINGS");
         payload
     };
-    // The dial resolves once the preface is flushed, so join rather
-    // than race the two.
     let url = format!("http://{addr}");
     let (payload, connected) = tokio::join!(read_settings, super::connect_channel(&url));
     connected.expect("connect");
@@ -830,18 +1135,13 @@ enum BlastOutcome {
     StillOpen,
 }
 
-/// Have an in-process h2 server push `frames` one-byte DATA frames onto a
-/// stream whose body the client never polls, and report whether the client
-/// tore the connection down.
 async fn blast_unread_data_frames(
     stream_window: u32,
     connection_window: u32,
     frames: usize,
 ) -> BlastOutcome {
-    // Keep the HTTP/2 exchange in memory: closing TCP with unread DATA
-    // can surface as a connection reset on macOS instead of the GOAWAY.
-    // Buffer the entire blast (including frame headers) so the peer can
-    // finish writing before reading the client's GOAWAY.
+    // Keep the HTTP/2 exchange in memory: closing TCP with unread DATA can surface as a connection
+    // reset on macOS instead of the GOAWAY.
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
     #[expect(clippy::disallowed_methods, reason = "test-only h2 peer, joined below")]
@@ -864,8 +1164,7 @@ async fn blast_unread_data_frames(
             .expect("send headers");
         send.reserve_capacity(frames);
         for sent in 0..frames {
-            // Every frame must be queued; a short blast would let
-            // `StillOpen` below pass vacuously.
+            // Every frame must be queued; a short blast would let `StillOpen` below pass vacuously.
             send.send_data(Bytes::from_static(b"x"), false)
                 .unwrap_or_else(|err| panic!("send_data failed after {sent} frames: {err}"));
         }
@@ -892,10 +1191,6 @@ async fn blast_unread_data_frames(
     server.await.expect("server task")
 }
 
-/// The previous profile (16 MiB stream / 32 MiB connection window) let a
-/// single unread stream buffer enough token frames to exhaust the 16 MiB
-/// budget (~66k one-byte frames), and the client GOAWAYed every stream on
-/// the connection.
 #[tokio::test]
 async fn oversized_stream_window_goaways_on_unread_token_frames() {
     const MIB: u32 = 1024 * 1024;
@@ -909,9 +1204,6 @@ async fn oversized_stream_window_goaways_on_unread_token_frames() {
     );
 }
 
-/// Flow control stops the peer once an unread stream holds `STREAM_WINDOW`
-/// bytes, and a full window of 1-byte frames still fits in the budget. The
-/// connection therefore survives no matter how much the peer tries to send.
 #[tokio::test]
 async fn the_profile_survives_unread_token_frames() {
     let outcome = blast_unread_data_frames(
@@ -925,8 +1217,6 @@ async fn the_profile_survives_unread_token_frames() {
         "expected the connection to survive, got {outcome:?}"
     );
 }
-
-// --- keep-alive ----------------------------------------------------------
 
 /// Serve `io` at the frame level: the server preface, SETTINGS and
 /// PING acknowledged (pings only when `answer_pings`), a count of the
@@ -942,7 +1232,6 @@ async fn serve_frames(io: DuplexStream, answer_pings: bool, pings: Arc<AtomicUsi
         .write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
         .await
         .expect("the server's SETTINGS");
-    // Ends when the client closes.
     while let Some((kind, flags, _id, payload)) = read_frame(&mut reader).await {
         let ack = match kind {
             0x4 if flags & 0x1 == 0 => Some(vec![0, 0, 0, 0x4, 0x1, 0, 0, 0, 0]),
@@ -962,9 +1251,6 @@ async fn serve_frames(io: DuplexStream, answer_pings: bool, pings: Arc<AtomicUsi
     }
 }
 
-/// A peer that never answers a ping loses its connection at the
-/// keep-alive timeout, and the call in flight on it fails with a
-/// transport failure.
 #[tokio::test]
 async fn a_silent_peer_is_dropped_at_the_keep_alive_timeout() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -1051,7 +1337,6 @@ async fn pings_go_out_on_the_interval_while_the_peer_answers_them() {
     driven.abort();
 }
 
-/// A waker that records that it was woken.
 #[derive(Default)]
 struct Woken(AtomicBool);
 
@@ -1061,10 +1346,6 @@ impl std::task::Wake for Woken {
     }
 }
 
-/// The frames of a busy connection do not ask the keep-alive clock: the
-/// peer sends pings one at a time and waits for each answer, so the
-/// connection's task is polled at least once a ping, and the clock is asked
-/// once, where it takes its waker. The clock of the test stands still.
 #[tokio::test(start_paused = true)]
 async fn a_connection_under_frames_asks_its_clock_once_an_interval() {
     const FRAMES: u64 = 64;
@@ -1118,9 +1399,6 @@ async fn a_connection_under_frames_asks_its_clock_once_an_interval() {
     driven.abort();
 }
 
-/// A connection polled under another waker arms its clock there: the clock
-/// wakes the waker of the last poll. The test's clock is paused and runs on
-/// to the next timer whenever every task waits.
 #[tokio::test(start_paused = true)]
 async fn a_connection_polled_under_another_waker_arms_its_clock_there() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -1140,7 +1418,6 @@ async fn a_connection_polled_under_another_waker_arms_its_clock_there() {
     let (first, second) = (Arc::new(Woken::default()), Arc::new(Woken::default()));
     let first_waker = std::task::Waker::from(Arc::clone(&first));
     let second_waker = std::task::Waker::from(Arc::clone(&second));
-    // The handshake settles under the first waker.
     for _ in 0..32 {
         assert!(driven
             .as_mut()
@@ -1164,10 +1441,6 @@ async fn a_connection_polled_under_another_waker_arms_its_clock_there() {
     );
 }
 
-/// A clock turned away on a spent task budget holds no waker and is asked
-/// again: the pings go out on the interval behind a first poll that found
-/// the budget spent. The connection is driven in a spawned task, whose
-/// waker reads as one waker at every poll; the test's clock is paused.
 #[tokio::test(start_paused = true)]
 async fn a_clock_turned_away_on_a_spent_budget_is_asked_again() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -1189,7 +1462,6 @@ async fn a_clock_turned_away_on_a_spent_budget_is_asked_again() {
             Duration::from_millis(20),
             Duration::from_millis(500),
         ));
-        // The first poll of the connection finds the task's budget spent.
         poll_fn(|cx| {
             while has_budget_remaining() {
                 let _ = std::pin::pin!(consume_budget()).poll(cx);
@@ -1210,7 +1482,6 @@ async fn a_clock_turned_away_on_a_spent_budget_is_asked_again() {
     driven.abort();
 }
 
-/// A task waker that puts its clock waker's question inside its own wake.
 #[derive(Default)]
 struct AsksInsideItsWake {
     question: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -1229,10 +1500,6 @@ impl std::task::Wake for AsksInsideItsWake {
     }
 }
 
-/// A clock waker notes its wake before it wakes the connection's task: a
-/// task that is polled on another thread the moment it is woken finds the
-/// clock to ask. The task waker of the test asks inside its own wake, which
-/// is the earliest such a poll can run.
 #[test]
 fn a_clock_waker_notes_its_wake_before_it_wakes_the_task() {
     let task = Arc::new(AsksInsideItsWake::default());
@@ -1254,11 +1521,6 @@ fn a_clock_waker_notes_its_wake_before_it_wakes_the_task() {
     );
 }
 
-// --- transport faults under a call ---------------------------------------
-
-/// tonic's status for an HTTP/2 fault carries the h2 error as its source,
-/// whatever code it picked from the frame's reason; a status a worker
-/// answers with, or one made of some other error, carries none.
 #[test]
 fn a_status_made_of_an_http2_fault_is_a_transport_failure() {
     for (reason, code) in [
@@ -1278,26 +1540,18 @@ fn a_status_made_of_an_http2_fault_is_a_transport_failure() {
         "busy"
     )));
     assert!(!is_transport_failure(&tonic::Status::internal("boom")));
-    // An I/O error with no HTTP layer's account over it is not one either.
     let other = tonic::Status::from_error(Box::new(io::Error::other("not http/2")));
     assert_eq!(other.code(), tonic::Code::Unknown);
     assert!(!is_transport_failure(&other));
 }
 
-/// How a loopback peer ends the socket once the request has reached it.
 #[derive(Clone, Copy, Debug)]
 enum SocketEnd {
-    /// A close under a zero linger: a reset (RST) rather than FIN.
     Reset,
-    /// A plain close with the call in flight: FIN.
     Close,
 }
 
-/// Read `stream` until the client's request is in: the 24-byte
-/// connection preface, then frames up to a complete HEADERS or DATA
-/// frame that ends the stream. Nothing of the request is left unread, so
-/// a plain close afterwards is a FIN, not the reset the kernel sends for
-/// a close over unread data.
+/// Reads all of the request, so a plain close afterwards is a FIN, not a reset over unread data.
 async fn read_the_request(stream: &mut TcpStream) {
     const DATA: u8 = 0x0;
     const HEADERS: u8 = 0x1;
@@ -1312,11 +1566,6 @@ async fn read_the_request(stream: &mut TcpStream) {
     }
 }
 
-/// A loopback peer that takes a call as far as the socket goes: it
-/// answers the connection preface with its own (an empty SETTINGS
-/// frame, so the client's request goes out at once), reads the request
-/// and ends the socket, on every connection. The call is answered by
-/// the layers below gRPC alone.
 async fn a_peer_that_ends_the_socket(end: SocketEnd) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1346,8 +1595,6 @@ async fn a_peer_that_ends_the_socket(end: SocketEnd) -> String {
     url
 }
 
-/// The `io::Error` in `status`'s source chain, by kind: one of its own,
-/// or the one an `h2::Error` carries (h2 keeps it inside, not as a source).
 fn io_error_kind_in(status: &tonic::Status) -> Option<io::ErrorKind> {
     let mut source = std::error::Error::source(status);
     while let Some(error) = source {
@@ -1365,18 +1612,6 @@ fn io_error_kind_in(status: &tonic::Status) -> Option<io::ErrorKind> {
     None
 }
 
-/// The socket under a call failing (the peer reset the connection, or
-/// closed it with the call in flight) reaches tonic as the channel's
-/// "transport error" over h2's I/O error, which carries no frame reason,
-/// so tonic has no code for it but `Unknown` and the status reads as it
-/// did through tonic's channel. Which `io::Error` sits behind it is the lower layers'
-/// choice (h2 closes the streams of a connection whose socket ended with
-/// a broken pipe of its own, a read or a write that failed carries the
-/// OS error); it is the worker's connection going away under the call
-/// all the same: a transport failure, either way the socket ends. A dial
-/// the peer refuses is the channel's `UNAVAILABLE`, with the `io::Error`
-/// under its connect error and no HTTP/2 layer's account over it: not a
-/// failure under a call.
 #[tokio::test]
 async fn a_status_made_of_the_socket_failing_under_the_call_is_a_transport_failure() {
     for end in [SocketEnd::Reset, SocketEnd::Close] {
@@ -1413,8 +1648,6 @@ async fn a_status_made_of_the_socket_failing_under_the_call_is_a_transport_failu
     assert!(!is_transport_failure(&status), "{status:?}");
 }
 
-/// A call over a channel to a reserved loopback port that nothing listens
-/// on: the status the refused dial produces, and the peer dialled as host:port.
 async fn a_refused_dial() -> (String, tonic::Status) {
     let refused = testing::refused_endpoint();
     let peer = refused.url.trim_start_matches("grpc://").to_owned();
@@ -1428,9 +1661,6 @@ async fn a_refused_dial() -> (String, tonic::Status) {
     (peer, status)
 }
 
-/// A dial that is refused names the peer in its error, as the dial that
-/// runs into its timeout does: the log line of a failed call on a gateway
-/// with many workers says which one refused.
 #[tokio::test]
 async fn a_refused_dial_names_the_peer_in_its_error() {
     let (peer, status) = a_refused_dial().await;
@@ -1441,8 +1671,6 @@ async fn a_refused_dial_names_the_peer_in_its_error() {
     );
 }
 
-/// The same refusal reads without the peer for an answer to a client: the
-/// failure as the dial worded it, less the address.
 #[tokio::test]
 async fn a_refused_dial_reads_without_the_peer_for_a_client() {
     let (peer, status) = a_refused_dial().await;
@@ -1460,8 +1688,6 @@ async fn a_refused_dial_reads_without_the_peer_for_a_client() {
     );
 }
 
-/// A status the channel did not make of a failed dial has no such form: the
-/// worker's own answer is read whole.
 #[test]
 fn a_status_that_is_no_failed_dial_has_no_form_without_a_peer() {
     for status in [
@@ -1472,11 +1698,6 @@ fn a_status_that_is_no_failed_dial_has_no_form_without_a_peer() {
     }
 }
 
-/// A loopback peer that accepts the connect, reads the client's
-/// connection preface and resets the socket without answering it: the
-/// TCP connect and the handshake's write complete, the handshake's read
-/// fails. A dying engine whose accept queue is reset looks like this
-/// from the client.
 async fn a_peer_that_resets_the_handshake() -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1504,13 +1725,6 @@ async fn a_peer_that_resets_the_handshake() -> String {
     url
 }
 
-/// A dial the peer resets during the HTTP/2 handshake, after the connect,
-/// is reported like the reset under a call: the channel dials under the
-/// call, the preface goes out, and the connection's first read fails, so
-/// the call ends with h2's I/O error (not with the connect error a reset
-/// at the TCP connect would be, which the channel reports as
-/// `UNAVAILABLE`). It is the worker's connection going away under the
-/// call: a transport failure.
 #[tokio::test]
 async fn a_dial_the_peer_resets_during_the_handshake_is_a_transport_failure() {
     let url = a_peer_that_resets_the_handshake().await;
@@ -1539,20 +1753,6 @@ async fn a_dial_the_peer_resets_during_the_handshake_is_a_transport_failure() {
     assert!(is_transport_failure(&status), "{status:?}");
 }
 
-// --- late frames on forgotten streams ------------------------------------
-//
-// A stream the client reset (a dropped response body) is remembered for
-// one second, fifty at a time; a frame the peer sends on it after that is
-// a frame on an unknown stream, which h2 answers with a library reset
-// that counts toward the connection's limit of 1024, and past the limit
-// it tears the connection down: GOAWAY ENHANCE_YOUR_CALM
-// "too_many_internal_resets", every call in flight failed. The status
-// tonic makes of that failure is a transport fault.
-
-/// Serve `io` at the frame level: answer every request's HEADERS with
-/// response headers at once and one DATA frame `late` afterwards, whatever
-/// RST_STREAM the client sent in between; report the client's GOAWAY as
-/// its (error code, debug data).
 async fn serve_late_frames(io: DuplexStream, late: Duration) -> (u32, Vec<u8>) {
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _, WriteHalf},
@@ -1603,12 +1803,9 @@ async fn serve_late_frames(io: DuplexStream, late: Duration) -> (u32, Vec<u8>) {
             .await
             .expect("a frame payload");
         match kind {
-            // SETTINGS and PING are acknowledged; everything else the
-            // client sends, RST_STREAM above all, is ignored.
             0x4 if flags & 0x1 == 0 => write_frame(&writer, 0x4, 0x1, 0, &[]).await,
             0x6 if flags & 0x1 == 0 => write_frame(&writer, 0x6, 0x1, 0, &payload).await,
             0x1 => {
-                // `:status: 200` (static table index 8), END_HEADERS.
                 write_frame(&writer, 0x1, 0x4, stream_id, &[0x88]).await;
                 let writer = Arc::clone(&writer);
                 #[expect(
@@ -1629,11 +1826,6 @@ async fn serve_late_frames(io: DuplexStream, late: Duration) -> (u32, Vec<u8>) {
     }
 }
 
-/// The limit under the production profile, reached by late frames alone:
-/// the connection goes away with "too_many_internal_resets", and the
-/// status a call in flight fails with is a transport fault (tonic reads
-/// the reason as RESOURCE_EXHAUSTED, which answered as a 429 would tell
-/// the client of a rate limit it never hit).
 #[tokio::test]
 async fn late_frames_on_forgotten_streams_end_the_connection_with_a_transport_failure() {
     // Past h2's limit of 1024 local resets per connection.
@@ -1647,14 +1839,12 @@ async fn late_frames_on_forgotten_streams_end_the_connection_with_a_transport_fa
 
     let mut channel = channel_over(client_io, STREAM_WINDOW, CONNECTION_WINDOW).await;
     let late = || request("/smg.test.Late/Stream", tonic::body::Body::empty());
-    // One call stays in flight, to read the connection's end from.
     let mut probe = call(&mut channel, late())
         .await
         .expect("probe headers")
         .into_body();
     for _ in 0..ABANDONED {
         let response = call(&mut channel, late()).await.expect("response headers");
-        // The body goes with it: RST_STREAM CANCEL.
         drop(response);
     }
 
@@ -1665,7 +1855,6 @@ async fn late_frames_on_forgotten_streams_end_the_connection_with_a_transport_fa
     assert_eq!(h2::Reason::from(code), h2::Reason::ENHANCE_YOUR_CALM);
     assert_eq!(debug, b"too_many_internal_resets");
 
-    // The probe's own late frame arrives before the connection's end.
     let failure = loop {
         match poll_fn(|cx| Pin::new(&mut probe).poll_frame(cx)).await {
             Some(Ok(_frame)) => continue,
@@ -1678,12 +1867,6 @@ async fn late_frames_on_forgotten_streams_end_the_connection_with_a_transport_fa
     assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
 }
 
-// --- the wire under load: windows, early answers, GOAWAY, resets ---------
-
-/// Serve `io` as a gRPC peer over h2's server API with a receive window of
-/// `window` per stream, reading every request's body to its end and
-/// counting its bytes into `received`; the OK answer goes out before the
-/// read when `answer_first`, after it otherwise.
 async fn serve_reading(
     io: DuplexStream,
     window: u32,
@@ -1695,8 +1878,6 @@ async fn serve_reading(
         .handshake::<_, Bytes>(io)
         .await
         .expect("h2 handshake");
-    // The connection is driven by `accept`, so each request's reading runs
-    // on a task of its own.
     while let Some(Ok((request, mut respond))) = connection.accept().await {
         let received = Arc::clone(&received);
         #[expect(clippy::disallowed_methods, reason = "test-only h2 peer stream")]
@@ -1732,7 +1913,6 @@ async fn serve_reading(
     }
 }
 
-/// Reads `body` to its end: the bytes of its data frames and its trailers.
 async fn read_to_end(mut body: RecvBody) -> (usize, Option<http::HeaderMap>) {
     let mut bytes = 0;
     let mut trailers = None;
@@ -1745,9 +1925,6 @@ async fn read_to_end(mut body: RecvBody) -> (usize, Option<http::HeaderMap>) {
     (bytes, trailers)
 }
 
-/// A request four times the peer's stream window is written to its end
-/// under the window, piece by piece, against a peer that reads it before
-/// answering.
 #[tokio::test]
 async fn a_request_larger_than_the_peers_window_is_written_in_full() {
     let window = 16 * 1024;
@@ -1779,9 +1956,6 @@ async fn a_request_larger_than_the_peers_window_is_written_in_full() {
     assert_eq!(received.load(Ordering::SeqCst), size);
 }
 
-/// A peer that answers first and reads the request afterwards (its head
-/// neither ends the stream nor carries the status) receives all of it:
-/// the write moves to the response body and finishes as that is read.
 #[tokio::test]
 async fn a_peer_that_answers_first_and_then_reads_the_request_receives_all_of_it() {
     let window = 16 * 1024;
@@ -1820,9 +1994,6 @@ async fn a_peer_that_answers_first_and_then_reads_the_request_receives_all_of_it
     assert_eq!(received.load(Ordering::SeqCst), size);
 }
 
-/// A response four times the stream window is read to its end: every
-/// frame's bytes are released back to the window as it is read, so the
-/// peer is never held beyond the window.
 #[tokio::test]
 async fn a_response_larger_than_the_stream_window_is_read_to_the_end() {
     let size = 4 * STREAM_WINDOW as usize;
@@ -1833,7 +2004,6 @@ async fn a_response_larger_than_the_stream_window_is_read_to_the_end() {
             .await
             .expect("h2 handshake");
         while let Some(Ok((_request, mut respond))) = connection.accept().await {
-            // `accept` drives the connection: the sending runs on its own task.
             #[expect(clippy::disallowed_methods, reason = "test-only h2 peer stream")]
             tokio::spawn(async move {
                 let response = http::Response::builder()
@@ -1880,11 +2050,6 @@ async fn a_response_larger_than_the_stream_window_is_read_to_the_end() {
     );
 }
 
-/// A gRPC peer over TCP at the frame level that answers every stream's
-/// HEADERS with a trailers-only OK at once, except that its first
-/// connection, on its second stream, sends a GOAWAY naming the first
-/// stream as the last it processed, answers that one and leaves the
-/// second unanswered. `connections` counts the connections it accepted.
 async fn serve_goaway_on_the_second_stream(listener: TcpListener, connections: Arc<AtomicUsize>) {
     let mut first_connection = true;
     loop {
@@ -1929,8 +2094,6 @@ async fn serve_goaway_on_the_second_stream(listener: TcpListener, connections: A
     }
 }
 
-/// The header block of a trailers-only OK: `:status: 200` (static table
-/// index 8) and `grpc-status: 0` as a literal without indexing.
 fn trailers_only_ok() -> Vec<u8> {
     let mut block = vec![0x88, 0x00];
     block.push(b"grpc-status".len() as u8);
@@ -1940,10 +2103,6 @@ fn trailers_only_ok() -> Vec<u8> {
     block
 }
 
-/// A GOAWAY with streams in flight: the stream at or below its last stream
-/// id completes with the peer's answer, the one above fails with the
-/// GOAWAY's reason (`NO_ERROR`, which tonic reads as `INTERNAL`, a
-/// transport failure), and the call after it re-dials.
 #[tokio::test]
 async fn a_goaway_finishes_the_stream_below_its_last_id_and_fails_the_one_above() {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -1969,7 +2128,6 @@ async fn a_goaway_finishes_the_stream_below_its_last_id_and_fails_the_one_above(
     let body = || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
     let first = call(&mut channel, request("/smg.test.GoAway/First", body()));
     let second = async {
-        // The second stream opens after the first went out.
         tokio::time::sleep(Duration::from_millis(50)).await;
         call(&mut other, request("/smg.test.GoAway/Second", body())).await
     };
@@ -2003,8 +2161,6 @@ async fn a_goaway_finishes_the_stream_below_its_last_id_and_fails_the_one_above(
     );
 }
 
-/// A dropped call future and a dropped response body each reset their
-/// stream with CANCEL, as the peer sees it; no stream is left behind.
 #[tokio::test]
 async fn a_dropped_call_and_a_dropped_body_each_reset_their_stream() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -2023,7 +2179,6 @@ async fn a_dropped_call_and_a_dropped_body_each_reset_their_stream() {
             #[expect(clippy::disallowed_methods, reason = "test-only h2 peer stream")]
             tokio::spawn(async move {
                 let reason = if path_for_task.ends_with("/Call") {
-                    // No answer: the client gives up on the call.
                     poll_fn(|cx| respond.poll_reset(cx)).await
                 } else {
                     let response = http::Response::builder()
@@ -2048,11 +2203,9 @@ async fn a_dropped_call_and_a_dropped_body_each_reset_their_stream() {
     });
     let mut channel = channel_over(client_io, STREAM_WINDOW, CONNECTION_WINDOW).await;
     let body = || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
-    // A call dropped while the peer holds its answer.
     let pending = call(&mut channel, request("/smg.test.Drop/Call", body()));
     let unanswered = tokio::time::timeout(Duration::from_millis(300), pending).await;
     assert!(unanswered.is_err(), "the peer holds the answer");
-    // A body dropped after the head and a first frame.
     let response = call(&mut channel, request("/smg.test.Drop/Body", body()))
         .await
         .expect("the peer's head");
@@ -2078,9 +2231,6 @@ async fn a_dropped_call_and_a_dropped_body_each_reset_their_stream() {
     );
 }
 
-/// Eight callers behind a dial the peer refuses each end `UNAVAILABLE`,
-/// and all of them within a connect timeout or two: nothing waits on the
-/// dial lock for longer than its own dial.
 #[tokio::test]
 async fn callers_behind_a_refused_dial_each_end_unavailable_at_once() {
     let refused = testing::refused_endpoint();
@@ -2104,8 +2254,6 @@ async fn callers_behind_a_refused_dial_each_end_unavailable_at_once() {
         let status = answer.expect_err("nothing listens");
         assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
         assert!(!is_transport_failure(&status), "{status:?}");
-        // The callers that queued behind the dial get its failure again, the
-        // peer still apart from its words.
         assert!(
             dial_failure_without_peer(&status).is_some_and(|text| !text.contains("127.0.0.1")),
             "{status:?}"
@@ -2118,9 +2266,6 @@ async fn callers_behind_a_refused_dial_each_end_unavailable_at_once() {
     );
 }
 
-/// Eight callers behind a dial that times out (an endpoint that drops the
-/// SYN) end `UNAVAILABLE` together: the first dial's timeout is shared, the
-/// seven callers queued behind it do not dial in turn.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn callers_behind_a_dial_that_times_out_share_its_failure() {
@@ -2154,9 +2299,6 @@ async fn callers_behind_a_dial_that_times_out_share_its_failure() {
     );
 }
 
-/// A channel dropped with no call in flight ends its connection: the
-/// connection task returns and the peer sees the socket close, so a probe
-/// that connects once leaves nothing behind.
 #[tokio::test]
 async fn a_dropped_channel_ends_its_connection_task_and_closes_the_socket() {
     let peer = OkPeer::start("127.0.0.1:0").await;
@@ -2184,9 +2326,6 @@ async fn a_dropped_channel_ends_its_connection_task_and_closes_the_socket() {
     peer.stop().await;
 }
 
-/// A connection this side drops for a pong that never came answers the
-/// call in flight `UNAVAILABLE` "keep-alive timed out", as tonic did; it
-/// is not a transport failure (nothing of the peer's ended it).
 #[tokio::test]
 async fn a_keep_alive_timeout_under_a_call_is_unavailable() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -2213,8 +2352,6 @@ async fn a_keep_alive_timeout_under_a_call_is_unavailable() {
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
     assert_eq!(status.message(), "keep-alive timed out");
     assert!(!is_transport_failure(&status), "{status:?}");
-    // The timeout is the status's source. A worker's `UNAVAILABLE` in the
-    // same words has none.
     assert!(is_keep_alive_timeout(&status), "{status:?}");
     assert!(!is_keep_alive_timeout(&tonic::Status::unavailable(
         "keep-alive timed out"
@@ -2222,11 +2359,6 @@ async fn a_keep_alive_timeout_under_a_call_is_unavailable() {
     assert!(pings.load(Ordering::SeqCst) >= 1, "a ping was sent");
 }
 
-/// A subscriber that keeps the message of every event this crate logs, for
-/// the tests that read what the channel says. The connection's task runs
-/// on the test's current-thread runtime, so a thread-local default sees it
-/// while a second dispatcher is alive beside it. Installed alone, it misses
-/// a callsite that another test's thread reaches first.
 struct Capture(Arc<Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Capture {
@@ -2258,8 +2390,6 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Yields until a kept message contains `text` (the connection's task logs
-/// between the test's polls); five seconds at most.
 async fn logged(logs: &Mutex<Vec<String>>, text: &str) {
     let kept = || {
         logs.lock()
@@ -2276,32 +2406,22 @@ async fn logged(logs: &Mutex<Vec<String>>, text: &str) {
     assert!(in_time.is_ok(), "{text:?} was not logged in time");
 }
 
-/// Every message the channel renders names the peer as host:port: a worker
-/// URL's userinfo reaches no log line (the client's connect line, the
-/// connection's end, the re-dial) and, on Linux, no error (a black-holed
-/// dial's timeout as the caller reads it in the status).
 #[tokio::test]
 async fn diagnostics_name_the_peer_without_the_url_userinfo() {
     use tracing::subscriber::NoSubscriber;
 
     let logs = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = tracing::subscriber::set_default(Capture(Arc::clone(&logs)));
-    // While one dispatcher is registered, tracing decides whether a callsite
-    // is wanted by asking the default of the thread that reaches it first,
-    // and keeps the answer. Another test's thread has no subscriber, so its
-    // "nobody" would drop this thread's line. A second dispatcher, alive for
-    // the case, makes tracing ask every registered one.
+    // While one dispatcher is registered, tracing asks only the default of the thread that reaches
+    // a callsite first and keeps the answer; a second dispatcher makes it ask every registered one.
     let _second = tracing::Dispatch::new(NoSubscriber::default());
     let without_userinfo = |message: &str| !message.contains("secret") && !message.contains("user");
     let url = a_peer_that_ends_the_socket(SocketEnd::Close).await;
     let with_secret = url.replacen("http://", "grpc://user:secret@", 1);
-    // The crate's own client: its connect line is read with the channel's.
     let client = TokenSpeedSchedulerClient::connect(&with_secret)
         .await
         .expect("the peer accepts the dial");
     logged(&logs, " gRPC server at 127.0.0.1:").await;
-    // The first call's connection ends under it; once its task has said so,
-    // the second call re-dials.
     let _ = client.health_check().await;
     logged(&logs, "the connection to 127.0.0.1:").await;
     let _ = client.health_check().await;
@@ -2338,4 +2458,543 @@ async fn diagnostics_name_the_peer_without_the_url_userinfo() {
             "the connect timeout carries the URL's userinfo: {status:?}"
         );
     }
+}
+
+#[test]
+fn a_refused_endpoint_holds_a_port_a_listener_may_bind_beside() {
+    let refused = testing::refused_endpoint();
+    let addr = refused
+        .url
+        .strip_prefix("grpc://")
+        .and_then(|authority| authority.parse().ok())
+        .expect("the endpoint's address");
+    let taken = tokio::net::TcpSocket::new_v4()
+        .expect("a TCP socket")
+        .bind(addr)
+        .expect_err("the port is held");
+    assert_eq!(taken.kind(), io::ErrorKind::AddrInUse, "{taken}");
+    let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    socket.set_reuseaddr(true).expect("address reuse");
+    socket.bind(addr).expect(
+        "only a port a bind owns takes this: a dial never picks such a port as its own source",
+    );
+}
+
+#[tokio::test]
+async fn transport_hook_reports_dial_failure_handshake_reset_driver_exit_redial_and_ignores_drop() {
+    let record = || {
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let seen = Arc::clone(&events);
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+            seen.lock().expect("events").push(state);
+        })));
+        (events, dial)
+    };
+
+    let refused = testing::refused_endpoint();
+    let (events, dial) = record();
+    assert!(
+        super::connect_channel_with(&refused.url, Duration::from_millis(200), &dial)
+            .await
+            .is_err()
+    );
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    let reset_url = a_peer_that_resets_the_handshake().await;
+    let (events, dial) = record();
+    let mut reset_ch =
+        Channel::unconnected_with(&reset_url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    assert!(
+        call(&mut reset_ch, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .is_err()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events.lock().expect("events").is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "peer that resets during handshake must report Failed and never Connected"
+    );
+
+    let unavail_listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let unavail_url = format!(
+        "http://{}",
+        unavail_listener.local_addr().expect("local addr")
+    );
+    #[expect(clippy::disallowed_methods, reason = "test-only trailers-only peer")]
+    let unavail_server = tokio::spawn(async move {
+        let (io, _) = unavail_listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        if let Some(Ok((_req, mut respond))) = h2.accept().await {
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "14")
+                .body(())
+                .expect("response");
+            let _ = respond.send_response(reply, true);
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+    let (events, dial) = record();
+    let mut unavail_ch =
+        Channel::unconnected_with(&unavail_url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    let _ = call(&mut unavail_ch, request("/s/m", tonic::body::Body::empty())).await;
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "trailers-only UNAVAILABLE must not report Connected"
+    );
+    drop(unavail_ch);
+    let _ = unavail_server.await;
+
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let (events, dial) = record();
+    let mut ch = super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("connected");
+    let first = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("first ok");
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "headers alone must not fire Connected before a response body frame arrives"
+    );
+    drain_recv_body(first.into_body()).await;
+    let second = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("second ok");
+    drain_recv_body(second.into_body()).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected],
+        "Connected fires once per connection, not on every subsequent RPC"
+    );
+
+    let addr = peer.stop().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events.lock().expect("events").len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected, TransportState::Failed],
+        "server closing idle primary connection must fire Failed"
+    );
+
+    let restarted = OkPeer::start(addr.trim_start_matches("http://")).await;
+    let redialed = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("redial ok");
+    drain_recv_body(redialed.into_body()).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            TransportState::Connected,
+            TransportState::Failed,
+            TransportState::Connected,
+        ],
+        "redial recovery must fire Connected again"
+    );
+
+    drop(ch);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            TransportState::Connected,
+            TransportState::Failed,
+            TransportState::Connected,
+        ],
+        "dropping Channel cleanly must not fire Failed"
+    );
+    let _ = restarted.stop().await;
+}
+
+async fn drain_recv_body(mut body: RecvBody) {
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let _ = frame;
+    }
+}
+
+#[tokio::test]
+async fn transport_hook_ignores_non_200_response_head_without_grpc_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    #[expect(clippy::disallowed_methods, reason = "test-only proxy error peer")]
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        if let Some(Ok((_req, mut respond))) = h2.accept().await {
+            let reply = http::Response::builder()
+                .status(503)
+                .header("content-type", "text/html")
+                .body(())
+                .expect("response");
+            if let Ok(mut send) = respond.send_response(reply, false) {
+                let _ = send.send_data(Bytes::from_static(b"503 Service Unavailable"), true);
+            }
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = Channel::unconnected_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("503 response head");
+    drain_recv_body(resp.into_body()).await;
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "HTTP 503 response without grpc-status must not fire Connected"
+    );
+    drop(ch);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn transport_hook_does_not_report_connected_after_failed_for_dead_connection() {
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let ch = super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("connected");
+    let dead_end = ch.shared.live().expect("live connection").end;
+    let _ = peer.stop().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events.lock().expect("events").is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    ch.shared.notify(Some(&dead_end), TransportState::Connected);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "delayed Connected for a closed/failed connection must not undo Failed"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only close-after-reply peer"
+    )]
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        if let Some(Ok((_req, mut respond))) = h2.accept().await {
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            let mut send = respond.send_response(reply, false).expect("headers");
+            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                .expect("data");
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            send.send_trailers(trailers).expect("trailers");
+            h2.graceful_shutdown();
+            let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+        }
+    });
+    let events2 = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen2 = Arc::clone(&events2);
+    let dial2 = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen2.lock().expect("events").push(state);
+    })));
+    let mut ch2 =
+        Channel::unconnected_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial2).expect("channel");
+    let resp = call(&mut ch2, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("head");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events2.lock().expect("events").is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(*events2.lock().expect("events"), [TransportState::Failed]);
+    drain_recv_body(resp.into_body()).await;
+    assert_eq!(
+        *events2.lock().expect("events"),
+        [TransportState::Failed],
+        "draining buffered body after driver exit must not emit Connected after Failed"
+    );
+    drop(ch2);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_confirmation() {
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (send_data_tx, send_data_rx) = oneshot::channel::<()>();
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only GOAWAY draining peer")]
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        drop(listener);
+        let (mut reader, mut writer) = tokio::io::split(socket);
+        let mut preface = [0u8; 24];
+        reader.read_exact(&mut preface).await.expect("preface");
+        write_frame(&mut writer, 0x4, 0, 0, &[]).await;
+        let mut accepted = Vec::new();
+        while accepted.len() < 2 {
+            let (kind, flags, id, payload) = read_frame(&mut reader).await.expect("frame");
+            match kind {
+                0x4 if flags & 0x1 == 0 => write_frame(&mut writer, 0x4, 0x1, 0, &[]).await,
+                0x6 if flags & 0x1 == 0 => write_frame(&mut writer, 0x6, 0x1, 0, &payload).await,
+                0x1 => accepted.push(id),
+                _ => {}
+            }
+        }
+        let (stream_id, keep_alive_id) =
+            (accepted[0].min(accepted[1]), accepted[0].max(accepted[1]));
+        let mut goaway = keep_alive_id.to_be_bytes().to_vec();
+        goaway.extend_from_slice(&0u32.to_be_bytes());
+        write_frame(&mut writer, 0x7, 0, 0, &goaway).await;
+        write_frame(&mut writer, 0x1, 0x4, stream_id, &[0x88]).await;
+        write_frame(&mut writer, 0x1, 0x4, keep_alive_id, &[0x88]).await;
+        let _ = send_data_rx.await;
+        write_frame(&mut writer, 0x0, 0x0, stream_id, &[0, 0, 0, 0, 0]).await;
+        let mut trailers = vec![0x00, 11];
+        trailers.extend_from_slice(b"grpc-status");
+        trailers.push(1);
+        trailers.push(b'0');
+        write_frame(&mut writer, 0x1, 0x5, stream_id, &trailers).await;
+        let _ = close_rx.await;
+    });
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = super::connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("initial connect");
+    let mut ch_b = ch.clone();
+    let (resp1, _resp2) = tokio::join!(
+        call(&mut ch, request("/s/m1", tonic::body::Body::empty())),
+        call(&mut ch_b, request("/s/m2", tonic::body::Body::empty())),
+    );
+    let resp1 = resp1.expect("draining stream 1 headers");
+    let _resp2 = _resp2.expect("draining stream 2 headers");
+    let mut live = ch.shared.live().expect("draining live connection");
+    assert!(
+        poll_fn(|cx| live.requests.poll_ready(cx)).await.is_err(),
+        "GOAWAY stops new streams on the draining connection"
+    );
+    assert!(events.lock().expect("events").is_empty());
+
+    assert!(
+        call(&mut ch, request("/s/m3", tonic::body::Body::empty()))
+            .await
+            .is_err(),
+        "redial after GOAWAY is refused once listener dropped"
+    );
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    let _ = send_data_tx.send(());
+    let mut body1 = resp1.into_body();
+    let frame = poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx))
+        .await
+        .expect("data frame")
+        .expect("ok frame");
+    assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+    drain_recv_body(body1).await;
+    assert!(
+        !live.end.closed.load(Ordering::Acquire),
+        "second accepted stream keeps the draining connection alive through stream 1 trailers"
+    );
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "delayed reply on draining connection must not emit Connected after failed redial"
+    );
+
+    let _ = close_tx.send(());
+    drop(_resp2);
+    drop(ch_b);
+    drop(ch);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn transport_hook_excludes_health_and_background_telemetry_paths() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("connected");
+
+    for path in [
+        "/sglang.grpc.scheduler.SglangScheduler/SubscribeKvEvents",
+        "/sglang.grpc.scheduler.SglangScheduler/HealthCheck",
+        "/grpc.health.v1.Health/Check",
+        "/grpc.health.v1.Health/Watch",
+        "/sglang.grpc.scheduler.SglangScheduler/GetLoads",
+        "/sglang.grpc.scheduler.SglangScheduler/Generate",
+        "/vllm.grpc.engine.VllmEngine/Generate",
+        "/trtllm.TrtllmService/Generate",
+        "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+        "/mlx.grpc.engine.MlxEngine/Generate",
+    ] {
+        let resp = call(&mut ch, request(path, tonic::body::Body::empty()))
+            .await
+            .expect("excluded rpc ok");
+        drain_recv_body(resp.into_body()).await;
+        assert!(
+            events.lock().expect("events").is_empty(),
+            "{path} must not emit raw transport Connected"
+        );
+    }
+
+    let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("foreground rpc ok");
+    let mut body = resp.into_body();
+    let first = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+        .await
+        .expect("data frame")
+        .expect("ok frame");
+    assert!(first.data_ref().is_some_and(|d| !d.is_empty()));
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "raw DATA frame alone must not emit Connected before grpc-status: 0 trailers"
+    );
+    drain_recv_body(body).await;
+    assert_eq!(*events.lock().expect("events"), [TransportState::Connected]);
+
+    drop(ch);
+    let _ = peer.stop().await;
+
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let err_url = format!("http://{}", err_listener.local_addr().expect("local addr"));
+    #[expect(clippy::disallowed_methods, reason = "test-only error-trailers peer")]
+    let err_server = tokio::spawn(async move {
+        let (io, _) = err_listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        if let Some(Ok((_req, mut respond))) = h2.accept().await {
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            let mut send = respond.send_response(reply, false).expect("headers");
+            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                .expect("data");
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
+            send.send_trailers(trailers).expect("trailers");
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+    let err_events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let err_seen = Arc::clone(&err_events);
+    let err_dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        err_seen.lock().expect("events").push(state);
+    })));
+    let mut err_ch =
+        Channel::unconnected_with(&err_url, DEFAULT_CONNECT_TIMEOUT, &err_dial).expect("channel");
+    let resp = call(&mut err_ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("head");
+    drain_recv_body(resp.into_body()).await;
+    assert!(
+        err_events.lock().expect("events").is_empty(),
+        "DATA followed by non-OK grpc-status trailers must not emit Connected"
+    );
+    drop(err_ch);
+    let _ = err_server.await;
+}
+
+#[tokio::test]
+async fn transport_hook_requires_complete_grpc_frame_before_connected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    #[expect(clippy::disallowed_methods, reason = "test-only framing peer")]
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let bodies: [&[&[u8]]; 5] = [
+            &[&[0]],
+            &[&[0, 0, 0, 0, 4, 0x0a]],
+            &[&[0, 0, 0, 0, 0, 0x00]],
+            &[&[1, 0, 0, 0, 0]],
+            &[&[0, 0], &[0, 0, 2, 0x08], &[0x01]],
+        ];
+        for chunks in bodies {
+            let Some(Ok((_req, mut respond))) = h2.accept().await else {
+                break;
+            };
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            let mut send = respond.send_response(reply, false).expect("headers");
+            for chunk in chunks {
+                send.send_data(Bytes::copy_from_slice(chunk), false)
+                    .expect("data");
+            }
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            send.send_trailers(trailers).expect("trailers");
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = Channel::unconnected_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+
+    for label in [
+        "1-byte truncated header",
+        "truncated message payload",
+        "complete frame plus trailing byte",
+        "unexpected compression flag",
+    ] {
+        let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .expect("head");
+        drain_recv_body(resp.into_body()).await;
+        assert!(
+            events.lock().expect("events").is_empty(),
+            "{label} with grpc-status: 0 must not emit Connected"
+        );
+    }
+
+    let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("valid head");
+    drain_recv_body(resp.into_body()).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected],
+        "split complete gRPC frame with grpc-status: 0 must emit Connected"
+    );
+
+    drop(ch);
+    let _ = server.await;
 }

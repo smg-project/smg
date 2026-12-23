@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[0].plan"
+  - "unknown variant `pair`"
+  - "expected one of `single`, `pd-pair`, `epd`"

@@ -1,28 +1,9 @@
 use super::*;
 use crate::{
     document::spec::tests::{doc, spec_with_binding, spec_with_rule},
-    engine::view::Phase,
+    engine::{sticky_sessions::SessionSides, view::Phase},
 };
 
-/// A sessions rule runs under the single plan, and on the two sides of
-/// a pair, under a cap or under none. A cap under the pair makes the
-/// document's engine read a worker's count of a key's requests, the
-/// schema's default cap as one that is written. A rule that keeps what
-/// it places from the profile runs under a pair in the build of either
-/// host. A host that makes the lifecycle's calls by the decision in its
-/// own hand tells each side by the pick it holds, where each side states
-/// its own word. One that tells a lease's words off a file of leases
-/// tells each side by the word its file keeps for that side.
-///
-/// Under `epd` the rule runs on the pair's two sides, under either word,
-/// in the build of either host: an encode request's pair is filed as a
-/// pair's is. A cap makes the document's engine read a key's count as
-/// under a pair.
-///
-/// A gateway's sticky map places each role of a pair under that role's
-/// own key, and hands its policy no request it placed
-/// (`PolicyRegistry::select_sticky`, in
-/// `model_gateway/src/policies/registry.rs`).
 #[test]
 fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     let built = |plan: &str, profiles: &str, sessions: &str| {
@@ -34,19 +15,15 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     };
     let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
     let pair = r#"{"prefill":"q","decode":"q"}"#;
-    let uncapped = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
-    // Whether the pair's engine reads the count of a key's requests.
+    let uncapped = r#"{"inflight_cap":65535}"#;
     let counted = |sessions: &str| {
         built("pd-pair", pair, sessions).map(|built| built.needs().session_in_flight)
     };
     assert_eq!(counted(uncapped), Ok(false));
-    for capped in [
-        r#"{"sticky_header":"x-session-id"}"#,
-        r#"{"sticky_header":"x-session-id","inflight_cap":4}"#,
-    ] {
+    for capped in ["{}", r#"{"inflight_cap":4}"#] {
         assert_eq!(counted(capped), Ok(true), "{capped}");
     }
-    let untold = r#"{"sticky_header":"x-session-id","inflight_cap":65535,"rule_placed":"untold"}"#;
+    let untold = r#"{"inflight_cap":65535,"rule_placed":"untold"}"#;
     assert_eq!(under("pd-pair", pair, untold), None);
     let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
@@ -56,23 +33,19 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
     assert_eq!(on_file(untold), None, "a rule that keeps what it places");
-    // Such a rule is taken under a cap too, in the build of either host.
-    let untold_cap = r#"{"sticky_header":"x-session-id","inflight_cap":4,"rule_placed":"untold"}"#;
+    let untold_cap = r#"{"inflight_cap":4,"rule_placed":"untold"}"#;
     assert_eq!(under("pd-pair", pair, untold_cap), None);
     assert_eq!(on_file(untold_cap), None, "it keeps under a cap");
-    // The single plan takes each of the three, under either host.
-    for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
+    for rule in [uncapped, untold, "{}"] {
         let single = spec_with_rule(r#""profile":"q""#, rule);
         assert_eq!(single.validate().err(), None, "{rule}");
         assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
     }
     let epd = r#"{"encode":"q","prefill":"q","decode":"q"}"#;
-    let capped = r#"{"sticky_header":"x-session-id"}"#;
+    let capped = "{}";
     for rule in [uncapped, untold, capped] {
         assert_eq!(under("epd", epd, rule), None, "{rule}");
     }
-    // The build of a host that tells a lease's words off a file: whether
-    // its engine reads the count of a key's requests under `epd`.
     let epd_on_file = |sessions: &str| {
         spec_with_rule(&format!(r#""plan":"epd","profile":{epd}"#), sessions)
             .validate_in(&some, &[])
@@ -92,8 +65,6 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     let counts =
         |sessions: &str| built("epd", epd, sessions).map(|built| built.needs().session_in_flight);
     assert_eq!((counts(uncapped), counts(capped)), (Ok(false), Ok(true)));
-    // The rule's needs are the pair's two sides': the encode phase
-    // takes none of them, by any of the engine's three answers.
     let ruled = built("epd", epd, capped).expect("a rule under epd");
     let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profile":{epd}}}"#))
         .validate()
@@ -118,29 +89,12 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(of_encode(&ruled), of_encode(&bare));
 }
 
-/// A sessions rule under a pair names the sides it covers (`sides`):
-/// `prefill`, `decode` or both, each once and in either order. Left
-/// out, the rule covers both sides, and a document that names none
-/// writes no `sides` key. The pair is the `pd-pair` plan's, or the one
-/// of the `epd` plan: a list is read the same under both.
-///
-/// The check refuses, each by the field's path: a list under the single
-/// plan, an empty list and a side named twice. It refuses the encode
-/// side and every other name too. A list that leaves out a side whose
-/// picker leaves the placement to the rule is not in this build, by the
-/// path of that side's profile.
-///
-/// A gateway's sticky map places a role at a time. It asks the role's
-/// policy, and leaves the role to one that keeps a routing key's
-/// handling to itself: `manual` and `consistent_hashing` (`sticky_for`
-/// in `model_gateway/src/policies/registry.rs`).
 #[test]
 fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
-    // One binding under a rule, beside the profile `q` and the profile
-    // `sticky`, whose picker leaves the placement to the rule.
     let bound = |binding: &str, sides: &str| {
+        let fields = sides.strip_prefix(',').unwrap_or(sides);
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id"{sides}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"],"routing_key":{{"sources":[{{"header":"x-session-id"}}]}}}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{{fields}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
         ))
     };
     let pair = |prefill: &str, decode: &str| {
@@ -155,8 +109,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         binding.sessions.as_ref().expect("the rule").sides
     };
     assert_eq!(covered(""), SessionSides::Any);
-    // The type's own default is that rule: one built in code that names
-    // no side covers both.
     assert_eq!(SessionSides::default(), SessionSides::Any);
     for (sides, rule) in [
         (r#"["prefill"]"#, SessionSides::Prefill),
@@ -166,7 +118,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     ] {
         assert_eq!(covered(&named(sides)), rule, "{sides}");
     }
-    // The rule as a document writes it.
     let written = |sides: &str| {
         let document = serde_json::to_value(bound(&plain, sides)).expect("a document");
         document["sessions"]["sticky"].clone()
@@ -174,12 +125,9 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     assert_eq!(written("").get("sides"), None);
     let decode = written(&named(r#"["decode"]"#));
     assert_eq!(decode["sides"], serde_json::json!(["decode"]));
-    // A `null` is the field left out, under the single plan too.
     let single = bound(r#""profile":"q""#, &named("null")).validate();
     assert!(single.is_ok(), "{:?}", single.err());
 
-    // Under `epd` a list names the sides of the plan's pair, as under
-    // `pd-pair`: the rule covers the sides it names.
     let three = |prefill: &str, decode: &str| {
         format!(
             r#""plan":"epd","profile":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}"#
@@ -232,7 +180,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
             r#"["prefill","prefill"]"#,
             "a list that names each side once",
         ),
-        // A third item is read as the first two are.
         (
             plain.as_str(),
             r#"["prefill","decode","decode"]"#,
@@ -240,8 +187,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         ),
         (plain.as_str(), r#"["encode"]"#, other),
         (plain.as_str(), r#"["prefill","both"]"#, other),
-        // A name is read as written, with a space before it, behind it
-        // or both.
         (plain.as_str(), r#"[" decode"]"#, other),
         (plain.as_str(), r#"["decode "]"#, other),
         (plain.as_str(), r#"[" decode "]"#, other),
@@ -255,10 +200,8 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         };
         assert_eq!(refused.as_ref(), Some(&by_path), "{sides}");
     }
-    // A list under the single plan is the fault of the binding that names
-    // the rule, by its place: the second of two here.
     let second = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sticky_header":"x-session-id","sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"],"routing_key":{"sources":[{"header":"x-session-id"}]}},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
     );
     let by_name = SpecError::BadSessions {
         index: 1,
@@ -272,9 +215,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     );
     assert_eq!(second.validate().err().as_ref(), Some(&by_name));
     assert_eq!(by_name.field_path(), "sessions.sticky.sides");
-    // A side whose picker leaves the placement to the rule is not left
-    // out: the binding's one rule would not place it, and it holds no
-    // second.
     for (binding, sides, side) in [
         (&by_prefill, r#"["decode"]"#, "prefill"),
         (&by_decode, r#"["prefill"]"#, "decode"),
@@ -288,9 +228,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         let refused = bound(binding, &named(sides)).validate().err();
         assert_eq!(refused, Some(lacking), "{sides}");
     }
-    // A canary's profile of a side is held to the same, by its own path,
-    // over a catalog that takes a pair's canary. Under a rule that covers
-    // the side it stands.
     let says = StageRegistry::builtin().following_first_decisions();
     for (sides, side) in [(r#"["decode"]"#, "prefill"), (r#"["prefill"]"#, "decode")] {
         let canary = format!(r#""canary":{{"profile":{{"{side}":"sticky"}},"percent":5}}"#);
@@ -308,8 +245,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         BY_RULE_ON_A_SIDE_LEFT_OUT,
         "a picker that places by the sessions rule on a side the rule's `sides` leaves out",
     );
-    // Such a side stands under a rule that names it, alone or beside
-    // the other side, and under one that names none.
     for (binding, sides) in [
         (&by_prefill, named(r#"["prefill"]"#)),
         (&by_decode, named(r#"["decode"]"#)),
@@ -323,7 +258,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     }
 }
 
-/// An index key, with a count of the times it is read.
 struct Read<'a>(&'a str, &'a std::cell::Cell<usize>);
 
 impl AsRef<str> for Read<'_> {
@@ -333,14 +267,9 @@ impl AsRef<str> for Read<'_> {
     }
 }
 
-/// The overlap pass reads each index key once, whatever their number: a
-/// thousand keys are a thousand reads and eight thousand are eight
-/// thousand. A pass over every pair reads them by the square.
 #[test]
 fn the_overlap_pass_reads_each_index_key_once() {
     for entries in [1_000, 8_000] {
-        // A prefix and a suffix by turns, of two literal lengths: no two
-        // overlap, so no pass ends early.
         let keys: Vec<String> = (0..entries)
             .map(|n| {
                 if n % 2 == 0 {
@@ -357,8 +286,6 @@ fn the_overlap_pass_reads_each_index_key_once() {
     }
 }
 
-/// The pass over every pair, as the check ran before: the measure of
-/// the pair the overlap pass names.
 fn pairwise<'a>(keys: &[&'a str]) -> Option<(&'a str, &'a str)> {
     let ambiguous = |a: &str, b: &str| matches!((side(a), side(b)), (Some((sa, la)), Some((sb, lb))) if sa != sb && la == lb);
     keys.iter().enumerate().find_map(|(place, first)| {
@@ -369,7 +296,6 @@ fn pairwise<'a>(keys: &[&'a str]) -> Option<(&'a str, &'a str)> {
     })
 }
 
-/// The next of a draw's numbers, under `bound`.
 fn below(state: &mut u64, bound: u64) -> usize {
     *state = state
         .wrapping_mul(6_364_136_223_846_793_005)
@@ -377,9 +303,6 @@ fn below(state: &mut u64, bound: u64) -> usize {
     usize::try_from((*state >> 33) % bound).expect("under the bound")
 }
 
-/// The pair refused is the pair a pass over every pair names: the first
-/// key with a later partner, and its first partner. Four thousand key
-/// sets by draw, of ids, prefixes, suffixes and `*`, in the map's order.
 #[test]
 fn the_overlap_named_is_the_pair_a_pass_over_every_pair_names() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -412,11 +335,8 @@ fn the_overlap_named_is_the_pair_a_pass_over_every_pair_names() {
     );
 }
 
-/// Why no request of the test host is of a tenant.
 const NO_TENANT: &str = "a tenant a request of this host is of";
 
-/// A test host's answers of its callers: no request of it is of the tenant
-/// `nobody`.
 struct Resolved;
 
 impl Callers for Resolved {
@@ -425,20 +345,16 @@ impl Callers for Resolved {
     }
 }
 
-/// A test host that writes no question of a caller.
 struct Silent;
 
 impl Callers for Silent {}
 
-/// The catalog of a host that states a caller's tenant and takes a pair's
-/// canary. It leaves the word of this file's last cases unsaid.
 fn stating() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
         .following_first_decisions()
 }
 
-/// The refusal of the field at `path`, written `value`, for `reason`.
 fn refused(path: &str, value: &str, reason: &'static str) -> SpecError {
     SpecError::BadField {
         path: path.to_owned(),
@@ -447,24 +363,12 @@ fn refused(path: &str, value: &str, reason: &'static str) -> SpecError {
     }
 }
 
-/// A binding of the pair plan with a canary on its decode side that takes
-/// the pairs of `tenants`, the ids of a JSON list. `matcher` is its match,
-/// the fields of a JSON object.
 fn pair_canary(matcher: &str, tenants: &str) -> String {
     format!(
         r#"{{"match":{{{matcher}}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"canary":{{"profile":{{"decode":"q"}},"tenants":{tenants}}}}}"#
     )
 }
 
-/// Over a catalog whose host says what a caller of its requests can be
-/// ([`StageRegistry::resolving_callers`]), the validator refuses a caller
-/// no request of that host has at each place a document names one: a
-/// binding's `match.tenant` and an entry of its canary's `tenants`. A
-/// pair's binding is asked as a binding of one profile is. The refusal is
-/// the field's path, its value as written and the host's own reason. A
-/// caller the host has is taken, at each place. So is every range of
-/// `match.priority`: the band is the engine's to make, and the host is
-/// asked nothing of it.
 #[test]
 fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names_one() {
     let resolving = stating().resolving_callers(Resolved);
@@ -488,7 +392,6 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
             "nobody",
             NO_TENANT,
         ),
-        // A pair's binding: its canary's entry, and its own match.
         (
             of_a_pair.as_str(),
             "bindings[0].canary.tenants",
@@ -501,7 +404,6 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
             "nobody",
             NO_TENANT,
         ),
-        // A later binding's field is named by that binding's place.
         (
             r#"{"match":{"model":"m"},"profile":"p"},{"match":{"tenant":"nobody"},"profile":"p"}"#,
             "bindings[1].match.tenant",
@@ -515,7 +417,6 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
             "{bindings}"
         );
     }
-    // The refusal as a document's writer reads it.
     let said = answered(r#"{"match":{"tenant":"nobody"},"profile":"p"}"#)
         .map(|refusal| refusal.to_string());
     let reads = format!("bindings[0].match.tenant = nobody is not {NO_TENANT}");
@@ -536,8 +437,6 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
         }
         assert_eq!(answered(taken), None, "{taken}");
     }
-    // A range whose `min` is above its `max` is the document's own to
-    // refuse, by its bound.
     assert_eq!(
         answered(r#"{"match":{"priority":{"min":5,"max":1}},"profile":"p"}"#),
         Some(refused(
@@ -548,10 +447,7 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
     );
 }
 
-/// Of two faults the validator answers the one it asks first. The host's
-/// judge comes first, then the callers, then the document's content. The
-/// callers are asked binding by binding in the document's order, and in a
-/// binding its match's tenant comes ahead of its canary's.
+/// The host's judge precedes caller checks, which precede spec content checks.
 #[test]
 fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
     let hosts = |document: &PolicySpec| match document.generation {
@@ -571,11 +467,10 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
     };
     let nobody = |at: &str| Some(refused(at, "nobody", NO_TENANT));
 
-    // Inside one binding.
+    // Check bindings in spec order, with `match.tenant` before `canary.tenants` in each.
     let two_tenants = r#"{"match":{"tenant":"nobody"},"profile":"p","canary":{"profile":"q","tenants":["nobody"]}}"#;
     assert_eq!(answered(two_tenants, 1), nobody("bindings[0].match.tenant"));
 
-    // Across two bindings the earlier binding answers, whichever its field.
     let by_canary =
         r#"{"match":{"model":"a"},"profile":"p","canary":{"profile":"q","tenants":["nobody"]}}"#;
     let by_tenant = r#"{"match":{"model":"b","tenant":"nobody"},"profile":"p"}"#;
@@ -588,8 +483,6 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
         nobody("bindings[0].match.tenant")
     );
 
-    // A caller ahead of the content's fault: a profile the document does
-    // not hold, and a version this build does not read.
     let unheld = r#"{"match":{"tenant":"nobody"},"profile":"nowhere"}"#;
     assert_eq!(answered(unheld, 1), nobody("bindings[0].match.tenant"));
     let mut unread = spec_with_binding(r#"{"match":{"tenant":"nobody"},"profile":"p"}"#);
@@ -599,17 +492,10 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
         nobody("bindings[0].match.tenant")
     );
 
-    // The host's judge ahead of each.
     assert_eq!(answered(unheld, 7), judged);
     assert_eq!(answered(by_tenant, 7), judged);
 }
 
-/// A catalog that leaves the word out is asked nothing: the validator
-/// answers a document over it as it did. A host that states a caller's
-/// tenant takes any tenant, and the stock table refuses a tenant's field
-/// as not in this build. A match by priority stands over both in a build
-/// with `in-process`: the band is the engine's own to make. A question of [`Callers`] a host does not
-/// write answers nothing.
 #[test]
 fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     let named = [
@@ -621,7 +507,6 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     let over = |catalog: &StageRegistry, bindings: &str| {
         spec_with_binding(bindings).validate_in(catalog, &[]).err()
     };
-    // A build without `in-process` refuses a match by priority.
     let by_band = |bindings: &&String| bindings.contains("priority");
     let taken = named
         .iter()
@@ -629,7 +514,6 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     for bindings in taken {
         assert_eq!(over(&stating(), bindings), None, "{bindings}");
     }
-    // The stock table opens no field of a caller.
     let stock = StageRegistry::builtin();
     let lacking = |path: &str, what: &'static str| {
         Some(SpecError::NotInBuild {
@@ -649,11 +533,8 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
         assert_eq!(over(&stock, &named[2]), None);
     }
 
-    // A host that writes no question: the tenant is asked of the trait's
-    // own answer, which refuses nothing.
     let silent = stating().resolving_callers(Silent);
     assert_eq!(over(&silent, &named[0]), None);
-    // A later call replaces the answers.
     let replaced = silent.resolving_callers(Resolved);
     assert_eq!(
         over(&replaced, &named[0]),
@@ -661,23 +542,12 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     );
 }
 
-/// A document whose `tenants` is the JSON object `section`.
 fn bounding(section: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","tenants":{section},"profiles":{{"p":{{"pick":"best"}}}}}}"#
     ))
 }
 
-/// A document whose `tenants` states a priority under a tenant's id is
-/// taken by a host that states each request's tenant, in a build with the
-/// engine over worker lists. Under any other host the section is told as
-/// not in this build, by its path. A section that states one under the
-/// key `"*"` alone reads no tenant, and is taken under every host. So is
-/// an entry that states none: it only lists its tenant, and nothing of it
-/// is read. A section with no entry asks nothing of a host. A fault of
-/// the section's shape outranks what the build lacks: an empty id, and
-/// more ids than the bound. The key `"*"` stands beside the ids and is
-/// not counted.
 #[test]
 fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
     let section = bounding(r#"{"acme":{"max_priority":-1},"*":{"max_priority":0}}"#);
@@ -693,8 +563,6 @@ fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
     let said = "tenants: a tenant's priority is not in this build";
     assert_eq!(lacks().to_string(), said);
     let both = stock().stating_tenants();
-    // The section reads a request's tenant where it names one, and makes
-    // its band under either.
     #[cfg(feature = "in-process")]
     {
         let taken = section.validate_in(&both, &[]).expect("the section");
@@ -703,12 +571,9 @@ fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
         assert_eq!(starred.asks_of_callers(), (false, true));
         let unread = bounding("{}").validate_in(&both, &[]).expect("none");
         assert_eq!(unread.asks_of_callers(), (false, false));
-        // An entry that states no priority only lists its tenant: every
-        // host takes it, and nothing of it is read.
         let listed = bounding(r#"{"acme":{}}"#);
         let listed = listed.validate_in(&stock(), &[]).expect("a listing");
         assert_eq!(listed.asks_of_callers(), (false, false));
-        // Beside a cap of `"*"` the listing still reads no tenant.
         let beside = bounding(r#"{"acme":{},"*":{"max_priority":0}}"#);
         let beside = beside.validate_in(&stock(), &[]).expect("the star");
         assert_eq!(beside.asks_of_callers(), (false, true));
@@ -718,15 +583,14 @@ fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
         assert_eq!(document.validate_in(&both, &[]).err(), Some(lacks()));
     }
 
-    // An empty id is refused, under a host that would not take the section.
+    // Empty IDs and too many IDs take precedence over missing support for tenant priorities.
     let unnamed = bounding(r#"{"":{"max_priority":0}}"#);
     let refusal = unnamed.validate_in(&stock(), &[]).err();
     assert_eq!(refusal, Some(refused("tenants", "\"\"", "a tenant id")));
     let said = refusal.map(|refusal| refusal.to_string());
     assert_eq!(said.as_deref(), Some(r#"tenants = "" is not a tenant id"#));
 
-    // The most ids stand beside the key `"*"`, and one more is refused by
-    // the section's path.
+    // The wildcard does not count toward the tenant limit.
     let listing = |ids: usize| {
         let ids = (0..ids).map(|at| format!(r#""tenant-{at}":{{}}"#));
         let entries: Vec<String> = ids.chain([r#""*":{}"#.to_owned()]).collect();
@@ -746,8 +610,7 @@ fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
     );
 }
 
-/// The most tenants a document lists is the most that one rate limit
-/// counts: a tenant that a document names can be limited by it.
+/// The bounds must agree so one rate limit can count every tenant listed in `tenants`.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_bound_on_a_documents_tenants_is_the_limiters_own() {
@@ -755,7 +618,6 @@ fn the_bound_on_a_documents_tenants_is_the_limiters_own() {
     assert_eq!(super::super::MAX_TENANTS, TENANTS);
 }
 
-/// The entry for `id` states its priority at its cap.
 fn assert_priority_cap(mut spec: PolicySpec, id: &str) {
     let host = stating();
     let at_cap = spec.validate_in(&host, &[]).err();
@@ -795,9 +657,6 @@ fn a_tenant_without_either_cap_takes_its_priority_up_to_the_table_default() {
     assert_priority_cap(spec, "*");
 }
 
-/// The priority that an entry reads from the `"*"` entry is held to the cap
-/// of `"*"` alone. Above the entry's own cap it is taken, and the engine
-/// cuts it: a tenant with a low cap need not restate its priority.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_priority_read_from_the_wildcard_is_not_held_to_the_entrys_own_cap() {
@@ -805,7 +664,11 @@ fn a_priority_read_from_the_wildcard_is_not_held_to_the_entrys_own_cap() {
     assert_eq!(spec.validate_in(&stating(), &[]).err(), None);
 }
 
-/// A test host none of whose requests is of a tenant but `acme`.
+#[test]
+fn the_unwritten_priority_table_passes_the_checks_a_validation_skips_for_it() {
+    assert_eq!(check_priority(&PrioritySpec::default()), Ok(()));
+}
+
 struct AcmeAlone;
 
 impl Callers for AcmeAlone {
@@ -814,11 +677,6 @@ impl Callers for AcmeAlone {
     }
 }
 
-/// Over a catalog whose host says what a caller of its requests can be,
-/// each id of the section is asked of the host's rule for a tenant, as a
-/// binding's `match.tenant` is. An id that no request of the host has is
-/// refused by the section's path, with the id and the host's reason. The
-/// key `"*"` names no tenant, and the host is not asked of it.
 #[test]
 fn a_tenant_no_request_of_the_host_is_of_is_refused_at_the_section() {
     let resolving = stating().resolving_callers(AcmeAlone);

@@ -1,0 +1,49 @@
+shows: Where two models' requests come in turns, each model's two workers take turns of their own, so each takes half of its model's requests.
+
+workers:
+  - name: plain-1
+  - name: plain-2
+  - name: code-1
+    args: [--model, code-model]
+  - name: code-2
+    args: [--model, code-model]
+
+# One rotation over both models would give mock-model's turns 3 and 7 to
+# code-model: plain's sends would then go a, b, a and a, b, a, and one
+# code worker would take both code requests.
+script:
+  - send: { as: plain-first, count: 3 }
+  - send:
+      as: code-first
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send: { as: plain-second, count: 3 }
+  - send:
+      as: code-second
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # In turn over both workers: three requests give one worker two and the
+  # other one. A send all to one worker would be in turn by itself.
+  - answers:
+      of: plain-first
+      status: 200
+      in_turn: true
+      worker: { plain-1: { min: 1, max: 2 }, plain-2: { min: 1, max: 2 } }
+  - answers: { of: code-first, status: 200 }
+  - answers:
+      of: plain-second
+      status: 200
+      in_turn: true
+      worker: { plain-1: { min: 1, max: 2 }, plain-2: { min: 1, max: 2 } }
+  - answers: { of: code-second, status: 200 }
+  # Six requests in turn over two workers, and two over two.
+  - received: { plain-1: 3, plain-2: 3, code-1: 1, code-2: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: code-model, policy: rr }
+      is: 2
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 8

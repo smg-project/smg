@@ -1,5 +1,5 @@
 use axum::{
-    http::{header::LOCATION, StatusCode},
+    http::{header::LOCATION, StatusCode, Uri},
     routing::get,
     Json, Router,
 };
@@ -11,7 +11,8 @@ use crate::server::{http_client, worker_client_builder};
 
 #[tokio::test]
 async fn probe_models_owned_by_accepts_nvidia_as_local() {
-    async fn models() -> Json<serde_json::Value> {
+    async fn models(uri: Uri) -> Json<serde_json::Value> {
+        assert_eq!(uri.query(), Some("token=v"));
         Json(json!({
             "data": [{
                 "id": "test-model",
@@ -34,16 +35,13 @@ async fn probe_models_owned_by_accepts_nvidia_as_local() {
             .unwrap();
     });
 
-    let owned_by = probe_models_owned_by(&format!("http://{addr}"), 5, &http_client(), None)
-        .await
-        .unwrap();
+    let url = format!("http://{addr}?token=v#local");
+    let owned_by = probe_models_owned_by(&url, 5, &http_client(), None).await;
     server.abort();
 
-    assert_eq!(owned_by, "nvidia");
+    assert_eq!(owned_by.as_deref(), Some("nvidia"));
 }
 
-/// A `/v1/models` route that answers every request with `status`, a
-/// `Location` and a list a local backend would serve.
 async fn models_route_answering(status: StatusCode) -> String {
     let app = Router::new().fallback(move || async move {
         (
@@ -64,9 +62,6 @@ async fn models_route_answering(status: StatusCode) -> String {
     format!("http://{addr}")
 }
 
-/// A worker client follows no redirect, so a redirect answer of the models
-/// route lists no model: the probe reads no owner from its body, and reads
-/// the owner from the same body under a 2xx.
 #[tokio::test]
 async fn a_redirect_answer_of_the_models_route_names_no_owner() {
     let client = worker_client_builder().build().unwrap();

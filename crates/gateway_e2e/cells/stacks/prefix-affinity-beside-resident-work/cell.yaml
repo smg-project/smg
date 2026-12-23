@@ -1,0 +1,55 @@
+shows: Repeats of a prompt return to the worker that holds it until its resident tokens fall more than half the scale behind another's.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+# Mock workers send no cache events, so prefix-affinity reads the gateway's
+# record of the prompts it sent. Every send writes the same prompt. `c`'s
+# 100,000 resident tokens top resident-work's scale, so a worker scores
+# about 1 - its tokens / 100,000.
+script:
+  # No worker holds the prompt yet: the fewest resident tokens take it.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_resident_tokens: 1000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_resident_tokens: 10000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 0 }
+  - send: { as: first, prompt_tokens: 512 }
+
+  # `a` holds it: 1 + 0.6 against `b`'s 0.5 + 1. A send no report shows
+  # yet adds its prompt to `a`'s tokens: four of them leave `a` ahead.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_resident_tokens: 40000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_resident_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 1 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 1 }
+  - send: { as: repeats, count: 4, prompt_tokens: 512 }
+
+  # 1 + 0.3 against 0.5 + 1: `b` takes the next, then holds the prompt too.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_resident_tokens: 70000 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 2 }
+  - send: { as: outweighed, count: 4, prompt_tokens: 512 }
+
+expect:
+  # Resident tokens alone would send every repeat to `b`.
+  - answers:
+      of: first
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: repeats
+      status: 200
+      worker: { a: 4 }
+  - answers:
+      of: outweighed
+      status: 200
+      worker: { b: 4 }
+  - received: { a: 5, b: 4, c: 0 }

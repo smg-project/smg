@@ -1,0 +1,39 @@
+shows: A worker replaced at the same URL takes a new registration identity, drops its predecessor's load report and running window, and serves at once.
+
+workers:
+  - name: a
+    args: [--engine, realistic]
+
+script:
+  - send: { as: warm, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - state_load: { worker: a, load: { num_running_reqs: 2, max_running_requests: 2 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: full }
+  - replace: a
+  # Send at once without waiting for a load report: the replacement starts idle
+  # under a new registration rather than inheriting the predecessor's 2/2 load.
+  - send: { as: immediate, count: 2 }
+  # 64 against the realistic engine's default window of 256 gives 0.25; the
+  # predecessor's window of 2 would give 32 and a missing window gives 0.
+  - state_load: { worker: a, load: { num_running_reqs: 64 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0.25 }
+  - send: { as: after, count: 2 }
+
+expect:
+  - answers: { of: warm, status: 200, worker: { a: 1 } }
+  - answers:
+      of: full
+      status: 429
+      code: policy_hold_timeout
+      worker: { a: 0 }
+      headers:
+        retry-after: { min: 1, max: 5 }
+  - answers: { of: immediate, status: 200, worker: { a: 2 } }
+  - answers: { of: after, status: 200, worker: { a: 2 } }
+  - received: { a: 5 }

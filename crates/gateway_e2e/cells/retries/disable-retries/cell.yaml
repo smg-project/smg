@@ -1,0 +1,32 @@
+shows: With retries disabled the gateway sends a request's body to its worker unread; a request whose worker outlasts the request timeout is still answered 504 after one try, as it is with retries on.
+
+gateway:
+  args: [--request-timeout-secs, "1", --disable-retries]
+
+workers:
+  # Its canned answer takes 3 s, past the 1 s request timeout.
+  - name: slow
+    args: [--gen-ms, "3000"]
+  - name: fast
+
+script:
+  # `fast` states a queue and `slow` an empty one: the request goes to `slow`.
+  - state_load: { worker: fast, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: fast, waiting: 8 }
+  - until:
+      report_read: { worker: slow, running: 0, waiting: 0 }
+  - send: { as: timed-out }
+
+expect:
+  - answers:
+      of: timed-out
+      status: 504
+      code: call_upstream_timeout
+  - received: { slow: 1, fast: 0 }
+  # One try a request leaves nothing to send again, so the body is not
+  # read first; with retries on it would be read whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed, reason: pure_forward }
+      is: 1

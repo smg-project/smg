@@ -1,17 +1,3 @@
-//! The cases of a pair that an admission of the policy spec holds, through
-//! the stage's entry, in the pair mode and in the encode mode. The pair
-//! waits in the stage for its turn and is placed then, and the time on its
-//! ticket is no part of the queue bound. A wait that runs out answers the
-//! hold's 429. The encode mode's pair is that of a request with no item.
-//! One case ahead of the last asks an encode request with an item of its
-//! `epd` binding's limit in `enforce`.
-//!
-//! One case is of a pair that waits in the stage for a prefill's slot
-//! under an admission's limit in `enforce`.
-//!
-//! A request with an item waits the same way under an admission of an
-//! `epd` binding, and the engine is asked for it once ahead of its turn.
-
 use axum::http::StatusCode;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
@@ -26,15 +12,14 @@ use super::{
 use crate::{
     config::RouterConfig,
     routers::common::placement::{
-        hold::holding_engine, tests::engine_on, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
+        hold::{engine_under, holding_engine, in_flight_spec},
+        tests::engine_on,
+        HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
     },
 };
 
 const MODEL: &str = "test-model";
 
-/// A stage of `mode` over one prefill and one decode of [`MODEL`], whose
-/// engine holds a pair behind one send on the prefill ([`holding_engine`]).
-/// A ticket waits `wait_ms` at the longest.
 fn holding_stage(
     mode: WorkerSelectionMode,
     wait_ms: u32,
@@ -48,19 +33,11 @@ fn holding_stage(
     (stage, registry)
 }
 
-/// A generate request's context for [`MODEL`], accepted now. It carries
-/// no item.
 fn accepted_now(registry: &Arc<WorkerRegistry>) -> RequestContext {
     let body = serde_json::json!({"model": MODEL, "text": "Hello"});
     prepared_ctx_of(Arc::clone(registry), Some(AcceptedAt::clock_now()), body)
 }
 
-/// A pair that an admission holds waits in a stage of `mode`. The first
-/// pair takes the prefill's one send and keeps it with its context. The
-/// second waits five seconds on its ticket, past the queue bound of two:
-/// the stage moves the pair's acceptance on by the wait, so that time is
-/// no part of the bound. The turn comes behind the first pair's end, and
-/// the pair is placed then.
 async fn waits_past_the_queue_bound_and_is_placed(mode: WorkerSelectionMode) {
     let (stage, registry) = holding_stage(mode, 60_000);
     let stage = stage.with_queue_timeout(Duration::from_secs(2));
@@ -80,9 +57,7 @@ async fn waits_past_the_queue_bound_and_is_placed(mode: WorkerSelectionMode) {
     assert!(held.state.workers.is_some(), "the stage placed the pair");
 }
 
-/// A held pair whose wait runs out in a stage of `mode` is answered the
-/// hold's 429 under its own code, with the admission's retry hint, and no
-/// worker.
+/// The three-second retry hint comes from the admission, independently of the ticket timeout.
 async fn is_answered_429_where_its_wait_runs_out(mode: WorkerSelectionMode) {
     let (stage, registry) = holding_stage(mode, 50);
     let mut first = accepted_now(&registry);
@@ -120,10 +95,6 @@ async fn a_held_pair_of_the_encode_mode_whose_wait_runs_out_is_answered_429() {
     is_answered_429_where_its_wait_runs_out(WorkerSelectionMode::EncodePrefillDecode).await;
 }
 
-/// A stage of the encode mode over one encoder, one prefill and one decode
-/// of [`MODEL`]. Its engine runs the stock encode document, every side by
-/// turns, under an admission whose one limit passes one request a minute,
-/// in `enforce`.
 fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = tests::ec_registry(
         MODEL,
@@ -145,12 +116,6 @@ fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// An encode request is asked of its `epd` binding's admission, through
-/// the stage. The limit passes one request a minute, in `enforce`. The
-/// first request carries an image: one unit passes the whole request, and
-/// the stage places its encoder and its pair. A second request with an
-/// image is over the budget: the stage answers it the limit's 429 with a
-/// `Retry-After`, and no worker.
 #[tokio::test]
 async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
     let (stage, registry) = limiting_encode_stage();
@@ -182,10 +147,6 @@ async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
     assert!(late.state.workers.is_none());
 }
 
-/// A stage of the pair mode over one prefill and one decode of [`MODEL`].
-/// The prefill takes one send at a time, and one pair waits for it. The
-/// stage's engine runs the stock pair document under an admission whose
-/// one limit passes two requests a minute, in `enforce`.
 fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
@@ -202,14 +163,6 @@ fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// A pair that waits in the stage for a prefill's slot under a limit in
-/// `enforce` is placed when the slot opens: its own charge does not refuse
-/// it. The first pair takes the prefill's one send and keeps it with its
-/// context. The second takes the limit's last unit as it arrives, and
-/// waits. The stage asks the engine again at the queue's head and says so,
-/// and the pair is placed. A third pair is a new request's, over the
-/// budget: the stage answers it the limit's 429 with a `Retry-After`, and
-/// no worker.
 #[tokio::test]
 async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let (stage, registry) = limiting_stage();
@@ -239,14 +192,6 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     assert!(late.state.workers.is_none());
 }
 
-/// An encode stage over one encoder, one prefill and one decode of
-/// [`MODEL`], whose engine holds a request behind one send on the prefill
-/// under a binding of the plan `epd`. The gateway's own check takes the
-/// spec over its own table, as its start does, and the engine's task runs
-/// on the case's runtime, so a turn comes at its upkeep
-/// ([`holding_engine`]). The admission keeps four tickets, each for a
-/// minute at the longest. The binding names a shadow for each side of its
-/// pair: every decision asks each once, so their counts read the decisions.
 fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = tests::ec_registry(
         MODEL,
@@ -288,18 +233,6 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// A request with an item that an admission of an `epd` binding holds
-/// waits in the stage and is placed at its turn, with its item's encoder.
-/// The engine is asked for it once ahead of that turn: no classic line and
-/// no second ask follow the miss. Of three requests two pass at once: the
-/// one that keeps the prefill's one send, and one behind the held one's
-/// end. The held one takes one ticket.
-///
-/// An ask made once more ahead of the turn states no ticket, so the
-/// engine reads it as judged already and decides the request there. The
-/// stage would throw that decision away and wait on. The binding's
-/// shadows show that none is made: three requests are decided three
-/// times.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
     let (stage, registry) = holding_encode_stage();
@@ -339,9 +272,65 @@ async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
             _ => {}
         });
     assert_eq!((passes, tickets), (2, 1), "one ticket, and its turn");
-    // Each decision asks each side's shadow once. A fourth would be the
-    // held request's, made ahead of its turn and thrown away.
+    // A repeat without the ticket would look already judged and yield a discarded fourth decision.
     for [agreed, other, rest] in side_shadows(&stage, 0) {
         assert_eq!((agreed + other, rest), (3, 0), "one decision a request");
     }
+}
+
+fn held_now(stage: &WorkerSelectionStage) -> u64 {
+    let engine = stage.policy_registry.engine().expect("the stage's engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let rows = page.lines();
+    let rows = rows.filter(|row| row.starts_with("smg_policy_admission_held{"));
+    let counts = rows.filter_map(|row| row.rsplit(' ').next()?.parse::<u64>().ok());
+    counts.sum()
+}
+
+async fn a_burst_keeps_its_prefill_worker_at_the_limit(mode: WorkerSelectionMode) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 1);
+    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    stage.mode = mode;
+    let engine = engine_under(&registry, &in_flight_spec(2, 8));
+    stage.policy_registry.set_engine(engine);
+    let prefill = Arc::clone(&registry.get_prefill_workers()[0]);
+
+    let mut first = accepted_now(&registry);
+    let mut second = accepted_now(&registry);
+    for ctx in [&mut first, &mut second] {
+        let placed = tokio::time::timeout(Duration::from_secs(5), stage.execute(ctx)).await;
+        let placed = placed.expect("a pair counts once: the worker has room for two");
+        assert!(placed.is_ok(), "the load limit has room");
+    }
+    assert_eq!(prefill.load(), 2);
+    let mut third = accepted_now(&registry);
+    let mut fourth = accepted_now(&registry);
+    {
+        let waiting = stage.execute(&mut third);
+        let behind = stage.execute(&mut fourth);
+        tokio::pin!(waiting, behind);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert!(futures::poll!(behind.as_mut()).is_pending());
+        assert_eq!(held_now(&stage), 2, "each waits on a ticket");
+        assert_eq!(prefill.load(), 2, "a held pair takes no load");
+        drop(first);
+        assert!(waiting.await.is_ok(), "the next pair takes its place");
+        assert!(futures::poll!(behind.as_mut()).is_pending(), "one place");
+        assert_eq!((prefill.load(), held_now(&stage)), (2, 1));
+        drop(second);
+        assert!(behind.await.is_ok());
+    }
+    assert_eq!((prefill.load(), held_now(&stage)), (2, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_pairs_keeps_its_prefill_worker_at_the_limit() {
+    a_burst_keeps_its_prefill_worker_at_the_limit(WorkerSelectionMode::PrefillDecode).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_pairs_of_the_encode_mode_keeps_its_prefill_worker_at_the_limit() {
+    a_burst_keeps_its_prefill_worker_at_the_limit(WorkerSelectionMode::EncodePrefillDecode).await;
 }

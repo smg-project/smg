@@ -1,5 +1,3 @@
-//! Request context types for OpenAI router pipeline.
-
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
@@ -23,7 +21,6 @@ pub struct RequestContext {
     pub components: ComponentRefs,
     pub state: ProcessingState,
     pub storage_request_context: Option<StorageRequestContext>,
-    /// Explicit tenant identity resolved at the HTTP boundary.
     pub tenant_request_meta: Option<TenantRequestMeta>,
 }
 
@@ -52,7 +49,6 @@ pub enum ComponentRefs {
 }
 
 impl ComponentRefs {
-    /// The components of the Responses path, absent on the shared path.
     fn responses(&self) -> Option<&ResponsesComponents> {
         match self {
             ComponentRefs::None => None,
@@ -106,7 +102,6 @@ pub struct ResponsesPayloadState {
 }
 
 impl RequestContext {
-    /// Build request context for Responses API calls.
     pub fn for_responses(
         request: Arc<ResponsesRequest>,
         headers: Option<HeaderMap>,
@@ -126,7 +121,6 @@ impl RequestContext {
         }
     }
 
-    /// Build request context for Chat Completions calls.
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,

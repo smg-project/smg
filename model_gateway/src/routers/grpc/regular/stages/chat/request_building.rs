@@ -1,5 +1,3 @@
-//! Chat request building stage: Build proto GenerateRequest for chat requests
-
 use std::sync::Arc;
 
 use axum::response::Response;
@@ -23,9 +21,6 @@ use crate::routers::{
     },
 };
 
-/// Chat request building stage
-///
-/// Extracts chat-specific request building logic from the old unified RequestBuildingStage.
 pub(crate) struct ChatRequestBuildingStage {
     settings: PlanSettings,
 }
@@ -36,10 +31,6 @@ impl ChatRequestBuildingStage {
     }
 }
 
-/// [`reading::reasoning_decision`] with a chat request's tokenizer-driven
-/// switch (`utils::chat_reasoning_starts_in_rendered_prefill_for`, over
-/// `provider`, the model's profile as the request's preparation derived it);
-/// `generation_prompt` and `continued_final_message` are the rendered prompt's.
 fn reasoning_decision(
     ctx: &RequestContext,
     chat_request: &openai_protocol::chat::ChatCompletionRequest,
@@ -59,23 +50,6 @@ fn reasoning_decision(
     })
 }
 
-/// Build the backend `GenerateRequest` from a chat-shaped request, shared by
-/// the chat endpoint and the transcription endpoint: the request's media
-/// assembled and its reasoning decision taken, then the sequence the chat and
-/// Messages stages share ([`backed_plan::build`]) with the chat request's
-/// client builder and sampling mask. Returns the plan and the attempt stamp; the caller supplies the `ResponseSpec`.
-/// `provider` is the model's profile as the request's preparation derived it
-/// (`ProcessingState::provider`); `generation_prompt` and
-/// `continued_final_message` are the rendered prompt's (`ProcessedMessages`).
-/// `format_set_aside` names which of the body's own format fields
-/// `tool_constraints` answers, so the builders read them as absent and the
-/// engine's request carries the constraint alone. `table_tag` derives the
-/// table's tag for a worker's grammar start when `tool_constraints` is one
-/// the table shapes by the start, the `auto` tag or a JSON answer's
-/// (`regular::symphony::constraint::WorkerConstraint::table_tag`).
-/// `engine_stop_ids` are the ids of the stop tokens the table that reads the
-/// response sends the engine (`helpers::table_stop_ids`), laid on the built
-/// request ahead of its finalize step.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn build_chat_backed_plan(
     ctx: &mut RequestContext,
@@ -141,9 +115,6 @@ pub(crate) async fn build_chat_backed_plan(
 }
 
 impl ChatRequestBuildingStage {
-    /// The stage's work. The chat+generate dispatcher calls this directly, so
-    /// the stage's future lives inline in the dispatcher's: one box per stage
-    /// call, not a second one for a boxed trait method.
     pub(crate) async fn build_plan(
         &self,
         ctx: &mut RequestContext,
@@ -170,24 +141,16 @@ impl ChatRequestBuildingStage {
         };
 
         let unbilled_prompt_tokens = processed_messages.unbilled_prompt_tokens;
-        // The image tokens the expansion wrote into the prompt, read before
-        // the plan's assembly takes the intermediate; the usage reports them.
+        // Read before the plan's assembly takes the intermediate.
         let image_tokens = ctx
             .state
             .multimodal_intermediate
             .as_ref()
             .and_then(|intermediate| intermediate.image_prompt_tokens());
-        // The model's profile as preparation derived it, read by the
-        // reasoning decision, the plan and the response spec below.
         let provider = ctx
             .state
             .provider
             .unwrap_or_else(|| ProviderProfile::for_model(&chat_request.model));
-        // What constrains the output on the selected worker, and Symphony's
-        // assignment, decided as for a Messages request (`reading::decide`):
-        // the `auto` tag derives for the request over the tools its
-        // `tool_choice` leaves callable, on the reasoning state the plan takes
-        // (`reasoning_decision`).
         let reading::Decided {
             table_tag,
             tool_constraints,
@@ -224,10 +187,6 @@ impl ChatRequestBuildingStage {
         );
         let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
-        // The stop tokens the table that reads the response sends the engine:
-        // none for a table that names none, none under `ignore_eos`; the ids
-        // of the format's own encoding stand in only for a model that itself
-        // marks the table.
         let engine_stop_ids = helpers::table_stop_ids(
             ctx,
             assignment.format.engine_stops(),
@@ -246,16 +205,24 @@ impl ChatRequestBuildingStage {
             format_set_aside,
             table_tag,
             first_token,
-            engine_stop_ids,
+            engine_stop_ids.clone(),
             "chatcmpl-",
             self.settings,
         )
         .await?;
 
         // Only client-facing usage drops the unbilled prompt tokens.
-        let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider, assignment);
+        let mut spec = ChatResponseSpec::for_dispatch(
+            chat_request.as_ref(),
+            provider,
+            assignment,
+            ctx.state.alias_wire,
+        );
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
         spec.image_tokens = image_tokens;
+        spec.stop_rest.clone_from(&ctx.state.response.stop_rest);
+        spec.engine_stop_ids = engine_stop_ids;
+        spec.marked_by_the_model = marked_by_the_model;
 
         Ok(BuildOutput {
             plan,
@@ -264,23 +231,14 @@ impl ChatRequestBuildingStage {
         })
     }
 
-    /// Stable descriptor of the stage plus its mode-bearing args, compared
-    /// against golden literals in the pipeline parity test (through the
-    /// chat+generate dispatcher's own `signature`).
     #[cfg(test)]
     pub(crate) fn signature(&self) -> String {
         format!("ChatRequestBuildingStage({})", self.settings.signature())
     }
 }
 
-/// Which of the body's own format fields the constraint handed to the
-/// builders answers, so that they read those as absent and the engine's
-/// request is built from the client's request as sent, with no two competing
-/// constraints in it: the `response_format` when the table's structural tag
-/// stands in for the JSON answer (Symphony reads the response, the request
-/// names a format and the constraint is a tag; see
-/// `regular::symphony::constraint`) or when the whole turn's grammar is the
-/// constraint, which stands in for a `regex` or an `ebnf` too.
+/// The fields set aside read as absent to the builders, so the engine's request carries no two
+/// competing constraints.
 fn set_aside_for(
     names_a_format: bool,
     tool_constraints: Option<&(String, String)>,

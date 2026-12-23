@@ -1,0 +1,54 @@
+shows: Under a least-load profile eight workers that state queues of none to seven are taken by the shortest alone, then by the next once the shortest states nine.
+
+workers:
+  - name: q0
+  - name: q1
+  - name: q2
+  - name: q3
+  - name: q4
+  - name: q5
+  - name: q6
+  - name: q7
+
+script:
+  # Each states a queue of its name's count of requests, 100,000 tokens
+  # each. A send that no report shows yet counts 1,024 tokens, so eight
+  # sends stay under one queued request: the order holds in each phase.
+  - state_load: { worker: q0, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: q1, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 100000 } }
+  - state_load: { worker: q2, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 200000 } }
+  - state_load: { worker: q3, load: { num_waiting_reqs: 3, num_waiting_uncached_tokens: 300000 } }
+  - state_load: { worker: q4, load: { num_waiting_reqs: 4, num_waiting_uncached_tokens: 400000 } }
+  - state_load: { worker: q5, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 500000 } }
+  - state_load: { worker: q6, load: { num_waiting_reqs: 6, num_waiting_uncached_tokens: 600000 } }
+  - state_load: { worker: q7, load: { num_waiting_reqs: 7, num_waiting_uncached_tokens: 700000 } }
+  - until: { report_read: { worker: q0, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: q1, waiting: 1 } }
+  - until: { report_read: { worker: q2, waiting: 2 } }
+  - until: { report_read: { worker: q3, waiting: 3 } }
+  - until: { report_read: { worker: q4, waiting: 4 } }
+  - until: { report_read: { worker: q5, waiting: 5 } }
+  - until: { report_read: { worker: q6, waiting: 6 } }
+  - until: { report_read: { worker: q7, waiting: 7 } }
+  - send: { as: first, count: 8 }
+  # The shortest grows past every other queue: q1's is now the shortest.
+  - state_load: { worker: q0, load: { num_waiting_reqs: 9, num_waiting_uncached_tokens: 900000 } }
+  - until: { report_read: { worker: q0, waiting: 9 } }
+  - send: { as: then, count: 8 }
+
+expect:
+  # A pick by the list's order, or by a queue's depth read backwards,
+  # would name another worker in either phase.
+  - answers:
+      of: first
+      status: 200
+      worker: { q0: 8 }
+  - answers:
+      of: then
+      status: 200
+      worker: { q1: 8 }
+  - received: { q0: 8, q1: 8, q2: 0, q3: 0, q4: 0, q5: 0, q6: 0, q7: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 16

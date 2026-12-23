@@ -1,15 +1,3 @@
-//! The bounds of the router configuration's free-standing numeric knobs.
-//!
-//! One table row per knob: the field an operator sets, the bound the value
-//! must satisfy and the reason the error reports when it does not.
-//! `ConfigValidator::validate` runs the table for every start-up (command
-//! line, configuration file and the bindings alike), so a value outside its
-//! bound is a named configuration error before anything binds, instead of a
-//! NaN no comparison ever catches, a share above one or a zero that sizes a
-//! budget away. The knobs a policy owns keep their rules next to that policy
-//! (`validate_policy`); this table holds the knobs the gateway reads whatever
-//! the policy.
-
 use std::{fmt, ops::RangeInclusive};
 
 use serde::{de, Deserialize, Deserializer};
@@ -33,56 +21,42 @@ pub(super) fn read_answer_wait_ms<'de, D: Deserializer<'de>>(input: D) -> Result
     })
 }
 
-/// The bound one knob must satisfy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
-    /// A finite share from 0.0 to 1.0, both included.
     UnitFraction,
-    /// A count or a duration of at least 1 when it is set at all; unset
-    /// keeps the documented default.
     AtLeastOneWhenSet,
-    /// A count of at least this many when it is set at all (a budget with a
-    /// granularity: below one unit it rounds to nothing); unset keeps the
-    /// documented default.
+    /// Minimum count when set. A budget smaller than one unit would round to zero.
     AtLeastWhenSet(u64),
 }
 
-/// The value a row checks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Knob {
-    /// The configuration's float knobs are `f32`; kept as such, so the error
-    /// prints the value the operator wrote (`1.1`, not its `f64` widening).
+    /// Widening `f32` to `f64` would change how values like `1.1` print in errors.
     Float(f32),
     OptionalCount(Option<u64>),
 }
 
-/// One row of the table.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Row {
-    /// The field, as the configuration and the error name it.
     pub field: &'static str,
     pub value: Knob,
     pub bound: Bound,
-    /// What the knob means, for the error.
     pub reason: &'static str,
 }
 
 impl Bound {
-    /// Whether `value` satisfies the bound. A NaN satisfies none: every
-    /// comparison with it is false, which is how it passed before.
+    /// NaN fails every comparison, so a `v < 0.0 || v > 1.0` rejection would let it through.
     fn holds(self, value: Knob) -> bool {
         match (self, value) {
             (Bound::UnitFraction, Knob::Float(v)) => v.is_finite() && (0.0..=1.0).contains(&v),
             (Bound::AtLeastOneWhenSet, Knob::OptionalCount(v)) => v.is_none_or(|n| n >= 1),
             (Bound::AtLeastWhenSet(least), Knob::OptionalCount(v)) => v.is_none_or(|n| n >= least),
-            // A row pairs a bound with the kind of value it is written for;
-            // a mismatch is a table bug, refused loudly rather than passed.
+            // A mismatched bound and value indicate a table bug. Fail validation.
             (Bound::UnitFraction, Knob::OptionalCount(_))
             | (Bound::AtLeastOneWhenSet | Bound::AtLeastWhenSet(_), Knob::Float(_)) => false,
         }
     }
 
-    /// The bound, as the error states it.
     fn requirement(self) -> String {
         match self {
             Bound::UnitFraction => "Must be a finite value from 0.0 to 1.0".to_string(),
@@ -102,7 +76,6 @@ impl fmt::Display for Knob {
     }
 }
 
-/// The table for `config`.
 pub(crate) fn rows(config: &RouterConfig) -> [Row; 4] {
     [
         Row {
@@ -140,7 +113,6 @@ pub(crate) fn rows(config: &RouterConfig) -> [Row; 4] {
     ]
 }
 
-/// Every row holds, or the first that does not as the configuration error.
 pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
     rows(config)
         .into_iter()

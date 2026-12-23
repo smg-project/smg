@@ -1,7 +1,9 @@
+use std::cell::Cell;
+
 use super::*;
 use crate::{
     document::spec::ScoreSpec,
-    engine::framework::Scorer,
+    engine::{framework::Scorer, refused_places::RefusedSet},
     stages::{
         pickers::CountFirst,
         scorers::{
@@ -10,6 +12,111 @@ use crate::{
         },
     },
 };
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_picker_uses_live_positions_when_its_open_count_is_zero() {
+    let pool: Vec<_> = (0..16).map(|at| candidate(at, 0)).collect();
+    let reopened = RefusedSet::new(pool.len());
+    for picker in [&PowerOfTwo as &dyn Picker, &PowerOfTwoCountFirst] {
+        let mut draw = Draw::new(5);
+        let mut kept = Vec::new();
+        let retried =
+            picker.draw_first_open(&pool, &mut |_| true, &mut kept, &mut draw, &reopened, 0);
+        assert_eq!(retried, Some(0), "{}", picker.name());
+        let mut expected = Draw::new(5);
+        let (first, second) = two_below(&mut expected, pool.len());
+        assert_eq!(kept, [first as u32, second as u32], "{}", picker.name());
+        assert_eq!(draw.state(), expected.state(), "{}", picker.name());
+    }
+}
+
+#[test]
+fn rejected_positions_do_not_exhaust_a_shrinking_hint() {
+    let pool: Vec<_> = (0..512).map(|at| candidate(at, 0)).collect();
+    for (seed, expected, checked, retries) in [
+        (423, [0, 1], [3, 0, 2, 1], 3),
+        (15, [1, 0], [1, 2, 3, 0], 3),
+        (5, [0, 1], [2, 0, 3, 1], 4),
+    ] {
+        let view = RefusedSet::new(pool.len());
+        for at in 4..pool.len() {
+            assert!(view.refuse(at));
+        }
+        let mut asked = Vec::new();
+        let mut kept = Vec::new();
+        let retried = draw_two_kept(
+            &mut Draw::new(seed),
+            &pool,
+            &mut |row| {
+                asked.push(row.position);
+                if row.position < 2 {
+                    return true;
+                }
+                assert!(view.refuse(row.position as usize));
+                false
+            },
+            &mut kept,
+            Some((&view, 4)),
+        );
+        assert_eq!(kept, expected, "seed {seed}, checked {asked:?}");
+        assert_eq!(asked, checked, "seed {seed}");
+        assert_eq!(retried, Some(retries), "seed {seed}");
+    }
+}
+
+#[test]
+fn rank_losses_leave_the_draw_to_live_positions_at_the_bound_or_an_empty_range() {
+    const PLACES: usize = 1025;
+
+    #[derive(Debug)]
+    struct ClosingRanks {
+        empty: bool,
+        calls: Cell<u32>,
+    }
+
+    impl RefusedPlaces for ClosingRanks {
+        fn list_size(&self) -> usize {
+            PLACES
+        }
+
+        fn refused_count(&self) -> usize {
+            1
+        }
+
+        fn open_at(&self, _: Option<usize>, rank: usize) -> Result<usize, usize> {
+            self.calls.set(self.calls.get() + 1);
+            Err(if self.empty { 0 } else { rank })
+        }
+    }
+
+    let pool: Vec<_> = (0..PLACES as u32).map(|at| candidate(at, 0)).collect();
+    for (empty, losses) in [(true, 1), (false, DRAW_BOUND)] {
+        let view = ClosingRanks {
+            empty,
+            calls: Cell::new(0),
+        };
+        let mut draw = Draw::new(5);
+        let mut kept = Vec::new();
+        let retried = draw_two_kept(
+            &mut draw,
+            &pool,
+            &mut |_| true,
+            &mut kept,
+            Some((&view, PLACES - 1)),
+        );
+        assert_eq!(retried, Some(losses), "empty range {empty}");
+        assert_eq!(view.calls.get(), losses, "empty range {empty}");
+
+        let mut expected = Draw::new(5);
+        for _ in 0..losses {
+            expected.next_u64();
+        }
+        let (first, second) = two_below(&mut expected, PLACES);
+        assert_eq!(kept, [first as u32, second as u32]);
+        assert_eq!(draw.state(), expected.state());
+    }
+}
 
 #[test]
 fn power_of_two_takes_the_better_scored_of_two_draws() {
@@ -31,14 +138,9 @@ fn power_of_two_takes_the_better_scored_of_two_draws() {
             hits += 1;
         }
     }
-    // Worker 2 is drawn in two of three pairs and wins each time.
     assert!((50..=85).contains(&hits), "{hits}");
 }
 
-/// The review's case: counts 0, 1 and 2000 with the idle worker's wait
-/// the worst of the three. The count decides before any score: the idle
-/// worker leads, the next by count follows; a drawn pair is led by its
-/// fewer in flight, so the busiest worker never leads one.
 #[test]
 fn count_first_takes_the_fewest_in_flight_before_any_score() {
     let pool = [candidate(0, 0), candidate(1, 1), candidate(2, 2000)];
@@ -64,11 +166,6 @@ fn count_first_takes_the_fewest_in_flight_before_any_score() {
     }
 }
 
-/// A drawn pair of equal scores is led by an even draw: the third value
-/// of the seed's stream, between the two rows as the pool lists them.
-/// Over many seeds every worker leads as often as another, wherever it
-/// sits in the pool. (The stream's first value read again over the two
-/// rows would favor a row by where it sits.)
 #[test]
 fn a_tie_of_two_draws_is_broken_evenly_wherever_the_rows_sit() {
     let pool = [
@@ -108,10 +205,6 @@ fn a_tie_of_two_draws_is_broken_evenly_wherever_the_rows_sit() {
     }
 }
 
-/// The band is the scorers' word on what they cannot tell apart, and
-/// every picker that compares scores reads it: two workers of one count
-/// whose scores lie within the band are a tie and drawn evenly, and two
-/// further apart are not.
 #[test]
 fn scores_within_the_band_are_a_tie_for_every_picker_that_compares_them() {
     let pair = [candidate(0, 2), candidate(1, 2)];
@@ -149,10 +242,6 @@ fn scores_within_the_band_are_a_tie_for_every_picker_that_compares_them() {
     }
 }
 
-/// A two-draw pick handed rows that were never narrowed draws its own
-/// two, the two its narrowing would have put in front. A plugin picker's
-/// fallback is handed every survivor with their scores: it picks as the
-/// engine's order does over the same scores.
 #[test]
 fn a_two_draw_pick_over_rows_that_were_not_narrowed_draws_its_own_two() {
     let pool = [
@@ -162,7 +251,6 @@ fn a_two_draw_pick_over_rows_that_were_not_narrowed_draws_its_own_two() {
         candidate(3, 2),
         candidate(4, 3),
     ];
-    // The scores tie two by two, so the tie's draw is in the case.
     let scores = [0.3f32, 0.3, 0.7, 0.7, 0.5];
     let by_position =
         |rows: &[u32]| -> Vec<f32> { rows.iter().map(|&row| scores[row as usize]).collect() };
@@ -195,11 +283,6 @@ fn a_two_draw_pick_over_rows_that_were_not_narrowed_draws_its_own_two() {
     assert_eq!(leads.len(), 5, "the draw reaches every row: {leads:?}");
 }
 
-/// Over a pool under the draw's size the two draws give up at the small
-/// pool's bound of refused rows, and from that size on at the pickers'
-/// own. A pool that refuses every row is asked about that many rows and
-/// no more. A pool that keeps two rows has both handed out wherever
-/// fewer rows were refused, and nobody where the bound was met.
 #[test]
 fn the_two_draws_give_up_sooner_over_a_pool_under_the_draws_size() {
     let from = DRAW_FROM as u32;
@@ -283,19 +366,12 @@ fn the_power_of_two_preset_has_four_forms_by_its_load_metric() {
         }),
         (resident, "best".to_string())
     );
-    // A request priced at nothing is a form too: the tokens alone.
     PolicySpec::power_of_two(PowerOfTwoMetric::ResidentTokens { request_tokens: 0 })
         .expect("a preset")
         .validate()
         .expect("the tokens alone");
 }
 
-/// The picker draws its two rows by the request's seed and takes the
-/// better scored. Of the request it reads the seed and no other fact, and
-/// it says so ([`Picker::reads_request`]). So two requests of one seed
-/// that differ in every other fact are narrowed and picked alike, at every
-/// seed. The form that compares the counts first does not say what it
-/// reads: a request of its place is made.
 #[test]
 fn power_of_two_picks_by_no_fact_of_the_request_but_its_seed() {
     let pool: Vec<Candidate> = (0..9).map(|at| candidate(at, at % 4)).collect();
@@ -318,6 +394,47 @@ fn power_of_two_picks_by_no_fact_of_the_request_but_its_seed() {
         assert_eq!(order.len(), 2, "seed {seed}");
         leaders[order[0] as usize] += 1;
     }
-    // The seeds draw over the pool: no one row leads every pick.
     assert!(leaders.iter().all(|&led| led < 100), "{leaders:?}");
+}
+
+#[test]
+fn push_two_on_pair_matches_two_below_stream_across_seeds() {
+    let pool = [candidate(0, 1), candidate(1, 2)];
+    for kept in [&[0u32, 1][..], &[1u32, 0][..]] {
+        for scores in [[1.0f32, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+            for seed in 0..128u64 {
+                let mut out = Targets::new();
+                PowerOfTwo.pick(
+                    &RequestFacts {
+                        seed,
+                        ..RequestFacts::default()
+                    },
+                    &pool,
+                    kept,
+                    &scores,
+                    TieBand::NORMALIZED,
+                    &mut out,
+                );
+                let mut draw = Draw::new(seed);
+                let (a, b) = two_below(&mut draw, 2);
+                let (e0, e1) = match score_order(&scores, TieBand::NORMALIZED, a, b) {
+                    std::cmp::Ordering::Less => (a, b),
+                    std::cmp::Ordering::Greater => (b, a),
+                    std::cmp::Ordering::Equal => {
+                        let (lo, hi) = if kept[a] < kept[b] { (a, b) } else { (b, a) };
+                        if draw.below(2) == 0 {
+                            (lo, hi)
+                        } else {
+                            (hi, lo)
+                        }
+                    }
+                };
+                assert_eq!(
+                    [out.as_slice()[0].position, out.as_slice()[1].position],
+                    [kept[e0], kept[e1]],
+                    "kept={kept:?} scores={scores:?} seed={seed}"
+                );
+            }
+        }
+    }
 }

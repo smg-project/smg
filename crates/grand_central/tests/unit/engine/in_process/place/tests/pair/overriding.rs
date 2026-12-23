@@ -1,10 +1,10 @@
-//! The cases of a pair that names its profile
-//! ([`InProcess::place_overriding`]): one name speaks for both sides.
+//! With `override: allowed`, a nonempty name must be valid for both sides; the engine declines
+//! under `PROFILE_OVERRIDE` if the binding rejects it or a separate spec needs a number the name
+//! lacks.
 
 use super::*;
 use crate::engine::decision::PROFILE_OVERRIDE;
 
-/// The decline of a request that names a profile its binding cannot take.
 const DECLINED: Unplaced = Unplaced::Shed {
     reason: ShedReason::PolicyDeclined,
     emptied_by: PROFILE_OVERRIDE,
@@ -12,10 +12,6 @@ const DECLINED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// A spec of four profiles and one binding of a pair, written as `binding`
-/// says. `first` takes the first worker a side's filters keep, `turns` the
-/// next worker in rotation, `shade` is `first` under another name, and
-/// `sticky` leaves its placement to the binding's sessions rule.
 fn spec(binding: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -34,36 +30,23 @@ fn spec(binding: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("the spec parses")
 }
 
-/// `document` as the engine of a host that hands the profile a request
-/// names validates it, by its catalog's word.
 fn validated(document: &PolicySpec) -> AppliedSpec {
     let catalog = StageRegistry::builtin().naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     spec.expect("the document validates")
 }
 
-/// [`spec`] in an engine such a host holds.
 fn engine(binding: &str) -> &'static InProcess {
     hosted(InProcess::new(validated(&spec(binding))))
 }
 
-/// The labels of the profiles that decided a placement's two sides.
 fn labels(placement: &Placement<'_>) -> (&'static str, Option<&'static str>) {
     (placement.profile, placement.decode_profile)
 }
 
-/// A binding whose two sides are `first`, which lets a request name its
-/// profile.
 const FIRST_ALLOWED: &str =
     r#""profile": { "prefill": "first", "decode": "first" }, "override": "allowed""#;
 
-/// Under a pair's binding that says `override: allowed`, the profile a
-/// request names decides both of its sides, and a request that names none
-/// is decided by the binding's own. The named profile decides as the same
-/// spec decides with both sides of the binding written as that name: here
-/// the pairs a rotation's turns reach, where the binding's own profile
-/// takes the first pair each time. The plain requests between them take no
-/// turn of that rotation.
 #[test]
 fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
     let allowed = engine(FIRST_ALLOWED);
@@ -94,12 +77,6 @@ fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
     );
 }
 
-/// A request that names the profile of one side of its pair is decided by
-/// that profile on both sides: the other side's own profile decides
-/// nothing of it. Here the binding's prefill side is `first` and its
-/// decode side `turns`. A request that names `first` takes the first pair
-/// each time, and one that names `turns` takes turns on its prefill side
-/// too. A request that names none is decided by each side's own.
 #[test]
 fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
     let allowed =
@@ -130,13 +107,6 @@ fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
     assert!(moved(&turned_prefills), "{turned_prefills:?}: by the name");
 }
 
-/// A name is the binding's own, and names nothing, only where both sides
-/// already hold that profile. The spec then holds no other document for
-/// it, and the request is placed as `place` places it. So is a request
-/// with an empty name, and any name under a binding that does not say
-/// `override: allowed`. A pair that names the binding's own profile keeps
-/// the name by its number all the same. One with an empty name keeps none,
-/// and neither does any pair under a locked binding.
 #[test]
 fn a_name_both_sides_already_hold_names_nothing() {
     let sides = r#""profile": { "prefill": "turns", "decode": "turns" }"#;
@@ -148,7 +118,6 @@ fn a_name_both_sides_already_hold_names_nothing() {
             .engine()
             .binding_position(MODEL, Phase::Prefill);
         let binding = binding.expect("the pair's binding");
-        // Whether the spec holds another document for the name.
         let held = |name: &[u8]| {
             let named = in_force.named(binding, name);
             named.map(|named| named.is_some_and(|(document, _)| document.is_some()))
@@ -184,23 +153,17 @@ fn a_name_both_sides_already_hold_names_nothing() {
     }
 }
 
-/// A name the binding cannot take declines the pair under the engine's own
-/// name: the request takes the profile it names or none. Such a name is
-/// one no profile of the spec bears, the name of a profile the binding
-/// names as a shadow, and the name of a profile that cannot decide both
-/// sides. Here that is `sticky`, whose picker leaves its placement to the
-/// sessions rule, under a rule whose `sides` leaves the decode side out:
-/// the validator refuses the spec with both sides written so. Under a rule
-/// that covers both sides the binding takes that name. The same request
-/// with no name is placed.
 #[test]
 fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     let ruled = |sides: &str| {
         let mut document = spec(&format!(
             r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
         ));
-        let rule =
-            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
+        let rule = format!(r#"{{ "inflight_cap": 65535{sides} }}"#);
         document.set_rule(
             0,
             Some(serde_json::from_str(&rule).expect("a sessions rule")),
@@ -230,11 +193,6 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     assert_eq!(labels(&sticky), ("sticky", Some("sticky")));
 }
 
-/// A pair names no profile whose name the process has no number left for:
-/// its placement could not keep the name. Such a pair is declined under
-/// the engine's own name. A pair that names the binding's own profile is
-/// still placed, and keeps no name: its later decision goes by the spec in
-/// force then. A request with no name is placed too.
 #[test]
 fn a_pair_whose_name_has_no_number_is_declined() {
     let engine = InProcess::new(validated(&spec(FIRST_ALLOWED)));
@@ -252,10 +210,6 @@ fn a_pair_whose_name_has_no_number_is_declined() {
     }
 }
 
-/// A named pair's call reads each of its two lists under the spec in force
-/// ahead of the spec held for the name. So the value a list's cell took
-/// first is the spec in force's, where `place` finds it at one compare,
-/// though a named request was the first to ask the lists.
 #[test]
 fn a_named_pair_reads_each_list_under_the_spec_in_force_first() {
     let engine = engine(FIRST_ALLOWED);
@@ -274,8 +228,6 @@ fn a_named_pair_reads_each_list_under_the_spec_in_force_first() {
     }
 }
 
-/// A pair's request whose caller asks its decode again, under a spec that
-/// picks a pair's decode after its prefill.
 fn later(pair: PairLists<'_>) -> PlaceRequest<'_> {
     PlaceRequest {
         decode_again: true,
@@ -283,7 +235,6 @@ fn later(pair: PairLists<'_>) -> PlaceRequest<'_> {
     }
 }
 
-/// [`spec`] picking a pair's decode after its prefill, under `generation`.
 fn spec_later(binding: &str, generation: u64) -> PolicySpec {
     let mut document = spec(binding);
     document.generation = generation;
@@ -291,12 +242,6 @@ fn spec_later(binding: &str, generation: u64) -> PolicySpec {
     document
 }
 
-/// A decode decided again for a pair that named its profile is decided by
-/// that profile: the placement keeps the name, and no host hands it twice.
-/// Here the binding's own decode side takes the first decode each time,
-/// and the named profile takes turns. Each decode decided again is the one
-/// the same spec picks with both sides of the binding written as that
-/// name, and the turns move it off the first decode.
 #[test]
 fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     let allowed = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -324,8 +269,6 @@ fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
         assert_eq!(places, others.places(&as_written), "turn {turn}: again");
         decided_again.push(places.1);
 
-        // A pair that names none has its decode decided again by the
-        // binding's own decode side: the first decode.
         let mut own = allowed.place(&request).expect("a placement");
         own.sent(Side::Prefill);
         assert_eq!(own.decode_again(&request), Ok(()), "turn {turn}");
@@ -337,11 +280,6 @@ fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     );
 }
 
-/// A named pair's decode decided again reads each of its two lists under
-/// the spec in force ahead of the spec held for the name, as its first
-/// call does. Here its caller hands that call the pair's workers in lists
-/// no call has read: the value each list's cell took first is the spec in
-/// force's.
 #[test]
 fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_first() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -371,14 +309,6 @@ fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_fi
     }
 }
 
-/// A decode decided again is decided under the spec in force at its own
-/// call, by the profile its pair named. Behind a newer spec whose binding
-/// cannot take the name, the call is declined under the engine's own name:
-/// the request takes the profile it names or none. The placement stands as
-/// it stood, its prefill sent and its decode still chosen. Behind a spec
-/// that takes the name again, the call is decided by that profile, and
-/// behind one whose binding is locked the name is ignored, as at a first
-/// call.
 #[test]
 fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -396,7 +326,6 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
         applied.expect("a number above the standing one");
     };
 
-    // The newer spec writes no profile of that name.
     let (mut declined, mut taken, mut ignored) = (named(), named(), named());
     let mut nameless = spec_later(FIRST_ALLOWED, 2);
     nameless.profiles.remove("turns");
@@ -406,30 +335,16 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     assert_eq!((lists.places(&declined), declined.decode_chosen()), before);
     assert!(before.1, "the decode the first pick named stands chosen");
 
-    // A spec that takes the name again decides by it.
     apply(spec_later(FIRST_ALLOWED, 3));
     assert_eq!(taken.decode_again(&request), Ok(()));
     assert_eq!(declined.decode_again(&request), Ok(()), "asked again");
 
-    // A locked binding ignores the name: its own decode side decides.
     let locked = r#""profile": { "prefill": "first", "decode": "first" }"#;
     apply(spec_later(locked, 4));
     assert_eq!(ignored.decode_again(&request), Ok(()));
     assert_eq!(lists.places(&ignored).1, 0, "the binding's own decode side");
 }
 
-/// A pair that names its binding's own profile is placed as one that names
-/// none, and its placement keeps the name. Behind a newer spec that writes
-/// another profile on the binding, its decode decided again is decided by
-/// the profile it named, as a controller decides a pair whose decode call
-/// states the name again. Here the binding's own profile is `turns`, and
-/// the newer spec writes `first` on both sides, which takes the first
-/// decode each time. A rotation's decode decided again keeps the decode
-/// its pair's first decision named, so a pair that named `turns` stays
-/// where its turn put it. A pair that named none is decided by the newer
-/// spec's own profile, and goes to the first decode. Behind a spec whose
-/// binding cannot take the name the call is declined, and a locked binding
-/// ignores the name.
 #[test]
 fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_spec() {
     let turns = r#""profile": { "prefill": "turns", "decode": "turns" }, "override": "allowed""#;
@@ -452,15 +367,12 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     let mut named: Vec<_> = (0..6).map(|_| placed(b"turns")).collect();
     let mut plain: Vec<_> = (0..6).map(|_| placed(b"")).collect();
     let (mut declined, mut ignored) = (placed(b"turns"), placed(b"turns"));
-    // The decode each pair's turn named: some of each six stand off the
-    // first decode.
     let decode_of = |pair: &Placement<'_>| lists.places(pair).1;
     let turned: Vec<_> = named.iter().map(decode_of).collect();
     let plainly: Vec<_> = plain.iter().map(decode_of).collect();
     assert!(turned.iter().any(|&decode| decode != 0), "{turned:?}");
     assert!(plainly.iter().any(|&decode| decode != 0), "{plainly:?}");
 
-    // The newer spec writes another profile on both sides of the binding.
     apply(spec_later(FIRST_ALLOWED, 2));
     for (turn, pair) in named.iter_mut().enumerate() {
         assert_eq!(pair.decode_again(&request), Ok(()), "turn {turn}");
@@ -472,24 +384,17 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
         assert_eq!(decode_of(pair), 0, "turn {turn}: the newer spec's own");
     }
 
-    // A newer spec that writes no profile of that name declines the call.
     let mut nameless = spec_later(FIRST_ALLOWED, 3);
     nameless.profiles.remove("turns");
     apply(nameless);
     assert_eq!(declined.decode_again(&request).err(), Some(DECLINED));
 
-    // A locked binding ignores the name: its own decode side decides.
     let locked = r#""profile": { "prefill": "first", "decode": "first" }"#;
     apply(spec_later(locked, 4));
     assert_eq!(ignored.decode_again(&request), Ok(()));
     assert_eq!(decode_of(&ignored), 0, "the binding's own decode side");
 }
 
-/// The spec in force says what a named pair reads. A pair's binding that
-/// says `override: allowed` lets a request name any profile of the spec
-/// for both sides, so the engine answers for each side of the binding with
-/// every profile's needs. The same spec with the binding locked says each
-/// side's own profile's needs alone.
 #[test]
 fn the_spec_in_force_says_what_a_named_pair_reads() {
     let said = |word: &str| {
@@ -517,22 +422,12 @@ fn the_spec_in_force_says_what_a_named_pair_reads() {
     assert!(sides.iter().all(|needs| !needs.affinity), "{sides:?}");
 }
 
-/// A pair's binding that says the word and holds no profile a request
-/// could name declines every name. Its two sides differ here, so it has no
-/// own profile to stand among the names. And every document held for a
-/// name is let go: the host's factory builds a filter that says otherwise
-/// at each build behind the spec's own, and a held document keeps no
-/// second stage beside the spec in force. A name is then one the binding
-/// cannot take, an unknown one among them: no named request is decided by
-/// the binding's own two profiles. A request that names none is.
 #[test]
 fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
     use crate::stages::filters::Healthy;
 
-    /// `healthy` under a guest's name, which says of its reports what its
-    /// factory read at its build.
     #[derive(Debug)]
     struct Guest(bool);
     impl Filter for Guest {
@@ -553,8 +448,6 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
         }
     }
 
-    // The registration asks the filter's name once, and the spec's own
-    // build is the call behind it: every later build says otherwise.
     let builds = AtomicU8::new(0);
     let mut catalog = StageRegistry::builtin().naming_profiles();
     let added = catalog.filter("guest", move || {
@@ -586,4 +479,245 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     }
     let plain = engine.place(&request).expect("a placement");
     assert_eq!(labels(&plain), ("p", Some("q")));
+}
+
+#[test]
+fn a_named_pair_profile_is_kept_when_prefill_sets_sent_report_delay_ms_under_a_load_limit() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let placed = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&placed), ("alt", Some("alt")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
+    );
+}
+
+#[test]
+fn a_named_pair_profile_keeps_decode_load_limit_held_across_a_sweep_before_decode_ends() {
+    use crate::tracking::{lease::TransportClass, ReleaseReason};
+
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "pick": "random",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.uncached_tokens", "multiplier": 1.0 }],
+                        "limit": 1000.0
+                    }],
+                    "decode": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 1.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let decode_used = || {
+        let mut used = Vec::new();
+        engine.admission_load_limits(|row| {
+            if row.role == "decode" {
+                used.push(row.used);
+            }
+        });
+        used
+    };
+
+    let mut first = engine
+        .place_overriding(&request, b"pre")
+        .expect("pair override pre places");
+    assert_eq!(labels(&first), ("pre", Some("pre")));
+    assert_eq!(decode_used(), [1.0]);
+
+    engine.admitted_swept(Instant::now());
+    assert_eq!(
+        decode_used(),
+        [1.0],
+        "sweep before decode ends must keep the decode load limit full"
+    );
+    let second = engine.place_overriding(&request, b"pre");
+    let Err(Unplaced::Held(ticket)) = second else {
+        panic!("decode load limit must stay closed across a sweep: {second:?}");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    first.sent(Side::Prefill);
+    first.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    first.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(decode_used(), [0.0]);
+
+    let reopened = engine
+        .place_overriding(&request, b"pre")
+        .expect("decode load limit reopens after first decode ends");
+    assert_eq!(labels(&reopened), ("pre", Some("pre")));
+
+    let mut inspected =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let named = inspected.take_named();
+    let pre_spec = named
+        .iter()
+        .find(|entry| entry.name.as_ref() == "pre")
+        .and_then(|entry| entry.spec.as_ref())
+        .expect("override pre has its own variant spec");
+    let base_credits = &inspected.engine().sent_credits;
+    let variant_credits = &pre_spec.engine().sent_credits;
+    assert_eq!(variant_credits.len(), base_credits.len());
+    assert!(
+        variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)),
+        "retained override shares the base generation's dispatch counters"
+    );
+}
+
+#[test]
+fn a_named_pair_profile_is_kept_when_only_a_load_limit_justifies_prefill_sent_timing() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "pick": "random",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let alt = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&alt), ("alt", Some("alt")));
+    let dec = engine
+        .place_overriding(&request, b"dec")
+        .expect("pair override dec places");
+    assert_eq!(labels(&dec), ("dec", Some("dec")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
+    );
 }

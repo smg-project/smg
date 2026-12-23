@@ -1,0 +1,29 @@
+# A table of one value, gold, and a default band of -100. The tenant acme
+# states band 100. Every caller may ask up to band 200. The admission
+# counter names bands 200, 100, 0 and -100 by number.
+apiVersion: smg.policy/v1
+view:
+  priority:
+    values: { gold: 200 }
+    default: -100
+tenants:
+  "header:acme": { priority: 100 }
+  "*": { max_priority: 200 }
+profiles:
+  rr:
+    pick: round-robin
+admissions:
+  # Room for every request: each passes, counted under its band.
+  bands:
+    load_limits:
+      single:
+        - limit: 1000
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: count-only
+      retry_after_s: { min: 1, max: 1 }
+      queues: [{ size: 1, timeout_ms: 1000 }]
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    admission: bands

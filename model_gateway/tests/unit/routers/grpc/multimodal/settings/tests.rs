@@ -10,7 +10,6 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Result<Option<String>> {
     move |name| Ok(map.get(name).cloned())
 }
 
-/// Both budgets resolve independently and reject malformed/nonpositive input.
 #[test]
 fn media_fetch_timeout_precedence_and_validation() {
     let config = RouterConfig::default();
@@ -67,8 +66,6 @@ fn media_fetch_timeout_precedence_and_validation() {
     );
 }
 
-/// Media fetch retry settings default to disabled (0 retries), resolve as
-/// flag > env > default, and reject invalid or inverted backoff bounds.
 #[test]
 fn media_fetch_retry_precedence_and_validation() {
     let config = RouterConfig::default();
@@ -96,7 +93,6 @@ fn media_fetch_retry_precedence_and_validation() {
     assert_eq!(retry_cfg.initial_backoff_ms, 100);
     assert_eq!(retry_cfg.max_backoff_ms, 2000);
 
-    // Explicit flags win over invalid env values, and 0 disables retries explicitly.
     let explicit = RouterConfig {
         mm_fetch_max_retries: Some(0),
         mm_fetch_initial_backoff_ms: Some(25),
@@ -117,7 +113,6 @@ fn media_fetch_retry_precedence_and_validation() {
     assert_eq!(resolved.fetch_initial_backoff_ms.value, 25);
     assert_eq!(resolved.fetch_max_backoff_ms.value, 25);
 
-    // Explicit flags also win when the env reader fails (e.g., non-UTF-8 bytes).
     let resolved_over_env_err = MultimodalSettings::resolve_with(&explicit, |name| {
         if matches!(
             name,
@@ -133,7 +128,6 @@ fn media_fetch_retry_precedence_and_validation() {
     assert_eq!(resolved_over_env_err.fetch_initial_backoff_ms.value, 25);
     assert_eq!(resolved_over_env_err.fetch_max_backoff_ms.value, 25);
 
-    // Zero is valid for SMG_MM_FETCH_MAX_RETRIES, negative/malformed are rejected.
     let zero_env =
         MultimodalSettings::resolve_with(&config, env(&[("SMG_MM_FETCH_MAX_RETRIES", "0")]))
             .unwrap();
@@ -192,8 +186,6 @@ fn media_fetch_retry_precedence_and_validation() {
     );
 }
 
-/// Inverted retry backoff bounds in embedded/unseeded use must fall back to
-/// their own defaults without wiping unrelated valid multimodal settings.
 #[test]
 fn unseeded_inverted_fetch_backoff_preserves_other_settings() {
     let resolved = resolve_unseeded_with(env(&[
@@ -225,7 +217,6 @@ fn unseeded_inverted_fetch_backoff_preserves_other_settings() {
     assert_eq!(resolved.fetch_max_backoff_ms.source, SettingSource::Default);
 }
 
-/// A bad timeout in embedded use must not relax other valid strict settings.
 #[test]
 fn unseeded_media_fetch_timeout_preserves_valid_settings() {
     for bad in [ENV_FETCH_TIMEOUT_MS, ENV_VIDEO_FETCH_TIMEOUT_MS] {
@@ -314,7 +305,6 @@ fn env_supplies_every_setting_when_the_flags_are_unset() {
     assert_eq!(settings.allow_private_media_hosts, from_env(true));
     assert_eq!(settings.one_pass_wire, from_env(false));
     assert_eq!(settings.turbojpeg, from_env(TurboJpegPolicy::Require));
-    // The allow-list is a flag only: nothing in the environment lists hosts.
     assert_eq!(settings.allowed_media_domains, Setting::from_default(None));
 }
 
@@ -363,9 +353,6 @@ fn flags_win_over_env() {
     assert_eq!(settings.turbojpeg, flag(TurboJpegPolicy::Require));
 }
 
-/// The media fetch policy's defaults: any public host, no private ones;
-/// an empty allow-list is no allow-list, and only a true-ish opt-in
-/// opens private hosts.
 #[test]
 fn media_fetch_policy_defaults_and_opt_in_spellings() {
     let config = RouterConfig {
@@ -395,8 +382,6 @@ fn media_fetch_policy_defaults_and_opt_in_spellings() {
     }
 }
 
-/// A mode that is nearly right would otherwise resolve to the default and
-/// run the opposite of what the operator asked for.
 #[test]
 fn an_unreadable_processing_env_stops_startup_but_blank_is_the_default() {
     let config = RouterConfig::default();
@@ -412,10 +397,6 @@ fn an_unreadable_processing_env_stops_startup_but_blank_is_the_default() {
     );
 }
 
-/// `require` misread as the default would serve the very pixels the
-/// operator asked to refuse, so an unreadable policy stops start-up; a
-/// blank value is unset, and either value reads in any case. The name
-/// is not a legacy one: no deprecation line is involved.
 #[test]
 fn an_unreadable_turbojpeg_env_stops_startup_but_blank_is_the_default() {
     let config = RouterConfig::default();
@@ -436,10 +417,6 @@ fn an_unreadable_turbojpeg_env_stops_startup_but_blank_is_the_default() {
     assert_eq!(required.turbojpeg, from_env(TurboJpegPolicy::Require));
 }
 
-/// A process with no setting of its own (a worker pipeline whose
-/// launcher sent none) reads `SMG_MM_TURBOJPEG` under the same strictness:
-/// an unreadable value is refused rather than read as the default, a
-/// readable one applies in any case, unset or blank is `prefer`.
 #[test]
 fn a_process_without_the_setting_reads_the_env_strictly() {
     assert_eq!(
@@ -458,8 +435,6 @@ fn a_process_without_the_setting_reads_the_env_strictly() {
     );
 }
 
-/// The real unseeded path defaults invalid policies without discarding valid
-/// strict timeouts, decoder policies or the lenient settings.
 #[test]
 fn the_other_settings_survive_an_unreadable_placement_env() {
     for policy in ["mandatory", "require"] {
@@ -490,9 +465,6 @@ fn the_other_settings_survive_an_unreadable_placement_env() {
     }
 }
 
-/// The numeric and boolean env knobs keep their lenient reading: an
-/// unreadable value is ignored, and a switch spelling outside `1`, `true`,
-/// `yes`, `on` leaves the switch off.
 #[test]
 fn unreadable_numeric_env_and_unknown_switch_values_fall_back() {
     let settings = MultimodalSettings::resolve_with(
@@ -510,10 +482,6 @@ fn unreadable_numeric_env_and_unknown_switch_values_fall_back() {
     assert_eq!(settings, MultimodalSettings::default());
 }
 
-/// The one-pass wire write is on unless its switch says off: the off
-/// spellings turn it off, the on spellings leave it on (an opt-in from
-/// before it became the default still reads), anything else is the
-/// default; and the switch reads its own name only.
 #[test]
 fn the_one_pass_wire_switch_is_on_by_default_and_reads_off_as_well() {
     let config = RouterConfig::default();
@@ -544,10 +512,6 @@ fn the_one_pass_wire_switch_is_on_by_default_and_reads_off_as_well() {
     }
 }
 
-/// The env listener address keeps the lenient reading of the other env
-/// knobs: one that is not an IP address is left unused (the lane stays
-/// inline) where the flag's value is refused at validation; a readable
-/// one is kept trimmed, as a flag value is.
 #[test]
 fn an_env_listen_ip_that_is_not_an_address_falls_back() {
     let settings = MultimodalSettings::resolve_with(
@@ -575,11 +539,6 @@ fn an_env_listen_ip_that_is_not_an_address_falls_back() {
     assert_eq!(settings.rdma_listen_ip, flag(Some("10.0.0.7".to_string())));
 }
 
-/// The three off-by-default env switches read one set of spellings: `1`,
-/// `true`, `yes` and `on` in any case turn them on, anything else leaves
-/// the default; the one-pass wire switch keeps its own default under
-/// every one of their names. (`SMG_MM_PIXEL_RDMA` took `1` and `true`
-/// only before.)
 #[test]
 fn every_env_switch_reads_the_same_spellings() {
     for name in [
@@ -619,7 +578,6 @@ fn every_env_switch_reads_the_same_spellings() {
                 _ => (allow_private, [pixel_rdma, log_mm_timing]),
             };
             assert_eq!(actual, expected, "{name}={value:?}");
-            // Each switch reads its own name only.
             assert_eq!(others, [off, off], "{name}={value:?}");
             assert_eq!(
                 settings.one_pass_wire,
@@ -630,11 +588,6 @@ fn every_env_switch_reads_the_same_spellings() {
     }
 }
 
-/// The process reader: unset is `None`, text is itself, and a value set
-/// to bytes that are not text is refused with the variable named when
-/// the name is strict (read as unset, `require` would hand the policy
-/// its default) and leaves its default, like an unparsable value, when
-/// it is not.
 #[cfg(unix)]
 #[test]
 fn an_env_value_that_is_not_text_is_refused_by_name_where_strict_and_unset_is_none() {
@@ -656,9 +609,6 @@ fn an_env_value_that_is_not_text_is_refused_by_name_where_strict_and_unset_is_no
     assert_eq!(env_text(ENV_PIXEL_CACHE_MB, Err(not_text())).unwrap(), None);
 }
 
-/// The settings carry the reader's refusal: a `SMG_MM_TURBOJPEG` the
-/// reader refuses stops the resolution, named, instead of reading as the
-/// default.
 #[test]
 fn a_turbojpeg_env_the_reader_refuses_stops_the_settings() {
     let refused = |name: &str| -> Result<Option<String>> {

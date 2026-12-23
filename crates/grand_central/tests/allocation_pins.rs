@@ -1,43 +1,12 @@
-//! What a decision allocates, pinned at zero: once a first decision has sized
-//! the per-thread scratch, a decision of every preset over a reporting fleet
-//! of 64 and of 512 rows, a least-cost decision over mixed reports and sends, a
-//! decision over rows with a credit held in the least-load tally, a decision
-//! over a pool doubted on every row, and a pair decision allocate nothing
-//! (design 4.4: a scorer or picker allocates nothing per decision; the host
-//! keeps one scratch per thread so the framework allocates nothing after the
-//! first). The
-//! store's pin stands beside them: a registration into 512 workers is held
-//! to one into 8. A lease's life at the store
-//! allocates nothing once its file is sized: its record filed, its
-//! dispatch and its completion handed to the file,
-//! and the sweep's pass. A host in process is pinned
-//! too, in a build
-//! with the `in-process` feature: after the first ones, a request held from
-//! its decision to its completion allocates nothing where it has no lease,
-//! and its lease's guard, once, where it has one. One decided inside a
-//! placement map its host lends allocates no more, but for the address of a
-//! holder the map newly writes. A keeper of worker
-//! objects is pinned in a build with the `worker-host` feature: a status
-//! tell copies each id of its worker's models once, and only for a store
-//! that tells a journal. A read of a row copies no model card. With the
-//! `in-process` feature beside it, the keeper's first ask for a model's pair
-//! classes copies the prepared-input contract of each worker whose row
-//! states no descriptor, once. A separate
-//! executable, so it can declare the counting allocator the pins need.
-//!
-//! Two pins read frees: a decision that spans a write frees nothing on its
-//! thread, and a held request frees its lease's guard, once. The allocator
-//! here counts each thread's frees for them. One pin reads bytes: what a
-//! file of leases holds of the leases it remembers behind the ends their
-//! dispatch deadlines gave. The allocator counts the bytes a thread holds
-//! for it.
-//!
-//! One pin is of the token index: its fused walk of one page allocates one
-//! list. It stands here because this target declares the counting allocator.
+//! Counts only the calling thread's allocations; scorers and pickers must allocate nothing per
+//! decision after the first of that size.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 mod common;
+
+#[path = "allocation_pins/byte_bounds.rs"]
+mod byte_bounds;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -49,10 +18,11 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, LoadRow,
-        PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Engines,
+        Filter, Identity, LiftedVeto, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch,
+        SignalSource, Target, WorkerId,
     },
-    stages::Lifecycle,
+    stages::{Lifecycle, NotTried, StageRegistry},
     store::{
         identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
         PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
@@ -61,40 +31,27 @@ use smg_grand_central::{
 };
 
 thread_local! {
-    /// Frees this thread made. A constant without a destructor, so the
-    /// allocator reaches it without one.
     static FREES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Frees the calling thread has made so far.
 fn frees() -> usize {
     FREES.with(Cell::get)
 }
 
 thread_local! {
-    /// The bytes this thread asked of the allocator, and the bytes it gave
-    /// back, each by the size its call stated. Constants without a
-    /// destructor, as the count of frees.
     static ASKED: Cell<usize> = const { Cell::new(0) };
     static GIVEN: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The bytes the calling thread holds of the allocator: what it asked less
-/// what it gave back, by the sizes its calls stated. A size class the
-/// allocator rounds a call up to is none of it.
+/// Net bytes requested by this thread, excluding allocator size-class rounding.
 fn bytes_held() -> usize {
     ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
 }
 
-/// `bytes` more stand in `count`, one of the thread's two byte counts.
 fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {
     count.with(|count| count.set(count.get().wrapping_add(bytes)));
 }
 
-/// The pins' counting allocator, which counts each thread's frees too, and
-/// the bytes it holds. Both counts are this executable's own. A bench
-/// registers [`Counting`] itself, and a count there would stand in every
-/// free the bench measures.
 struct CountingFrees(Counting);
 
 #[expect(
@@ -132,15 +89,12 @@ unsafe impl GlobalAlloc for CountingFrees {
 #[global_allocator]
 static GLOBAL: CountingFrees = CountingFrees(Counting(System));
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = calls();
     let out = work();
     (out, calls() - before)
 }
 
-/// A reporting fleet: every sixth row unhealthy, loads spread, as a host
-/// reads its pool between two reports.
 fn fleet(n: u32) -> Vec<Candidate> {
     (0..n)
         .map(|i| {
@@ -225,7 +179,6 @@ fn a_least_cost_decision_after_the_first_allocates_nothing() {
             row.load = None;
         }
     }
-    // Every row holds a send later than its report.
     let mut lease = Lease::default();
     lease.issued_micros = 1_000_000;
     lease.tokens = 512;
@@ -250,9 +203,6 @@ fn a_least_cost_decision_after_the_first_allocates_nothing() {
     assert_eq!(allocations, 0);
 }
 
-/// `has-room` by a rule reads every row's report and its sends. A decision
-/// after the first allocates nothing at 512 rows, under a picker that
-/// reads the whole pool and under one that draws first.
 #[test]
 fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
     for picker in ["round-robin", "random"] {
@@ -271,7 +221,6 @@ fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
                 row.load = None;
             }
         }
-        // Every row holds a send later than its report.
         let mut lease = Lease::default();
         lease.issued_micros = 1_000_000;
         lease.tokens = 512;
@@ -297,21 +246,128 @@ fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
     }
 }
 
-/// A decision asked by rank allocates nothing after the thread's first of
-/// its size, whatever that first was: by rank where no row holds the
-/// request's prefix, a draw for a request that names rows, or the whole
-/// pass over a pool not said to hold a report on every row. The second
-/// decision puts the holders in front: one row in eight, each running one
-/// request at a rate a token a second from the next, with a long queue on
-/// one row behind them. Its targets are the four fastest holders in their
-/// order, which shows the front: the whole pass spreads the load over that
-/// queue, reads the holders alike and draws among them. What the decision
-/// keeps of the rows in front stands in buffers every first decision
-/// sized: their sums in the stage's, their list in the soft filter's
-/// backup. The preset is read with its soft filters and without them. A
-/// whole pass by the profile's one test of a row asks for every buffer's
-/// room, as a draw does: the decision by rank behind it allocates
-/// nothing, with a soft filter or without.
+#[test]
+fn scorer_stage_does_not_reallocate_when_survivors_drop_into_batched_range() {
+    let filters = [
+        ("foldable", "[healthy]"),
+        (
+            "non-foldable",
+            "[healthy, {has-room: {used: {load.running: 1, load.queued: 1}, capacity_per_worker: 2000, headroom: 0.05}}]",
+        ),
+    ];
+    for (label, filter) in filters {
+        let profile = serde_yaml::from_str(&format!(
+            "filter: {filter}\nscore: [least-requests, fewest-sessions, least-load, kv-pressure, session-affinity]\npick: best",
+        ))
+        .expect("a five-scorer profile");
+        let engine = PolicySpec::new([("p".to_string(), profile)].into())
+            .validate()
+            .expect("the profile validates");
+        let n = 2049;
+        let mut view = fleet(n);
+        for row in &mut view {
+            row.health.healthy = true;
+        }
+        let cx = Constraints::default();
+        let mut scratch = Scratch::new();
+        let pool = pool(n);
+        assert!(engine
+            .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+            .pick()
+            .is_some());
+        view[0].health.healthy = false;
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+        assert!(decision.pick().is_some(), "{label} picks");
+        assert_eq!(
+            allocations, 0,
+            "{label}: 2049 -> 2048 survivor drop reallocated stage"
+        );
+    }
+}
+
+#[test]
+fn soft_filter_backup_does_not_allocate_when_intact_pool_loses_a_row() {
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, {has-room: {used: {load.running: 1, load.queued: 1}, capacity_per_worker: 2000, headroom: 0.05}}]\npick: best",
+    )
+    .expect("a non-foldable soft-filter profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let n = 512;
+    let mut view = fleet(n);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let pool = pool(n);
+    assert!(engine
+        .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    view[0].health.healthy = false;
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "intact -> non-intact soft filter allocated before_soft"
+    );
+}
+
+#[test]
+fn pair_overload_fallback_does_not_reallocate_decode_stage_when_survivors_drop() {
+    let mut spec = PolicySpec::pair_presets("least_load", "least_load").expect("the pair spec");
+    spec.profiles.insert(
+        "decode".to_string(),
+        serde_yaml::from_str(
+            "filter: [healthy, not-overloaded]\nscore: [least-requests, fewest-sessions, least-load, kv-pressure, session-affinity]\npick: best",
+        )
+        .expect("a five-scorer decode profile"),
+    );
+    let engine = spec.validate().expect("the pair engine");
+    let mut prefills = fleet(4);
+    for p in &mut prefills {
+        p.health.healthy = true;
+        p.health.overloaded = true;
+        p.pair_class = 1;
+        p.has_capacity = true;
+    }
+    let mut decodes = fleet(2049);
+    for d in &mut decodes {
+        d.health.healthy = true;
+        d.health.overloaded = false;
+        d.pair_class = 1;
+        d.has_room = true;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let total = prefills.len() as u32 + decodes.len() as u32;
+    let first = {
+        let mut pools = PairPools::default();
+        pools.prefills = &prefills;
+        pools.decodes = &decodes;
+        engine.decide_pair(&facts(1), &pool(total), pools, &cx, &cx, &mut scratch)
+    };
+    let first_pick = first.pick().expect("PD overload fallback picks");
+    assert_eq!(first_pick.trace.lifted, LiftedVeto::Overload);
+    decodes[0].health.healthy = false;
+    let (decision, allocations) = allocations_during(|| {
+        let mut pools = PairPools::default();
+        pools.prefills = &prefills;
+        pools.decodes = &decodes;
+        engine.decide_pair(&facts(2), &pool(total), pools, &cx, &cx, &mut scratch)
+    });
+    let second_pick = decision.pick().expect("PD overload fallback picks again");
+    assert_eq!(second_pick.trace.lifted, LiftedVeto::Overload);
+    assert_eq!(
+        allocations, 0,
+        "PD overload fallback 2049 -> 2048 decode drop reallocated stage"
+    );
+}
+
 #[test]
 fn a_decision_by_rank_after_the_first_allocates_nothing() {
     let mut bare = PolicySpec::preset("cache_aware").expect("a preset");
@@ -339,6 +395,7 @@ fn a_decision_by_rank_after_the_first_allocates_nothing() {
                 load.live_rate = 20_000 + step;
             }
         }
+        // In a full pass the long queue masks rate differences of one token per second.
         if let Some(load) = view[1].load.as_mut() {
             load.queued = 200;
         }
@@ -358,7 +415,6 @@ fn a_decision_by_rank_after_the_first_allocates_nothing() {
         holder.overlap_blocks = 4;
         holder.predicted_blocks = 0;
         let names = [holder];
-        // Each first, and whether the host says the pool's fact of it.
         let firsts = [
             (
                 {
@@ -426,9 +482,6 @@ fn a_decision_by_rank_after_the_first_allocates_nothing() {
 
 #[test]
 fn a_decision_after_a_soft_filter_fallback_allocates_nothing() {
-    // Every healthy row tried: the soft not-tried stage empties the
-    // survivors and the stage before it is restored. The decision after
-    // that fallback finds its scratch sized still.
     let engine = engine_of("round_robin");
     let view = fleet(64);
     let tried: Vec<WorkerId> = view
@@ -453,10 +506,391 @@ fn a_decision_after_a_soft_filter_fallback_allocates_nothing() {
 }
 
 #[test]
+fn a_decision_with_large_exclusions_allocates_nothing_after_the_first() {
+    let engine = engine_of("least_load");
+    let view = fleet(512);
+    let mut excluded: Vec<WorkerId> = view.iter().take(128).map(|c| c.id).collect();
+    let mut tried: Vec<WorkerId> = view.iter().skip(128).take(64).map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    {
+        let mut req = facts(1);
+        req.tried = &tried;
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded[4..];
+        engine
+            .decide(&req, &pool(512), &view, &cx, &mut scratch)
+            .pick()
+            .expect("untried survivors remain");
+    }
+    {
+        let mut req = facts(1);
+        req.tried = &tried;
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded;
+        engine
+            .decide(&req, &pool(512), &view, &cx, &mut scratch)
+            .pick()
+            .expect("untried survivors remain");
+    }
+
+    for (slot, row) in excluded.iter_mut().zip(view.iter().skip(64)) {
+        *slot = row.id;
+    }
+    for (slot, row) in tried.iter_mut().zip(view.iter().skip(256)) {
+        *slot = row.id;
+    }
+    for (seed, ex_len, tr_len) in [(2, 128, 64), (3, 16, 8), (4, 128, 64)] {
+        let mut req = facts(seed);
+        req.tried = &tried[..tr_len];
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded[..ex_len];
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&req, &pool(512), &view, &cx, &mut scratch));
+        assert!(decision.pick().is_some());
+        assert_eq!(
+            allocations, 0,
+            "decision seed={seed} ex={ex_len} tr={tr_len} allocated"
+        );
+    }
+}
+
+#[test]
+fn a_veto_lift_and_shed_with_large_exclusions_allocate_nothing_after_the_first() {
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  main:
+    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: main
+    overload: { shed_when_all_vetoed: true }
+"#,
+    )
+    .expect("spec parses");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let mut view = fleet(64);
+    for row in &mut view {
+        row.health.overloaded = true;
+        row.health.stalled = true;
+        row.has_capacity = false;
+    }
+    let places: Vec<u32> = (0..32).collect();
+    let tried: Vec<WorkerId> = view.iter().take(16).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = view.iter().skip(16).take(16).map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+    let mut cx = Constraints::default();
+    cx.places = Some(&places);
+    cx.excluded = &excluded;
+
+    let mut first = facts(1);
+    first.tried = &tried;
+    assert!(applied
+        .engine()
+        .decide(&first, &pool(64), &view, &cx, &mut scratch)
+        .pick()
+        .is_none());
+
+    let mut next = facts(2);
+    next.tried = &tried;
+    let (decision, allocations) = allocations_during(|| {
+        applied
+            .engine()
+            .decide(&next, &pool(64), &view, &cx, &mut scratch)
+    });
+    assert!(decision.pick().is_none());
+    assert_eq!(allocations, 0, "shed judgment with exclusions allocated");
+}
+
+#[test]
+fn not_tried_retain_direct_allocates_nothing() {
+    let view = fleet(64);
+    let tried: Vec<WorkerId> = view.iter().take(8).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = view.iter().skip(8).take(8).map(|c| c.id).collect();
+    let mut req = facts(1);
+    req.tried = &tried;
+    let mut cx = Constraints::default();
+    cx.excluded = &excluded;
+    let mut kept: Vec<u32> = (0..64).collect();
+    let expected: Vec<u32> = (0..64)
+        .filter(|&i| NotTried.keep(&req, &view[i as usize], &cx))
+        .collect();
+
+    let ((), allocations) = allocations_during(|| NotTried.retain(&req, &view, &cx, &mut kept));
+    assert_eq!(kept, expected);
+    assert_eq!(allocations, 0, "direct NotTried::retain allocated");
+}
+
+#[test]
+fn a_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
+    let engine = engine_of("passthrough");
+    let view = fleet(64);
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    {
+        let mut req = facts(1);
+        req.tried = &ids[48..56];
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[56..64];
+        let first = engine.decide(&req, &pool(64), &view, &cx, &mut scratch);
+        let pick = first.pick().expect("draw picks leading ready rows");
+        assert_eq!(pick.targets.first().expect("a target").position, 0);
+    }
+
+    let mut req = facts(2);
+    req.tried = &ids[8..16];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[0..8];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &pool(64), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("widened pass picks row 16");
+    assert_eq!(pick.targets.first().expect("a target").position, 16);
+    assert_eq!(
+        allocations, 0,
+        "draw fallback to whole pass allocated exclusion storage"
+    );
+}
+
+#[test]
+fn an_engine_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
+    let engine = engine_of("power_of_two");
+    let mut view = fleet(64);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let listed: Vec<u32> = (0..64).collect();
+    let ends: Vec<u32> = (1..=32).map(|e| e * 2).collect();
+    let mut engine_pool = pool(64);
+    engine_pool.engines = Engines::new(0, &listed, &ends);
+    let mut scratch = Scratch::new();
+
+    {
+        let mut req = facts(1);
+        req.tried = &ids[48..56];
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[56..64];
+        let first = engine.decide(&req, &engine_pool, &view, &cx, &mut scratch);
+        assert!(first.pick().is_some(), "engine draw warms up");
+    }
+
+    let mut degraded = view.clone();
+    for row in &mut degraded[18..] {
+        row.health.healthy = false;
+    }
+    let mut req = facts(2);
+    req.tried = &ids[8..16];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[0..8];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &engine_pool, &degraded, &cx, &mut scratch));
+    let picked = decision
+        .pick()
+        .expect("widened engine pass picks surviving engine")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert!((16..18).contains(&picked));
+    assert_eq!(
+        allocations, 0,
+        "engine draw fallback allocated exclusion storage"
+    );
+}
+
+#[test]
+fn a_draw_without_not_tried_does_not_allocate_exclusion_storage() {
+    let profile = serde_yaml::from_str("filter: [healthy]\npick: passthrough")
+        .expect("healthy-only passthrough profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let view = fleet(64);
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    let first = engine.decide(
+        &facts(1),
+        &pool(64),
+        &view,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(first.pick().is_some());
+
+    let mut req = facts(2);
+    req.tried = &ids[48..56];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[56..64];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &pool(64), &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "draw without not-tried allocated exclusion storage"
+    );
+}
+
+#[test]
+fn a_lead_miss_to_lead_hit_with_large_exclusions_allocates_nothing_after_warmup() {
+    for (preset, keyed) in [("manual", true), ("least_load", false)] {
+        let engine = engine_of(preset);
+        let mut view = fleet(8);
+        for row in &mut view {
+            row.health.healthy = false;
+        }
+        view[4].health.healthy = true;
+        view[7].health.healthy = true;
+        let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+        let mut req = facts(1);
+        if keyed {
+            req.session_key = Identity::hashed(1);
+        }
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[0..5];
+        let mut scratch = Scratch::new();
+
+        let first = engine.decide(&req, &pool(8), &view, &cx, &mut scratch);
+        let pick = first.pick().expect("row 7 survives");
+        assert_eq!(pick.targets.first().expect("a target").position, 7);
+
+        view[4].health.healthy = false;
+        view[0].health.healthy = true;
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&req, &pool(8), &view, &cx, &mut scratch));
+        let pick = decision.pick().expect("row 7 survives");
+        assert_eq!(pick.targets.first().expect("a target").position, 7);
+        assert_eq!(
+            allocations, 0,
+            "{preset} (keyed={keyed}): lead miss to lead hit allocated exclusion storage"
+        );
+    }
+}
+
+#[test]
+fn a_staged_not_tried_pass_allocates_nothing_when_rows_cross_index_threshold() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, narrow-on-first, not-tried]\nscore: [least-load]\npick: best",
+    )
+    .expect("staged profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate_in(&stages, &[])
+        .expect("staged profile validates");
+
+    let mut view = fleet(16);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[8..16];
+    let mut scratch = Scratch::new();
+
+    let first = engine.decide(&facts(1), &pool(16), &view, &cx, &mut scratch);
+    let pick = first.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(pick.trace.survivors.get(), Some(8), "`not-tried` ran");
+    assert_eq!(
+        allocations, 0,
+        "staged not-tried allocated exclusion storage when kept rows crossed index threshold"
+    );
+}
+
+#[test]
+fn a_staged_not_tried_pass_allocates_nothing_after_an_emptied_hard_filter() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, narrow-on-first, not-tried]\nscore: [least-load]\npick: best",
+    )
+    .expect("staged profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate_in(&stages, &[])
+        .expect("staged profile validates");
+
+    // A thread's first `least-load` read allocates its reader slot: make it on another scratch.
+    let (ready, open) = (fleet(16), Constraints::default());
+    let warm = engine.decide(&facts(3), &pool(16), &ready, &open, &mut Scratch::new());
+    assert!(warm.pick().is_some(), "the fleet routes");
+
+    let mut view = fleet(16);
+    for row in &mut view {
+        row.health.healthy = false;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[8..16];
+    let mut scratch = Scratch::new();
+
+    let first = engine.decide(&facts(1), &pool(16), &view, &cx, &mut scratch);
+    assert!(first.pick().is_none(), "every row is unhealthy");
+
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(pick.trace.survivors.get(), Some(8), "`not-tried` ran");
+    assert_eq!(
+        allocations, 0,
+        "staged not-tried allocated exclusion storage after an emptied hard filter"
+    );
+}
+
+#[test]
 fn a_decision_over_a_doubted_pool_allocates_nothing_after_the_first() {
-    // Every ready row doubted: the pass that lifts the liveness veto reads
-    // the rows with no doubt from one buffer of the scratch. The first such
-    // decision sizes it and the next finds it sized.
     let engine = engine_of("least_load");
     let mut view = fleet(64);
     for row in &mut view {
@@ -479,8 +913,6 @@ fn a_decision_over_a_doubted_pool_allocates_nothing_after_the_first() {
 
 #[test]
 fn a_round_robin_decision_over_a_changing_survivor_set_allocates_nothing() {
-    // One tried exclusion rotating through the pool makes every survivor set
-    // new to the rotation table: its claim path must not allocate.
     let engine = engine_of("round_robin");
     for n in [64u32, 512] {
         let view = fleet(n);
@@ -495,9 +927,7 @@ fn a_round_robin_decision_over_a_changing_survivor_set_allocates_nothing() {
                 .pick()
                 .is_some()
         };
-        // The first decisions size the scratch for the largest survivor set
-        // the pin will see (an unhealthy row excluded leaves one more
-        // survivor than a healthy one excluded).
+        // Row 5 is unhealthy, so excluding it warms up the largest survivor set.
         assert!(churn(5) && churn(1), "round_robin churn at {n} routes");
         let (routed, allocations) = allocations_during(|| (2..66u64).all(&mut churn));
         assert!(routed, "round_robin churn at {n} routes");
@@ -510,10 +940,6 @@ fn a_round_robin_decision_over_a_changing_survivor_set_allocates_nothing() {
 
 #[test]
 fn the_pass_behind_a_draw_that_keeps_nobody_allocates_nothing() {
-    // The first decision draws over a pool with every row ready and writes
-    // a few rows. A later one meets the pool with one row ready: the draw
-    // keeps nobody and the whole pass runs, for the first time on this
-    // scratch. The first decision took the pass's room.
     for preset in ["passthrough", "random", "round_robin", "power_of_two"] {
         let engine = engine_of(preset);
         let mut ready = fleet(512);
@@ -588,7 +1014,6 @@ fn a_pair_decision_under_a_table_allocates_nothing_after_the_first() {
         d.pair_class = d.position % 8 + 1;
         d.has_room = true;
     }
-    // Prefill class k pairs with decode classes k and k + 4.
     let (ends, classes) = ([2, 4, 6, 8], [1, 5, 2, 6, 3, 7, 4, 8]);
     let cx = Constraints::default();
     let mut scratch = Scratch::new();
@@ -601,8 +1026,6 @@ fn a_pair_decision_under_a_table_allocates_nothing_after_the_first() {
             engine.decide_pair(&facts(seed), &pool(80), pools, &cx, &cx, &mut scratch)
         })
     };
-    // A pair, then a shed that reads the routable prefills' lists: each
-    // sizes the scratch once.
     assert!(decide(&decodes, 1).0.pick().is_some(), "the pair routes");
     let (decision, allocations) = decide(&decodes, 2);
     assert!(decision.pick().is_some());
@@ -648,10 +1071,6 @@ fn a_pair_decision_after_the_first_allocates_nothing() {
     assert_eq!(allocations, 0, "a pair decision allocated");
 }
 
-/// The row of `facts` as a registration by a control call leaves it. The
-/// stores here have no holder of worker objects: each takes a row as a
-/// decided change ([`MemoryStore::follow`]), and the test counts the
-/// epoch the write steps to.
 fn row_of(facts: WorkerFacts) -> WorkerRow {
     WorkerRow {
         id: identity(&facts.key, facts.incarnation),
@@ -664,9 +1083,6 @@ fn row_of(facts: WorkerFacts) -> WorkerRow {
     }
 }
 
-/// A store of two pools: `n` ready members serving `m` and one member
-/// serving another model, each published. The store and the members of
-/// `m`.
 fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
     let register = |key: String, model: &str| {
@@ -700,16 +1116,6 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
     (store, ids)
 }
 
-/// A lease's life at the store, over the store's own calls and no engine:
-/// its record filed, its dispatch and its completion handed to its file as
-/// a session hands a gateway's frames, and the sweep's pass a host's
-/// loop makes. The hand is the call a served controller makes for a
-/// `Dispatched` and for a `Completed` frame. The record
-/// is filed by the trait's door, under an id of the case's own: a served
-/// decision's issue mints its id and steps the deadline queue inside the
-/// crate, and no case out here reaches that call. Behind the trait's door
-/// the sweep steps the queue, so the case's clock moves a step a lease and
-/// the queue holds the places of one deadline's span.
 #[test]
 fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
     const LEASES: u32 = 256;
@@ -724,7 +1130,6 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
         let life = |request: u32| {
             let now = began + STEP * request;
             let worker = ids[request as usize % n];
-            // An id of the host's own minting: the high bit.
             let lease = LeaseId(1 << 63 | u64::from(request));
             let filed = store.issue(LeaseRecord {
                 lease: {
@@ -755,8 +1160,6 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
             let ended = store.expire(now);
             assert!(ended.is_empty(), "no lease waited out its deadline");
         };
-        // The first lives size the file and fill the deadline queue to its
-        // span.
         for request in 0..LEASES {
             life(request);
         }
@@ -771,71 +1174,11 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
     }
 }
 
-/// What a file holds of the leases it remembers behind the ends their
-/// dispatch deadlines gave, measured: 4,096 leases, the most a file
-/// remembers, each ended by one sweep. The bytes are the ones that sweep
-/// left held: each remembered lease, the table that finds one by its key
-/// and the order of the ends. The record a lease left on its file stays
-/// with the file's own room, and is none of them. A full file holds under
-/// 2 MiB for the leases it remembers, as the guarantees page states, and
-/// under 416 bytes a lease. Where the case was written it read 1,581,136
-/// bytes, 386 a lease: 304 of the lease itself, the rest its place in the
-/// table and in the order, and 64 bytes once for the two tables' own
-/// room. A lease's record has kept what its pick states of its first
-/// target since: 8 bytes in each of its two pick records. The case reads
-/// 1,646,672 bytes, 402 a lease, 320 of them the lease itself.
-#[test]
-fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
-    const LEASES: u64 = 4_096;
-    const SPAN: Duration = Duration::from_secs(5);
-    let (store, ids) = store_of(8);
-    let (began, gateway) = (Instant::now(), GatewayId(7));
-    let term = MemoryStore::term(&store);
-    for (request, &worker) in (0..LEASES).zip(ids.iter().cycle()) {
-        let filed = store.issue(LeaseRecord {
-            lease: {
-                let mut held_lease = Lease::default();
-                // An id of the host's own minting: the high bit.
-                held_lease.id = LeaseId(1 << 63 | request);
-                held_lease
-            },
-            gateway,
-            request,
-            target: worker,
-            picked: PickRecord::default(),
-            decode: None,
-            untold: false,
-            term,
-            issued_at: began,
-            dispatch_deadline: began + SPAN,
-            state: LeaseState::ISSUED,
-        });
-        assert_eq!(filed, Ok(()), "the store files the lease");
-    }
-    let before = bytes_held();
-    let ended = store.expire(began + SPAN).len();
-    let held = bytes_held() - before;
-    assert_eq!(u64::try_from(ended), Ok(LEASES), "each waited out its span");
-    assert_eq!(store.live(gateway), 0, "an ended lease left the file");
-    let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
-    assert!(
-        (256..416).contains(&a_lease) && held < 2 * 1024 * 1024,
-        "a full file holds {held} bytes for the leases it remembers, {a_lease} a lease"
-    );
-}
-
 #[test]
 fn a_registrations_allocations_do_not_follow_the_fleet() {
-    // A membership write walks every member once. Where no veto stands,
-    // each list that walk fills takes the members' count at once or is
-    // kept from the last build, so what a registration allocates does not
-    // follow the fleet: one into 512 workers makes the allocator calls of
-    // one into 8.
     let fewest = |n: usize| {
         let (store, _) = store_of(n);
-        // The fewest allocation calls of one registration and the build it
-        // owes among a few: the store's tables and the writer's kept lists
-        // grow by doubling, and one write in many pays for it.
+        // Take the minimum to discount occasional doubling of tables or reused lists.
         let one = |turn: usize| {
             let key = format!("http://new{turn}:8000");
             let facts = WorkerFacts {
@@ -846,9 +1189,6 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
                 dp_size: 1,
                 ..WorkerFacts::default()
             };
-            // The row is stated ahead of the count: the count holds the
-            // store's write, and in a controller's build the world it
-            // publishes.
             let row = row_of(facts);
             let epoch = MemoryStore::epoch(&store) + 1;
             let registered = MembershipChange::Registered { id: row.id };
@@ -865,19 +1205,12 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
     assert_eq!(many, few, "a registration's allocations follow the fleet");
 }
 
-/// A generation of the round-robin preset under `number`.
 fn generation(number: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = number;
     AppliedSpec::validate(&document).expect("a preset validates")
 }
 
-/// A decision that spans a write frees nothing on its thread. The decision
-/// borrows the world of its instant ([`MemoryStore::deciding`]). A write
-/// that publishes meanwhile replaces that world, so the decision is its
-/// last reader. The writer keeps a replaced world a reader holds until a
-/// later publication finds nobody on it. So the decision's end frees
-/// neither the world, its vetoes, its derived tables nor its generation.
 #[test]
 fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
     let (store, ids) = store_of(64);
@@ -891,8 +1224,6 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
         dp_size: 1,
         ..WorkerFacts::default()
     };
-    // Each membership write is a decided change the store takes
-    // ([`MemoryStore::follow`]), at the epoch it steps to.
     let follow = |change: MembershipChange, row: Option<WorkerRow>| {
         let epoch = MemoryStore::epoch(&store) + 1;
         store.follow(Position::default(), epoch, change, row);
@@ -900,21 +1231,15 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
         assert_eq!(landed, epoch, "the store took {change:?}");
     };
     let write = |kind: usize, turn: usize| match kind {
-        // A veto of the asking gateway.
         0 => store.gateway_veto(gateway, ids[10 + turn], until),
-        // A join: a controller's build lists the member at the write.
         1 => {
             let row = row_of(member(format!("http://new{turn}:8000"), 1));
             follow(MembershipChange::Registered { id: row.id }, Some(row));
         }
-        // A generation applied.
         2 => store
             .apply(generation(turn as u64 + 1))
             .expect("above the standing one"),
-        // A leave: a controller's build takes the member out at the write.
         3 => follow(MembershipChange::Removed { id: ids[40 + turn] }, None),
-        // A new incarnation: a controller's build takes the old id out and
-        // lists the new in one world.
         _ => {
             let row = row_of(member(format!("http://w{}:8000", 20 + turn), 2));
             let replaced = MembershipChange::Replaced {
@@ -924,15 +1249,9 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
             follow(replaced, Some(row));
         }
     };
-    // A veto and an apply publish in every build. A membership write
-    // publishes where the build keeps the members' ids, a controller's: no
-    // veto stands on a worker that leaves here, and none is past its end.
     let publishes = |kind: usize| matches!(kind, 0 | 2) || cfg!(feature = "controller");
     for kind in 0..5 {
         for turn in 0..3 {
-            // The decision holds its world across the write: where the
-            // write publishes, it is the last reader of the world the write
-            // replaces.
             let freed = store.deciding(|world| {
                 write(kind, turn);
                 let standing = store.snapshot();
@@ -950,12 +1269,9 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
     }
 }
 
-/// A validation builds an index key's error path at the key's refusal
-/// alone: keys that pass add no allocation, so a spec of a thousand keys
-/// more allocates nothing more.
 #[test]
 fn index_keys_that_pass_add_no_allocation_to_a_validation() {
-    // A process's first validation builds the stock catalog, once: unmeasured.
+    // Exclude the process's one-time build of the built-in stage registry.
     let first = PolicySpec::preset("round_robin").expect("a preset");
     assert!(first.validate().is_ok(), "the preset validates");
     let allocations = |keys: u32| {
@@ -971,13 +1287,25 @@ fn index_keys_that_pass_add_no_allocation_to_a_validation() {
     assert_eq!(allocations(2_000), allocations(1_000));
 }
 
-/// The fused walk of the token tree keeps its path in one list: a prompt of
-/// one page that matches nothing in an empty tree allocates that list and
-/// nothing else.
+#[test]
+fn a_digest_allocates_nothing() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut left_out = preset("power_of_two");
+    left_out.view.max_block_hashes = 256;
+    let mut stated = preset("power_of_two");
+    stated.view.priority.default = 1;
+    let documents = PRESETS.iter().map(|name| (*name, preset(name)));
+    let documents = documents.chain([("a view left out", left_out), ("a table stated", stated)]);
+    for (name, document) in documents {
+        let (digest, allocations) = allocations_during(|| document.digest());
+        assert!(digest.is_ok(), "{name}");
+        assert_eq!(allocations, 0, "{name}");
+    }
+}
+
 #[test]
 fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
     let tree = kv_index::TokenTree::new();
-    // One page of the tree, whatever its page size.
     let page = vec![7u32; tree.page_size()];
     let walk = || allocations_during(|| tree.match_and_insert_with(&page, |_| None)).1;
     // The first call interns the tenant an empty tree answers with: unmeasured.
@@ -985,8 +1313,6 @@ fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
     assert_eq!(walk(), 1);
 }
 
-/// The pin of a host in process: the engine over the host's own worker
-/// list, asked through the one call a host makes for a request.
 #[cfg(feature = "in-process")]
 mod in_process {
     use std::{
@@ -1019,10 +1345,8 @@ mod in_process {
 
     use super::{allocations_during, frees};
 
-    /// The model every worker of the list serves.
-    const MODEL: &str = "m";
+    pub(super) const MODEL: &str = "m";
 
-    /// How often a stage was told each word of a lease.
     #[derive(Debug, Default)]
     struct Told {
         issued: AtomicUsize,
@@ -1032,8 +1356,6 @@ mod in_process {
     }
 
     impl Told {
-        /// The four counts, in a lease's order: its issue, its dispatch, its
-        /// completion and its release.
         fn read(&self) -> [usize; 4] {
             [
                 &self.issued,
@@ -1045,8 +1367,6 @@ mod in_process {
         }
     }
 
-    /// A scorer that scores every worker alike and takes the words of a
-    /// lease it is made to take. It counts each word and allocates nothing.
     #[derive(Debug)]
     struct Hears(Arc<Told>, EventSet);
 
@@ -1089,18 +1409,12 @@ mod in_process {
         }
     }
 
-    /// The engine of the `round_robin` preset, for the life of the process:
-    /// the preset as it stands, or with a [`Hears`] that takes every word of
-    /// a lease among its scorers where `told` is handed.
     fn engine_of(told: Option<&Arc<Told>>) -> &'static InProcess {
         let document = PolicySpec::preset("round_robin").expect("a preset of this build");
         let hears = told.map(|told| (told, EventSet::LEASE));
         engine_under(document, "round_robin", hears)
     }
 
-    /// The engine of `document`, for the life of the process: the document
-    /// as it stands, or with a [`Hears`] among the scorers of its `profile`
-    /// where `hears` hands that stage's counts and the words it takes.
     fn engine_under(
         mut document: PolicySpec,
         profile: &str,
@@ -1120,11 +1434,23 @@ mod in_process {
         Box::leak(Box::new(InProcess::new(spec)))
     }
 
-    /// What an answer allocates from its parts to its send, beside what its
-    /// guard allocates: a count adds nothing to an answer that keeps a box
-    /// already. A request its host placed in its controller's stead that
-    /// keeps nothing else allocates one box for the count, and only such a
-    /// request does.
+    #[test]
+    fn publishing_with_a_routing_summary_allocates_nothing() {
+        use smg_grand_central::engine::PublishedList;
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        for n in [8, 64, 512] {
+            let workers: Arc<[Arc<dyn Worker>]> = (0..n)
+                .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
+                .collect();
+            let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
+            let (list, calls) =
+                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            assert_eq!(calls, 0, "publishing {n} workers");
+            assert_eq!(list.workers().len(), n);
+        }
+    }
+
     #[cfg(feature = "follower")]
     #[test]
     fn an_answer_allocates_a_box_for_a_count_only_where_it_keeps_nothing_else() {
@@ -1139,7 +1465,6 @@ mod in_process {
         let owed = placement.without_controller();
         assert!(owed.is_some(), "the placement owes its count");
         let worker = Arc::clone(&placement.worker);
-        // From the answer's parts to its guard and its count, all let go.
         let sent = |key: Option<&str>, owed| {
             let made = || Placed::by_engine(Arc::clone(&worker), None, key).counting(owed);
             let send = || {
@@ -1157,7 +1482,6 @@ mod in_process {
                 sent(Some("k"), owed),
             ]
         };
-        // A key's first send allocates two more once; the second pass counts.
         rows();
         let rows = rows();
         assert_eq!(
@@ -1168,24 +1492,6 @@ mod in_process {
         assert_eq!(rows[3], rows[2], "a count adds nothing to a box");
     }
 
-    /// What a request a host in process holds from its decision to its
-    /// completion allocates and frees, once the list's first requests have
-    /// sized the thread's scratch and the list's records: the one call that
-    /// places it, the word that it went out and the word of its end. With
-    /// no lease it allocates nothing, on either road: under the preset
-    /// alone a place answers a first attempt, and an attempt that states a
-    /// tried worker is decided whole. Nothing is owed of either. With a
-    /// lease it allocates its guard, once, in the call that places it:
-    /// under a stage that takes every word of a lease the pick is leased on
-    /// both roads, and the decision with its lease, the take, the dispatch
-    /// and the completion are each told where they are said. A pair holds
-    /// one guard for its two sides under a document that takes a word of a
-    /// lease: the call that places it allocates that guard, and its two
-    /// dispatches and its two ends allocate nothing. Under the stock pair
-    /// document a pair holds no lease and allocates nothing, as a single
-    /// request does. Each request is counted alone, so a second
-    /// allocation of any one fails. Its frees are counted beside: a guard
-    /// is freed once, at its request's end, on the thread that held it.
     #[test]
     fn a_held_request_allocates_its_guard_once_and_nothing_with_no_lease() {
         let ok = || Outcome::reported(200, TransportClass::Ok);
@@ -1206,8 +1512,6 @@ mod in_process {
                     placement.sent(Side::Single);
                     placement.ended(Side::Single, ok());
                 };
-                // An attempt that states a tried worker is decided whole,
-                // under either document, and goes to another worker.
                 let first = engine.place(&request).expect("a worker of the list");
                 let tried = [first.id()];
                 drop(first);
@@ -1220,7 +1524,6 @@ mod in_process {
                     placement.sent(Side::Single);
                     placement.ended(Side::Single, ok());
                 };
-                // A rotation's first round names every worker once.
                 for _ in 0..2 * n {
                     serve();
                     whole();
@@ -1234,8 +1537,6 @@ mod in_process {
                         assert_eq!(counted, (a_request, a_request), "{n} workers, {leased}");
                     }
                 }
-                // What the stage was told of the 512 requests: each one's
-                // issue, dispatch and completion, and no release.
                 let (after, each) = (told.read(), 512 * a_request);
                 let since = [0, 1, 2, 3].map(|word| after[word] - before[word]);
                 assert_eq!(since, [each, each, each, 0], "{n} workers");
@@ -1277,16 +1578,12 @@ mod in_process {
                 let counted = (allocations, frees() - freed);
                 assert_eq!(counted, (guards, guards), "hears {hears}: a held pair");
             }
-            // Each side's issue is told once, and none is released.
             let after = told.read();
             let since = [0, 3].map(|word| after[word] - before[word]);
             assert_eq!(since, [512 * usize::from(hears), 0], "hears {hears}");
         }
     }
 
-    /// A host that lends one placement map, whatever the model, and keeps
-    /// no index of cache events. It counts how often it was asked for the
-    /// map: the engine asks once where it reads a list's table.
     struct LendsMap(Arc<PlacementMap>, AtomicUsize);
 
     impl CacheIndexes for LendsMap {
@@ -1304,7 +1601,6 @@ mod in_process {
         }
     }
 
-    /// A prompt's entry by its token ids, under no partition.
     struct Ids<'a>(&'a [u32]);
 
     impl PromptEntry for Ids<'_> {
@@ -1313,10 +1609,7 @@ mod in_process {
         }
     }
 
-    /// The engine of the `cache_aware` preset under a hash index whose heads
-    /// end at 16 and at 48 tokens, over a host that lends `map`, and that
-    /// host. Its prefix stage follows a match of any share, as the settings'
-    /// translation writes the stage under that index.
+    /// The hash boundaries are in tokens; the zero threshold matches the settings translation.
     fn engine_inside(map: &Arc<PlacementMap>) -> (&'static InProcess, Arc<LendsMap>) {
         let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
         document.view.boundaries = vec![16, 48];
@@ -1337,14 +1630,12 @@ mod in_process {
         (engine, host)
     }
 
-    /// A list of `n` ready workers of the model.
-    fn ready_list(n: usize) -> Arc<[Arc<dyn Worker>]> {
+    pub(super) fn ready_list(n: usize) -> Arc<[Arc<dyn Worker>]> {
         (0..n)
             .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
             .collect()
     }
 
-    /// A request of the prompt `ids` over `lent`, which names its entry.
     fn asking<'a>(ids: &'a [u32], entry: &'a Ids<'a>, lent: LentList<'a>) -> PlaceRequest<'a> {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
         request.prompt.tokens = Some(ids);
@@ -1352,23 +1643,12 @@ mod in_process {
         request
     }
 
-    /// The sends a worker's count keeps between two of its reports
-    /// (`tracking::DispatchCredit`). The preset's load stages read that
-    /// count, and a worker that reports no load keeps every send up to it.
-    /// The send that finds the count full is the last that grows it: a pin
-    /// sends its worker this many behind the first, and what a later send
-    /// allocates is its decision's own.
+    /// Match the dispatch credit limit between reports. With no load reports, send once past
+    /// the limit to the chosen worker before measuring so its send buffer has finished growing.
     const SENDS_KEPT: usize = 8_192;
 
-    /// What a placement that owes its send under no lease allocates: the
-    /// one room behind its encoders' pointer, which keeps the send
-    /// (`tracking::Encoders`). A lease's guard is one room too.
-    const OWED_SEND: usize = 1;
+    const OWED_SEND: usize = 0;
 
-    /// Places `request`, holds it to its end, and says the place in `list`
-    /// of the worker it went to. The preset's load stages count sends, and
-    /// nothing else of the document takes a word of a lease: the request
-    /// holds none, and its placement owes its send ([`OWED_SEND`]).
     fn served(
         engine: &'static InProcess,
         request: &PlaceRequest<'_>,
@@ -1383,12 +1663,8 @@ mod in_process {
         at.expect("a worker of the list")
     }
 
-    /// What `work` answers, and what it allocates where no table of the
-    /// list is read inside it. The engine reads a list's table again by one
-    /// decision a second, by the process's clock. That read allocates the
-    /// table, and it asks the host for its map, once ([`LendsMap`] counts
-    /// the asks). No count where the asks moved: what was counted holds a
-    /// table's read. The answer is handed back either way.
+    /// A refresh allocates the table and asks [`LendsMap`] for the map once; the count is dropped
+    /// (`None`) if that happens during `work`.
     fn between_tables<T>(host: &LendsMap, work: impl FnOnce() -> T) -> (T, Option<usize>) {
         let asks = host.1.load(Ordering::Relaxed);
         let (answer, counted) = allocations_during(work);
@@ -1396,10 +1672,6 @@ mod in_process {
         (answer, (!read).then_some(counted))
     }
 
-    /// What each of 256 runs of `work` allocates, a run at a time: no count
-    /// of a run a table's read fell into ([`between_tables`]). A table read
-    /// in one run stands for a second, so a read falls into a few of the
-    /// runs at most. Where fewer than 192 are counted the case fails.
     fn each_alone(host: &LendsMap, mut work: impl FnMut()) -> Vec<usize> {
         let counted = (0..256).filter_map(|_| between_tables(host, &mut work).1);
         let counted: Vec<usize> = counted.collect();
@@ -1408,11 +1680,123 @@ mod in_process {
         counted
     }
 
-    /// Under the `power_of_two` preset a first attempt is decided with no
-    /// request made: it holds no lease, and its placement owes its send.
-    /// It allocates that send's room ([`OWED_SEND`]) and nothing more, and
-    /// frees the room at its end. The list's one worker has its count of
-    /// sends full ahead of the count ([`SENDS_KEPT`]).
+    #[test]
+    fn an_unleased_owed_send_allocates_nothing_across_profiles_and_threads() {
+        use smg_grand_central::document::MANUAL_SESSION_HEADER;
+
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+        for preset in ["power_of_two", "least_load"] {
+            let document = PolicySpec::preset(preset).expect("a preset of this build");
+            let engine = engine_under(document, preset, None);
+            let list = ready_list(1);
+            let cell = ListCell::default();
+            let lent = LentList::of(&list, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            for _ in 0..=SENDS_KEPT {
+                served(engine, &request, &list);
+            }
+            for _ in 0..256 {
+                let freed = frees();
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (0, 0),
+                    "{preset}: steady-state owed send"
+                );
+            }
+            let mut held = [(); 4].map(|()| {
+                let placement = engine.place(&request).expect("a worker of the list");
+                assert!(placement.owes_events(), "{preset}: owed send");
+                placement
+            });
+            for placement in &mut held {
+                placement.sent(Side::Single);
+                placement.ended(Side::Single, ok());
+            }
+            drop(held);
+            for _ in 0..64 {
+                let freed = frees();
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (0, 0),
+                    "{preset}: steady-state after burst"
+                );
+            }
+        }
+
+        let manual = PolicySpec::preset("manual").expect("a preset of this build");
+        let manual = engine_under(manual, "manual", None);
+        let list = ready_list(8);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let headers = [(MANUAL_SESSION_HEADER, "pin-1")];
+        let mut keyed = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        keyed.headers = &headers;
+        let mut first = manual.place(&keyed).expect("a worker of the list");
+        first.sent(Side::Single);
+        first.ended(Side::Single, ok());
+        drop(first);
+        for _ in 0..16 {
+            let mut next = manual.place(&keyed).expect("a worker of the list");
+            assert!(next.owes_events(), "settled pin owes its send");
+            next.sent(Side::Single);
+            next.ended(Side::Single, ok());
+        }
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(|| {
+                let mut next = manual.place(&keyed).expect("a worker of the list");
+                assert!(next.owes_events(), "settled pin owes its send");
+                next.sent(Side::Single);
+                next.ended(Side::Single, ok());
+            });
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "manual settled pin: steady-state owed send"
+            );
+        }
+
+        let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        for _ in 0..=SENDS_KEPT {
+            served(engine, &request, &list);
+        }
+        let handed = engine.place(&request).expect("a worker").kept();
+        let list_for_thread = Arc::clone(&list);
+        std::thread::spawn(move || {
+            let cell = ListCell::default();
+            let lent = LentList::of(&list_for_thread, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            let _ = served(engine, &request, &list_for_thread);
+            let mut drain = engine.place(&request).expect("a worker");
+
+            let mut handed = handed;
+            handed.sent(Side::Single);
+            handed.ended(Side::Single, ok());
+            drop(handed);
+
+            let freed = frees();
+            let (_, allocations) =
+                allocations_during(|| served(engine, &request, &list_for_thread));
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "receiver thread steady-state after cross-thread drop"
+            );
+
+            drain.sent(Side::Single);
+            drain.ended(Side::Single, ok());
+        })
+        .join()
+        .expect("receiver joined");
+    }
+
     #[test]
     fn a_request_decided_with_none_made_allocates_its_owed_send_alone() {
         let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
@@ -1430,19 +1814,60 @@ mod in_process {
             let counted = (allocations, frees() - freed);
             assert_eq!(counted, (OWED_SEND, OWED_SEND), "its owed send, once");
         }
+        let classic_serve = || {
+            let placed = smg_grand_central::tracking::Placed::from(Arc::clone(&list[0]));
+            drop(placed.guard(None));
+        };
+        let placed_serve = || {
+            let placement = engine.place(&request).expect("a worker of the list");
+            let placed =
+                smg_grand_central::tracking::Placed::try_from(placement).expect("single placement");
+            drop(placed.guard(None));
+        };
+        classic_serve();
+        placed_serve();
+        let classic_allocs = allocations_during(classic_serve).1;
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(placed_serve);
+            assert_eq!(
+                (allocations, frees() - freed),
+                (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+                "Placed::try_from adds no side or Kept box over OWED_SEND"
+            );
+        }
+        let pair_serve = || {
+            let p0 = smg_grand_central::tracking::Placed::try_from(
+                engine.place(&request).expect("a worker of the list"),
+            )
+            .expect("single placement");
+            let p1 = smg_grand_central::tracking::Placed::try_from(
+                engine.place(&request).expect("a worker of the list"),
+            )
+            .expect("single placement");
+            let g0 = p0.guard(None);
+            let g1 = p1.guard(None);
+            drop((g0, g1, p0, p1));
+        };
+        let freed = frees();
+        let ((), allocations) = allocations_during(pair_serve);
+        assert_eq!(
+            (allocations, frees() - freed),
+            (
+                2 * (classic_allocs + OWED_SEND) + 1,
+                2 * (classic_allocs + OWED_SEND) + 1
+            ),
+            "second concurrent Placed::try_from allocates and frees its overflow slot without leaking"
+        );
+        let freed = frees();
+        let ((), allocations) = allocations_during(placed_serve);
+        assert_eq!(
+            (allocations, frees() - freed),
+            (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+            "thread-local slot stays warm after concurrent burst"
+        );
     }
 
-    /// Under a hash index a request decided inside the placement map its
-    /// host lends allocates the send its placement owes ([`OWED_SEND`]),
-    /// and nothing more once its prompt has a holder. The read
-    /// names the holder, the pass's own test keeps it, the decision follows
-    /// it, and the write touches it where it stands. The first requests
-    /// size the thread's buffers and write the holder at both of the
-    /// prompt's heads: a holder's first write keeps its address, as the
-    /// classic policy's does (`crates/kv_index/src/placements.rs`,
-    /// `record_in`). They fill the holder's count of sends too
-    /// ([`SENDS_KEPT`]). Each request is counted alone, but one a table's
-    /// read fell into ([`each_alone`]).
     #[test]
     fn a_request_decided_inside_a_lent_placement_map_allocates_its_owed_send_alone() {
         for n in [8usize, 64] {
@@ -1454,8 +1879,6 @@ mod in_process {
             let ids: Vec<u32> = (0..64).collect();
             let entry = Ids(&ids);
             let request = asking(&ids, &entry, lent);
-            // The first request writes its worker at both heads, and every
-            // later one goes back to it: as many as fill its count of sends.
             let holder = served(engine, &request, &list);
             for _ in 0..SENDS_KEPT {
                 assert_eq!(served(engine, &request, &list), holder, "{n} workers");
@@ -1470,23 +1893,6 @@ mod in_process {
         }
     }
 
-    /// A request whose deepest head's one holder left the ready workers is
-    /// decided at its next head, where another holder stands. Beside the
-    /// send it owes ([`OWED_SEND`]) it allocates what the map's write of
-    /// that holder at the deepest head keeps, the holder's address, and
-    /// nothing more: the
-    /// store's own write of a new holder beside one keeps as much
-    /// (`crates/kv_index/src/placements.rs`, `record_in`). The requests
-    /// behind it find that holder at the deepest head and allocate their
-    /// owed sends alone. The worker that stays has its
-    /// count of sends full ahead of the request ([`SENDS_KEPT`]). Three
-    /// prompts pass a head so, once each. Each count is held to the
-    /// write's, but one a table's read fell into ([`between_tables`]).
-    ///
-    /// The classic policy passes a boundary none of whose live holders is
-    /// among its available workers, and writes the worker it picks at every
-    /// boundary the request reaches (`select_worker_hash`,
-    /// `model_gateway/src/policies/cache_aware.rs`).
     #[test]
     fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_owed_send() {
         let map = Arc::new(PlacementMap::default());
@@ -1494,7 +1900,6 @@ mod in_process {
         let list = ready_list(8);
         let cell = ListCell::default();
         let lent = LentList::of(&list, &cell);
-        // Four prompts that share their first head alone.
         let prompt = |tail: u32| -> Vec<u32> { (0..16).chain(tail..tail + 48).collect() };
         let ones = [prompt(1_000), prompt(2_000), prompt(3_000)];
         let other = prompt(9_000);
@@ -1502,17 +1907,12 @@ mod in_process {
         let fourth = Ids(&other);
         let asked = [0, 1, 2].map(|at| asking(&ones[at], &firsts[at], lent));
         let shares = asking(&other, &fourth, lent);
-        // The first three prompts' holder, at the shared head and at each
-        // one's own.
         let left = served(engine, &asked[0], &list);
         for _ in 0..16 {
             for asked in &asked {
                 assert_eq!(served(engine, asked, &list), left);
             }
         }
-        // It leaves the ready workers. The fourth prompt finds it alone at
-        // the head they share, is named nobody, and is written for a worker
-        // that stays.
         list[left].set_status(WorkerStatus::NotReady);
         let stays = served(engine, &shares, &list);
         assert_ne!(stays, left);
@@ -1521,8 +1921,6 @@ mod in_process {
         }
         assert_eq!(map.len(), 5, "the shared head and each prompt's own");
 
-        // What the store's own write keeps for a new holder beside one, in
-        // a map written the same way.
         let twin = PlacementMap::default();
         let (now, ttl) = (Instant::now(), Duration::from_secs(3_600));
         let (gone, kept) = (list[left].url(), list[stays].url());
@@ -1533,9 +1931,6 @@ mod in_process {
         });
         assert!(written > 0, "a new holder's address is kept");
 
-        // Each of the three prompts again, once. Its deepest head's one
-        // holder is refused, and the next head's other holder is kept and
-        // followed.
         let passed = asked.each_ref().map(|asked| {
             let (went, allocations) = between_tables(&host, || served(engine, asked, &list));
             assert_eq!(went, stays, "whether a table was read inside it or not");
@@ -1553,8 +1948,6 @@ mod in_process {
         assert_eq!(map.len(), 5, "no key was added");
     }
 
-    /// A ready worker of `worker_type` at `url`, with no health checker
-    /// behind it.
     fn typed(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
         let spec = WorkerSpec {
             worker_type,
@@ -1567,7 +1960,6 @@ mod in_process {
         Arc::new(worker)
     }
 
-    /// A pair's host that admits every worker.
     #[derive(Debug)]
     struct Open;
 
@@ -1581,17 +1973,6 @@ mod in_process {
         }
     }
 
-    /// What the sides a host keeps with its sends allocate, counted from
-    /// the split of a kept placement to the last drop: each side's send, a
-    /// handle on its end, a report through the handle, and both drops.
-    /// Under a stage that takes a dispatch and no end, a single request's
-    /// side allocates nothing and a pair's two sides the one value they
-    /// share: a handle is empty, and its report is told to nobody. Under a
-    /// stage that takes an end each side allocates once more, for what it
-    /// shares with its handles, and the stage hears each reported end.
-    /// Under a document that takes no word of a lease a pair holds none:
-    /// the same code of its host runs, its two sides share no value, and
-    /// nothing is allocated.
     #[test]
     fn a_side_allocates_nothing_for_an_end_no_stage_takes() {
         let no_end = EventSet::NONE.with(EventKind::Dispatched);
@@ -1600,8 +1981,6 @@ mod in_process {
             assert_eq!(end.is_empty(), empty);
             end.reported(Outcome::reported(200, TransportClass::Ok));
         };
-        // What the two sides of 256 pairs allocate under `engine`: the one
-        // code of a host that sends a pair by its sides, under each document.
         let pairs = |engine: &'static InProcess, empty: bool| -> usize {
             let prefills: Arc<[Arc<dyn Worker>]> =
                 Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
@@ -1679,10 +2058,63 @@ mod in_process {
         let engine = engine_under(document.expect("the pair presets"), "decode", None);
         assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
     }
+
+    #[test]
+    fn a_steady_ticket_give_up_allocates_nothing_across_room_tiers() {
+        use serde_json::json;
+        use smg_grand_central::{document::Admission, engine::Unplaced};
+
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let mut pools = Vec::new();
+        for target in [1usize, 4, 12] {
+            while pools.len() < target {
+                let idx = pools.len();
+                let model = format!("alloc-room-{idx}");
+                let list: Arc<[Arc<dyn Worker>]> =
+                    Arc::from([ready_worker(&format!("http://alloc-w{idx}:8000"), &model)]);
+                pools.push((model, list, ListCell::default()));
+            }
+            for (model, list, cell) in &pools {
+                let mut req =
+                    PlaceRequest::of(model, WorkerLists::Single(LentList::of(list, cell)));
+                req.priority = -100;
+                let filled = engine.place(&req).expect("first fills limit");
+                for round in 0..4 {
+                    let ticket = match engine.place(&req) {
+                        Err(Unplaced::Held(t)) => t,
+                        other => panic!("expected held ticket for {model}, got {other:?}"),
+                    };
+                    let ((), allocations) = allocations_during(|| {
+                        engine.give_up(ticket, ReleaseReason::Abandoned);
+                    });
+                    if round > 0 {
+                        assert_eq!(
+                            allocations, 0,
+                            "steady give_up for {model} with {target} rooms allocated"
+                        );
+                    }
+                }
+                drop(filled);
+            }
+        }
+    }
 }
 
-/// What a status tell copies of its worker's models, through a host's
-/// write call on the keeper of its worker objects.
 #[cfg(feature = "worker-host")]
 mod status_tells {
     use std::sync::Arc;
@@ -1696,36 +2128,41 @@ mod status_tells {
 
     use super::allocations_during;
 
-    /// The fewest allocation calls of one connect signal among a few rows
-    /// that each serve `models` models, over a store that tells a log or
-    /// tells none. The fewest, as the pin of a registration keeps it: a
-    /// tell that paid for a table's growth would not move the count. No
-    /// tell here pays for one: the log's ring is reserved whole where the
-    /// log is built, and the registry makes a worker's lock at its
-    /// registration.
     fn a_connect_signal(journaled: bool, models: usize) -> usize {
+        a_connect_signal_behind(journaled, models, 0)
+    }
+
+    /// [`a_connect_signal`] of a worker laid ahead of `joins` workers, each of a model of its
+    /// own: a membership write that none of the worker's models sees, and the fleet does.
+    fn a_connect_signal_behind(journaled: bool, models: usize, joins: usize) -> usize {
         let store = if journaled {
             MemoryStore::journaled(Arc::new(Log::new(64)))
         } else {
             MemoryStore::new()
         };
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
-        let one = |turn: usize| {
-            let key = format!("http://w{turn}:8000");
+        let lay = |key: String, models: Vec<String>| {
             let facts = WorkerFacts {
                 key: key.clone(),
                 engine: key,
                 incarnation: 1,
-                models: (0..models).map(|at| format!("m{at}")).collect(),
+                models,
                 dp_size: 1,
                 ..WorkerFacts::default()
             };
             let laid = objects.upsert(&store, facts, Registrant::Control);
-            let id = laid.expect("a registration").id();
+            laid.expect("a registration").id()
+        };
+        let one = |turn: usize| {
+            let named = (0..models).map(|at| format!("m{at}")).collect();
+            let id = lay(format!("http://w{turn}:8000"), named);
+            for join in 0..joins {
+                let alone = format!("http://w{turn}-{join}:8000");
+                lay(alone.clone(), vec![alone]);
+            }
             let row = objects.read_row(id).expect("the row");
             let signal = || objects.connect_row(&store, id, row.revision);
             let ((), allocations) = allocations_during(signal);
-            // The status the store holds: the holder's cut states it.
             let cut = objects.checkpoint(&store).rows;
             let stands = cut.iter().find(|row| row.id == id).map(|row| row.status);
             assert_eq!(
@@ -1738,14 +2175,12 @@ mod status_tells {
         (0..8).map(one).min().expect("eight rows")
     }
 
-    /// A status tell copies each id of its worker's models once where its
-    /// store tells a journal: the list its entry holds, built by the
-    /// keeper. Neither the store nor the log copies an id again. A store
-    /// that tells no journal is handed no list and none is built: its tell
-    /// allocates the same whatever its worker serves.
+    /// The keeper builds a model ID list only for a journal entry. Neither the store nor
+    /// the log copies the IDs again. Three models: with the fleet's, four routing summaries,
+    /// which fill a worker state's inline slots (the case below).
     #[test]
     fn a_status_tell_copies_its_models_once_and_for_a_journal_alone() {
-        const MODELS: usize = 4;
+        const MODELS: usize = 3;
         for journaled in [false, true] {
             let one = a_connect_signal(journaled, 1);
             let many = a_connect_signal(journaled, MODELS);
@@ -1757,10 +2192,23 @@ mod status_tells {
             );
         }
     }
+
+    /// A worker has one routing summary per model plus the fleet's; a state move allocates once
+    /// when any live summary sits past the four inline slots. A write attaches each new summary
+    /// before its old one drops, and the state move puts it into the slot that frees. So writes
+    /// add nothing to what a 3-model worker allocates (4+ models always allocate).
+    #[cfg(feature = "in-process")]
+    #[test]
+    fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
+        let tell = |models, joins| a_connect_signal_behind(false, models, joins);
+        let (three, four) = (tell(3, 0), tell(4, 0));
+        assert_eq!(four, three + 1, "four models and the fleet: five summaries");
+        for joins in 1..=3 {
+            assert_eq!(tell(3, joins), three, "behind {joins} writes of the fleet");
+        }
+    }
 }
 
-/// What a read of a row copies of its worker's models, through a host's
-/// read call on the keeper of its worker objects.
 #[cfg(feature = "worker-host")]
 mod row_reads {
     use std::sync::Arc;
@@ -1773,12 +2221,6 @@ mod row_reads {
 
     use super::allocations_during;
 
-    /// The fewest allocation calls of one read of a row among a few reads.
-    /// The row's worker serves two models. Each card is as the keeper
-    /// builds it from the row, an id alone. Where `filled`, the test sets
-    /// cards that hold more beside their ids. Each holds a display name,
-    /// two aliases, a family, an architecture, a tokenizer path, a chat
-    /// template of 4 KiB and two parsers' names.
     fn a_row_read(filled: bool) -> usize {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
@@ -1819,9 +2261,6 @@ mod row_reads {
         (0..4).map(one).min().expect("four reads")
     }
 
-    /// A read of a row copies each id of its worker's models and no card.
-    /// It allocates the same for cards that hold their ids alone and for
-    /// cards that hold what this case fills beside them.
     #[test]
     fn a_row_read_copies_a_models_id_and_no_card() {
         let (built, filled) = (a_row_read(false), a_row_read(true));
@@ -1829,9 +2268,6 @@ mod row_reads {
     }
 }
 
-/// What a first ask for a model's pair classes copies of the prepared-input
-/// contracts of workers whose rows state no descriptor, through a host's
-/// call on the keeper of its worker objects.
 #[cfg(all(feature = "in-process", feature = "worker-host"))]
 mod pair_derivations {
     use std::sync::Arc;
@@ -1846,11 +2282,6 @@ mod pair_derivations {
 
     use super::allocations_during;
 
-    /// The allocation calls of the first ask for the pair classes of one
-    /// prefill and one decode whose rows state no descriptor, and of the
-    /// ask behind it. Each worker's labels report the transport `transport`
-    /// and state the prepared-input contract `contract`, each where one is
-    /// given. The two workers pair.
     fn two_asks(transport: Option<&str>, contract: Option<&str>) -> [usize; 2] {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
@@ -1889,16 +2320,6 @@ mod pair_derivations {
         })
     }
 
-    /// Over rows that state no descriptor, the first ask for the pair
-    /// classes copies the contract of each worker that states one, once,
-    /// into the descriptor the rule reads of it: one allocation a worker. A
-    /// worker whose one pairing fact is its contract takes that descriptor
-    /// too: two a worker. The ask behind it reads the classes that stand
-    /// and allocates nothing.
-    ///
-    /// A row that states a descriptor is not counted here. Where descriptor
-    /// and worker state one contract, or neither states any, nothing is
-    /// copied. Where the two differ, the descriptor is copied whole.
     #[test]
     fn a_first_ask_for_the_pair_classes_copies_each_contract_once() {
         let [bare, again] = two_asks(Some("nixl"), None);
@@ -1910,4 +2331,81 @@ mod pair_derivations {
         let behind = [again, later, quiet, still];
         assert_eq!(behind, [0; 4], "an ask behind the first");
     }
+}
+
+#[test]
+fn a_session_affinity_decision_after_the_first_allocates_nothing() {
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "weighted": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "sessions": { "sticky": {} },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            { "match": { "model": "*" }, "profile": "weighted" }
+        ]
+    }))
+    .expect("session-affinity spec parses");
+    let engine = doc.validate().expect("session-affinity spec validates");
+    let n = 512u32;
+    let view = fleet(n);
+    let pool = pool(n);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut pin_header = smg_grand_central::engine::Header::default();
+    pin_header.name = 0;
+    pin_header.value = "1";
+    let pin_headers = [pin_header];
+    let places = [1u32];
+    let mut pin_cx = Constraints::default();
+    pin_cx.places = Some(&places);
+    let mut pin_facts = facts(1);
+    pin_facts.headers = &pin_headers;
+    pin_facts.session_key = Identity::plain("talk-1");
+    let pin_decision = engine.decide(&pin_facts, &pool, &view, &pin_cx, &mut scratch);
+    let pin_pick = pin_decision.pick().expect("pin pick");
+    let target = *pin_pick.targets.first().expect("pin target");
+    let mut lease = Lease::default();
+    lease.session = pin_facts.session();
+    lease.session_verdict = pin_pick.session_verdict;
+    lease.issued_micros = pin_facts.now_micros;
+    engine.on_dispatched(&lease, &target, Side::Single, 0);
+
+    let mut keyed = facts(2);
+    keyed.session_key = Identity::plain("talk-1");
+    assert!(engine
+        .decide(&keyed, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let mut next = facts(3);
+    next.session_key = Identity::plain("talk-1");
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&next, &pool, &view, &cx, &mut scratch));
+    assert_eq!(
+        decision
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(1)
+    );
+    assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }

@@ -1,0 +1,35 @@
+shows: The selection counter reads each profile's own picks exactly, so no pick is counted twice or under another profile.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Counts of 2, 4 and 7: a pick counted under the wrong profile moves two figures.
+  - send: { as: first, count: 2, headers: { x-pin: first } }
+  - send: { as: second, count: 4, headers: { x-pin: second } }
+  - send: { as: bare, count: 7 }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: second, status: 200, worker: { a: 2, b: 2 } }
+  - answers: { of: bare, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: second }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: third }
+      is: 7
+  # One pick a request, no more.
+  - metric:
+      name: smg_worker_selection_total
+      is: 13
+  - metric:
+      name: smg_worker_requests_total
+      is: 13

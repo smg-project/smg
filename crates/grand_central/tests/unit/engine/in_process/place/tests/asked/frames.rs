@@ -1,12 +1,6 @@
-//! Cases of what a frame states of its request: the request as a
-//! controller reads it, its worker's number, its places, its size, its
-//! tenant, a pair's list, its binding's rule, key and heads, its routing
-//! value and its session id, and a request that is not asked.
-
 use super::*;
 use crate::{document::PolicySettings, tracking::KeyRead};
 
-/// A prompt's entry that names no key: the request states one.
 struct Unnamed;
 
 impl PromptEntry for Unnamed {
@@ -15,15 +9,6 @@ impl PromptEntry for Unnamed {
     }
 }
 
-/// The frame states the request as a controller reads it. The workers it
-/// tried cross by their records' ids, and one the holder knows no record
-/// of by nothing. The prompt's blocks are hashed into the frame, whatever
-/// entry the request states for a tree its host lends. The ask goes under
-/// the request's own id, else under the id its host states for it, else
-/// under the value of the header its host names, else under a number of
-/// the call's own; an id longer than a frame carries goes as its
-/// fingerprint, and the longest one a frame carries as it is. A wait past
-/// the range of the frame's field states the field's longest time.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_request_as_a_controller_reads_it() {
     let mut peer = Peer::new(9);
@@ -82,7 +67,6 @@ async fn the_frame_states_the_request_as_a_controller_reads_it() {
     };
     let sent = host.frame(&mut peer, &over);
     assert_eq!(sent.request_id, fingerprint(long.as_bytes()).to_be_bytes());
-    // The longest id a frame carries goes as it is.
     let whole = PlaceRequest {
         request_id: Some(&long[..256]),
         ..host.request()
@@ -106,10 +90,6 @@ async fn the_frame_states_the_request_as_a_controller_reads_it() {
     assert_eq!(sent.facts.map(|facts| facts.budget_micros), Some(u32::MAX));
 }
 
-/// The stock hash ring's view names a target source. The frame states
-/// the number the request carries, whatever profile decides it: under
-/// the stock rotation with the same source in its view, the frame states
-/// the number too. Its controller says whether the profile reads it.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_number_a_request_names_its_worker_by() {
     let mut peer = Peer::new(3);
@@ -122,7 +102,6 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
         ..host.request()
     };
     assert_eq!(host.frame(&mut peer, &naming).named_worker, Some(2));
-    // Under an id of its own: the first ask's stays taken while it waits.
     let unnamed = PlaceRequest {
         request_id: Some("\u{2}"),
         ..host.request()
@@ -141,28 +120,15 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
     assert_eq!(turns.frame(&mut peer, &carried).named_worker, Some(2));
 }
 
-/// The frame of a request that lends its host's ring states the places
-/// the host's own request states on that ring, under a document whose
-/// word for the request is one list of places. Under a ring that places
-/// the routing value by its own text that is one place, the lender's
-/// answer for the text. Under the prefix form it is the lender's answer
-/// for each head, the deepest head's first: the routing value's as a
-/// head, else the prompt's heads'. The wire contract spells both recipes,
-/// and a controller walks its lay of the ring from the places. A request
-/// that lends no ring states none, and neither does one with no routing
-/// value under the plain ring, nor one under a document with no ring.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_places_its_documents_word_reads_on_a_lent_ring() {
-    // A window of seven: no ask of the case is answered.
     let mut peer = Peer::new(7);
     peer.read_hello().await;
     let keyed = [("x-smg-routing-key", "conv-1")];
     let tokens: Vec<u32> = (0..64).collect();
     let mut asks = 0_u8;
-    // The places the host's own request states, then its frame's.
     let mut places = |name: &str, headers: &dyn HeaderRead, lent: bool| {
         let host = Host::of(preset(name), 3, &peer);
-        // Each ask under an id of its own: an earlier one's stays taken.
         asks += 1;
         let id = char::from(asks).to_string();
         let ring: &dyn LentRing = &ByLength;
@@ -188,7 +154,6 @@ async fn the_frame_states_the_places_its_documents_word_reads_on_a_lent_ring() {
     assert_eq!(places(ring, &keyed, true), (vec![text], vec![text]));
     assert_eq!(places(ring, &keyed, false), (Vec::new(), Vec::new()));
     assert_eq!(places(ring, &(), true), (Vec::new(), Vec::new()));
-    // The prefix form: the key's place as a head, and a prompt's heads.
     let head = vec![2_000 + text];
     assert_eq!(places("prefix_hash", &keyed, true), (head.clone(), head));
     let (heads, sent) = places("prefix_hash", &(), true);
@@ -201,11 +166,6 @@ async fn the_frame_states_the_places_its_documents_word_reads_on_a_lent_ring() {
     );
 }
 
-/// The frame states the size of the request's body as the request states
-/// it (`DecideRequest.body_tokens`), and none for a request that states
-/// none. The count its facts state is the prompt's own beside either. So
-/// it is over a session of the oldest protocol too: no session holds the
-/// word back.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_size_a_request_states_of_its_body() {
     let tokens = (0..600).collect::<Vec<u32>>();
@@ -225,7 +185,6 @@ async fn the_frame_states_the_size_a_request_states_of_its_body() {
         let sent = host.frame(&mut peer, &sized);
         let count = sent.facts.map(|facts| facts.prompt_tokens);
         assert_eq!((sent.body_tokens, count), (4_096, Some(600)), "{protocol}");
-        // Under an id of its own: the first ask's stays taken while it waits.
         let bare = PlaceRequest {
             request_id: Some("\u{2}"),
             prompt,
@@ -237,9 +196,6 @@ async fn the_frame_states_the_size_a_request_states_of_its_body() {
     }
 }
 
-/// The frame states the tenant its request states, and none for a request
-/// that states none: its controller passes such a frame through a limit
-/// by tenant uncounted.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     let mut peer = Peer::new(2);
@@ -248,7 +204,6 @@ async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     let sent = host.frame(&mut peer, &host.request());
     let tenant = sent.facts.map(|facts| facts.tenant);
     assert_eq!(tenant, Some(None), "no tenant stated");
-    // Under an id of its own: the first ask's stays taken while it waits.
     let named = PlaceRequest {
         request_id: Some("\u{2}"),
         tenant: Some("acme"),
@@ -259,15 +214,8 @@ async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     assert!(tenant.is_some(), "the tenant the request states");
 }
 
-/// A pair's frame states the one list of places its two sides read. Under
-/// a pair of two rings of the prefix form that is the lender's answer for
-/// the routing value as a head, else for each head of the prompt, as the
-/// host's own request states them. A pair whose sides read the ring by two
-/// words is stated a list a side by its host, and its frame states none: a
-/// controller places such a pair by its stages' own rings.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
-    // A window of three: no ask of the case is answered.
     let mut peer = Peer::new(3);
     peer.read_hello().await;
     let keyed = [("x-smg-routing-key", "conv-1")];
@@ -278,14 +226,10 @@ async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
         asked: RefCell::default(),
     };
     let mut asks = 0_u8;
-    // The prefill side's places as the host's own request states them,
-    // whether the decode side is stated a list of its own, and the
-    // frame's places.
     let mut places = |sides: [&str; 2], headers: &dyn HeaderRead| {
         let mut document = PolicySpec::pair_presets(sides[0], sides[1]).expect("presets");
         document.generation = 1;
         let pair = PairHost::of(engine_of(&document), 2, 0, &peer);
-        // Each ask under an id of its own: an earlier one's stays taken.
         asks += 1;
         let id = char::from(asks).to_string();
         let ring: &dyn LentRing = &ByLength;
@@ -315,30 +259,13 @@ async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
     let ((heads, apart), sent) = places(prefix, &());
     assert!(!heads.is_empty() && !apart, "one list is both sides'");
     assert_eq!(sent, heads, "the heads' places cross as they are stated");
-    // Two words: the prefill side by the value's text, the decode side
-    // by the value as a head.
     let ((prefill, apart), sent) = places(["consistent_hashing", "prefix_hash"], &keyed);
     assert_eq!((prefill, apart), (vec![text], true), "a list a side");
     assert!(sent.is_empty(), "two lists cross in no frame");
 }
 
-/// A frame states its places by the rule of its request's own binding,
-/// under a document whose two bindings read a hash ring by two rules for
-/// one model. `ring` places a routing value by its own text, and `near`
-/// places by a head of sixteen tokens. Prompts of 32 token ids or more are
-/// the first binding's and every other request is the second's, with
-/// `ring` on the long prompts and then on the short ones. The frame of
-/// `ring`'s request states the one place its lender answers for the
-/// value's text, and none where it bears no value. The frame of `near`'s
-/// request states its heads' places as its host's own request states
-/// them: the value's as a head, else its prompt's. The host's own request
-/// is made by the request's own binding, and its frame is asked the same
-/// word. Made by the model's first profile that reads a ring, `near`'s
-/// request would state a value's place under `ring` first, and `ring`'s
-/// a head's under `near` first.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
-    // A window of eight: no ask of the case is answered.
     let mut peer = Peer::new(8);
     peer.read_hello().await;
     let keyed = [("x-smg-routing-key", "conv-1")];
@@ -358,8 +285,6 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
                   {{"match":{{"model":"*"}},"profile":"{short}"}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&document).expect("a well-formed document");
-        // A gateway's catalog: it lends its ring and asks by the placing
-        // calls.
         let catalog = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls();
@@ -369,9 +294,6 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
             3,
             &peer,
         );
-        // The places the host's own request of `ids` states, then its
-        // frame's. Each ask goes under an id of its own: an earlier one's
-        // stays taken.
         let mut places = |ids: &[u32], headers: &dyn HeaderRead| {
             asks += 1;
             let id = char::from(asks).to_string();
@@ -393,7 +315,6 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
             let sent = sent.facts.expect("the request's facts").ring_positions;
             (own, sent)
         };
-        // `ring`'s prompt and `near`'s: the long one is the first binding's.
         let (by_key, by_head) = if long == "ring" {
             (&tokens[..], &tokens[..24])
         } else {
@@ -410,28 +331,13 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
     }
 }
 
-/// Each frame states the heads its request's own binding cuts, under a
-/// document whose two bindings place by a prompt's heads at two depths for
-/// one model: `near` by a head of sixteen tokens and `far` by one of
-/// thirty-two. Prompts of 48 token ids or more are the first binding's and
-/// every other request is the second's, with `far` on the long prompts and
-/// then on the short ones. Both prompts hold more than either depth and
-/// begin alike, so each rule cuts them one list: the list a document of
-/// that one profile states. A frame states the list of its own binding's
-/// rule, as its host's own request does. Made by the model's first profile
-/// that reads a ring, both frames would state the first binding's list,
-/// and a controller that decides each by its own binding would walk its
-/// ring from another rule's place.
 #[tokio::test(start_paused = true)]
 async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
-    // A window of four: no ask of the case is answered.
     let mut peer = Peer::new(4);
     peer.read_hello().await;
     let tokens: Vec<u32> = (0..64).collect();
     let near = r#""near":{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
     let far = r#""far":{"score":[{"consistent-hash":{"prefix_tokens":32}}],"pick":"best"}"#;
-    // An engine over `profiles` and `bindings`, under a gateway's catalog:
-    // it lends its ring and asks by the placing calls.
     let engine_under = |profiles: &str, bindings: &str| {
         let document = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -445,9 +351,6 @@ async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
         InProcess::new(spec.expect("the document validates"))
     };
     let mut asks = 0_u8;
-    // The places the host's own request of `ids` states, then its frame's
-    // where one is asked. Each ask goes under an id of its own: an earlier
-    // one's stays taken.
     let mut places = |host: &Host, ids: &[u32], framed: Option<&mut Peer>| {
         asks += 1;
         let id = char::from(asks).to_string();
@@ -470,7 +373,6 @@ async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
         });
         (own, sent)
     };
-    // What each rule alone cuts of the long prompt, and of the short one.
     let (long, short) = (&tokens[..], &tokens[..40]);
     let all = |name: &str| format!(r#"{{"match":{{"model":"*"}},"profile":"{name}"}}"#);
     let alone = Host::of(engine_under(near, &all("near")), 3, &peer);
@@ -518,12 +420,6 @@ async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
     }
 }
 
-/// Nothing of a request that is not asked is made in the first half: no
-/// header is read for it, whatever its name, and the host's engine makes
-/// it once, in its own call. So it is while no session stands on the link,
-/// for a request with no time to wait, and for one whose hard demand the
-/// session's protocol does not state. A request that is asked is made for
-/// its frame.
 #[tokio::test(start_paused = true)]
 async fn nothing_of_a_request_that_is_not_asked_is_made() {
     fn asked_with<'a>(host: &'a Host, headers: &'a dyn HeaderRead) -> PlaceRequest<'a> {
@@ -533,7 +429,6 @@ async fn nothing_of_a_request_that_is_not_asked_is_made() {
         }
     }
     let carried = [(target::TARGET, "1")];
-    // A controller that reads no demand: one is known ahead of the making.
     let mut old = Peer::speaking(1, 1);
     old.read_hello().await;
     let host = Host::of(preset("consistent_hashing"), 3, &old);
@@ -655,9 +550,6 @@ async fn a_lost_decode_counts_only_if_its_frame_left() {
     }
 }
 
-/// A controller's placement names the routing value the host's document
-/// derives for the request stated again, as the engine's own placement
-/// does, and the frame stated that value's fingerprint to the controller.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_placement_names_its_requests_routing_value() {
     let mut peer = Peer::new(1);
@@ -674,11 +566,6 @@ async fn a_controllers_placement_names_its_requests_routing_value() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
 }
 
-/// A controller's placement states no source of its request's key
-/// ([`Placement::key_read`]), under a host's document whose sessions rule
-/// reads that key as an override: the answer carries no word of a rule's
-/// read. The placement names the key all the same. The host's own engine
-/// states the source for the same request.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_placement_states_no_source_of_its_requests_key() {
     let mut peer = Peer::new(1);
@@ -700,29 +587,21 @@ async fn a_controllers_placement_states_no_source_of_its_requests_key() {
     assert_eq!(own.key_read(), [KeyRead::REQUEST_ID, KeyRead::NONE]);
 }
 
-/// A frame states the key of the binding that takes its request: the
-/// asking call keeps the word a controller's catalog says for its clients
-/// ([`StageRegistry::keying_by_binding`]). Under a document that matches
-/// by a prompt's size, a long prompt's rule reads `x-talk` and a short
-/// prompt's reads `x-chat`. Each frame states the key of its own binding's
-/// header: with the two values swapped, the two frames swap their keys. A
-/// request that carries the other binding's header alone states no key.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk","x-chat"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},
+        "sessions":{"talk":{"issue_session_id":true}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"talk"},
-          {"match":{"model":"*"},"profile":"turns",
-           "sessions":"chat"}]}"#;
+          {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let catalog = StageRegistry::builtin().keying_by_binding();
+    let catalog = StageRegistry::builtin()
+        .keying_by_binding()
+        .issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
-    // A window of six: each of the case's six asks is given no answer, and
-    // holds its credit while it waits.
     let mut peer = Peer::new(6);
     peer.read_hello().await;
     let host = Host::of(
@@ -731,14 +610,13 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
         &peer,
     );
 
-    // The key the frame of a request of `tokens` prompt tokens states,
-    // under an id of its own: each ask before it stays taken while it
-    // waits.
     let ids = [7; 300];
     let mut asked = 0_u8;
     let mut key_of = |tokens: usize, headers: &dyn HeaderRead| {
         asked += 1;
         let id = char::from(asked).to_string();
+        let own = [("x-request-id", id.as_str())];
+        let issued = IssuedSession::over(&own, "x-request-id");
         let request = PlaceRequest {
             prompt: Prompt {
                 tokens: Some(&ids[..tokens]),
@@ -746,6 +624,7 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
             },
             headers,
             request_id: Some(id.as_str()),
+            issued_session: Some(&issued),
             ..host.request()
         };
         let facts = host.frame(&mut peer, &request).facts;
@@ -753,107 +632,93 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
         key.and_then(|key| key.form)
     };
 
-    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
+    let stated = [("x-talk", "t-1")];
     let (long, short) = (key_of(300, &stated), key_of(4, &stated));
-    assert!(long.is_some() && short.is_some());
-    assert_ne!(long, short, "each binding reads its own header");
-    let swapped = [("x-talk", "c-1"), ("x-chat", "t-1")];
-    assert_eq!((key_of(300, &swapped), key_of(4, &swapped)), (short, long));
-    // The other binding's header is no key of a request.
-    assert_eq!(key_of(300, &[("x-chat", "c-1")]), None);
-    assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
+    assert_eq!(long, short, "both bindings read view.routing_key");
+    assert!(long.is_some());
+    assert!(key_of(300, &()).is_some(), "long binding issues an id");
+    assert_eq!(key_of(4, &()), None, "short binding issues no id");
 }
 
-/// A host's engine over `document`, a plan's stock presets, stated by two
-/// bindings with a sessions rule each beside a match by a prompt's size. A
-/// prompt of eight token ids or more is keyed by the header `x-talk`, and
-/// every other request by `x-chat`. A pair's decode is picked after its
-/// prefill, and the host asks by the placing calls alone.
 fn keyed_by_size(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
+    document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
     document.bindings.insert(0, long);
-    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-        let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
-        let rule = serde_json::from_str(&rule).expect("a sessions rule");
-        document.set_rule(at, Some(rule));
-    }
-    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let rule = serde_json::from_str(r#"{"issue_session_id":true}"#).expect("a sessions rule");
+    document.set_rule(0, Some(rule));
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     InProcess::new(spec.expect("the document validates"))
 }
 
-/// The key a frame states.
 fn key_of(sent: proto::DecideRequest) -> Option<impl PartialEq + fmt::Debug> {
     let key = sent.facts.expect("the request's facts").session_key;
     key.and_then(|key| key.form)
 }
 
-/// Holds the keys that the two frames of three requests state, each a
-/// first frame's and a decode call's: a long request, a short one, and a
-/// long one whose decode call states a short prompt. Each binding reads
-/// its own header. A decode call that states its first call's request
-/// states its key, and one that states a short prompt states the short
-/// prompts' key.
 fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Option<K>; 2]]) {
     let [long, short, cut] = keys else {
         panic!("three requests");
     };
-    assert!(long[0].is_some() && short[0].is_some());
-    assert_ne!(long[0], short[0], "each binding reads its own header");
-    assert_eq!((&long[1], &short[1]), (&long[0], &short[0]));
-    assert_eq!((&cut[0], &cut[1]), (&long[0], &short[0]));
+    assert!(long[0].is_some() && short[0].is_none());
+    assert_eq!(
+        long[1], long[0],
+        "the decode-again frame states the first frame's key"
+    );
+    assert!(short[1].is_none());
+    assert!(cut[0].is_some() && cut[1].is_none());
 }
 
-/// Each of a pair's two frames states the key of the binding that takes
-/// its request, under a document whose pair bindings name a sessions rule
-/// each beside a match by a prompt's size. A long prompt's key is the
-/// value of `x-talk`, and a short prompt's the value of `x-chat`. The
-/// pair's first frame states the key of its own binding's header, and the
-/// controller's placement names that key. The frame of its decode call
-/// is made of the request that call is handed, and states the key of that
-/// request's binding: a call that states a prompt of the other binding
-/// states that binding's key.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let engine = keyed_by_size(presets.expect("presets"));
-    // A window of six: three pairs ask twice each.
     let mut peer = Peer::speaking(6, 2);
     peer.read_hello().await;
     let pair = PairHost::of(engine, 2, 0, &peer).paired_with_all();
     let host = &pair.host;
 
     let ids = [7; 8];
-    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
-    let sized = |id: &'static str, tokens: usize| PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
-        },
-        headers: &stated,
-        decode_again: true,
-        ..PairHost::request(id, pair.lists(&Open))
-    };
-    // The keys a pair's two frames state: its first call states a prompt
-    // of `first` token ids, and its decode call one of `again`.
     let mut keys = Vec::new();
     for (id, first, again) in [("\u{1}", 8, 8), ("\u{2}", 7, 7), ("\u{3}", 8, 7)] {
-        let request = sized(id, first);
+        let own = [("x-request-id", id)];
+        let issued = IssuedSession::over(&own, "x-request-id");
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..first]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            issued_session: Some(&issued),
+            decode_again: true,
+            ..PairHost::request(id, pair.lists(&Open))
+        };
         let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
         let (sent, asked) = host.asked_beside(&mut peer, &request, told, None).await;
         let mut placement = asked.place(&request).expect("a placement");
-        // The controller's placement names the key in the clear.
-        let own = if first == 8 { "t-1" } else { "c-1" };
-        assert_eq!(placement.routing_key, Some(own), "ask {id:?}");
+        assert_eq!(placement.routing_key.is_some(), first == 8, "ask {id:?}");
         placement.sent(Side::Prefill);
         let Frame::Dispatched(_) = report(&mut peer).await else {
             panic!("the prefill's dispatch");
         };
-        let called = sized(id, again);
+        let again_issued = IssuedSession::over(&own, "x-request-id");
+        let called = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..again]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            issued_session: Some(&again_issued),
+            decode_again: true,
+            ..PairHost::request(id, pair.lists(&Open))
+        };
         let ask = placement.decode_asked(&host.objects, &called, WAIT);
         let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
         let (later, asked) = host.answered(&mut peer, ask, told, None).await;
@@ -871,24 +736,16 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
     assert!(silent(&mut peer));
 }
 
-/// Each of an encode request's two frames states the key of the binding
-/// that takes its request too, under `epd` bindings that name a sessions
-/// rule each beside a match by a prompt's size. The request's first frame
-/// states the key of its own binding's header, and the controller's
-/// placement names that key. The frame of its decode call states the key
-/// of the binding that call's request takes.
 #[tokio::test(start_paused = true)]
 async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_each_request() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let engine = keyed_by_size(presets.expect("presets"));
-    // A window of six: three requests ask twice each.
     let mut peer = Peer::speaking(6, 2);
     peer.read_hello().await;
     let pair = PairHost::of(engine, 2, 2, &peer).paired_with_all();
     let host = &pair.host;
 
     let ids = [7; 8];
-    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
     let three = EncodeLists::of(
         pair.lists(&Open),
         pair.encoders.lent(),
@@ -900,29 +757,27 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
         keys: &item,
         ..EncodeItems::default()
     };
-    let sized = |id: &'static str, tokens: usize| PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
-        },
-        headers: &stated,
-        request_id: Some(id),
-        decode_again: true,
-        encode: Some(items),
-        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
-    };
-    // The keys a request's two frames state: its first call states a
-    // prompt of `first` token ids, and its decode call one of `again`.
     let mut keys = Vec::new();
     for (id, first, again) in [("\u{1}", 8, 8), ("\u{2}", 7, 7), ("\u{3}", 8, 7)] {
-        let request = sized(id, first);
+        let own = [("x-request-id", id)];
+        let issued = IssuedSession::over(&own, "x-request-id");
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..first]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            request_id: Some(id),
+            issued_session: Some(&issued),
+            decode_again: true,
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
         let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
         let beside = Some(placed_on(&[pair.encoder(0).0], false));
         let (sent, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
         let mut placement = asked.place(&request).expect("a placement");
-        // The controller's placement names the key in the clear.
-        let own = if first == 8 { "t-1" } else { "c-1" };
-        assert_eq!(placement.routing_key, Some(own), "ask {id:?}");
+        assert_eq!(placement.routing_key.is_some(), first == 8, "ask {id:?}");
         let Frame::Dispatched(_) = report(&mut peer).await else {
             panic!("the encode side's dispatch");
         };
@@ -930,7 +785,19 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
         let Frame::Dispatched(_) = report(&mut peer).await else {
             panic!("the prefill's dispatch");
         };
-        let called = sized(id, again);
+        let again_issued = IssuedSession::over(&own, "x-request-id");
+        let called = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..again]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            request_id: Some(id),
+            issued_session: Some(&again_issued),
+            decode_again: true,
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
         let ask = placement.decode_asked(&host.objects, &called, WAIT);
         let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
         let (later, asked) = host.answered(&mut peer, ask, told, None).await;
@@ -948,30 +815,18 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
     assert!(silent(&mut peer));
 }
 
-/// A host that issues session ids issues one where it asks its controller
-/// too: the asking call makes the request as the engine's own placing call
-/// does. The frame states the issued id as its request's key, which a
-/// controller pins by its clients' word
-/// ([`StageRegistry::issuing_session_ids`]). The second half lends the
-/// request a value of its own and is answered the same id: the
-/// controller's placement names it as the request's routing value. The
-/// request that brings the id back under the rule's header states the
-/// same key, and one that is lent no value is asked no id and states
-/// none.
 #[tokio::test(start_paused = true)]
 async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk","issue_session_id":true}},
+        "sessions":{"sticky":{"issue_session_id":true}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns",
            "sessions":"sticky"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
-    // A window of three: the first ask is answered, and each of the two
-    // behind it is given no answer and holds its credit while it waits.
     let mut peer = Peer::new(3);
     peer.read_hello().await;
     let host = Host::of(
@@ -980,7 +835,6 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
         &peer,
     );
 
-    // The first half: the frame's key is the id its value was issued.
     let own = [("x-request-id", "request-7")];
     let first = IssuedSession::over(&own, "x-request-id");
     let stated = PlaceRequest {
@@ -994,7 +848,6 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     assert!(key.is_some(), "the issued id is the frame's key");
     let id = first.id().expect("an issued id").to_owned();
 
-    // The second half: a new value over the same own id, the same id.
     let second = IssuedSession::over(&own, "x-request-id");
     let stated = PlaceRequest {
         headers: &own,
@@ -1008,8 +861,6 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     );
     assert_eq!(second.id(), Some(id.as_str()));
 
-    // The key the frame of a request with `headers` states, under an id of
-    // its own.
     let mut asks = 1_u8;
     let mut key_of = |headers: &dyn HeaderRead| {
         asks += 1;
@@ -1026,4 +877,210 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let back = [("x-talk", id.as_str())];
     assert_eq!(key_of(&back), key, "the id brought back");
     assert_eq!(key_of(&own), None, "a request lent no value is asked no id");
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_hashes_and_placement_share_explicit_view_block_size_on_a_follower() {
+    use crate::engine::{DecisionEngine, HashSeeds};
+
+    const TOLD: u32 = 256;
+    const EXPLICIT: u32 = 64;
+
+    let hashing = vec![proto::ModelHashing {
+        model: MODEL.to_owned(),
+        block_size: TOLD,
+        kind: proto::HashKind::Token.into(),
+        seed_rule: String::new(),
+    }];
+    let mut peer = Peer::hashing(4, hashing);
+    peer.read_hello().await;
+
+    let mut explicit_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    explicit_doc.generation = 1;
+    explicit_doc.view.block_size = Some(EXPLICIT);
+    let explicit_spec = AppliedSpec::validate(&explicit_doc).expect("valid spec");
+    let host = Host::of(InProcess::new(explicit_spec), 2, &peer);
+    host.engine
+        .affinity()
+        .set_told_block_sizes(host.link.hashing());
+
+    let prompt: Vec<u32> = (1..=2 * TOLD).collect();
+    let req = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts = host
+        .frame(&mut peer, &req)
+        .facts
+        .expect("asked request facts");
+    let helper =
+        DecisionEngine::prompt_hashes(host.engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut helper_facts = RequestFacts::default();
+    helper.write_to(&mut helper_facts);
+    assert_eq!(facts.block_size, EXPLICIT);
+    assert_eq!(helper_facts.block_size, EXPLICIT);
+    assert_eq!(helper_facts.block_hashes.len(), facts.block_hashes.len());
+    assert_eq!(
+        host.engine
+            .affinity()
+            .block_size_under(&host.engine.spec(), MODEL),
+        Some(EXPLICIT)
+    );
+
+    let mut unset_doc = explicit_doc;
+    unset_doc.generation = 2;
+    unset_doc.view.block_size = None;
+    host.engine
+        .apply(AppliedSpec::validate(&unset_doc).expect("valid spec"))
+        .expect("apply gen 2");
+    let req2 = PlaceRequest {
+        request_id: Some("2"),
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts2 = host
+        .frame(&mut peer, &req2)
+        .facts
+        .expect("asked request facts");
+    let helper2 =
+        DecisionEngine::prompt_hashes(host.engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut helper2_facts = RequestFacts::default();
+    helper2.write_to(&mut helper2_facts);
+    assert_eq!(facts2.block_size, TOLD);
+    assert_eq!(helper2_facts.block_size, TOLD);
+    assert_eq!(helper2_facts.block_hashes.len(), facts2.block_hashes.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_miss_after_redial_does_not_reuse_stale_told_block_size() {
+    use crate::engine::{CacheIndex, CacheIndexes};
+
+    struct FixedSize(u32);
+    impl CacheIndexes for FixedSize {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    const OLD_TOLD: u32 = 256;
+    const LOCAL: u32 = 64;
+
+    let hashing = vec![proto::ModelHashing {
+        model: MODEL.to_owned(),
+        block_size: OLD_TOLD,
+        kind: proto::HashKind::Token.into(),
+        seed_rule: String::new(),
+    }];
+    let mut peer = Peer::hashing(4, hashing);
+    peer.read_hello().await;
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = None;
+    let engine = InProcess::new(AppliedSpec::validate(&doc).expect("valid spec"));
+    engine.affinity().set_indexes(Arc::new(FixedSize(LOCAL)));
+    let host = Host::of(engine, 2, &peer);
+    host.engine
+        .affinity()
+        .set_told_block_sizes(host.link.hashing());
+
+    let _old = peer.redial(4);
+    peer.read_hello().await;
+
+    let prompt: Vec<u32> = (1..=2 * OLD_TOLD).collect();
+    let req = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts = host
+        .frame(&mut peer, &req)
+        .facts
+        .expect("asked request facts");
+    assert_eq!(facts.block_size, LOCAL);
+    assert_eq!(facts.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
+
+    let mut told_peer = Peer::hashing(
+        4,
+        vec![proto::ModelHashing {
+            model: MODEL.to_owned(),
+            block_size: OLD_TOLD,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        }],
+    );
+    told_peer.read_hello().await;
+    host.engine
+        .affinity()
+        .set_told_block_sizes(told_peer.link.hashing());
+    let req2 = PlaceRequest {
+        request_id: Some("2"),
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts2 = host
+        .frame(&mut peer, &req2)
+        .facts
+        .expect("asked request facts");
+    assert_eq!(facts2.block_size, LOCAL);
+    assert_eq!(facts2.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standalone_host_ignores_worker_kv_block_size() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        model_card::ModelCard,
+        worker::{WorkerModels, WorkerSpec},
+    };
+
+    use crate::engine::{
+        in_process::{membership::tests::Registry, task::tests::spawned},
+        DecisionEngine, HashSeeds, WorkerData,
+    };
+
+    const SPEC_BLOCK: u32 = 16;
+    const WORKER_BLOCK: usize = 256;
+
+    let registry = Arc::new(Registry::new());
+    let mut worker_spec = WorkerSpec::new("http://worker-0:8000");
+    worker_spec.models = WorkerModels::from(vec![ModelCard::new(MODEL)]);
+    worker_spec.kv_block_size = Some(WORKER_BLOCK);
+    registry
+        .register(Arc::new(
+            <BasicWorkerBuilder>::from_spec(worker_spec).build(),
+        ))
+        .expect("register worker");
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = Some(SPEC_BLOCK);
+    let (engine, task) = InProcess::start(
+        AppliedSpec::validate(&doc).expect("valid spec"),
+        WorkerData::of(registry as _, None, None),
+    );
+    let task = spawned(task).await;
+
+    let prompt: Vec<u32> = (1..=64).collect();
+    let hashes =
+        DecisionEngine::prompt_hashes(engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut facts = RequestFacts::default();
+    hashes.write_to(&mut facts);
+    assert_eq!(engine.affinity().block_size(MODEL), None);
+    assert_eq!(facts.block_size, SPEC_BLOCK);
+    task.abort();
 }

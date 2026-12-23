@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.mode"
+  - "the word is written `scheduler.mode`"

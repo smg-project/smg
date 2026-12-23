@@ -1,10 +1,5 @@
-//! The bootstrap rendezvous a disaggregated request carries: the operator's wins and the engine's
-//! fills the rest; the room follows a dp-aware prefill worker's rank.
-
 use super::*;
 
-/// What the operator registered wins, field by field; what the engine
-/// declared fills the rest; the default port is the last resort.
 #[test]
 fn the_operators_rendezvous_wins_and_the_engines_fills_the_rest() {
     let declared = Some(("10.0.0.7", 31755));
@@ -30,10 +25,6 @@ fn the_operators_rendezvous_wins_and_the_engines_fills_the_rest() {
     );
 }
 
-/// On each runtime whose request carries a room, a dp-aware prefill worker's
-/// room is congruent to its rank inside the wire's width; a prefill worker
-/// of one rank, of no DP size, or of a DP size the room cannot carry gets a
-/// free room.
 #[test]
 fn a_minted_room_follows_the_prefill_rank_only_on_a_multi_rank_worker() {
     use smg_worker::identity::basic::{RuntimeType, WorkerType};
@@ -97,9 +88,8 @@ fn a_minted_room_follows_the_prefill_rank_only_on_a_multi_rank_worker() {
                 .collect();
             assert!(residues.len() > 1, "{runtime_type:?} {dp:?}: {residues:?}");
         }
-        // The ranked draw's range is `0..bound - size`: `edge` is the last
-        // size it is not empty for (one room, the rank itself), and from
-        // `edge + 1` on the worker takes the free room.
+        // The ranked draw's range is `0..bound - size`: `edge` is the last size for which it is not
+        // empty, and from `edge + 1` on the worker takes the free room.
         let edge = usize::try_from(bound - 1).unwrap();
         for room in rooms(runtime_type, Some((1, edge))) {
             assert_eq!(room, 1, "{runtime_type:?} {edge}");

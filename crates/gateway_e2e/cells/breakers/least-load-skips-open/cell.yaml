@@ -1,0 +1,32 @@
+shows: When the idlest worker by stated load has an open breaker, least-load places every request on the next idlest.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--context-length, "65536", --gen-ms, "60000"]
+  - name: mid
+  - name: busy
+
+script:
+  # Least-load scores the expected wait of the queued tokens. A stated load
+  # holds as requests come, and six short prompts keep mid far under busy.
+  - state_load: { worker: slow, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: mid, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: busy, load: { num_running_reqs: 1, num_waiting_reqs: 30, num_waiting_uncached_tokens: 480000 } }
+  - until:
+      report_read: { worker: slow, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: mid, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: busy, running: 1, waiting: 30 }
+  # Pinned to slow, as the engine may read the stated loads a moment after
+  # the list of workers shows them. Its timeout opens slow's breaker.
+  - send: { as: trip, headers: { x-pin: slow } }
+  - send: { as: placed, count: 6 }
+
+expect:
+  - answers: { of: trip, status: 504, code: call_upstream_timeout }
+  - answers: { of: placed, status: 200, worker: { mid: 6 } }
+  - received: { slow: 1, mid: 6, busy: 0 }

@@ -1,0 +1,46 @@
+shows: One opening of a breaker reads on the metrics page as its state, one transition, and the outcomes that led to it.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: fast
+
+script:
+  - send: { as: trip, count: 2 }
+
+expect:
+  - answers: { of: trip, status: { 200: 1, 504: 1 } }
+  - received: { slow: 1, fast: 1 }
+  # 1 is open, 0 closed.
+  - metric:
+      name: smg_worker_cb_state
+      labels: { worker: "${slow}" }
+      is: 1
+  - metric:
+      name: smg_worker_cb_state
+      labels: { worker: "${fast}" }
+      is: 0
+  - metric:
+      name: smg_worker_cb_transitions_total
+      labels: { worker: "${slow}", from: closed, to: open }
+      is: 1
+  # Every transition of each breaker is published at zero.
+  - metric:
+      name: smg_worker_cb_transitions_total
+      labels: { worker: "${fast}" }
+      is: 0
+  - metric:
+      name: smg_worker_cb_outcomes_total
+      labels: { worker: "${slow}", outcome: failure }
+      is: 1
+  - metric:
+      name: smg_worker_cb_outcomes_total
+      labels: { worker: "${fast}", outcome: success }
+      is: 1
+  - metric:
+      name: smg_worker_cb_consecutive_failures
+      labels: { worker: "${slow}" }
+      is: 1

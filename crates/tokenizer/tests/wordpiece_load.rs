@@ -1,10 +1,3 @@
-//! A WordPiece load copies the vocabulary's pieces of up to 15 bytes into a
-//! packed table the encoder asks before the model's map. It takes them from
-//! the load's own listing of the vocabulary's text, not from the copy of the
-//! whole map that the model hands out: that copy was a string and a map
-//! entry per piece, all freed at once at the end of the load, and the pages
-//! they took stayed resident under the tables placed after them.
-
 #![expect(clippy::expect_used, reason = "a test that stops on a broken setup")]
 
 mod common;
@@ -21,9 +14,6 @@ static GLOBAL: Counting = Counting;
 
 const SPECIAL: &[&str] = &["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"];
 
-/// A tokenizer file of the shape the direct encoder takes: the special
-/// tokens, the letters a to z alone and behind the continuation prefix, then
-/// `pieces`.
 fn definition(pieces: &[String]) -> Value {
     let mut vocabulary = Map::new();
     let letters = ('a'..='z').flat_map(|c| [c.to_string(), format!("##{c}")]);
@@ -59,8 +49,6 @@ fn definition(pieces: &[String]) -> Value {
     })
 }
 
-/// Distinct words of five to eight letters, and as many of them again
-/// behind the continuation prefix.
 fn words(count: usize) -> Vec<String> {
     (0..count)
         .map(|i| {
@@ -77,16 +65,12 @@ fn words(count: usize) -> Vec<String> {
         .collect()
 }
 
-/// The file of `pieces`, written into `folder`, and its path.
 fn file(folder: &tempfile::TempDir, pieces: &[String]) -> String {
     let path = folder.path().join(format!("{}.json", pieces.len()));
     std::fs::write(&path, definition(pieces).to_string()).expect("the file");
     path.to_str().expect("a path of text").to_owned()
 }
 
-/// A piece more costs a WordPiece load from a file fewer than six allocator
-/// calls (5.5 when this was written). The copy of the model's whole map the
-/// packed table was taken from cost one call a piece more.
 #[test]
 fn a_piece_more_costs_a_wordpiece_load_no_copy_of_the_models_map() {
     let folder = tempfile::tempdir().expect("a folder");
@@ -107,9 +91,6 @@ fn a_piece_more_costs_a_wordpiece_load_no_copy_of_the_models_map() {
     );
 }
 
-/// A tokenizer loaded from its file, whose table is taken from the read's
-/// listing, encodes as the library does: short pieces, whole and behind the
-/// continuation prefix, and words longer than any piece the table keys.
 #[test]
 fn a_wordpiece_file_encodes_as_the_library_does() {
     let folder = tempfile::tempdir().expect("a folder");

@@ -1,0 +1,27 @@
+shows: A match of a header and a prompt size takes only the requests that hold both, and a request that holds either alone falls to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: a match that asked one field alone would move
+  # 2 or 4 to the first binding.
+  - send: { as: both, count: 1, headers: { x-tier: gold }, prompt_tokens: 600 }
+  - send: { as: header-only, count: 2, headers: { x-tier: gold }, prompt_tokens: 100 }
+  - send: { as: size-only, count: 4, headers: { x-tier: silver }, prompt_tokens: 600 }
+  - send: { as: neither, count: 8, prompt_tokens: 100 }
+
+expect:
+  - answers: { of: both, status: 200 }
+  - answers: { of: header-only, status: 200 }
+  - answers: { of: size-only, status: 200 }
+  - answers: { of: neither, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: both }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 14
+  - received: { a: 15 }

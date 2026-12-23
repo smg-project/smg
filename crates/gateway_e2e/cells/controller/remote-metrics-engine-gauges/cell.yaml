@@ -1,0 +1,18 @@
+shows: Under a remote controller, the controller's /metrics exports smg_engine_token_usage, smg_engine_kv_capacity_tokens, and smg_engine_cache_hit_rate for its gRPC worker.
+
+controller: { replicas: [lead] }
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.75, max_total_num_tokens: 131072 } }
+  - until:
+      metric: { of: lead, name: smg_engine_token_usage, labels: { worker: "${a}", model: mock-model, dp_rank: "0", role: "null" }, is: 0.75 }
+
+expect:
+  - metric: { of: lead, name: smg_engine_token_usage, labels: { worker: "${a}", model: mock-model, dp_rank: "0", role: "null" }, is: 0.75 }
+  - metric: { of: lead, name: smg_engine_kv_capacity_tokens, labels: { worker: "${a}", model: mock-model, dp_rank: "0", role: "null" }, is: 131072 }
+  - metric: { of: lead, name: smg_engine_cache_hit_rate, labels: { worker: "${a}", model: mock-model, dp_rank: "0", role: "null" }, min: 0 }

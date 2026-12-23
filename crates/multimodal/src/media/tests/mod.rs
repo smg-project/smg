@@ -1,7 +1,9 @@
+mod base64_decoder;
 mod client_file_input;
 mod cut_jpeg;
 mod decode_limit;
 mod exif_orientation;
+mod gif_indices;
 mod hop_budget;
 mod ico_png_entry;
 mod jpeg_coefficients;
@@ -9,6 +11,7 @@ mod max_long_side_pixel;
 mod named_containers;
 mod opaque_composite;
 mod plain_bmp;
+mod plain_tiff;
 mod png_profile;
 mod pooled_general;
 mod pooled_png;
@@ -31,9 +34,8 @@ use std::{
 use super::ImageFetchConfig;
 use crate::test_support::{http_client_builder, skip_for, video_tools_available};
 
-/// Whether this ffmpeg build carries `encoder`. `ffmpeg -h encoder=<name>`
-/// exits 0 for a name it does not know as well, so the answer is what it
-/// prints: the help of a built encoder opens with `Encoder <name> `.
+/// `ffmpeg -h encoder=<name>` exits 0 for an unknown name too, so the check is that the help opens
+/// with `Encoder <name> `.
 fn have_encoder(encoder: &str) -> bool {
     let built = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-h"])
@@ -51,8 +53,6 @@ fn have_encoder(encoder: &str) -> bool {
     built
 }
 
-/// A `seconds`-long clip of the test pattern at `rate`, written into `dir` as
-/// a `container` file with `codec` (the arguments after `-c:v`).
 fn write_clip(dir: &Path, codec: &[&str], rate: &str, seconds: u32, container: &str) -> PathBuf {
     let path = dir.join(format!(
         "clip_{}_{}_{seconds}.{container}",
@@ -84,7 +84,6 @@ fn write_clip(dir: &Path, codec: &[&str], rate: &str, seconds: u32, container: &
     path
 }
 
-/// The probe tool's report for `path`, as the connector parses it.
 fn probe_report(path: &Path) -> ProbedVideoInfo {
     let output = Command::new("ffprobe")
         .args([
@@ -104,20 +103,12 @@ fn probe_report(path: &Path) -> ProbedVideoInfo {
     parse_ffprobe_video_info(&output.stdout).expect("probe parses")
 }
 
-/// Where a clip's edit list starts presenting its track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditStart {
-    /// At the first sample: the encoder keeps the frames in order.
     FirstSample,
-    /// A whole number of frames in: the encoder writes B-frames, and the
-    /// muxer starts the edit list at the codec's reorder delay so that the
-    /// first frame is presented at zero.
     CodecDelay,
 }
 
-/// Where the first track of the file at `path` starts its edit list, read
-/// from its boxes; a start that is neither (before the track, or part of a
-/// frame in) fails the test.
 fn edit_start(path: &Path) -> EditStart {
     let bytes = std::fs::read(path).expect("clip bytes");
     let (elst, _) = video_sampling::mp4_payload(&bytes, &[*b"moov", *b"trak", *b"edts", *b"elst"]);
@@ -134,8 +125,6 @@ fn edit_start(path: &Path) -> EditStart {
         &bytes,
         &[*b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"stts"],
     );
-    // After the version, flags, entry count and the first entry's count:
-    // its frame duration.
     let frame = i64::from(u32::from_be_bytes(
         bytes[stts + 12..stts + 16].try_into().unwrap(),
     ));
@@ -146,18 +135,6 @@ fn edit_start(path: &Path) -> EditStart {
     }
 }
 
-/// Where the tools are installed: clips written by the encoder at several
-/// frame rates and lengths, read through the container tables, equal the
-/// probe tool's own report field by field (the numbers the frame
-/// selection and the clip's sample rate are built from).
-///
-/// The plain `mpeg4` clips keep their frames in order, so the muxer starts
-/// their edit list at the first sample. The B-frame clips (`mpeg4 -bf 2`,
-/// and `libx264` and `libx265` at their defaults) start it at the codec's
-/// reorder delay, one or two frames in: the shape of a clip from an
-/// ordinary encoder. Each clip's start is checked, so an encoder or muxer
-/// default that stopped writing the delay fails here rather than leaving
-/// those cases to test the first shape again.
 #[test]
 fn container_tables_agree_with_the_probe_tool() {
     use EditStart::{CodecDelay, FirstSample};
@@ -165,7 +142,6 @@ fn container_tables_agree_with_the_probe_tool() {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
-    // (the arguments after `-c:v`, rate, seconds, container, edit list start)
     let cases: [(&[&str], &str, u32, &str, EditStart); 10] = [
         (&["mpeg4"], "24", 1, "mp4", FirstSample),
         (&["mpeg4"], "30000/1001", 2, "mp4", FirstSample),
@@ -200,17 +176,12 @@ fn container_tables_agree_with_the_probe_tool() {
     }
 }
 
-/// Why the container reader may accept an edit list that starts at the
-/// codec delay: the probe reports a clip written with B-frames exactly as
-/// it reports the same clip written without them, whose edit list starts at
-/// the first sample. The start enters none of the numbers it prints.
 #[test]
 fn the_codec_delay_changes_nothing_the_probe_reports() {
     if !video_tools_available() {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
-    // (with B-frames, without), the arguments after `-c:v`
     let pairs: [(&[&str], &[&str]); 2] = [
         (&["mpeg4", "-bf", "2"], &["mpeg4"]),
         (&["libx264"], &["libx264", "-bf", "0"]),
@@ -242,12 +213,6 @@ fn the_codec_delay_changes_nothing_the_probe_reports() {
     }
 }
 
-/// The edit's duration is what keeps a shortened edit list off the
-/// container tables. The clip starts its edit list at the codec delay and is
-/// read from its tables; then only the edit's duration is cut in place, from
-/// the whole 2 s to 1.75 s, with the media header and the sample table left
-/// as they were. The probe now reports 1.75 s where the tables still say
-/// 2 s, and the reader declines the file, so the probe process runs.
 #[test]
 fn a_shortened_edit_keeps_the_probe_process() {
     if !video_tools_available() || !have_encoder("mpeg4") {
@@ -264,9 +229,8 @@ fn a_shortened_edit_keeps_the_probe_process() {
     );
     let mut bytes = std::fs::read(&path).expect("clip bytes");
     let (elst, _) = video_sampling::mp4_payload(&bytes, &[*b"moov", *b"trak", *b"edts", *b"elst"]);
-    // A version 0 list: after the version, flags and entry count, the first
-    // entry's duration in the movie's time scale (milliseconds, as ffmpeg
-    // writes it).
+    // A version 0 list: the first entry's duration is in the movie's time scale, milliseconds as
+    // ffmpeg writes it.
     assert_eq!(bytes[elst], 0);
     assert_eq!(&bytes[elst + 8..elst + 12], &2000u32.to_be_bytes());
     bytes[elst + 8..elst + 12].copy_from_slice(&1750u32.to_be_bytes());
@@ -279,9 +243,6 @@ fn a_shortened_edit_keeps_the_probe_process() {
     );
 }
 
-/// The engine's frame budget replaces only the loader-style budget: the
-/// rate-based samplers keep their rule, `0` means every frame, `None`
-/// changes nothing.
 #[test]
 fn frame_budget_applies_to_the_loader_style_sampler_only() {
     let loader = FrameSampling::UpTo { max_frames: 32 };
@@ -304,7 +265,6 @@ fn frame_budget_applies_to_the_loader_style_sampler_only() {
         FrameSampling::Interval.with_frame_budget(Some(16)),
         FrameSampling::Interval
     );
-    // A 50-frame clip under a budget of 16 is sampled like the loader does.
     let cfg = VideoFetchConfig {
         sampling: loader.with_frame_budget(Some(16)),
         ..VideoFetchConfig::default()
@@ -338,8 +298,6 @@ const TINY_PNG: &[u8] = &[
     9, 141, 84, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
-/// A base64 source decodes as the data URL it stands for: the same bytes,
-/// the same frame hash, the same size, through the one decode both share.
 #[test]
 fn a_base64_source_decodes_as_its_data_url() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -358,9 +316,6 @@ fn a_base64_source_decodes_as_its_data_url() {
     assert!(matches!(from_base64.source, super::ImageSource::DataUrl));
 }
 
-/// A data URL header may carry parameters before the marker: the fetch
-/// decodes the frame of the plain header from it. The marker before a
-/// parameter is not a base64 header.
 #[test]
 fn a_data_url_with_parameters_before_the_marker_decodes_the_same() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -453,9 +408,6 @@ fn parses_ffmpeg_duration() {
     assert_eq!(parse_ffmpeg_duration_seconds(stderr), Some(83.45));
 }
 
-/// A probe that states no size (ffprobe's `0x0` for a stream whose codec
-/// parameters it could not find) is kept as stated, unsized, with the
-/// frames and duration it did state; a sized probe is not unsized.
 #[test]
 fn ffprobe_metadata_keeps_a_zero_size_as_unsized() {
     let probed = |width, height| ProbedVideoInfo {
@@ -549,10 +501,6 @@ fn detects_video_temp_suffix_from_container_header() {
     assert_eq!(video_temp_suffix(b"unknown"), ".video");
 }
 
-/// The scratch file a decoder reads from is this process's own: in a
-/// directory that is not there (or not writable) the error is this
-/// process's fault, whatever bytes the request sent; the same bytes in a
-/// writable directory are written as they are.
 #[test]
 fn a_scratch_file_that_cannot_be_written_is_our_fault() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -568,12 +516,6 @@ fn a_scratch_file_that_cannot_be_written_is_our_fault() {
     assert_eq!(error.fault(), MediaFault::Internal);
 }
 
-/// A decode whose fallback failed too is judged by the fallback: on this
-/// process's own I/O it stays this process's fault, with both decoders'
-/// words kept; on the media it is the media's; a fallback that could not
-/// start judged nothing, so the first decoder's verdict on the clip
-/// stands and a corrupt clip stays the request's fault on a worker
-/// without the fallback decoder.
 #[test]
 fn a_failed_fallback_keeps_an_internal_origin() {
     let message = "first decoder failed: bad frame; fallback failed: no space left on device";
@@ -607,10 +549,6 @@ fn a_failed_fallback_keeps_an_internal_origin() {
     );
 }
 
-/// A reservation a loader was refused ends the decode: the fallback, which
-/// would decode the clip again, is never polled. Any other error of the
-/// loader runs the fallback, and a fallback that fails too names both
-/// decoders.
 #[tokio::test]
 async fn a_loader_refused_its_memory_starts_no_fallback() {
     let refused = super::out_of_memory("failed to reserve 4 frame records".to_string());
@@ -638,8 +576,6 @@ async fn a_loader_refused_its_memory_starts_no_fallback() {
 
 #[tokio::test]
 async fn a_sized_command_output_is_read_into_one_reservation() {
-    // The test binary listing its tests: a child every builder has, with the
-    // same output on every run.
     let list = || {
         let mut command =
             tokio::process::Command::new(std::env::current_exe().expect("test binary"));
@@ -747,8 +683,6 @@ async fn a_command_is_read_up_to_what_its_caller_can_use() {
         command.args(["-c", script]);
         command
     };
-    // One byte past the limit ends the run, long before the command ends
-    // or the process timeout does, and the command with it.
     let past_limit = run_video_command_output(shell("echo; exec sleep 60"), "sh", 0, 0);
     let error = tokio::time::timeout(std::time::Duration::from_secs(10), past_limit)
         .await
@@ -759,8 +693,6 @@ async fn a_command_is_read_up_to_what_its_caller_can_use() {
         "{error}"
     );
 
-    // More diagnostics than are kept: the rest is dropped, and the command
-    // is not held on its pipe.
     let noisy = shell("head -c 2000000 /dev/zero >&2");
     let output = run_video_command_output(noisy, "sh", 0, 1024)
         .await
@@ -769,8 +701,6 @@ async fn a_command_is_read_up_to_what_its_caller_can_use() {
     assert_eq!(output.stderr.len(), VIDEO_COMMAND_TEXT_BYTES);
 }
 
-/// A decoder that fails says why in its own text; the client reads one
-/// sentence for a failed external decode, none of that text.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_external_decode_answers_one_sentence() {
@@ -785,10 +715,6 @@ async fn a_failed_external_decode_answers_one_sentence() {
     );
 }
 
-/// A decoder this process cannot start is this process's fault, not the
-/// media's, whatever clip the request sent: the executable is not there,
-/// or is there but cannot be run; so is a backend this build does not
-/// have. The operator's words stay on the error.
 #[tokio::test]
 async fn a_decoder_that_cannot_start_is_our_fault() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1158,10 +1084,6 @@ fn sampled_frame_indices_preserve_min_frames_for_short_clips() {
 
 #[test]
 fn temporal_group_sampling_picks_the_reference_processors_frames() {
-    // The frames the Muse Spark family's reference video processor picks
-    // at its 2 fps rate (`torch.linspace(0, n - 1, count).long()` for
-    // `count = min(trunc(n x 2 / fps), cap, n)` aligned down to pairs),
-    // recorded from torch for these clips.
     let cfg = VideoFetchConfig {
         sampling: FrameSampling::TemporalGroups {
             frame_factor: 2,
@@ -1173,7 +1095,6 @@ fn temporal_group_sampling_picks_the_reference_processors_frames() {
         super::sampled_frame_indices(17, 8.0, cfg),
         vec![0, 5, 10, 16]
     );
-    // Shorter than one pair: every frame; one frame alone.
     assert_eq!(super::sampled_frame_indices(1, 30.0, cfg), vec![0]);
     assert_eq!(super::sampled_frame_indices(3, 30.0, cfg), vec![0, 2]);
     assert_eq!(super::sampled_frame_indices(45, 30.0, cfg), vec![0, 44]);
@@ -1194,7 +1115,6 @@ fn temporal_group_sampling_picks_the_reference_processors_frames() {
     assert_eq!(&ntsc[..6], &[0, 15, 31, 47, 63, 78]);
     assert_eq!(&ntsc[8..12], &[126, 142, 157, 173]);
     assert_eq!(&ntsc[16..], &[252, 268, 284, 300]);
-    // The reference classes' own 96-frame budget.
     let class_default = VideoFetchConfig {
         sampling: FrameSampling::TemporalGroups {
             frame_factor: 2,
@@ -1212,10 +1132,6 @@ fn temporal_group_sampling_picks_the_reference_processors_frames() {
 
 #[test]
 fn even_rounded_sampling_picks_the_reference_processors_frames() {
-    // The frames the Qwen3-VL family's reference video processor picks at
-    // its 2 fps rate, as the engine's own loader recorded them for these
-    // clips: trunc(duration x 2) frames, at least 4, never more than the
-    // clip has, at the nearest frames of an even spread (ties to even).
     let cfg = VideoFetchConfig {
         sampling: FrameSampling::EvenRounded,
         ..VideoFetchConfig::default()
@@ -1235,14 +1151,10 @@ fn even_rounded_sampling_picks_the_reference_processors_frames() {
     assert_eq!(ten_minutes.len(), 768);
     assert_eq!(&ten_minutes[..8], &[0, 19, 38, 56, 75, 94, 113, 131]);
     assert_eq!(ten_minutes[767], 14399);
-    // A clip shorter than the minimum gives each of its frames once.
     assert_eq!(super::sampled_frame_indices(1, 30.0, cfg), vec![0]);
     assert_eq!(super::sampled_frame_indices(3, 10.0, cfg), vec![0, 1, 2]);
 }
 
-/// A rate that is unknown is read as 24 frames a second, as the family's
-/// loader reads a container that states none: `trunc(frames / 24 x rate)`
-/// frames, not the maximum.
 #[test]
 fn even_rounded_sampling_reads_an_unknown_rate_as_24_frames_a_second() {
     let cfg = VideoFetchConfig {
@@ -1258,17 +1170,9 @@ fn even_rounded_sampling_reads_an_unknown_rate_as_24_frames_a_second() {
             "{unknown}"
         );
     }
-    // Five frames are less than a second at 24: the minimum of four stands.
     assert_eq!(super::sampled_frame_indices(5, 0.0, cfg), vec![0, 1, 3, 4]);
 }
 
-/// The frames the Qwen2-VL line's own video loader picks at its 2 fps rate,
-/// as that loader computes them (`torch.arange(0, total, total / count)`
-/// over `total / fps x 2` frames clamped to [4, 768], the count and the cap
-/// aligned down to whole temporal groups of two): the expected picks are
-/// that loader's code run on each clip's length and rate. A clip shorter
-/// than one group gets no frame, and so does a clip whose rate is unknown,
-/// which the loader refuses.
 #[test]
 fn stepped_group_sampling_picks_the_engine_loaders_frames() {
     let cfg = VideoFetchConfig {
@@ -1347,18 +1251,10 @@ fn stepped_group_sampling_picks_the_engine_loaders_frames() {
     assert_eq!(long.len(), 66, "1001 frames at 29.97 fps");
     assert_eq!(&long[..8], &[0, 15, 30, 45, 60, 75, 91, 106]);
     assert_eq!(long[65], 985);
-    // An unknown rate picks nothing: the loader refuses such a clip.
     assert_eq!(picks(150, 0.0), Vec::<usize>::new());
-    // The rule follows the loader: the container's claim, cut to the stream.
     assert!(cfg.sampling.follows_the_loader());
 }
 
-/// Under the stepped groups a decoded clip's rate is the one the engine's
-/// loader reports for its picks, `picks / total x source rate`, which the
-/// processor turns into the seconds per temporal group: 4 of 5 frames at 1
-/// fps are 0.8 fps (2.5 s a group), where the target-rate estimate says 2
-/// fps; 10 of 150 at 30 fps are the target 2 fps. The other rules keep the
-/// estimate.
 #[test]
 fn stepped_group_clips_report_the_loaders_sampled_rate() {
     let stepped = VideoFetchConfig {
@@ -1386,11 +1282,6 @@ fn stepped_group_clips_report_the_loaders_sampled_rate() {
     assert_eq!(super::clip_sample_fps(Some(&short), Some(5.0), even), 2.0);
 }
 
-/// The interval walk's clips report the rate of its picks the same way: a 1 s
-/// clip at 30 fps gives `[0, 29]`, 2 fps (1 s a group of two), where the
-/// target-rate estimate under the connector's bounds says 4 fps; an 800 s clip
-/// at 1 fps gives 800 picks, 1 fps, where the estimate says 0.96. Without a
-/// selection the estimate stands.
 #[test]
 fn interval_clips_report_the_loaders_sampled_rate() {
     let interval = VideoFetchConfig {
@@ -1412,15 +1303,6 @@ fn interval_clips_report_the_loaders_sampled_rate() {
     assert_eq!(super::clip_sample_fps(None, Some(1.0), interval), 4.0);
 }
 
-/// A container's frame claim sizes the interval walk's picks. A claim whose
-/// picks at source resolution cannot fit the decoded-bytes budget is refused
-/// with that budget's own error before any pick is held, and the count stops
-/// at the budget, so the claim's size is no cost: two billion frames at 30
-/// fps in full HD are refused after the budget's 172 picks, and the same
-/// claim in one-pixel frames or from an unsized probe after the picks the
-/// budget holds in records alone. A clip within the budget, the other rules
-/// (bounded by their caps) and an unknown rate (the bounded `Even` fallback)
-/// pass.
 #[test]
 fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks() {
     let interval = VideoFetchConfig {
@@ -1444,8 +1326,6 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
             "{total_frames} frames at {fps} fps: {refused:?}"
         );
     }
-    // The smallest frames and an unsized probe are bounded through the picks'
-    // records alone: the claim is refused, a clip within the budget passes.
     for frame_size in [3, 0] {
         let refused =
             super::ensure_video_picks_fit(1 << 31, 30.0, frame_size, interval, budget, None);
@@ -1463,9 +1343,8 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     assert!(
         super::ensure_video_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget, None).is_ok()
     );
-    // The boundary, pinned with a small budget and no allocation: at 1 fps
-    // every frame is a pick, so the count is the frame count; the records
-    // alone price an unsized pick at 128 bytes, a one-pixel pick at 131.
+    // At 1 fps every frame is a pick; the records alone price an unsized pick at 128 bytes, a
+    // one-pixel pick at 131.
     let small = 1usize << 20;
     let record_bytes = 5 * super::PICK_RECORD_BYTES;
     let request_budget = limited_video_budget(record_bytes);
@@ -1504,8 +1383,7 @@ fn budgeted_video_admits_bounded_pick_records_before_sampling() {
         loader_fps: Some(2.0),
         ..VideoFetchConfig::default()
     };
-    // Even repeats a single frame to its minimum. The loader's rate bounds
-    // the otherwise unlimited UpTo sampler to four picks for a 2 s clip.
+    // The loader's rate bounds the otherwise unlimited UpTo sampler to four picks for a 2 s clip.
     let bytes = 4 * super::PICK_RECORD_BYTES;
     for (total_frames, cfg) in [(1, even), (60, up_to)] {
         let limited = limited_video_budget(bytes - 1);
@@ -1568,9 +1446,6 @@ fn decoder_threads_share_cpu_budget_across_active_decodes() {
     assert_eq!(super::adaptive_decoder_threads(1, 0), 2);
 }
 
-/// Defense in depth for the video path: the tracker validates M3's range,
-/// but the decoder must reject a zero or off-grid cap itself, before it
-/// spends a decode on the clip, exactly as the image decoder does.
 #[tokio::test]
 async fn decode_video_rejects_an_invalid_long_side_cap() {
     let connector = MediaConnector::new(http_client_builder(), MediaConnectorConfig::default())
@@ -1595,10 +1470,6 @@ async fn decode_video_rejects_an_invalid_long_side_cap() {
     }
 }
 
-/// A URL of a scheme the connector does not fetch is refused in the
-/// connector's own words before any client is built for it, as a redirect to
-/// such a scheme is; the client library's builder error (its words, repeated
-/// through the error chain) never reaches the caller.
 #[tokio::test]
 async fn a_url_scheme_the_connector_does_not_fetch_is_refused_before_the_client() {
     let connector = MediaConnector::new(http_client_builder(), MediaConnectorConfig::default())
@@ -1625,7 +1496,6 @@ async fn a_url_scheme_the_connector_does_not_fetch_is_refused_before_the_client(
     }
 }
 
-/// The connector over a default client whose local media root is `root`.
 fn connector_with_local_root(root: Option<&Path>) -> MediaConnector {
     let config = MediaConnectorConfig {
         allowed_local_media_path: root.map(Path::to_path_buf),
@@ -1634,9 +1504,6 @@ fn connector_with_local_root(root: Option<&Path>) -> MediaConnector {
     MediaConnector::new(http_client_builder(), config).expect("connector")
 }
 
-/// With no local root configured every local path is refused, and before the
-/// file system is asked about it: a path that does not exist gets the same
-/// refusal, not an I/O error.
 #[tokio::test]
 async fn a_local_path_is_refused_without_a_configured_root() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1651,8 +1518,6 @@ async fn a_local_path_is_refused_without_a_configured_root() {
     );
 }
 
-/// A file under the root comes back as its canonical path, whatever way the
-/// caller spelled it.
 #[tokio::test]
 async fn a_local_path_under_the_root_comes_back_canonical() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1666,8 +1531,6 @@ async fn a_local_path_under_the_root_comes_back_canonical() {
     assert_eq!(canonical, root.join("a.bin"));
 }
 
-/// A path that starts under the root and climbs out of it resolves outside
-/// the root and is refused, in the caller's own spelling.
 #[tokio::test]
 async fn a_local_path_that_climbs_out_of_the_root_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1686,8 +1549,6 @@ async fn a_local_path_that_climbs_out_of_the_root_is_refused() {
     );
 }
 
-/// A link under the root is followed before the test of the root: one that
-/// points outside the root is refused.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_link_under_the_root_that_points_outside_is_refused() {
@@ -1710,8 +1571,6 @@ async fn a_link_under_the_root_that_points_outside_is_refused() {
     );
 }
 
-/// Retry diagnostic logs strip userinfo, query parameters (such as presigned
-/// URL signatures), and fragments from the URL and error summary.
 #[test]
 fn retry_logs_redact_url_credentials_and_query_string() {
     use std::time::Duration;

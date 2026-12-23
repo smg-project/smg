@@ -1,0 +1,27 @@
+shows: Under a consistent-hash scorer sixteen requests of one key that leave together all land on the one worker the key hashes to.
+
+workers:
+  # Three passes of 100 ms a request: the sixteen overlap.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: c
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: burst
+      count: 16
+      at_once: true
+      headers: { x-conv: talk-1 }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+
+expect:
+  # A pick that weighed the requests the burst already sent would spread
+  # them over the three.
+  - answers: { of: burst, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: ring }
+      is: 16

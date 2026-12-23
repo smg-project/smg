@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.rate_limits[1].refusal"
+  - "another answer than that of rate_limits[0]"
+  - "both state requests_per_minute"

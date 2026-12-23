@@ -1,0 +1,20 @@
+# The binding's own profile, stable, keeps to the first healthy worker;
+# its canary, next, takes the workers in turn for the requests whose
+# x-canary is on. The binding's label holds both to the workers that
+# state 65536.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+  labels: [max_model_len=65536]
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: stable
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }

@@ -1,0 +1,67 @@
+shows: A limit read from a stated window of two holds the third request, and a window stated at three places it.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  - state_load: { worker: a, load: { max_running_requests: 2 } }
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 40 passes of 250 ms: each runs 10 seconds.
+  - send:
+      as: ahead
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 2 }
+  # Two of a window of two. The mock's own window of 256 would read 2/256.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send:
+      as: behind
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: a, load: { max_running_requests: 3 } }
+  # Placed by the wider window, well before `ahead` ends.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 4000
+  - until:
+      metric: { name: smg_router_request_body_path_total, labels: { path: streamed }, is: 4 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

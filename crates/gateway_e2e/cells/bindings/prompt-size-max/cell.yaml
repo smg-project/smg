@@ -1,0 +1,22 @@
+shows: A binding with a prompt size's upper bound takes the short prompts alone; the long ones fall to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 2 and 3: a bound read the wrong way round would swap the totals.
+  - send: { as: short, count: 2, prompt_tokens: 500 }
+  - send: { as: long, count: 3, prompt_tokens: 2000 }
+
+expect:
+  - answers: { of: short, status: 200 }
+  - answers: { of: long, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: short }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: long }
+      is: 3
+  - received: { a: 5 }

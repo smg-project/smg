@@ -101,7 +101,6 @@ BASE = {
     "crates/symphony/Cargo.toml": manifest("smg-symphony", "1.10.1"),
     "crates/symphony/src/lib.rs": "pub fn parse() {}\n",
     "bindings/python/Cargo.toml": manifest("smg-python", "1.14.0-rc.1"),
-    "bindings/golang/Cargo.toml": manifest("smg-golang", "1.14.0-rc.1"),
     "bindings/python/pyproject.toml": '[project]\nname = "smg"\nversion = "1.14.0-rc.1"\n',
     "bindings/python/src/smg/version.py": '__version__ = "1.14.0-rc.1"\n',
     "deploy/helm/smg/Chart.yaml": (
@@ -178,7 +177,7 @@ def verdict(mod, crv, tree: Tree, head: str):
 def test_the_carriers_are_the_checkers_files_the_root_manifest_and_the_lock(mod, crv) -> None:
     kinds = mod.carriers(crv)
     expected = {c.version_file for c in (*crv.CRATES, *crv.PACKAGES)} | {
-        m.file for m in crv.MIRRORS
+        m.file for m in (*crv.MIRRORS, *crv.RETIRED_MIRRORS)
     }
     assert set(kinds) == expected | {"Cargo.toml", "Cargo.lock"}
     assert kinds["Cargo.lock"] == "lock" and kinds["Cargo.toml"] == "workspace"
@@ -234,6 +233,19 @@ def test_a_version_line_splits_around_its_version(mod) -> None:
 def test_a_bump_of_the_gateway_and_its_mirrors_is_version_only(mod, crv, tree: Tree) -> None:
     done = verdict(mod, crv, tree, tree.head(GATEWAY_BUMP))
     assert done.version_only
+    assert done.reason == "7 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2"
+
+
+def test_a_bump_on_a_release_line_that_still_carries_the_go_sdk_is_version_only(
+    mod, crv, tree: Tree
+) -> None:
+    go = "bindings/golang/Cargo.toml"
+    tree.put(go, manifest("smg-golang", "1.14.0-rc.1"))
+    tree.base = tree.commit("release/1.17's tree")
+    done = verdict(
+        mod, crv, tree, tree.head({**GATEWAY_BUMP, go: manifest("smg-golang", "1.14.0-rc.2")})
+    )
+    assert done.version_only, done.reason
     assert done.reason == "8 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2"
 
 
@@ -264,6 +276,57 @@ def test_the_lock_alone_moving_a_dependency_is_not(mod, crv, tree: Tree) -> None
     assert verdict(mod, crv, tree, tree.head({"Cargo.lock": bumped_format})).reason == (
         "Cargo.lock: a table other than the packages changed"
     )
+
+
+def test_a_lock_file_of_its_own_moving_a_workspace_crate_is_version_only(
+    mod, crv, tree: Tree
+) -> None:
+    """A bump refreshes a lock file outside the root that records a workspace crate by path (a
+    benchmark harness): it compares entry by entry, as the root's lock does, and only the
+    workspace crates' entries may move (another path package there is no workspace's own)."""
+    harness = "bench/harness/Cargo.lock"
+
+    def harness_lock(parser: str, serde: str = "1.0.1", external: str = "0.1.0") -> str:
+        return (
+            "version = 4\n\n"
+            + entry("external-tokenizer", external)
+            + entry("harness", "0.1.0", deps=("smg-symphony",))
+            + entry("serde", serde, registry=True)
+            + entry("smg-symphony", parser, deps=("serde",))
+        )
+
+    tree.base = tree.head({harness: harness_lock("1.10.1")})
+    done = verdict(mod, crv, tree, tree.head({harness: harness_lock("1.10.2")}))
+    assert done.version_only
+    assert done.reason == "1 file(s) move nothing but versions: 1.10.1 -> 1.10.2"
+    moved = tree.head({harness: harness_lock("1.10.1", serde="1.0.2")})
+    assert verdict(mod, crv, tree, moved).reason == (
+        f"{harness}: serde 1.0.1 -> 1.0.2: a dependency moved"
+    )
+    external = tree.head({harness: harness_lock("1.10.1", external="0.2.0")})
+    assert verdict(mod, crv, tree, external).reason == (
+        f"{harness}: external-tokenizer 0.1.0 -> 0.2.0: not a workspace crate"
+    )
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    ["", "version = 2\n", 'version = ""\n', 'version = "latest"\n'],
+    ids=["missing", "integer", "empty", "malformed"],
+)
+@pytest.mark.parametrize("side", ["head", "base"])
+def test_a_lock_move_needs_two_valid_versions(
+    mod, crv, tree: Tree, replacement: str, side: str
+) -> None:
+    harness = "bench/harness/Cargo.lock"
+    original = entry("smg-symphony", "2.0.0")
+    broken = original.replace('version = "2.0.0"\n', replacement)
+    before, after = (original, broken) if side == "head" else (broken, original)
+    tree.base = tree.head({harness: before})
+    head = tree.head({harness: after})
+    done = verdict(mod, crv, tree, head)
+    assert not done.version_only, done.reason
+    assert done.reason == f"{harness}: smg-symphony: invalid or missing version string"
 
 
 def test_a_dependency_pin_in_a_manifest_is_not(mod, crv, tree: Tree) -> None:
@@ -362,7 +425,7 @@ def test_the_command_line_exits_0_for_version_only_1_for_not_and_2_when_it_canno
     assert done.returncode == 0, done.stderr
     assert (
         done.stdout
-        == "version-only: 8 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2\n"
+        == "version-only: 7 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2\n"
     )
     # the head defaults to HEAD: the checkout is at the bump
     assert run(tree, tree.base).returncode == 0
@@ -384,7 +447,6 @@ CARD_AREAS = (
     "embeddings",
     "realtime",
     "agentic",
-    "go-bindings",
 )
 
 

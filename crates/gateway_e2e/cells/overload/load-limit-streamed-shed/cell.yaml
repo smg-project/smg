@@ -1,0 +1,47 @@
+shows: A binding with one send per ready worker sheds the next streamed request once, by its load limit.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
+
+script:
+  # Open sends disable retries. The 64 decode steps keep both sends in flight for the next placement.
+  - send:
+      as: first
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send:
+      as: second
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send: { as: over }
+
+expect:
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: "1" }
+  - received: { a: 1, b: 1 }
+  - metric:
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: batch }
+      is: 1
+  - metric:
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: batch }
+      is: 2
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 3
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 1
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1

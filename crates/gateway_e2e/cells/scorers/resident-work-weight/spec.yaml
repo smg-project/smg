@@ -1,0 +1,15 @@
+# The queue scorer favours `a` and resident work favours `b`. Each scorer
+# gives its favourite 1 and the other 0, so the heavier weight decides.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          unreported: missing-as-zero
+      - resident-work: { request_tokens: 0, weight: 3 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

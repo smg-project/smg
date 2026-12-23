@@ -1,19 +1,5 @@
-//! The decision engine: the stages run over one request's candidate workers,
-//! what a decision reads (the view) and what it returns, and the engine
-//! itself: the validated profiles and the ordered bindings over them.
-//! Behind the `in-process` feature, `InProcess` is the engine in a
-//! gateway's own process: it gives the gateway's own placement its pick
-//! over the gateway's worker objects, read in place.
-//!
-//! [`PromptHashes`] are the block hashes of a request's prompt, made under
-//! its [`HashSeeds`]. A caller writes them into the request facts of the
-//! view.
-//!
-//! The session table that a `sessions` rule reads lives in this folder too.
-//! So does the warm-up ruling: a stage applies it, and a host names a pool's
-//! warming rows by it. The encode class rule ([`EncodeClasses`]) lives
-//! under `framework`: a host derives by it which encoders hand to which
-//! prefills of the lists it lends.
+//! The decision engine: the stages run over one request's candidate workers, what a decision reads
+//! and returns, and the engine with its profiles and bindings.
 
 pub(crate) mod affinity_feed;
 pub(crate) mod decision;
@@ -22,14 +8,18 @@ pub(crate) mod decision_slot;
 pub(crate) mod demands;
 pub(crate) mod explain;
 pub(crate) mod framework;
+pub(crate) mod id_set;
 #[cfg(feature = "in-process")]
 pub(crate) mod in_process;
 #[cfg(feature = "in-process")]
 pub(crate) mod lease_events;
+pub(crate) mod masks;
 pub(crate) mod prefix_pass;
 pub(crate) mod prompt_hashes;
 #[cfg(feature = "in-process")]
 pub(crate) mod records;
+pub(crate) mod refused_places;
+pub(crate) mod selection;
 pub(crate) mod sticky_sessions;
 pub(crate) mod view;
 pub(crate) mod warm_up;
@@ -108,6 +98,8 @@ pub use in_process::{
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
+pub use refused_places::RefusedSet;
+pub use selection::{CacheAwareBranch, SelectionClass, SelectionOutcome};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
     SessionVerdict,
@@ -120,3 +112,26 @@ pub use view::{
     TEXT_BYTES_PER_TOKEN,
 };
 pub use warm_up::{WarmUpRule, WarmUpState};
+
+/// The count and rank lookup take bounded time regardless of list size.
+pub trait RefusedPlaces: std::fmt::Debug {
+    /// The size of the list behind this view.
+    fn list_size(&self) -> usize;
+
+    /// How many places the view marks refused. A concurrent update can make this a hint.
+    fn refused_count(&self) -> usize;
+
+    /// Look up open rank `rank` in list order, skipping `except`. If that rank is gone, return
+    /// `Err` with the number of open ranks observed, at most `rank`.
+    fn open_at(&self, except: Option<usize>, rank: usize) -> Result<usize, usize>;
+}
+
+#[cfg(feature = "in-process")]
+impl dyn RefusedPlaces + '_ {
+    pub(crate) fn with_open_count(&self, places: usize) -> Option<(&Self, usize)> {
+        if places != self.list_size() {
+            return None;
+        }
+        Some((self, places.saturating_sub(self.refused_count())))
+    }
+}

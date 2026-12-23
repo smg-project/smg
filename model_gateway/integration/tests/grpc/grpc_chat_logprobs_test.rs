@@ -1,9 +1,3 @@
-//! Chat Completions logprobs over a real gRPC worker connection: a unary
-//! response's `logprobs.content` has one entry per generated token, as the
-//! engine's own server returns them, and the stream carries the same entries
-//! chunk by chunk, each on the chunk's delta or on an empty delta when the
-//! chunk's text made none.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::body::to_bytes;
@@ -13,28 +7,23 @@ use serde_json::{json, Value};
 use smg::{
     config::{RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
-    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory},
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
     tenant::TenantKey,
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 
 use crate::{common, scripted_tokenizer, scripted_worker};
 
 const MODEL: &str = "chat-logprobs-model";
 
-/// The model's output, one chunk per token; the worker sends one more token
-/// that decodes to nothing, like an EOS token.
+/// The worker sends one more token that decodes to nothing, like an EOS token.
 const CHUNKS: &[&str] = &[
     "<think>", "check", " the", " map", "</think>", "Hello", " my", " friend", ".",
 ];
 
-/// A model of the channel format, which the gateway reads by its name: the
-/// thought on the analysis channel, the answer on the final one.
 const CHANNEL_MODEL: &str = "gpt-oss-logprobs-model";
 
-/// Its output, one chunk per token, the markers included; the worker sends
-/// one more token that decodes to nothing, like an EOS token.
 const CHANNEL_CHUNKS: &[&str] = &[
     "<|channel|>",
     "analysis",
@@ -54,8 +43,6 @@ const CHANNEL_CHUNKS: &[&str] = &[
     ".",
 ];
 
-/// A model the worker serves: its name, its output and the reasoning parser
-/// the gateway is started with (the one its name marks where `None`).
 struct Served {
     model: &'static str,
     chunks: &'static [&'static str],
@@ -74,15 +61,12 @@ const CHANNELS: Served = Served {
     reasoning_parser: None,
 };
 
-/// The `(token, logprob)` pairs of a chat response: a unary response's
-/// `logprobs.content`, or the logprobs of a stream's chunks, in order.
 #[expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted after the request"
 )]
-async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
+async fn served_router(served: &Served) -> (Box<dyn RouterTrait>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(
@@ -135,7 +119,19 @@ async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
         .unwrap();
     let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
     context.worker_registry.register(worker).unwrap();
-    let router = RouterFactory::create_router(&context).await.unwrap();
+    (
+        RouterFactory::create_router(&context).await.unwrap(),
+        server,
+    )
+}
+
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helper: failures should panic"
+)]
+async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
+    let (router, server) = served_router(served).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let request = serde_json::from_value(json!({
         "model": served.model, "max_tokens": 16, "stream": stream, "logprobs": true,
@@ -179,9 +175,8 @@ async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// The `(token, logprob)` pairs the worker generates for `chunks`: token
-/// `100 + i` (chunk `i`) reports logprob `-(i + 1)`; the last token decodes
-/// to nothing, like an EOS token.
+/// The `(token, logprob)` pairs the worker generates for `chunks`: token `100 + i` (chunk `i`)
+/// reports logprob `-(i + 1)`; the last token decodes to nothing, like an EOS token.
 fn every_token(chunks: &[&str]) -> Vec<(String, f64)> {
     chunks
         .iter()
@@ -191,11 +186,6 @@ fn every_token(chunks: &[&str]) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// A unary response's logprobs have one entry per generated token, as the
-/// engine's own server returns them: the reasoning and its delimiters, the
-/// content and the EOS token, in order; the stream carries the same entries
-/// (the opener's, the closer's and the EOS token's on empty deltas, since
-/// their chunks made no text delta).
 #[tokio::test]
 async fn unary_and_streamed_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHUNKS);
@@ -203,12 +193,43 @@ async fn unary_and_streamed_logprobs_cover_every_generated_token() {
     assert_eq!(chat_logprobs(&THINK_TAGS, true).await, every_token);
 }
 
-/// The same for a model of the channel format, read by its name: the logprob
-/// of every generated token reaches the client once, the channel markers and
-/// the thought included, unary and streamed (the markers' on empty deltas).
 #[tokio::test]
 async fn a_channel_format_models_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHANNEL_CHUNKS);
     assert_eq!(chat_logprobs(&CHANNELS, false).await, every_token);
     assert_eq!(chat_logprobs(&CHANNELS, true).await, every_token);
+}
+
+#[tokio::test]
+async fn a_responses_request_gets_the_scores_of_its_answer() {
+    let (router, server) = served_router(&THINK_TAGS).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let request = serde_json::from_value(json!({
+        "model": MODEL, "input": "Hello", "store": false, "max_output_tokens": 16,
+        "include": ["message.output_text.logprobs"], "top_logprobs": 1
+    }))
+    .unwrap();
+    let bytes = timeout(Duration::from_secs(30), async {
+        let response = router.route_responses(None, &tenant, request, MODEL).await;
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+    })
+    .await
+    .expect("responses response should finish");
+    server.abort();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let part = &body["output"][1]["content"][0];
+    assert_eq!(part["text"], "Hello my friend.", "{body}");
+    let answer = every_token(CHUNKS)
+        .into_iter()
+        .skip(5)
+        .take(4)
+        .map(|(token, logprob)| {
+            let bytes = token.as_bytes().to_vec();
+            let entry = json!({"token": token, "logprob": logprob, "bytes": bytes});
+            let mut row = entry.clone();
+            row["top_logprobs"] = json!([entry]);
+            row
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(part["logprobs"], json!(answer), "{body}");
 }

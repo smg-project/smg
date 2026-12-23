@@ -1,32 +1,5 @@
-//! The worker side of the workflows a host runs over its workers. This
-//! module holds the steps, the data they pass along and what they ask of
-//! their host.
-//!
-//! A host is the process that keeps the worker registry: a gateway, or a
-//! controller that registers the workers it finds. A step reads its host
-//! through [`WorkflowHost`]. A workflow's data is generic over the host, so
-//! the host's own steps can use its concrete type.
-//!
-//! With [`RemovalOrder::Registry`], a removal selects workers, drains them
-//! and removes them from the registry.
-//! With [`RemovalOrder::Door`], it selects workers and waits for them to
-//! settle between the host's drain and removal.
-//!
-//! Of a worker's registration it holds the data
-//! ([`WorkerRegistrationWorkflowData`]: what the steps pass along, with one
-//! slot for what the host's own steps keep between them) and the detection
-//! of how the worker is spoken to ([`DetectConnectionModeStep`]) and of
-//! the runtime it runs ([`DetectRuntimeStep`]), and the reads of what its
-//! engine reports about itself ([`DiscoverMetadataStep`]) and of its
-//! data-parallel shape ([`DiscoverDpInfoStep`]). [`CreateLocalWorkerStep`]
-//! builds workers from the spec and what detection found. These steps run
-//! in the order of [`worker_registration_workflow`]. A host uses
-//! [`RegistrationGates`] to name the steps of its own that detection or
-//! creation waits on.
-//!
-//! A workflow's order is this crate's: its step ids, timeouts and retries
-//! are written once, here. A host adds its own steps to a workflow by the
-//! engine's `depends_on`, on a step id this crate names.
+//! The worker side of the workflows a host runs over its workers: the steps, the data they pass
+//! along and what they ask of their host.
 
 mod create_worker;
 mod data;
@@ -48,9 +21,10 @@ mod runtimes;
 mod select;
 
 pub use create_worker::{
-    build_model_card, kv_transfer_value, labels_for_rank, model_card_for_labels, report_for_rank,
-    resolve_model_id, unnamed_grammar_start_warning, validate_constrained_decoding_label,
-    CreateLocalWorkerStep, CREATE_LOCAL_WORKER_STEP, DP_WIDTH_LABELS,
+    build_model_card, card_for_worker_labels, kv_transfer_value, labels_for_rank,
+    model_card_for_labels, report_for_rank, resolve_model_id, unnamed_grammar_start_warning,
+    validate_bootstrap_port_label, validate_constrained_decoding_label, CreateLocalWorkerStep,
+    CREATE_LOCAL_WORKER_STEP, DP_WIDTH_LABELS,
 };
 pub use data::{
     DpInfo, WorkerKind, WorkerList, WorkerRegistrationWorkflowData, WorkerRemovalWorkflowData,
@@ -64,8 +38,8 @@ pub use find_workers_to_remove::{FindWorkersToRemoveStep, WorkerRemovalRequest};
 pub use host::{require_host, WorkflowHost};
 pub use metadata::{discover_engine_labels, discover_engine_labels_guarded};
 pub use reach::{
-    grpc_health_answer, grpc_reachable_url, http_base_url, http_health_url, try_grpc_reachable,
-    try_http_reachable,
+    connect_grpc_for_probe, grpc_health_answer, grpc_reachable_url, http_base_url, http_health_url,
+    http_reachable_with, try_grpc_reachable, try_grpc_reachable_with, try_http_reachable,
 };
 pub use registration::{
     startup_attempts, worker_registration_workflow, RegistrationGates, DETECT_CONNECTION_MODE_STEP,

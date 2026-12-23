@@ -36,10 +36,6 @@ fn ids(object: &Arc<dyn Worker>) -> Vec<String> {
     object.models().into_iter().map(|card| card.id).collect()
 }
 
-/// A row's own thresholds as an object states them read back as the row
-/// stated them: every permille from one to a thousand comes back from
-/// its ratio, and 800 permille is the 0.8 an engine reports, not a value
-/// beside it. A row that names none states none.
 #[test]
 fn a_rows_thresholds_read_back_from_the_ratio_an_object_states() {
     for permille in 1..=1_000_u16 {
@@ -59,9 +55,6 @@ fn a_rows_thresholds_read_back_from_the_ratio_an_object_states() {
     assert_eq!(thresholds(&Overload::default()), OverloadUpdate::default());
 }
 
-/// A threshold a row states as none is one on the object: its state
-/// machine moves a worker at the first outcome there, and never by a
-/// count of zero.
 #[test]
 fn a_threshold_of_none_is_one_on_the_object() {
     let policy = HealthPolicy {
@@ -73,8 +66,6 @@ fn a_threshold_of_none_is_one_on_the_object() {
     assert_eq!((checks.failure_threshold, checks.success_threshold), (1, 1));
 }
 
-/// The table, row by row: each fact the object carries reads back from
-/// the field the table names, and what no row states stays unsaid.
 #[test]
 fn every_fact_the_table_carries_reads_back_from_the_objects_field() {
     let facts = WorkerFacts {
@@ -124,8 +115,6 @@ fn every_fact_the_table_carries_reads_back_from_the_objects_field() {
     assert!(made.engine_connector().is_none());
 }
 
-/// A row under its engine's own address that states a width is the
-/// engine whole: the object holds the width and no rank.
 #[test]
 fn a_row_under_its_engines_address_holds_its_width_and_no_rank() {
     let made = object(&row(WorkerFacts {
@@ -137,8 +126,6 @@ fn a_row_under_its_engines_address_holds_its_width_and_no_rank() {
     assert_eq!((made.dp_rank(), made.dp_size()), (None, Some(4)));
 }
 
-/// A row that is its own engine, and one that names none, dials its key
-/// and holds no rank; what the row leaves unsaid the object does too.
 #[test]
 fn a_row_of_one_rank_dials_its_key_and_holds_no_rank() {
     for (engine, dp_size) in [(URL, 1), ("", 1), (URL, 0)] {
@@ -203,8 +190,6 @@ fn a_rows_role_and_its_status_are_the_objects_own() {
     }
 }
 
-/// And a row whose checks are off keeps the status its row holds: the
-/// object's own rule for one (ready at once) is not the store's.
 #[test]
 fn a_policy_in_milliseconds_is_checked_in_whole_seconds_and_never_none() {
     for (milliseconds, seconds) in [(0, 1), (1, 1), (1_000, 1), (1_001, 2), (60_000, 60)] {
@@ -246,9 +231,6 @@ fn a_row_of_no_model_is_a_wildcard_and_a_runtime_unknown_is_unspecified() {
     assert_eq!(made.metadata().spec.runtime_type, RuntimeType::Unspecified);
 }
 
-/// A row's card is the one a registration builds from the same labels: the
-/// parsers a row names by label stand on the object's card, and a row that
-/// names none leaves both unset.
 #[test]
 fn a_rows_card_carries_the_parsers_its_labels_name() {
     let made = object(&row(WorkerFacts {
@@ -292,6 +274,40 @@ fn an_object_states_the_running_window_that_its_rows_labels_name() {
     assert_eq!(by_its_fact.max_running_requests(), None);
 }
 
+/// A rank row states its base before its cards are built, so a card's warning
+/// names the row by its own address. No URL door holds a row: a userinfo
+/// before a host of digits is masked.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rows_skipped_context_window_label_is_warned_of_under_the_rows_masked_address() {
+    use crate::engine::framework::admission::edges::tests::logged;
+    let labelled = |facts: WorkerFacts| {
+        row(WorkerFacts {
+            models: vec!["m".to_string()],
+            labels: BTreeMap::from([
+                ("context_length".to_string(), "abc".to_string()),
+                ("max_model_len".to_string(), "4096".to_string()),
+            ]),
+            ..facts
+        })
+    };
+    let rank = labelled(WorkerFacts {
+        engine: "grpc://engine:9000".to_string(),
+        dp_rank: 1,
+        dp_size: 2,
+        ..at("grpc://engine:9000@1")
+    });
+    let text = logged(|| {
+        assert_eq!(object(&rank).context_length("m"), Some(4096));
+        object(&labelled(at("http://token@2130706433")));
+    });
+    assert!(!text.contains("token"), "{text}");
+    for named in ["grpc://engine:9000@1", "http://***@2130706433"] {
+        let line = format!("worker={named} label=context_length");
+        assert!(text.contains(&line), "{named}: {text}");
+    }
+}
+
 /// What a row's cards cost is held to a number, whatever its labels say. A
 /// `num_labels` label within the bound makes the label map a registration
 /// makes. One that asks for more class labels than the cards of a row hold
@@ -329,13 +345,6 @@ fn a_rows_cards_hold_a_bounded_count_of_class_labels() {
     }
 }
 
-/// A row holds its worker's KV connector as a label. The object built of a
-/// pair's row states it in its own field, as a registration takes it out
-/// of the labels. With the host its address gives and the port it states,
-/// that is what a host's dispatch reads a pair's handoff from. The object
-/// states each as the worker crate's own builder does for a registration
-/// of the same worker, and the reading of it gives the row's labels back.
-/// An empty label names no connector and stays a label.
 #[test]
 fn a_pair_rows_connector_label_is_its_objects_connector() {
     let key = "grpc://pair-host:9000";
@@ -361,8 +370,6 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
         let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
         assert_eq!(spec.labels, tier, "the connector's label left the labels");
 
-        // The builder a registration ends in, given the connector it took
-        // out of the labels.
         let registered = <BasicWorkerBuilder>::new(key)
             .worker_type(kind)
             .connection_mode(ConnectionMode::Grpc)
@@ -376,14 +383,10 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
         assert_eq!(spec.bootstrap_port, theirs.bootstrap_port);
         assert_eq!(spec.labels, theirs.labels);
 
-        // The reading of the object states the row's labels again.
         let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
         assert_eq!(read.labels, stated.labels);
     }
 
-    // Row to object to row states every label of the row again, the
-    // connector's among the other KV transfer and pairing labels. An empty
-    // one names no connector and stays a label.
     for connector in ["NixlConnector", ""] {
         let stated = WorkerFacts {
             role: Role::Prefill,
@@ -405,7 +408,6 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
         let named = (!connector.is_empty()).then_some(connector);
         assert_eq!(spec.kv_connector.as_deref(), named);
         assert_eq!(spec.labels.contains_key("kv_connector"), named.is_none());
-        // The engine id's label names an id, and leaves for its field too.
         assert_eq!(spec.kv_engine_id.as_deref(), Some("engine-1"));
         let left = named.iter().count() + 1;
         assert_eq!(spec.labels.len(), stated.labels.len() - left);
@@ -414,13 +416,6 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
     }
 }
 
-/// A row holds its worker's KV transfer engine id as a label. The object
-/// built of the row is built with it, as a registration takes it out of
-/// the labels: its own field states it and it is the id in force, which a
-/// host's handoff to the worker is minted for. The reading of the object
-/// gives the row's labels back, and once another id is in force on the
-/// object the reading states that one. An empty label names no id and
-/// stays a label.
 #[test]
 fn a_rows_engine_id_label_is_its_objects_engine_id() {
     let key = "grpc://pair-host:9000";
@@ -445,8 +440,6 @@ fn a_rows_engine_id_label_is_its_objects_engine_id() {
     let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
     assert_eq!(spec.labels, tier, "both labels left the labels");
 
-    // The builder a registration ends in, given what it took out of the
-    // labels.
     let registered = <BasicWorkerBuilder>::new(key)
         .worker_type(WorkerType::Prefill)
         .connection_mode(ConnectionMode::Grpc)
@@ -461,7 +454,6 @@ fn a_rows_engine_id_label_is_its_objects_engine_id() {
     assert_eq!(made.kv_engine_id(), registered.kv_engine_id());
     assert_eq!(spec.labels, theirs.labels);
 
-    // The reading states the row's labels again, then the id in force.
     let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
     assert_eq!(read.labels, stated.labels);
     assert!(made.refresh_kv_engine_id(Some("engine-2".to_string())));
@@ -481,16 +473,6 @@ fn a_rows_engine_id_label_is_its_objects_engine_id() {
     assert_eq!(read.labels, empty.labels);
 }
 
-/// A controller's number of a row's wire is one number for one runtime
-/// over one transport. Two rows have one number exactly where their
-/// objects state one runtime and speak one wire: over every runtime's
-/// name, a name no runtime has and no name at all, and over every set of
-/// wires. No number is under [`WIRE_NUMBERS_FROM`]: none is zero, which
-/// states none, and none is a number of a registering party's own.
-///
-/// The number goes out on the wire, so each runtime's part of it and each
-/// transport's are their own by name: neither moves with the order of the
-/// worker crate's lists.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {

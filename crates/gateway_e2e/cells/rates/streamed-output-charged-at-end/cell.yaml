@@ -1,0 +1,43 @@
+shows: A streamed answer's output tokens are charged to the budget at the stream's end, so the request after the debt is refused.
+
+workers:
+  # Each answer states 600 output tokens. The worker's chat stream
+  # carries no usage frame; a generate stream's last frame states the
+  # answer's tokens, as the engines' does.
+  - name: a
+    args: [--output-tokens, "600"]
+
+script:
+  # A check that wanted room for the cap of 800 would refuse the second.
+  - send:
+      as: streamed
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 800 }, stream: true }
+  - send:
+      as: over
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 800 }, stream: true }
+
+expect:
+  # The first stream's end leaves 400, so the second passes. Its end
+  # leaves a debt of 200, which refuses the third. Were a stream's
+  # output not charged, the budget would stand whole and the third
+  # would pass.
+  - answers:
+      of: streamed
+      status: 200
+      worker: { a: 2 }
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: refused, amount: output_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      is: 1200

@@ -62,3 +62,15 @@ cell = "rate-limit"
 metric = "ns_added_per_decision"
 under = 1000
 note = "With one caller, a rate limit adds under 1 microsecond to a decision."
+
+[[bar]]
+cell = "half-full"
+metric = "ns_added_per_decision"
+under = 1000
+note = "With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open (`docs/design-engine.md`)."
+
+[[bar]]
+cell = "all-but-one-full"
+metric = "ns_added_per_decision"
+under = 1000
+note = "With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open (`docs/design-engine.md`)."

@@ -1,11 +1,7 @@
-//! The `prefix_hash` policy: how it is composed, and how a request's prefix is
-//! keyed.
-//!
-//! The ring and its scorer (`ConsistentHash`) live in `consistent_hashing`:
-//! one scorer serves both policies, and it reads the prefix through this file.
-
 use std::fmt;
 
+#[cfg(any(feature = "controller", test))]
+use crate::engine::view::{HashKind, TEXT_BYTES_PER_TOKEN};
 use crate::{
     document::spec::{
         BoundedLoadParams, ConsistentHashParams, KeySourceSpec, ProfileSpec, ScoreStage,
@@ -15,18 +11,12 @@ use crate::{
     policies::{cache_aware::Gates, standard_filters},
 };
 
-/// How the `prefix_hash` policy is composed: its filters, its scorers and its
-/// picker.
+/// A session key takes precedence unless derived from the request ID. Without a leading
+/// key, try prompt boundaries deepest first, or up to 256 tokens if none is reached.
+/// Skip owners over the load bound. With no eligible owner, prefer the fewest requests in flight.
+/// Score the whole pool to include the owner. Its quarter-point lead over the next
+/// member outweighs the full one-point count range at any ring weight above four.
 pub(crate) fn profile() -> ProfileSpec {
-    // The ring owner of the request's key: its routing key, else its
-    // prefix at 256 tokens. An owner past the bounded-load rule is
-    // passed over and a request with no key has no owner: the
-    // fewest requests in flight take both. The ring's weight is by
-    // arithmetic: an owner leads the ring's next member by a
-    // quarter of the stage's score and the count ranges over one
-    // whole score, so any weight past four keeps a kept owner above
-    // the least loaded worker. The pick names no sample: the owner
-    // must be among the rows scored, so the pool is read whole.
     ProfileSpec {
         filter: standard_filters(),
         score: vec![
@@ -48,18 +38,11 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// The headers the `prefix_hash` policy reads a request's routing key from, in
-/// order. `header` makes one source from a header's name and whether the
-/// header tells one client from another.
 pub(crate) fn key_sources(header: impl Fn(&str, bool) -> KeySourceSpec) -> Vec<KeySourceSpec> {
     vec![header(MANUAL_SESSION_HEADER, false)]
 }
 
-/// The key of a request's prefix at a depth of `tokens`: the fold of its
-/// block hashes through its last whole block at or under that depth, `0`
-/// where it carries no block that shallow. A request shorter than the
-/// depth is keyed through its own last whole block, and so is one whose
-/// hashes the host capped short of the depth.
+/// Fold through the last whole block available within `tokens`, or return `0` for none.
 pub(crate) fn prefix_key(tokens: u32, gates: Gates, facts: &RequestFacts<'_>) -> u64 {
     let depth = gates.whole_blocks(tokens, facts) as usize;
     match depth.min(facts.block_hashes.len()) {
@@ -68,40 +51,23 @@ pub(crate) fn prefix_key(tokens: u32, gates: Gates, facts: &RequestFacts<'_>) ->
     }
 }
 
-/// The key of the request's first `blocks` blocks, one at least, which it
-/// carries: the fold of their hashes under its cache namespace
-/// ([`fold_block`]), one multiplication a block.
-// Out of line: a request with nothing to hash carries no part of the loop.
+/// `blocks` must be positive and available.
 #[inline(never)]
 fn folded(facts: &RequestFacts<'_>, blocks: usize) -> u64 {
     let hashes = facts.block_hashes[..blocks].iter();
     hashes.fold(facts.namespace_seed, |key, &hash| fold_block(key, hash))
 }
 
-/// The characters of a text that count as one token where a head of it is
-/// cut, as the gateway's own policy counts them
-/// (`model_gateway/src/policies/prefix_hash.rs`, line 119 at 882be6f4f).
+/// Match the gateway's `prefix_hash` when cutting text heads.
 const CHARS_PER_TOKEN: usize = 4;
 
-/// What a lender's ring is asked the place of under the prefix form of the
-/// ring ([`LentRing::head_position`]): a head of the request's prompt, or
-/// its routing value. A head is a part of the request's own ids or text:
-/// nothing is copied for it.
-///
-/// [`LentRing::head_position`]: crate::policies::consistent_hashing::LentRing::head_position
+/// A prompt prefix or routing value borrowed for
+/// [`LentRing::head_position`](crate::policies::consistent_hashing::LentRing::head_position).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Head<'a> {
-    /// The first token ids of a tokenized prompt. The bytes a lender's
-    /// recipe reads are each id's four bytes in the machine's order, one id
-    /// after the other: the gateway's own policy casts the ids in place
-    /// (`model_gateway/src/policies/prefix_hash.rs`, lines 145 and 178 at
-    /// 882be6f4f).
+    /// Leading token IDs. Read each as four native-endian bytes in sequence, as the gateway does.
     Tokens(&'a [u32]),
-    /// The leading text of a prompt that carries no token ids, cut on a
-    /// character's edge, and the whole text of a routing value, which
-    /// leads every prompt (the same file, lines 358 to 360). A recipe
-    /// reads its bytes.
     Text(&'a str),
 }
 
@@ -115,12 +81,8 @@ impl fmt::Debug for Head<'_> {
     }
 }
 
-/// How a prefix-form stage cuts a request into the heads it is placed by
-/// on a ring its caller lends
-/// ([`Scorer::places_by_heads`](crate::engine::framework::Scorer::places_by_heads)).
-///
-/// The rule gains fields: code outside this crate makes it by
-/// [`HeadRule::new`], and matches it with `..`.
+/// Prompt heads for [`Scorer::places_by_heads`](crate::engine::Scorer::places_by_heads) on a
+/// lent ring. Fields may be added. Outside this crate, use [`HeadRule::new`] and match with `..`.
 ///
 /// ```
 /// use smg_grand_central::policies::prefix_hash::HeadRule;
@@ -135,17 +97,12 @@ impl fmt::Debug for Head<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeadRule<'a> {
-    /// The depth in tokens of the one head of a prompt that reaches no
-    /// boundary.
     pub depth: u32,
-    /// The view's boundaries in tokens, ascending: a prompt has a head at
-    /// each one it reaches.
     pub boundaries: &'a [u32],
 }
 
 impl<'a> HeadRule<'a> {
-    /// The rule of a head `depth` tokens deep and of the view's
-    /// `boundaries`, ascending.
+    /// Supply `boundaries` in ascending order.
     #[must_use]
     pub const fn new(depth: u32, boundaries: &'a [u32]) -> Self {
         Self { depth, boundaries }
@@ -153,18 +110,8 @@ impl<'a> HeadRule<'a> {
 }
 
 impl HeadRule<'_> {
-    /// The heads of a prompt as the gateway's own `prefix_hash` asks its
-    /// ring about them, each handed to `state`, the shallowest first
-    /// (`model_gateway/src/policies/prefix_hash.rs`, lines 143 to 205 and
-    /// 361 to 386 at 882be6f4f). Token ids lead a text, and an empty list
-    /// of either is none. A prompt has a head at each boundary it reaches.
-    /// One that reaches none has one head, of the rule's depth, and is its
-    /// own head where it is shorter. A text is measured at four characters
-    /// a token and cut on a character's edge. A prompt with nothing to
-    /// read has no head. The gateway tries the deepest head
-    /// first: what states the heads' places turns the list round, as the
-    /// one call does, and a host that writes a request's facts itself
-    /// cuts its heads here.
+    /// Hosts building request facts must use this cut and reverse the positions to match the
+    /// gateway's deepest-first lookup.
     pub fn heads<'a>(
         self,
         tokens: Option<&'a [u32]>,
@@ -189,12 +136,10 @@ impl HeadRule<'_> {
                 let mut read = 0usize;
                 for &at in self.boundaries {
                     let budget = (at as usize).saturating_mul(CHARS_PER_TOKEN);
-                    // The boundary's last character, where the text holds it.
                     if budget > read && chars.nth(budget - read - 1).is_none() {
                         break;
                     }
-                    // A boundary that does not ascend leaves the text
-                    // where it was read to, as the gateway's own cut does.
+                    // Like the gateway, never rewind text for a nonascending boundary.
                     read = read.max(budget);
                     stated = true;
                     let behind = chars.clone().next();
@@ -211,25 +156,54 @@ impl HeadRule<'_> {
             _ => {}
         }
     }
+
+    /// Whether `self` and `other` (ascending `boundaries`) emit the same [`Self::heads`] for an
+    /// unkeyed prompt of wire size `size` (`kind`) that stated `positions` ring places.
+    #[cfg(any(feature = "controller", test))]
+    pub(crate) fn cuts_alike(
+        self,
+        other: Self,
+        size: u32,
+        kind: HashKind,
+        positions: usize,
+    ) -> bool {
+        if self == other {
+            return true;
+        }
+        let (text, size) = (kind == HashKind::Text, u64::from(size));
+        let (chars, bytes) = (CHARS_PER_TOKEN as u64, u64::from(TEXT_BYTES_PER_TOKEN));
+        let max_chars = (size + 1) * bytes - 1;
+        let cap = if text { max_chars / chars } else { size };
+        let end = |list: &[u32]| list.partition_point(|&at| u64::from(at) <= cap);
+        let self_b = &self.boundaries[..end(self.boundaries)];
+        let other_b = &other.boundaries[..end(other.boundaries)];
+        if positions == 0 || (!text && size == 0) || self_b != other_b {
+            return false;
+        }
+        let shallow = u64::from(self.depth.min(other.depth));
+        // UTF-8 chars are at most 4 bytes, so text holds at least `size * bytes / 4` chars.
+        let min_tokens = size * bytes / (4 * chars);
+        let same = match self_b.first() {
+            Some(&first) => {
+                !text
+                    || (positions > 1 && self_b.len() > 1)
+                    || u64::from(first) <= shallow.max(min_tokens)
+            }
+            None if text => max_chars <= shallow * chars,
+            None => size <= shallow,
+        };
+        self.depth == other.depth || same
+    }
 }
 
-/// The prefix form of the ring: how a request with no routing key is keyed.
 #[derive(Debug)]
 pub(crate) struct Prefix {
-    /// The depth in tokens such a request is keyed at when it reaches no
-    /// boundary.
     pub(crate) tokens: u32,
-    /// The gates that hold the view's block size.
     pub(crate) gates: Gates,
-    /// The view's boundaries in tokens, ascending.
     pub(crate) boundaries: Box<[u32]>,
 }
 
 impl Prefix {
-    /// The request's prefix at `boundary`, where it reaches it: the fold
-    /// through the boundary's last whole block ([`folded`]), made when the
-    /// boundary's turn comes. A request reaches a boundary by carrying
-    /// that block.
     pub(crate) fn at(&self, boundary: u32, facts: &RequestFacts<'_>) -> Option<u64> {
         let blocks = self.gates.whole_blocks(boundary, facts) as usize;
         let reached = blocks != 0 && blocks <= facts.block_hashes.len();

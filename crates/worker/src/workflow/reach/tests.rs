@@ -1,5 +1,3 @@
-//! The reach helpers' cases.
-
 use std::{
     future::pending,
     sync::{
@@ -14,7 +12,7 @@ use tonic::service::Routes;
 use super::*;
 use crate::{
     connection::client_factory::worker_client_builder,
-    test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
+    test_support::{CountingConnector, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     worker::HttpPoolConfig,
     workflow::host::{
         testing::{worker_client, ProbingHost},
@@ -30,8 +28,6 @@ impl Drop for DropFlag {
     }
 }
 
-/// `app` served on a listener of its own, over HTTP/1.1 and over HTTP/2 by
-/// prior knowledge, at the address answered: one that states no scheme.
 async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -47,8 +43,6 @@ async fn serve(app: axum::Router) -> String {
     address.to_string()
 }
 
-/// A worker-directed client that speaks HTTP/2 by prior knowledge, as the
-/// detection step's probe does where the host speaks HTTP/2 to its workers.
 fn http2_client() -> Arc<Client> {
     ProbingHost::new(true, ScriptedConnector::default())
         .worker_client_cache()
@@ -56,7 +50,6 @@ fn http2_client() -> Arc<Client> {
         .expect("a client")
 }
 
-/// A health route that answers 200 under the one header `name: value`.
 fn health_under(name: &'static str, value: &'static str) -> axum::Router {
     let answer = move || async move { ([(name, value)], "ok") };
     axum::Router::new().route("/health", axum::routing::get(answer))
@@ -84,9 +77,6 @@ fn http_health_url_rejects_grpc_schemes() {
     assert!(http_health_url("grpcs://localhost:30001").is_err());
 }
 
-/// An address registered with a query, at a port nobody listens on: the
-/// failure does not repeat the query. The HTTP client's own error text
-/// ends with the request URL, the query kept.
 #[tokio::test]
 async fn a_failed_http_probe_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -99,11 +89,6 @@ async fn a_failed_http_probe_goes_without_the_clients_url() {
     assert!(!err.contains("s3cret"), "{err}");
 }
 
-/// A gRPC server answers the health route's GET with the HTTP status 200
-/// and states its refusal in its headers: the case's server is a gRPC
-/// server's own router, with no service. Its port is no HTTP worker's,
-/// asked over HTTP/2 by prior knowledge or over HTTP/1.1. The refusal says
-/// why and names no part of the request.
 #[tokio::test]
 async fn a_grpc_servers_answer_is_no_http_workers() {
     let address = serve(Routes::default().into_axum_router()).await;
@@ -119,11 +104,6 @@ async fn a_grpc_servers_answer_is_no_http_workers() {
     }
 }
 
-/// Either header marks a 2xx answer as a gRPC server's: a gRPC content
-/// type, whatever codec it names and in any case, or a gRPC status, a
-/// healthy one too. A health route that answers 200 under neither is an
-/// HTTP worker's, as it was: so is one whose content type only begins like
-/// the gRPC one, and one whose header only ends like the status's name.
 #[tokio::test]
 async fn either_grpc_header_marks_an_answer_and_no_other_does() {
     let client = worker_client();
@@ -142,15 +122,10 @@ async fn either_grpc_header_marks_an_answer_and_no_other_does() {
     }
 }
 
-/// A health route that answers every request with `status`, and a
-/// `Location` where `status` is a redirect.
 fn health_answering(status: StatusCode) -> axum::Router {
     axum::Router::new().fallback(move || async move { (status, [(LOCATION, "/elsewhere")]) })
 }
 
-/// A worker client follows no redirect, so a health route that answers with
-/// one has given no health answer: the probe fails on it, as on any answer
-/// but a 2xx, and passes on a 2xx.
 #[tokio::test]
 async fn a_redirect_answer_of_the_health_route_is_not_reachable() {
     let client = worker_client_builder().build().expect("a worker client");
@@ -182,10 +157,6 @@ fn grpc_reachable_url_accepts_grpc_grpcs_and_bare_urls() {
     );
 }
 
-/// A scheme refusal names the address masked: a secret in the URL's
-/// userinfo reaches no failure message through it (the detection step's
-/// auto-detect arm runs both probes and appends their refusals to its
-/// failure message).
 #[test]
 fn a_scheme_refusal_names_the_address_masked() {
     for refusal in [
@@ -202,20 +173,12 @@ fn a_scheme_refusal_names_the_address_masked() {
     assert!(unknown.contains("'ftp'"), "{unknown}");
 }
 
-/// A scheme is read at the start of an address alone. An address with
-/// none may hold a `://` further in, in a path or a query: both probes
-/// dial it as they dial any address with no scheme. Read as a scheme,
-/// what stood before that `://` was refused by name, a userinfo in it,
-/// in the detection step's failure message, which a log line carries.
-/// A word of scheme characters is a scheme, known or not, and one the
-/// probes do not know is still refused by name.
 #[test]
 fn a_scheme_is_read_at_the_start_of_a_probed_address_alone() {
     for url in [
         "user:secret@10.0.0.11:8000/a://b",
         "10.0.0.11:8000/a://b",
         "10.0.0.11:8000/proxy/http://backend:9000",
-        "decode.internal:8000/v1?next=http://x",
     ] {
         assert_eq!(
             http_health_url(url).as_deref(),
@@ -228,6 +191,16 @@ fn a_scheme_is_read_at_the_start_of_a_probed_address_alone() {
             "{url}"
         );
     }
+
+    let url = "decode.internal:8000/v1?next=http://x";
+    assert_eq!(
+        http_health_url(url).as_deref(),
+        Ok("http://decode.internal:8000/v1/health?next=http://x")
+    );
+    assert_eq!(
+        grpc_reachable_url(url).as_deref(),
+        Ok("grpc://decode.internal:8000/v1?next=http://x")
+    );
 
     let unknown = http_health_url("X-tls+v1.2://user:secret@worker:3000").unwrap_err();
     assert!(!unknown.contains("secret"), "{unknown}");
@@ -285,9 +258,6 @@ fn the_not_healthy_error_carries_the_engines_reason_when_it_gives_one() {
     );
 }
 
-/// An endpoint whose dial fails is asked no health call. The reach ends at
-/// the dial with its reason, so an unreachable worker costs one dial and no
-/// connect a runtime.
 #[tokio::test]
 async fn a_dial_that_fails_asks_no_connect() {
     let connector = ScriptedConnector::default().refusing_the_dial("nothing listens there");
@@ -300,10 +270,6 @@ async fn a_dial_that_fails_asks_no_connect() {
     assert_eq!(connector.connects(), 0);
 }
 
-/// An engine that answers its health call but reports itself not healthy
-/// (its model still loading, say) is not reachable yet. The single check
-/// fails with the engine's reason, the fan-out names the runtime before that
-/// reason, and both pass once the engine reports healthy.
 #[tokio::test]
 async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     let (runtime, another) = (GRPC_RUNTIMES[4], GRPC_RUNTIMES[0]);
@@ -322,8 +288,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime, None)
-        .await
+    let err = require_healthy(&answer)
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
         err,
@@ -343,20 +308,17 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime, None)
+    let answer = grpc_health_answer(&connector, url, 5, runtime)
         .await
-        .expect("a healthy engine passes the probe");
+        .expect("the engine answers");
+    require_healthy(&answer).expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)
         .await
         .expect("a healthy engine is reachable");
 }
 
-/// Revoking a plaintext `InferencePool` policy while `connect_grpc` is in
-/// flight must abort before sending the `health_answer` RPC in both
-/// `grpc_health_answer_guarded` and `try_grpc_reachable_guarded`, returning
-/// `POOL_TLS_SUPERSEDED` so registration fails closed without retrying.
-#[tokio::test]
-async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_connect() {
+#[tokio::test(start_paused = true)]
+async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
     use std::{
         collections::{HashMap, HashSet},
         sync::{
@@ -367,24 +329,47 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
     };
 
     use async_trait::async_trait;
+    use wfaas::{StepExecutor, StepId, WorkflowError};
 
     use crate::{
         common_proto::KvEventBatch,
         connection::{
             backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-            engine::{AdminAnswer, EngineConnection, ZmqLink},
+            engine::{AdminAnswer, EngineConnection, LoadRecordStream, ZmqLink},
+            http_client::STALE_POOL_TLS_POLICY,
         },
         inference_pool::InferencePoolKey,
         worker::{ProfileOptions, WorkerLoadResponse},
+        workflow::{
+            metadata::fetch_grpc_metadata_guarded, DetectConnectionModeStep,
+            WorkerRegistrationWorkflowData, DETECT_CONNECTION_MODE_STEP,
+        },
     };
 
-    #[derive(Debug)]
-    struct CountingHealthEngine {
+    type Registration = WorkerRegistrationWorkflowData<ProbingHost>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Revoke {
+        Connect,
+        ConnectFailure,
+        Health,
+        HealthSuccess,
+        HealthTimeout,
+        ModelInfo,
+        ServerInfo,
+        Never,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Probe {
+        registry: Arc<PoolBackendTlsRegistry>,
+        remaining: Arc<AtomicUsize>,
         health_calls: Arc<AtomicUsize>,
+        revoke: Revoke,
     }
 
     #[async_trait]
-    impl EngineConnection for CountingHealthEngine {
+    impl EngineConnection for Probe {
         fn carries_admin_calls(&self) -> bool {
             false
         }
@@ -395,10 +380,20 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
 
         async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
             self.health_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(HealthAnswer {
-                healthy: true,
-                message: String::new(),
-            })
+            if matches!(
+                self.revoke,
+                Revoke::Health | Revoke::HealthSuccess | Revoke::HealthTimeout
+            ) {
+                self.registry.replace(HashMap::new());
+            }
+            match self.revoke {
+                Revoke::HealthTimeout => pending().await,
+                Revoke::HealthSuccess => Ok(HealthAnswer {
+                    healthy: true,
+                    message: String::new(),
+                }),
+                _ => Err(tonic::Status::unavailable(STALE_POOL_TLS_POLICY)),
+            }
         }
 
         async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
@@ -418,11 +413,16 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
         }
 
         async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-            Err(tonic::Status::unimplemented("unused"))
+            if self.revoke == Revoke::ModelInfo {
+                self.registry.replace(HashMap::new());
+                return Err(tonic::Status::unavailable(STALE_POOL_TLS_POLICY));
+            }
+            Ok(HashMap::new())
         }
 
         async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-            Err(tonic::Status::unimplemented("unused"))
+            self.registry.replace(HashMap::new());
+            Err(tonic::Status::unavailable(STALE_POOL_TLS_POLICY))
         }
 
         async fn subscribe_kv_events(
@@ -432,31 +432,29 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
             Err(tonic::Status::unimplemented("unused"))
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
     }
 
-    #[derive(Debug)]
-    struct RevokingConnector {
-        registry: Arc<PoolBackendTlsRegistry>,
-        health_calls: Arc<AtomicUsize>,
-    }
-
     #[async_trait]
-    impl EngineConnector for RevokingConnector {
+    impl EngineConnector for Probe {
         async fn connect_grpc(
             &self,
             _: &str,
             _: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, String> {
-            self.registry
-                .replace_snapshot(HashMap::new(), HashSet::new());
-            Ok(Arc::new(CountingHealthEngine {
-                health_calls: Arc::clone(&self.health_calls),
-            }))
+            // Only the last runtime can report that the policy changed.
+            if self.remaining.fetch_sub(1, Ordering::SeqCst) > 1 {
+                return Err("another runtime".to_owned());
+            }
+            if matches!(self.revoke, Revoke::Connect | Revoke::ConnectFailure) {
+                self.registry.replace(HashMap::new());
+            }
+            if self.revoke == Revoke::ConnectFailure {
+                return Err("connect failed".to_owned());
+            }
+            Ok(Arc::new(self.clone()))
         }
 
         async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -468,43 +466,203 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
         }
     }
 
-    let registry = Arc::new(PoolBackendTlsRegistry::new());
-    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
-    let health_calls = Arc::new(AtomicUsize::new(0));
-    let connector = RevokingConnector {
-        registry: Arc::clone(&registry),
-        health_calls: Arc::clone(&health_calls),
+    let url = "grpc://10.0.0.9:50051";
+    let pool = InferencePoolKey::new("ml", "grpc-pool").expect("a pool");
+    let setup = |revoke, attempts| {
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool.clone());
+        let dial = EngineDial::for_key(Some("worker-key")).with_policy_guard(Some(guard));
+        let probe = Probe {
+            registry,
+            remaining: Arc::new(AtomicUsize::new(attempts)),
+            health_calls: Arc::new(AtomicUsize::new(0)),
+            revoke,
+        };
+        (probe, dial)
+    };
+    for (revoke, calls, retry) in [
+        (Revoke::Connect, 0, false),
+        (Revoke::ConnectFailure, 0, false),
+        (Revoke::Health, 1, false),
+        (Revoke::HealthSuccess, 1, false),
+        (Revoke::HealthTimeout, 1, false),
+        (Revoke::Never, 1, true),
+    ] {
+        for fan_out in [false, true] {
+            let (probe, dial) = setup(revoke, if fan_out { GRPC_RUNTIMES.len() } else { 1 });
+            let message = if fan_out {
+                try_grpc_reachable_with(&probe, url, 5, &dial).await
+            } else {
+                grpc_health_answer_guarded(&probe, url, 5, GRPC_RUNTIMES[0], &dial)
+                    .await
+                    .map(|_| ())
+            }
+            .expect_err("the probe fails");
+            assert_eq!(
+                probe.health_calls.load(Ordering::SeqCst),
+                calls,
+                "{revoke:?}"
+            );
+            assert_eq!(message.contains(POOL_TLS_SUPERSEDED), !retry, "{message}");
+            let error = WorkflowError::StepFailed {
+                step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
+                message,
+            };
+            assert_eq!(
+                <DetectConnectionModeStep as StepExecutor<Registration>>::is_retryable(
+                    &DetectConnectionModeStep,
+                    &error,
+                ),
+                retry,
+                "{error}"
+            );
+        }
+    }
+    for revoke in [Revoke::ModelInfo, Revoke::ServerInfo] {
+        for strict in [false, true] {
+            let (probe, dial) = setup(revoke, 1);
+            let error = fetch_grpc_metadata_guarded(&probe, url, "vllm", strict, &dial)
+                .await
+                .expect_err("supersession ends even a best-effort read");
+            assert!(error.contains(POOL_TLS_SUPERSEDED), "{revoke:?} {error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_keyed_grpc_reach_check_connects_with_the_key() {
+    let connector = CountingConnector::default();
+    let dial = EngineDial::default().with_api_key("made-up-key");
+    let _ = try_grpc_reachable_with(&connector, "grpc://10.0.0.9:50051", 5, &dial).await;
+    let keys = connector.keys();
+    assert_eq!(keys.len(), GRPC_RUNTIMES.len());
+    assert!(keys.iter().all(|key| key.as_deref() == Some("made-up-key")));
+
+    let connector = CountingConnector::default();
+    let _ = try_grpc_reachable(&connector, "grpc://10.0.0.9:50051", 5).await;
+    assert!(connector.keys().iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn a_keyed_reach_checks_the_original_address_and_key_before_the_transport_dial() {
+    let connector = ScriptedConnector::default().refusing_the_dial("transport dial");
+    for (url, key, reason) in [
+        ("grpc://engine:9000", Some("secret"), "transport dial"),
+        ("engine:9000", None, "transport dial"),
+        ("engine:9000", Some("secret"), "explicit grpc://"),
+        ("grpcs://engine:9000", Some("secret"), "authenticated TLS"),
+        ("grpc://engine:9000", Some("secret "), "gRPC header"),
+    ] {
+        let dial = EngineDial::for_key(key);
+        let error = try_grpc_reachable_with(&connector, url, 5, &dial)
+            .await
+            .expect_err("no successful dial");
+        assert!(error.contains(reason), "{url} {error}");
+        assert!(!error.contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn connect_grpc_for_probe_and_reach_honor_connector_tls_for_keyed_grpcs() {
+    use crate::identity::metadata::{
+        KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        KEYED_GRPC_NEEDS_TLS, UNSENT_KEY,
     };
 
-    // 1. Direct `grpc_health_answer_guarded` (used by DetectRuntimeStep).
-    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
-    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool_key.clone());
-    let err = grpc_health_answer_guarded(
-        &connector,
-        "grpc://10.0.0.9:50051",
-        5,
-        GRPC_RUNTIMES[0],
-        Some(&guard),
-    )
-    .await
-    .expect_err("revoking plaintext during connect_grpc must abort before health_answer");
-    assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
-    assert_eq!(
-        health_calls.load(Ordering::SeqCst),
-        0,
-        "health_answer RPC must never be sent after mid-connect revocation"
+    let dial = EngineDial::for_key(Some("secret"));
+
+    let tls = CountingConnector::default().with_tls();
+    connect_grpc_for_probe(&tls, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
+        .await
+        .expect("TLS-capable connector accepts keyed grpcs://");
+    assert_eq!(tls.connects(), 1);
+    assert_eq!(tls.keys(), [Some("secret".to_owned())]);
+
+    let healthy = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let tls_reach = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(GRPC_RUNTIMES[0], Arc::clone(&healthy));
+    try_grpc_reachable_with(&tls_reach, "grpcs://engine:9000", 5, &dial)
+        .await
+        .expect("TLS-capable connector reaches keyed grpcs://");
+    let reach_dials = tls_reach.dials();
+    assert!(!reach_dials.is_empty());
+    assert!(
+        reach_dials
+            .iter()
+            .all(|(url, key)| url == "grpcs://engine:9000" && key.as_deref() == Some("secret")),
+        "{reach_dials:?}"
     );
 
-    // 2. Per-runtime fan-out in `try_grpc_reachable_guarded` (DetectConnectionModeStep).
-    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
-    let guard = PoolTlsPolicyGuard::plaintext(registry, pool_key);
-    let err = try_grpc_reachable_guarded(&connector, "grpc://10.0.0.9:50051", 5, Some(&guard))
+    let plain = CountingConnector::default();
+    let plain_err = connect_grpc_for_probe(&plain, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
         .await
-        .expect_err("revoking plaintext during fan-out connect must abort before health_answer");
-    assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
-    assert_eq!(
-        health_calls.load(Ordering::SeqCst),
-        0,
-        "no health_answer RPC may be sent during try_grpc_reachable_guarded after revocation"
-    );
+        .err()
+        .expect("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain.connects(), 0);
+
+    let plain_reach =
+        ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], Arc::clone(&healthy));
+    let plain_reach_err = try_grpc_reachable_with(&plain_reach, "grpcs://engine:9000", 5, &dial)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs:// reach probe");
+    assert_eq!(plain_reach_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain_reach.connects(), 0);
+
+    let tls_refusal = CountingConnector::default().with_tls();
+    for (url, key, expected) in [
+        (
+            "GRPCS://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "Grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "https://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "GRPC://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "grpcs:engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            " grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        ("grpcs://engine:9000", "secret ", UNSENT_KEY),
+    ] {
+        let case_dial = EngineDial::for_key(Some(key));
+        let err = connect_grpc_for_probe(&tls_refusal, url, RuntimeType::Vllm, &case_dial)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(err, expected, "{url}");
+        let reach_err = try_grpc_reachable_with(&tls_refusal, url, 5, &case_dial)
+            .await
+            .expect_err("refused");
+        assert_eq!(reach_err, expected, "{url}");
+    }
+    assert_eq!(tls_refusal.connects(), 0);
 }

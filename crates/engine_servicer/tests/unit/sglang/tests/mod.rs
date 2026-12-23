@@ -1,11 +1,10 @@
-//! The Rust SGLang servicer against a mock scheduler on the msgpack wire: the
-//! mock decodes the `TokenizedGenerateReqInput` frames the servicer sends and
-//! answers with `BatchTokenIDSlimOutput` batches, as the SMG plugin inside a
-//! headless scheduler does.
+//! The Rust SGLang servicer against a mock scheduler on the msgpack wire, as the SMG plugin inside
+//! a headless scheduler does.
 
 mod cache_partition;
 mod lora;
 mod running_window;
+mod subscribe_readiness;
 
 use std::{
     collections::BTreeMap,
@@ -20,7 +19,7 @@ use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack, OpaqueValue},
     mock_engine::{
-        connect_to_frontend, default_ready_response, hello, MockEngine, MockEngineInput,
+        connect_to_frontend, hello, sglang_ready_response, MockEngine, MockEngineInput,
         MockEngineOutput, MOCK_DEADLINE,
     },
     protocol::{
@@ -31,7 +30,8 @@ use engine_zmq_client::{
             },
             request::{
                 RequestMeta, SglangRequestType, TokenizedEmbeddingReqInput,
-                TokenizedGenerateReqInput,
+                TokenizedGenerateReqInput, GENERATE_WIRE_FIELDS_BEFORE_0_5_21,
+                TOKENIZED_GENERATE_REQ_INPUT_TAG,
             },
         },
     },
@@ -53,8 +53,8 @@ use super::{native::PreparedRequest, *};
 use crate::{
     kv_events::{LoadFromState, LoadSource},
     testing::{
-        assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
-        next_batch, reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, bound_port, captured_logs, grpc_channel,
+        handshake_address, http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, ServicerError,
@@ -103,20 +103,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     panic!("condition not met within 10s");
 }
 
-/// A channel to the servicer whose every request fails after [`MOCK_DEADLINE`]
-/// instead of waiting on a servicer that never answers.
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
-}
-
-/// A bound servicer, a handshaken mock scheduler (rank 0; the further ranks
-/// of a data-parallel group in `more_ranks`, from index 1), and a gRPC
-/// client.
 struct Harness {
     server: SglangServicerServer,
     engine_in: MockEngineInput,
@@ -130,9 +116,6 @@ async fn harness(model: SglangModelInfo) -> Harness {
     harness_with(model, |_| {}).await
 }
 
-/// [`harness`] with the servicer's config adjusted before it starts (a
-/// metrics listener, an encode dispatcher, the rank count): as many mock
-/// schedulers handshake as the config expects, in index order.
 async fn harness_with(
     model: SglangModelInfo,
     configure: impl FnOnce(&mut SglangServicerConfig),
@@ -140,11 +123,19 @@ async fn harness_with(
     harness_with_media_reuse(model, configure, false).await
 }
 
-/// Create a connected fake scheduler with explicit media reuse settings for control-stream tests.
 async fn harness_with_media_reuse(
     model: SglangModelInfo,
     configure: impl FnOnce(&mut SglangServicerConfig),
     reuse: bool,
+) -> Harness {
+    harness_ready(model, configure, reuse, sglang_ready_response()).await
+}
+
+async fn harness_ready(
+    model: SglangModelInfo,
+    configure: impl FnOnce(&mut SglangServicerConfig),
+    reuse: bool,
+    ready: EngineCoreReadyResponse,
 ) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
@@ -169,7 +160,7 @@ async fn harness_with_media_reuse(
             connect_to_frontend(
                 &handshake,
                 EngineId::from_engine_index(index),
-                default_ready_response(),
+                ready.clone(),
             )
             .await
             .expect("mock scheduler handshake"),
@@ -189,8 +180,6 @@ async fn harness_with_media_reuse(
     }
 }
 
-/// One scheduler step for `rid`: `tokens` generated, finished with `finish`
-/// (`None` = still running), carrying a load snapshot when given.
 fn batch(
     rid: &str,
     tokens: Vec<u32>,
@@ -219,9 +208,6 @@ fn batch(
     }
 }
 
-/// The plugin's relay of the scheduler's bare health signal (its answer to
-/// a probe it did not queue, busy with a long prefill): a token batch with
-/// no columns and no load tail.
 fn health_signal() -> BatchTokenIDSlimOutput {
     BatchTokenIDSlimOutput::default()
 }
@@ -251,8 +237,6 @@ async fn recv_abort(engine: &mut MockEngineInput) -> Vec<String> {
     decode_msgpack(frames[1].as_ref()).unwrap()
 }
 
-/// The mock scheduler's step for the health probe the servicer sends: its
-/// one token, finished, so nothing lingers.
 async fn answer_probe(engine: &mut MockEngine) {
     let frames = engine.recv_request().await.unwrap();
     assert_eq!(
@@ -300,7 +284,6 @@ fn complete(response: sg::GenerateResponse) -> sg::GenerateComplete {
     }
 }
 
-/// Nothing reaches a mock scheduler that was only handshaken.
 async fn assert_scheduler_idle(engine_in: &mut MockEngineInput) {
     assert!(
         tokio::time::timeout(Duration::from_millis(200), engine_in.recv())
@@ -310,10 +293,6 @@ async fn assert_scheduler_idle(engine_in: &mut MockEngineInput) {
     );
 }
 
-/// Between HELLO and READY a real scheduler loads its model, and nothing
-/// crosses the wire meanwhile. The lifecycle owner's reports that the
-/// scheduler process is alive keep the link waiting well past the silence
-/// bound, and the start then completes.
 #[tokio::test]
 async fn a_slow_scheduler_stays_linked_while_the_launcher_reports_it_alive() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,11 +301,7 @@ async fn a_slow_scheduler_stays_linked_while_the_launcher_reports_it_alive() {
     let mut config = config(dir.path(), &handshake, model_info());
     config.servicer.engine_startup_timeout = silence;
     let server = Arc::new(SglangServicerServer::start(config).unwrap());
-    // The launcher reports through the whole start, as it polls the process
-    // it launched: the silence bound then meets the scheduler's quiet load
-    // alone, not the time this host takes over the dial-in or over READY.
     let _alive = reported_alive(server.clone(), SglangServicerServer::note_engine_alive);
-    // The scheduler dials in at once, then "loads" for four silences.
     let loading = hello(&handshake, EngineId::from_engine_index(0))
         .bounded()
         .await
@@ -340,7 +315,7 @@ async fn a_slow_scheduler_stays_linked_while_the_launcher_reports_it_alive() {
     assert!(!server.engine_ready());
 
     let engine = loading
-        .ready(default_ready_response())
+        .ready(sglang_ready_response())
         .bounded()
         .await
         .expect("READY and registration accepted");
@@ -350,8 +325,6 @@ async fn a_slow_scheduler_stays_linked_while_the_launcher_reports_it_alive() {
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// A scheduler that dials in and then falls silent, with nobody reporting it
-/// alive, fails the link at the silence bound as before.
 #[tokio::test]
 async fn a_scheduler_that_falls_silent_after_hello_fails_the_link_at_the_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -360,9 +333,6 @@ async fn a_scheduler_that_falls_silent_after_hello_fails_the_link_at_the_bound()
     let mut config = config(dir.path(), &handshake, model_info());
     config.servicer.engine_startup_timeout = silence;
     let server = Arc::new(SglangServicerServer::start(config).unwrap());
-    // Reported alive until HELLO is answered: the silence under test starts
-    // there, whatever time this host takes over the dial-in, and counts
-    // from a sign of life no earlier than `before_hello`.
     let alive = reported_alive(server.clone(), SglangServicerServer::note_engine_alive);
     let before_hello = Instant::now();
     let _loading = hello(&handshake, EngineId::from_engine_index(0))
@@ -388,7 +358,6 @@ async fn a_scheduler_that_falls_silent_after_hello_fails_the_link_at_the_bound()
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// The ceiling bounds a start however alive the scheduler is reported.
 #[tokio::test]
 async fn the_startup_ceiling_bounds_a_start_the_launcher_keeps_reporting_alive() {
     let dir = tempfile::tempdir().unwrap();
@@ -401,8 +370,6 @@ async fn the_startup_ceiling_bounds_a_start_the_launcher_keeps_reporting_alive()
     // Read before the start, which the ceiling counts from.
     let started = Instant::now();
     let server = Arc::new(SglangServicerServer::start(config).unwrap());
-    // The scheduler does not dial in: a dial-in would race the ceiling at this
-    // host's pace, and the ceiling bounds every wait of the handshake alike.
     let _alive = reported_alive(server.clone(), SglangServicerServer::note_engine_alive);
     let deadline = started + Duration::from_secs(10);
     let error = loop {
@@ -456,7 +423,6 @@ fn config_is_validated_before_binding() {
         SglangServicerServer::start(no_model),
         Err(ServicerError::InvalidConfig(_))
     ));
-    // Launcher JSON the Router would read labels from must be an object.
     let bad_args = SglangServicerConfig {
         model: SglangModelInfo {
             server_args_json: "NaN".to_string(),
@@ -470,20 +436,13 @@ fn config_is_validated_before_binding() {
     ));
 }
 
-/// Health is NOT_SERVING until the scheduler handshakes, SERVING after, and
-/// NOT_SERVING again once the lifecycle owner drains.
 #[tokio::test]
 async fn health_follows_the_engine_link_and_the_drain_flag() {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let server = SglangServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let channel = Channel::from_shared(format!("http://{}", server.address()))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut health = HealthClient::new(channel);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
     let status = |response: tonic_health::pb::HealthCheckResponse| response.status;
     let check = HealthCheckRequest {
         service: SERVICE_NAME.to_string(),
@@ -492,9 +451,7 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
         status(health.check(check.clone()).await.unwrap().into_inner()),
         ServingStatus::NotServing as i32
     );
-    let mut client = SglangSchedulerClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
     let before = client
         .health_check(sg::HealthCheckRequest {})
         .await
@@ -506,7 +463,7 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
     let mut engine = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     )
     .await
     .expect("mock scheduler handshake");
@@ -515,7 +472,6 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
         status(health.check(check.clone()).await.unwrap().into_inner()),
         ServingStatus::Serving as i32
     );
-    // SERVING: the wire's answer is the scheduler's step for the probe.
     let (probed, ()) = tokio::join!(
         client.health_check(sg::HealthCheckRequest {}),
         answer_probe(&mut engine)
@@ -523,10 +479,6 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
     let probed = probed.unwrap().into_inner();
     assert!(probed.healthy);
     assert_eq!(probed.message, "Health check passed");
-    // Readiness held alone (the lifecycle owner's planned warm-up): health
-    // answers NOT_SERVING with its own message while admission stays open to
-    // the warm-up's own requests only, then the release restores SERVING and
-    // admits every request; the drain below closes admission.
     server.set_ready(false);
     let held = client
         .health_check(sg::HealthCheckRequest {})
@@ -583,12 +535,6 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The deep probe, as the Python servicer sends it: a scheduler that never
-/// steps is unhealthy at the bound (the request on the wire is one token
-/// from `[0]` at temperature zero, not streamed, under a `HEALTH_CHECK_`
-/// id, and it is aborted when the wait ends); a scheduler that steps for
-/// anything while the next probe is out is healthy before it answers the
-/// probe itself.
 #[tokio::test]
 async fn health_probes_the_scheduler_and_reads_any_step_as_alive() {
     let mut h = harness(model_info()).await;
@@ -607,7 +553,6 @@ async fn health_probes_the_scheduler_and_reads_any_step_as_alive() {
     assert_eq!(probe.sampling_params.max_new_tokens, Some(1));
     assert!(probe.sampling_params.temperature.abs() < f64::EPSILON);
     assert!(!probe.stream);
-    // The wait's end dropped the probe's stream: the scheduler is told.
     assert_eq!(recv_abort(engine_in).await, vec![probe.rid]);
 
     let (alive, ()) = tokio::join!(
@@ -615,7 +560,6 @@ async fn health_probes_the_scheduler_and_reads_any_step_as_alive() {
         async {
             let second = recv_add(engine_in).await;
             assert!(second.rid.starts_with("HEALTH_CHECK_"), "{}", second.rid);
-            // A step for some other request, not the probe's own output.
             send(engine_out, &batch("other", vec![9], 1, Some("stop"), None)).await;
         }
     );
@@ -623,8 +567,6 @@ async fn health_probes_the_scheduler_and_reads_any_step_as_alive() {
     assert_eq!(alive.message, "Health check passed");
 }
 
-/// A model without generation is probed with an embedding request, as the
-/// Python servicer probes it; its one vector is the answer.
 #[tokio::test]
 async fn health_probes_an_embedding_model_with_an_embedding_request() {
     let mut h = harness(SglangModelInfo {
@@ -665,12 +607,6 @@ async fn health_probes_an_embedding_model_with_an_embedding_request() {
     assert_eq!(answer.message, "Health check passed");
 }
 
-/// A scheduler busy with a long chunked prefill never queues the probe and
-/// answers it with a bare health signal, which the plugin relays as a token
-/// batch with no columns and no load tail: the scheduler spoke since the
-/// probe started, so it is healthy before the bound, and the wire is not
-/// thereby read as one that reports every step (that reading is an
-/// outputs-less batch with a load tail).
 #[tokio::test]
 async fn health_reads_the_schedulers_bare_signal_as_alive_and_not_as_a_step_report() {
     let mut h = harness(model_info()).await;
@@ -690,16 +626,9 @@ async fn health_reads_the_schedulers_bare_signal_as_alive_and_not_as_a_step_repo
         !state.shared.engine().expect("engine").reports_steps(),
         "the signal is no step report"
     );
-    // The verdict dropped the probe's stream: the scheduler is told.
     assert_eq!(recv_abort(engine_in).await, vec![probe.rid]);
 }
 
-/// The probe is the servicer's own, not a client's: its one token goes into
-/// neither the request metrics (no request counted by its finish, no prompt
-/// or generation total) nor the load tracker (nothing queued, no
-/// servicer-clock prefill sample on the idle rank it meets, no hit-rate
-/// sample), where a quiet worker probed every interval would otherwise read
-/// as serving a stream of one-token requests.
 #[tokio::test]
 async fn a_health_probe_is_counted_neither_as_a_request_nor_as_load() {
     let mut h = metrics_harness(model_info()).await;
@@ -755,8 +684,6 @@ async fn a_health_probe_is_counted_neither_as_a_request_nor_as_load() {
     }
 }
 
-/// A disaggregated role is answered healthy without a probe: its requests
-/// pair with a peer, so a lone one would not reach the scheduler.
 #[tokio::test]
 async fn a_disaggregated_role_answers_health_without_a_probe() {
     let mut h = harness(SglangModelInfo {
@@ -773,10 +700,6 @@ async fn a_disaggregated_role_answers_health_without_a_probe() {
     assert_scheduler_idle(&mut h.engine_in).await;
 }
 
-/// Readiness held for the lifecycle owner's planned warm-up: a request that
-/// is not the warm-up's own is refused as not serving before anything of it
-/// reaches the engine (the engine's next admission is the warm-up's), the
-/// warm-up's own request is served, and the release admits the other again.
 #[tokio::test]
 async fn a_request_that_is_not_the_warm_ups_is_refused_while_readiness_is_held() {
     let mut h = harness(model_info()).await;
@@ -826,8 +749,6 @@ async fn a_request_that_is_not_the_warm_ups_is_refused_while_readiness_is_held()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Streaming: one chunk per scheduler step, then the scheduler's own
-/// `Complete` with the accumulated ids, all under the request's id.
 #[tokio::test]
 async fn streaming_generate_maps_steps_to_chunks_and_a_complete() {
     let mut h = harness(model_info()).await;
@@ -881,10 +802,6 @@ async fn streaming_generate_maps_steps_to_chunks_and_a_complete() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A prefill/decode request's rendezvous reaches the scheduler in its own
-/// slots, as the Python servicer forwards it (an empty host and a zero port
-/// unset, the room kept as given, 0 included); a plain request writes none;
-/// the response path is the same either way.
 #[tokio::test]
 async fn a_disaggregated_request_carries_its_bootstrap_to_the_scheduler() {
     let mut h = harness(model_info()).await;
@@ -905,8 +822,6 @@ async fn a_disaggregated_request_carries_its_bootstrap_to_the_scheduler() {
     assert_eq!(add.bootstrap_host.as_deref(), Some("10.0.0.7"));
     assert_eq!(add.bootstrap_port, Some(8998));
     assert_eq!(add.bootstrap_room, Some(41));
-    // A prefill side answers its one token and finishes on length once the
-    // KV is handed over; the servicer relays it as any completion.
     send(
         &mut h.engine_out,
         &batch("pd1", vec![10], 1, Some("length"), None),
@@ -917,7 +832,6 @@ async fn a_disaggregated_request_carries_its_bootstrap_to_the_scheduler() {
     assert_eq!(done.output_ids, vec![10]);
     assert!(stream.message().bounded().await.unwrap().is_none());
 
-    // The fake-transfer probe: a host, no port, room 0 (kept).
     let mut probe = generate_request("probe", false, Vec::new());
     probe.disaggregated_params = Some(sg::DisaggregatedParams {
         bootstrap_host: "2.2.2.2".to_string(),
@@ -969,11 +883,6 @@ async fn a_disaggregated_request_carries_its_bootstrap_to_the_scheduler() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A request the Router pins to a data-parallel rank reaches that rank's
-/// scheduler, with the rank in the request's own `routed_dp_rank` slot, the
-/// way the engine's data-parallel controller dispatches a pinned request for
-/// its frontend; a pin past the connected ranks is the caller's error, in
-/// the frontend's words, and reaches no scheduler.
 #[tokio::test]
 async fn a_pinned_request_reaches_its_data_parallel_rank() {
     let mut model = model_info();
@@ -1043,8 +952,6 @@ async fn a_pinned_request_reaches_its_data_parallel_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A disaggregated request for the test: the Router's pin and the room both
-/// sides meet in.
 fn disaggregated_request(id: &str, room: i32, pin: i32) -> sg::GenerateRequest {
     let mut request = generate_request(id, false, Vec::new());
     request.data_parallel_rank = Some(pin);
@@ -1056,12 +963,6 @@ fn disaggregated_request(id: &str, room: i32, pin: i32) -> sg::GenerateRequest {
     request
 }
 
-/// On the prefill side of a disaggregated pair (the launcher's
-/// `disaggregation_mode`) the room places the request: a request whose
-/// Router pin names rank 0 but whose room's residue over two ranks is 1
-/// reaches rank 1's scheduler, `routed_dp_rank` 1 and the room on the wire,
-/// with one warning line naming the request, and a second such request on
-/// the connection with no warning; a request whose pin agrees logs nothing.
 #[tokio::test]
 async fn a_prefill_sides_request_runs_on_the_rank_of_its_rooms_residue() {
     let logs = captured_logs();
@@ -1071,7 +972,6 @@ async fn a_prefill_sides_request_runs_on_the_rank_of_its_rooms_residue() {
     let mut h = harness_with(model, |config| config.servicer.engine_count = 2).await;
     let (mut rank1_in, mut rank1_out) = h.more_ranks.pop().expect("the second rank");
 
-    // Room 7 over two ranks is rank 1; the pin says 0 and yields.
     let mut stream = h
         .client
         .generate(disaggregated_request("room7", 7, 0))
@@ -1109,8 +1009,6 @@ async fn a_prefill_sides_request_runs_on_the_rank_of_its_rooms_residue() {
         lines[0]
     );
 
-    // Room 9 is rank 1 again and the pin still says 0: the connection's
-    // second yield, logged below WARN (the capture reads WARN and above).
     let mut stream = h
         .client
         .generate(disaggregated_request("room9", 9, 0))
@@ -1143,7 +1041,6 @@ async fn a_prefill_sides_request_runs_on_the_rank_of_its_rooms_residue() {
         logs.lines_containing("room9")
     );
 
-    // Room 8 is rank 0; the pin agrees: nothing logged.
     let mut stream = h
         .client
         .generate(disaggregated_request("room8", 8, 0))
@@ -1259,10 +1156,6 @@ fn replicas_are_told_from_attention_dp_in_either_spelling() {
     assert!(!replicas("{}"));
 }
 
-/// The decode side of a disaggregated pair places a request by its pin, as
-/// an aggregated engine does: its own placement is free, the KV is looked
-/// for on the prefill rank the room names. A room whose residue is rank 0
-/// does not move a request pinned to rank 1.
 #[tokio::test]
 async fn a_decode_sides_request_runs_on_its_pinned_rank() {
     let mut model = model_info();
@@ -1302,8 +1195,6 @@ async fn a_decode_sides_request_runs_on_its_pinned_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A score-only scheduler result must survive the wire and proto conversion,
-/// even though no sampled-token logprobs exist to carry it.
 #[tokio::test]
 async fn scoring_preserves_selected_logprobs_without_generated_tokens() {
     let mut h = harness(model_info()).await;
@@ -1316,8 +1207,6 @@ async fn scoring_preserves_selected_logprobs_without_generated_tokens() {
     assert_eq!(sent.token_ids_logprob, Some(vec![42, 5]));
     assert_eq!(sent.sampling_params.max_new_tokens, Some(0));
 
-    // A scheduler scoring result has no sampled/output tokens. The SMG
-    // plugin appends the selected candidate columns at slots 24 and 25.
     let encoded = encode_msgpack(&batch("score", vec![], 0, Some("length"), None)).unwrap();
     let OpaqueValue::Array(mut fields) = decode_msgpack(&encoded).unwrap() else {
         panic!("expected a positional batch");
@@ -1348,8 +1237,6 @@ async fn scoring_preserves_selected_logprobs_without_generated_tokens() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Selected rows follow token deltas in chunks and accumulate in the terminal
-/// response, including when the terminal response is parked behind a chunk.
 #[tokio::test]
 async fn selected_logprobs_stream_deltas_and_complete_accumulates() {
     let mut h = harness(model_info()).await;
@@ -1399,8 +1286,6 @@ async fn selected_logprobs_stream_deltas_and_complete_accumulates() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A malformed terminal batch must fail its request, not disappear in the
-/// connector's tolerance of isolated undecodable batches.
 #[tokio::test]
 async fn malformed_selected_logprobs_fail_without_waiting_for_another_batch() {
     let mut h = harness(model_info()).await;
@@ -1428,7 +1313,6 @@ async fn malformed_selected_logprobs_fail_without_waiting_for_another_batch() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Non-streaming delivers exactly the terminal `Complete`.
 #[tokio::test]
 async fn non_streaming_generate_delivers_only_the_complete() {
     let mut h = harness(model_info()).await;
@@ -1452,8 +1336,6 @@ async fn non_streaming_generate_delivers_only_the_complete() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// String stops ride the request to the scheduler, which keeps its tokenizer
-/// and reports the matched string back.
 #[tokio::test]
 async fn string_stops_reach_the_scheduler_and_its_match_comes_back() {
     let mut h = harness(model_info()).await;
@@ -1482,10 +1364,6 @@ async fn string_stops_reach_the_scheduler_and_its_match_comes_back() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `Abort` ends the stream with an `abort` Complete and tells the scheduler;
-/// an unknown id is a no-op reported as not found. The caller's own abort
-/// stays a completion; only a shutdown under an open request is a status
-/// (`a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion`).
 #[tokio::test]
 async fn abort_rpc_ends_the_stream_and_reaches_the_scheduler() {
     let mut h = harness(model_info()).await;
@@ -1532,9 +1410,6 @@ async fn abort_rpc_ends_the_stream_and_reaches_the_scheduler() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A fan-out's open choices end on an `Abort` RPC with their own indexes: the
-/// terminal the servicer builds for the second choice carries index 1, as the
-/// engine's own completes do.
 #[tokio::test]
 async fn an_abort_ends_each_choice_of_a_fan_out_with_its_own_index() {
     let mut h = harness(model_info()).await;
@@ -1619,8 +1494,6 @@ async fn duplicate_request_ids_are_refused() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `n = 2`: two single-sample scheduler requests under the parent id, demuxed
-/// back into two indexed `Complete`s on the one gRPC stream.
 #[tokio::test]
 async fn n2_fans_out_under_the_parent_id() {
     let mut h = harness(model_info()).await;
@@ -1666,8 +1539,6 @@ async fn n2_fans_out_under_the_parent_id() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Sampled-token logprobs and ranked candidates pass through per chunk and
-/// cumulatively on the Complete.
 #[tokio::test]
 async fn logprobs_and_ranked_candidates_pass_through() {
     let mut h = harness(model_info()).await;
@@ -1695,8 +1566,6 @@ async fn logprobs_and_ranked_candidates_pass_through() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A request the scheduler refuses (its 400) is the caller's error on the
-/// stream, as the Python servicer's `context.abort(INVALID_ARGUMENT)`.
 #[tokio::test]
 async fn a_scheduler_refusal_is_the_callers_error() {
     let mut h = harness(model_info()).await;
@@ -1717,12 +1586,6 @@ async fn a_scheduler_refusal_is_the_callers_error() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A model that takes multimodal input is advertised as the launcher reports
-/// it (`GetModelInfo.supports_vision`, SGLang's own verdict for the launch),
-/// and `GetServerInfo.server_args` stays the launcher's: no verdict of the
-/// servicer's own there (the Python servicer writes none either), so the
-/// gateway's media pipeline preprocesses for the worker and the wire carries
-/// the tensors.
 #[tokio::test]
 async fn a_multimodal_model_is_advertised_with_the_launchers_vision_verdict() {
     let mut vision = model_info();
@@ -1755,7 +1618,6 @@ async fn a_multimodal_model_is_advertised_with_the_launchers_vision_verdict() {
     );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
-    // A text model reads as the launcher reported it too.
     let mut h = harness(model_info()).await;
     let info = h
         .client
@@ -1767,11 +1629,6 @@ async fn a_multimodal_model_is_advertised_with_the_launchers_vision_verdict() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The request's preprocessed media reaches the scheduler as its own
-/// processor output: one image item with the pixel tensor as its feature,
-/// the model-specific tensors beside it, the placeholder ranges as inclusive
-/// offsets and the image token id; every choice of an `n > 1` fan-out
-/// carries it (shared bytes).
 #[tokio::test]
 async fn multimodal_inputs_reach_the_scheduler_as_its_processor_output() {
     use engine_zmq_client::protocol::sglang::multimodal::SglangWireModality;
@@ -1864,21 +1721,12 @@ const ENCODERS: [&str; 2] = ["grpc://10.0.0.8:30001", "grpc://10.0.0.9:30001"];
 const UNEXPANDED_PROMPT: &str = "<|vision_start|><|image_pad|><|vision_end|>What is this?";
 const IMAGE_REFERENCE: &str = "data:image/png;base64,iVBORw0KGgo=";
 
-/// How a scripted dispatcher answers every call.
 enum DispatchAnswer {
-    /// Two encoders registered, every item assigned to the first, keyed by
-    /// the engine's modality value (image 1, video 2, audio 3): the engine's
-    /// frontend with encoders behind it.
     Encoders,
-    /// No encoder registered: the frontend leaves the request alone.
     NoEncoder,
-    /// The dispatch itself fails before anything went out.
     Failure(&'static str),
 }
 
-/// The lifecycle owner's dispatcher, scripted: records every call and the
-/// sink it was handed, counts its releases; over the HTTP transport unless
-/// built [`Self::on`] another.
 struct ScriptedDispatcher {
     answer: DispatchAnswer,
     transport: EncodeTransport,
@@ -1910,7 +1758,6 @@ impl ScriptedDispatcher {
         self.released.load(Ordering::SeqCst)
     }
 
-    /// The sink handed over with the call for `rid`.
     fn sink_for(&self, rid: &str) -> EncodeDispatchErrorSink {
         let calls = self.calls.lock().unwrap();
         let index = calls
@@ -1920,7 +1767,6 @@ impl ScriptedDispatcher {
         Arc::clone(&self.sinks.lock().unwrap()[index])
     }
 
-    /// The servicer's config with this dispatcher and `ranks` scheduler ranks.
     fn configure(self: &Arc<Self>, ranks: usize) -> impl FnOnce(&mut SglangServicerConfig) {
         let dispatcher: Arc<dyn SglangEncodeDispatcher> = Arc::<Self>::clone(self);
         move |config| {
@@ -1939,8 +1785,6 @@ impl SglangEncodeDispatcher for ScriptedDispatcher {
         &self,
         request: EncodeDispatchRequest,
     ) -> EncodeFuture<Result<EncodeDispatchOutcome, String>> {
-        // The engine's own assignment shape: every named modality, keyed by
-        // the engine's enum value, its items on the first of two encoders.
         let assigned: BTreeMap<u32, Vec<u32>> = [
             (1, &request.media.image_urls),
             (2, &request.media.video_urls),
@@ -1987,7 +1831,6 @@ impl SglangEncodeDispatcher for ScriptedDispatcher {
     }
 }
 
-/// A vision model served by `ranks` scheduler ranks.
 fn vision_model(ranks: i32) -> SglangModelInfo {
     let mut model = model_info();
     model.supports_vision = true;
@@ -1995,8 +1838,6 @@ fn vision_model(ranks: i32) -> SglangModelInfo {
     model
 }
 
-/// A request naming one image by reference beside its unexpanded prompt,
-/// `n` choices: what reaches a language-side worker.
 fn media_reference_request(id: &str, n: u32) -> sg::GenerateRequest {
     let mut request = generate_request(id, false, Vec::new());
     request.tokenized = Some(sg::TokenizedInput {
@@ -2017,7 +1858,6 @@ const AUDIO_REFERENCE: &str = "https://example.test/voice.wav";
 const EVERY_MODALITY_PROMPT: &str = "<|vision_start|><|image_pad|><|vision_end|>\
 <|vision_start|><|video_pad|><|vision_end|><|audio_start|><|audio_pad|><|audio_end|>Describe all three.";
 
-/// The image reference as the dispatcher sees it: one list of one.
 fn image_reference_media() -> EncodeMediaRefs {
     EncodeMediaRefs {
         image_urls: vec![IMAGE_REFERENCE.to_string()],
@@ -2025,8 +1865,6 @@ fn image_reference_media() -> EncodeMediaRefs {
     }
 }
 
-/// A request naming one image, one video and one audio by reference beside
-/// its unexpanded prompt, one choice.
 fn every_modality_reference_request(id: &str) -> sg::GenerateRequest {
     let mut request = generate_request(id, false, Vec::new());
     request.tokenized = Some(sg::TokenizedInput {
@@ -2043,13 +1881,6 @@ fn every_modality_reference_request(id: &str) -> sg::GenerateRequest {
     request
 }
 
-/// Video and audio references are the encoders' input as images are: over
-/// the HTTP transport the dispatch carries every modality in its own list and
-/// the scheduler's request carries the per-modality assignment the dispatch
-/// set (keyed by the engine's modality value) beside the unexpanded prompt.
-/// On the gRPC transport, which takes images only, such a request is refused
-/// by name before the dispatch (no call, the scheduler idle, the id free
-/// again) while an image-only request still dispatches.
 #[tokio::test]
 async fn video_and_audio_references_reach_the_encoders_over_http_and_are_refused_over_grpc() {
     let dispatcher = ScriptedDispatcher::new(DispatchAnswer::Encoders);
@@ -2120,7 +1951,6 @@ async fn video_and_audio_references_reach_the_encoders_over_http_and_are_refused
     );
     assert!(dispatcher.calls().is_empty(), "refused before the dispatch");
     assert_scheduler_idle(&mut h.engine_in).await;
-    // The id is free again, and images still dispatch on this transport.
     let mut stream = h
         .client
         .generate(media_reference_request("trio", 1))
@@ -2151,11 +1981,6 @@ async fn video_and_audio_references_reach_the_encoders_over_http_and_are_refused
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A DeepSeek-V4.1 grid (`vit_grid`) beside an image reference, with no
-/// pixels, is not the encoders' input: a language-side worker refuses it as
-/// the caller's error before the dispatch (no call, the scheduler idle), where
-/// it would have gone to the encoders and on to the scheduler without its
-/// grid. The reference alone still dispatches.
 #[tokio::test]
 async fn a_v41_grid_beside_a_reference_is_refused_before_the_dispatch() {
     let dispatcher = ScriptedDispatcher::new(DispatchAnswer::Encoders);
@@ -2186,7 +2011,6 @@ async fn a_v41_grid_beside_a_reference_is_refused_before_the_dispatch() {
     assert_eq!(status.code(), Code::InvalidArgument, "{}", status.message());
     assert!(dispatcher.calls().is_empty(), "refused before the dispatch");
     assert_scheduler_idle(&mut h.engine_in).await;
-    // The id is free again, and the reference alone still dispatches.
     let mut stream = h
         .client
         .generate(media_reference_request("grid", 1))
@@ -2217,13 +2041,6 @@ async fn a_v41_grid_beside_a_reference_is_refused_before_the_dispatch() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On a language-side worker a request's image references go to the
-/// encoders before the request goes to its scheduler rank, one dispatch per
-/// choice under the choice's own id; the scheduler's request carries the
-/// unexpanded prompt and the three slots the dispatch set, and no processor
-/// output. A failure the dispatcher reports once the request is out reaches
-/// the rank that holds the request, after it, as the scheduler's own notice;
-/// the other rank sees nothing.
 #[tokio::test]
 async fn a_language_side_request_is_dispatched_to_the_encoders_before_its_rank() {
     let dispatcher = ScriptedDispatcher::new(DispatchAnswer::Encoders);
@@ -2235,8 +2052,6 @@ async fn a_language_side_request_is_dispatched_to_the_encoders_before_its_rank()
         .expect("generate")
         .into_inner();
     let (mut rank1_in, mut rank1_out) = h.more_ranks.pop().expect("the second rank");
-    // The two choices spread over the two idle ranks (the connector reserves
-    // its choice): one scheduler request on each.
     let mut rid_by_rank = BTreeMap::new();
     for (rank, engine) in [(0u32, &mut h.engine_in), (1, &mut rank1_in)] {
         let add = recv_add(engine).await;
@@ -2266,11 +2081,8 @@ async fn a_language_side_request_is_dispatched_to_the_encoders_before_its_rank()
         assert!(rids.contains(rid), "{rid}");
         assert_eq!(media, &image_reference_media());
     }
-    // Released once each request was on the wire.
     wait_until(|| dispatcher.released() == 2).await;
 
-    // The encoder behind rank 1's request fails: the notice follows the
-    // request on rank 1 (the bytes the wire test pins); rank 0 sees nothing.
     let failing = rid_by_rank[&1].clone();
     let error = EncoderDispatchErrorReq {
         rid: failing.clone(),
@@ -2287,7 +2099,6 @@ async fn a_language_side_request_is_dispatched_to_the_encoders_before_its_rank()
     assert_eq!(notice, error);
     assert_scheduler_idle(&mut h.engine_in).await;
 
-    // Both ranks finish their request; the caller gets its two completions.
     for (rank, engine_out) in [(0u32, &mut h.engine_out), (1, &mut rank1_out)] {
         send(
             engine_out,
@@ -2304,20 +2115,11 @@ async fn a_language_side_request_is_dispatched_to_the_encoders_before_its_rank()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Media references a worker cannot have encoded are refused before the
-/// scheduler, by name: on a worker with no encode dispatch (not a
-/// language-side worker), whatever the modality named, on a language-side
-/// worker whose dispatch finds no encoder registered (the dispatcher is
-/// released even so), and when the dispatch itself fails; a failure reported
-/// for a request that never went out reaches no rank. The refused id is free
-/// again: a text request under it reaches the scheduler.
 #[tokio::test]
 async fn media_references_a_worker_cannot_encode_are_refused_before_the_scheduler() {
     let mut h = harness(vision_model(1)).await;
     for request in [
         media_reference_request("refs", 1),
-        // Video and audio references get the same answer here: the
-        // translation no longer refuses them by name, this worker does.
         every_modality_reference_request("refs-every"),
     ] {
         let status = h
@@ -2367,7 +2169,6 @@ async fn media_references_a_worker_cannot_encode_are_refused_before_the_schedule
             vec![("refs".to_string(), image_reference_media())]
         );
         assert_eq!(dispatcher.released(), releases);
-        // A failure reported now is for a request no rank holds: dropped.
         dispatcher.sink_for("refs")(EncoderDispatchErrorReq {
             rid: "refs".to_string(),
             error_msg: "late".to_string(),
@@ -2385,12 +2186,50 @@ async fn media_references_a_worker_cannot_encode_are_refused_before_the_schedule
     }
 }
 
-/// Model and server info come from the launcher's facts plus the handshake's
-/// capacity figures; loads are zero-filled until a batch carries a snapshot.
+#[tokio::test]
+async fn media_for_the_encoders_is_refused_before_dispatch_without_the_failure_notice() {
+    let mut ready = sglang_ready_response();
+    ready.vllm_version = "sglang-0.5.19".to_string();
+    ready.positional_layouts = BTreeMap::from([(
+        TOKENIZED_GENERATE_REQ_INPUT_TAG.to_string(),
+        GENERATE_WIRE_FIELDS_BEFORE_0_5_21
+            .map(str::to_string)
+            .to_vec(),
+    )]);
+    let dispatcher = ScriptedDispatcher::new(DispatchAnswer::NoEncoder);
+    let mut h = harness_ready(vision_model(1), dispatcher.configure(1), false, ready).await;
+    let status = h
+        .client
+        .generate(media_reference_request("refs", 1))
+        .await
+        .expect_err("refused before the dispatch");
+    assert_eq!(
+        status.code(),
+        Code::FailedPrecondition,
+        "{}",
+        status.message()
+    );
+    assert!(
+        status.message().contains("SGLang 0.5.20 or later"),
+        "{}",
+        status.message()
+    );
+    assert!(dispatcher.calls().is_empty());
+    assert_scheduler_idle(&mut h.engine_in).await;
+    let _stream = h
+        .client
+        .generate(generate_request("text", true, Vec::new()))
+        .await
+        .expect("a text request runs")
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.rid, "text");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 #[tokio::test]
 async fn info_rpcs_report_launcher_facts_and_handshake_figures() {
     let mut h = harness(model_info()).await;
-    let ready = default_ready_response();
+    let ready = sglang_ready_response();
     let info = h
         .client
         .get_model_info(sg::GetModelInfoRequest {})
@@ -2421,9 +2260,6 @@ async fn info_rpcs_report_launcher_facts_and_handshake_figures() {
         args.fields["pairing_protocol"].kind,
         Some(Kind::StringValue("p1".to_string()))
     );
-    // The launcher's grammar-start facts (the engine's reasoning parser and
-    // where its grammar starts on a thinking prompt) reach the Router's label
-    // source as the launcher wrote them.
     assert_eq!(
         args.fields["engine_reasoning_parser"].kind,
         Some(Kind::StringValue("qwen3".to_string()))
@@ -2466,7 +2302,6 @@ async fn info_rpcs_report_launcher_facts_and_handshake_figures() {
     assert_eq!(idle.loads[0].max_running_requests, 64);
     assert_eq!(idle.version, "0.5.20");
 
-    // A batch with a load tail updates the snapshot the next GetLoads reports.
     let mut stream = h
         .client
         .generate(generate_request("r8", true, Vec::new()))
@@ -2511,8 +2346,6 @@ async fn info_rpcs_report_launcher_facts_and_handshake_figures() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A control call as the mock scheduler sees it: `[CONTROL, (call_id,
-/// method, args)]`.
 async fn recv_control(engine: &mut MockEngineInput) -> (i64, String, Vec<OpaqueValue>) {
     let frames = engine.recv_frames().await.unwrap();
     assert_eq!(
@@ -2540,9 +2373,6 @@ async fn reply_control(
         .unwrap();
 }
 
-/// `FlushCache`, `StartProfile` and `StopProfile` are the scheduler's own
-/// control requests, carried by the plugin's control call and answered under
-/// the call id; the answer is the scheduler's `success`/`message`.
 #[tokio::test]
 async fn flush_cache_and_profiling_reach_the_scheduler() {
     let mut h = harness(model_info()).await;
@@ -2583,7 +2413,6 @@ async fn flush_cache_and_profiling_reach_the_scheduler() {
             assert_eq!(get("num_steps"), Some(OpaqueValue::from(3i64)));
             assert_eq!(get("profile_by_stage"), Some(OpaqueValue::Boolean(false)));
             assert!(get("profile_id").is_some_and(|id| id.as_str().is_some_and(|s| !s.is_empty())));
-            // Unset options are left to the scheduler side's defaults.
             assert_eq!(get("with_stack"), None);
             reply_control(engine_out, call_id, false, Some("profiler already running")).await;
         }
@@ -2604,7 +2433,6 @@ async fn flush_cache_and_profiling_reach_the_scheduler() {
     let stopped = stopped.unwrap().into_inner();
     assert!(stopped.success);
     assert_eq!(stopped.message, "Stop profiling succeeded");
-    // A negative timeout is refused before anything reaches the scheduler.
     let bad = h
         .client
         .flush_cache(common::FlushCacheRequest { timeout_s: -1.0 })
@@ -2624,9 +2452,6 @@ fn embed_request(id: &str) -> sg::EmbedRequest {
     }
 }
 
-/// `Embed` rides the `ADD` frame as the scheduler's embedding request and is
-/// answered by its one finished output; a scheduler abort is the caller's
-/// error, and a generation model refuses up front.
 #[tokio::test]
 async fn embed_returns_the_schedulers_vector() {
     let mut h = harness(SglangModelInfo {
@@ -2697,10 +2522,6 @@ async fn embed_returns_the_schedulers_vector() {
         .expect("clean stop");
 }
 
-/// Prompt logprobs and the reasoning-token count ride the appended slim
-/// columns: the prompt logprobs go out once, on the first token-bearing
-/// chunk, and again on the `Complete`; the reasoning count is on every
-/// response.
 #[tokio::test]
 async fn prompt_logprobs_and_reasoning_tokens_pass_through() {
     let mut h = harness(model_info()).await;
@@ -2754,14 +2575,6 @@ async fn prompt_logprobs_and_reasoning_tokens_pass_through() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Hidden states ride the appended slim column as the rows each tick adds:
-/// each chunk carries them flattened (the prefill block on the first, a decode
-/// step's rows on each later one); the `Complete` one entry per position a
-/// forward ran on (the prompt positions the prefill computed, then each
-/// generated token fed back; the last sampled token has none), the final
-/// layer, the positions absolute (a prefix the radix cache served has no
-/// rows: the anchor comes from the scheduler's counters); a request that did
-/// not ask carries none.
 #[tokio::test]
 async fn hidden_states_pass_through_as_tick_rows_and_positions() {
     let mut model = model_info();
@@ -2774,9 +2587,6 @@ async fn hidden_states_pass_through_as_tick_rows_and_positions() {
     let mut stream = h.client.generate(request).await.unwrap().into_inner();
     let sent = recv_add(&mut h.engine_in).await;
     assert!(sent.return_hidden_states);
-    // The prefill block: one row per prompt position (three), hidden size 2.
-    // The first token is sampled from the last of them, so the prefill's tick
-    // carries no row of its own.
     let mut rows = vec![vec![0.5, -0.5], vec![0.25, 0.75], vec![1.0, 0.0]];
     let first = BatchTokenIDSlimOutput {
         output_hidden_states: vec![Some(rows.clone())],
@@ -2785,9 +2595,6 @@ async fn hidden_states_pass_through_as_tick_rows_and_positions() {
     send(&mut h.engine_out, &first).await;
     let chunk1 = chunk(stream.message().bounded().await.unwrap().unwrap());
     assert_eq!(chunk1.hidden_states, vec![0.5, -0.5, 0.25, 0.75, 1.0, 0.0]);
-    // The decode step that samples the second token fed the first one back:
-    // its row, the only one this tick adds, and the request's last
-    // (prompt + generated - 1 = 4).
     rows.push(vec![3.0, 4.0]);
     let last = BatchTokenIDSlimOutput {
         output_hidden_states: vec![Some(vec![vec![3.0, 4.0]])],
@@ -2806,10 +2613,6 @@ async fn hidden_states_pass_through_as_tick_rows_and_positions() {
     }
     assert!(stream.message().bounded().await.unwrap().is_none());
 
-    // A prefix the radix cache served has no rows: the prefill block holds the
-    // computed positions only, and the positions stay absolute, anchored from
-    // the scheduler's counters (a prompt of five, three of them cached, two
-    // generated: rows at 3, 4 and 5).
     let request = sg::GenerateRequest {
         return_hidden_states: true,
         ..generate_request("h2", true, Vec::new())
@@ -2845,7 +2648,6 @@ async fn hidden_states_pass_through_as_tick_rows_and_positions() {
     assert_eq!(done.all_hidden_states[2].values, vec![7.0, 7.5]);
     assert!(stream.message().bounded().await.unwrap().is_none());
 
-    // Without the flag nothing is asked and nothing rides the responses.
     let mut stream = h
         .client
         .generate(generate_request("h2", true, Vec::new()))
@@ -2878,7 +2680,6 @@ async fn hidden_states_are_kept_to_the_schedulers_launch_time_cap() {
             "exceeds the server maximum `last`",
         ),
         (
-            // The engine's order: `last` wins over the legacy flag it sets itself.
             r#"{"return_hidden_states_mode":"last","enable_return_hidden_states":true}"#,
             "exceeds the server maximum `last`",
         ),
@@ -2935,9 +2736,6 @@ async fn hidden_states_are_kept_to_the_schedulers_launch_time_cap() {
     }
 }
 
-/// With a publisher configured, `SubscribeKvEvents` relays it: the call
-/// resolves before any event, batches arrive under the publisher's sequence
-/// numbers, and stopping the servicer closes the subscription.
 #[tokio::test]
 async fn subscribe_kv_events_relays_a_configured_publisher() {
     use zeromq::{prelude::*, PubSocket, SocketEvent};
@@ -2954,7 +2752,6 @@ async fn subscribe_kv_events_relays_a_configured_publisher() {
             .to_string(),
     );
     let mut model = model_info();
-    // A bind wildcard, as SGLang's config spells it; the relay resolves it.
     model.kv_events_endpoint = format!("tcp://*:{port}");
     model.kv_events_topic = "kv".to_string();
     let mut h = harness(model).await;
@@ -2968,8 +2765,6 @@ async fn subscribe_kv_events_relays_a_configured_publisher() {
     .expect("subscribe")
     .into_inner();
 
-    // The subscription reaches the publisher a moment after the connect;
-    // probe with sequence 0 until a batch comes through.
     let batch1 = golden::bytes(golden::BATCH1);
     let mut first = None;
     for _ in 0..200 {
@@ -2986,9 +2781,6 @@ async fn subscribe_kv_events_relays_a_configured_publisher() {
     assert_eq!(first.sequence_number, 0);
     assert_eq!(first.events.len(), 4);
 
-    // The relay keeps its publisher subscription for the servicer's
-    // lifetime (its history outlives any one stream); stopping the servicer
-    // closes it.
     drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
     let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3004,9 +2796,6 @@ async fn subscribe_kv_events_relays_a_configured_publisher() {
     assert!(disconnected);
 }
 
-/// The relay follows the publisher from the servicer's start, before any
-/// gateway subscribes: batches published with nobody listening are in its
-/// history, and the first subscription gets them as the engine's whole state.
 #[tokio::test]
 async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
@@ -3040,10 +2829,6 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The relay asks the engine's replay for the batches it missed before its
-/// subscription joined: a publisher already at sequence 3 when the servicer
-/// starts, whose replay covers 0..=3, leaves the window whole from the
-/// publisher's first batch, and the first gateway gets all four from it.
 #[tokio::test]
 async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_its_start() {
     use crate::testing::{publisher_and_replay_socket, replayed_from_the_publishers_start};
@@ -3079,7 +2864,6 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// What neither servicer serves is reported, not emulated.
 #[tokio::test]
 async fn unserved_rpcs_report_the_gap() {
     let mut h = harness(model_info()).await;
@@ -3105,8 +2889,6 @@ async fn unserved_rpcs_report_the_gap() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A scheduler that never dials in: the server stays up (health NOT_SERVING),
-/// the error is reported, and the listener port is released on stop.
 #[tokio::test]
 async fn startup_timeout_keeps_the_server_up_and_reports_the_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -3121,9 +2903,7 @@ async fn startup_timeout_keeps_the_server_up_and_reports_the_error() {
     );
     assert!(!server.engine_ready());
     assert!(server.running());
-    let mut client = SglangSchedulerClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
     let health = client
         .health_check(sg::HealthCheckRequest {})
         .await
@@ -3138,9 +2918,6 @@ async fn startup_timeout_keeps_the_server_up_and_reports_the_error() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The Router's W3C trace context (gRPC metadata) rides to the scheduler as
-/// the request's metadata frame beside the positional array, which stays the
-/// scheduler's own struct; a call without the context sends no such frame.
 #[tokio::test]
 async fn trace_context_metadata_reaches_the_scheduler_beside_the_request() {
     const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -3203,10 +2980,6 @@ async fn trace_context_metadata_reaches_the_scheduler_beside_the_request() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A shutdown with a stream still open is the engine side going away under
-/// the request, not an abort the caller asked for: the stream ends with
-/// `UNAVAILABLE` (the status the Router counts and logs as the worker's
-/// failure), never with a `Complete` whose finish reason is `abort`.
 #[tokio::test]
 async fn a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion() {
     let mut h = harness(model_info()).await;
@@ -3237,10 +3010,6 @@ async fn a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion
     assert!(!h.server.running());
 }
 
-/// A request the engine finished on the tick before the shutdown keeps its
-/// completion: the finish tick's chunk went out and its `Complete` was
-/// parked for the next poll when `stop()` landed, so the stream ends with
-/// that `Complete` and no status (nothing was cut), never with `UNAVAILABLE`.
 #[tokio::test]
 async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     let mut h = harness(model_info()).await;
@@ -3275,12 +3044,9 @@ async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     assert!(!h.server.running());
 }
 
-/// The engine's own `Complete` went out and the shutdown lands before the
-/// poll that would have ended the stream (the gap h2 backpressure opens):
-/// the choice has ended and is not open, so the stream ends cleanly, never
-/// with `UNAVAILABLE` after a completion. Driven poll by poll with no
-/// transport in between, so nothing races; without the choice dropping its
-/// engine stream as the `Complete` goes out, this ends with a status.
+/// Driven poll by poll with no transport, so the shutdown lands between the `Complete` and the
+/// poll that ends the stream; without the choice dropping its engine stream as the `Complete`
+/// goes out, this ends with a status.
 #[tokio::test]
 async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let mut h = harness(model_info()).await;
@@ -3305,8 +3071,6 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let done = complete(stream.next().bounded().await.unwrap().unwrap());
     assert_eq!(done.finish_reason, "length");
     assert_eq!(done.output_ids, vec![10]);
-    // The shutdown lands between the completion and the poll that ends the
-    // stream: `cancel_all` is what `stop()` fires first.
     h.server
         .state
         .shared
@@ -3320,12 +3084,6 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A worker with two attention-DP ranks publishes on `port` and `port + 1`,
-/// each under its own sequence counter. The launcher's width
-/// (`data_parallel_size`) tells the relay how many publishers to follow: a
-/// gateway's stream carries both ranks' batches, each under its rank's own
-/// numbers and stamped with its socket's rank, which is what the gateway's
-/// per-rank admission cursors expect.
 #[tokio::test]
 async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
     use zeromq::prelude::*;
@@ -3344,8 +3102,6 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
         .shared
         .kv_relay()
         .expect("a relay for the publishers");
-    // Each SUB connect is asynchronous: publish sequence 0 on both ranks
-    // until the relay has taken both (repeats are duplicates).
     let batch2 = golden::bytes(golden::BATCH2);
     for _ in 0..250 {
         for publisher in &mut publishers {
@@ -3382,7 +3138,6 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
         vec![(Some(0), 0), (Some(1), 0)],
         "each rank under its own sequence, stamped with its socket's rank"
     );
-    // Each rank continues its own count.
     publishers[1]
         .send(golden::frame(b"kv", 1, &batch2))
         .await
@@ -3393,29 +3148,25 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A scheduler release whose sampling struct moved a field inside the prefix
-/// this servicer fills: the link fails at the handshake with the struct and
-/// the field named, before any request is sent to be refused one by one.
 #[tokio::test]
 async fn a_scheduler_whose_request_layout_moved_fails_the_link_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let server = SglangServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let mut moved = default_ready_response();
+    let mut moved = sglang_ready_response();
     moved.positional_layouts.insert(
         "SamplingParams".to_string(),
         ["max_new_tokens", "stop", "watermark", "stop_token_ids"]
             .map(str::to_string)
             .to_vec(),
     );
-    // The mock scheduler registers; the servicer refuses the link right after
-    // and drops the transport under the mock, whose connect may then fail.
     let scheduler = tokio::time::timeout(
         MOCK_DEADLINE,
         connect_to_frontend(&handshake, EngineId::from_engine_index(0), moved),
     );
     let failed = wait_until(|| matches!(server.last_error(), Ok(Some(_))));
+    // The servicer drops the transport under the refused mock, so its connect may fail.
     let (_scheduler, ()) = tokio::join!(scheduler, failed);
     let error = server.last_error().unwrap().unwrap();
     assert!(
@@ -3437,9 +3188,6 @@ async fn a_scheduler_whose_request_layout_moved_fails_the_link_by_name() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// What the scheduler enforces of a structured request, as the launcher's
-/// `server_args` say: the grammar backend it resolved, the kinds that
-/// backend compiles, and no backend at all without a tokenizer.
 #[test]
 fn structured_outputs_support_follows_the_launcher_args() {
     use engine_zmq_adapter::{
@@ -3479,15 +3227,11 @@ fn structured_outputs_support_follows_the_launcher_args() {
         support(r#"{"grammar_backend":"none"}"#),
         StructuredOutputsSupport::DISABLED
     );
-    // Without its tokenizer the scheduler builds no grammar backend, whatever
-    // the flag says.
     assert_eq!(
         support(r#"{"grammar_backend":"xgrammar","skip_tokenizer_init":true}"#),
         StructuredOutputsSupport::DISABLED
     );
-    // A plugin backend of the scheduler's is not judged here.
     assert_eq!(support(r#"{"grammar_backend":"my_backend"}"#), Other.into());
-    // A launcher that wrote no backend: the engine's default.
     assert_eq!(
         support(r#"{"model_path":"org/model"}"#),
         StructuredOutputsSupport::default()
@@ -3495,13 +3239,6 @@ fn structured_outputs_support_follows_the_launcher_args() {
     assert_eq!(support(""), StructuredOutputsSupport::default());
 }
 
-/// A constraint the scheduler's grammar backend cannot enforce is refused
-/// before the scheduler, as the caller's error, on this wire as on the
-/// others: every kind under `--grammar-backend none` (the scheduler would
-/// admit the request and abort it), a kind outside the backend's set, and a
-/// schema with a feature xgrammar drops; what the backend compiles reaches
-/// the scheduler with its constraint, and an unconstrained request is served
-/// as before.
 #[tokio::test]
 async fn a_constraint_the_grammar_backend_cannot_enforce_is_refused_before_the_scheduler() {
     use sg::sampling_params::Constraint;
@@ -3520,8 +3257,6 @@ async fn a_constraint_the_grammar_backend_cannot_enforce_is_refused_before_the_s
     let regex = || Constraint::Regex("[0-9]+".to_string());
     let ebnf = || Constraint::EbnfGrammar("root ::= \"a\"".to_string());
 
-    // No backend: every kind is refused up front; nothing reaches the
-    // scheduler but the unconstrained request.
     {
         let mut h = harness(with_backend(r#"{"grammar_backend":"none"}"#)).await;
         for (id, constraint) in [
@@ -3558,8 +3293,6 @@ async fn a_constraint_the_grammar_backend_cannot_enforce_is_refused_before_the_s
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
-    // xgrammar: a schema and a regex reach the scheduler with their
-    // constraint; a schema with a feature xgrammar drops is refused.
     {
         let mut h = harness(with_backend(r#"{"grammar_backend":"xgrammar"}"#)).await;
         let _schema_stream = h
@@ -3597,7 +3330,6 @@ async fn a_constraint_the_grammar_backend_cannot_enforce_is_refused_before_the_s
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
-    // outlines compiles JSON schemas and regular expressions only.
     {
         let mut h = harness(with_backend(r#"{"grammar_backend":"outlines"}"#)).await;
         let status = h
@@ -3626,10 +3358,6 @@ async fn a_constraint_the_grammar_backend_cannot_enforce_is_refused_before_the_s
     }
 }
 
-/// `llguidance` reads a structural tag by its `structures` and `triggers`:
-/// the triggered-tags format is refused before the scheduler, which would
-/// admit the request and fail it at grammar compile; a tag in that spelling
-/// reaches the scheduler.
 #[tokio::test]
 async fn a_structural_tag_llguidance_cannot_read_is_refused_before_the_scheduler() {
     use sg::sampling_params::Constraint;
@@ -3675,10 +3403,6 @@ async fn a_structural_tag_llguidance_cannot_read_is_refused_before_the_scheduler
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A prompt that fills the scheduler's context window, or an empty one, is
-/// refused before the scheduler sees it, with both lengths named; the
-/// refusal releases the registration, so the same id then serves a healthy
-/// request.
 #[tokio::test]
 async fn a_prompt_the_window_cannot_hold_is_refused_before_the_scheduler() {
     let mut h = harness(model_info()).await;
@@ -3722,8 +3446,6 @@ async fn a_prompt_the_window_cannot_hold_is_refused_before_the_scheduler() {
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_scheduler_idle(&mut h.engine_in).await;
     assert!(h.server.engine_ready());
-    // Reusing the refused id proves the registration was released, and a
-    // healthy request still reaches the scheduler.
     let _stream = h
         .client
         .generate(generate_request("window", true, Vec::new()))
@@ -3736,10 +3458,6 @@ async fn a_prompt_the_window_cannot_hold_is_refused_before_the_scheduler() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A scheduler started with `--allow-auto-truncate` cuts a long prompt down
-/// to its own bound instead of aborting the request: its servicer leaves the
-/// upper bound to it, so the window-filling prompt reaches the scheduler
-/// whole, while an empty prompt is still refused before it.
 #[tokio::test]
 async fn a_scheduler_started_to_truncate_keeps_the_upper_bound_to_itself() {
     let mut model = model_info();
@@ -3775,12 +3493,6 @@ async fn a_scheduler_started_to_truncate_keeps_the_upper_bound_to_itself() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The configured engine-silence bound and prefill allowance reach the
-/// scheduler's link: with a 300 ms window and one token per second allowed
-/// for the prompt pending prefill (three tokens: three seconds), a scheduler
-/// that reads a request and never answers is given up on at the window plus
-/// the allowance, well under the crate's five-minute default, and the stream
-/// ends with the engine's death.
 #[tokio::test]
 async fn the_configured_silence_bound_and_prefill_allowance_reach_the_scheduler_link() {
     let dir = tempfile::tempdir().unwrap();
@@ -3794,7 +3506,7 @@ async fn the_configured_silence_bound_and_prefill_allowance_reach_the_scheduler_
     let engine = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     )
     .await
     .expect("mock scheduler handshake");
@@ -3828,12 +3540,6 @@ async fn the_configured_silence_bound_and_prefill_allowance_reach_the_scheduler_
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Metrics: the `/metrics` listener and the families the request path records.
-// ---------------------------------------------------------------------------
-
-/// A bound servicer with its metrics listener on an ephemeral port, a
-/// handshaken mock scheduler and a gRPC client.
 async fn metrics_harness(model: SglangModelInfo) -> Harness {
     harness_with(model, |config| {
         config.servicer.metrics_bind_address = Some("127.0.0.1:0".to_string());
@@ -3841,7 +3547,6 @@ async fn metrics_harness(model: SglangModelInfo) -> Harness {
     .await
 }
 
-/// One scrape of the servicer's metrics listener.
 fn scrape(server: &SglangServicerServer) -> String {
     let address = server
         .metrics_address()
@@ -3853,7 +3558,6 @@ fn scrape(server: &SglangServicerServer) -> String {
     body
 }
 
-/// The value of the sample of `name` whose labels contain `labels`.
 fn sample(body: &str, name: &str, labels: &str) -> f64 {
     let prefix = format!("{name}{{");
     body.lines()
@@ -3865,11 +3569,6 @@ fn sample(body: &str, name: &str, labels: &str) -> f64 {
         .unwrap_or_else(|| panic!("no sample {name}{{{labels}}} in:\n{body}"))
 }
 
-/// The exposition after the scripted sequence of
-/// `the_scrape_pins_the_families_after_a_scripted_sequence`: every family,
-/// type, label set and value, the histogram buckets aside (their edges are
-/// pinned apart) and the clock-dependent values replaced by `<v>`. This
-/// wire has no string-stop family: the scheduler matches stop strings.
 const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
@@ -3953,15 +3652,9 @@ smg_servicer_time_to_first_token_seconds_count{model="served",wire="sglang",rank
 smg_servicer_time_to_first_token_seconds_sum{model="served",wire="sglang",rank="0"} <v>
 "#;
 
-/// One streamed request (three chunks, the scheduler's stop), one
-/// non-streamed (the budget), one the caller aborts, one duplicate id
-/// refused, one a shutdown cuts: the scrape's families, types, label sets
-/// and values are exactly these.
 #[tokio::test]
 async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     let mut h = metrics_harness(model_info()).await;
-    // Streamed: three single-token steps, the scheduler's stop on the last;
-    // the first step reports one cached prompt token.
     let mut s1 = h
         .client
         .generate(generate_request("s1", true, Vec::new()))
@@ -3986,7 +3679,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
         "stop"
     );
     assert!(s1.message().bounded().await.unwrap().is_none());
-    // Non-streamed: one two-token step that ends on the budget.
     let mut n1 = h
         .client
         .generate(generate_request("n1", false, Vec::new()))
@@ -4004,7 +3696,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
         "length"
     );
     assert!(n1.message().bounded().await.unwrap().is_none());
-    // The caller's abort after the first step.
     let mut a1 = h
         .client
         .generate(generate_request("a1", true, Vec::new()))
@@ -4027,8 +3718,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     );
     assert!(a1.message().bounded().await.unwrap().is_none());
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["a1".to_string()]);
-    // A duplicate id refused while the first is in flight; the first then
-    // ends on the scheduler's stop.
     let mut d1 = h
         .client
         .generate(generate_request("d1", true, Vec::new()))
@@ -4050,8 +3739,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     chunk(d1.message().bounded().await.unwrap().unwrap());
     complete(d1.message().bounded().await.unwrap().unwrap());
     assert!(d1.message().bounded().await.unwrap().is_none());
-    // A shutdown cuts a request still open: the drain announced, every
-    // registered cancellation fired, the stream ends with the status.
     let mut c1 = h
         .client
         .generate(generate_request("c1", true, Vec::new()))
@@ -4074,9 +3761,6 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The in-flight gauge reads the registry at scrape: one while a stream is
-/// open, zero once the caller dropped it (which counts as the caller's
-/// abort).
 #[tokio::test]
 async fn the_active_gauge_falls_when_the_stream_drops() {
     let mut h = metrics_harness(model_info()).await;
@@ -4111,8 +3795,6 @@ async fn the_active_gauge_falls_when_the_stream_drops() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The listener is bound before the scheduler connects, so a scrape during
-/// its start answers `starting`; once it is up, `serving`.
 #[tokio::test]
 async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
     let dir = tempfile::tempdir().unwrap();
@@ -4128,7 +3810,7 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
     let engine = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     )
     .await
     .expect("mock scheduler handshake");
@@ -4142,20 +3824,13 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Two connected schedulers whose handshakes each say a data-parallel size
-/// of one: the zero-filled `GetLoads` before the first snapshot names the
-/// ranks the servicer serves (one per connected scheduler), as the pinned
-/// request path counts them; once one scheduler has reported a load, the
-/// other keeps its zero entry (an idle scheduler, not a gone one) on the
-/// poll, on the rank a request names and on the record the records-only
-/// stream reads for it.
 #[tokio::test]
 async fn the_zero_filled_loads_count_the_connected_ranks() {
     let mut model = model_info();
     model.data_parallel_size = 2;
     model.server_args_json = r#"{"dp_size":2,"enable_dp_attention":true}"#.into();
     let mut h = harness_with(model, |config| config.servicer.engine_count = 2).await;
-    assert_eq!(default_ready_response().data_parallel_size, 1);
+    assert_eq!(sglang_ready_response().data_parallel_size, 1);
 
     let loads = h
         .client
@@ -4164,6 +3839,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .unwrap()
         .into_inner();
     assert_eq!(loads.dp_rank_count, 2);
+    assert!(loads.loads.iter().all(|row| row.is_placeholder));
     assert_eq!(
         loads
             .loads
@@ -4173,9 +3849,6 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         vec![0, 1]
     );
 
-    // A rank the request names gets its own zero entry (the records-only
-    // stream reads each rank this way before any snapshot); a rank past the
-    // connected ones gets none.
     let one = h
         .client
         .get_loads(sg::GetLoadsRequest {
@@ -4187,6 +3860,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .into_inner();
     assert_eq!(one.loads.len(), 1);
     assert_eq!(one.loads[0].dp_rank, 1);
+    assert!(one.loads[0].is_placeholder);
     assert_eq!(one.loads[0].max_running_requests, 32);
     assert_eq!(one.loads[0].num_running_reqs, 0);
     let past = h
@@ -4200,7 +3874,6 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .into_inner();
     assert!(past.loads.is_empty());
 
-    // Rank 0 reports a load with its first batch; rank 1 has not.
     let mut request = generate_request("r0", true, Vec::new());
     request.data_parallel_rank = Some(0);
     let mut stream = h
@@ -4231,6 +3904,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
             .collect::<Vec<_>>(),
         vec![(0, 1, 2), (1, 0, 0)]
     );
+    assert!(!loads.loads[0].is_placeholder && loads.loads[1].is_placeholder);
     assert_eq!(loads.loads[0].max_running_requests, 32);
     let idle = h
         .client
@@ -4259,12 +3933,10 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
 struct NativeVideoProcessor;
 
 impl SglangMediaProcessor for NativeVideoProcessor {
-    /// Advertise the deterministic processor contract used by this test fixture.
     fn identity_key(&self) -> Option<&str> {
         Some("test-processor")
     }
 
-    /// Provide deterministic media behavior without decoding or model inference.
     fn process(
         &self,
         mut request: sg::GenerateRequest,
@@ -4309,7 +3981,6 @@ impl SglangMediaProcessor for NativeVideoProcessor {
 }
 
 #[tokio::test]
-/// References must expand tokens before their video tensors reach the scheduler.
 async fn native_video_refs_expand_before_scheduler_dispatch() {
     use engine_zmq_client::protocol::sglang::multimodal::SglangWireModality;
     let mut h = harness_with(model_info(), |config| {
@@ -4347,7 +4018,6 @@ async fn native_video_refs_expand_before_scheduler_dispatch() {
 struct PendingMediaProcessor;
 
 impl SglangMediaProcessor for PendingMediaProcessor {
-    /// Provide deterministic media behavior without decoding or model inference.
     fn process(
         &self,
         _request: sg::GenerateRequest,
@@ -4357,7 +4027,6 @@ impl SglangMediaProcessor for PendingMediaProcessor {
 }
 
 #[tokio::test]
-/// Aborting preprocessing unregisters the request without sending scheduler work.
 async fn abort_during_native_media_processing_never_submits_to_scheduler() {
     let mut h = harness_with(model_info(), |config| {
         config.media_processor = Some(Arc::new(PendingMediaProcessor));
@@ -4391,7 +4060,6 @@ async fn abort_during_native_media_processing_never_submits_to_scheduler() {
 }
 
 #[test]
-/// Keep engine hash opt-outs authoritative and reject out-of-range concurrency.
 fn cpu_mm_hash_configuration_preserves_engine_opt_outs() {
     use super::mm_hash_threads;
     assert_eq!(mm_hash_threads(Some("0"), true, "0", "0").unwrap(), 0);
@@ -4405,7 +4073,6 @@ fn cpu_mm_hash_configuration_preserves_engine_opt_outs() {
 }
 
 #[tokio::test]
-/// Verify early metadata delivery and Decode reuse or original-reference fallback.
 async fn media_identity_arrives_before_kv_and_decode_falls_back_when_invalid() {
     use smg_grpc_client::media_identity::sglang as contract;
     let mut model = model_info();
@@ -4500,7 +4167,6 @@ async fn media_identity_arrives_before_kv_and_decode_falls_back_when_invalid() {
 }
 
 #[test]
-/// Only complete supported processor contracts enable the default optimization.
 fn media_optimization_defaults_require_a_supported_identity() {
     assert!(media_reuse_enabled(None, true).unwrap());
     assert!(!media_reuse_enabled(None, false).unwrap());
@@ -4513,19 +4179,10 @@ fn media_optimization_defaults_require_a_supported_identity() {
     assert_eq!(mm_hash_threads(None, true, "0", "1").unwrap(), 0);
 }
 
-/// The production path on this wire, which carries no engine timing: two
-/// requests that met no queue on the scheduler, each answered after its
-/// prefill, calibrate the rank's input capacity on the servicer's clock, and
-/// `GetLoads` and the pushed record carry it with the figures the load tail
-/// does not (queued work, hit rate, generation rate). A request handed over
-/// behind one still in flight samples too: its wait is the other's prefill,
-/// which the union counts once.
 #[tokio::test]
 async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     let mut h = harness(model_info()).await;
     let loads = &h.server.state.shared.loads;
-    // Two idle arrivals, each prefilled alone: 3 prompt tokens, the second
-    // with one of them cached, each answered 20 ms or more after the submit.
     for (id, cached) in [("c1", 0), ("c2", 1)] {
         let mut stream = h
             .client
@@ -4551,7 +4208,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     let rate = rank0
         .prefill_throughput
         .expect("two samples calibrate the rank");
-    // 5 computed tokens over two prefills of 20 ms or more each.
     assert!(rate > 0.0 && rate <= 125.0, "{rate} tokens per second");
     assert!((rank0.cache_hit_rate - 1.0 / 6.0).abs() < 1e-9);
     assert_eq!(rank0.num_waiting_uncached_tokens, 0);
@@ -4561,9 +4217,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     assert_eq!(record.waiting_uncached_tokens, Some(0));
     assert_eq!(record.cache_hit_rate, Some(rank0.cache_hit_rate));
 
-    // `q1` and `q2` are handed over together: `q2` counts as queued work
-    // until it starts, and both sample, `q2` from a submit that waited
-    // behind `q1`.
     let mut first = h
         .client
         .generate(generate_request("q1", true, Vec::new()))
@@ -4595,7 +4248,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
         .await
         .unwrap()
         .into_inner();
-    // q2's 3 prompt tokens, discounted by the rank's 1-in-9 hit rate.
     assert_eq!(busy.loads[0].num_waiting_uncached_tokens, 3);
     send(
         &mut h.engine_out,
@@ -4604,8 +4256,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     .await;
     chunk(second.message().bounded().await.unwrap().unwrap());
     assert_eq!(loads.prefill_samples(0), 4, "q2 sampled behind q1");
-    // Every request finishes on the engine's word (a stream dropped
-    // mid-flight would send the scheduler an abort frame).
     for (id, stream) in [("q1", &mut first), ("q2", &mut second)] {
         send(
             &mut h.engine_out,
@@ -4618,13 +4268,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A burst of 256 requests handed over together and answered together after
-/// one prefill batch reads the capacity of the whole batch: every one of
-/// them is a sample, merged into one busy period as they overlap, so 256 x 3
-/// computed tokens over the batch time (50 ms or more: at most 15,360 tokens
-/// per second), never below the run's own tokens over its wall time. A rule
-/// that sampled the burst's first arrival alone read one 256th; a ring of 64
-/// per-request samples read the newest 64 over the seconds of all.
 #[tokio::test]
 async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch() {
     let mut h = harness(model_info()).await;
@@ -4652,7 +4295,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
     }
     assert_eq!(loads.pending(), 256);
     tokio::time::sleep(batch_time).await;
-    // The batch ends: every request's first (and last) output together.
     for id in &ids {
         send(
             &mut h.engine_out,
@@ -4679,8 +4321,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
         samples, 256,
         "every request of the burst is a sample ({rate} tokens per second)"
     );
-    // 256 x 3 computed tokens: over a batch of 50 ms or more at most, over
-    // the run's whole wall time at least (the union never exceeds it).
     let floor = 768.0 / wall;
     assert!(
         rate <= 15_360.0 && rate >= floor,
@@ -4689,10 +4329,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The record the relay attaches to a batch for a rank is the `GetLoads`
-/// entry of that rank, read alone: zero-filled before the rank's first load
-/// tail, the tail's figures after it; `None` names rank 0; a rank past the
-/// connected ones has no record.
 #[tokio::test]
 async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     let record_of = |load: &sg::SchedulerLoad| {
@@ -4726,7 +4362,7 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     )
     .await;
     chunk(stream.message().bounded().await.unwrap().unwrap());
-    let busy = h.client.get_loads(own).await.unwrap().into_inner();
+    let busy = h.client.get_loads(own.clone()).await.unwrap().into_inner();
     assert_eq!(
         (
             busy.loads[0].num_running_reqs,
@@ -4735,15 +4371,86 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         (1, 2),
         "the tail reached the report: {busy:?}"
     );
-    let state = &h.server.state;
-    assert_eq!(
-        state.rank_load(Some(0)),
-        Some(record_of(&busy.loads[0])),
-        "after the load tail"
+    assert_eq!(idle.loads[0].active_token_usage, None, "placeholder");
+    assert_eq!(busy.loads[0].active_token_usage, None, "busy, no estimate");
+    let busy_record = h.server.state.rank_load(Some(0)).expect("busy relay rank");
+    assert!(
+        busy_record.age_ms >= 60,
+        "busy SGLang rank record must carry cache-window age: {busy_record:?}"
     );
+    let mut expected_busy = record_of(&busy.loads[0]);
+    expected_busy.age_ms = busy_record.age_ms;
+    assert_eq!(busy_record, expected_busy, "after the load tail");
+    send(
+        &mut h.engine_out,
+        &batch("rl", vec![11], 2, Some("stop"), Some((0, 0, 950, 1000))),
+    )
+    .await;
+    chunk(stream.message().bounded().await.unwrap().unwrap());
+    let drained = h.client.get_loads(own).await.unwrap().into_inner();
+    let drained = &drained.loads[0];
+    assert!(drained.token_usage > 0.8, "{drained:?}");
+    assert_eq!(drained.active_token_usage, Some(0.0), "confirmed idle");
+    let state = &h.server.state;
+    let record = state.rank_load(Some(0)).expect("reported relay rank");
+    assert_eq!(record.active_token_usage, Some(0.0));
+    assert_eq!(record, record_of(drained));
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(1)).is_none());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn sglang_lone_nonzero_rank_keeps_configured_running_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.max_running_requests = 64;
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 1;
+    let server = SglangServicerServer::start(cfg).expect("servicer starts");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..sglang_ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let polled = client
+        .get_loads(sg::GetLoadsRequest::default())
+        .await
+        .expect("polled")
+        .into_inner();
+    assert_eq!(polled.loads.len(), 1);
+    assert_eq!(polled.loads[0].dp_rank, 1);
+    assert_eq!(polled.loads[0].max_running_requests, 64);
+
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("placeholder batch")
+        .expect("stream ok")
+        .expect("batch item");
+    assert_eq!(batch.dp_rank, Some(1));
+    let load = batch.load.expect("EngineLoad");
+    assert_eq!(load.max_running_requests, 64);
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
 #[cfg(target_os = "linux")]
@@ -4753,13 +4460,10 @@ async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let endpoint = handshake.trim_start_matches("ipc://").to_string();
-    // A bound-then-dropped listener leaves its socket file behind, as a
-    // process that died without cleanup does.
     drop(UnixListener::bind(&endpoint).unwrap());
     let config = config(dir.path(), &handshake, model_info());
     let server = SglangServicerServer::start(config).unwrap();
 
-    // Only the link's own bind answers a connect: the leftover refuses it.
     wait_until(|| {
         assert_eq!(
             server.last_error().unwrap(),
@@ -4826,7 +4530,7 @@ async fn managed_harness(role: &str) -> Harness {
         managed.metadata_endpoint =
             Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
     }
-    let mut ready = default_ready_response();
+    let mut ready = sglang_ready_response();
     ready.sglang_managed = Some(ManagedSglangHandshake {
         version: 1,
         role: managed.capabilities.role.clone(),
@@ -4901,8 +4605,6 @@ fn prepared_native_labels_follow_the_engine_capability() {
     }
 }
 
-/// Cancelling a silent D immediately forwards native Abort, quarantines health and text
-/// admission once abort grace expires without a terminal receipt, and recovers when it arrives.
 #[tokio::test]
 async fn prepared_decode_cancel_sends_abort_and_quarantines_silent_scheduler() {
     let Harness {
@@ -4947,7 +4649,6 @@ async fn prepared_decode_cancel_sends_abort_and_quarantines_silent_scheduler() {
     assert!(!runtime.ready());
     assert_eq!(server.state.shared.registry.active(), 1);
     assert_scheduler_idle(&mut engine_in).await;
-    // Ordinary text admission must also be refused during quarantine without reaching the scheduler.
     let blocked = client
         .generate(generate_request(
             "blocked-during-quarantine",
@@ -4959,16 +4660,13 @@ async fn prepared_decode_cancel_sends_abort_and_quarantines_silent_scheduler() {
     assert_eq!(blocked.code(), Code::Unavailable);
     assert!(blocked.message().contains("unhealthy"));
     assert_scheduler_idle(&mut engine_in).await;
-    // Once the late native terminal confirms RDMA/buffer release, temporary quarantine clears.
     send(
         &mut engine_out,
         &batch(rid, vec![8], 2, Some("abort"), None),
     )
     .await;
     wait_until(|| server.state.shared.registry.active() == 0).await;
-    // Once the late native terminal confirms RDMA/buffer release, temporary quarantine clears.
     assert!(runtime.ready());
-    // Also verify ordinary text on a healthy managed worker works.
     let mut text = client
         .generate(generate_request("ordinary-text", false, Vec::new()))
         .await
@@ -4990,8 +4688,6 @@ async fn prepared_decode_cancel_sends_abort_and_quarantines_silent_scheduler() {
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// Prepared handoff deadline bounds P and D admission; once D is submitted, both streaming
-/// and buffered (`stream=false`) generations continue past the handoff deadline until completion.
 #[tokio::test]
 async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_output() {
     let Harness {
@@ -5002,7 +4698,6 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
         ..
     } = managed_harness("decode").await;
     let runtime = Arc::clone(server.state.prepared.get().unwrap());
-    // 1. Streaming decode continues past the preparation deadline.
     let rid = "long-prepared-decode";
     let binding = prepared_binding("p-long", rid);
     let (registration, cancellation) = server.state.shared.registry.register(rid).unwrap();
@@ -5054,8 +4749,6 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
     assert_eq!(complete(done).finish_reason, "stop");
     wait_until(|| server.state.shared.registry.active() == 0).await;
 
-    // 2. Buffered (`stream=false`) decode emits nothing until completion and must also
-    // succeed past the preparation deadline without self-aborting.
     let buffered_rid = "long-buffered-prepared-decode";
     let buffered_binding = prepared_binding("p-buffered", buffered_rid);
     let (registration, cancellation) = server.state.shared.registry.register(buffered_rid).unwrap();
@@ -5100,8 +4793,6 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// A full output queue must retain a native terminal error until a slow reader drains a slot
-/// (or cancels), rather than dropping the error and closing the stream with a silent EOF.
 #[tokio::test]
 async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_queue() {
     let Harness {
@@ -5129,7 +4820,6 @@ async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_qu
         )
         .unwrap();
     assert_eq!(recv_add(&mut engine_in).bounded().await.rid, rid);
-    // Fill the 8-slot output channel completely before the reader consumes anything.
     for i in 1..=8_u32 {
         send(&mut engine_out, &batch(rid, vec![100 + i], i, None, None)).await;
     }
@@ -5137,7 +4827,7 @@ async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_qu
     failure.finished_messages = vec![Some("kv transfer failed".into())];
     failure.finished_status = vec![Some(500)];
     send(&mut engine_out, &failure).await;
-    // Delay reading so `run_native` observes `Some(Err(_))` while the 8-slot queue is full.
+    // Reading late, so `run_native` meets the error while the output queue is full.
     tokio::time::sleep(Duration::from_millis(80)).await;
     let mut received_tokens = Vec::new();
     let mut terminal_error = None;
@@ -5171,8 +4861,6 @@ async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_qu
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// An already-expired decode admission must be rejected with `DEADLINE_EXCEEDED` before
-/// sending native `Add` to the scheduler, while still leaving post-submit D decoding unbounded.
 #[tokio::test]
 async fn prepared_decode_rejects_expired_admission_before_submit() {
     let Harness {
@@ -5209,8 +4897,6 @@ async fn prepared_decode_rejects_expired_admission_before_submit() {
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// If the 8-slot chunk queue is full when abort grace expires, the out-of-band terminal
-/// error must still be delivered to the caller after the 8 buffered chunks drain.
 #[tokio::test]
 async fn prepared_full_queue_delivers_quarantine_error_after_buffered_chunks() {
     let Harness {
@@ -5238,18 +4924,14 @@ async fn prepared_full_queue_delivers_quarantine_error_after_buffered_chunks() {
         )
         .unwrap();
     assert_eq!(recv_add(&mut engine_in).bounded().await.rid, rid);
-    // Fill all 8 slots of the output queue without reading.
     for i in 1..=8 {
         send(&mut engine_out, &batch(rid, vec![200 + i], i, None, None)).await;
     }
     wait_until(|| runtime.output_queued(rid) == 8).await;
-    // Trigger server-side cancellation while the 8-slot queue is still full, and do NOT
-    // send a native terminal receipt so abort_grace expires and quarantines the worker.
     server.state.shared.registry.cancel_all().unwrap();
     assert_eq!(recv_abort(&mut engine_in).bounded().await, vec![rid]);
     wait_until(|| !runtime.ready()).await;
 
-    // Now drain the stream: all 8 chunks followed by Unavailable (not silent EOF).
     let mut tokens = Vec::new();
     let mut final_err = None;
     while let Some(item) = tokio::time::timeout(Duration::from_secs(2), output.next())
@@ -5272,7 +4954,6 @@ async fn prepared_full_queue_delivers_quarantine_error_after_buffered_chunks() {
     let status = final_err.expect("quarantine error must not be dropped when queue is full");
     assert_eq!(status.code(), Code::Unavailable);
 
-    // Late native terminal still recovers the worker from quarantine.
     send(
         &mut engine_out,
         &batch(rid, vec![209], 9, Some("abort"), None),
@@ -5281,9 +4962,6 @@ async fn prepared_full_queue_delivers_quarantine_error_after_buffered_chunks() {
     wait_until(|| runtime.ready() && server.state.shared.registry.active() == 0).await;
     server.stop(Duration::from_secs(5)).unwrap();
 }
-
-/// String stops ride the request to the scheduler, which keeps its tokenizer
-/// and reports the matched string back.
 
 #[tokio::test]
 async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
@@ -5337,7 +5015,6 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
     wait_until(|| server.state.shared.registry.active() == 0).await;
     server.stop(Duration::from_secs(5)).unwrap();
 
-    // Decode receives prepared_control + prepared_input on ordinary Generate.
     let Harness {
         server,
         mut engine_in,
@@ -5456,7 +5133,6 @@ async fn prepared_publish_layout_ignores_mismatched_binding_and_cancels_matching
         ..Default::default()
     };
 
-    // Retired/foreign binding or malformed layout must NOT cancel the active owner.
     let stale_err = runtime
         .publish_layout(
             rid,
@@ -5468,7 +5144,6 @@ async fn prepared_publish_layout_ignores_mismatched_binding_and_cancels_matching
     assert_eq!(malformed_err.code(), Code::DataLoss);
     assert_scheduler_idle(&mut engine_in).await;
 
-    // Matching-binding invalid layout DOES cancel the active attempt so P aborts promptly.
     let invalid_err = runtime
         .publish_layout(
             rid,
@@ -5636,8 +5311,6 @@ fn prepared_definitely_unsubmitted_matches_pre_enqueue_errors() {
     ));
 }
 
-/// A prefill request whose prepared control is `plan` under the version, the
-/// timeout and the binding of `rid`.
 fn prefill_request(rid: &str, plan: PrefillStart) -> sg::GenerateRequest {
     use prost::Message;
     use smg_grpc_client::sglang_managed::VERSION;
@@ -5654,8 +5327,6 @@ fn prefill_request(rid: &str, plan: PrefillStart) -> sg::GenerateRequest {
     request
 }
 
-/// Sends `plan` through `Generate` of a prefill servicer and returns the frame
-/// its scheduler receives for it.
 async fn prefill_frame(rid: &str, plan: PrefillStart) -> TokenizedGenerateReqInput {
     let Harness {
         server,
@@ -5672,7 +5343,6 @@ async fn prefill_frame(rid: &str, plan: PrefillStart) -> TokenizedGenerateReqInp
         .into_inner();
     let add = recv_add(&mut engine_in).bounded().await;
     assert_eq!(add.rid, rid);
-    // The scheduler ends the request, so nothing of it lingers.
     let mut ended = batch(rid, vec![], 0, Some("abort"), None);
     ended.finished_messages = vec![Some("ended by the test".into())];
     ended.finished_status = vec![Some(400)];
@@ -5686,8 +5356,6 @@ async fn prefill_frame(rid: &str, plan: PrefillStart) -> TokenizedGenerateReqInp
     add
 }
 
-/// A control of the form before the split plan, one endpoint and no lists,
-/// still reaches the scheduler as one encoder with every item.
 #[tokio::test]
 async fn prepared_prefill_control_without_lists_reaches_the_engine_as_one_encoder() {
     let add = prefill_frame(
@@ -5711,8 +5379,6 @@ async fn prepared_prefill_control_without_lists_reaches_the_engine_as_one_encode
     );
 }
 
-/// A control with the endpoint list and both count lists reaches the scheduler
-/// with the three lists as given.
 #[tokio::test]
 async fn prepared_prefill_control_with_lists_reaches_the_engine_as_given() {
     let endpoints = vec![
@@ -5739,7 +5405,6 @@ async fn prepared_prefill_control_with_lists_reaches_the_engine_as_given() {
     );
 }
 
-/// A control with no media names no encoder to the scheduler.
 #[tokio::test]
 async fn prepared_prefill_control_without_media_names_no_encoder() {
     let add = prefill_frame("prefill-text", PrefillStart::default()).await;
@@ -5753,7 +5418,6 @@ async fn prepared_prefill_control_without_media_names_no_encoder() {
     );
 }
 
-/// A plan the servicer refuses ends `Generate` before the scheduler hears of it.
 #[tokio::test]
 async fn prepared_prefill_refuses_an_invalid_encode_plan_before_the_engine() {
     let Harness {
@@ -5763,7 +5427,6 @@ async fn prepared_prefill_refuses_an_invalid_encode_plan_before_the_engine() {
         _dir,
         ..
     } = managed_harness("prefill").await;
-    // Two endpoints and three images, in lists that sum to two.
     let plan = PrefillStart {
         encoder_receive_endpoints: vec![
             "http://127.0.0.1:5000".into(),
@@ -5784,8 +5447,6 @@ async fn prepared_prefill_refuses_an_invalid_encode_plan_before_the_engine() {
     server.stop(Duration::from_secs(5)).unwrap();
 }
 
-/// A request the prepared road does not carry ends `Generate` before the
-/// scheduler hears of it, in the one text of the client crate's rule.
 #[tokio::test]
 async fn prepared_prefill_refuses_a_request_the_road_does_not_carry_before_the_engine() {
     let Harness {
@@ -5821,9 +5482,6 @@ fn test_kv_events_config(endpoint: &str, topic: &str) -> KvEventsConfig {
     }
 }
 
-/// Start an SGLang TCP servicer on a free loopback port, retrying if another
-/// parallel test grabs the ephemeral port before the servicer's background
-/// ZMQ handshake task binds it.
 async fn start_tcp_sglang_servicer(
     engine_count: usize,
     startup_timeout: Duration,
@@ -5850,9 +5508,9 @@ async fn start_tcp_sglang_servicer(
         })
         .expect("tcp servicer starts");
 
-        // Wait briefly for the background ZMQ handshake task to bind the port
-        // or report Address already in use (if another parallel test stole the
-        // ephemeral port between `drop(listener)` and bind).
+        // Wait briefly for the background ZMQ handshake task to bind the port or report Address
+        // already in use (if another parallel test stole the ephemeral port between
+        // `drop(listener)` and bind).
         let bind_deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if let Some(err) = server.last_error().unwrap() {
@@ -5885,12 +5543,6 @@ async fn start_tcp_sglang_servicer(
     }
 }
 
-/// Multi-node attention-DP over `tcp://`: before handshake the KV relay is
-/// pending (`SubscribeKvEvents` returns retryable `UNAVAILABLE` while
-/// `loads_only` succeeds); once both ranks handshake over TCP, pinned
-/// `Generate` routes to each rank with `routed_dp_rank` and
-/// `SubscribeKvEvents` discovers each rank's independent PUB socket and topic
-/// from `EngineCoreReadyResponse.kv_events_config`.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
     use zeromq::{
@@ -5915,13 +5567,14 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let dial = |rank: u32, ep: &str, topic: &str| {
         connect_to_frontend(
@@ -5931,7 +5584,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(test_kv_events_config(ep, topic)),
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };
@@ -6077,12 +5730,10 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
     );
 
+    drop(kv_stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On multi-rank `tcp://` transport, if any connected rank reports a wildcard
-/// KV-event endpoint (such as `tcp://*:5557`), the servicer refuses to install
-/// a partial or loopback-rewritten relay and reports `UNIMPLEMENTED`.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_relay() {
     let (server, tcp_addr) = start_tcp_sglang_servicer(2, Duration::from_secs(10), |model| {
@@ -6098,7 +5749,7 @@ async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_r
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(test_kv_events_config(ep, "")),
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };
@@ -6125,8 +5776,6 @@ async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_r
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Same-host `ipc://` DP>=2 launches keep their boot-time `KvEventRelay`
-/// untouched at handshake even when ranks report a wildcard base endpoint.
 #[tokio::test]
 async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -6165,7 +5814,7 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched() {
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(test_kv_events_config("tcp://*:45557", "handshake-topic")),
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };
@@ -6187,9 +5836,6 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// On `tcp://` transport, if the engine handshake fails while the KV relay is
-/// still `Pending`, `SubscribeKvEvents` surfaces the engine connection failure
-/// reason instead of claiming the engine is still connecting.
 #[tokio::test]
 async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_handshake_fails() {
     let (server, _tcp_addr) =
@@ -6221,9 +5867,6 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Managed P/D admits stand-in bootstrap text warmup while readiness is held,
-/// forwards `FAKE_BOOTSTRAP_HOST` without managed control or media dispatch,
-/// releases registration on completion, and still fences raw media and client traffic.
 #[tokio::test]
 async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
     use engine_zmq_client::protocol::handshake::ManagedSglangHandshake;
@@ -6237,7 +5880,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             managed.metadata_endpoint =
                 Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
         }
-        let mut ready = default_ready_response();
+        let mut ready = sglang_ready_response();
         ready.sglang_managed = Some(ManagedSglangHandshake {
             version: 1,
             role: managed.capabilities.role.clone(),
@@ -6257,7 +5900,6 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
         wait_until(|| server.engine_ready()).await;
         let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
 
-        // Ordinary client text is refused while warming up.
         let refused_client = client
             .generate(generate_request("client-during-warmup", false, Vec::new()))
             .await
@@ -6265,7 +5907,6 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
         assert_eq!(refused_client.code(), Code::Unavailable);
         assert!(refused_client.message().contains("warming up"));
 
-        // Managed prepared_control traffic is also refused while warming up.
         if role == "prefill" {
             let refused_managed = client
                 .generate(prefill_request("p-during-warmup", PrefillStart::default()))
@@ -6275,7 +5916,6 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             assert!(refused_managed.message().contains("warming up"));
         }
 
-        // Raw media warmup (without prepared_control) is refused by the managed fence.
         let mut media_warmup = generate_request("smg-warmup-abcd1234-99", false, Vec::new());
         media_warmup.mm_inputs = Some(Box::new(sg::MultimodalInputs {
             image_urls: vec!["data:image/png;base64,AAAA".into()],
@@ -6290,8 +5930,6 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
         );
         assert_scheduler_idle(&mut engine_in).await;
 
-        // Text stand-in bootstrap warmup is admitted, carries FAKE_BOOTSTRAP_HOST,
-        // skips managed control/encoder dispatch, and releases active count on completion.
         let mut warmup = generate_request("smg-warmup-abcd1234-0", false, Vec::new());
         warmup.disaggregated_params = Some(sg::DisaggregatedParams {
             bootstrap_host: "2.2.2.2".into(),
@@ -6324,4 +5962,152 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
         server.set_ready(true);
         server.stop(Duration::from_secs(5)).unwrap();
     }
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info()).await;
+    let source = LoadFromState(Arc::downgrade(&h.server.state));
+    let mut loads_stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only stream")
+        .into_inner();
+
+    let cold = loads_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("initial cold load");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+    assert_eq!(source.load(Some(0)).expect("initial cold source").age_ms, 0);
+
+    let mut wave1 = h
+        .client
+        .generate(generate_request("w1", true, Vec::new()))
+        .await
+        .expect("wave 1")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let cold_pending = source.load(Some(0)).expect("cold placeholder with request");
+    assert_eq!(
+        (
+            cold_pending.running_requests,
+            cold_pending.age_ms,
+            cold_pending.dp_rank_count
+        ),
+        (0, 0, Some(0)),
+        "unreported cold placeholder stays untouched: {cold_pending:?}"
+    );
+    assert!(
+        cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0,
+        "unreported cold placeholder keeps LoadTracker queued work: {cold_pending:?}"
+    );
+
+    send(
+        &mut h.engine_out,
+        &batch("w1", vec![10], 1, None, Some((1, 0, 50, 1000))),
+    )
+    .await;
+    chunk(wave1.message().bounded().await.unwrap().unwrap());
+    let before_idle = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("w1", vec![11], 2, Some("stop"), Some((0, 0, 50, 1000))),
+    )
+    .await;
+    while wave1.message().bounded().await.unwrap().is_some() {}
+    let wire_idle = async {
+        loop {
+            let batch = loads_stream.message().await.unwrap().unwrap();
+            let load = batch.load.expect("pushed load");
+            if load.running_requests == 0 && load.active_token_usage == Some(0.0) {
+                break load;
+            }
+        }
+    }
+    .bounded()
+    .await;
+    let idle_ceiling = u32::try_from(before_idle.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        wire_idle.age_ms < 60 && wire_idle.age_ms <= idle_ceiling,
+        "confirmed idle wire batch must exclude SGLang cache window (bound {idle_ceiling}): {wire_idle:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = source.load(Some(0)).expect("confirmed idle load");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle rank must stay fresh across idle pauses: {idle:?}"
+    );
+
+    let mut wave2 = h
+        .client
+        .generate(generate_request("w2", true, Vec::new()))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let reemitted = source.load(Some(0)).expect("cached idle during wave 2");
+    assert_eq!(reemitted.running_requests, 0);
+    assert!(
+        reemitted.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {reemitted:?}"
+    );
+
+    let pushed_wave2 = async {
+        loop {
+            let batch = loads_stream.message().await.unwrap().unwrap();
+            let load = batch.load.expect("pushed load");
+            if load.running_requests == 0 && load.prefill_pending_tokens.unwrap_or(0) > 0 {
+                break load;
+            }
+        }
+    }
+    .bounded()
+    .await;
+    assert!(
+        pushed_wave2.age_ms > 0,
+        "pushed wire EngineLoad during wave 2 must not report age_ms=0: {pushed_wave2:?}"
+    );
+
+    let before_wave2_out = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("w2", vec![20], 1, None, Some((1, 0, 50, 1000))),
+    )
+    .await;
+    chunk(wave2.message().bounded().await.unwrap().unwrap());
+    let wave2_busy = source.load(Some(0)).expect("wave 2 busy load");
+    assert_eq!(wave2_busy.running_requests, 1);
+    let wave2_ceiling = u32::try_from(before_wave2_out.elapsed().as_millis()).unwrap() + 65;
+    assert!(
+        wave2_busy.age_ms >= 60 && wave2_busy.age_ms <= wave2_ceiling,
+        "wave 2 output must cover SGLang 50ms cache window (bound {wave2_ceiling}): {wave2_busy:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let wave2_stale = source.load(Some(0)).expect("stale wave 2 busy load");
+    assert!(
+        wave2_stale.age_ms >= wave2_busy.age_ms + 100,
+        "cached busy snapshot must age between engine batches: fresh={} stale={}",
+        wave2_busy.age_ms,
+        wave2_stale.age_ms
+    );
+
+    drop((wave2, loads_stream));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

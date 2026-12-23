@@ -1,37 +1,57 @@
-//! Helpers the servicer tests share: the configuration they start from and
-//! the deadline every wait on the servicer runs under.
-
 use std::{
     future::Future,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     panic::Location,
     path::Path,
-    sync::{mpsc, Arc, Mutex, OnceLock, PoisonError},
+    sync::{mpsc, Arc, LazyLock, Mutex, OnceLock, PoisonError},
     thread,
     time::Duration,
 };
 
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use smg_grpc_client::common_proto::KvEventBatch;
-use tokio::time::timeout;
-use tonic::Streaming;
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::oneshot,
+    time::timeout,
+};
+use tonic::{transport::Channel, Streaming};
+use tracing::{
+    subscriber::{DefaultGuard, NoSubscriber},
+    Dispatch,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::{kv_events::KvEventRelay, ServicerConfig};
 
-/// The handshake endpoint of one test: an IPC socket under its own
-/// directory. A probed TCP port is not reserved, so two tests running in
-/// parallel could pick the same one and a mock engine would handshake with
-/// the other test's servicer and wait forever for its INIT.
+/// Drive the gRPC connection while the test thread blocks in `server.stop()`.
+/// Otherwise the client cannot answer the HTTP/2 shutdown handshake until
+/// the server has waited out its entire drain grace.
+pub(crate) async fn grpc_channel(address: String) -> Channel {
+    static CLIENTS: LazyLock<Runtime> = LazyLock::new(|| {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("gRPC test client runtime")
+    });
+    let endpoint = Channel::from_shared(format!("http://{address}"))
+        .expect("grpc address")
+        .timeout(MOCK_DEADLINE);
+    CLIENTS
+        .spawn(async move { endpoint.connect().await })
+        .await
+        .expect("gRPC connection task")
+        .expect("grpc client")
+}
+
+/// A probed TCP port is not reserved, so parallel tests could pick the same one and a mock engine
+/// would handshake with another test's servicer and wait forever.
 pub(crate) fn handshake_address(dir: &Path) -> String {
     format!("ipc://{}", dir.join("handshake").display())
 }
 
-/// The servicer configuration every servicer test starts from: an ephemeral
-/// port, the engine's data-plane sockets under the test's own directory,
-/// one engine, no tokenizer directory, a ten-second silence bound on the
-/// start and no ceiling.
 pub(crate) fn servicer_config(dir: &Path, handshake: &str) -> ServicerConfig {
     ServicerConfig {
         engine_startup_timeout: Duration::from_secs(10),
@@ -44,9 +64,6 @@ pub(crate) fn servicer_config(dir: &Path, handshake: &str) -> ServicerConfig {
     }
 }
 
-/// A wait on the servicer (a response stream's next message, a watch's next
-/// event) under the mock engine's deadline: a servicer that stalls fails the
-/// test at the waiting line after thirty seconds instead of hanging the gate.
 pub(crate) trait Bounded: Future + Sized {
     #[track_caller]
     fn bounded(self) -> impl Future<Output = Self::Output> {
@@ -62,11 +79,8 @@ pub(crate) trait Bounded: Future + Sized {
 
 impl<F: Future> Bounded for F {}
 
-/// The lifecycle owner's reports that the engine process is alive (`report`
-/// on `server`): one at once, then one each 50 ms until the returned sender
-/// drops. The later ones come from a thread of their own, as a launcher's
-/// do: the pace of the test's own thread on a loaded host then leaves no
-/// gap in them for a short silence bound to expire in.
+/// The later reports come from their own thread, as a launcher's do, so a loaded host leaves no gap
+/// for a short silence bound to expire in.
 #[must_use = "the reports stop when this drops"]
 pub(crate) fn reported_alive<S: Send + Sync + 'static>(
     server: Arc<S>,
@@ -121,9 +135,6 @@ pub(crate) async fn consecutive_publishers(count: u16) -> (u16, Vec<zeromq::PubS
     panic!("no run of {count} consecutive free ports");
 }
 
-/// One HTTP/1.1 GET against a listener (a servicer's metrics endpoint):
-/// the status code and the body. A dependency-free client, so the servicer
-/// crate's tests need no HTTP client of their own.
 pub(crate) fn http_get(address: SocketAddr, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(address).expect("connect");
     stream
@@ -145,12 +156,6 @@ pub(crate) fn http_get(address: SocketAddr, path: &str) -> (u16, String) {
     (status, body.to_string())
 }
 
-/// A Prometheus exposition reduced to what a golden comparison pins: every
-/// `# HELP`, `# TYPE` and sample line but the histogram buckets (pinned by
-/// [`assert_bucket_edges`]), sorted (the exporter renders families in hash
-/// order), with the values that depend on the clock (`_sum` of a latency
-/// histogram, the start time, the scrape duration) replaced by `<v>`; the
-/// counters, the gauges and the `_count`s stay literal.
 pub(crate) fn golden_exposition(body: &str) -> Vec<String> {
     let timed = |name: &str| {
         name.ends_with("_seconds_sum")
@@ -178,9 +183,6 @@ pub(crate) fn golden_exposition(body: &str) -> Vec<String> {
     lines
 }
 
-/// The exposition `body` reduced by [`golden_exposition`] equals `expected`
-/// (the golden text, one line each, in any order); the whole actual text is
-/// in the failure so a reviewed change can be pasted.
 pub(crate) fn assert_golden(body: &str, expected: &str) {
     let actual = golden_exposition(body).join("\n");
     let mut expected: Vec<&str> = expected
@@ -197,9 +199,6 @@ pub(crate) fn assert_golden(body: &str, expected: &str) {
     );
 }
 
-/// Every histogram family of the exposition carries its table's bucket edges
-/// (rank 0's series): the engine's own tables for the latencies, the 1-2-5
-/// series up to `max_model_len` for the token counts.
 pub(crate) fn assert_bucket_edges(body: &str, max_model_len: u32) {
     use crate::metrics::{
         names, one_two_five_buckets, INTER_TOKEN_BUCKETS, PARAMS_N_BUCKETS,
@@ -237,11 +236,6 @@ pub(crate) fn assert_bucket_edges(body: &str, max_model_len: u32) {
     }
 }
 
-/// The warnings and errors this test process logs, for the tests that assert
-/// a log line. The process-wide subscriber is installed on the first call (a
-/// global subscriber is set once per process; the servicers install none of
-/// their own, that is the launcher's `init_tracing`), every event from then
-/// on lands in one buffer, and a test reads the lines that name its request.
 pub(crate) fn captured_logs() -> CapturedLogs {
     static LOGS: OnceLock<CapturedLogs> = OnceLock::new();
     LOGS.get_or_init(|| {
@@ -257,11 +251,35 @@ pub(crate) fn captured_logs() -> CapturedLogs {
     .clone()
 }
 
+pub(crate) fn thread_logs(level: tracing::Level) -> (CapturedLogs, ThreadSubscriber) {
+    let logs = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // While only one dispatcher is registered, tracing takes a callsite's interest from the first
+    // thread to reach it, which may be a parallel test with no subscriber; a second dispatcher
+    // avoids that.
+    let beside = Dispatch::new(NoSubscriber::default());
+    let subscribed = ThreadSubscriber {
+        _default: tracing::subscriber::set_default(subscriber),
+        _beside: beside,
+    };
+    (logs, subscribed)
+}
+
+#[must_use = "the subscriber is this thread's default only while the value lives"]
+pub(crate) struct ThreadSubscriber {
+    _default: DefaultGuard,
+    _beside: Dispatch,
+}
+
 #[derive(Clone)]
 pub(crate) struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
 
 impl CapturedLogs {
-    /// The captured lines that contain `needle`, oldest first.
     pub(crate) fn lines_containing(&self, needle: &str) -> Vec<String> {
         let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&bytes)
@@ -286,7 +304,6 @@ impl Write for CapturedLogs {
     }
 }
 
-/// The port a socket bound to `tcp://127.0.0.1:0` was given.
 pub(crate) fn bound_port(endpoint: &str) -> u16 {
     endpoint
         .rsplit(':')
@@ -311,9 +328,6 @@ pub(crate) async fn bound_publisher() -> (zeromq::PubSocket, String) {
     (publisher, format!("tcp://*:{port}"))
 }
 
-/// The stream's next batch within five seconds (the reads' own deadline, not
-/// the mock engine's): a timeout, a status or a closed stream fails the test
-/// at the reading line.
 #[track_caller]
 pub(crate) fn next_batch(
     stream: &mut Streaming<KvEventBatch>,
@@ -461,4 +475,41 @@ pub(crate) async fn replayed_from_the_publishers_start(
         (4, 4, 0),
         "{counts:?}"
     );
+}
+
+pub(crate) async fn get_loads_across_disconnect<T, F, D, Fut>(
+    loads: F,
+    disconnect: D,
+) -> Result<T, tonic::Status>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, tonic::Status> + Send + 'static,
+    D: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            crate::servicer::AFTER_LOADS_ENGINE_FOR_TEST.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let _clear = ClearHook;
+        crate::servicer::AFTER_LOADS_ENGINE_FOR_TEST.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv();
+            }));
+        });
+        loads()
+    });
+    entered_rx.await.expect("loads_engine hook fired");
+    disconnect().await;
+    let _ = resume_tx.send(());
+    task.await.expect("loads task joined")
 }

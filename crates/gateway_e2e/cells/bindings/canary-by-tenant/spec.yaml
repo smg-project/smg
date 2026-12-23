@@ -1,0 +1,18 @@
+# The canary profile next decides every request of the tenant acme, and no
+# other request. A canary's share is chosen by one of percent, tenants and
+# header: a list of tenants takes each of their requests whole. A tenant
+# the header names has the id `header:<value>`.
+apiVersion: smg.policy/v1
+tenants:
+  "header:acme": {}
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      tenants: ["header:acme"]

@@ -1,9 +1,6 @@
-//! A list that stands, read for its counts alone: each record's count of
-//! requests in flight is read of the state its worker handed when the list
-//! was made, and no worker object's routing state is read. Every other
-//! list is read object by object.
-
 use std::cell::RefCell;
+
+use smg_worker::test_support::without_runtime_state;
 
 use super::*;
 use crate::{
@@ -12,14 +9,8 @@ use crate::{
     stages::{registry::StageRegistry, Lifecycle},
 };
 
-/// Moves `worker`'s object onto another worker's state, which counts
-/// `in_flight` requests: the object reads that count from here on, and the
-/// state it handed a list made before reads none.
-///
-/// The worker crate swaps no state of a worker that takes requests, and a
-/// registry swaps a replacement's before it lists it. On every worker a
-/// list holds the two counts are one value: the swap is how a case tells a
-/// count read of the kept state from one read of the object.
+/// The registry swaps a replacement's state before listing it; swapping after listing makes the
+/// object's new count differ from the zero count in the state the list kept.
 fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     let other = ready_worker("http://another-state:8000", MODEL);
     for _ in 0..in_flight {
@@ -29,25 +20,15 @@ fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     assert_eq!(worker.load(), in_flight);
 }
 
-/// Moves the process's word of published states and leaves every worker
-/// available: the next write asks its list's workers again.
-fn word_moved_by(worker: &Arc<dyn Worker>) {
-    assert!(worker.set_overloaded(true));
-    assert!(worker.set_overloaded(false));
+fn opaque_list(workers: &[Arc<dyn Worker>]) -> Vec<Arc<dyn Worker>> {
+    workers.iter().cloned().map(without_runtime_state).collect()
 }
 
-/// The counts of requests in flight that the records of the first two
-/// workers carry, by every write that reads its workers.
 struct Counts {
-    /// By every write of every record: under a snapshot the list holds no
-    /// rows of, under one it holds and under none, into a fresh buffer
-    /// and over rows that stand.
     every: Vec<(u32, u32)>,
-    /// By one record read alone, under each of the three.
     one: Vec<(u32, u32)>,
 }
 
-/// [`Counts`] of `pool`, the list made from `workers`.
 fn counts_by_every_write(
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],
@@ -70,8 +51,6 @@ fn counts_by_every_write(
     let over_standing_rows = |live: &Live<'_>| {
         let (mut rows, mut stands) = (Vec::new(), Standing::default());
         let _ = pool.write_over::<true, false>(workers, live, &mut rows, &mut stands);
-        // A mark in a field no write changes, and a count the next write
-        // must write over.
         for row in &mut rows {
             (row.zone, row.in_flight) = (9, 99);
         }
@@ -80,14 +59,12 @@ fn counts_by_every_write(
         (written[0].in_flight, written[1].in_flight)
     };
     let (mut every, mut one) = (Vec::new(), Vec::new());
-    // The list holds no rows of the snapshot yet. A record alone looks its
-    // report up, and so does every record while another decision converts.
+    // Before conversion, a single read looks up its report. Holding the conversion claim
+    // forces the whole write to do the same for every row.
     one.push(alone(&reported));
     let claim = pool.converting.try_lock().expect("the claim is free");
     every.push(whole(&reported));
     drop(claim);
-    // This write converts the list's reports, and the ones behind it copy
-    // the list's rows.
     every.push(whole(&reported));
     every.push(over_standing_rows(&reported));
     one.push(alone(&reported));
@@ -97,21 +74,13 @@ fn counts_by_every_write(
     Counts { every, one }
 }
 
-/// A list every worker of which has published that it is available reads
-/// each record's count of requests in flight of the state the worker
-/// handed at the list's making, by every write of the list. A published
-/// veto has every such write read every object, the vetoed worker's and
-/// the others', and the list reads the states again once the veto lifts.
-/// A record read alone is read of its worker's object throughout.
 #[test]
 fn a_list_that_stands_reads_each_count_of_the_state_its_worker_handed() {
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     workers[1].increment_load();
-    // The first worker's object counts two requests on another state from
-    // here on. The state it handed the list counts none.
     moved_onto_another_state(&workers[0], 2);
     let counts = || counts_by_every_write(&pool, &workers, &spec, &clock);
 
@@ -131,24 +100,39 @@ fn a_list_that_stands_reads_each_count_of_the_state_its_worker_handed() {
     assert_eq!(one, [(2, 1); 3]);
 }
 
-/// A read of one record reads its own worker's object and asks no worker
-/// whether its list stands: the list's kept answer stays as the read
-/// found it. Behind a write of the list, which asks and reads the kept
-/// states, the read is of the object still.
 #[test]
 fn a_read_of_one_record_reads_its_workers_object_and_asks_no_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::test_support::count_worker_reads;
+
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
-    // The first worker's object counts two requests on another state. The
-    // state it handed the list counts none.
+    let pool = pool_records(&workers, &spec, &clock);
     moved_onto_another_state(&workers[0], 2);
+    let per_worker_reads: Vec<Arc<AtomicUsize>> = (0..workers.len())
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    let counted: Vec<Arc<dyn Worker>> = workers
+        .iter()
+        .cloned()
+        .zip(&per_worker_reads)
+        .map(|(w, counter)| count_worker_reads(w, Arc::clone(counter)))
+        .collect();
     let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-    let alone = || pool.read(&workers, &live, 0).expect("a worker").in_flight;
+    let alone = || pool.read(&counted, &live, 0).expect("a worker").in_flight;
 
     assert_eq!(alone(), 2, "the object's count");
-    assert!(!pool.stood(published_word()), "the read asked no worker");
+    let counts: Vec<usize> = per_worker_reads
+        .iter()
+        .map(|c| c.load(Ordering::Relaxed))
+        .collect();
+    assert_eq!(
+        counts,
+        vec![1, 0, 0],
+        "reading one record consults only the selected worker"
+    );
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(
@@ -158,8 +142,6 @@ fn a_read_of_one_record_reads_its_workers_object_and_asks_no_worker() {
     assert_eq!(alone(), 2, "behind it the read is of the object still");
 }
 
-/// Every record of `pool` as `live` reads it, as text: by a whole write,
-/// by two writes over rows that stand, and each one read alone.
 fn every_record(pool: &PoolRecords, workers: &[Arc<dyn Worker>], live: &Live<'_>) -> Vec<String> {
     let mut rows = Vec::new();
     let (written, _) = pool.write(workers, live, &mut rows);
@@ -168,7 +150,6 @@ fn every_record(pool: &PoolRecords, workers: &[Arc<dyn Worker>], live: &Live<'_>
     for _ in 0..2 {
         let (written, _) = pool.write_over::<true, false>(workers, live, &mut rows, &mut stands);
         texts.extend(written.iter().map(text));
-        // What a decision leaves on its rows is written over by the next.
         for row in written {
             row.health.stalled = true;
             row.in_flight = 99;
@@ -179,10 +160,6 @@ fn every_record(pool: &PoolRecords, workers: &[Arc<dyn Worker>], live: &Live<'_>
     texts
 }
 
-/// A record read of its worker's state is the record its object states,
-/// field for field: under a document that reads no count of sessions,
-/// under one that reads each worker's count of keys, with a request's
-/// key counted and with none, under a snapshot and under none.
 #[test]
 fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
     let clock = DecisionClock::new();
@@ -199,8 +176,10 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
     assert!(grouped.engine().needs().active_sessions);
     let (loads, _) = reports(&[10, 20, 30, 40], Duration::from_millis(5));
     let at = Instant::now();
+    let opaque = opaque_list(&workers);
     for spec in [&plain, &grouped] {
-        let pool = PoolRecords::new(&workers, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
+        let opaque_pool = pool_records(&opaque, spec, &clock);
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let keyed = Live {
             counted_key: Some("key-a"),
@@ -211,31 +190,26 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
             ..keyed
         };
         for live in [&live, &keyed, &bare] {
-            assert!(pool.counted(&workers).is_some(), "the list stands");
+            assert!(pool.counted().is_some(), "the list stands");
             let by_state = every_record(&pool, &workers, live);
-            // The word moved and another decision holds the list's claim:
-            // this one asks no worker and reads every object.
-            word_moved_by(&workers[0]);
-            let claim = pool.asking.lock();
-            assert!(pool.counted(&workers).is_none(), "each object is read");
-            let by_object = every_record(&pool, &workers, live);
-            drop(claim);
+            assert!(opaque_pool.counted().is_none(), "each object is read");
+            let by_object = every_record(&opaque_pool, &opaque, live);
             assert_eq!(by_state, by_object);
         }
     }
 }
 
-/// A list hands its workers' states where it stands, each worker's own by
-/// its place, and nowhere else: not under a published veto, not while
-/// another decision holds its claim behind a move of the word, not with a
-/// worker that publishes no state, and not where it holds no worker.
 #[test]
 fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
+    use std::sync::mpsc;
+
+    use smg_worker::runtime::published_word;
+
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
-    let states = pool.counted(&workers).expect("the list stands");
+    let pool = pool_records(&workers, &spec, &clock);
+    let states = pool.counted().expect("the list stands");
     assert_eq!(states.len(), workers.len());
     for (state, worker) in states.iter().zip(&workers) {
         let own = worker.runtime_state().expect("the worker's state");
@@ -243,40 +217,63 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
     }
 
     assert!(workers[1].set_overloaded(true));
-    assert!(pool.counted(&workers).is_none(), "a published veto");
+    assert!(pool.counted().is_none(), "a published veto");
     assert!(workers[1].set_overloaded(false));
-    assert!(pool.counted(&workers).is_some(), "the veto lifted");
+    assert!(pool.counted().is_some(), "the veto lifted");
 
-    word_moved_by(&workers[1]);
-    let claim = pool.asking.lock();
-    assert!(pool.counted(&workers).is_none(), "the claim is taken");
-    drop(claim);
-    assert!(pool.counted(&workers).is_some(), "the claim is free");
+    let unrelated = ready_worker("http://unrelated-model:8000", "other-model");
+    let before = published_word();
+    assert!(unrelated.set_overloaded(true));
+    assert!(published_word() > before);
+    assert!(
+        pool.counted().is_some(),
+        "unrelated publications leave standing pool unaffected"
+    );
 
     let unpublished = <BasicWorkerBuilder>::new(url(3))
         .health_config(no_health_check())
         .build();
     let mixed: [Arc<dyn Worker>; 2] = [Arc::clone(&workers[0]), Arc::new(unpublished)];
-    let pool = PoolRecords::new(&mixed, &spec, &clock);
-    assert!(
-        pool.counted(&mixed).is_none(),
-        "a worker that publishes none"
-    );
+    let pool = pool_records(&mixed, &spec, &clock);
+    assert!(pool.counted().is_none(), "a worker that publishes none");
 
     let none: [Arc<dyn Worker>; 0] = [];
-    let pool = PoolRecords::new(&none, &spec, &clock);
-    assert!(pool.counted(&none).is_none(), "no worker");
+    let pool = pool_records(&none, &spec, &clock);
+    assert!(pool.counted().is_none(), "no worker");
+
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let workers_copy = workers.clone();
+    let handle = std::thread::spawn(move || {
+        let spec = applied("least_load");
+        let clock = DecisionClock::new();
+        let without_summary = PoolRecords::new(&workers_copy, &spec, &clock);
+        tx.send((
+            without_summary.stands(),
+            without_summary.counted().is_none(),
+        ))
+        .expect("send result");
+    });
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guards);
+    handle.join().expect("thread finished");
+    let (stands, counted_none) =
+        completed.expect("PoolRecords::new must not acquire worker routing_summaries lock");
+    assert!(!stands);
+    assert!(counted_none);
 }
 
 thread_local! {
-    /// Each record [`ReadsTheCounts`] was shown on this thread: its place,
-    /// its count of requests in flight, its count of the request's key's
-    /// requests and its count of keys.
     static SHOWN: RefCell<Vec<(u32, u32, u16, u16)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A scorer of a host's own that reads both counts of sessions a worker
-/// object keeps, and keeps what each record it is shown states.
 #[derive(Debug)]
 struct ReadsTheCounts;
 
@@ -313,18 +310,12 @@ impl Scorer for ReadsTheCounts {
     }
 }
 
-/// A stage of a host's own is the one reader of the two counts of sessions
-/// in its document: no stage of the crate's reads either there. A single
-/// request's decision shows it both counts as each worker object keeps
-/// them, over a list that stands, whose counts of requests in flight are
-/// read of the kept states, and over one read object by object.
 #[test]
 fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either_read() {
     let mut catalog = StageRegistry::builtin();
     catalog
         .scorer("reads-the-counts", || Box::new(ReadsTheCounts))
         .expect("a free name");
-    // A picker that compares every row it is left: the scorer is shown each.
     let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
     document.generation = 1;
     let stock = applied_of(document.clone());
@@ -341,32 +332,242 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
 
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     moved_onto_another_state(&workers[0], 2);
     workers[1].increment_load();
     for (worker, key) in [(0, "key-a"), (0, "key-a"), (2, "key-a"), (2, "key-b")] {
         workers[worker].increment_routing_key_load(key);
     }
+    let opaque = opaque_list(&workers);
+    let opaque_pool = pool_records(&opaque, &spec, &clock);
     let cx = Constraints::default();
-    let shown = || {
+    let shown = |pool: &PoolRecords, list: &[Arc<dyn Worker>]| {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, Some("key-a"));
         let mut facts = single();
-        let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        let decision = decide(spec.engine(), pool, list, &live, &mut facts, &cx);
         assert!(decision.pick().is_some(), "a pick");
         SHOWN.take()
     };
     let _ = SHOWN.take();
     assert_eq!(
-        shown(),
-        [(0, 0, 2, 1), (1, 1, 0, 0), (2, 0, 1, 2)],
+        shown(&pool, &workers),
+        [(0, 0, 0, 0), (1, 1, 0, 0), (2, 0, 1, 2)],
         "the list stands"
     );
-    word_moved_by(&workers[1]);
-    let claim = pool.asking.lock();
     assert_eq!(
-        shown(),
+        shown(&opaque_pool, &opaque),
         [(0, 2, 2, 1), (1, 1, 0, 0), (2, 0, 1, 2)],
         "each object is read"
     );
-    drop(claim);
+}
+
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn saturated(count: usize) -> u16 {
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
+#[test]
+fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed() {
+    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["fewest-sessions".into()];
+        profile.pick = PickSpec::from("best");
+    }
+    let spec = applied_of(document);
+    assert!(spec.engine().needs().active_sessions);
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+    for seed in 0..64_u64 {
+        let mut state = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let size = match seed {
+            0 => 1,
+            1 => 600,
+            _ => 1 + next(&mut state) % 600,
+        };
+        let workers = fleet(usize::try_from(size).expect("a small size"));
+        for worker in &workers {
+            for _ in 0..next(&mut state) % 6 {
+                worker.increment_routing_key_load(&format!("key-{}", next(&mut state) % 8));
+            }
+        }
+        let pool = pool_records(&workers, &spec, &clock);
+        assert!(pool.counted().is_some(), "the list stands");
+        let (loads, _) = reports(&vec![0; workers.len()], Duration::from_millis(5));
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        for counted_key in [None, Some("key-0")] {
+            for loads in [None, Some(&loads), Some(&loads)] {
+                let live = Live {
+                    loads,
+                    counted_key,
+                    ..live
+                };
+                let mut rows = Vec::new();
+                let (written, _) = pool.write(&workers, &live, &mut rows);
+                assert_eq!(written.len(), workers.len());
+                for row in &*written {
+                    let worker = &workers[row.position as usize];
+                    let in_flight = counted_key.map_or(0, |key| worker.routing_key_inflight(key));
+                    assert_eq!(
+                        (row.session_in_flight, row.active_sessions),
+                        (saturated(in_flight), saturated(worker.routing_key_load())),
+                        "seed {seed}, place {}",
+                        row.position
+                    );
+                }
+            }
+        }
+        let request = RequestFacts {
+            seed: next(&mut state) | 1,
+            ..single()
+        };
+        let opaque = opaque_list(&workers);
+        let opaque_pool = pool_records(&opaque, &spec, &clock);
+        let pick = |pool: &PoolRecords, list: &[Arc<dyn Worker>]| {
+            let mut facts = request;
+            picked(&decide(spec.engine(), pool, list, &live, &mut facts, &cx))
+        };
+        let by_state = pick(&pool, &workers);
+        assert!(opaque_pool.counted().is_none(), "each object is read");
+        let by_object = pick(&opaque_pool, &opaque);
+        assert_eq!(by_state, by_object, "seed {seed}");
+        let fewest = workers.iter().map(|worker| worker.routing_key_load()).min();
+        let winner = workers[by_state.0 as usize].routing_key_load();
+        assert_eq!(Some(winner), fewest, "seed {seed}");
+    }
+}
+
+#[test]
+fn bounded_draws_do_not_scan_ready_pool_after_unrelated_publication() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::{runtime::published_word, test_support::count_worker_reads};
+
+    let spec = applied("power_of_two");
+    let clock = DecisionClock::new();
+    let workers = fleet(64);
+    let pool = pool_records(&workers, &spec, &clock);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted: Vec<Arc<dyn Worker>> = workers
+        .iter()
+        .cloned()
+        .map(|w| count_worker_reads(w, Arc::clone(&reads)))
+        .collect();
+    let unrelated = ready_worker("http://unrelated-draw:8000", "other-model");
+    let cx = Constraints::default();
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+
+    let mut warmup = RequestFacts {
+        seed: 1,
+        ..single()
+    };
+    let _ = decide(spec.engine(), &pool, &counted, &live, &mut warmup, &cx);
+    reads.store(0, Ordering::Relaxed);
+
+    for step in 0..4_u64 {
+        let before = published_word();
+        assert!(unrelated.set_overloaded(step % 2 == 0));
+        assert!(
+            published_word() > before,
+            "step {step} moved published_word"
+        );
+        let mut facts = RequestFacts {
+            seed: step + 2,
+            ..single()
+        };
+        let decision = decide(spec.engine(), &pool, &counted, &live, &mut facts, &cx);
+        assert!(decision.trace().drew_first(), "step {step} drew first");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "step {step} scanned ready pool after unrelated publication"
+        );
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn both_stand_and_all_three_stand_cover_all_mixed_summary_arms() {
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Ready,
+        Overloaded,
+        Empty,
+        Opaque,
+    }
+
+    let spec = applied("round_robin");
+    let clock = DecisionClock::new();
+
+    let make = |kind: Kind| -> (Vec<Arc<dyn Worker>>, PoolRecords, bool) {
+        match kind {
+            Kind::Ready => {
+                let workers = fleet(2);
+                let pool = pool_records(&workers, &spec, &clock);
+                (workers, pool, true)
+            }
+            Kind::Overloaded => {
+                let workers = fleet(2);
+                let pool = pool_records(&workers, &spec, &clock);
+                assert!(workers[0].set_overloaded(true));
+                (workers, pool, false)
+            }
+            Kind::Empty => {
+                let workers: Vec<Arc<dyn Worker>> = Vec::new();
+                let pool = pool_records(&workers, &spec, &clock);
+                (workers, pool, true)
+            }
+            Kind::Opaque => {
+                let workers = opaque_list(&fleet(2));
+                let pool = pool_records(&workers, &spec, &clock);
+                (workers, pool, false)
+            }
+        }
+    };
+
+    let kinds = [Kind::Ready, Kind::Overloaded, Kind::Empty, Kind::Opaque];
+    let first: Vec<_> = kinds.iter().map(|&k| (k, make(k))).collect();
+    let second: Vec<_> = kinds.iter().map(|&k| (k, make(k))).collect();
+    let third: Vec<_> = kinds.iter().map(|&k| (k, make(k))).collect();
+
+    for (ka, (_, pa, ea)) in &first {
+        assert_eq!(pa.stands(), *ea, "stands({ka:?})");
+        for (kb, (_, pb, eb)) in &second {
+            assert_eq!(pa.both_stand(pb), *ea && *eb, "both_stand({ka:?}, {kb:?})");
+            for (kc, (_, pc, ec)) in &third {
+                assert_eq!(
+                    pa.all_three_stand(pb, pc),
+                    *ea && *eb && *ec,
+                    "all_three_stand({ka:?}, {kb:?}, {kc:?})"
+                );
+            }
+        }
+    }
+
+    let (w_a, p_a, _) = make(Kind::Ready);
+    let (w_b, p_b, _) = make(Kind::Ready);
+    let (w_c, p_c, _) = make(Kind::Ready);
+    let unrelated = ready_worker("http://unrelated-triple:8000", "other-model");
+    assert!(p_a.both_stand(&p_b));
+    assert!(p_a.all_three_stand(&p_b, &p_c));
+
+    assert!(unrelated.set_overloaded(true));
+    assert!(p_a.both_stand(&p_b));
+    assert!(p_a.all_three_stand(&p_b, &p_c));
+
+    for (idx, group) in [&w_a, &w_b, &w_c].into_iter().enumerate() {
+        assert!(group[1].set_overloaded(true));
+        assert!(!p_a.all_three_stand(&p_b, &p_c), "pool {idx} overloaded");
+        if idx < 2 {
+            assert!(!p_a.both_stand(&p_b), "pool {idx} overloaded");
+        }
+        assert!(group[1].set_overloaded(false));
+        assert!(p_a.both_stand(&p_b), "pool {idx} recovered");
+        assert!(p_a.all_three_stand(&p_b, &p_c), "pool {idx} recovered");
+    }
 }

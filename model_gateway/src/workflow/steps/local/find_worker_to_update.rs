@@ -1,10 +1,8 @@
-//! Step to find a worker to update based on URL.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use smg_worker::{
-    identity::{basic::Worker, endpoint::Endpoint, metadata::check_worker_key},
+    identity::{basic::Worker, endpoint::Endpoint},
     registry::WorkerId,
     workflow::find_workers_by_url,
 };
@@ -12,14 +10,11 @@ use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    routers::common::snapshot::WorkerRegistry,
+    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
-/// Step to find workers to update based on URL.
-///
-/// A DP rank URL selects that rank. Other updates use an exact registered
-/// URL lookup.
+/// Finds the workers registered at the update's URL, rank workers included; fails when none is.
 pub struct FindWorkerToUpdateStep;
 
 #[async_trait]
@@ -31,9 +26,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         let worker_url = &context.data.worker_url;
         let app_context = require_app_context(context.data.app_context.as_ref())?;
 
-        // Whether this address has expanded ranks is read from the registry,
-        // not guessed from the URL, so an update selects the same group a
-        // removal would.
+        // Whether this address has expanded ranks is read from the registry, not guessed from the
+        // URL, so an update selects the same group a removal would.
         let workers_to_update = find_workers_by_url(&app_context.worker_registry, worker_url);
 
         if workers_to_update.is_empty() {
@@ -45,14 +39,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
 
         // The admin check read the workers when the request arrived; one may
         // have changed transport since, so a key is checked again here.
-        if context.data.config.api_key.is_some() {
+        if let Some(key) = context.data.config.api_key.as_deref() {
             for worker in &workers_to_update {
-                check_worker_key(worker.url(), Some(*worker.connection_mode()), true).map_err(
-                    |why| WorkflowError::StepFailed {
+                BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key).map_err(|why| {
+                    WorkflowError::StepFailed {
                         step_id: StepId::new("find_worker_to_update"),
                         message: format!("{}: {why}", worker.redacted_url()),
-                    },
-                )?;
+                    }
+                })?;
             }
         }
 
@@ -62,12 +56,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
             Endpoint::redacted_str(worker_url)
         );
 
-        // The update writes back against the registration found here, by id
-        // and revision captured once: a worker updated, replaced (a provider
-        // registering its address included), or removed and registered again
-        // at the same address in the meantime must not receive a rebuild of
-        // what was found here. A refresh's engine read in between may be
-        // retried, which widens the window.
         context.data.snapshot = Some(write_guards(
             &app_context.worker_registry,
             &workers_to_update,
@@ -84,16 +72,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
     }
 }
 
-/// The id and revision each found worker's rebuild is written back against. A same-URL
-/// replacement carries on the revision of the handle it replaced, so a revision read from a
-/// handle already replaced matches its replacement: the registry must still hold the very
-/// handle found, at that revision, checked under the worker's lock. A worker replaced or gone
-/// before this check gets an id nothing matches, and its write is refused.
-///
-/// An update fails here when any found worker is already replaced or gone, before any is
-/// rebuilt. That is all it promises: the ranks are written back one at a time later, so a rank
-/// replaced after this check is refused on its own, after earlier ranks took the new key. A
-/// refresh takes the empty id and skips that worker alone.
+/// A same-URL replacement carries on the revision of the handle it replaced, so the registry must
+/// still hold the very handle found, at that revision, checked under the worker's lock.
 pub(crate) fn write_guards(
     registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],

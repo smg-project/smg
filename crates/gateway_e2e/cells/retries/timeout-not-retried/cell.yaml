@@ -1,0 +1,40 @@
+shows: A request whose worker outlasts the request timeout is answered 504 call_upstream_timeout and is not tried again on another worker, though retries are on.
+
+gateway:
+  # Three tries a request and no breaker, so the timeout's own rule alone
+  # decides whether the request is tried again.
+  args: [--request-timeout-secs, "1", --retry-max-retries, "3", --retry-initial-backoff-ms, "10", --disable-circuit-breaker]
+
+workers:
+  # Its canned answer takes 3 s, past the 1 s request timeout.
+  - name: slow
+    args: [--gen-ms, "3000"]
+  - name: fast
+
+script:
+  # `fast` states a queue and `slow` an empty one: the request goes to `slow`.
+  - state_load: { worker: fast, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: fast, waiting: 8 }
+  - until:
+      report_read: { worker: slow, running: 0, waiting: 0 }
+  - send: { as: timed-out }
+
+# The request timeout bounds each try, and the gateway marks its own 504
+# terminal, so that 504 is the answer: a second try would go to `fast`, the
+# one worker not tried, and answer 200 there.
+expect:
+  - answers:
+      of: timed-out
+      status: 504
+      code: call_upstream_timeout
+  - received: { slow: 1, fast: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 1
+  # With retries on, the gateway reads the body whole to send it again.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: retryable }
+      is: 1

@@ -1,0 +1,22 @@
+shows: Under a passthrough profile ten requests that leave together all go to the first worker of the gateway's list, though none of them has been answered yet.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  - send: { as: burst, count: 10, at_once: true }
+
+expect:
+  # Which worker leads the list is the gateway's own order. The picker
+  # counts nothing in flight, so the requests the burst already sent do
+  # not move the next one.
+  - answers:
+      of: burst
+      status: 200
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 10

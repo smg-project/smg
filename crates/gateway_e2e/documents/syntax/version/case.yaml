@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "apiVersion"
+  - "smg.policy/v2"
+  - "is not smg.policy/v1"

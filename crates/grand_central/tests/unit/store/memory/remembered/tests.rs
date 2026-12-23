@@ -1,6 +1,3 @@
-//! What a file of leases remembers behind the end of a dispatch deadline:
-//! its two bounds, the ways a lease leaves it, and the places it keeps.
-
 use std::time::{Duration, Instant};
 
 use super::{Key, Remembered, Tables, AGED_AN_END};
@@ -13,28 +10,22 @@ use crate::{
     tracking::lease::{Lease, LeaseId, REMEMBERED, REMEMBERED_FOR},
 };
 
-/// What the store's cases read of what a file remembers.
 impl Remembered {
-    /// How many leases the file remembers, and how many places stand.
     pub(in crate::store::memory) fn held(&self) -> (usize, usize) {
         let held = |tables: &Tables| (tables.leases.len(), tables.order.len());
         self.0.as_deref().map_or((0, 0), held)
     }
 
-    /// The room each of the two tables holds, in leases and in places.
     fn room(&self) -> (usize, usize) {
         let room = |tables: &Tables| (tables.leases.capacity(), tables.order.capacity());
         self.0.as_deref().map_or((0, 0), room)
     }
 }
 
-/// The key of `gateway`'s lease `id`.
 fn key(gateway: u64, id: u64) -> Key {
     (GatewayId(gateway), LeaseId(id))
 }
 
-/// Both parts of a single's lease under `key`, as the end of its dispatch
-/// deadline finds it at `now`.
 fn single(key: Key, now: Instant) -> Sides {
     let record = LeaseRecord {
         lease: Lease {
@@ -58,14 +49,11 @@ fn single(key: Key, now: Instant) -> Sides {
     }
 }
 
-/// `table` keeps gateway 1's lease `id`, ended at `ended`: whether its
-/// place is the first.
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
-    table.keep(key, single(key, ended), false, (false, 0), ended)
+    table.keep(key, single(key, ended), false, (false, 0, 0, false), ended)
 }
 
-/// Whether `table` answers gateway 1's lease `id` at `now`.
 fn remembers(table: &mut Remembered, id: u64, now: Instant) -> bool {
     table.get(&key(1, id), now).is_some()
 }
@@ -93,8 +81,7 @@ fn a_lease_is_found_one_second_inside_its_age_and_is_gone_at_it() {
     let inside = t0 + REMEMBERED_FOR - Duration::from_secs(1);
     assert!(remembers(&mut table, 1, inside));
     assert!(!remembers(&mut table, 2, t0 + REMEMBERED_FOR), "at its age");
-    // A read at the age lets the lease go, and its place stands until the
-    // front reaches it.
+    // An expiry read leaves an empty place in the queue.
     assert!(!remembers(&mut table, 2, t0), "the read let it go");
     assert_eq!(table.held(), (1, 2));
 }
@@ -107,8 +94,7 @@ fn the_sweep_lets_every_aged_place_go_and_an_end_two_at_most() {
         keep(&mut table, id, t0);
     }
     assert_eq!(table.first_leaves(), Some(t0 + REMEMBERED_FOR));
-    // An end at the first five's age lets two of their places go and takes
-    // one: the other three stand, and answer no dispatch.
+    // Three expired places remain alongside the new one. None of the three can serve a dispatch.
     let late = t0 + REMEMBERED_FOR;
     assert!(!keep(&mut table, 6, late), "the first place is an aged one");
     assert_eq!(table.held(), (4, 4));
@@ -116,7 +102,6 @@ fn the_sweep_lets_every_aged_place_go_and_an_end_two_at_most() {
         !remembers(&mut table, 3, late),
         "an aged lease answers none"
     );
-    // The sweep's pass lets every aged place go.
     table.forget_aged(late);
     assert_eq!(table.held(), (1, 1));
     assert!(remembers(&mut table, 6, late));
@@ -126,7 +111,6 @@ fn the_sweep_lets_every_aged_place_go_and_an_end_two_at_most() {
 #[test]
 fn a_file_that_remembers_nothing_holds_no_table() {
     let (mut table, t0) = (Remembered::default(), Instant::now());
-    // One word in its file, whatever it remembers: a file keeps its size.
     assert_eq!(size_of::<Remembered>(), size_of::<usize>());
     assert_eq!(table.room(), (0, 0), "none before its first end");
     assert!(keep(&mut table, 1, t0), "the first place asks the sweep");
@@ -144,23 +128,35 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         keep(&mut table, id, t0);
     }
     let other = key(2, 9);
-    table.keep(other, single(other, t0), true, (true, 7), t0);
-    // A dispatch takes the lease out, with what its filing said.
+    table.keep(other, single(other, t0), true, (true, 7, 16, true), t0);
     let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
-    assert_eq!((taken.canary, taken.prefill_row), (false, 0));
+    assert_eq!(
+        (
+            taken.canary,
+            taken.prefill_row,
+            taken.held_tokens,
+            taken.named
+        ),
+        (false, 0, 0, false)
+    );
     assert!(!remembers(&mut table, 1, t0), "taken once");
-    // A release or an end forgets it.
     table.forget(&key(1, 2));
     assert!(!remembers(&mut table, 2, t0));
-    // Its gateway goes, and takes no other gateway's lease along.
     table.forget_gateways(&[GatewayId(1)]);
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
     let kept = table.take(&other).expect("another gateway's stands");
-    assert_eq!((kept.keyed, kept.canary, kept.prefill_row), (true, true, 7));
-    // Each place stands until the front reaches it, whoever took its lease.
+    assert_eq!(
+        (
+            kept.keyed,
+            kept.canary,
+            kept.prefill_row,
+            kept.held_tokens,
+            kept.named
+        ),
+        (true, true, 7, 16, true)
+    );
     assert_eq!(table.held(), (0, 5));
-    // Its file is emptied.
     keep(&mut table, 5, t0);
     table.clear();
     assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
@@ -173,8 +169,6 @@ fn a_lease_kept_again_under_its_key_outlives_the_place_of_its_first_end() {
     table.take(&key(1, 1)).expect("remembered");
     let again = t0 + Duration::from_secs(60);
     keep(&mut table, 1, again);
-    // The first end's place leaves at that end's age: the lease the second
-    // end kept is none of its own.
     table.forget_aged(t0 + REMEMBERED_FOR);
     assert_eq!(table.held(), (1, 1));
     assert!(remembers(&mut table, 1, t0 + REMEMBERED_FOR));
@@ -182,10 +176,6 @@ fn a_lease_kept_again_under_its_key_outlives_the_place_of_its_first_end() {
     assert_eq!(table.held(), (0, 0));
 }
 
-/// A held lease stands in no place. The bound of the places lets it go
-/// for no later end, and its own key's place leaves without it. A
-/// dispatch takes it, and the last one out of a file that keeps no place
-/// takes both tables with it.
 #[cfg(feature = "controller")]
 #[test]
 fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
@@ -193,23 +183,29 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     let later = t0 + Duration::from_secs(1);
     keep(&mut table, 1, t0);
     let held = key(1, 1);
-    table.hold(held, single(held, later), true, (true, 7), later);
+    table.hold(held, single(held, later), true, (true, 7, 32, true), later);
     for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
         keep(&mut table, id, later);
     }
-    // Its first end's place left at the bound: the held lease stands,
-    // with the words it was held under.
     assert_eq!(table.held(), (REMEMBERED + 1, REMEMBERED));
     assert!(remembers(&mut table, 1, later) && remembers(&mut table, 2, later));
     let kept = table.take(&held).expect("the held lease");
-    assert_eq!((kept.keyed, kept.canary, kept.prefill_row), (true, true, 7));
+    assert_eq!(
+        (
+            kept.keyed,
+            kept.canary,
+            kept.prefill_row,
+            kept.held_tokens,
+            kept.named
+        ),
+        (true, true, 7, 32, true)
+    );
     assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
 
     let mut alone = Remembered::default();
-    alone.hold(held, single(held, t0), false, (false, 0), t0);
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
     assert_eq!(alone.held(), (1, 0));
-    // No place leaves for it at an end's pass, and it leaves at its age
-    // where a word asks for it.
+    // A held lease can expire on lookup even though the sweep skips it.
     alone.forget_aged(t0 + REMEMBERED_FOR);
     assert_eq!(alone.held(), (1, 0));
     assert!(alone.take(&held).is_some());

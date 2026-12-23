@@ -58,26 +58,20 @@ mod turn;
 const URL: &str = "grpc://10.0.0.5:8000";
 const TERM: u64 = 7;
 
-/// The peer the door's calls are admitted from.
 fn operator() -> Principal {
     told("operator-a")
 }
 
-/// The fence of a replica that leads under `term`, as the service hands
-/// it to a call.
 fn under(term: u64) -> impl Fn() -> Result<u64, Status> {
     move || Ok(term)
 }
 
-/// A door over a journaled store that stands in [`TERM`], its count
-/// starting at zero so a case's table reads [`life`]: the term's start
-/// is the log's first place, so a case's first write is its second.
 fn door() -> (Arc<MemoryStore>, MembershipCalls) {
     door_in(TERM)
 }
 
-/// The same under another term. The door decides over a holder of its
-/// own, built as the controller builds one.
+/// The term starts at the first log position, so the first test write takes the second.
+/// The zero initial count must agree with `life`.
 fn door_in(term: u64) -> (Arc<MemoryStore>, MembershipCalls) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), term);
@@ -88,15 +82,12 @@ fn door_in(term: u64) -> (Arc<MemoryStore>, MembershipCalls) {
     )
 }
 
-/// A life's number at a door whose count starts at zero.
-fn life(term: u64, epoch: u64) -> u64 {
-    super::life(term, 0, epoch)
+fn life(term: u64, used: u64) -> u64 {
+    store::membership::life(term, 0, used)
 }
 
-/// The id of the life the door numbers under [`TERM`] in a store that
-/// stands at `epoch`.
-fn numbered(url: &str, epoch: u64) -> WorkerId {
-    identity(url, life(TERM, epoch))
+fn numbered(url: &str, used: u64) -> WorkerId {
+    identity(url, life(TERM, used))
 }
 
 fn spec(url: &str) -> proto::WorkerSpec {
@@ -127,7 +118,6 @@ fn ask(spec: proto::WorkerSpec, mode: Mode) -> proto::RegisterWorkerRequest {
     }
 }
 
-/// The event's row, for the three kinds that carry one.
 fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     match event.event.clone().expect("an event") {
         Event::Registered(row) | Event::Relabelled(row) => row,
@@ -136,21 +126,16 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     }
 }
 
-/// The door's log as its store's journal, for a case that stands behind
-/// a membership write. It hands every call on and keeps each membership
-/// change it is told. At the first release behind one it runs the hook
-/// the case armed, once.
+/// Record membership changes and run the armed thread-local hook once at the first release after a
+/// change. A patch reacquires the write lock for status without reporting another membership
+/// change.
 struct BehindAMembershipWrite {
     log: Arc<replication::Log>,
-    /// The membership changes told since the case last took them.
     told: Mutex<Vec<store::MembershipChange>>,
-    /// Whether a membership change was told and its release has not come.
     owed: AtomicBool,
 }
 
 thread_local! {
-    /// What [`BehindAMembershipWrite`] runs on this thread at the first
-    /// release behind a membership change.
     static BEHIND: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -224,17 +209,6 @@ impl store::Journal for BehindAMembershipWrite {
     }
 }
 
-/// A door's patch and removal are decided over the worker objects, as
-/// its registration is: each runs the store's one body. The store hears
-/// of a removal first: the row's object stands in the registry while the
-/// store writes, and has left when the write returns. So it is for a
-/// control call and for a removal by the replica's own writer.
-///
-/// The store's journal is the witness. The one body alone tells it a
-/// membership change, so one change told with the release behind it is
-/// that body's run: one for the patch and one for each removal. A patch's
-/// call takes the write's hold a second time, for its object's status.
-/// That hold tells no membership change, so the case does not count it.
 #[test]
 fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     use std::{cell::Cell, rc::Rc};
@@ -253,17 +227,11 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     let objects = holder(&store);
     let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let door = Arc::new(calls);
-    // The membership changes `write` told the journal, and whether the
-    // first release behind one came with the object of the row `gone`
-    // in the registry still. The object is out of it behind the write.
     let decided = |gone: Option<WorkerId>, write: &dyn Fn()| {
         let ran = Rc::new(Cell::new(false));
         let (released, within) = (Rc::clone(&ran), Arc::clone(&objects));
         let told = || std::mem::take(&mut *journal.told.lock().expect("the case's own lock"));
-        // What was told ahead of `write` is another call's.
         drop(told());
-        // The id the object of the row `gone` stands under: the registry
-        // is asked by it, at the release and behind the write.
         let under = gone.map(|gone| objects.object(gone).expect("the row's object"));
         let listed = under.clone();
         BEHIND.set(Some(Box::new(move || {
@@ -330,7 +298,6 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     );
 }
 
-/// A spec that states `width` ranks.
 fn wide(url: &str, width: u32) -> proto::WorkerSpec {
     proto::WorkerSpec {
         dp_size: width,
@@ -338,7 +305,6 @@ fn wide(url: &str, width: u32) -> proto::WorkerSpec {
     }
 }
 
-/// What an answer of several ranks made of each row.
 fn made_of(event: &proto::WorkerEvent) -> Vec<proto::rank_row::Made> {
     match event.event.clone().expect("an event") {
         Event::Ranks(ranks) => ranks
@@ -658,7 +624,6 @@ fn a_ranked_replacement_answers_each_write_even_when_a_probe_or_a_verdict_lands_
         let objects = Arc::clone(&door.objects);
         let writes = Arc::clone(&store);
         let first = AtomicBool::new(true);
-        // The first rank's audit line comes after its write and before the second rank's.
         let between = move || {
             if first.swap(false, Ordering::Relaxed) {
                 if probe {
@@ -715,18 +680,12 @@ fn a_ranked_replacement_answers_each_write_even_when_a_probe_or_a_verdict_lands_
     }
 }
 
-/// The door's log as its store's journal, which leaves its term as a
-/// membership write lands: a lead lost inside one call.
 struct LosesTheLead {
     log: Arc<replication::Log>,
-    /// The membership writes the lead still holds for, a status write
-    /// among them. The write that finds none left loses it, once.
     holds: AtomicUsize,
 }
 
 impl LosesTheLead {
-    /// One write was told: the lead holds for one write fewer, and the
-    /// write that finds none left loses it.
     fn told(&self) {
         match self.holds.load(Ordering::Relaxed) {
             0 => {
@@ -808,7 +767,6 @@ impl store::Journal for LosesTheLead {
     }
 }
 
-/// A provider's maker for one worker.
 fn found(key: &str) -> Registrant {
     Registrant::provider("cluster", key).expect("a whole maker")
 }
@@ -838,7 +796,6 @@ impl Rows for ReplicaMembershipWriter {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        // Stated facts alone: no worker was built, so no row was dialed.
         ReplicaMembershipWriter::lay_rows(self, maker, expect, rows, &[])
     }
 
@@ -867,10 +824,6 @@ fn hosted_door() -> (Arc<MemoryStore>, Box<dyn Rows>) {
     )
 }
 
-/// A door whose registration `request`, under [`TERM`], lost its lead
-/// as a membership write of its own landed, the one behind the `held`
-/// writes its lead held for: the store, the door and what the call
-/// answered. The log leads no term behind it.
 fn lost_its_lead_at(
     held: usize,
     request: &proto::RegisterWorkerRequest,
@@ -891,35 +844,18 @@ fn lost_its_lead_at(
     (store, door, answer)
 }
 
-/// A term that ends by a later take of the store ([`LeavesAtATelling`]).
 const BY_A_RISE: usize = 1;
-/// A term that ends by the start of a later leader's term, which the store
-/// follows ([`LeavesAtATelling`]).
 const BY_A_FOLLOWED_TERM: usize = 2;
 
-/// The door's log as its store's journal, which leaves [`TERM`] in a
-/// telling of the kind a case arms it for, a status's or a row's: the
-/// next one, or the one behind the rows' tellings a case lets by. It
-/// leaves behind every ask its writer makes ahead of the write, and
-/// ahead of the place the log gives the event.
 struct LeavesAtATelling {
     log: Arc<replication::Log>,
-    /// How the term ends at that telling, [`BY_A_RISE`] or
-    /// [`BY_A_FOLLOWED_TERM`], and zero once it has.
     armed: AtomicUsize,
-    /// Whether the telling it leaves at is a row's write and no status:
-    /// a registration's, a patch's, a removal's.
     at_a_row: AtomicBool,
-    /// The tellings of a row it lets by ahead of that one: the ranks a
-    /// registration writes before the rank its term ends at.
     lets_by: AtomicUsize,
-    /// The tellings of a row it was handed, whatever came of each.
     rows: AtomicUsize,
 }
 
 impl LeavesAtATelling {
-    /// Whether this telling of a row is one a case lets by: one less is
-    /// left to let by then.
     fn lets_one_by(&self) -> bool {
         let one_less = |left: usize| left.checked_sub(1);
         self.lets_by
@@ -927,7 +863,6 @@ impl LeavesAtATelling {
             .is_ok()
     }
 
-    /// Ends [`TERM`] the way a case armed, once.
     fn leave(&self) {
         match self.armed.swap(0, Ordering::Relaxed) {
             BY_A_RISE => store::Journal::term_rose(self.log.as_ref(), TERM + 1),
@@ -1012,9 +947,6 @@ impl store::Journal for LeavesAtATelling {
     }
 }
 
-/// A door under [`TERM`] over a store whose journal leaves that term in
-/// the telling of a status, once a case arms it: the store, the door and
-/// the journal.
 fn leaving() -> (Arc<MemoryStore>, MembershipCalls, Arc<LeavesAtATelling>) {
     let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LeavesAtATelling {
@@ -1031,13 +963,6 @@ fn leaving() -> (Arc<MemoryStore>, MembershipCalls, Arc<LeavesAtATelling>) {
     (store, door, journal)
 }
 
-/// A connect signal whose term ends in its own telling writes nothing.
-/// Every ask of the door's word held: the term ended behind them, by a
-/// later take or by the start of a term the store follows, ahead of the
-/// place the log would give the status's event. The log takes no event
-/// and nothing moved. The row is pending on the object and in the table,
-/// the epoch counts the registration's write alone, and the log's head is
-/// the place that ended the term. The call that waits answers the row so.
 fn a_connect_signal_whose_term_ends_at_its_telling(ends: usize) {
     let (store, door, journal) = leaving();
     journal.armed.store(ends, Ordering::Relaxed);
@@ -1064,8 +989,7 @@ fn a_connect_signal_whose_term_ends_at_its_telling(ends: usize) {
         "{ends}"
     );
     assert_eq!(store.epoch(), 1, "the registration's write alone: {ends}");
-    // The term's start, the registration's write, then the event that
-    // ended the term: no status stands behind it.
+    // Only the term start, registration and term change occupy log positions.
     let ended = Position {
         seq: 3,
         term: TERM + 1,
@@ -1073,23 +997,16 @@ fn a_connect_signal_whose_term_ends_at_its_telling(ends: usize) {
     assert_eq!(journal.log.head(), ended, "{ends}");
 }
 
-/// A connect signal whose term a later take ends, in the signal's own
-/// telling, moves nothing.
 #[test]
 fn a_connect_signal_whose_term_a_later_take_ends_at_its_telling_moves_nothing() {
     a_connect_signal_whose_term_ends_at_its_telling(BY_A_RISE);
 }
 
-/// A connect signal whose term the start of a followed term ends, in the
-/// signal's own telling, moves nothing.
 #[test]
 fn a_connect_signal_whose_term_a_followed_term_ends_at_its_telling_moves_nothing() {
     a_connect_signal_whose_term_ends_at_its_telling(BY_A_FOLLOWED_TERM);
 }
 
-/// A drain whose term ends in its own telling writes nothing, as a
-/// connect signal there writes nothing. The call answers that the store
-/// does not lead the term, never that the row moved.
 fn a_drain_whose_term_ends_at_its_telling(ends: usize) {
     let (store, door, journal) = leaving();
     let row = row_of(
@@ -1133,33 +1050,22 @@ fn a_drain_whose_term_ends_at_its_telling(ends: usize) {
     assert_eq!(journal.log.head(), ended, "{ends}");
 }
 
-/// A drain whose term a later take ends, in the drain's own telling,
-/// moves nothing and is refused as not leading.
 #[test]
 fn a_drain_whose_term_a_later_take_ends_at_its_telling_is_refused_as_not_leading() {
     a_drain_whose_term_ends_at_its_telling(BY_A_RISE);
 }
 
-/// A drain whose term the start of a followed term ends, in the drain's
-/// own telling, moves nothing and is refused as not leading.
 #[test]
 fn a_drain_whose_term_a_followed_term_ends_at_its_telling_is_refused_as_not_leading() {
     a_drain_whose_term_ends_at_its_telling(BY_A_FOLLOWED_TERM);
 }
 
-/// [`leaving`] with a journal that leaves the term in the telling of a
-/// row's write, once a case arms it.
 fn leaving_at_a_row() -> (Arc<MemoryStore>, MembershipCalls, Arc<LeavesAtATelling>) {
     let made = leaving();
     made.2.at_a_row.store(true, Ordering::Relaxed);
     made
 }
 
-/// What a call whose term ended in its own telling leaves. The journal
-/// reached the telling, and the call answers that the store does not lead
-/// the term, never that the row moved. The epoch stands at `epoch`, and
-/// the log's head is the place behind `head` that ended the term: the log
-/// took no event of the call.
 fn left_at_its_telling(
     (store, journal): (&MemoryStore, &LeavesAtATelling),
     refused: &Status,
@@ -1181,25 +1087,13 @@ fn left_at_its_telling(
     assert_eq!(journal.log.head(), ended, "{said}");
 }
 
-/// What a registration under test makes of its URL.
 #[derive(Clone, Copy, Debug)]
 enum Lays {
-    /// The URL's first row.
     First,
-    /// A change in place of the row that stands.
     InPlace,
-    /// The URL's next life.
     NextLife,
 }
 
-/// A registration's write whose term ends in its own telling writes
-/// nothing, whatever it would make of its URL. The door's asks of its
-/// term held: the term ended behind them, by a later take or by the start
-/// of a term the store follows, ahead of the place the log would give the
-/// row's event. Nothing moved: the row under the URL reads as it stood, in
-/// the table and off the objects. Nothing of the write is left behind
-/// either: under a term the store leads, the same registration is
-/// written.
 fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
     let (store, door, journal) = leaving_at_a_row();
     let said = format!("{lays:?}, {ends}");
@@ -1246,7 +1140,6 @@ fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
         "{said}"
     );
     assert_ne!(Some(written), stood, "{said}");
-    // The journal was told the epoch the write's step then gave.
     let mut tail = Vec::new();
     journal
         .log
@@ -1262,8 +1155,6 @@ fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
     assert_eq!(epochs, [store.epoch()], "{said}");
 }
 
-/// A registration's write whose term a later take ends, in the write's
-/// own telling, moves nothing and is refused as not leading.
 #[test]
 fn a_registrations_write_whose_term_a_later_take_ends_at_its_telling_moves_nothing() {
     for lays in [Lays::First, Lays::InPlace, Lays::NextLife] {
@@ -1271,9 +1162,6 @@ fn a_registrations_write_whose_term_a_later_take_ends_at_its_telling_moves_nothi
     }
 }
 
-/// A registration's write whose term the start of a followed term ends,
-/// in the write's own telling, moves nothing and is refused as not
-/// leading.
 #[test]
 fn a_registrations_write_whose_term_a_followed_term_ends_at_its_telling_moves_nothing() {
     for lays in [Lays::First, Lays::InPlace, Lays::NextLife] {
@@ -1281,11 +1169,6 @@ fn a_registrations_write_whose_term_a_followed_term_ends_at_its_telling_moves_no
     }
 }
 
-/// A registration of several ranks hands each rank's write the call's
-/// term. One whose term ends in its second rank's telling is refused at
-/// that rank: the log takes no event of it, and the rank behind it is not
-/// tried. The rank written before it stands, as behind a lead lost
-/// between two ranks.
 #[test]
 fn a_rank_whose_term_ends_at_its_telling_is_refused_and_the_rank_before_it_stands() {
     let (_, door, journal) = leaving_at_a_row();
@@ -1304,9 +1187,7 @@ fn a_rank_whose_term_ends_at_its_telling_is_refused_and_the_rank_before_it_stand
     let written = |rank: u32| door.objects.read_row_under(&format!("{URL}@{rank}"));
     let first = written(0).expect("the first rank's row");
     assert_eq!((written(1), written(2)), (None, None));
-    // The second rank's telling was the last: the third's never came.
     assert_eq!(journal.rows.load(Ordering::Relaxed), 2);
-    // The whole tail, batch by batch: a batch ends where a term does.
     let (mut from, mut batch, mut rows) = (mark, Vec::new(), Vec::new());
     loop {
         journal
@@ -1329,16 +1210,11 @@ fn a_rank_whose_term_ends_at_its_telling_is_refused_and_the_rank_before_it_stand
     assert_eq!(journal.log.head(), ended, "the term's end stands last");
 }
 
-/// A narrower registration takes out the rank it no longer states, and
-/// that removal goes under the call's term, as each rank's write does.
-/// One whose term ends in the removal's own telling is refused there:
-/// the rank stands, and the ranks written before it stay.
 #[test]
 fn a_surplus_ranks_removal_whose_term_ends_at_its_telling_takes_no_row_out() {
     let (_, door, journal) = leaving_at_a_row();
     door.register(&operator(), under(TERM), &ask(wide(URL, 3), Mode::Add))
         .expect("registered");
-    // The two ranks that stay are written first, each in place.
     journal.lets_by.store(2, Ordering::Relaxed);
     journal.armed.store(BY_A_RISE, Ordering::Relaxed);
     let refused = door
@@ -1358,10 +1234,6 @@ fn a_surplus_ranks_removal_whose_term_ends_at_its_telling_takes_no_row_out() {
     assert_eq!((width(0), width(1), width(2)), (Some(2), Some(2), Some(3)));
 }
 
-/// A patch whose term ends in its own telling writes nothing, as a
-/// registration's write there writes nothing: the row reads as it stood,
-/// in the table and off its object. Under a term the store leads, the
-/// same patch is written.
 fn a_patch_whose_term_ends_at_its_telling(ends: usize) {
     let (store, door, journal) = leaving_at_a_row();
     let row = row_of(
@@ -1403,24 +1275,16 @@ fn a_patch_whose_term_ends_at_its_telling(ends: usize) {
     );
 }
 
-/// A patch whose term a later take ends, in the patch's own telling,
-/// moves nothing and is refused as not leading.
 #[test]
 fn a_patch_whose_term_a_later_take_ends_at_its_telling_moves_nothing() {
     a_patch_whose_term_ends_at_its_telling(BY_A_RISE);
 }
 
-/// A patch whose term the start of a followed term ends, in the patch's
-/// own telling, moves nothing and is refused as not leading.
 #[test]
 fn a_patch_whose_term_a_followed_term_ends_at_its_telling_moves_nothing() {
     a_patch_whose_term_ends_at_its_telling(BY_A_FOLLOWED_TERM);
 }
 
-/// What a refused removal leaves as it stood, read now: the object of the
-/// row `id`, the id it stands under in the registry, and each event the
-/// registry tells from here on. The answer holds them to what stands when
-/// it is called: the same object under the same id, and no event told.
 fn object_kept(door: &MembershipCalls, id: WorkerId) -> impl FnOnce() + '_ {
     use tokio::sync::broadcast::error::TryRecvError;
 
@@ -1437,11 +1301,6 @@ fn object_kept(door: &MembershipCalls, id: WorkerId) -> impl FnOnce() + '_ {
     }
 }
 
-/// A removal whose term ends in its own telling takes no row out. The
-/// table holds the row as it stood, and its object stands as it stood:
-/// the same object under the same id, and the registry tells no event.
-/// The row reads off the objects as it stood. Under a term the store
-/// leads, the same removal takes the row.
 fn a_removal_whose_term_ends_at_its_telling(ends: usize) {
     let (store, door, journal) = leaving_at_a_row();
     let row = row_of(
@@ -1483,24 +1342,16 @@ fn a_removal_whose_term_ends_at_its_telling(ends: usize) {
     );
 }
 
-/// A removal whose term a later take ends, in the removal's own telling,
-/// takes no row out and is refused as not leading.
 #[test]
 fn a_removal_whose_term_a_later_take_ends_at_its_telling_takes_no_row_out() {
     a_removal_whose_term_ends_at_its_telling(BY_A_RISE);
 }
 
-/// A removal whose term the start of a followed term ends, in the
-/// removal's own telling, takes no row out and is refused as not leading.
 #[test]
 fn a_removal_whose_term_a_followed_term_ends_at_its_telling_takes_no_row_out() {
     a_removal_whose_term_ends_at_its_telling(BY_A_FOLLOWED_TERM);
 }
 
-/// The object of the row `id` moved alone to `to`, as a probe's verdict
-/// leaves it ahead of its telling: the table holds the row's status as it
-/// was still. What comes back is that telling, made when a case calls it:
-/// the store's answer to the move, told for the object the verdict moved.
 fn moved_alone(
     door: &MembershipCalls,
     id: WorkerId,
@@ -1517,13 +1368,6 @@ fn moved_alone(
     }
 }
 
-/// The status the holder tells behind a change in place goes under the
-/// term of its call. A probe's verdict readied this row's object, and the
-/// table was not told yet. A patch lays the row in place, and the holder
-/// then tells the object's status. The term ends in that status's
-/// telling, by a later take. The patch stands. No status is written
-/// under a term the call was not admitted under, and the object takes
-/// the status its row holds.
 #[test]
 fn a_status_told_behind_a_change_in_place_goes_under_its_calls_term() {
     let (store, door, journal) = leaving();
@@ -1533,7 +1377,6 @@ fn a_status_told_behind_a_change_in_place_goes_under_its_calls_term() {
             .expect("registered"),
     );
     let id = WorkerId(row.id);
-    // The verdict's own telling never comes in this case.
     let _telling = moved_alone(&door, id, ObjectStatus::Ready);
     let patch = proto::PatchWorkerRequest {
         worker_id: row.id,
@@ -1561,8 +1404,6 @@ fn a_status_told_behind_a_change_in_place_goes_under_its_calls_term() {
         (pending, pending)
     );
     assert_eq!(store.epoch(), epoch + 1, "the patch alone");
-    // The patch's event, then the event that ended the term: no status
-    // stands behind it.
     let ended = Position {
         seq: head.seq + 2,
         term: TERM + 1,
@@ -1570,12 +1411,6 @@ fn a_status_told_behind_a_change_in_place_goes_under_its_calls_term() {
     assert_eq!(journal.log.head(), ended);
 }
 
-/// The same status under a term that holds is written under it. A
-/// probe's verdict readied this row's object, and the table was not told
-/// yet. A patch lays the row in place, and the holder tells the object's
-/// status with the call's term, which the store leads still. The log
-/// takes both events in that term, and the table reads ready as the
-/// object does.
 #[test]
 fn a_status_told_behind_a_change_in_place_is_written_under_a_term_that_holds() {
     let (store, door, journal) = leaving();
@@ -1585,7 +1420,6 @@ fn a_status_told_behind_a_change_in_place_is_written_under_a_term_that_holds() {
             .expect("registered"),
     );
     let id = WorkerId(row.id);
-    // The verdict's own telling never comes in this case.
     let _telling = moved_alone(&door, id, ObjectStatus::Ready);
     let patch = proto::PatchWorkerRequest {
         worker_id: row.id,
@@ -1613,15 +1447,6 @@ fn a_status_told_behind_a_change_in_place_is_written_under_a_term_that_holds() {
     assert_eq!(journal.log.head(), told);
 }
 
-/// A removal the store refuses for its term leaves the row's object as
-/// it stood, with a status its table was not told yet. A verdict readied
-/// this row, and the table was told. A later verdict took the row's
-/// object out of the ready ones, and the table holds the row ready
-/// still: that verdict's telling had not come. The removal's term ends in
-/// its own telling. The same object stands under the same id, in the
-/// status the later verdict left it in, and the registry told no event.
-/// The late verdict's telling then comes, for the object that stands,
-/// and the table is told.
 #[test]
 fn a_removal_refused_for_its_term_leaves_its_object_as_it_stood() {
     let (store, door, journal) = leaving_at_a_row();
@@ -1657,12 +1482,8 @@ fn a_removal_refused_for_its_term_leaves_its_object_as_it_stood() {
             status(door.row(id)),
         )
     };
-    // The table holds the status it was told, and the object the one the
-    // later verdict left it in.
     let (ready, out) = (Some(WorkerStatus::Ready), Some(WorkerStatus::NotReady));
     assert_eq!(read(), (ready, out));
-    // The late verdict's telling names the object that stands: it lands,
-    // under the term the log leads since.
     assert_eq!(
         late(&store),
         moved(WorkerStatus::Ready, WorkerStatus::NotReady)
@@ -1670,10 +1491,6 @@ fn a_removal_refused_for_its_term_leaves_its_object_as_it_stood() {
     assert_eq!(read(), (out, out));
 }
 
-/// The replica's own writer asks its turn's term behind a write the
-/// store did not take, as a control call does. Its registration's term
-/// ends in the write's own telling: nothing is written, and the write is
-/// refused as a turn that does not lead, never as a row that moved.
 #[test]
 fn a_replicas_own_registration_whose_term_ends_at_its_telling_is_refused_as_not_leading() {
     let (store, door, journal) = leaving_at_a_row();
@@ -1691,10 +1508,6 @@ fn a_replicas_own_registration_whose_term_ends_at_its_telling_is_refused_as_not_
     assert_eq!((store.by_key(URL), store.epoch()), (None, 0));
 }
 
-/// The replica's own removal asks its turn's term behind a write the
-/// store did not take, as its registration does. A removal whose term
-/// ends in its own telling takes no row out, and is refused as a turn
-/// that does not lead, never as a row that moved.
 #[test]
 fn a_replicas_own_removal_whose_term_ends_at_its_telling_is_refused_as_not_leading() {
     let (store, door, journal) = leaving_at_a_row();

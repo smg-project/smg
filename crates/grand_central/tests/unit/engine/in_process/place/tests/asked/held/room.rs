@@ -1,15 +1,9 @@
-//! The link's room: a ticket of the host's own whose ask found its stream
-//! with no credit asks again when its controller grants credit.
-
 use super::*;
 
-/// The id of a case's second request: one byte, as the peer answers it.
 const NEXT: &str = "\u{2}";
 /// The id of the request whose ask spends the stream's one credit.
 const OTHER: &str = "\u{9}";
 
-/// An engine whose own admission holds a request five seconds at the most
-/// ([`holding`]): longer than the second an ask with no answer pauses.
 fn patient() -> InProcess {
     let mut document = admitting("enforce");
     let batch = document.admissions.get_mut("batch").expect("the admission");
@@ -18,8 +12,6 @@ fn patient() -> InProcess {
     holds(document)
 }
 
-/// A host of [`patient`] whose stream's one credit went to an ask that
-/// gets no answer.
 async fn spent(peer: &mut Peer) -> Host {
     peer.read_hello().await;
     let host = Host::of(patient(), 2, peer);
@@ -31,14 +23,11 @@ async fn spent(peer: &mut Peer) -> Host {
     host
 }
 
-/// The grant of `window` credits, as the host's controller writes it.
 fn grant(host: &Host, peer: &Peer, window: u32) {
     let credit = Answer::Credit(proto::Credit { window });
     peer.answer(0, host.link.term_floor(), credit);
 }
 
-/// The host's own ticket for `request`, whose ask found the stream with no
-/// credit: nothing was sent.
 async fn roomless(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>) -> Ticket {
     let asked = host.ask(request).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
@@ -49,10 +38,6 @@ async fn roomless(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>) -> T
     own
 }
 
-/// An ask that its stream has no credit for is not sent, and its request
-/// waits on a ticket of the host's own. The link's room is the word: the
-/// wait ends as a turn does when the controller grants credit, with no
-/// second gone by, and the ask that follows leaves.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_asks_again_as_soon_as_its_link_has_room() {
     let mut peer = Peer::speaking(1, 3);
@@ -73,9 +58,6 @@ async fn the_hosts_own_ticket_asks_again_as_soon_as_its_link_has_room() {
     assert_eq!(sent.ticket, None, "its ask leaves, and states no ticket");
 }
 
-/// A grant tells one waiting request for each credit it brings, the
-/// lowest number first. The request past the room hears no word, and asks
-/// again a second on, as before.
 #[tokio::test(start_paused = true)]
 async fn a_grant_tells_one_waiting_request_a_credit_the_lowest_number_first() {
     let mut peer = Peer::speaking(1, 3);
@@ -102,8 +84,6 @@ async fn a_grant_tells_one_waiting_request_a_credit_the_lowest_number_first() {
     assert!(waited >= Duration::from_secs(1), "a second on: {waited:?}");
 }
 
-/// Room that comes between an ask and its wait is not lost: the ticket
-/// that files behind the grant is told at its filing.
 #[tokio::test(start_paused = true)]
 async fn room_granted_ahead_of_the_wait_ends_it_at_once() {
     let mut peer = Peer::speaking(1, 3);
@@ -112,7 +92,7 @@ async fn room_granted_ahead_of_the_wait_ends_it_at_once() {
     let asked = host.ask(&request).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
     grant(&host, &peer, 1);
-    // The link's reader takes the grant.
+    // Lets the link's reader take the grant before the next check.
     sleep(Duration::from_millis(1)).await;
     let began = tokio::time::Instant::now();
     let own = kept_by(asked.place(&request));
@@ -121,8 +101,6 @@ async fn room_granted_ahead_of_the_wait_ends_it_at_once() {
     assert!(waited < Duration::from_secs(1), "at its filing: {waited:?}");
 }
 
-/// A waiting request that hears of no room asks again a second on, as an
-/// ask that named no time does.
 #[tokio::test(start_paused = true)]
 async fn an_own_ticket_that_hears_of_no_room_asks_again_a_second_on() {
     let mut peer = Peer::speaking(1, 3);
@@ -131,9 +109,6 @@ async fn an_own_ticket_that_hears_of_no_room_asks_again_a_second_on() {
     asks_again_a_second_on(&host, own).await;
 }
 
-/// A grant says no word to a ticket that a controller issued: that
-/// controller tells the ticket's turn, and its request asks again a second
-/// on.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_ticket_hears_no_word_of_a_grant() {
     let mut peer = Peer::speaking(1, 3);
@@ -151,7 +126,7 @@ async fn a_controllers_ticket_hears_no_word_of_a_grant() {
     let mut turn = pin!(host.engine.turn(kept));
     assert!(poll(turn.as_mut()).is_pending(), "its pause runs");
     grant(&host, &peer, 1);
-    // The link's reader takes the grant.
+    // Lets the link's reader take the grant before the next check.
     sleep(Duration::from_millis(1)).await;
     assert!(poll(turn.as_mut()).is_pending(), "no word of the grant");
     assert_eq!(turn.await, Turn::Now);
@@ -159,10 +134,6 @@ async fn a_controllers_ticket_hears_no_word_of_a_grant() {
     assert!(waited >= Duration::from_secs(1), "a second on: {waited:?}");
 }
 
-/// A refusal that names its retry time takes a waiting ticket out of the
-/// link's room. The request past a grant's room asks with the credit that
-/// grant brought, and its controller refuses it with a time: a later grant
-/// ends no wait of it, and it asks again at that time.
 #[tokio::test(start_paused = true)]
 async fn a_grant_ends_no_wait_that_a_refusal_timed() {
     let mut peer = Peer::speaking(1, 3);
@@ -174,11 +145,7 @@ async fn a_grant_ends_no_wait_that_a_refusal_timed() {
     let older = roomless(&host, &mut peer, &host.request()).await;
     let newer = roomless(&host, &mut peer, &next).await;
     grant(&host, &peer, 1);
-    // The older ticket takes the grant's one word, and leaves its credit.
     assert_eq!(host.engine.turn(older).await, Turn::Now);
-    // The newer request asks with its second still running. That second's
-    // end changes nothing in the link's room, and the wait below is this
-    // case's one wait by the clock ([`asks_again_a_second_on`]).
     let again = PlaceRequest {
         ticket: Some(newer),
         ..next
@@ -194,7 +161,7 @@ async fn a_grant_ends_no_wait_that_a_refusal_timed() {
     let mut turn = pin!(host.engine.turn(kept));
     assert!(poll(turn.as_mut()).is_pending(), "the named time runs");
     grant(&host, &peer, 1);
-    // The link's reader takes the grant.
+    // Lets the link's reader take the grant before the next check.
     sleep(Duration::from_millis(1)).await;
     assert!(poll(turn.as_mut()).is_pending(), "no word of the grant");
     assert_eq!(turn.await, Turn::Now);

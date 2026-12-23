@@ -1,34 +1,4 @@
-//! The decisions the engine keeps to be read later: every Nth pick or shed
-//! of each calling thread, under a document that states `explain.sample`.
-//!
-//! **A sample changes no answer.** A decision is counted behind itself and
-//! kept as it stands. A plain request of a place one pick decides is still
-//! answered that pick: every Nth of them is kept as the decision that names
-//! the worker at its place alone ([`AlonePick::decision`]), a drawn pick's
-//! trace with one target and no survivor counted. No whole decision is
-//! made for a record, so a request takes one turn of its pool.
-//!
-//! **The count is the calling thread's own** ([`COUNT`]): no decision
-//! writes a word another thread's decision reads. It starts over under
-//! another document, by the document's number and its generation, so a
-//! thread that decides under two engines in turn starts over at each
-//! change. A request that names its profile is decided under a document
-//! held beside the one in force, and counts under that one's number: the
-//! count runs across both. Each thread keeps every Nth of its own
-//! decisions, as each decider of a controller does.
-//!
-//! **A record is found by its request's id** ([`InProcess::explained`]),
-//! or where the request states none by the id its host states for it
-//! ([`RequestMaker::explain_id`]), and by nothing else. A request that has
-//! neither is not counted and not kept. A plain request that is never made
-//! is asked its id through its maker ([`RequestMaker::request_id`]), under
-//! a document that keeps a sample and under no other.
-//!
-//! **What is kept**: a single request's decision and a pair's first
-//! decision, in the pass that answers both ([`Loaded::decide_into`]). A
-//! single's record holds what its binding's shadow said. Not kept: an
-//! encode request decided with its items, a decode decided again, and what
-//! a pair's shadows said.
+//! Each thread counts independently; a change of spec number or generation resets the count.
 
 use std::{cell::Cell, time::Instant};
 
@@ -43,18 +13,10 @@ use crate::engine::{
 };
 
 thread_local! {
-    /// The calling thread's count toward its next sample, under the
-    /// document it last counted under. A decision of a document that keeps
-    /// no sample does not read it.
     static COUNT: Cell<SampleCount> = const { Cell::new(SampleCount::NEW) };
 }
 
-/// Whether the decision of the request `id` names is the calling thread's
-/// next sample: the one step of the thread's count a decision takes, under
-/// the number its document keeps a thread's own under and its generation.
-/// `decision` is the decision where it stands, which counts where it is a
-/// pick or a shed ([`SampleCount::keeps`]). A place hands none: it is a
-/// pick. A request that is found by no id ([`found_by`]) takes no step.
+/// Check the lookup id before advancing the count.
 fn nth(own: Loaded<'_, '_>, id: &[u8], decision: Option<&Decision>) -> bool {
     if id.is_empty() {
         return false;
@@ -72,9 +34,6 @@ fn nth(own: Loaded<'_, '_>, id: &[u8], decision: Option<&Decision>) -> bool {
     })
 }
 
-/// The id a decision is kept under: `own_id`, the request's own, or where
-/// that is empty the id `maker`'s host states for a kept decision alone
-/// ([`RequestMaker::explain_id`]).
 fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
     if own_id.is_empty() {
         maker.explain_id()
@@ -83,18 +42,19 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
     }
 }
 
-/// A whole decision's step toward a sample: the decision of `request` at
-/// `at`, as the pass wrote it into `written`, is kept where it is the
-/// calling thread's next sample ([`nth`]), with what its binding's shadow
-/// said, under the id `request` states or else the one `maker`'s host
-/// states ([`found_by`]). It is read where it was written, by reference.
-/// Under a document that keeps no sample the pass runs this one test of
-/// the step.
-///
-/// `beside` is what the decision left beside itself, as the pass holds it
-/// ([`Beside`]): the shadow's word is read of it behind the test, out of
-/// line. Read in the pass, it cost every decision that is issued a lease
-/// one instruction, counted with Callgrind.
+/// Sampling runs behind an already-committed decision: isolate host callback panics and count
+/// them as held decision faults.
+#[cold]
+#[inline(never)]
+fn sampled(own: Loaded<'_, '_>, record: impl FnOnce()) {
+    super::pair::keeping_turns(own.document.spec.engine(), || {
+        let _ = own.caught(|| {
+            record();
+            Ok(())
+        });
+    });
+}
+
 #[inline(always)]
 pub(super) fn whole(
     own: Loaded<'_, '_>,
@@ -105,12 +65,12 @@ pub(super) fn whole(
     beside: Option<Beside>,
 ) {
     if own.document.samples {
-        made_and_counted(own, maker, request, at, written, beside);
+        sampled(own, || {
+            made_and_counted(own, maker, request, at, written, beside);
+        });
     }
 }
 
-/// [`whole`] behind its test of the document. Out of line: no decision of
-/// a document that keeps no sample runs it.
 #[cold]
 #[inline(never)]
 fn made_and_counted(
@@ -121,7 +81,6 @@ fn made_and_counted(
     written: Option<&(DecideOutcome, bool)>,
     beside: Option<Beside>,
 ) {
-    // The binding the decision ran under: the one the request resolves to.
     let facts = &request.facts;
     let id = found_by(maker, request.id);
     let binding = |engine: &Engine| engine.binding_position_of(facts, facts.phase);
@@ -129,26 +88,21 @@ fn made_and_counted(
     counted(own, id, binding, at, written, shadow);
 }
 
-/// A noted place's step toward a sample ([`super::single::noted`]): the
-/// decision that names the worker at the place, as the pass wrote it into
-/// `written`, is kept as a whole decision is ([`whole`]), under the id
-/// `maker` states. Under a document that keeps no sample the pass runs
-/// this one test of the step.
 #[inline(always)]
 pub(super) fn noted(
     own: Loaded<'_, '_>,
     maker: &impl RequestMaker,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
+    binding_at: Option<usize>,
 ) {
     if own.document.samples {
-        asked_and_counted(own, maker, at, written);
+        sampled(own, || {
+            asked_and_counted(own, maker, at, written, binding_at);
+        });
     }
 }
 
-/// [`noted`] behind its test of the document: the request's id is asked of
-/// `maker` ahead of the count. Out of line, with the asking: a maker that
-/// makes the request for its id does so here.
 #[cold]
 #[inline(never)]
 fn asked_and_counted(
@@ -156,17 +110,17 @@ fn asked_and_counted(
     maker: &impl RequestMaker,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
+    binding_at: Option<usize>,
 ) {
     let id = found_by(maker, maker.request_id(&own.document.spec));
-    // A place is its model's alone: one binding takes its every request.
-    let binding = |engine: &Engine| engine.binding_position(maker.model(), Phase::Single);
+    let binding = |engine: &Engine| {
+        binding_at
+            .and_then(|at| u32::try_from(at).ok())
+            .or_else(|| engine.binding_position(maker.model(), Phase::Single))
+    };
     counted(own, id, binding, at, written, None);
 }
 
-/// [`whole`] and [`noted`] behind their test of the document. `binding`
-/// answers the position of the binding the decision ran under, and is
-/// asked for a decision that is kept alone. Out of line: no decision of a
-/// document that keeps no sample runs it.
 #[cold]
 #[inline(never)]
 fn counted(
@@ -185,16 +139,7 @@ fn counted(
     }
 }
 
-/// A place's step toward a sample, under a document that keeps one and no
-/// stage or count of sends of which takes a word on a lease. The place
-/// stands as the request's whole answer. Where it is the calling thread's
-/// next sample ([`nth`]), it is kept as the decision that names the worker
-/// at the place alone ([`AlonePick::decision`]), by the id and the rank a
-/// noted pick names that worker by ([`super::single::noted`]), and `clock`
-/// is read for that record alone. The request's id is asked of `maker`
-/// ahead of the count.
-///
-/// Out of line: no decision of a document that keeps no sample runs it.
+/// Call only when sampling is enabled and neither stages nor send counts need a lease notification.
 #[cold]
 #[inline(never)]
 pub(super) fn place(
@@ -203,6 +148,20 @@ pub(super) fn place(
     pick: AlonePick,
     members: &PoolMembers,
     clock: impl FnOnce() -> Instant,
+    binding_at: Option<usize>,
+) {
+    sampled(own, || {
+        place_inner(own, maker, pick, members, clock, binding_at);
+    });
+}
+
+fn place_inner(
+    own: Loaded<'_, '_>,
+    maker: &impl RequestMaker,
+    pick: AlonePick,
+    members: &PoolMembers,
+    clock: impl FnOnce() -> Instant,
+    binding_at: Option<usize>,
 ) {
     let document = own.document;
     let id = found_by(maker, maker.request_id(&document.spec));
@@ -215,36 +174,16 @@ pub(super) fn place(
     if let Some((worker, &named)) = worker.zip(records.ids().get(position)) {
         let decision = pick.decision(named, records::worker_rank(worker.as_ref()));
         let engine = document.spec.engine();
-        let binding = engine.binding_position(maker.model(), Phase::Single);
+        let binding = binding_at
+            .and_then(|at| u32::try_from(at).ok())
+            .or_else(|| engine.binding_position(maker.model(), Phase::Single));
         document.keep_sample(id, binding, clock(), &decision, None);
     }
 }
 
 impl InProcess {
-    /// The newest decision the engine kept of the request `request_id`
-    /// names, where it kept one. Under a document that states
-    /// `explain.sample`, each calling thread keeps every Nth pick or shed
-    /// among its requests that state an id, in one ring of 1,024 records a
-    /// document: a single request's decision and a pair's first decision.
-    /// A request that states no id of its own is counted and found by the
-    /// id its host states for it
-    /// ([`PlaceRequest::explain_id`](crate::engine::PlaceRequest::explain_id)),
-    /// or else by the value of the header its host names
-    /// ([`PlaceRequest::explain_id_header`](crate::engine::PlaceRequest::explain_id_header)),
-    /// and is not counted and not kept where it states none of the three.
-    /// A record names its plan, its profile and that profile's stages through
-    /// [`DecisionRecord::names`], read under the document's engine
-    /// ([`AppliedSpec::engine`](crate::document::spec::AppliedSpec::engine)).
-    ///
-    /// The ring is the document's: a document put in force later
-    /// ([`Self::apply`]) starts with an empty ring, and this call reads the
-    /// ring of the one in force.
-    ///
-    /// A sample changes no answer. A request one pick of a picker decided
-    /// is kept as that pick: its record holds a drawn pick's trace, with
-    /// one target and no survivor counted. A record is one decision of the
-    /// engine: a call that decides again, past a target it could not send
-    /// to, counts each of its decisions.
+    /// The newest record for `request_id` in the current spec's 1,024-entry ring. Applying a new
+    /// spec starts an empty ring.
     #[must_use]
     pub fn explained(&self, request_id: &[u8]) -> Option<DecisionRecord> {
         self.in_force().kept_sample(request_id)

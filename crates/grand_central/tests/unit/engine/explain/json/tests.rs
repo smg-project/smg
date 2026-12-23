@@ -1,5 +1,3 @@
-//! The cases of a kept decision's JSON form.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -14,8 +12,6 @@ use crate::{
     store::GatewayId,
 };
 
-/// The preset `round_robin` under generation 7: the document a record's
-/// names are read from.
 fn standing() -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 7;
@@ -36,8 +32,6 @@ fn record(decision: Decision, binding: Option<u32>) -> DecisionRecord {
     }
 }
 
-/// A pair's pick of two targets under generation 7: the first names a
-/// decode, the trace counts four survivors and scores the two.
 fn pick() -> Decision {
     let mut targets = Targets::new();
     targets.push(Target {
@@ -74,8 +68,6 @@ fn pick() -> Decision {
     })
 }
 
-/// A shed made ahead of every profile, under a generation the standing
-/// document is not.
 fn shed() -> Decision {
     Decision::Shed(Shed {
         reason: ShedReason::NoEndpoints,
@@ -92,13 +84,10 @@ fn shed() -> Decision {
     })
 }
 
-/// The host's address for the workers 11 and 22, and none for any other.
 fn url(id: WorkerId) -> Option<String> {
     matches!(id.0, 11 | 22).then(|| format!("http://worker-{}:8000", id.0))
 }
 
-/// `record` as JSON, with its instant taken out: the instant, a decimal
-/// string, checked to lie between `before` and now.
 fn written(record: &DecisionRecord, spec: &AppliedSpec, before: SystemTime) -> Value {
     let mut json = record.json(spec.engine(), &url);
     let fields = json.as_object_mut().expect("an object");
@@ -113,15 +102,12 @@ fn written(record: &DecisionRecord, spec: &AppliedSpec, before: SystemTime) -> V
         .expect("a decimal string")
         .parse()
         .expect("digits");
-    assert!(micros(before) <= at && at <= micros(SystemTime::now()));
+    // The instant is rebuilt from a monotonic age and a wall clock that may
+    // step in whole microseconds, so it may read one microsecond before `before`.
+    assert!(micros(before) <= at + 1 && at <= micros(SystemTime::now()));
     json
 }
 
-/// A pick is written whole: its targets with the decode side of a pair, its
-/// trace, its names under the standing generation, what its shadow said
-/// and, in the trace, the worker that shadow picked. A 64-bit id, a seed
-/// and a generation are decimal strings. A worker its host holds no more
-/// has no address. No id of the request stands in it.
 #[test]
 fn a_pick_is_written_with_its_targets_its_trace_and_its_names() {
     let spec = standing();
@@ -175,7 +161,6 @@ fn a_pick_is_written_with_its_targets_its_trace_and_its_names() {
     assert_eq!(written(&record, &spec, before), wanted);
 }
 
-/// The fixture's shed as a pair's refusal that names `side`.
 fn shed_on(side: PairSide) -> Decision {
     let Decision::Shed(mut refused) = shed() else {
         panic!("the fixture is a shed");
@@ -184,7 +169,6 @@ fn shed_on(side: PairSide) -> Decision {
     Decision::Shed(refused)
 }
 
-/// The fixture's shed as a limit's refusal that names `amount`.
 fn shed_for(amount: LimitAmount) -> Decision {
     let Decision::Shed(mut refused) = shed() else {
         panic!("the fixture is a shed");
@@ -193,13 +177,6 @@ fn shed_for(amount: LimitAmount) -> Decision {
     Decision::Shed(refused)
 }
 
-/// A shed is written with its reason in the contract's word. An option
-/// that holds no value is left out: no binding matched, the generation
-/// that decided is not the standing one, no survivor was counted, no
-/// shadow was due and none picked a worker, and the refusal names no side
-/// of a pair and no amount of a limit. A zero and an empty list are
-/// written. A pair's refusal states the side it names. A queue ticket is a
-/// decimal string.
 #[test]
 fn a_shed_is_written_with_its_reason_and_no_unset_option() {
     let spec = standing();
@@ -241,12 +218,6 @@ fn a_shed_is_written_with_its_reason_and_no_unset_option() {
     assert_eq!(json["decision"]["queue"], wanted);
 }
 
-/// A limit's refusal states the amount with no room, in the contract's
-/// word, and that name is the one more its record writes. A shed that
-/// names no amount writes none: its record reads as it did before the
-/// contract had the field
-/// ([`a_shed_is_written_with_its_reason_and_no_unset_option`] holds it
-/// whole).
 #[test]
 fn a_limits_refusal_is_written_with_the_amount_it_names() {
     let spec = standing();
@@ -268,8 +239,6 @@ fn a_limits_refusal_is_written_with_the_amount_it_names() {
     }
 }
 
-/// A shed's record that holds the worker its binding's shadow picked
-/// writes that worker in the trace, as a pick's record does.
 #[test]
 fn a_sheds_record_writes_the_worker_its_shadow_picked() {
     let spec = standing();
@@ -281,8 +250,6 @@ fn a_sheds_record_writes_the_worker_its_shadow_picked() {
     assert_eq!(json["decision"]["trace"]["shadow_pick"], "11", "{json}");
 }
 
-/// A score that is no number has no JSON form: its row is written without
-/// the name, beside a row whose score is one.
 #[test]
 fn a_score_that_is_no_number_is_left_out_of_its_row() {
     let spec = standing();
@@ -299,8 +266,6 @@ fn a_score_that_is_no_number_is_left_out_of_its_row() {
     }
 }
 
-/// The names of a wire message's fields, read from the print of a value
-/// that holds none: `Name { a: 0, b: [] }`.
 #[cfg(feature = "controller")]
 fn wire_names(message: &impl std::fmt::Debug) -> Vec<String> {
     let print = format!("{message:?}");
@@ -312,8 +277,6 @@ fn wire_names(message: &impl std::fmt::Debug) -> Vec<String> {
     names.map(|(name, _)| name.trim().to_owned()).collect()
 }
 
-/// Every name of `json`, an object, is a field of the wire message `wire`
-/// or one of the names `beside`, the ones this form adds.
 #[cfg(feature = "controller")]
 fn held_to(json: &Value, wire: &impl std::fmt::Debug, beside: &[&str], at: &str) {
     let names = wire_names(wire);
@@ -327,9 +290,6 @@ fn held_to(json: &Value, wire: &impl std::fmt::Debug, beside: &[&str], at: &str)
     }
 }
 
-/// [`held_to`], and the other way: every field of the wire message `wire`
-/// is a name of `json` but the ones of `left_out`, given in their order.
-/// `json` is one that holds every option.
 #[cfg(feature = "controller")]
 fn closed(
     json: &Value,
@@ -345,21 +305,6 @@ fn closed(
     assert_eq!(absent, left_out, "{at}: the contract's fields left out");
 }
 
-/// The JSON's names are the contract's at every level, for a pick and for a
-/// shed, so that the two forms cannot part unseen. Two lists are closed.
-/// The names this form adds: `shadow` at the record, `url` at a target and
-/// at a top row, `decode_url` at a pair, `side` at a shed, here a pair's
-/// refusal that names one. The shed names a limit's amount as well, so
-/// that it holds every option. And the contract's fields it
-/// leaves out, held for a pick that holds every option. At the record
-/// those are the two ids of the request, which the record does not hold,
-/// and six fields that no kept record holds and the control call leaves
-/// unset. Below it they are a decision's leases and the amount that a rate
-/// limit under `count-only` lacked, which a controller's answer states and
-/// no record keeps, five fields of a trace and two of a top row, which no
-/// trace holds. A decision's outcome stands
-/// under the contract's word for it, and so does each reason, each amount
-/// and each lifted veto.
 #[cfg(feature = "controller")]
 #[test]
 fn every_name_is_the_contracts_but_two_closed_lists() {
@@ -479,7 +424,6 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
     }
 }
 
-/// Whether a field of a wire message is a number of 64 bits, by its type.
 #[cfg(feature = "controller")]
 fn wide<T: 'static>(_: &T) -> bool {
     use std::any::TypeId;
@@ -488,10 +432,6 @@ fn wide<T: 'static>(_: &T) -> bool {
     of == TypeId::of::<u64>() || of == TypeId::of::<i64>()
 }
 
-/// A number the contract carries in 64 bits is a decimal string in the
-/// JSON, and a narrower one is a JSON number. Each number's form is held to
-/// the type of the wire message's own field, so a field whose width changes
-/// turns the case red.
 #[cfg(feature = "controller")]
 #[test]
 fn a_number_is_written_by_the_width_the_contract_carries_it_in() {
@@ -576,9 +516,6 @@ fn a_number_is_written_by_the_width_the_contract_carries_it_in() {
     }
 }
 
-/// A trace's values are the ones its wire form states, field by field: the
-/// JSON is held to the trace's own mapping to the contract, for a pick and
-/// for a shed.
 #[cfg(feature = "controller")]
 #[test]
 fn a_traces_values_are_the_ones_its_wire_form_states() {

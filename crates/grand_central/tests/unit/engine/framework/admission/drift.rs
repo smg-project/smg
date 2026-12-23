@@ -1,7 +1,3 @@
-//! Each worker's own counts, the turns out and the look's credit of each listed request, under
-//! seeded sequences of every move that touches them, against all three made fresh from the live
-//! requests.
-
 use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
     time::{Duration, Instant},
@@ -11,7 +7,7 @@ use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
 
 use super::{
     list, load_limit, look::putting_out, Admitted, LoadLimitRule, LoadLimits, Part, Worker,
-    DECODES, FIRST, MAX_AGE, MODEL,
+    DECODES, FIRST, MODEL,
 };
 use crate::{
     engine::{
@@ -30,7 +26,6 @@ use crate::{
     },
 };
 
-/// A seeded sequence (SplitMix64): the same steps on every run.
 struct Seeded(u64);
 
 impl Seeded {
@@ -47,18 +42,11 @@ impl Seeded {
     }
 }
 
-/// The floor of the count of tokens left to prefill.
 const FLOOR: u32 = 16;
-/// Each worker's capacity: no worker is ever overloaded.
 const ROOMY: f64 = 1e9;
-/// The workers of the first pool, then of the decodes'.
 const SIZES: [usize; 2] = [3, 2];
-/// Every side a word may name.
 const ANY_SIDE: [Side; 4] = [Side::Single, Side::Prefill, Side::Decode, Side::Encode];
 
-/// One side of a request: picked, its part on a worker's member as that member joined (`None`
-/// where no load limit counted the worker); sent to a worker with what it held of the prompt; or
-/// sent by a dispatch that named no target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stands {
     Picked {
@@ -73,8 +61,6 @@ enum Stands {
     Untaken,
 }
 
-/// A live request: its key, its numbers, its listing and its sides, the first pool's and the
-/// decodes'.
 struct Request {
     key: Key,
     part: Part,
@@ -83,8 +69,6 @@ struct Request {
 }
 
 impl Request {
-    /// What the request holds of pool `pool`'s counts by its side there: one request, its tokens
-    /// and its tokens left to prefill, as a pick or a send counts them.
     fn holds(&self, pool: usize) -> [i64; 3] {
         let tokens = i64::from(self.part.tokens);
         match self.sides[pool] {
@@ -95,8 +79,6 @@ impl Request {
     }
 }
 
-/// What a pick counts of its part's tokens left to prefill on pool `pool`: its estimate, on the
-/// first pool alone.
 fn booked_left(pool: usize, part: Part) -> i64 {
     if pool == 0 {
         i64::from(Left(part).whole().uncached)
@@ -105,8 +87,6 @@ fn booked_left(pool: usize, part: Part) -> i64 {
     }
 }
 
-/// What a send to pool `pool` counts of its tokens left to prefill: the first pool alone counts
-/// them.
 fn uncached(pool: usize, tokens: u32, held: u32) -> i64 {
     if pool == 0 {
         i64::from(left(tokens, held, FLOOR))
@@ -115,8 +95,6 @@ fn uncached(pool: usize, tokens: u32, held: u32) -> i64 {
     }
 }
 
-/// One worker as its member should hold it: whether its pool counts it, how many times it joined,
-/// what its last restate stated of its live sends, and what was sent to it since.
 #[derive(Clone, Copy, Debug, Default)]
 struct Kept {
     counted: bool,
@@ -125,7 +103,6 @@ struct Kept {
     since: [i64; 3],
 }
 
-/// The room, the counts its load limits read, and what each worker should hold.
 struct Bed {
     admitted: Admitted,
     load_limits: Arc<LoadLimits>,
@@ -139,15 +116,11 @@ struct Bed {
     loads: Arc<LoadSnapshot>,
     kept: [Vec<Kept>; 2],
     requests: Vec<Request>,
-    /// The turns out, the earliest first: each a part, its pools and its band.
     turns: Vec<(Part, u8, i32)>,
-    /// The seed of the next request's key.
     keys: u64,
-    /// The microseconds of the sequence's clock: one more for each move.
     micros: u64,
 }
 
-/// The three `sent.` metrics of the first pool and two of the decodes', in that order.
 fn rules(whole: &Arc<DispatchCredit>, remainder: &Arc<DispatchCredit>) -> Vec<LoadLimitRule> {
     let of = |term, pool, index| LoadLimitRule {
         role: if pool == 0 { "single" } else { "decode" },
@@ -170,7 +143,6 @@ fn rules(whole: &Arc<DispatchCredit>, remainder: &Arc<DispatchCredit>) -> Vec<Lo
     ]
 }
 
-/// Each rule's pool and weights of the three counts.
 const WEIGHTS: [(usize, [i64; 3]); 5] = [
     (0, [1, 0, 0]),
     (0, [0, 1, 0]),
@@ -196,8 +168,7 @@ impl Bed {
             ..SentSettings::default()
         };
         let remainder = Arc::new(DispatchCredit::new(floor));
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(1, max_age);
+        let mut admitted = Admitted::new(1);
         admitted.admit(
             "batch",
             (i32::MIN, -1),
@@ -253,13 +224,10 @@ impl Bed {
         bed
     }
 
-    /// The sequence's clock now.
     fn now(&self) -> Instant {
         self.start + Duration::from_micros(self.micros)
     }
 
-    /// Asks the pool's list anew, its counted workers as its cut, in the place of the one that
-    /// stood. The pass restates every worker.
     fn staff(&mut self, pool: usize) {
         let cut: Vec<u32> = (0..)
             .zip(&self.kept[pool])
@@ -280,7 +248,6 @@ impl Bed {
         self.restated(None);
     }
 
-    /// What the live sends to a worker of `pool` count, as a restate states them.
     fn live(&self, pool: usize, worker: usize) -> [i64; 3] {
         let mut live = [0; 3];
         for request in &self.requests {
@@ -292,7 +259,6 @@ impl Bed {
         live
     }
 
-    /// What the picks that stand on a worker's member count: the parts that no send took yet.
     fn picked(&self, pool: usize, worker: usize) -> [i64; 3] {
         let member = Some(self.kept[pool][worker].joined);
         let mut picked = [0; 3];
@@ -308,7 +274,6 @@ impl Bed {
         picked
     }
 
-    /// The model of a restate of the counted workers: of `only` alone, or of every one.
     fn restated(&mut self, only: Option<(usize, usize)>) {
         for pool in 0..2 {
             for worker in 0..SIZES[pool] {
@@ -337,14 +302,11 @@ impl Bed {
         }
     }
 
-    /// How many turns are out on `pool`.
     fn out(&self, pool: usize) -> usize {
         let on = |turn: &&(Part, u8, i32)| turn.1 & (1 << pool) != 0;
         self.turns.iter().filter(on).count()
     }
 
-    /// A waiting request of `part` asks its turn, on the first pool or as a pair on both. The
-    /// turn stands where each pool has a counted worker beyond the turns out, and is no load.
     fn turn(&mut self, part: Part, pair: bool, band: i32) {
         let pools = if pair { FIRST | DECODES } else { FIRST };
         let free = |pool: usize| self.kept[pool].iter().filter(|kept| kept.counted).count();
@@ -356,8 +318,6 @@ impl Bed {
         }
     }
 
-    /// The earliest turn ends: its request is given up, or its placing call picks a worker of
-    /// each of its pools, where its part goes, and it is listed.
     fn place(&mut self, given_up: bool, picks: [usize; 2]) {
         let (part, pools, band) = self.turns.remove(0);
         if given_up {
@@ -421,11 +381,12 @@ impl Bed {
         let tokens = Part {
             tokens: part.tokens,
             uncached: 0,
+            output: 0,
         };
         let stated = if pool == 0 { held } else { 0 };
         let moved = self
             .admitted
-            .sent_booked(key, bit, (id, 0), (tokens, Some(stated)));
+            .sent_booked((0, key), bit, (id, 0), (tokens, Some(stated)));
         let kept = &mut self.kept[pool][worker];
         let member = Some(Stands::Picked {
             worker,
@@ -453,9 +414,6 @@ impl Bed {
             .sent_listed(&listed, named, Some((part.tokens, held)));
     }
 
-    /// Request `at` ends: each send ends in the counts and each part that still stands comes off
-    /// its worker. A request put out restates the workers it was sent to, or `restate` where it
-    /// was sent nowhere.
     fn end(&mut self, at: usize, out: bool, restate: (usize, usize)) {
         let request = self.requests.swap_remove(at);
         let mut went = Vec::new();
@@ -491,36 +449,29 @@ impl Bed {
         }
     }
 
-    /// One worker's restate, as a report or the end of a request put out restates it.
     fn restate(&mut self, pool: usize, worker: usize) {
         let target = self.target(pool, worker);
-        self.admitted.restated_of(&target, &self.clock, self.now());
+        let _ = self.admitted.restated_of(&target, &self.clock, self.now());
         self.restated(Some((pool, worker)));
     }
 
-    /// The upkeep's pass: every counted worker is restated.
     fn sweep(&mut self) {
         self.admitted.swept(&self.clock, self.now());
         self.restated(None);
     }
 
-    /// Each load limit's use as its readers are told it.
     fn uses(&self) -> Vec<f64> {
         let mut uses = Vec::new();
         self.admitted.uses(|load_limit| uses.push(load_limit.used));
         uses
     }
 
-    /// What a worker's member holds of the host's parts, made fresh: the picks that stand on it,
-    /// and the sends since its restate.
     fn on(&self, pool: usize, worker: usize) -> [i64; 3] {
         let mut on = self.picked(pool, worker);
         add(&mut on, self.kept[pool][worker].since);
         on
     }
 
-    /// Each load limit's use made fresh: what each counted worker's restate stated, and what its
-    /// member holds since.
     fn fresh(&self) -> Vec<f64> {
         let weights = WEIGHTS.iter();
         let fresh = weights.map(|&(pool, weights)| {
@@ -536,9 +487,6 @@ impl Bed {
         fresh.collect()
     }
 
-    /// The checks of one step: each counted worker's own counts and each pool's turns out against
-    /// the fresh ones, every use against the fresh one, and every listed request's credit against
-    /// what it holds.
     fn check(&self, seed: u64, step: usize) {
         for pool in 0..2 {
             let out = self.load_limits.pools[pool].turns_out.load(Relaxed);
@@ -581,14 +529,12 @@ impl Bed {
     }
 }
 
-/// Adds `counts` to `sum`, count by count.
 fn add(sum: &mut [i64; 3], counts: [i64; 3]) {
     sum.iter_mut()
         .zip(counts)
         .for_each(|(sum, count)| *sum += count);
 }
 
-/// One seeded sequence of `steps` moves, checked behind each, and ended with nothing live.
 fn drifted(seed: u64, steps: usize) {
     let mut bed = Bed::new();
     let mut seeded = Seeded(seed);
@@ -600,14 +546,21 @@ fn drifted(seed: u64, steps: usize) {
                 let tokens = 1 + seeded.below(64) as u32;
                 let uncached = seeded.below(u64::from(tokens) + 1) as u32;
                 let band = -50 - seeded.below(50) as i32;
-                bed.turn(Part { tokens, uncached }, seeded.below(4) == 0, band);
+                bed.turn(
+                    Part {
+                        tokens,
+                        uncached,
+                        output: 0,
+                    },
+                    seeded.below(4) == 0,
+                    band,
+                );
             }
             4 | 16 | 17 if !bed.turns.is_empty() => {
                 let picks = [0, 1].map(|pool| seeded.below(SIZES[pool] as u64) as usize);
                 bed.place(seeded.below(5) == 0, picks);
             }
             5..=8 if live > 0 => {
-                // A picked side, or a decode that a dispatch naming no target left chosen.
                 let at = seeded.below(live as u64) as usize;
                 let sides = bed.requests[at].sides;
                 let sendable = (0..2).filter(|&pool| {
@@ -616,7 +569,6 @@ fn drifted(seed: u64, steps: usize) {
                 });
                 if let Some(pool) = sendable.min() {
                     let to = (seeded.below(4) != 0).then(|| {
-                        // Its picked worker three times in four, and else any of the pool.
                         let any = seeded.below(SIZES[pool] as u64) as usize;
                         let worker = match sides[pool] {
                             Some(Stands::Picked { worker, .. }) if seeded.below(4) != 0 => worker,
@@ -625,7 +577,6 @@ fn drifted(seed: u64, steps: usize) {
                         let tokens = bed.requests[at].part.tokens;
                         (worker, seeded.below(u64::from(tokens) + 1) as u32)
                     });
-                    // A single's word may name any side; a pair's names its own.
                     let named = match (sides[1].is_some(), pool) {
                         (false, _) => ANY_SIDE[seeded.below(4) as usize],
                         (true, 0) => Side::Prefill,
@@ -645,7 +596,6 @@ fn drifted(seed: u64, steps: usize) {
             }
             13 => bed.sweep(),
             15 if live > 0 => {
-                // A pair's word of a side it does not hold sends nothing.
                 let at = seeded.below(live as u64) as usize;
                 if bed.requests[at].sides[1].is_some() {
                     let named = [Side::Single, Side::Encode][seeded.below(2) as usize];
@@ -659,7 +609,6 @@ fn drifted(seed: u64, steps: usize) {
                 let others = bed.kept[pool].iter().filter(|kept| kept.counted).count();
                 let kept = &mut bed.kept[pool][worker];
                 if !kept.counted || others > 1 {
-                    // A worker that joins again stands on a new member.
                     *kept = Kept {
                         counted: !kept.counted,
                         joined: kept.joined + 1,
@@ -707,6 +656,7 @@ fn a_send_after_the_worker_rejoins_counts_on_the_new_member_before_a_restate() {
     let part = Part {
         tokens: 64,
         uncached: 16,
+        output: 0,
     };
     bed.turn(part, false, -50);
     bed.place(false, [0, 0]);
@@ -728,6 +678,7 @@ fn each_dispatch_replaces_only_its_own_side_of_the_listing() {
         Part {
             tokens: 80,
             uncached: 70,
+            output: 0,
         },
         true,
         -50,
@@ -745,7 +696,6 @@ fn each_dispatch_replaces_only_its_own_side_of_the_listing() {
     assert_eq!(credits(), [[1, 100, 80], [1, 40, 0]]);
 }
 
-/// A decode's credit is what a count of sends holds of it: under 2^31 tokens.
 #[test]
 fn a_decode_is_credited_no_more_than_its_count_holds() {
     let mut bed = Bed::new();
@@ -753,6 +703,7 @@ fn a_decode_is_credited_no_more_than_its_count_holds() {
         Part {
             tokens: 80,
             uncached: 70,
+            output: 0,
         },
         true,
         -50,

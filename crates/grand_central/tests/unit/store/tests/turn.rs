@@ -1,8 +1,3 @@
-//! The handoff of the leases' turn: a frame its hand applies where nobody
-//! is at work or leaves to the thread at work or to a watch, the look, the
-//! sweep and the place's apply that take up what waits, and what a tell
-//! hears under the turn.
-
 use super::*;
 
 #[test]
@@ -12,16 +7,12 @@ fn a_frame_handed_where_nobody_is_at_work_is_applied_by_its_hand() {
     let hand = Hand::new(GatewayId(1));
     let dispatch = Said::Dispatched(Dispatch::default(), now);
     store.hand(&hand, ids[0], dispatch);
-    // Told before any other take of the turn, with the record as the frame
-    // found it.
     let kept = told();
     assert_eq!(kept.len(), 1);
     assert_eq!(
         (kept[0].0.lease.id, kept[0].0.state, kept[0].1),
         (ids[0], LeaseState::ISSUED, dispatch)
     );
-    // A second dispatch, a second release and a lease not on file tell
-    // nothing.
     store.hand(&hand, ids[0], dispatch);
     store.hand(&hand, ids[0], GONE);
     store.hand(&hand, ids[0], GONE);
@@ -38,17 +29,14 @@ fn a_frame_handed_while_a_thread_is_at_work_is_left_to_that_thread() {
     let at_work = store.at_work();
     store.hand(&hand, ids[0], GONE);
     assert_eq!((told_ids(), in_flight(&store)), (vec![], vec![(a, 3)]));
-    // The thread at work applies it before it reads the counts,
     at_work.apply();
     assert_eq!(
         (told_ids(), in_flight(&store)),
         (vec![(1, GONE)], vec![(a, 2)])
     );
-    // at its next issue,
     store.hand(&hand, ids[1], GONE);
     let (_, ended) = issued_at(&store, a, now);
     assert_eq!((ended, told_ids()), (vec![], vec![(2, GONE)]));
-    // and once more as it leaves its work.
     store.hand(&hand, ids[2], GONE);
     assert_eq!(told_ids(), []);
     drop(at_work);
@@ -59,19 +47,11 @@ fn a_frame_handed_while_a_thread_is_at_work_is_left_to_that_thread() {
 }
 
 thread_local! {
-    /// The world each tell of [`under`] was handed, by its address. A case
-    /// holds every world it compares, so no later world stands where one
-    /// of them stood.
+    /// Keep compared snapshots alive so their addresses cannot be reused.
     static UNDER: RefCell<Vec<*const StoreSnapshot>> = const { RefCell::new(Vec::new()) };
-    /// Whether the next tell of [`under`] publishes a later world.
     static LATER: Cell<bool> = const { Cell::new(true) };
 }
 
-/// A teller that keeps the world each tell is handed. Its first tell
-/// publishes a later world before it returns, so a word told behind it
-/// under the same load reads the earlier world. The later world is a
-/// veto's: a veto's write publishes in every build, and a join's in a
-/// controller's alone.
 fn under(store: &MemoryStore, world: &StoreSnapshot, _: &Sides, _: Said, _: Option<DecisionSlot>) {
     UNDER.with_borrow_mut(|under| under.push(std::ptr::from_ref(world)));
     if LATER.replace(false) {
@@ -81,10 +61,6 @@ fn under(store: &MemoryStore, world: &StoreSnapshot, _: &Sides, _: Said, _: Opti
     }
 }
 
-/// A store under term 1 that tells through [`under`], with one ready
-/// worker and `leases` leases issued on it at `now`, five seconds to their
-/// dispatch: the store, the worker, the leases' ids and the world that
-/// stands.
 fn under_bed(
     leases: u64,
     now: Instant,
@@ -99,9 +75,6 @@ fn under_bed(
     (store, a, ids, first)
 }
 
-/// A thread with no job at hand keeps its watch while a lease stands on
-/// its file: a hand leaves its frame in the ring, and the thread's next
-/// look applies it, or the first step of its next job.
 #[test]
 fn a_frame_handed_under_a_watch_is_left_to_the_watching_thread() {
     let now = Instant::now();
@@ -116,13 +89,11 @@ fn a_frame_handed_under_a_watch_is_left_to_the_watching_thread() {
     assert_eq!(store.watches(), 1);
     store.hand(&hand, ids[0], GONE);
     assert_eq!((told_ids(), in_flight(&store)), (vec![], vec![(a, 3)]));
-    // The thread's next look applies the frame,
     assert_eq!(place.look(), LookOutcome::Fed);
     assert_eq!(
         (told_ids(), in_flight(&store)),
         (vec![(1, GONE)], vec![(a, 2)])
     );
-    // and so does the first step of its next job.
     store.hand(&hand, ids[1], GONE);
     assert_eq!(told_ids(), []);
     place.work();
@@ -132,11 +103,6 @@ fn a_frame_handed_under_a_watch_is_left_to_the_watching_thread() {
     );
 }
 
-/// A watch starts at a look that finds a lease on file, never at a job.
-/// A thread that rests behind each job shows none, as a caller of a door
-/// in process: its hands read who is at work, and its rest applies what
-/// they left. A thread that looked keeps its watch through the jobs
-/// behind the look.
 #[test]
 fn a_watch_starts_at_a_look_and_stands_through_a_job() {
     let now = Instant::now();
@@ -167,10 +133,6 @@ fn a_watch_starts_at_a_look_and_stands_through_a_job() {
     );
 }
 
-/// A look says whether it applied a frame, for its host to set the time
-/// to its next look by: a frame of a lease on file, and one that names no
-/// lease on file, since its gateway spoke all the same. A frame the
-/// thread applied as it took up a job is behind it at its next look.
 #[test]
 fn a_look_says_whether_it_applied_a_frame() {
     let now = Instant::now();
@@ -181,18 +143,14 @@ fn a_look_says_whether_it_applied_a_frame() {
     store.hand(&hand, ids[0], GONE);
     assert_eq!(place.look(), LookOutcome::Fed);
     assert_eq!(place.look(), LookOutcome::Quiet, "the ring is empty again");
-    // A second release of the lease that left: a frame all the same.
     store.hand(&hand, ids[0], GONE);
     assert_eq!(place.look(), LookOutcome::Fed);
-    // What the thread applies at a job's first step is not its look's.
     store.hand(&hand, ids[1], GONE);
     place.work();
     assert_eq!(place.look(), LookOutcome::Quiet);
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 
-/// A look that finds no lease on file ends the watch: the thread owes the
-/// file no further look, and a hand applies in place again.
 #[test]
 fn a_look_that_finds_no_lease_on_file_ends_the_watch() {
     let now = Instant::now();
@@ -201,15 +159,12 @@ fn a_look_that_finds_no_lease_on_file_ends_the_watch() {
     let mut place = store.at_work();
     assert_eq!(place.look(), LookOutcome::Quiet);
     store.hand(&hand, ids[0], GONE);
-    // The look applies the release of the file's last lease.
     assert_eq!(place.look(), LookOutcome::Ended);
     assert_eq!(store.watches(), 0);
     assert_eq!(
         (told_ids(), in_flight(&store)),
         (vec![(1, GONE)], vec![(a, 0)])
     );
-    // A lease laid on a file nobody watches: its frame is applied by its
-    // hand.
     let (second, _) = issued_at(&store, a, now);
     store.hand(&hand, LeaseId(1 << 32 | second), GONE);
     assert_eq!(
@@ -223,10 +178,6 @@ fn a_look_that_finds_no_lease_on_file_ends_the_watch() {
     );
 }
 
-/// A watch ends by its word first and one more look behind it. A frame a
-/// hand left under the old word is applied by that look, and a lease it
-/// finds on file keeps the watch: the cases lay the lease and the frame
-/// that reach a file between a look that found none and the word's end.
 #[test]
 fn a_watch_ends_behind_one_more_look() {
     let now = Instant::now();
@@ -236,8 +187,6 @@ fn a_watch_ends_behind_one_more_look() {
     assert_eq!(place.look(), LookOutcome::Quiet);
     store.hand(&hand, ids[0], GONE);
     assert_eq!(told_ids(), []);
-    // The end's own look applies the frame and finds the second lease:
-    // the watch stands, and the next frame is left to it.
     assert_eq!(place.end_watch(), LookOutcome::Fed);
     assert_eq!(
         (told_ids(), in_flight(&store), store.watches()),
@@ -245,8 +194,6 @@ fn a_watch_ends_behind_one_more_look() {
     );
     store.hand(&hand, ids[1], GONE);
     assert_eq!(told_ids(), [], "left to the watch that stands");
-    // With the last lease's release in the ring the end applies it, and
-    // the watch ends: the next frame is applied by its hand.
     assert_eq!(place.end_watch(), LookOutcome::Ended);
     assert_eq!(
         (told_ids(), in_flight(&store), store.watches()),
@@ -257,8 +204,6 @@ fn a_watch_ends_behind_one_more_look() {
     assert_eq!(told_ids(), [(third, GONE)]);
 }
 
-/// A thread that rests, or drops its place, ends its watch whatever
-/// stands on its file: the hands apply in place from there.
 #[test]
 fn a_place_that_rests_or_drops_ends_its_watch() {
     let now = Instant::now();
@@ -268,13 +213,10 @@ fn a_place_that_rests_or_drops_ends_its_watch() {
     assert_eq!(place.look(), LookOutcome::Quiet);
     store.hand(&hand, ids[0], GONE);
     assert_eq!(told_ids(), []);
-    // Its rest applies what was handed, and ends the watch over the three
-    // leases that stand.
     place.rest();
     assert_eq!((told_ids(), store.watches()), (vec![(1, GONE)], 0));
     store.hand(&hand, ids[1], GONE);
     assert_eq!(told_ids(), [(2, GONE)]);
-    // A place dropped on its watch does the same.
     place.work();
     assert_eq!(place.look(), LookOutcome::Quiet);
     store.hand(&hand, ids[2], GONE);
@@ -288,9 +230,6 @@ fn a_place_that_rests_or_drops_ends_its_watch() {
     );
 }
 
-/// The sweep applies at a watched file while the file's thread waits: a
-/// dispatch left in the ring is applied before the sweep reads a
-/// deadline, so its lease is not ended as one no gateway dispatched.
 #[test]
 fn the_sweep_applies_at_a_watched_file_whose_thread_waits() {
     let now = Instant::now();
@@ -301,7 +240,6 @@ fn the_sweep_applies_at_a_watched_file_whose_thread_waits() {
     let dispatch = Said::Dispatched(Dispatch::default(), now);
     store.hand(&hand, ids[0], dispatch);
     assert_eq!(told_ids(), []);
-    // Past both leases' dispatch deadline.
     let ended = MemoryStore::expire(&store, now + Duration::from_secs(6));
     let ended: Vec<_> = ended.iter().map(|found| found.record.lease.id).collect();
     assert_eq!(ended, [ids[1]]);
@@ -315,8 +253,6 @@ fn the_sweep_applies_at_a_watched_file_whose_thread_waits() {
     );
 }
 
-/// The sweep applies a release left by a thread that unwound even where
-/// the dispatched lease has no place left in the deadline queue.
 #[test]
 fn the_sweep_applies_a_release_left_before_an_unwind() {
     let now = Instant::now();
@@ -344,9 +280,6 @@ fn the_sweep_applies_a_release_left_before_an_unwind() {
     );
 }
 
-/// A full ring under a watch: the hand that finds it applies where the
-/// watching thread waits, in the order the frames were handed, and no
-/// frame is dropped.
 #[test]
 fn a_full_ring_under_a_watch_is_applied_by_its_hand() {
     let now = Instant::now();
@@ -359,8 +292,6 @@ fn a_full_ring_under_a_watch_is_applied_by_its_hand() {
         store.hand(&hand, *id, GONE);
     }
     assert_eq!(told_ids(), [], "the ring holds its room");
-    // The next hand finds the ring full and applies it; its own frame
-    // waits for the watch.
     store.hand(&hand, ids[MemoryStore::HANDOVER], GONE);
     let applied = told_ids();
     assert_eq!(applied.len(), MemoryStore::HANDOVER);
@@ -376,11 +307,6 @@ fn a_full_ring_under_a_watch_is_applied_by_its_hand() {
     );
 }
 
-/// A place applies what waits at each other file whose thread waits, for a
-/// decision under a stage that may refuse by a report of leases. A file
-/// whose thread is at work is left to that thread, as a hand leaves it.
-/// The second file's thread is the case's own, on its watch and then at
-/// work.
 #[test]
 fn a_place_applies_what_waits_at_the_other_files_whose_threads_wait() {
     let now = Instant::now();
@@ -390,8 +316,7 @@ fn a_place_applies_what_waits_at_the_other_files_whose_threads_wait() {
     let (said, heard_of) = mpsc::sync_channel(1);
     let (go, word) = mpsc::sync_channel::<()>(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the other
-        // thread's waits end, and the case with it.
+        // Move both endpoints into the scope so unwinding disconnects the waiting thread.
         let (heard_of, go) = (heard_of, go);
         let store = &store;
         scope.spawn(move || {
@@ -421,13 +346,10 @@ fn a_place_applies_what_waits_at_the_other_files_whose_threads_wait() {
         let ids = heard_of.recv_timeout(PATIENCE).expect("the watch stands");
         let hand = Hand::new(GatewayId(1));
         drop(told());
-        // The other file's thread waits on its watch: the frame a hand
-        // left there is applied by this place.
         store.hand(&hand, LeaseId(1 << 32 | ids[0]), GONE);
         assert_eq!(told_ids(), [], "left to the watch");
         place.apply_waiting();
         assert_eq!(told_ids(), [(ids[0], GONE)]);
-        // That thread is at work: what waits is its own.
         go.send(()).expect("the other thread waits");
         heard_of.recv_timeout(PATIENCE).expect("the work began");
         store.hand(&hand, LeaseId(1 << 32 | ids[1]), GONE);
@@ -438,11 +360,7 @@ fn a_place_applies_what_waits_at_the_other_files_whose_threads_wait() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A file that shows no watch holds nothing for a look, so a place's apply
-/// passes it by its word and takes no turn there. The case's tell runs
-/// under the second file's turn, where a hand applies in place, and
-/// applies through the place at the first file: a take of the held turn
-/// would be refused.
+/// The callback holds the unwatched file's turn. Trying to take it again would fail.
 #[test]
 fn a_places_apply_takes_no_turn_at_a_file_that_shows_no_watch() {
     thread_local! {
@@ -458,31 +376,22 @@ fn a_places_apply_takes_no_turn_at_a_file_that_shows_no_watch() {
     store.tell_through(under);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
-    // A lease on the second file, issued as its decider.
     let lease = {
         let _acting = DecisionSlot::new(1).enter();
         issued_at(&store, a, now).0
     };
     let _acting = DecisionSlot::new(0).enter();
     PLACE.set(Some(store.at_work()));
-    // The second file shows no watch and no thread works there: the hand
-    // applies in place, and the tell runs under that file's turn.
     store.hand(&Hand::new(GatewayId(1)), LeaseId(1 << 32 | lease), GONE);
     assert_eq!(TOLD.get(), 1, "the release was told under its file's turn");
     PLACE.set(None);
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A place's apply takes its own file's turn by a wait and applies what
-/// was handed while its thread worked. The thread's look at a request is
-/// one try of that turn, which another file's decision may hold for a
-/// read: a decision under a stage that may refuse by a report of leases
-/// does not read by that try alone.
 #[test]
 fn a_places_apply_applies_what_was_handed_at_its_own_file() {
     let (store, a, ids) = handed_bed(1, Instant::now());
     let place = store.at_work();
-    // Handed while the thread works: left to it.
     store.hand(&Hand::new(GatewayId(1)), ids[0], GONE);
     assert_eq!(told_ids(), [], "left to the thread at work");
     place.apply_waiting();
@@ -490,34 +399,18 @@ fn a_places_apply_applies_what_was_handed_at_its_own_file() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A place's apply reads behind what a watch kept, whatever the watching
-/// thread does meanwhile. A hand leaves a release under the second
-/// file's watch and returns; this place then applies what waits at the
-/// other files and reads the worker's count once, as a decision over
-/// worker lists does: the count its host keeps, with no lock taken. In
-/// every other round the second file's thread takes up a job as that
-/// read is made: it says it works under its turn, with its apply behind
-/// the mark, so the read finds the release applied, by this place or by
-/// the job's first step. A hand at a file with no watch would have
-/// applied it before it returned.
 #[test]
 fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
     const ROUNDS: u64 = 20_000;
-    // The widest pause, in spins, between the word that lets the other
-    // thread take up its job and this place's apply: the rounds sweep it.
     const SPINS: u64 = 64;
-    // The words of a round, said by each side in turn: the other thread's
-    // watch stands over the round's lease, it may take up its job, it is
-    // at work, the round is over.
     const WATCHES: u64 = 1;
     const TAKE_UP: u64 = 2;
     const WORKS: u64 = 3;
     const OVER: u64 = 4;
 
-    // Says the case left, by its end or by an unwind: the other thread
-    // waits for no word behind it.
+    // Stop the waiting thread even if the test unwinds.
     struct Leaves<'a>(&'a AtomicBool);
     impl Drop for Leaves<'_> {
         fn drop(&mut self) {
@@ -535,11 +428,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
         scope.spawn(move || {
             let _acting = DecisionSlot::new(1).enter();
             let mut place = store.at_work();
-            // Waits for the case's word, with `pause` between its reads;
-            // `false` where the case left. The wait for its job is one
-            // side of the race and spins. The wait for the round's end
-            // is outside it and yields, as the case's own waits do: on a
-            // host with no core to spare a spin can cost a time slice.
             let heard = |wanted: u64, pause: fn()| {
                 while word.load(SeqCst) != wanted {
                     if left.load(SeqCst) {
@@ -550,7 +438,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
                 true
             };
             loop {
-                // At work: the round's lease, then the watch over it.
                 let id = issued_at(store, a, now).0;
                 assert_ne!(
                     place.look(),
@@ -562,7 +449,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
                 if !heard(TAKE_UP, std::hint::spin_loop) {
                     return;
                 }
-                // A job: the first step of its work applies what waits.
                 place.work();
                 drop(told());
                 word.store(WORKS, SeqCst);
@@ -589,8 +475,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
             wait_for(WATCHES);
             drop(told());
             store.hand(&hand, LeaseId(1 << 32 | lease.load(SeqCst)), GONE);
-            // Every other round the other thread takes up its job as this
-            // place applies and reads, a swept pause apart.
             let begins = round % 2 == 0;
             if begins {
                 word.store(TAKE_UP, SeqCst);
@@ -614,10 +498,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
     });
 }
 
-/// The floor of the price of a place's apply at the other files, measured:
-/// a million calls with nothing waiting and no other thread, at one, two
-/// and eight files that show no watch, then at two and eight where each
-/// other file shows one. Its own file's turn is in each call.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn a_places_apply_at_the_other_files_measured() {
@@ -630,7 +510,6 @@ fn a_places_apply_at_the_other_files_measured() {
         let store = Arc::new(hosted(MemoryStore::new()).with_decision_slots(usize::from(files)));
         let a = ready(&store, "http://a:1");
         MemoryStore::set_term(&store, 1);
-        // A watch at each other file: a lease on it and its place's look.
         let others = if watched { 1..files } else { 0..0 };
         let _watches: Vec<AtWork> = others
             .map(|other| {
@@ -665,9 +544,6 @@ fn a_places_apply_at_the_other_files_measured() {
     }
 }
 
-/// The frames of one take are told under one world, the store's as it
-/// stood at the take's first tell: a take loads it once, however many
-/// frames it tells.
 #[test]
 fn the_frames_of_a_take_are_told_under_one_world() {
     let (store, _, ids, first) = under_bed(3, Instant::now());
@@ -685,15 +561,11 @@ fn the_frames_of_a_take_are_told_under_one_world() {
     assert_eq!(UNDER.take(), [later], "the next take's own");
 }
 
-/// The leases one issue ends are told under one world, the store's as it
-/// stood at the first end's tell: an issue loads it once for its ends.
-/// The next issue's ends are told under its own.
 #[test]
 fn the_leases_an_issue_ends_are_told_under_one_world() {
     let now = Instant::now();
     let (store, a, _, first) = under_bed(3, now);
-    // Six seconds on, all three are past their dispatch deadline: this
-    // issue ends two, and the one behind it the third.
+    // All three are past due; an issue ends two at most, so the next issue ends the third.
     let late = now + Duration::from_secs(6);
     issued_at(&store, a, late);
     let later = store.snapshot();
@@ -708,8 +580,6 @@ fn the_leases_an_issue_ends_are_told_under_one_world() {
     assert_eq!(UNDER.take(), [later], "the next issue's own");
 }
 
-/// The leases a sweep ends in a file are told under one world, the
-/// store's as it stood at the first end's tell.
 #[test]
 fn the_leases_a_sweep_ends_in_a_file_are_told_under_one_world() {
     let now = Instant::now();
@@ -728,11 +598,6 @@ fn the_leases_a_sweep_ends_in_a_file_are_told_under_one_world() {
     );
 }
 
-/// An issue's frames and its ends are two runs, told under a load each:
-/// the frames under the world that stood at the apply's first tell, the
-/// ends under the one that stands at the first end's. This holds the
-/// split as a known limit, not as an aim: where one load serves both
-/// runs, the ends read the first world and this case turns with it.
 #[test]
 fn an_issues_frames_and_its_ends_are_told_under_a_load_each() {
     let now = Instant::now();
@@ -740,8 +605,6 @@ fn an_issues_frames_and_its_ends_are_told_under_a_load_each() {
     let hand = Hand::new(GatewayId(1));
     let at_work = store.at_work();
     store.hand(&hand, ids[0], GONE);
-    // Six seconds on the other lease is past its dispatch deadline: this
-    // issue applies the handed frame, then ends that lease.
     issued_at(&store, a, now + Duration::from_secs(6));
     drop(at_work);
     let later = store.snapshot();
@@ -753,8 +616,6 @@ fn an_issues_frames_and_its_ends_are_told_under_a_load_each() {
     );
 }
 
-/// A decider looks at what is handed before a decision reads its rows'
-/// counts, and that look never waits: a turn it finds held it reads past.
 #[test]
 fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
     let store = Arc::new(hosted(MemoryStore::new()));
@@ -768,8 +629,7 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
     let (looked, seen) = mpsc::sync_channel(1);
     let store = &store;
     std::thread::scope(|scope| {
-        // A thread is at work: its first step took the turn while it was
-        // free. It takes it once more as it leaves, once the holder let go.
+        // Start work before contention so the initial lock cannot block the test.
         scope.spawn(move || {
             let at_work = store.at_work();
             began.send(()).expect("the case waits for the seat");
@@ -782,7 +642,6 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // Another holder is parked under the turn, in an issue's tell.
         scope.spawn(move || {
             let record = booking(GatewayId(1), 0, a, t0);
             let issued = store.issue_decided(record, |_| {
@@ -793,7 +652,6 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
             issued.expect("minted under the store's term");
         });
         parked.recv_timeout(PATIENCE).expect("the issue tells");
-        // The thread at work looks and reads on.
         look.send(())
             .expect("the thread at work waits for the word");
         let early = seen.recv_timeout(Duration::from_secs(2));
@@ -815,8 +673,6 @@ fn a_dispatch_handed_in_time_saves_its_lease_from_the_deadlines_end() {
         ids[0],
         Said::Dispatched(Dispatch::default(), in_time),
     );
-    // An issue past both deadlines applies what is handed before it ends
-    // a deadline: the dispatched lease stands, the other is abandoned.
     let late = t0 + Duration::from_secs(6);
     assert_eq!(issued_at(&store, a, late).1, [2]);
     let state = |id| MemoryStore::get(&store, GatewayId(1), id).map(|record| record.state);
@@ -830,13 +686,10 @@ fn a_full_ring_makes_its_caller_apply_and_no_frame_is_dropped() {
     let room = u64::try_from(MemoryStore::HANDOVER).expect("the ring's room is a count");
     let (store, a, ids) = handed_bed(room + 1, now);
     let hand = Hand::new(GatewayId(1));
-    // A thread at work that does not come by: the frames wait in the ring.
     let at_work = store.at_work();
     for id in &ids {
         store.hand(&hand, *id, GONE);
     }
-    // The last found the ring full and applied it, in the order the frames
-    // were handed; its own frame waits.
     let applied = told_ids();
     assert_eq!(applied.len(), MemoryStore::HANDOVER);
     assert!(applied.iter().map(|(lease, _)| *lease).eq(1..=room));
@@ -856,7 +709,6 @@ fn a_streams_end_applies_what_it_handed() {
     store.hand(&hand, ids[0], GONE);
     store.hand(&hand, ids[1], GONE);
     assert_eq!(told_ids(), []);
-    // The stream's end does not wait for the thread at work.
     store.hand_back(hand);
     assert_eq!(
         (told_ids(), in_flight(&store)),
@@ -888,11 +740,6 @@ fn a_tell_that_takes_a_door_of_the_leases_is_refused_in_a_debug_build() {
     store.hand(&hand, issued.expect("minted").id, GONE);
 }
 
-/// One hand against one thread that leaves its work, the two started
-/// together by a spin and moved a little each round. When both have ended
-/// no door of the leases is asked: the handed frame is told by then, by the
-/// thread that left or by the hand. A leaver that looked before it said it
-/// leaves would let a frame wait on a lull.
 #[test]
 fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -901,10 +748,8 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
         HEARD.fetch_add(1, SeqCst);
     }
     const ROUNDS: usize = 100_000;
-    /// How long the rounds run at most: past it the case asks no more.
     const RUN: Duration = Duration::from_secs(20);
     const BOUND: Duration = Duration::from_secs(60);
-    /// Tells the case's two threads to end, where the case unwinds too.
     struct Ends<'a>(&'a AtomicUsize);
     impl Drop for Ends<'_> {
         fn drop(&mut self) {
@@ -930,7 +775,6 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
         };
         let start = move |asked: usize, spins: usize| {
             set.fetch_add(1, SeqCst);
-            // The case's end is a word to go, too.
             while go.load(SeqCst) != asked && round.load(SeqCst) != usize::MAX {
                 std::hint::spin_loop();
             }
@@ -959,8 +803,6 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
                 asked = next(asked);
             }
         });
-        // A round's waits are bounded and the two threads end where this
-        // one unwinds: a failure ends the case.
         let _ends = Ends(round);
         let wait = |count: &AtomicUsize, asked: usize| {
             while count.load(SeqCst) != 2 * asked {
@@ -988,10 +830,6 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
     assert_eq!(short, 0, "of {ran} rounds, a handed frame waited on a lull");
 }
 
-/// A frame handed while another thread holds the turn is left to the
-/// thread at work, and that thread waits for the turn as it leaves: the
-/// frame is told once the holder lets go, with no door of the leases
-/// asked behind it.
 #[test]
 fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -1014,9 +852,6 @@ fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
     let (left, gone) = mpsc::sync_channel(1);
     let (early, before) = std::thread::scope(|scope| {
         let store = &store;
-        // One thread is at work: a frame handed from here on is left to
-        // it. It leaves its work at the case's word, and is not through
-        // while the turn is held.
         scope.spawn(move || {
             let at_work = store.at_work();
             began.send(()).expect("the case waits for the seat");
@@ -1029,7 +864,6 @@ fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // Another holder is parked under the turn, in an issue's hook.
         scope.spawn(move || {
             let record = booking(gateway, 0, a, now);
             let issued = store.issue_decided(record, |_| {
@@ -1058,8 +892,6 @@ fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
     );
 }
 
-/// A line that prints the store from under the turn, a tell's or a panic's,
-/// does not take the turn again: it reads no count of the leases there.
 #[test]
 fn the_store_is_printed_from_under_its_leases_turn() {
     thread_local!(static PRINTED: RefCell<String> = const { RefCell::new(String::new()) });
@@ -1103,8 +935,6 @@ fn frames_handed_from_other_threads_are_all_applied_whoever_is_at_work() {
             });
             streams.push(issued);
         }
-        // The deciding thread: at work for two rounds of three, away for
-        // the third, so both the thread at work and the hands apply.
         for round in 0..ROUNDS {
             let _at_work = (round % 3 != 0).then(|| store.at_work());
             for stream in &streams {
@@ -1116,15 +946,10 @@ fn frames_handed_from_other_threads_are_all_applied_whoever_is_at_work() {
             }
         }
     });
-    // Every stream applied its ring before it left: no lease stands.
     assert_eq!(MemoryStore::live(&store, gateway), 0);
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A lease's events are told under the decider whose file the lease is on,
-/// whichever thread applies them: its issuer's, where the store's host
-/// named its deciders. A store of one file that no decider is named for
-/// tells under no name.
 #[test]
 fn a_leases_events_are_told_under_its_files_decider() {
     let issue = |store: &MemoryStore, a| {
@@ -1136,14 +961,11 @@ fn a_leases_events_are_told_under_its_files_decider() {
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(heard);
-    // One lease issued by a thread that acts as the fourth decider, one by
-    // a thread that names none: the first file's.
     let fourth = {
         let _acting = DecisionSlot::new(3).enter();
         issue(&store, a)
     };
     let first = issue(&store, a);
-    // Their ends are applied by a thread that names none.
     let hand = Hand::new(GatewayId(1));
     store.hand(&hand, fourth, GONE);
     store.hand(&hand, first, GONE);
@@ -1204,7 +1026,7 @@ fn a_wait_for_handed_frames_ends_at_those_frames_whatever_is_handed_after() {
 
 #[cfg(feature = "controller")]
 #[test]
-fn a_wait_reads_no_mark_while_a_frame_is_between_its_count_and_its_pop() {
+fn a_wait_ends_once_a_frame_read_between_its_count_and_its_pop_is_applied() {
     use std::sync::mpsc::channel;
 
     let now = Instant::now();
@@ -1237,6 +1059,301 @@ fn a_wait_reads_no_mark_while_a_frame_is_between_its_count_and_its_pop() {
     assert_eq!(
         answers,
         (false, false, true),
-        "the mark is the one frame handed"
+        "the wait ends once the one frame handed is applied"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_ends_under_traffic_that_each_of_its_reads_finds_between_a_count_and_a_pop() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let (store, _, ids) = handed_bed(3, now);
+    let at = store.file_of(ids[0]);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let (applied, done) = channel();
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            while applying.recv().is_ok() {
+                at_work.apply();
+                let _ = applied.send(());
+            }
+        });
+        let _ = started.recv();
+        let mut answers = Vec::new();
+        for (gateway, id) in (1..).zip(&ids) {
+            store.hand(&Hand::new(GatewayId(gateway)), *id, GONE);
+            store.between_count_and_pop(at, true);
+            answers.push(store.applied_through(&mut marks));
+            store.between_count_and_pop(at, false);
+            let _ = apply.send(());
+            let _ = done.recv();
+        }
+        drop(apply);
+        answers
+    });
+    assert_eq!(
+        (answers[0], answers[2]),
+        (false, true),
+        "the wait ends though each of its reads counts a frame twice"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_passes_a_held_turn_and_applies_only_through_its_mark_on_a_free_turn() {
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let issue = |gateway| {
+        store
+            .issue_decided(booking(GatewayId(gateway), 0, a, now), |_| ())
+            .expect("minted under the store's term")
+            .id
+    };
+    let (first, later) = (issue(1), issue(2));
+    let (reported, reports) = mpsc::channel();
+    store.tell_through(move |store, _, sides, _, _| {
+        let id = sides.record.lease.id;
+        if id == first {
+            store.hand(&Hand::new(GatewayId(2)), later, GONE);
+        }
+        reported.send(id).expect("the case reads the reports");
+    });
+    let mut watch = store.at_work();
+    assert_eq!(watch.look(), LookOutcome::Quiet);
+
+    let (locked, held) = mpsc::channel();
+    let mut marks = Vec::new();
+    let (busy, free) = std::thread::scope(|scope| {
+        let (release, released) = mpsc::channel();
+        let store = &store;
+        let issuer = scope.spawn(move || {
+            store
+                .issue_decided(booking(GatewayId(3), 0, a, now), |_| {
+                    locked.send(()).expect("the case waits for the turn");
+                    released
+                        .recv_timeout(PATIENCE)
+                        .expect("the poll returns while the issuer holds the turn");
+                })
+                .expect("minted under the store's term");
+        });
+        let mut poll = || {
+            (
+                store.applied_through(&mut marks),
+                reports.try_iter().collect::<Vec<_>>(),
+            )
+        };
+        held.recv_timeout(PATIENCE)
+            .expect("the issuer has the turn");
+        store.hand(&Hand::new(GatewayId(1)), first, GONE);
+        let busy = poll();
+        release.send(()).expect("the issuer holds the turn");
+        issuer.join().expect("the issuer releases the turn");
+        (busy, poll())
+    });
+    for (turn, actual, expected) in [
+        ("held", busy, (false, vec![])),
+        ("free", free, (true, vec![first])),
+    ] {
+        assert_eq!(actual, expected, "the turn is {turn}");
+    }
+    assert_eq!(watch.look(), LookOutcome::Fed);
+    assert_eq!(reports.try_recv(), Ok(later));
+}
+
+#[cfg(feature = "controller")]
+fn pause_after_pop(
+    store: &MemoryStore,
+    patience: Duration,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (paused, pause) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let resumed = Mutex::new(resumed);
+    store.tell_through(move |_, _, _, _, _| {
+        paused.send(()).expect("the case waits for the report");
+        let resumed = resumed.lock().expect("the case's pause is intact");
+        assert_ne!(
+            resumed.recv_timeout(patience),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "timed out waiting to resume a popped report"
+        );
+    });
+    (pause, resume)
+}
+
+#[cfg(feature = "controller")]
+#[test]
+#[should_panic(expected = "timed out waiting to resume a popped report")]
+fn a_paused_report_fails_the_test_if_its_resume_times_out() {
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let (_pause, _resume) = pause_after_pop(&store, Duration::ZERO);
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let lease = LeaseId(1 << 32 | issued_at(&store, a, Instant::now()).0);
+    store.hand(&Hand::new(GatewayId(1)), lease, GONE);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_that_counted_a_frame_twice_ends_at_a_later_lower_count() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let (pause, resume) = pause_after_pop(&store, PATIENCE);
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let ids: Vec<_> = (0..3)
+        .map(|_| LeaseId(1 << 32 | issued_at(&store, a, now).0))
+        .collect();
+    let at = store.file_of(ids[0]);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let mut marks = Vec::new();
+    std::thread::scope(|scope| {
+        let (store, resume, apply) = (&store, resume, apply);
+        let decider = scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            if applying.recv().is_ok() {
+                at_work.apply();
+            }
+        });
+        let _ = started.recv();
+        let hand = Hand::new(GatewayId(1));
+        store.hand(&hand, ids[0], GONE);
+        store.hand(&hand, ids[1], GONE);
+        store.between_count_and_pop(at, true);
+        assert!(
+            !store.applied_through(&mut marks),
+            "both reports are queued"
+        );
+        store.between_count_and_pop(at, false);
+        let _ = apply.send(());
+        pause
+            .recv_timeout(PATIENCE)
+            .expect("the first frame is told");
+        assert!(
+            !store.applied_through(&mut marks),
+            "the first report is applying"
+        );
+        store.hand(&hand, ids[2], GONE);
+        for (report, through) in [("second original", false), ("later", true)] {
+            resume.send(()).expect("the decider is paused");
+            pause.recv_timeout(PATIENCE).expect("the report was popped");
+            assert_eq!(
+                store.applied_through(&mut marks),
+                through,
+                "{report} report is applying"
+            );
+        }
+        drop(resume);
+        decider.join().expect("the decider applies every frame");
+    });
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_file_a_wait_found_through_stays_through_whatever_is_handed_to_it_after() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()).with_decision_slots(2));
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let issue = |file| {
+        let _acting = DecisionSlot::new(file).enter();
+        LeaseId(1 << 32 | issued_at(&store, a, now).0)
+    };
+    let (first, later, other) = (issue(0), issue(0), issue(1));
+    let at = store.file_of(first);
+    let hand = Hand::new(GatewayId(1));
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let store = &store;
+        let [apply_first, apply_other] = [0, 1].map(|file| {
+            let (working, started) = channel();
+            let (apply, applying) = channel::<()>();
+            let (applied, done) = channel();
+            scope.spawn(move || {
+                let _acting = DecisionSlot::new(file).enter();
+                let at_work = store.at_work();
+                let _ = working.send(());
+                while applying.recv().is_ok() {
+                    at_work.apply();
+                    let _ = applied.send(());
+                }
+            });
+            let _ = started.recv();
+            move || {
+                let _ = apply.send(());
+                let _ = done.recv();
+            }
+        });
+        store.hand(&hand, first, GONE);
+        store.hand(&hand, other, GONE);
+        // The first file's one frame counts twice in its mark.
+        store.between_count_and_pop(at, true);
+        let counted_twice = store.applied_through(&mut marks);
+        store.between_count_and_pop(at, false);
+        apply_first();
+        let drained = store.applied_through(&mut marks);
+        store.hand(&hand, later, GONE);
+        apply_other();
+        [counted_twice, drained, store.applied_through(&mut marks)]
+    });
+    assert_eq!(
+        answers,
+        [false, false, true],
+        "a frame handed to a drained file does not hold the wait"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_holds_while_the_last_frame_popped_is_still_being_applied() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let (pause, resume) = pause_after_pop(&store, PATIENCE);
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let lease = LeaseId(1 << 32 | issued_at(&store, a, now).0);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let (store, apply) = (&store, apply);
+        let decider = scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            if applying.recv().is_ok() {
+                at_work.apply();
+            }
+        });
+        let _ = started.recv();
+        store.hand(&Hand::new(GatewayId(1)), lease, GONE);
+        let _ = apply.send(());
+        pause.recv_timeout(PATIENCE).expect("the decider is told");
+        let applying = store.applied_through(&mut marks);
+        drop(resume);
+        decider
+            .join()
+            .expect("the decider finishes applying the frame");
+        (applying, store.applied_through(&mut marks))
+    });
+    assert_eq!(
+        answers,
+        (false, true),
+        "the wait ends once the popped frame is applied"
     );
 }

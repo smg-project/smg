@@ -1,0 +1,19 @@
+# Credit one queue place for each request the gateway holds in flight.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 100, load.kv_usage_permille: 1, candidate.in_flight: -100 }
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

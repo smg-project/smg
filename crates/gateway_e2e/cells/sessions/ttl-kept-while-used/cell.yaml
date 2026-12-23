@@ -1,0 +1,92 @@
+shows: A key used every 500 ms stays pinned for six seconds, past its three-second TTL, where a key placed afresh would go to the other worker.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # One in flight on `a`: the key's first request goes to `b`.
+  - send:
+      as: held-a
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: first
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Two in flight on `b`: the scorer alone would pick `a`.
+  - send:
+      as: held-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-1
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-2
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-3
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-4
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-5
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-6
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-7
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-8
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-9
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-10
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: first, status: 200, worker: { b: 1 } }
+  # Each use finds the pin: placed afresh, it would go to `a`.
+  - answers: { of: use-1, status: 200, worker: { b: 1 } }
+  - answers: { of: use-2, status: 200, worker: { b: 1 } }
+  - answers: { of: use-3, status: 200, worker: { b: 1 } }
+  - answers: { of: use-4, status: 200, worker: { b: 1 } }
+  - answers: { of: use-5, status: 200, worker: { b: 1 } }
+  - answers: { of: use-6, status: 200, worker: { b: 1 } }
+  - answers: { of: use-7, status: 200, worker: { b: 1 } }
+  - answers: { of: use-8, status: 200, worker: { b: 1 } }
+  - answers: { of: use-9, status: 200, worker: { b: 1 } }
+  - answers: { of: use-10, status: 200, worker: { b: 1 } }

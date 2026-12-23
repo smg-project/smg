@@ -1,0 +1,37 @@
+shows: Among four bindings from narrow to broad each request takes the first that matches it, though every later one it holds for matches too.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8, one send for each binding. A gold long prompt
+  # holds for all four bindings and takes the first; a gold short one holds
+  # for the second and the fourth; a long one of no tier for the third and
+  # the fourth.
+  - send: { as: gold-long, count: 1, headers: { x-tier: gold }, prompt_tokens: 600 }
+  - send: { as: gold-short, count: 2, headers: { x-tier: gold }, prompt_tokens: 100 }
+  - send: { as: long, count: 4, prompt_tokens: 600 }
+  - send: { as: short, count: 8, prompt_tokens: 100 }
+
+expect:
+  - answers: { of: gold-long, status: 200 }
+  - answers: { of: gold-short, status: 200 }
+  - answers: { of: long, status: 200 }
+  - answers: { of: short, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: second }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: third }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: fourth }
+      is: 8
+  - received: { a: 15 }

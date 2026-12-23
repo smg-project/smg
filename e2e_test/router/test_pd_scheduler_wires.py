@@ -18,14 +18,13 @@ Usage:
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import time
 from pathlib import Path
 
 import httpx
 import pytest
-from infra.pd_logs import LOG_FLUSH_TIMEOUT_S, read_logs
+from infra.pd_logs import LOG_FLUSH_TIMEOUT_S, pd_pairs_logged
 from infra.streams import collect_streamed_chat
 
 # The mock engine reads this model's tokenizer and chat template from an
@@ -35,9 +34,6 @@ _MODEL = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8"
 # The gateway's pair selections land here through the gateway marker (rolling
 # files named smg.YYYY-MM-DD); the debug level carries the marker.
 _LOG_DIR = Path(tempfile.gettempdir()) / f"smg-e2e-pd-wires-{os.getpid()}"
-_PAIR_MARKER = "Selected PD pair"
-_PAIR_RE = re.compile(r"prefill=(\S+)\s+decode=(\S+)")
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _GATEWAY_ARGS = ["--prefill-policy", "round_robin", "--decode-policy", "round_robin"]
 
 _ANSWER = "The capital of France is Paris."
@@ -54,14 +50,7 @@ def _registered_workers(gateway) -> list[dict]:
 
 def _pairs_logged() -> list[tuple[str, str]]:
     """(prefill, decode) URL pairs the gateway has logged so far, in order."""
-    pairs: list[tuple[str, str]] = []
-    for raw in read_logs(_LOG_DIR, "smg*").splitlines():
-        if _PAIR_MARKER not in raw:
-            continue
-        match = _PAIR_RE.search(_ANSI.sub("", raw))
-        if match:
-            pairs.append((match.group(1), match.group(2)))
-    return pairs
+    return pd_pairs_logged(_LOG_DIR)
 
 
 def _wait_for_pairs(minimum: int, timeout: float = LOG_FLUSH_TIMEOUT_S) -> list[tuple[str, str]]:

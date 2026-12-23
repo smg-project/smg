@@ -1,21 +1,5 @@
-//! The engine: one [`Parser`] that runs any [`Format`]. The scanner splits the model's text into
-//! text and the format's terminals, holding back a half-arrived terminal; the table says which
-//! state the text is in and where a terminal moves the engine; inside an arguments state the call
-//! syntax's assembler (`json::Assembler` or `tagged::Assembler`) turns the call into its
-//! events, streaming the model's own argument bytes.
-//!
-//! Every byte of the output lands in exactly one event: a terminal that moves the engine as
-//! `Dropped { Wrapper }`, the whitespace between a call and the terminal that closes it as
-//! `Dropped { Wrapper }` too except between two runs of other text there, which is the model's and
-//! rides in the second run's `Malformed` event, any other text there as `Malformed`, run by run so
-//! that where the chunks were cut changes nothing, the whitespace a content stay begins with as
-//! `Dropped { Whitespace }` when no text follows it in the stay (the template's spacing after a
-//! thought's close, between two calls, or after a thought nothing follows, held until what
-//! follows says whose it is) unless the table keeps the state's text as written, and the rest as
-//! content, reasoning, or the call's events. Under a JSON answer ([`Engine::reads_json_answer`])
-//! a terminal inside one of the answer's strings is the answer's text, not a marker.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/engine.md`.
+//! The engine runs any [`Format`] as one [`Parser`]: the scanner splits text from terminals, the
+//! table moves states, and a call syntax's assembler builds each call's events.
 
 use std::{
     borrow::Cow,
@@ -43,9 +27,6 @@ use crate::{
     Declared,
 };
 
-/// Why a call region closed: its closing terminal (or the next opener) arrived; the stream
-/// stopped, the model's own end of output (`EngineFinish::Stop`); or the stream was cut, by the
-/// token limit, an abort or a finish the crate does not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closed {
     Marker,
@@ -53,59 +34,42 @@ enum Closed {
     Cut,
 }
 
-/// A [`Format`] running as a [`Parser`]. One per generated choice.
-///
-/// The layout is pinned (`repr(C)`) to keep the scanner, which [`Parser::feed`] reads at every
-/// delta, at the front whatever the size of the other fields; it is no interface.
+/// `repr(C)` keeps the scanner, which [`Parser::feed`] reads at every delta, at the front; the
+/// layout is no interface.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Engine {
     scanner: Scanner,
-    /// The table, shared with every engine that runs it.
     format: Arc<Format>,
-    /// The request's tools, which type a tagged call's values and say which functions a call may
-    /// name.
     declared: Declared,
-    /// The request's tools in the order of their names, as positions in `declared`, for a request
-    /// with more tools than a call's start searches directly: built at the first call's start
-    /// (one allocation, for an output with a call) and searched per call ([`Self::declares`]).
     /// A plain option behind `&mut self`, so the engine stays `Sync`.
     names: Option<Box<[usize]>>,
     state: usize,
-    /// The call being assembled while the engine is in an arguments state.
     call: Option<Box<dyn CallAssembler>>,
     calls: u32,
-    /// Where the output's call ids count from.
     ids: CallIds,
-    /// The ids this output's calls were given, held where the table carries the model's id and
-    /// nowhere else: a header that repeats one of them gives way to the minted id. A set, so
-    /// settling a call's id costs the same wherever the call stands in the turn.
+    /// A header that repeats an id this output already gave gives way to the minted id.
     given_ids: HashSet<String>,
     tokens: Ledger,
     reasoning_tokens: u32,
     stage: Stage,
-    /// Whether the turn's start row or generated opener still awaits its first piece.
     at_turn_start: bool,
-    /// The stay in the current state, as far as a trimmed state or a held lead needs it.
     stay: Stay,
-    /// A shaped call whose terminal arrived and whose header is still being read.
     pending: Option<Pending>,
-    /// A shaped call whose header failed and started again behind its terminal written a second
-    /// time ([`Self::give_back`]), from then until that terminal comes out of the bytes given
-    /// back: its header holds every byte read after that terminal, none of which is read again.
+    /// A header started again behind its terminal ([`Self::give_back`]): it holds the only copy
+    /// of the bytes read after that terminal, kept by [`Self::scan_again`] only where the new scan
+    /// ends at that terminal, and else handed back as text.
     moved: Option<Pending>,
-    /// The bytes of the call being assembled, and the ignored terminals that arrived among them
-    /// while the assembler held bytes.
     region: Region,
-    /// The buffer a call's assembler fills for one piece before its events are counted and
-    /// placed ([`Self::push_call_events`]): kept between pieces with its room, as a stream's
-    /// caller keeps its event buffer, so a piece inside a call costs no list of its own.
     scratch: Events<'static>,
-    /// Whether the answer is JSON ([`Self::reads_json_answer`]): the quote state of a content
-    /// stay, and of a JSON call's arguments, is read, and a terminal inside one of the answer's
-    /// strings is the state's text.
     json_answer: bool,
-    /// Where the stay stands in the answer's JSON, read while `json_answer` is set.
+    past_the_end: bool,
+    passed_the_stop: bool,
+    explicit_stops: bool,
+    stop_candidates: VecDeque<Range<usize>>,
+    active_stop: Option<Range<usize>>,
+    parsed: usize,
+    stop_tail: String,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
     /// ([`Format::handed_calls`]), made at its first text under `json_answer` alone.
@@ -133,39 +97,19 @@ struct Provenance {
 /// bytes of the call's value there ([`Engine::quote_handed`]).
 #[derive(Debug)]
 struct Handed {
-    /// The table's own assembler of the call, its events dropped.
     call: Box<dyn CallAssembler>,
-    /// The stay's bytes `call` has not been fed. The quote state is read at a marker and at the
-    /// end alone, and the pass costs most by the piece, so the assembler takes them at once
-    /// where the state is read or [`HELD`] of them stand.
     held: String,
 }
 
-/// How many bytes of a handed call's stay stand held before its assembler takes them: what the
-/// engine keeps of such a call is this and a piece, however long the call.
 const HELD: usize = 1024;
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes [`Engine::wrapping_tags`] looked at for prose before a closing tag: what that
-    /// question costs, for a test to count.
     pub(crate) static PROSE_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The bytes after the `<` of a closing tag a wrapping stay holds while it reads one between a
-/// block's calls ([`Engine::wrapping_tags`]): a longer run that has not closed is the stay's
-/// text.
 const HELD_TAG: usize = 128;
 
-/// The bytes of the call region being assembled: how many the assembler took, how many its events
-/// have carried out, and the table's ignored terminals that arrived while it held bytes, each at
-/// the offset it arrived at. A syntax may hold bytes until it can place them (a header until its
-/// marker, a word until it is spelled), and an ignored terminal pushed at once would leave before
-/// them; so one that arrives while bytes are held is placed where it arrived once the event that
-/// carries the bytes around it comes: spliced into a call event's source, which no client reads,
-/// or split out of a text event as a `Dropped { Wrapper }` event of its own between the text's
-/// pieces ([`Engine::push_carried_out`]). The output's bytes leave in their order whatever the syntax
-/// holds. When nothing is held it is dropped where it stands.
 #[derive(Debug, Default)]
 struct Region {
     fed: usize,
@@ -173,56 +117,29 @@ struct Region {
     carried: Vec<(usize, String)>,
 }
 
-/// A terminal whose row enters a shaped call, pending the call's header: nothing the row does has
-/// been done, and every byte after the terminal is the header's until it decides. A header that
-/// matches takes the row; one that cannot gives the terminal and its bytes back.
 #[derive(Debug)]
 struct Pending {
-    /// The terminal, by its index.
     terminal: usize,
-    /// The state the row leaves: the engine's, or, for the turn's first piece, the state the turn
-    /// starts in, which is taken only when the header matches.
     from: usize,
-    /// The call's state, where the row leads.
     to: usize,
     call: shape::Assembler,
 }
 
-/// The stay in a state, from the row that entered it to the row that leaves it, as trimming, the
-/// held lead and the wrapping read it: whether text other than whitespace has arrived, and the
-/// run held. A trimmed stay holds the run after its last text that is not whitespace; a content
-/// stay holds the run before its first ([`Engine::lead`]); a wrapping stay (between a block's
-/// calls, after a call's object) holds the run after its last text ([`Engine::wrapping`]). In
-/// the table's own content a stay also holds the separator that closers are dropped behind until
-/// the next piece, and such a closer right after it where something undecided stands before the
-/// separator ([`Format::drops_closers_behind`]).
 #[derive(Debug, Default)]
 struct Stay {
     begun: bool,
     held: Vec<Held>,
-    /// A closing tag being read between a block's calls, for a syntax whose calls are tags
-    /// ([`Engine::wrapping_tags`]): the bytes after its `<`, held while they can still spell
-    /// one, wherever the deltas cut them.
     tag: Option<String>,
 }
 
-/// Bytes a stay holds, in the output's order: a trimmed stay's run after its last text that is not
-/// whitespace, a content stay's lead before its first, or a wrapping stay's run after its last;
-/// in content, the separator that closers are dropped behind, and a closer right after it behind
-/// something undecided.
 #[derive(Debug)]
 enum Held {
-    /// Whitespace: the state's text if more text follows in the stay, dropped if the stay ends.
     Space(String),
-    /// A terminal the table ignores, inside the run: dropped wherever it stands, in its place.
     Ignored(String),
 }
 
-/// Where a stay in a JSON answer's text (a content state's, a JSON call's arguments) stands
-/// ([`Engine::reads_json_answer`]): inside a string,
-/// and right after the backslash that escapes the next character. A stay starts outside a
-/// string. The two bytes that move it are ASCII, so stepping over UTF-8 bytes never misreads part
-/// of a multibyte character.
+/// The two bytes that move the state are ASCII, so stepping over UTF-8 bytes never misreads part of
+/// a multibyte character.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Quoted {
     in_string: bool,
@@ -230,7 +147,6 @@ pub(crate) struct Quoted {
 }
 
 impl Quoted {
-    /// Steps over `text`, the next bytes of the stay.
     pub(crate) fn advance(&mut self, text: &str) {
         for byte in text.bytes() {
             if self.in_string {
@@ -248,7 +164,22 @@ impl Quoted {
     }
 }
 
-/// A text event of `like`'s kind carrying `text`, uncounted: the piece of a split text event.
+fn longest_stop_prefix_suffix(text: &str, stops: &[String]) -> usize {
+    let mut best = 0;
+    for stop in stops {
+        let limit = text.len().min(stop.len().saturating_sub(1));
+        for len in (best + 1..=limit).rev() {
+            if text.as_bytes()[text.len() - len..] == stop.as_bytes()[..len]
+                && text.is_char_boundary(text.len() - len)
+            {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
+}
+
 fn text_event_like<'d>(like: &Event<'_>, text: Cow<'d, str>) -> Event<'d> {
     let text = Text::uncounted(text);
     match like {
@@ -259,7 +190,6 @@ fn text_event_like<'d>(like: &Event<'_>, text: Cow<'d, str>) -> Event<'d> {
     }
 }
 
-/// The text an event carries, for the events that carry output bytes.
 fn event_text<'e, 'd>(event: &'e mut Event<'d>) -> Option<&'e mut Text<'d>> {
     match event {
         Event::Content(text) | Event::Reasoning(text) => Some(text),
@@ -271,9 +201,6 @@ fn event_text<'e, 'd>(event: &'e mut Event<'d>) -> Option<&'e mut Text<'d>> {
     }
 }
 
-/// `text[range]` as `text` is: a slice of a borrowed run stays borrowed from the delta, a slice
-/// of an owned run is copied. The pieces of a run the engine cuts (a lead, a body, a tail, the
-/// runs of a wrapper) keep the run's claim on the delta.
 pub(crate) fn part<'d>(text: &Cow<'d, str>, range: Range<usize>) -> Cow<'d, str> {
     match text {
         Cow::Borrowed(text) => Cow::Borrowed(&text[range]),
@@ -287,12 +214,6 @@ pub(crate) fn is_strip_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// What the engine asks of a call syntax's assembler, whichever the syntax: the region's bytes as
-/// they arrive, the table's ignored terminal inside the region, and the two endings. Each syntax
-/// implements it over its own assembler, so the policy of what ends a call lives with the syntax.
-/// An assembler ends every call as [`CallEnd::Closed`]: how the region ended is the engine's to
-/// know, and the engine writes the word on the ends an ending pushes ([`Engine::close_call`]).
-/// An engine moves between threads with its request, so the assembler does too.
 pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// Takes the next bytes of the region and pushes the events they complete; the number of bytes
     /// taken. A JSON syntax stops at its object's end and leaves the rest to the engine, which
@@ -322,80 +243,38 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
         quoted.advance(&piece[..taken]);
     }
 
-    /// The JSON-answer option is on for this call ([`Engine::reads_json_answer`]): record, piece
-    /// by piece, which of the fed bytes are the call's JSON value, for [`Self::quote_value`]. Off
-    /// by default: an assembler whose `quote_value` reads the value from what it keeps anyway
-    /// ignores it, and the list assembler records its runs under it alone, so a request without
-    /// the option pays nothing per piece for them.
+    /// Records which fed bytes are the call's JSON value, for `quote_value`; the list assembler
+    /// records its runs only once this is called.
     fn track_value(&mut self) {}
 
-    /// The engine starts its JSON calls at the name ([`Engine::starts_calls_at_name`]): said
-    /// once, when the call is made, so a request without the option pays one test per call for
-    /// it. Off by default: a syntax whose call is no JSON object that carries the name starts
-    /// as before, and a shaped call's envelope reads the word from the declared record it is
-    /// fed with, its reader being made where none stands.
     fn start_at_name(&mut self) {}
 
-    /// The table's ignored terminal arrived inside the call. Its bytes are the engine's to place
-    /// ([`Region`]): dropped where it stands when the assembler holds nothing, else placed where
-    /// it arrived once the bytes around it leave, spliced into a call event's source or split out
-    /// of a text event as a `Dropped` event of its own. A syntax that reads the terminal as its
-    /// own separator does what it must here (MiniMax M3's XML releases a tag it holds at it) and
-    /// pushes nothing for its bytes.
     fn ignored(&mut self, _text: &str, _declared: &Declared, _out: &mut Events) {}
 
-    /// Whether a marker the engine would take from the call without asking it is the call's text
-    /// where it arrives: a terminal the table ignores, which the engine drops ([`Self::ignored`]),
-    /// and the beginning of a terminal the end of the output cut short, which it drops as the
-    /// whole terminal. True inside the JSON a request's schema forces, whose string may hold any
-    /// marker ([`Format::with_forced_call`](crate::Format::with_forced_call)), and for no other
-    /// syntax. A terminal with a row out of the state is asked through [`Self::closes`].
+    /// True inside the JSON a request's schema forces, whose string may hold any marker, and inside
+    /// the object of a JSON list with no markers around it.
     fn markers_are_text(&self) -> bool {
         false
     }
 
-    /// The call the engine entered through a matched header starts: the events of its start, and
-    /// the bytes that followed the header, for the engine to read again inside the call. Every
-    /// syntax but a shaped one starts with its first bytes and gives nothing back.
     fn start(&mut self, _out: &mut Events) -> String {
         String::new()
     }
 
-    /// Whether the region closes at `terminal`, a terminal with a row out of the call's state:
-    /// always, but for a shaped call, whose trailer must end right before it, and for a call
-    /// whose JSON may hold the terminal as text: a forced call's value, a list's objects, and the
-    /// arguments of a call named before them while they stand inside a string.
     fn closes(&mut self, _terminal: &str) -> bool {
         true
     }
 
-    /// The whitespace the region ends with after its last call, which is the template's wrapping
-    /// and nothing of the call's: the engine drops it as it drops wrapping everywhere else, before
-    /// the region's close, so a region's common end costs no event of the syntax's. Taken from
-    /// the syntax, so neither ending says it again. Every syntax but the tagged one hands back
-    /// nothing and reports what it holds at its ending.
     fn trailing_whitespace(&mut self) -> String {
         String::new()
     }
 
-    /// The region closed: `terminal` is the table's terminal that closed it, the call's own closing
-    /// marker, the next call's opener or the block's close. The call ends as the syntax has it, and
-    /// the answer says whether the terminal's bytes were taken as the call's end (`ToolCallEnd`'s
-    /// source); otherwise the engine drops them as the region's.
+    /// Returns whether the terminal's bytes were taken as the call's end (`ToolCallEnd`'s source);
+    /// otherwise the engine drops them as the region's.
     fn close(self: Box<Self>, terminal: &str, out: &mut Events) -> bool;
 
-    /// Whether the end of the output is the call's own end: for a syntax whose call has no
-    /// delimiter to close it (the forced arguments, which are the whole output), a value that
-    /// is whole where the bytes end, as a number or a literal the bytes end on is. Asked before
-    /// the stop or the cut ends the call, for the word its end carries ([`CallEnd`]): such a
-    /// call was not left open, and its end says `Closed`. `cut` says the output's end is a cut
-    /// and not the model's own stop: a value that more bytes could have continued (a number)
-    /// is whole at the stop alone. The XML syntax's call ends at the model's own stop too where
-    /// a parameter was written, every element the model opened is closed and every parameter
-    /// the function's schema lists as `required` is written, since its closing tag carries
-    /// nothing of the arguments. Every other syntax closes a call with bytes of its
-    /// own, and one the output's end reaches before them is open. `declared` is the request's
-    /// record, for a syntax whose answer reads the function's schema.
+    /// `cut` says the output's end is a cut and not the model's own stop: a value that more bytes
+    /// could have continued (a number) is whole at the stop alone.
     fn ends_with_the_output(&self, _cut: bool, _declared: &Declared) -> bool {
         false
     }
@@ -404,16 +283,6 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// short never look complete.
     fn finish(self: Box<Self>, out: &mut Events);
 
-    /// The stream stopped inside the region: the model's own end of output, not a cut.
-    /// `as_marker` says that the table's stop row names the state ([`Format::closes_at_stop`]),
-    /// so the stop stands for the closing marker the stop decoder hides, and the call ends as
-    /// that marker would end it, with no bytes; without the row a syntax whose JSON is the
-    /// model's own (JSON, Python, Gemma's tokens, a call given as data) ends the call as a cut
-    /// ends it, since the model closed neither its call nor its value. The syntaxes that write
-    /// the arguments' JSON for values the model wrote as text between tags have their own
-    /// ending here ([`crate::tagged`]): the call ends as its closing marker would, a string
-    /// still open is closed first, since the model wrote nothing after its bytes, and one
-    /// `Malformed { OpenAtTheStop }` event says so.
     fn stop(self: Box<Self>, as_marker: bool, out: &mut Events) {
         if as_marker {
             self.close("", out);
@@ -423,8 +292,6 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     }
 }
 
-/// A call given as data ([`CallSyntax::Shaped`]) behind the trait. Its assembler types values by
-/// the request's tools at every ending, so the call keeps them.
 #[derive(Debug)]
 struct ShapedCall {
     call: shape::Assembler,
@@ -456,9 +323,6 @@ impl CallAssembler for ShapedCall {
     }
 }
 
-/// The assembler for `syntax`'s next call, at `index` with its id from `ids`; `framed` says
-/// whether a row of the table enters the arguments state, so markers frame the region; `values`
-/// reads a shaped call's values and `declared` types them.
 fn assembler(
     syntax: Option<CallSyntax>,
     index: u32,
@@ -467,8 +331,6 @@ fn assembler(
     values: Values,
     declared: &Declared,
 ) -> Box<dyn CallAssembler> {
-    // The id is minted where a syntax takes one at its making; the tagged and the list syntaxes
-    // mint each call's as it starts.
     let id = || ids.id(index);
     match syntax {
         // `None` is unreachable: `Format::validate`, run by `Engine::new`, refuses a table with
@@ -478,21 +340,12 @@ fn assembler(
             Box::new(tagged::Assembler::new(index, ids, placement))
         }
         Some(CallSyntax::Keyed(tags)) => Box::new(tagged::keyed::Assembler::new(index, id(), tags)),
-        // The list between markers (Olmo 3, LFM2.5) reads what the markers frame; the bare list
-        // the output starts in (Llama 4) reads the turn's content before it and the wrapping
-        // after it.
         Some(CallSyntax::Pythonic(dialect)) if framed => {
             Box::new(pythonic::Assembler::new(index, ids, dialect))
         }
         Some(CallSyntax::Pythonic(dialect)) => {
             Box::new(pythonic::Assembler::bare(index, ids, dialect))
         }
-        // The list reader takes what frames the calls as one value: the list between markers
-        // (Llama Nemotron) takes text in place of it as malformed; the bare list the output starts
-        // in (xLAM) takes it for prose; the `json` table's output is one object, several with `;`
-        // or whitespace between them, or a list, behind the family's call marker or not, and
-        // between the markers of a table with no call marker (Command) the same with text in
-        // place of it malformed.
         Some(CallSyntax::JsonList) => Box::new(json::list::Assembler::new(
             index,
             ids,
@@ -511,8 +364,6 @@ fn assembler(
                 json::list::Framing::ObjectOrList { opener }
             },
         )),
-        // The dicts' reader takes every byte of the output, the family's call marker among
-        // them, wherever the prose writes it.
         Some(CallSyntax::PythonDicts(opener)) => {
             Box::new(pythonic::dicts::Assembler::new(index, ids, opener))
         }
@@ -520,7 +371,6 @@ fn assembler(
         Some(CallSyntax::Attributed(tags)) => {
             Box::new(tagged::attributed::Assembler::new(index, id(), tags))
         }
-        // The named call: a tool's name, a marker, then the call's object or its arguments alone.
         Some(CallSyntax::NamedJson(marker)) => Box::new(json::named::Assembler::new(
             index,
             id(),
@@ -534,16 +384,12 @@ fn assembler(
             json::named::After::Arguments,
         )),
         Some(CallSyntax::ForcedArguments) => Box::new(json::forced::Assembler::new(index, id())),
-        // The required call's list under the schema: the list reader, with an open list no prose.
         Some(CallSyntax::ForcedList) => Box::new(json::list::Assembler::new(
             index,
             ids,
             json::list::Framing::Forced,
         )),
         Some(CallSyntax::Gemma(spelling)) => Box::new(gemma::Assembler::new(index, id(), spelling)),
-        // A shaped call opens through its terminal's header, which the engine reads before it
-        // enters the call's state with that assembler (`Engine::open_shaped`); a table that
-        // validates enters the state no other way.
         Some(CallSyntax::Shaped(shape)) => Box::new(ShapedCall {
             call: shape::Assembler::new(index, id(), shape, values, None)
                 .with_call_id(CallId::Minted),
@@ -560,42 +406,20 @@ enum Stage {
 }
 
 impl Engine {
-    /// An engine at the start of an output, in the format's initial state, with the request's
-    /// tools, which type a tagged call's values (`Declared::default()` for a request without
-    /// tools, or a format that types nothing by them). The output's call ids count from a nonce
-    /// drawn here ([`CallIds::fresh`]), which no other output shares.
-    ///
-    /// # Panics
-    ///
-    /// A table [`Format::validate`] refuses: no state, a first state that emits reasoning, an
-    /// arguments state with no call syntax, a terminal with no text, an empty turn opener or
-    /// anchor, an opener beside anchors, a start row where the first state holds a call or an
-    /// opener replays the turn, a stop, framing or trim row on a state it does not fit, or
-    /// a shaped call a stream cannot run, or one a table cannot open through its terminal (see
-    /// [`Format::validate`]). Definitions are written in the crate, so that is a programming
-    /// error; a shape built at run time is checked before its table is.
+    /// Panics: a table [`Format::validate`] refuses; definitions are written in the crate, so that
+    /// is a programming error.
     pub fn new(format: Format, declared: Declared) -> Self {
         Self::shared(Arc::new(format), declared)
     }
 
-    /// [`Self::new`] over a table other engines run too, the registry's
-    /// ([`Table::shared`](crate::formats::Table::shared)) or one the caller keeps: the engine
-    /// holds the one copy. The output's call ids count from a nonce drawn here, as in
-    /// [`Self::new`].
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::new`]: a table [`Format::validate`] refuses.
+    /// [`Self::new`] over a table other engines share, such as the registry's
+    /// ([`Table::shared`](crate::formats::Table::shared)), held without a copy.
     pub fn shared(format: Arc<Format>, declared: Declared) -> Self {
         Self::with_call_ids(format, declared, CallIds::fresh())
     }
 
     /// [`Self::shared`], with the output's call ids counting from `ids` in place of a nonce drawn
     /// now: for a replay that wants them reproducible.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::new`].
     #[expect(
         clippy::panic,
         reason = "a table the crate wrote that fails its own check is a programming error"
@@ -625,6 +449,13 @@ impl Engine {
             region: Region::default(),
             scratch: Events::new(),
             json_answer: false,
+            past_the_end: false,
+            passed_the_stop: false,
+            explicit_stops: false,
+            stop_candidates: VecDeque::new(),
+            active_stop: None,
+            parsed: 0,
+            stop_tail: String::new(),
             quoted: Quoted::default(),
             handed: None,
             generated: false,
@@ -639,25 +470,7 @@ impl Engine {
     }
 
     /// The engine for a request whose answer is JSON (a `json_object` or `json_schema` response
-    /// format): inside one of the answer's strings the table's markers are the answer's text. A
-    /// JSON answer may spell a marker in a key or a value, which the table would otherwise read
-    /// as the marker: a row taken and the bytes dropped (the answer's own kind said again, the
-    /// message closed early, a call ended inside its arguments), or a marker out of place
-    /// counted. With the option the engine reads the quote state over the text of a content state
-    /// and over the arguments of a call whose syntax is JSON (the object is the call, as the
-    /// family's parsers read it under their JSON mode), fresh from the row that enters the state
-    /// (a stay starts outside a string), and a terminal that arrives inside a string takes no
-    /// row, counts nothing and is the state's text, the terminals the table ignores included; the
-    /// scanner still holds back a half-arrived terminal and releases it as text at the next piece
-    /// or at the end of the stream, where a tail inside a string is never a tag the end cut short.
-    /// Reasoning and wrapper states read as before (a thought is not JSON, a thought the request
-    /// keeps in the content included: its state is remade by [`Format::without_reasoning`], and no quote in
-    /// it moves the state), and so do the arguments of a tagged, keyed, XML, pythonic, Gemma or
-    /// shaped call, whose text is not one JSON value; in a JSON call's arguments the state follows
-    /// the bytes the call's object took, not the surplus after it, and so it does in a JSON call
-    /// a variant hands on ([`Format::without_calls_as_written`]). Without the option a request
-    /// pays one branch per text piece. Set per request, from the request's response format, as
-    /// the gateway does.
+    /// format): inside one of the answer's strings the table's markers are the answer's text.
     #[must_use]
     pub fn reads_json_answer(mut self) -> Self {
         self.json_answer = true;
@@ -670,18 +483,48 @@ impl Engine {
         self
     }
 
-    /// The engine that starts a JSON call at its name: `ToolCallStart` is said once the closing
-    /// quote of the name has arrived, so a client that streams learns which function is called
-    /// before the arguments' key comes, and every cut of the output starts the same call. The
-    /// bytes between the name and the arguments value (a comma, the key, the colon) then leave
-    /// with the value's first fragment, and an output that ends behind the name ends a call
-    /// that started, with a `Malformed` event of no bytes for the arguments that never came.
-    /// Without the option a call starts where its arguments value begins (or where its object
-    /// closes without one), and an output that ends before that holds no call: its bytes are
-    /// malformed text, as a reader of a whole output expects. A call whose syntax is not a
-    /// JSON object that carries the name starts as before. Without the option a request pays
-    /// one test per call and one per piece of a JSON call's arguments. Set per request, by a
-    /// host that streams.
+    /// Framing text after the first stop is content, not dropped: the output runs on past the
+    /// model's stop (`ignore_eos`). Without [`Self::with_explicit_stop_ranges`] (or once spans
+    /// become uncounted), the stop is matched by [`Format::stop_tokens`] text; otherwise only byte
+    /// ranges supplied via [`Self::note_stop_range`] mark the stop.
+    #[must_use]
+    pub fn past_the_end(mut self) -> Self {
+        self.past_the_end = true;
+        self
+    }
+
+    /// Under [`Self::past_the_end`], the stop is supplied as output byte ranges via
+    /// [`Self::note_stop_range`]; text-mode stop matching stays off while spans remain valid and
+    /// counted.
+    #[must_use]
+    pub fn with_explicit_stop_ranges(mut self) -> Self {
+        self.explicit_stops = true;
+        self
+    }
+
+    /// Records a stop token's byte range under [`Self::with_explicit_stop_ranges`], in
+    /// non-decreasing start order; offsets count output bytes fed through [`Input::Delta`]
+    /// starting from 0 (excluding [`Input::Prompt`]).
+    pub fn note_stop_range(&mut self, range: Range<usize>) {
+        if !self.past_the_end
+            || self.passed_the_stop
+            || !self.explicit_stops
+            || range.start > range.end
+        {
+            return;
+        }
+        if self
+            .stop_candidates
+            .back()
+            .is_some_and(|last| range.start < last.start)
+        {
+            return;
+        }
+        self.stop_candidates.push_back(range);
+    }
+
+    /// The engine that starts a JSON call at its name: `ToolCallStart` comes once the name's
+    /// closing quote arrives, before the arguments.
     #[must_use]
     pub fn starts_calls_at_name(mut self) -> Self {
         self.declared.start_calls_at_name();
@@ -692,9 +535,6 @@ impl Engine {
         self
     }
 
-    /// Whether a terminal arriving now stands inside a string of the JSON answer: the state's
-    /// text, not the table's marker ([`Self::reads_json_answer`]). The bytes a handed call's
-    /// stay still holds are read first.
     fn quoted(&mut self) -> bool {
         if !self.json_answer {
             return false;
@@ -703,12 +543,6 @@ impl Engine {
         self.quoted.in_string && self.in_json()
     }
 
-    /// Whether the state's text is the JSON answer's: a content state the request's variant did
-    /// not remake (a thought kept in the content is still a thought, a call read as content still
-    /// a call: [`Format::is_remade`]) or remade from a JSON call it hands on
-    /// ([`Format::hands_on_json`]), and the template does not discard (a quote in framing text
-    /// moves no state: [`Format::framing`]), or the arguments of a call whose syntax is JSON
-    /// ([`Self::json_syntax`]). Read under the option alone.
     fn in_json(&self) -> bool {
         match self.emits() {
             Emits::Content => {
@@ -720,9 +554,6 @@ impl Engine {
         }
     }
 
-    /// Whether the table's calls are one JSON value each (the object is the call), so that a
-    /// quoted spelling inside their arguments is a string's text under the JSON-answer option;
-    /// the tagged, keyed, XML, pythonic, Gemma and shaped syntaxes carry their values otherwise.
     /// Every syntax is classed by name: a new one does not compile until it is.
     fn json_syntax(&self) -> bool {
         self.format.json_calls()
@@ -791,7 +622,7 @@ impl Engine {
             ));
         }
         provenance.origins.insert(range.start, index);
-        if range.end <= self.tokens.emitted_bytes() {
+        if range.end <= self.tokens.emitted() {
             provenance.pruned_emitted = None;
         }
         Ok(())
@@ -816,7 +647,7 @@ impl Engine {
         // Counting may be unavailable, but the ledger still tracks emitted
         // bytes. Pending headers can rescan un-emitted bytes; keep their atoms.
         if let Some(provenance) = &mut self.provenance {
-            let emitted = self.tokens.emitted_bytes();
+            let emitted = self.tokens.emitted();
             if provenance.pruned_emitted == Some(emitted) {
                 return;
             }
@@ -835,16 +666,7 @@ impl Engine {
         self.format.emits(self.state)
     }
 
-    /// Takes the pieces in order. A shaped call's header that decides hands back bytes to read
-    /// again: what followed the header when it matched, the terminal from its second character on
-    /// when it did not. They are scanned afresh, and so are the pieces after them until the new
-    /// scan stands where the old one cut the text with nothing held, from which on the two cut it
-    /// alike; at the end of the stream everything is scanned to the end, and a header still
-    /// undecided is decided once nothing more comes.
     fn run<'d>(&mut self, scanned: &Scanned<'d>, end: Option<Closed>, out: &mut Events<'d>) {
-        // The pieces are taken as scanned until a header decides; from then on, what the scan
-        // that reads again gives and the pieces not reached yet stand in a queue, which nothing
-        // is allocated for before.
         let mut pieces = scanned.pieces_of_delta();
         let mut queue: VecDeque<Piece<'d>> = VecDeque::new();
         while let Some(piece) = pieces.next() {
@@ -873,9 +695,6 @@ impl Engine {
         }
     }
 
-    /// Takes one piece: at the end of the stream (`end` says how it ended) a tag the end cut
-    /// short is dropped, anything else is taken as the table says ([`Self::take`]). What a header
-    /// that decided hands back to read again.
     fn step<'d>(
         &mut self,
         piece: Piece<'d>,
@@ -910,11 +729,6 @@ impl Engine {
         let held = self.scanner.set_aside();
         let mut pieces = owned(&self.scanner.feed(&text));
         if let Some(moved) = self.moved.take() {
-            // `text` ends at the terminal a header started again behind ([`Self::give_back`]).
-            // The header stands for that terminal where the scan gives it as its last piece
-            // after text alone and holds nothing: what follows is then cut as it was when the
-            // header read it, and the terminal is the next one taken ([`Self::take`]). Anywhere
-            // else every byte is scanned in one go, as before the header moved.
             if self.scanner.held().is_empty() && ends_at_terminal(&pieces, moved.terminal) {
                 self.moved = Some(moved);
             } else {
@@ -943,27 +757,18 @@ impl Engine {
         }
     }
 
-    /// Takes one piece, and says what to read again when a shaped call's header decided.
     fn take<'d>(&mut self, piece: Piece<'d>, out: &mut Events<'d>) -> Option<String> {
         if self.pending.is_some() {
-            // The header reads the piece's bytes as they are: a marker's are the table's.
             return match piece {
                 Piece::Text(text) => self.read_header(&text, out),
                 Piece::Marker(index) => self.read_terminal(index, out),
             };
         }
-        // The first terminal after a header started again is the one it stands behind
-        // ([`Self::scan_again`]). Where the terminal opens a call here, the header is that
-        // call's; where it does not, the bytes the header holds follow it and are read again.
         let mut moved = match piece {
-            // Tested first: a table with no shaped call never parks a header, and moving the
-            // empty field out for each of its markers was counted in every parse.
             Piece::Marker(_) if self.moved.is_some() => self.moved.take(),
             _ => None,
         };
         if matches!(piece, Piece::Marker(_)) && self.quoted() {
-            // Inside a string of the JSON answer the marker is the answer's text, whatever row
-            // or header it would take outside one ([`Self::reads_json_answer`]).
             self.place(piece, out);
             return header_bytes(moved);
         }
@@ -983,12 +788,6 @@ impl Engine {
             if leaves && self.emits() == Emits::Arguments {
                 let terminal = self.format.terminal_text(index).to_string();
                 if !self.call_closes(&terminal) {
-                    // The call does not end at the terminal (a trailer that does not end right
-                    // before it, a string of the arguments it stands in): it closes nothing and is
-                    // the call's text, as the template's closing pattern reads past it.
-                    // No header stands moved here: it moves behind a terminal with a row into
-                    // a call's state, and the table check gives a state that holds a call no
-                    // such row and starts no turn in one ([`Format::validate`]).
                     self.text(Cow::Owned(terminal), out);
                     return header_bytes(moved);
                 }
@@ -1002,10 +801,6 @@ impl Engine {
         header_bytes(moved)
     }
 
-    /// Takes one piece where the turn and the table put it: the turn's first piece decides where
-    /// the turn starts, then text is the state's and a terminal moves the engine or is text. A
-    /// text piece keeps what it has: the delta's bytes when the scan cut them in place, its own
-    /// when the engine held or joined them.
     fn place<'d>(&mut self, piece: Piece<'d>, out: &mut Events<'d>) {
         match piece {
             Piece::Text(text) => self.place_text(text, out),
@@ -1049,16 +844,10 @@ impl Engine {
         }
     }
 
-    /// Whether the call open in this state closes at `terminal`, a terminal with a row out of it:
-    /// a shaped call's trailer must end right before the terminal, and the arguments of a call
-    /// named before them must stand outside their strings ([`CallAssembler::closes`]).
     fn call_closes(&mut self, terminal: &str) -> bool {
         self.call.as_mut().is_none_or(|call| call.closes(terminal))
     }
 
-    /// Whether the call open in this state holds as its text a marker the engine would take
-    /// without asking it: one the table ignores, and the beginning of one the output's end cut
-    /// short ([`CallAssembler::markers_are_text`]).
     fn call_holds_markers(&self) -> bool {
         self.emits() == Emits::Arguments
             && self
@@ -1067,11 +856,6 @@ impl Engine {
                 .is_some_and(|call| call.markers_are_text())
     }
 
-    /// A shaped call pending its header, when terminal `index` has a row into the call's state from
-    /// this state, or, as the turn's first piece, from the state the turn starts in: the header is
-    /// read before anything the row does, the turn's start included. Its header is the one
-    /// `moved` holds, where a header started again behind this terminal: the header of a new
-    /// call that has read the bytes after it. Without a row, `moved` is left as it is.
     fn pending_call(&self, index: usize, moved: &mut Option<Pending>) -> Option<Pending> {
         let Some(&CallSyntax::Shaped(shape)) = self.format.call_syntax() else {
             return None;
@@ -1103,17 +887,12 @@ impl Engine {
         })
     }
 
-    /// Reads the next bytes after a shaped call's terminal into its header, and takes the row or
-    /// gives the bytes back once the header decides. Returns what to read again then.
     fn read_header(&mut self, bytes: &str, out: &mut Events) -> Option<String> {
         let pending = self.pending.as_mut()?;
         let header = pending.call.header(bytes);
         self.header_decided(header, out)
     }
 
-    /// Reads terminal `index`, which arrived while a shaped call's header is being read, into
-    /// the header as its bytes. The call's own terminal is one a header that fails can start
-    /// again behind ([`Self::give_back`]).
     fn read_terminal(&mut self, index: usize, out: &mut Events) -> Option<String> {
         let format = Arc::clone(&self.format);
         let bytes = format.terminal_text(index);
@@ -1126,8 +905,6 @@ impl Engine {
         self.header_decided(header, out)
     }
 
-    /// What the header's answer does: the row is taken once it matched, the bytes are given
-    /// back once it failed. Returns what to read again then.
     fn header_decided(&mut self, header: shape::Header, out: &mut Events) -> Option<String> {
         match header {
             shape::Header::Pending => None,
@@ -1136,7 +913,6 @@ impl Engine {
         }
     }
 
-    /// At the end of the stream: a header still being read is decided by the bytes it has.
     fn decide_at_end(&mut self, out: &mut Events) -> Option<String> {
         let pending = self.pending.as_mut()?;
         match pending.call.header_end() {
@@ -1146,9 +922,6 @@ impl Engine {
         }
     }
 
-    /// The header matched: the turn starts where its first piece says, if the terminal is that
-    /// piece, the row is taken as any terminal's is, the call is entered with its assembler and
-    /// started, and what followed the header is handed back to read again inside the call.
     fn open_shaped(&mut self, out: &mut Events) -> String {
         let Some(Pending {
             terminal,
@@ -1180,20 +953,15 @@ impl Engine {
         // The header's bytes went to the shape, not through `feed`: the start's events carried
         // them out, so the region counts them as taken too.
         self.region.fed = self.region.fed.max(self.region.out);
+        let header_end = self.tokens.emitted();
+        if header_end > self.parsed {
+            self.advance_tokenized_stops_range(header_end);
+            self.parsed = header_end;
+        }
         again
     }
 
-    /// The header cannot match: the terminal opened no call. Its first character is the text of
-    /// the state it came in, as a regular expression's search for the call's opening goes on after
-    /// it, and the rest of the terminal and every byte the header read are handed back to read
-    /// again. None of them was emitted, so the tokens are still counted in the output's order.
-    ///
-    /// Where the header read the terminal again and stood behind it as the header of a new call
-    /// would, it starts again there ([`shape::Assembler::restart_header`]) and only the bytes
-    /// up to that terminal are handed back: the header keeps what it read after it and waits in
-    /// `moved` for the terminal to come out of them ([`Self::scan_again`]). An answer that
-    /// writes the terminal over and over with no header then has each byte read by one header,
-    /// where each terminal's header read every byte after it up to the hold cap.
+    /// None of the bytes was emitted, so the tokens are still counted in the output's order.
     fn give_back(&mut self, out: &mut Events) -> String {
         let Some(mut pending) = self.pending.take() else {
             return String::new();
@@ -1212,10 +980,13 @@ impl Engine {
         again
     }
 
-    /// Text of the state the engine is in: borrowed from the delta when it came whole or the scan
-    /// cut it from the delta alone, owned when the engine held, joined or re-scanned it.
     fn text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
-        if self.json_answer && self.emits() == Emits::Content && self.in_json() {
+        let pos = self.parsed;
+        self.parsed += text.len();
+        let track_json = self.json_answer && self.emits() == Emits::Content && self.in_json();
+        let quoted_before =
+            (track_json && !self.format.hands_on_json(self.state)).then_some(self.quoted);
+        if track_json {
             if self.format.hands_on_json(self.state) {
                 self.hold_handed(&text);
             } else {
@@ -1224,11 +995,122 @@ impl Engine {
         }
         if self.format.is_framing(self.state) {
             self.end_stay(out);
-            out.push(Event::Dropped {
-                text: self.tokens.text(text),
-                why: DropReason::Wrapper,
-            });
+            if self.passed_the_stop {
+                out.push_content(self.tokens.text(text));
+            } else if self.explicit_stops {
+                loop {
+                    self.advance_tokenized_stops(pos, &text, None, false);
+                    let Some(stop) = self.active_stop.clone() else {
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(text),
+                            why: DropReason::Wrapper,
+                        });
+                        break;
+                    };
+                    if pos >= stop.end {
+                        self.passed_the_stop = true;
+                        self.active_stop = None;
+                        self.stop_candidates.clear();
+                        if !text.is_empty() {
+                            out.push_content(self.tokens.text(text));
+                        }
+                        break;
+                    } else if pos + text.len() <= stop.end {
+                        if pos + text.len() == stop.end {
+                            self.passed_the_stop = true;
+                            self.active_stop = None;
+                            self.stop_candidates.clear();
+                        }
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(text),
+                            why: DropReason::Wrapper,
+                        });
+                        break;
+                    } else {
+                        let split = stop.end - pos;
+                        if text.is_char_boundary(split) {
+                            out.push(Event::Dropped {
+                                text: self.tokens.text(part(&text, 0..split)),
+                                why: DropReason::Wrapper,
+                            });
+                            self.passed_the_stop = true;
+                            self.active_stop = None;
+                            self.stop_candidates.clear();
+                            out.push_content(self.tokens.text(part(&text, split..text.len())));
+                            break;
+                        }
+                        self.active_stop = None;
+                    }
+                }
+            } else if self.past_the_end {
+                if let Some(end) = self.scan_extra_stop(&text) {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(part(&text, 0..end)),
+                        why: DropReason::Wrapper,
+                    });
+                    if end < text.len() {
+                        out.push_content(self.tokens.text(part(&text, end..text.len())));
+                    }
+                } else {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(text),
+                        why: DropReason::Wrapper,
+                    });
+                }
+            } else {
+                out.push(Event::Dropped {
+                    text: self.tokens.text(text),
+                    why: DropReason::Wrapper,
+                });
+            }
             return;
+        }
+        if self.explicit_stops && !self.passed_the_stop {
+            if let Some(stop) = self.active_stop.clone() {
+                if pos >= stop.end {
+                    self.passed_the_stop = true;
+                    self.active_stop = None;
+                    self.stop_candidates.clear();
+                } else if pos + text.len() >= stop.end {
+                    if text.is_char_boundary(stop.end - pos) {
+                        self.passed_the_stop = true;
+                        self.active_stop = None;
+                        self.stop_candidates.clear();
+                    } else {
+                        self.active_stop = None;
+                    }
+                }
+            }
+            if !self.passed_the_stop
+                && self.active_stop.is_none()
+                && !self.stop_candidates.is_empty()
+            {
+                let whole_quoted = if quoted_before.is_some() {
+                    false
+                } else {
+                    self.quoted()
+                };
+                self.advance_tokenized_stops(pos, &text, quoted_before, whole_quoted);
+                if self
+                    .active_stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.end <= pos + text.len())
+                {
+                    self.passed_the_stop = true;
+                    self.active_stop = None;
+                    self.stop_candidates.clear();
+                }
+            }
+        } else if self.past_the_end
+            && !self.passed_the_stop
+            && !self.explicit_stops
+            && !self.format.extra_stop_tokens().is_empty()
+        {
+            if let Some(quoted) = quoted_before {
+                self.scan_extra_stop_unquoted(&text, quoted);
+            } else if !self.quoted() {
+                let _ = self.scan_extra_stop(&text);
+            }
         }
         match self.emits() {
             Emits::Content | Emits::Reasoning if self.format.is_trimmed(self.state) => {
@@ -1248,10 +1130,6 @@ impl Engine {
                 self.show(text, out);
             }
             Emits::Arguments => {
-                // The quote state follows the bytes of the call's JSON value alone, as the assembler
-                // names them: neither a named call's header before its marker, nor a list's text
-                // between calls or after its close, nor the surplus after an object is a JSON value,
-                // and a quote in any of them moves nothing.
                 let in_json = self.json_answer && self.json_syntax();
                 let Some(call) = &mut self.call else {
                     // An arguments state always has a call open; kept as content, not lost.
@@ -1305,8 +1183,6 @@ impl Engine {
         }
     }
 
-    /// Holds `text` of a stay in a state that hands a JSON call on, for [`Self::quote_handed`]
-    /// to read at once.
     fn hold_handed(&mut self, text: &str) {
         if self.handed.is_none() {
             let framed = self
@@ -1328,12 +1204,6 @@ impl Engine {
         }
     }
 
-    /// Steps the quote state over the held bytes that are the value of the JSON call this state
-    /// hands on, as the table's own assembler names them ([`CallAssembler::quote_value`]), its
-    /// events dropped: the reader that hands a call on stands inside a string exactly where the
-    /// table's reader does, so a quote in a header, between calls or behind the value moves
-    /// nothing here either. A cut changes nothing an assembler says, so the bytes of many pieces
-    /// read at once as they would piece by piece.
     fn quote_handed(&mut self) {
         let Some(handed) = &mut self.handed else {
             return;
@@ -1351,30 +1221,14 @@ impl Engine {
         handed.held.clear();
     }
 
-    /// Whether the syntax's calls are tags, so that a closing tag between a block's calls is
-    /// read as one ([`Self::wrapping_tags`]): the XML syntax's.
     fn reads_tags_between_calls(&self) -> bool {
         matches!(self.format.call_syntax(), Some(CallSyntax::Xml))
     }
 
-    /// Text between a block's calls of a syntax whose calls are tags. A closing tag there, with
-    /// no text before it since the last call, names nothing open, since no call is, and is
-    /// ignored ([`Self::stray_close`]); everything else is text where the template only wraps
-    /// ([`Self::wrapping`]), as under any syntax, a closing tag after text of the stay
-    /// included: the model is writing prose there, and a tag in it is the prose's. A tag is
-    /// read across pieces: from its `</` the bytes are held while they can still spell one, up
-    /// to [`HELD_TAG`] after the `<`, so where the deltas cut it changes nothing, and bytes that
-    /// spell none after all, or run past the bound, are the stay's text, in the run they stand
-    /// in.
     fn wrapping_tags<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
         let why = MalformedReason::TextBetweenCalls;
-        // Where the text of this piece not yet handed on starts, and where the tag being read
-        // began in it: a tag begun in an earlier piece has every byte so far held.
         let mut plain = 0;
         let mut began: Option<usize> = None;
-        // Whether prose was found in the run of this piece before a closing tag: once it is,
-        // no later tag of the piece asks again, and a run with none is handed on with the stray
-        // tag after it, so each byte is looked at once, however many tags follow it.
         let mut prose = false;
         for (at, c) in text.char_indices() {
             let spells = match self.stay.tag.as_mut() {
@@ -1398,9 +1252,6 @@ impl Engine {
                 }
             };
             if spells {
-                // A run past the bound is no tag's name: its bytes are the stay's text from
-                // here. Begun in this piece they stay in the run they stand in; held from an
-                // earlier one they go on as text.
                 if self
                     .stay
                     .tag
@@ -1419,11 +1270,7 @@ impl Engine {
             let here = began.take();
             let name = tag.strip_prefix('/').unwrap_or_default();
             if c == '>' && !name.is_empty() && !name.contains('/') {
-                // A whole closing tag. After text of the stay it is the prose's, where the
-                // model wrote it: begun in this piece it stays in the run it stands in, begun
-                // in an earlier one the bytes held go on as text.
                 let before = here.unwrap_or(plain);
-                // The run since `plain` is the stay's prose once a byte of it is not whitespace.
                 if !self.stay.begun && !prose && plain < before {
                     #[cfg(test)]
                     PROSE_ASKED.with(|asked| asked.set(asked.get() + before - plain));
@@ -1437,8 +1284,6 @@ impl Engine {
                     }
                     continue;
                 }
-                // With no text before it since the last call it names nothing open: the
-                // whitespace before it goes on, the tag is ignored.
                 if plain < before {
                     self.wrapping(part(&text, plain..before), why, out);
                 }
@@ -1446,8 +1291,6 @@ impl Engine {
                 plain = at + c.len_utf8();
                 continue;
             }
-            // No closing tag after all. Begun in this piece, its bytes stay in the run they
-            // stand in; begun in an earlier one, the bytes held are the stay's text.
             if here.is_none() {
                 self.wrapping(Cow::Owned(format!("<{tag}")), why, out);
                 plain = at;
@@ -1457,7 +1300,6 @@ impl Engine {
                 began = Some(at);
             }
         }
-        // What the piece ends on: text, or a tag still being read, whose bytes are held.
         let end = match (&self.stay.tag, began) {
             (Some(_), Some(began)) => began,
             (Some(_), None) => plain,
@@ -1468,12 +1310,6 @@ impl Engine {
         }
     }
 
-    /// A closing tag between a block's calls of the XML syntax, with no text before it since
-    /// the last call: it names nothing open, since no call is, and is ignored as that syntax
-    /// ignores one between a call's members. It is counted by a
-    /// `Malformed { StrayClosingTag }` event of no bytes, the reason the XML syntax alone
-    /// gives, and its own bytes leave as a malformed call's, never content. The run the stay
-    /// held before it is the template's spacing around a tag, dropped as at any tag.
     fn stray_close(&mut self, tag: String, out: &mut Events) {
         self.end_stay(out);
         out.push(Event::Malformed {
@@ -1486,10 +1322,6 @@ impl Engine {
         });
     }
 
-    /// The bytes of a tag a wrapping stay was still reading when the stay ends or a marker the
-    /// table ignores arrives: they spelled no closing tag, and are the stay's text. Only a
-    /// wrapping stay of the XML syntax ever holds one, so its callers ask first, and every
-    /// other stay and table pays one test of a field for it.
     fn release_held_tag(&mut self, out: &mut Events) {
         if let Some(tag) = self.stay.tag.take() {
             self.wrapping(
@@ -1500,7 +1332,6 @@ impl Engine {
         }
     }
 
-    /// Text of the content or reasoning state the engine is in, as the client sees it.
     fn show<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
         let counted = self.tokens.text(text);
         if self.emits() == Emits::Reasoning {
@@ -1511,9 +1342,6 @@ impl Engine {
         }
     }
 
-    /// Text in a trimmed stay: whitespace before the stay's first other character is dropped as it
-    /// arrives; a run of it after the last one is held, and released as the state's text before
-    /// more text that is not whitespace.
     fn trimmed<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
         let mut from = 0;
         if !self.stay.begun {
@@ -1540,13 +1368,6 @@ impl Engine {
         self.hold(&text[from + body..]);
     }
 
-    /// Text at the start of a content stay, before the stay's first character that is not
-    /// whitespace: the whitespace is held, since what follows says whose it is. Text makes it
-    /// the text's, released as content before it; the stay ending without text makes it the
-    /// template's spacing (between a thought's close and the first call, between two calls,
-    /// after a thought nothing follows), dropped. The whole answer's message shows no content
-    /// for whitespace alone, and a stream that showed it as it arrived carried what the whole
-    /// answer does not.
     fn lead<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
         let body = text.trim_start_matches(is_strip_space);
         let lead = text.len() - body.len();
@@ -1559,7 +1380,6 @@ impl Engine {
         self.show(part(&text, lead..text.len()), out);
     }
 
-    /// Holds `space`, a run of whitespace, after what the stay holds.
     fn hold(&mut self, space: &str) {
         if space.is_empty() {
             return;
@@ -1570,8 +1390,6 @@ impl Engine {
         }
     }
 
-    /// The run the stay held is the state's text: the whitespace is shown, and an ignored
-    /// terminal among it is dropped in its place.
     fn release_stay(&mut self, out: &mut Events) {
         if self.stay.tag.is_some() {
             self.release_held_tag(out);
@@ -1590,15 +1408,10 @@ impl Engine {
         }
     }
 
-    /// The stay ends: the run it held is the template's and is dropped, a trimmed stay's run
-    /// after its last text as much as a lead no text followed, and the run a wrapping stay held
-    /// after its last text, the template's spacing before the terminal that ended the stay.
     fn end_stay(&mut self, out: &mut Events) {
         if self.stay.tag.is_some() {
             self.release_held_tag(out);
         }
-        // A content or reasoning stay's run is whitespace the format treats as structural; a
-        // wrapping stay's is the template's wrapping, as it is before the stay's first text.
         let spacing = match self.emits() {
             Emits::Content | Emits::Reasoning => DropReason::Whitespace,
             Emits::Arguments | Emits::Wrapper => DropReason::Wrapper,
@@ -1615,15 +1428,6 @@ impl Engine {
         }
     }
 
-    /// Text where the template only wraps: after a call's object and before its closing terminal,
-    /// or between a block's calls. Whitespace before the stay's first other text is the template's
-    /// and is dropped as it arrives; each run of anything else is malformed with `why`, with the
-    /// whitespace held since the last such run in front of it, which is the model's, between two
-    /// pieces of its text ([`release_between`], the rule every reader of such text states); the
-    /// whitespace after a run is held, the next run's when one follows and the template's spacing
-    /// before the terminal that ends the stay otherwise, which [`Self::end_stay`] drops. One event
-    /// per run, so a reader that counts the reason counts as before, and classifying run by run
-    /// keeps the result the same wherever the chunks were cut.
     fn wrapping<'d>(&mut self, surplus: Cow<'d, str>, why: MalformedReason, out: &mut Events<'d>) {
         for (range, space) in runs_at(&surplus) {
             if space {
@@ -1642,9 +1446,6 @@ impl Engine {
         }
     }
 
-    /// The run a wrapping stay held, as text follows it: the whitespace is the text's and comes
-    /// back to stand in front of it; a terminal the table ignores among it is dropped in its
-    /// place, the whitespace before it released on its own, so every byte keeps its order.
     fn held_before_text(&mut self, why: MalformedReason, out: &mut Events) -> String {
         let mut before = String::new();
         for held in std::mem::take(&mut self.stay.held) {
@@ -1662,10 +1463,6 @@ impl Engine {
         before
     }
 
-    /// A piece of text where the template only wraps, released as the rule has it
-    /// ([`release_between`]) with `before`, the whitespace held in front of it, and counted;
-    /// text released begins the stay. The engine carries nothing before the stay's first text,
-    /// which it dropped as it arrived, so the piece keeps its borrow on the delta there.
     fn release_wrapping<'d>(
         &mut self,
         before: &mut String,
@@ -1683,25 +1480,13 @@ impl Engine {
         self.stay.begun = released;
     }
 
-    /// A terminal arrived: move where the table says, or keep it as text where the model put it.
-    /// A terminal the table ignores is dropped where it stands, and moves nothing: inside a call
-    /// whose assembler holds bytes it is placed where it arrived once the bytes around it leave
-    /// ([`Region`]), and in a stay's held run (a trimmed stay's tail, a content stay's lead, the
-    /// run a wrapping stay holds after its text) it keeps its place among them; the separator
-    /// that closers are dropped behind is held in content, so the closer after it is known
-    /// ([`Format::drops_closers_behind`]). Inside the JSON
-    /// a request's schema forces it is the value's text
-    /// ([`CallAssembler::markers_are_text`]).
     fn terminal(&mut self, index: usize, out: &mut Events) {
         if self.quoted() {
-            // Inside a string of the JSON answer: the answer's text, no row and no count, a
-            // terminal the table ignores included ([`Self::reads_json_answer`]).
             let text = self.format.terminal_text(index).to_string();
             self.text(Cow::Owned(text), out);
             return;
         }
         if self.format.ignored(index) {
-            // A tag a wrapping stay was reading ends at the marker: its bytes came before.
             if self.stay.tag.is_some() {
                 self.release_held_tag(out);
             }
@@ -1710,6 +1495,8 @@ impl Engine {
                 self.text(Cow::Owned(text), out);
                 return;
             }
+            self.parsed += text.len();
+            self.advance_tokenized_stops_range(self.parsed);
             let emits = self.emits();
             if emits == Emits::Arguments {
                 if let Some(call) = &mut self.call {
@@ -1723,10 +1510,6 @@ impl Engine {
                     }
                 }
             }
-            // Inside a stay's held run, the terminal keeps its place among the bytes held. The
-            // one that closers are dropped behind waits there in the table's own content, so
-            // that a closer right behind it is known ([`Self::behind_the_guard`]); the next
-            // piece places it, as any held terminal.
             if self.stay.held.is_empty() {
                 if emits == Emits::Content
                     && self.format.closer_guard() == Some(index)
@@ -1749,30 +1532,29 @@ impl Engine {
             });
             return;
         }
+        let is_stop = self.past_the_end
+            && !self.explicit_stops
+            && self.format.is_stop_token(self.format.terminal_text(index));
+        self.terminal_step(index, out);
+        if is_stop {
+            self.passed_the_stop = true;
+            self.stop_tail.clear();
+        }
+    }
+
+    fn terminal_step(&mut self, index: usize, out: &mut Events) {
         let Some(next) = self
             .format
             .next_after_text(self.state, index, self.stay.begun)
         else {
-            // No row leads out on it: the marker is the state's text, as the model wrote it.
-            // Where that text is the table's own content, a `Malformed` event of no bytes stands
-            // before it, so a reader counts a frame the table did not read and no byte moves; in
-            // a thought the marker is the thought's text alone, as a table may read a thought's
-            // opener there (a turn anchor's table), and so it stays in a state a request's
-            // variant made content, where the table counted none (a thought's marker is the
-            // thought's text, a call's header the call's); where the template discards the
-            // state's text it is dropped as the text is. The run the stay holds (a lead, a
-            // trimmed tail) is the text's, as the marker's text would release it: released
-            // first, so the event stands right before the marker.
             let text = self.format.terminal_text(index).to_string();
             if self.emits() == Emits::Content
                 && !self.format.is_framing(self.state)
                 && !self.format.is_remade(self.state)
             {
                 if self.behind_the_guard(index) {
-                    // A closer the table drops behind its separator, right behind it: the
-                    // template's markup and no text the model meant, dropped in its place with
-                    // the separator ([`Format::drops_closers_behind`]). With nothing undecided
-                    // before the separator both leave now, so the run holds one slot at most.
+                    self.parsed += text.len();
+                    self.advance_tokenized_stops_range(self.parsed);
                     if self.stay.held.len() == 1 {
                         self.end_stay(out);
                         out.push(Event::Dropped {
@@ -1794,25 +1576,154 @@ impl Engine {
             return;
         };
         if self.format.leading_next(self.state, index).is_some() {
-            // A boundary closer does not end the content stay: keep it among the held
-            // whitespace so later text or a call decides the whitespace's ownership. Behind
-            // a lone held separator of a table that drops closers behind one, the separator
-            // leaves first, so the run holds one slot at most.
+            // A boundary closer joins the held run instead of ending the stay, so later text or a
+            // call decides who owns the held whitespace.
+            let text = self.format.terminal_text(index).to_string();
+            self.parsed += text.len();
+            self.advance_tokenized_stops_range(self.parsed);
             if self.format.closer_guard().is_some() {
                 self.drop_held_terminals(out);
             }
-            self.stay
-                .held
-                .push(Held::Ignored(self.format.terminal_text(index).to_string()));
+            self.stay.held.push(Held::Ignored(text));
             self.state = next;
             return;
         }
         self.take_row(index, next, None, out);
     }
 
-    /// Whether terminal `index`, which no row reads here, is a closer the table drops behind its
-    /// separator, and the separator is the last thing the stay holds, right before it. Asked of
-    /// a marker out of place alone, so it stays out of the terminal's own path.
+    fn advance_tokenized_stops(
+        &mut self,
+        pos: usize,
+        text: &str,
+        quoted_before: Option<Quoted>,
+        whole_quoted: bool,
+    ) {
+        if !self.explicit_stops || self.passed_the_stop || self.active_stop.is_some() {
+            return;
+        }
+        let end_pos = pos + text.len();
+        let mut quoted = quoted_before;
+        let mut q_at = 0;
+        while let Some(cand) = self.stop_candidates.front().cloned() {
+            if cand.start >= end_pos {
+                break;
+            }
+            self.stop_candidates.pop_front();
+            if cand.start >= pos && !text.is_char_boundary(cand.start - pos) {
+                continue;
+            }
+            if cand.end >= pos && cand.end <= end_pos && !text.is_char_boundary(cand.end - pos) {
+                continue;
+            }
+            let in_string = if let Some(q) = quoted.as_mut() {
+                let rel = cand.start.saturating_sub(pos);
+                if rel > q_at {
+                    q.advance(&text[q_at..rel]);
+                    q_at = rel;
+                }
+                q.in_string
+            } else {
+                whole_quoted
+            };
+            if !in_string {
+                self.active_stop = Some(cand);
+                return;
+            }
+        }
+    }
+
+    fn advance_tokenized_stops_range(&mut self, end_pos: usize) {
+        if !self.explicit_stops || self.passed_the_stop {
+            return;
+        }
+        if let Some(stop) = &self.active_stop {
+            if stop.end <= end_pos {
+                self.passed_the_stop = true;
+                self.active_stop = None;
+                self.stop_candidates.clear();
+            }
+            return;
+        }
+        if let Some(cand) = self.stop_candidates.front().cloned() {
+            if cand.start >= end_pos {
+                return;
+            }
+            self.stop_candidates.pop_front();
+            if cand.end <= end_pos {
+                self.passed_the_stop = true;
+                self.stop_candidates.clear();
+            } else {
+                self.active_stop = Some(cand);
+            }
+        }
+    }
+
+    fn scan_extra_stop_unquoted(&mut self, text: &str, mut quoted: Quoted) {
+        let mut run_start = (!quoted.in_string).then_some(0);
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            if quoted.in_string {
+                if quoted.escaped {
+                    quoted.escaped = false;
+                } else if byte == b'\\' {
+                    quoted.escaped = true;
+                } else if byte == b'"' {
+                    quoted.in_string = false;
+                    run_start = Some(i + 1);
+                }
+            } else if byte == b'"' {
+                if let Some(start) = run_start.take() {
+                    if start < i && self.scan_extra_stop(&text[start..i]).is_some() {
+                        return;
+                    }
+                }
+                self.stop_tail.clear();
+                quoted.in_string = true;
+            }
+        }
+        if let Some(start) = run_start {
+            if start < text.len() {
+                let _ = self.scan_extra_stop(&text[start..]);
+            }
+        }
+    }
+
+    fn scan_extra_stop(&mut self, text: &str) -> Option<usize> {
+        let stops = self.format.extra_stop_tokens();
+        if stops.is_empty() || text.is_empty() {
+            return None;
+        }
+        if self.stop_tail.is_empty() {
+            if let Some(end) = stops
+                .iter()
+                .filter_map(|stop| Some(text.find(stop.as_str())? + stop.len()))
+                .min()
+            {
+                self.passed_the_stop = true;
+                return Some(end);
+            }
+            let keep = longest_stop_prefix_suffix(text, stops);
+            if keep > 0 {
+                self.stop_tail.push_str(&text[text.len() - keep..]);
+            }
+            return None;
+        }
+        let before = self.stop_tail.len();
+        self.stop_tail.push_str(text);
+        if let Some(end) = stops
+            .iter()
+            .filter_map(|stop| Some(self.stop_tail.find(stop.as_str())? + stop.len()))
+            .min()
+        {
+            self.passed_the_stop = true;
+            self.stop_tail.clear();
+            return Some(end - before);
+        }
+        let keep = longest_stop_prefix_suffix(&self.stop_tail, stops);
+        let cut = self.stop_tail.len() - keep;
+        self.stop_tail.drain(..cut);
+        None
+    }
+
     #[inline(never)]
     fn behind_the_guard(&self, index: usize) -> bool {
         self.format.dropped_behind_guard(index)
@@ -1825,11 +1736,6 @@ impl Engine {
             })
     }
 
-    /// A lone ignored terminal the stay holds, nothing undecided before it, is dropped now, in
-    /// its place, as the stay would drop it: the separator that closers are dropped behind is
-    /// about to be held, and only the last one stands before a closer, so a run of separators
-    /// holds one at a time. Behind anything else the run is held as it was, and the test looks
-    /// at the run's one slot, never along it, so a long run costs no walk per separator.
     #[cold]
     #[inline(never)]
     fn drop_held_terminals(&mut self, out: &mut Events) {
@@ -1838,11 +1744,6 @@ impl Engine {
         }
     }
 
-    /// Takes the row that terminal `index` makes from this state into `next`, entering a call
-    /// state with `call` when it is given and with a new call of the syntax otherwise. The call's
-    /// remaining events come before the terminal that closed it, so the events' bytes stay in the
-    /// output's order; a new call before the previous one closed finishes what arrived, then
-    /// starts. A call syntax may take the terminal as the call's end.
     fn take_row(
         &mut self,
         index: usize,
@@ -1851,15 +1752,11 @@ impl Engine {
         out: &mut Events,
     ) {
         let terminal = self.format.terminal_text(index).to_string();
-        // A shown marker is text the client sees, but for a marker of the message frame that
-        // keeps the engine inside a thought: that one is framing of the thought and goes with
-        // it, as a marker not shown.
+        self.parsed += terminal.len();
         let shows = self.format.shown(index)
             && !(self.format.frames_messages(index)
                 && self.emits() == Emits::Reasoning
                 && self.format.emits(next) == Emits::Reasoning);
-        // A lead held before a shown marker is the text's. Any other row ends the stay without
-        // text after the held run, which is the template's.
         if shows && !self.format.is_trimmed(self.state) {
             self.release_stay(out);
         } else {
@@ -1871,7 +1768,6 @@ impl Engine {
         if !taken {
             let text = self.tokens.text(terminal);
             if shown {
-                // A marker of a channel the request does not separate: the client sees it.
                 out.push_content(text);
             } else {
                 out.push(Event::Dropped {
@@ -1880,21 +1776,18 @@ impl Engine {
                 });
             }
         }
+        self.stop_tail.clear();
+        self.advance_tokenized_stops_range(self.parsed);
         self.enter_with(next, call, out);
-        // The stay a shown marker begins has its text already: whitespace after it is content as
-        // it would be after any other text.
         if shown && !self.format.is_trimmed(next) {
             self.stay.begun = true;
         }
     }
 
-    /// Moves into state `next`, with the reasoning events and the call that come with the move.
     fn enter(&mut self, next: usize, out: &mut Events) {
         self.enter_with(next, None, out);
     }
 
-    /// Moves into state `next`, a call state entered with `call` when it is given and with a new
-    /// call of the syntax otherwise.
     fn enter_with(&mut self, next: usize, call: Option<Box<dyn CallAssembler>>, out: &mut Events) {
         let (from, to) = (self.emits(), self.format.emits(next));
         if from == Emits::Reasoning && to != Emits::Reasoning {
@@ -1910,8 +1803,6 @@ impl Engine {
         if to == Emits::Content || (to == Emits::Arguments && self.json_syntax()) {
             self.quoted = Quoted::default();
         }
-        // A handed call ends with its stay, as the table's call does with its region, and the
-        // bytes it still held with it: the quote state of the stay is read no more.
         self.handed = None;
         self.state = next;
         self.stay = Stay::default();
@@ -1924,8 +1815,6 @@ impl Engine {
         self.call = Some(self.new_call());
     }
 
-    /// The assembler of the next call of the syntax: `framed` says whether a row of the table
-    /// enters the arguments state, so markers frame the region.
     fn new_call(&self) -> Box<dyn CallAssembler> {
         let framed = self
             .format
@@ -1934,7 +1823,6 @@ impl Engine {
         self.assemble(self.format.call_syntax().copied(), framed)
     }
 
-    /// The assembler of one call of `syntax`, with the request's options said to it.
     fn assemble(&self, syntax: Option<CallSyntax>, framed: bool) -> Box<dyn CallAssembler> {
         let mut call = assembler(
             syntax,
@@ -1953,17 +1841,10 @@ impl Engine {
         call
     }
 
-    /// Ends the call region: the assembler closes what arrived, and the result says whether it took
-    /// `terminal`, the bytes that closed the region, as the call's end. A region its terminal
-    /// closed, or the stop closed where the table's stop row stands for the marker, reports
-    /// leftover bytes as a block without a complete call; `UnterminatedRegion` is kept for a
-    /// region the end of the stream cut.
     fn close_call(&mut self, closed: Closed, terminal: &str, out: &mut Events) -> bool {
         let Some(mut call) = self.call.take() else {
             return false;
         };
-        // The whitespace after the region's last call is the template's: it leaves as wrapping,
-        // counted once where every call event is, and among ignored terminals it keeps its place.
         let trailing = call.trailing_whitespace();
         if !trailing.is_empty() {
             let dropped = Event::Dropped {
@@ -1974,15 +1855,12 @@ impl Engine {
         }
         let mut finished: Events<'static> = std::mem::take(&mut self.scratch);
         let mut as_marker = closed == Closed::Marker;
-        // Asked before the ending takes the call: whether the output's end is the call's own.
         let own_end = closed != Closed::Marker
             && call.ends_with_the_output(closed == Closed::Cut, &self.declared);
         let taken = match closed {
             Closed::Marker => call.close(terminal, &mut finished),
             Closed::Stop => {
-                // The stop token that closes the call is hidden, so the call's end has no bytes. A
-                // shaped call of one JSON value or object needs its trailer to end where the
-                // stream does; tagged parameters close wherever it stands.
+                // The stop token that closes the call is hidden, so the call's end has no bytes.
                 as_marker = self.format.stop_closes(self.state) && call.closes("");
                 call.stop(as_marker, &mut finished);
                 false
@@ -1995,11 +1873,6 @@ impl Engine {
         if taken {
             self.region.fed += terminal.len();
         }
-        // How a call this ending closes ended ([`CallEnd`]): the model's own doing where its
-        // marker closed the region, the stop stands for the marker, or the output's end is the
-        // end of a call whose syntax has no delimiter and whose value is whole there; else the
-        // stop or the cut that found it open. A call that ended inside the region ended before
-        // this, closed.
         let ended = match closed {
             Closed::Marker => CallEnd::Closed,
             Closed::Stop | Closed::Cut if own_end => CallEnd::Closed,
@@ -2021,7 +1894,6 @@ impl Engine {
         };
         self.push_call_events(finished.consume().map(closed_by_marker), out);
         self.scratch = finished.recycle();
-        // An ignored terminal no event carried out leaves here, before the region's close.
         for (_, marker) in std::mem::take(&mut self.region.carried) {
             out.push(Event::Dropped {
                 text: self.tokens.text(marker),
@@ -2032,15 +1904,8 @@ impl Engine {
         taken
     }
 
-    /// Tools up to this many are searched by name at each call's start as they are; more are
-    /// indexed once per output at the first call's start and the index is searched. Measured on
-    /// the crate's bench subjects (two tools, two calls), the direct search is free, and the one
-    /// allocation an index costs moved the allocator's consolidation into the read.
     const NAMES_SEARCHED_DIRECTLY: usize = 16;
 
-    /// Whether the request declares a function named `name`: up to
-    /// [`Self::NAMES_SEARCHED_DIRECTLY`] tools, as they are; more, by the index built once per
-    /// output at the first call's start. Asked only when the request declares tools at all.
     fn declares(&mut self, name: &str) -> bool {
         let tools = self.declared.tools();
         if tools.len() <= Self::NAMES_SEARCHED_DIRECTLY {
@@ -2057,14 +1922,6 @@ impl Engine {
             .is_ok()
     }
 
-    /// Pushes a call's events with their tokens counted, and counts each call that starts: the
-    /// index the next call takes, and `Finish::tool_calls`. A syntax that writes several calls in
-    /// one region starts each of them here. A call that names a function the request did not
-    /// declare is announced first, by a `Malformed { UnknownTool }` event of no bytes right before
-    /// its start, so a reader counts it at its offset; the call goes out as the syntax read it, and
-    /// a request that declares no tools is not asked. An event's bytes are counted as carried out
-    /// of the region, with the ignored terminals that arrived among them placed where they
-    /// arrived.
     fn push_call_events<'d>(
         &mut self,
         events: impl IntoIterator<Item = Event<'d>>,
@@ -2075,8 +1932,6 @@ impl Engine {
                 index, id, name, ..
             } = &mut event
             {
-                // The id a header carries stands unless this output gave it already: a repeat
-                // gives way to the id minted for the call, so a response's ids stay distinct.
                 if self.format.call_id_source() == CallId::Header
                     && !self.given_ids.insert(id.clone())
                 {
@@ -2096,15 +1951,7 @@ impl Engine {
         }
     }
 
-    /// Pushes `event` with its tokens counted and the ignored terminals that arrived among the
-    /// bytes it carries placed where they arrived, and counts its bytes as carried out of the
-    /// region. A call's event has them spliced into its source, which no client reads; a text
-    /// event is split around them, each terminal a `Dropped { Wrapper }` event of its own, so that
-    /// none joins text a client reads (a syntax that hands held bytes back as content, as the bare
-    /// list does). Nearly every event has nothing among its bytes and goes out as it is, without
-    /// a list of its own.
     fn push_carried_out<'d>(&mut self, mut event: Event<'d>, out: &mut Events<'d>) {
-        // An event without text has no tokens to count and goes out as it came.
         let Some(text) = event_text(&mut event) else {
             out.push(event);
             return;
@@ -2181,11 +2028,6 @@ impl Engine {
         }
     }
 
-    /// Where the prompt leaves the engine: the table's replay of it ([`Format::replayed`], which
-    /// [`Format::reasoning_open`] reads too), from the turn opener the table names or after
-    /// its last turn anchor, the turn's first piece deciding its start where the table has a start
-    /// row. An arguments state is not entered from the prompt: the engine rests where the turn
-    /// started.
     fn seed(&mut self, prompt: &str, out: &mut Events) {
         let Replay {
             state,
@@ -2200,13 +2042,6 @@ impl Engine {
         self.stay.begun = begun;
     }
 
-    /// Whether `text`, a piece at the end of the output, is a tag the end cut short: one that
-    /// begins with a whole structural token and is the beginning of a terminal the state has a
-    /// row for (`<|close|>message` with no `<|sep|>` after it), which the model cannot have
-    /// written as text. A shaped call's header still being read takes every byte, and so does a
-    /// call that holds every marker as its text ([`Self::call_holds_markers`]): the bytes the
-    /// output ended on are the value's, as the whole marker would be; and a tail inside a string
-    /// of a JSON answer is the answer's text ([`Self::reads_json_answer`]).
     fn cut_tag(&mut self, text: &str) -> bool {
         self.pending.is_none()
             && !self.call_holds_markers()
@@ -2215,11 +2050,9 @@ impl Engine {
             && self.format.is_cut_tag(self.state, text, self.stay.begun)
     }
 
-    /// A tag the end cut short is dropped as the whole tag would have been. Inside a call the
-    /// assembler still holds the call's bytes, which came before the tail: the call ends first, as
-    /// the stream's end ends it (`closed`: the model's own stop, or a cut), so every byte leaves
-    /// in order.
     fn drop_cut_tag(&mut self, text: String, closed: Closed, out: &mut Events) {
+        self.parsed += text.len();
+        self.advance_tokenized_stops_range(self.parsed);
         self.end_stay(out);
         if self.emits() == Emits::Arguments {
             self.close_call(closed, "", out);
@@ -2231,15 +2064,11 @@ impl Engine {
     }
 
     fn end(&mut self, finish: EngineFinish, out: &mut Events) {
-        // The model's own end of output is a call's third ending; any other finish is a cut. A
-        // call still open ends so, whether the tail cut a tag short or not.
         let closed = if matches!(finish, EngineFinish::Stop) {
             Closed::Stop
         } else {
             Closed::Cut
         };
-        // What the scanner held back as a possible terminal is text now that no more bytes come,
-        // except a tag the end cut short.
         let scanned = self.scanner.finish();
         self.run(&scanned, Some(closed), out);
         self.scanner.reclaim(scanned);
@@ -2252,6 +2081,7 @@ impl Engine {
             Emits::Content | Emits::Wrapper => {}
         }
         self.state = 0;
+        debug_assert_eq!(self.parsed, self.tokens.received());
         self.tokens.finish(out);
         let reason = match finish {
             EngineFinish::Stop => FinishReason::Stop,
@@ -2271,7 +2101,6 @@ impl Engine {
     }
 }
 
-/// The bytes a piece stands for.
 fn piece_text<'p>(format: &'p Format, piece: &'p Piece<'_>) -> &'p str {
     match piece {
         Piece::Text(text) => text,
@@ -2279,13 +2108,10 @@ fn piece_text<'p>(format: &'p Format, piece: &'p Piece<'_>) -> &'p str {
     }
 }
 
-/// The pieces of a scan, owned: what a scan that reads again gives stands in the queue past the
-/// bytes it was read from.
 fn owned(scanned: &Scanned<'_>) -> Vec<Piece<'static>> {
     scanned.pieces().map(Piece::into_owned).collect()
 }
 
-/// Whether `pieces` are text and then the terminal at `index`, their last.
 fn ends_at_terminal(pieces: &[Piece<'_>], index: usize) -> bool {
     matches!(
         pieces.split_last(),
@@ -2294,7 +2120,6 @@ fn ends_at_terminal(pieces: &[Piece<'_>], index: usize) -> bool {
     )
 }
 
-/// The bytes the header of `moved` holds, to read again: its terminal opened no call.
 fn header_bytes(moved: Option<Pending>) -> Option<String> {
     moved.map(|moved| moved.call.into_header_bytes())
 }
@@ -2319,6 +2144,22 @@ impl Parser for Engine {
                 self.stage = Stage::Streaming;
                 self.generated = true;
                 self.tokens.note(text, spans);
+                if self.past_the_end
+                    && !self.passed_the_stop
+                    && self.explicit_stops
+                    && !self.tokens.counting()
+                {
+                    if self
+                        .active_stop
+                        .as_ref()
+                        .is_some_and(|stop| self.parsed >= stop.end)
+                    {
+                        self.passed_the_stop = true;
+                    }
+                    self.explicit_stops = false;
+                    self.stop_candidates.clear();
+                    self.active_stop = None;
+                }
                 // A delta that is text whole, with no header pending, is taken as the one piece
                 // the scan would make of it, without the scan and the piece.
                 if self.pending.is_none() && self.scanner.reads_as_text(text) {
@@ -2951,7 +2792,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The events of `output` after `prompt`, ended by a stop.
     fn run_after(format: Format, prompt: &str, output: &str) -> Vec<Event<'static>> {
         let mut engine = Engine::with_call_ids(Arc::new(format), weather_declared(), ids());
         let mut out = Events::new();
@@ -2974,8 +2814,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The events of `output` after `prompt` on `format`, with `declared` the request's tools,
-    /// ended by a stop.
     fn read_with(
         format: &Arc<Format>,
         declared: Declared,
@@ -3016,7 +2854,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// Where the `UnknownTool` events stand among `events`.
     fn unknown_tool_at(events: &[Event]) -> Vec<usize> {
         events
             .iter()
@@ -3037,10 +2874,6 @@ mod tests {
     #[test]
     fn a_call_to_a_function_the_request_did_not_declare_is_announced_before_its_start_on_every_syntax(
     ) {
-        // Four syntaxes: keyed tags, JSON between tags, the turn's Python list and the JSON list.
-        // A declared name: no event. An undeclared or a misspelled one: one `UnknownTool` event of
-        // no bytes right before the call's start, the call itself as the syntax read it, at every
-        // cut of the output. A request without tools is not asked.
         type Written = fn(&str) -> String;
         let cases: [(&str, Format, &str, Written); 4] = [
             ("glm", glm(), "<|assistant|><think>", |name| {
@@ -3154,9 +2987,6 @@ mod tests {
 
     #[test]
     fn a_request_with_many_tools_has_them_indexed_once_and_every_name_found_by_the_index() {
-        // More tools than a call's start searches directly, declared in reverse order of their
-        // names: the index built at the first call finds each declared name, and a name between
-        // two declared ones, or past the last, is announced.
         let count = Engine::NAMES_SEARCHED_DIRECTLY + 4;
         let tools: Vec<Tool> = (0..count)
             .rev()
@@ -3201,7 +3031,6 @@ mod tests {
                 "{name:?}: {events:?}"
             );
         }
-        // Two calls in one output share the index: built once, both names found.
         let output = format!(
             "{}<tool_call>tool_19<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call>",
             written("tool_03")
@@ -3214,7 +3043,6 @@ mod tests {
         ));
     }
 
-    /// Each call's arguments as the client joins them, and the bytes of each call's end.
     fn calls(events: &[Event]) -> Vec<(String, Option<String>)> {
         let mut calls: Vec<(String, Option<String>)> = Vec::new();
         for event in events {
@@ -3265,11 +3093,6 @@ mod tests {
 
     #[test]
     fn without_the_row_a_stop_ends_the_call_as_the_marker_would_and_says_so() {
-        // The model's own end of output inside a call under a table with no stop row: the
-        // template writes the closing marker the model skipped, so the call ends as that marker
-        // would end it, the object closed, and one `Malformed { OpenAtTheStop }` event of no
-        // bytes stands before the closing brace. A cut, by the token limit or an abort, leaves
-        // the call open as before and says `UnterminatedRegion`.
         let events = run(glm(), LAST_CALL, EngineFinish::Stop);
         assert_eq!(
             calls(&events),
@@ -3307,11 +3130,6 @@ mod tests {
         }
     }
 
-    /// Every call's end says who ended it. The model's own closing marker closes it, and so
-    /// does the stop where the table's stop row stands for the marker the stop decoder hides;
-    /// without the row the stop found the call open, whatever the syntax closed for the model;
-    /// the token limit and an abort cut it. Only the call the output's end found open ends as
-    /// stopped or cut: the call before it closed at its own marker.
     #[test]
     fn a_calls_end_says_who_ended_it() {
         let whole = format!("{LAST_CALL}</tool_call>");
@@ -3323,7 +3141,6 @@ mod tests {
         assert_eq!(endings(&with_row), [(0, CallEnd::Closed)]);
         let stopped = run(glm(), LAST_CALL, EngineFinish::Stop);
         assert_eq!(endings(&stopped), [(0, CallEnd::Stop)]);
-        // The syntax closed the object for the model and said so.
         assert_eq!(
             malformed(&stopped),
             [(String::new(), MalformedReason::OpenAtTheStop)]
@@ -3365,8 +3182,6 @@ mod tests {
 
     #[test]
     fn a_stop_closes_the_call_as_its_closing_marker_would_wherever_it_stands() {
-        // Inside an integer, between two parameters and inside a key: the call ends as
-        // `</tool_call>` there would end it, with no bytes for the end.
         for output in [
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>\
              <arg_key>days</arg_key><arg_value>2",
@@ -3396,10 +3211,6 @@ mod tests {
             );
             assert_eq!(bytes(&stopped), output);
         }
-        // Inside a string the stop closes the string too: the model wrote nothing after the
-        // value's bytes, so they are the value whole, and the one word of no bytes before the
-        // closing quote says the stop closed it, under the row as without it; the marker closes
-        // it the same way, under its own word.
         let output = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Par";
         for format in [glm().closes_at_stop("call"), glm()] {
             let events = run(format, output, EngineFinish::Stop);
@@ -3447,10 +3258,6 @@ mod tests {
         }
     }
 
-    /// Muse Glimmer's messages, spelled from the response template of
-    /// `meta-models/Muse-Glimmer-30B` (its `tokenizer_config.json`): a thought addressed to the
-    /// model itself, an answer addressed to the user, and nothing kept outside them. The calls are
-    /// left out here.
     fn muse(framing: bool) -> Format {
         let format = Format::new("muse")
             .terminal("thought", "to=self<|message|>")
@@ -3472,7 +3279,6 @@ mod tests {
         }
     }
 
-    /// The text of the events of one kind: content, reasoning, dropped as wrapping, and malformed.
     fn kinds(events: &[Event]) -> [String; 4] {
         let mut kinds: [String; 4] = Default::default();
         for event in events {
@@ -3512,7 +3318,6 @@ mod tests {
             );
             assert_eq!(malformed, "", "{finish:?}");
             assert_eq!(bytes(&events), output);
-            // Without the row the text outside is the answer's.
             let [content, ..] = kinds(&run(muse(false), output, finish.clone()));
             assert_eq!(
                 content, " junk <|eom|><|start|>assistant It is sunny. after",
@@ -3523,8 +3328,6 @@ mod tests {
 
     #[test]
     fn a_quote_in_framing_text_moves_no_json_answer_state() {
-        // The template discards the text outside the message: a quote there is not the answer's,
-        // so the opener after it takes its row and the answer stands, whole and at every cut.
         let output = "junk \"to=user<|message|>{\"ok\":true}<|eot|>";
         for cut in 0..=output.len() {
             let mut engine = Engine::new(muse(true), weather_declared()).reads_json_answer();
@@ -3567,7 +3370,6 @@ mod tests {
 
     #[test]
     fn what_the_scanner_held_in_a_framing_state_is_dropped_at_every_finish() {
-        // A marker the end cut short, and text that only looked like the start of one.
         for (output, held) in [
             (
                 "to=self<|message|>Plan.<|eom|><|start|>assistant to=us",
@@ -3593,11 +3395,6 @@ mod tests {
         }
     }
 
-    /// Prose where the template only wraps, between a block's two calls: the words keep the
-    /// model's whitespace between them, one `Malformed { TextBetweenCalls }` event per word with
-    /// the whitespace before it; the whitespace right after the first call's close and the run
-    /// before the next call's opener are the template's, dropped; the same whole, at every cut
-    /// and one character at a time.
     #[test]
     fn prose_between_two_calls_keeps_the_models_whitespace_between_its_words() {
         let format = Format::new("block")
@@ -3646,12 +3443,6 @@ mod tests {
         );
     }
 
-    /// Text after a call's object, before the call's closing marker: the words keep the model's
-    /// whitespace between them, one `Malformed { TextAfterTheArguments }` event per word with the
-    /// whitespace before it; the whitespace right after the object and the run before the marker
-    /// are the template's; a terminal the table ignores inside the held run keeps its place; the
-    /// same whole, at every cut and one character at a time. A stream that ends there drops the
-    /// held run as the template's and loses no word.
     #[test]
     fn text_after_a_calls_object_keeps_the_models_whitespace_between_its_words() {
         let format = qwen3(CallSyntax::Json);
@@ -3668,9 +3459,6 @@ mod tests {
             wrapping_words(&events, MalformedReason::TextAfterTheArguments),
             ["please", " note", " this", " and", " that"]
         );
-        // A terminal the table ignores inside the whitespace the stay holds keeps its place, the
-        // model's whitespace around it in events of its own, and the run before the marker is the
-        // template's with the terminal in it.
         let separated = format.clone().ignores("sep", "|");
         let output = format!("<tool_call>\n{object}\nplease | note |\n</tool_call>");
         let [_, _, dropped, malformed] = same_at_every_cut(&separated, "", &output);
@@ -3705,7 +3493,6 @@ mod tests {
                 (false, "</tool_call>"),
             ]
         );
-        // The stream ends after the prose: the held run is the template's, dropped.
         let events = run(
             format,
             &format!("<tool_call>\n{object}\nplease note "),
@@ -3719,7 +3506,6 @@ mod tests {
         assert_eq!(dropped, "<tool_call>\n ");
     }
 
-    /// The `Malformed` events of `why`, each one's text: a word with the whitespace before it.
     fn wrapping_words(events: &[Event], why: MalformedReason) -> Vec<String> {
         events
             .iter()
@@ -3762,8 +3548,6 @@ mod tests {
         );
     }
 
-    /// Gemma 4's turn, spelled from the response template of `google/gemma-4-31B-it` (its
-    /// `tokenizer_config.json`): two anchors, a thought, the calls, and the content outside them.
     fn gemma_turn() -> Format {
         Format::new("gemma turn")
             .terminal("think_open", "<|channel>thought\n")
@@ -3784,7 +3568,6 @@ mod tests {
 
     #[test]
     fn the_turn_starts_after_the_last_anchor() {
-        // After a tool's response the template opens a thought: the output starts inside it.
         let prompt = "<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{\
                       city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{\
                       temp:20}<tool_response|><|channel>thought\n";
@@ -3792,7 +3575,6 @@ mod tests {
         assert_eq!(events.first(), Some(&Event::ReasoningStart));
         let [content, reasoning, ..] = kinds(&events);
         assert_eq!([content, reasoning], ["20 degrees.", "It is warm."]);
-        // A thought opened in an earlier turn moves nothing.
         let later = "<|turn>model\n<|channel>thought\nPlan<turn|>\n<|turn>user\nAgain<turn|>\n\
                      <|turn>model\n";
         let [content, reasoning, ..] = kinds(&run_after(gemma_turn(), later, "Hello."));
@@ -3809,7 +3591,6 @@ mod tests {
 
     #[test]
     fn the_output_starts_in_the_state_its_anchor_names() {
-        // TRL's DeepSeek R1 distill template: the anchor ends with the thought's opener.
         let distill = || {
             Format::new("r1 distill")
                 .terminal("think_close", "</think>")
@@ -3825,9 +3606,6 @@ mod tests {
         assert_eq!([content, reasoning], ["\n\n4", "Four."]);
     }
 
-    /// ERNIE's turn, spelled from transformers v5.18.0's `tests/utils/test_chat_parsing.py`
-    /// (`ernie_template`): the thought opens with `(?:^|<think>\s*)`, the answer with
-    /// `<response>\n`, a call with `<tool_call>`, and nothing is kept outside them.
     fn ernie() -> Format {
         Format::new("ernie")
             .terminal("think_open", "<think>")
@@ -3885,9 +3663,6 @@ mod tests {
 
     #[test]
     fn a_terminal_into_the_start_state_is_its_text_at_the_first_byte() {
-        // The `^` alternative comes first, so it matches at the first byte and `<think>` is the
-        // thought's text, as Hugging Face's parser reads it; a terminal with no row from the
-        // turn's state starts the thought too, and is read there.
         let [_, reasoning, ..] = kinds(&run_after(
             ernie(),
             "Assistant:",
@@ -3910,7 +3685,6 @@ mod tests {
                 Event::ReasoningEnd,
             ]
         );
-        // After the first byte `<think>` opens the thought as any terminal does.
         let [content, reasoning, ..] = kinds(&run_after(
             ernie(),
             "Assistant:",
@@ -3921,10 +3695,6 @@ mod tests {
 
     #[test]
     fn a_terminal_with_no_row_is_the_states_text_and_content_says_so() {
-        // In the answer, a marker the table has no row for stays as the model wrote it, and a
-        // `Malformed` event of no bytes before it says a frame was not read; in the thought it is
-        // the thought's text alone, as the opener read there is; where the template discards the
-        // text it is dropped as the text is.
         let events = run_after(
             ernie(),
             "Assistant:",
@@ -3954,8 +3724,6 @@ mod tests {
             matches!(&events[at + 1], Event::Content(text) if text.text.starts_with("<response>\n")),
             "{events:?}"
         );
-        // A request that does not separate reasoning reads the thought as content, and counts
-        // the same: the marker written again inside the answer, not the ones in the thought.
         let variant = run_after(
             ernie().without_reasoning(),
             "Assistant:",
@@ -3984,9 +3752,6 @@ mod tests {
 
     #[test]
     fn the_run_a_trimmed_stay_holds_comes_out_before_the_event_for_a_marker_with_no_row() {
-        // The thought's close with no thought open, in a trimmed content stay: the tail the stay
-        // held is the text's, as the marker's text would make it, released before the event of
-        // no bytes, so the event stands right before the marker.
         let events = run_after(gemma_trimmed(), "<|turn>model\n", "Hi \n<channel|>there");
         let [content, reasoning, dropped, malformed] = kinds(&events);
         assert_eq!(content, "Hi \n<channel|>there");
@@ -4015,7 +3780,6 @@ mod tests {
             "<response>\nHi\n</response>",
         ));
         assert_eq!([content, reasoning], ["", "<response>\nHi\n</response>"]);
-        // An anchor that names its own state leaves no start to choose.
         let named = || {
             ernie()
                 .terminal("thought_anchor", "Thinking:")
@@ -4058,8 +3822,6 @@ mod tests {
         }
     }
 
-    /// Gemma 4's turn with its stays trimmed and the content's non-stop close, `<|tool_response>`,
-    /// a row back into the content that drops the marker.
     fn gemma_trimmed() -> Format {
         gemma_turn()
             .terminal("response_open", "<|tool_response>")
@@ -4068,7 +3830,6 @@ mod tests {
             .trims("reasoning")
     }
 
-    /// The text of the whitespace a trimmed stay dropped.
     fn trimmed_space(events: &[Event]) -> String {
         events
             .iter()
@@ -4082,9 +3843,6 @@ mod tests {
             .collect()
     }
 
-    /// Replays `output` after `prompt` cut at every two-way split and character by character,
-    /// and checks that each cut says what the whole does, and that the events account for the
-    /// output's bytes.
     fn same_at_every_cut(format: &Format, prompt: &str, output: &str) -> [String; 4] {
         let replay = |cuts: &[usize]| {
             let mut engine = Engine::new(format.clone(), weather_declared());
@@ -4151,8 +3909,6 @@ mod tests {
 
     #[test]
     fn whitespace_is_what_pythons_strip_removes() {
-        // No-break and em spaces, and the separators U+001C to U+001F that `str.isspace` takes,
-        // are trimmed; a zero-width space is not whitespace there, and stays.
         let [content, ..] = same_at_every_cut(
             &gemma_trimmed(),
             "",
@@ -4191,14 +3947,12 @@ mod tests {
 
     #[test]
     fn each_stay_is_trimmed_on_its_own() {
-        // The content's own close is a row back into it: two stays, each trimmed.
         let [content, ..] = same_at_every_cut(
             &gemma_trimmed(),
             "<|turn>model\n",
             "Hi <|tool_response> there\n",
         );
         assert_eq!(content, "Hithere");
-        // A call between two answers ends one stay and the next starts after it.
         let events = run(
             gemma_trimmed(),
             "Let me check.\n<|tool_call>call:get_weather{\
@@ -4254,8 +4008,6 @@ mod tests {
                  </tool_call>"
             )
         };
-        // The spacing between the thought's close and the first call, and between two calls,
-        // is the template's: dropped as whitespace, the same whole and at every cut.
         let output = format!(
             "<think>\nplan\n</think>\n\n{}\n{}",
             call("Paris"),
@@ -4267,8 +4019,6 @@ mod tests {
             trimmed_space(&run(format.clone(), &output, EngineFinish::Stop)),
             "\n\n\n"
         );
-        // Before text it is the text's, content with it; after text, whitespace is content as
-        // it arrives, the newline before the call included.
         let output = format!(
             "<think>\nplan\n</think>\n\nSure.\n{}\n Done.",
             call("Paris")
@@ -4279,8 +4029,6 @@ mod tests {
             trimmed_space(&run(format.clone(), &output, EngineFinish::Stop)),
             ""
         );
-        // A stay no text ends, at the end of the output or at a row that opens no call, showed
-        // nothing: its whitespace is the template's.
         let output = "<think>\nplan\n</think>\n\n";
         let [content, ..] = same_at_every_cut(&format, "", output);
         assert_eq!(content, "");
@@ -4295,7 +4043,6 @@ mod tests {
             trimmed_space(&run(format.clone(), output, EngineFinish::Stop)),
             "\n\n\n"
         );
-        // The stay the prompt began: text in the prompt's tail makes the whitespace content.
         let output = format!("\n{}", call("Paris"));
         let [content, ..] = same_at_every_cut(&format, "<|im_start|>assistant\n", &output);
         assert_eq!(content, "");
@@ -4305,8 +4052,6 @@ mod tests {
 
     #[test]
     fn a_kept_content_state_shows_whitespace_alone_as_written() {
-        // A response template's `strip: false` field keeps its value as written: the whitespace a
-        // stay holds alone is content, where the held lead drops it as the template's spacing.
         let output = "<think>\nplan\n</think>\n\n";
         let kept = qwen3(CallSyntax::Json).keeps("content");
         let [content, reasoning, ..] = same_at_every_cut(&kept, "", output);
@@ -4319,8 +4064,6 @@ mod tests {
     #[test]
     fn a_held_lead_leaves_no_content_delta_before_a_call_and_leaves_with_the_text_after_it() {
         let call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>";
-        // The content of each feed's events, the end's included, empty ones left out: the
-        // content deltas a client of the stream receives.
         let deltas = |pieces: &[&str]| -> Vec<String> {
             let mut engine = Engine::new(qwen3(CallSyntax::Json), weather_declared());
             let mut out = Events::new();
@@ -4352,19 +4095,16 @@ mod tests {
             deltas.retain(|delta| !delta.is_empty());
             deltas
         };
-        // Nothing before the first call, nothing between the calls.
         assert_eq!(
             deltas(&["<think>", "\nplan\n", "</think>", "\n", "\n", call, "\n", call]),
             Vec::<String>::new()
         );
-        // With text after the thought the spacing leaves with the text; after a call, the same.
         assert_eq!(
             deltas(&[
                 "<think>", "\nplan\n", "</think>", "\n\n", "Sure", ".\n", call, "\n", "Done."
             ]),
             ["\n\nSure", ".\n", "\nDone."]
         );
-        // Nothing after a thought nothing follows: the whole answer has no content either.
         assert_eq!(
             deltas(&["<think>", "\nplan\n", "</think>", "\n\n"]),
             Vec::<String>::new()
@@ -4375,9 +4115,6 @@ mod tests {
     fn a_shown_marker_is_text_the_lead_before_it_and_the_whitespace_after_it_belong_to() {
         let call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>";
         let output = format!("<think>\nplan\n</think>\n\n{call}");
-        // The variant that does not separate reasoning shows the thought's markers as content:
-        // the spacing after `</think>` follows text the client sees, so it is content, and the
-        // content is the model's bytes up to the call.
         let format = qwen3(CallSyntax::Json).without_reasoning();
         let [content, reasoning, ..] = same_at_every_cut(&format, "", &output);
         assert_eq!(
@@ -4385,9 +4122,6 @@ mod tests {
             ["<think>\nplan\n</think>\n\n", ""]
         );
         assert_eq!(trimmed_space(&run(format, &output, EngineFinish::Stop)), "");
-        // The variant that reads no calls shows a call's markers: the lead held before
-        // `<tool_call>` is released as content with it, and the content is every byte after the
-        // thought.
         let format = qwen3(CallSyntax::Json).without_calls();
         let [content, reasoning, ..] = same_at_every_cut(&format, "", &output);
         assert_eq!(
@@ -4424,8 +4158,6 @@ mod tests {
             );
             assert_eq!(bytes(&events), output, "{output:?}");
         }
-        // Each token of the lead is counted in the event that carries its first byte: the
-        // whitespace events the lead leaves as, the separator's in its own.
         let tokens = [
             "\n",
             "|",
@@ -4503,9 +4235,6 @@ mod tests {
 
     #[test]
     fn an_ignored_terminal_inside_a_held_call_keeps_its_place() {
-        // Inkling holds a message's header until the marker says what the message is; the turn's
-        // end token inside the header leaves after the bytes before it, not before them, and
-        // the call still reads. Where nothing is held it is dropped where it stands.
         let prompt = "<|message_model|>";
         let held = concat!(
             "get_<|content_model_end_sampling|>weather<|content_invoke_tool_json|>",
@@ -4560,9 +4289,6 @@ mod tests {
             wrapping,
             "<|content_text|><|content_model_end_sampling|><|end_message|>"
         );
-        // A syntax that hands held bytes back as content (the bare list, which holds `[` until
-        // it knows whether a list follows) leaves the terminal in an event of its own, not in
-        // the text the client reads.
         let list = xlam().ignores("sep", "|");
         let events = run(list, "[|Sure, done", EngineFinish::Stop);
         assert_eq!(bytes(&events), "[|Sure, done");
@@ -4581,10 +4307,6 @@ mod tests {
     #[test]
     fn the_whitespace_after_a_regions_last_call_keeps_its_place_among_ignored_terminals_and_counts_once(
     ) {
-        // The tagged assembler hands the whitespace after its last call back to the engine, which
-        // drops it as the region's wrapping: an ignored terminal that arrived inside that
-        // whitespace leaves between its bytes, in an event of its own, and every token is counted
-        // once, whole and at every cut.
         let output = "<tool_call>\n<function=f>\n</function>\n|\n</tool_call>after";
         let format =
             || qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine)).ignores("sep", "|");
@@ -4697,7 +4419,6 @@ mod tests {
         );
         assert!(malformed(&closed).is_empty());
         assert_eq!(bytes(&closed), output);
-        // Without the row the stop ends the call as the marker would too, and says so.
         let stopped = run(tagged(), output, EngineFinish::Stop);
         assert_eq!(
             calls(&stopped),
@@ -4708,7 +4429,6 @@ mod tests {
             [(String::new(), MalformedReason::OpenAtTheStop)]
         );
         assert_eq!(bytes(&stopped), output);
-        // A cut leaves it open, with the row or without.
         for format in [tagged().closes_at_stop("calls"), tagged()] {
             let cut = run(format, output, EngineFinish::Length);
             assert_eq!(
@@ -4718,7 +4438,6 @@ mod tests {
         }
     }
 
-    /// Two calls of Qwen3's syntax in one output.
     const TWO_CALLS: &str = concat!(
         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
         "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"zone\": \"CET\"}}\n</tool_call>"
@@ -4736,8 +4455,6 @@ mod tests {
 
     #[test]
     fn two_turns_are_two_engines_whose_call_ids_never_meet() {
-        // The gateway makes one engine per request, so a conversation's turns never share a
-        // nonce: four calls over two turns are four ids, each of the shape the older parsers mint.
         let turn = || {
             let mut engine = Engine::new(qwen3(CallSyntax::Json), weather_declared());
             let mut out = Events::new();
@@ -4817,9 +4534,6 @@ mod tests {
         assert_eq!(replay(characters), whole);
     }
 
-    /// [`Engine::starts_calls_at_name`]: the start comes with the name, and without the option
-    /// it waits for the arguments. A call the engine opened when it was made, the output of its
-    /// table starting inside one, is told as a call a marker opens.
     #[test]
     fn an_engine_that_starts_calls_at_the_name_says_the_start_before_the_arguments_come() {
         let started = |mut engine: Engine, text: &str| {
@@ -4860,12 +4574,6 @@ mod tests {
         );
     }
 
-    /// Two readers in a row under the JSON-answer option, the first on the variant that hands
-    /// the calls on as written, the second on the table: they say what the table alone says of
-    /// a spelling quoted inside a call's arguments, of a quote around the call's value and of
-    /// two calls in one turn, at every cut, for one registry table of every JSON call syntax
-    /// family beside the named one (`formats/inkling.rs` holds that one), and so does the
-    /// variant made of the variant.
     #[test]
     fn a_json_call_handed_on_reads_as_its_table_in_every_syntax_family() {
         use crate::{
@@ -4880,9 +4588,7 @@ mod tests {
         let call = |city: &str| {
             format!("{{\"name\":\"get_weather\",\"arguments\":{{\"city\":\"{city}\"}}}}")
         };
-        // A table, its call and thought markers, and whether its calls stand in a list.
         type Family = (fn() -> Format, [&'static str; 4], bool);
-        // A JSON call between markers, a framed list, the framed object or list.
         let tables: [Family; 3] = [
             (
                 || qwen3(CallSyntax::Json),
@@ -4918,17 +4624,14 @@ mod tests {
             let mut outputs = vec![
                 format!("{open}{quoted}{close}{after}"),
                 format!("{open}{}{close}{after}", value(&format!("{think}Paris"))),
-                // The second call of the turn quotes the spelling: each call is read anew.
                 format!(
                     "{open}{}{close}{open}{quoted}{close}{after}",
                     value("Paris")
                 ),
-                // A quote ahead of the value and one behind it move nothing, as in the table.
                 format!("{open}say \"hi {}{close}{after}", value("Paris")),
                 format!("{open}{} x\"y{close}{after}", value("Paris")),
             ];
             if list {
-                // The second object of one list quotes it.
                 outputs.push(format!(
                     "{open}[{},{}]{close}{after}",
                     call("Paris"),
@@ -4952,8 +4655,6 @@ mod tests {
                     );
                 }
             }
-            // More bytes than a stay holds stand ahead of the spelling, in pieces: the assembler
-            // took the first of them before the marker arrived.
             let long = format!("{}{close}Paris", "x".repeat(2048));
             let output = format!("{open}{}{close}{after}", value(&long));
             let pieces: Vec<&str> = (0..output.len())
@@ -4973,8 +4674,6 @@ mod tests {
                 );
             }
         }
-        // A table that starts in its calls and has no marker: nothing reads the quote state
-        // there, and its variant hands every byte on.
         let bare = format!("[{}]", call("Pa\\\"ris"));
         let handed = the_same_at_every_cut(
             |pieces| read(xlam().without_calls_as_written(), pieces),

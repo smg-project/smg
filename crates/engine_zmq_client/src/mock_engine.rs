@@ -6,9 +6,6 @@
 // HELLO/INIT/READY handshake, a DEALER registers on the input socket and
 // receives requests, and a PUSH sends outputs back.
 
-//! A mock engine for tests and test tooling: it plays the engine process's role over ZMQ, for the
-//! crate's loopback tests and, behind `mock-engine`, for `mock-worker` and other crates' tests.
-
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,6 +20,7 @@ use crate::{
     codec::{decode_msgpack, dtype::ModelDtype, encode_msgpack, OpaqueValue},
     protocol::{
         handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage},
+        sglang::request::{ENCODER_DISPATCH_ERROR_REQ_TAG, ENCODER_DISPATCH_ERROR_WIRE_FIELDS},
         vllm::{
             output::{EngineCoreOutputs, UtilityCallOutput, UtilityOutput},
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
@@ -32,15 +30,11 @@ use crate::{
     Error, Result,
 };
 
-/// Every wait of the mock engine, the handshake's stages and each receive,
-/// ends in `Error::HandshakeTimeout` naming the step after this long: a
-/// servicer that never answers (or answers another test's engine) costs a
-/// test thirty seconds and a message instead of a hung gate.
+/// How long each wait of the mock engine (a handshake stage or a receive) may take before it fails
+/// with `Error::HandshakeTimeout` naming the step.
 pub const MOCK_DEADLINE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = MOCK_DEADLINE;
 
-/// Per-test IPC endpoint namespace backed by a unique temporary directory, so
-/// concurrent tests never collide on socket paths.
 #[cfg(test)]
 pub struct IpcNamespace {
     dir: tempfile::TempDir,
@@ -112,21 +106,33 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
     }
 }
 
+/// [`default_ready_response`] as an SGLang plugin reports it: with its release and the encode
+/// dispatch's failure notice among its declared structs.
+pub fn sglang_ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: "sglang-0.5.21".to_string(),
+        // The plugin of 0.5.20 and later declares the encode dispatch's
+        // failure notice; the scheduler is then sent media to encode.
+        positional_layouts: std::collections::BTreeMap::from([(
+            ENCODER_DISPATCH_ERROR_REQ_TAG.to_string(),
+            ENCODER_DISPATCH_ERROR_WIRE_FIELDS
+                .map(str::to_string)
+                .to_vec(),
+        )]),
+        ..default_ready_response()
+    }
+}
+
 /// A typed request received by a mock engine from the frontend.
 #[derive(Debug)]
 pub enum EngineInbound {
-    /// An add-request (`EngineCoreRequestType::Add`). Boxed to keep the enum small.
     Add(Box<EngineCoreRequest>),
-    /// An abort for the given request ids (`EngineCoreRequestType::Abort`).
     Abort(Vec<String>),
-    /// A lockstep-group wake (`EngineCoreRequestType::StartDpWave`): start this
-    /// wave unless this engine is the excluded one (`None` excludes no rank).
+    /// Start this wave unless this engine is the excluded one (`None` excludes no rank).
     StartDpWave {
         wave: u64,
         exclude_engine_index: Option<u32>,
     },
-    /// A utility RPC (`EngineCoreRequestType::Utility`); answer it with
-    /// [`MockEngineOutput::send_utility_reply`].
     Utility(UtilityCall),
 }
 
@@ -136,8 +142,8 @@ pub struct MockEngineInput {
 }
 
 impl MockEngineInput {
-    /// Receive one request's raw frames (`[request_type, payload, aux..]`); the
-    /// DEALER identity is already stripped.
+    /// Receive one request's raw frames (`[request_type, payload, aux..]`); the DEALER identity is
+    /// already stripped.
     pub async fn recv_frames(&mut self) -> Result<Vec<Bytes>> {
         let message = within(
             "mock engine: a request from the servicer",
@@ -201,14 +207,14 @@ impl MockEngineOutput {
         Ok(())
     }
 
-    /// Encode and push one [`EngineCoreOutputs`] message (text path: single frame).
+    /// Encode and push one [`EngineCoreOutputs`] message as a single frame.
     pub async fn send_outputs(&mut self, outputs: &EngineCoreOutputs) -> Result<()> {
         self.send_frames(vec![Bytes::from(encode_msgpack(outputs)?)])
             .await
     }
 
-    /// Answer a utility call as `EngineCoreProc` does: the method's return
-    /// value, or the failure message of the exception it raised.
+    /// Answer a utility call as `EngineCoreProc` does: the method's return value, or the failure
+    /// message of the exception it raised.
     pub async fn send_utility_reply(
         &mut self,
         engine_index: u32,
@@ -226,36 +232,34 @@ impl MockEngineOutput {
 
 /// One mock engine's frontend-facing sockets after a completed handshake.
 pub struct MockEngine {
-    /// The INIT message the frontend sent during handshake.
     pub init: HandshakeInitMessage,
     input: MockEngineInput,
     output: MockEngineOutput,
 }
 
 impl MockEngine {
-    /// Split into independently-owned request and output halves (for concurrent
-    /// recv/send, e.g. a request loop plus an output writer task).
+    /// Split into independently-owned request and output halves (for concurrent recv/send, e.g. a
+    /// request loop plus an output writer task).
     pub fn split(self) -> (MockEngineInput, MockEngineOutput) {
         (self.input, self.output)
     }
 
-    /// Receive one request's raw frames. Convenience for sequential test drivers.
+    /// Receive one request's raw frames.
     pub async fn recv_request(&mut self) -> Result<Vec<Bytes>> {
         self.input.recv_frames().await
     }
 
-    /// Receive and classify the next request. Convenience for sequential test
-    /// drivers that care about the request type rather than the raw frames.
+    /// Receive and classify the next request.
     pub async fn recv(&mut self) -> Result<EngineInbound> {
         self.input.recv().await
     }
 
-    /// Push a raw multi-frame output. Convenience for sequential test drivers.
+    /// Push a raw multi-frame output.
     pub async fn send_output(&mut self, frames: Vec<Bytes>) -> Result<()> {
         self.output.send_frames(frames).await
     }
 
-    /// Answer a utility call. Convenience for sequential test drivers.
+    /// Answer a utility call.
     pub async fn send_utility_reply(
         &mut self,
         engine_index: u32,
@@ -287,7 +291,6 @@ fn peer_identity(engine_id: &EngineId) -> Result<PeerIdentity> {
     })
 }
 
-/// `step` under the mock's deadline; the error names the step that hung.
 async fn within<T>(step: &'static str, future: impl std::future::Future<Output = T>) -> Result<T> {
     timeout(MOCK_DEADLINE, future)
         .await
@@ -297,10 +300,7 @@ async fn within<T>(step: &'static str, future: impl std::future::Future<Output =
         })
 }
 
-/// Wait for a ZMQ endpoint to become connectable before dialing it, for up
-/// to the mock's deadline: the frontend's bind of its socket file or its TCP
-/// port. `connect_to_frontend` waits once; a mock engine process whose dial
-/// should outlive the frontend's start waits in rounds of this first.
+/// Wait, up to [`MOCK_DEADLINE`], until a ZMQ endpoint can be dialed.
 pub async fn wait_for_endpoint(endpoint: &str) -> Result<()> {
     // A dial to an endpoint nothing listens on yet fails at once, so wait
     // for the frontend's bind: its socket file, or its TCP port.
@@ -332,8 +332,7 @@ pub struct MockEngineHandshake {
     pub init: HandshakeInitMessage,
 }
 
-/// Dial a frontend-owned handshake endpoint and complete HELLO → INIT,
-/// stopping short of READY.
+/// Dial a frontend-owned handshake endpoint and complete HELLO → INIT, stopping short of READY.
 pub async fn hello(
     handshake_address: &str,
     engine_id: impl Into<EngineId>,
@@ -341,8 +340,8 @@ pub async fn hello(
     hello_in_group(handshake_address, engine_id, None).await
 }
 
-/// [`hello`] from an engine whose HELLO declares the size of the group it
-/// dials with (`engine_count`, none when `None`).
+/// [`hello`] from an engine whose HELLO declares the size of the group it dials with
+/// (`engine_count`, none when `None`).
 pub async fn hello_in_group(
     handshake_address: &str,
     engine_id: impl Into<EngineId>,
@@ -383,9 +382,8 @@ pub async fn hello_in_group(
     })
 }
 
-/// Connect a mock engine to a frontend-owned handshake endpoint: HELLO → INIT →
-/// READY, then register on the input socket with `ready_response` and open the
-/// output PUSH socket.
+/// Connect a mock engine to a frontend-owned handshake endpoint: HELLO → INIT → READY, then
+/// register on the input socket with `ready_response` and open the output PUSH socket.
 pub async fn connect_to_frontend(
     handshake_address: &str,
     engine_id: impl Into<EngineId>,
@@ -427,10 +425,8 @@ impl MockEngineHandshake {
         self.announce_ready().await?.register(ready_response).await
     }
 
-    /// Announce READY and stop there, the data sockets not yet dialed: the
-    /// instant between a real engine's READY and its input connection, held
-    /// for as long as a test needs the frontend to act first (it turns to
-    /// its input socket once the last READY is in).
+    /// Announce READY and stop before dialing the data sockets, for a test that needs the frontend
+    /// to act first.
     pub async fn announce_ready(self) -> Result<MockEngineReady> {
         let Self {
             mut handshake,
@@ -505,18 +501,15 @@ pub struct MockEngineReady {
 }
 
 impl MockEngineReady {
-    /// Register on the input socket with `ready_response` and open the
-    /// output PUSH socket.
+    /// Register on the input socket with `ready_response` and open the output PUSH socket.
     pub async fn register(self, ready_response: EngineCoreReadyResponse) -> Result<MockEngine> {
         let Self { identity, init } = self;
         MockEngineHandshake::register(identity, init, ready_response).await
     }
 }
 
-/// An engine generation's input DEALER dialing the frontend's input endpoint
-/// anew, as libzmq's does by itself when the frontend binds again under a
-/// connected engine: no handshake and no registration, which an engine says
-/// once at its start. Dropping the half is that generation's exit.
+/// Dial the frontend's input endpoint with a new input DEALER and no handshake or registration, as
+/// libzmq redials when the frontend binds again under a connected engine.
 pub async fn redial_input(
     input_address: &str,
     engine_id: impl Into<EngineId>,

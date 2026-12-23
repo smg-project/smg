@@ -79,9 +79,16 @@ from code placement alone, so a margin inside that band is not a difference betw
   `encode-rounds.csv`. A round is one pass over the families, the columns interleaved inside each cell
   in an order that rotates from cell to cell; a cell's figure is the median of its rounds.
 - **`dec`** (decode): the first 2,048 ids of a 32k-token text. A full decode (30 repetitions, ns per
-  token); the same ids stepped through one stream (ns per token, and the time of a step); the first
-  delta, the time a fresh stream takes from its first id to its first text (300 repetitions). The cell
-  also runs on the first 32,768 ids of a 128k-token text (10 repetitions).
+  token); the same ids stepped through one stream, the stream timed whole with one clock read before
+  its first id and one after its end (30 repetitions, ns per token: the incremental decode column); the
+  time of a step, from 30 separate streams of the same ids whose steps are each timed (`step_ns`); the
+  first delta, the time a fresh stream takes from its first id to its first text (300 repetitions). The
+  cell also runs on the first 32,768 ids of a 128k-token text (10 repetitions). The incremental decode
+  figures of the checked-in tables (`environment.json`: release 1.16.0) were measured with the clock
+  read around every step inside the timed streams, so they hold two clock reads, a conversion and a
+  push a token on top of the stream's cost. A `step_ns` sample also holds about one clock read's
+  latency, and its p50 is the median single step where the stepped figure is a stream's mean per id,
+  so the two do not compare directly.
 - **`stream`**: 64 streams of 256 steps interleaved on one thread (3 repetitions): the time of a step,
   and the time to each stream's first text, both as wall time and as the stream's own time. Every
   stream's text is checked against the full decode of its ids.

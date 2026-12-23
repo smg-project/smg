@@ -1,53 +1,29 @@
-//! The cases of a controller's load limit that reads the tokens left to
-//! prefill (`sent.uncached_tokens`), on the `single` side. The standalone
-//! service takes the name through its own catalog
-//! ([`Controller::served_catalog`]). A request's part is its estimate: its
-//! prompt's tokens less what the deepest holder holds of them, by the
-//! controller's own index of cache events. The part stands booked from its
-//! filing, counts as a send from its gateway's `Dispatched` frame at the
-//! same tokens, and leaves the load limit where its lease ends.
-
 use smg_worker::kv_events::port::BatchOutcome;
 
 use super::*;
 use crate::{
-    engine::{HashSeeds, PromptHashes},
-    service::controller::workers::worker_objects::WorkerObjects,
-    store::Signals,
-    worker_host::tests::stored_chain,
+    engine::{AdmissionResult, HashSeeds, PromptHashes},
+    service::controller::{frame_decision::decide_encode, workers::worker_objects::WorkerObjects},
+    store::{EncodeHandoff, EncodeOffer, Signals},
+    worker_host::tests::{stored_chain, stored_state_group},
 };
 
-/// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The tokens of one block of a case's prompt.
 const BLOCK: u32 = 16;
 
-/// The blocks that the cases' one worker holds, from the root.
 const HEAD: u64 = 256;
 
-/// The blocks of a case's prompt: twice the worker's.
 const PROMPT: u64 = 2 * HEAD;
 
-/// The tokens that a prompt leaves to prefill where its worker holds its
-/// first half.
 const LEFT: f64 = 4_096.0;
 
-/// The tokens of a whole prompt.
 const WHOLE: f64 = 8_192.0;
 
-/// A document of one profile that reads who holds a prompt, with an
-/// admission that holds every band under zero ([`holding_with`]). Its one
-/// load limit, of the `single` side, reads the tokens left to prefill:
-/// `capacity` of them a worker. It is validated over the catalog that the
-/// standalone service serves under.
 fn sizing(capacity: u32) -> AppliedSpec {
     limited_by("sent.uncached_tokens", false, capacity)
 }
 
-/// [`sizing`]'s document, whose one load limit reads the metric `used`, and
-/// whose profile credits a send to a holder with the tokens left where
-/// `credit` (`spill.uncached_credit`).
 fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -71,22 +47,15 @@ fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
     holding_with(document, load_limits, served)
 }
 
-/// [`holding_a_chain`] of [`HEAD`] blocks, which the cases' prompts name by
-/// their numbers.
 fn holding_a_head(capacity: u32) -> (Bed, WorkerId) {
     let head: Vec<u64> = (1..=HEAD).collect();
     holding_a_chain(capacity, &head)
 }
 
-/// [`holding_under`] of [`sizing`]'s document.
 fn holding_a_chain(capacity: u32, chain: &[u64]) -> (Bed, WorkerId) {
     holding_under(sizing(capacity), chain)
 }
 
-/// A store under `document` with one worker that reports cache events. The
-/// store is lent its holder's indexes, as a controller's build lends them,
-/// and that index says that the worker stored the chain of blocks `chain`,
-/// from the root.
 fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
@@ -116,9 +85,6 @@ fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     ((store, objects), worker)
 }
 
-/// The block hashes of `tokens` cut at `size` tokens a block, as a host
-/// hashes a prompt of token ids under the cases' document: the hashing a
-/// frame's maker runs, by the size its host knows for the model.
 fn cut_at(tokens: &[u32], size: u32) -> Vec<u64> {
     let spec = sizing(1);
     let hashes =
@@ -128,8 +94,6 @@ fn cut_at(tokens: &[u32], size: u32) -> Vec<u64> {
     facts.block_hashes.to_vec()
 }
 
-/// The frame of request `id` in the band -100, from a host that holds
-/// requests: the prompt `tokens`, cut at `size` tokens a block.
 fn cut_frame(id: u8, tokens: &[u32], size: u32) -> proto::DecideRequest {
     let mut frame = frame_of(id, None);
     let facts = frame.facts.as_mut().expect("the frame's facts");
@@ -141,9 +105,6 @@ fn cut_frame(id: u8, tokens: &[u32], size: u32) -> proto::DecideRequest {
     frame
 }
 
-/// The frame of request `id` in the band -100, from a host that holds
-/// requests, which states `ticket`. Its prompt is [`PROMPT`] blocks hashed
-/// by token: the stored chain's where `held`, then blocks of its own.
 fn prompt_of(id: u8, held: bool, ticket: Option<u64>) -> proto::DecideRequest {
     let own = 1_000 * u64::from(id);
     let head = if held { 1..=HEAD } else { own + 1..=own + HEAD };
@@ -155,8 +116,6 @@ fn prompt_of(id: u8, held: bool, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// The lease of `frame`'s pick, decided and filed under term 1 as a
-/// deciding thread does behind [`decide`].
 fn leased((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
@@ -166,13 +125,11 @@ fn leased((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the lease").expect("a pick")
 }
 
-/// [`leased`], then dispatched by its gateway's frame on its pick's first
-/// target: a request in flight.
 fn in_flight(bed: &Bed, hand: &Hand, frame: proto::DecideRequest) -> Lease {
     let lease = leased(bed, frame);
     let word = a_dispatched(lease.id.0);
@@ -180,20 +137,11 @@ fn in_flight(bed: &Bed, hand: &Hand, frame: proto::DecideRequest) -> Lease {
     lease
 }
 
-/// What the load limit reads behind the engine's upkeep, which a
-/// controller's tick runs: it restates each worker's part.
 fn swept(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     booked_on(store)
 }
 
-/// A request's part stands at its estimate from its filing to its lease's
-/// end. The controller's index says that the one worker holds the first
-/// half of the prompt: the part books the half left, and not the whole
-/// prompt. The gateway's `Dispatched` frame counts the send at the same
-/// tokens, by what the lease's record keeps of its pick. A prompt that
-/// nobody holds books whole. The `Completed` frame restates nothing, and
-/// the upkeep behind it reads the load limit less that send.
 #[test]
 fn a_part_stands_at_the_tokens_left_from_its_filing_to_its_leases_end() {
     let (bed, worker) = holding_a_head(16_384);
@@ -216,8 +164,6 @@ fn a_part_stands_at_the_tokens_left_from_its_filing_to_its_leases_end() {
     assert_eq!(swept(store), (vec![0.0], 0), "the upkeep reads the end");
 }
 
-/// A single's send counts at the tokens left and ends its booking under any side its frame
-/// names, and its end gives that back: the counts take it as a single's.
 #[test]
 fn a_singles_send_counts_the_tokens_left_under_any_side_its_frame_names() {
     let sides = [
@@ -251,11 +197,6 @@ fn a_singles_send_counts_the_tokens_left_under_any_side_its_frame_names() {
     }
 }
 
-/// A held request passes where a part of tokens left ends. The load limit
-/// has room for one whole prompt. Two requests whose head the worker holds
-/// fit by their estimates alone, and are sent. A third takes a ticket,
-/// which waits on behind an upkeep. The first lease's `Completed` frame
-/// and one upkeep later, the same ticket is answered a pick.
 #[test]
 fn a_held_request_passes_where_a_part_of_tokens_left_ends() {
     let (bed, _) = holding_a_head(8_192);
@@ -275,13 +216,8 @@ fn a_held_request_passes_where_a_part_of_tokens_left_ends() {
     assert!(turned.pick().is_some(), "its turn came: {turned:?}");
 }
 
-/// A frame whose blocks are cut at another size than the index's counts
-/// whole. The worker stored the first half of a prompt in blocks of 32
-/// tokens. A frame that hashes the prompt by 16 tokens, as a gateway that
-/// learned no size of the model's does, states blocks that the index does
-/// not hold. Its part books whole, and its `Dispatched` frame counts the
-/// send whole: the store's record holds no send of that prefix. The same
-/// prompt cut at 32 tokens books the half left.
+/// Without a known model block size, the gateway uses the spec's default of 16 tokens here.
+/// Those hashes miss the stored 32-token blocks, so the store records no send of that prefix.
 #[test]
 fn a_frame_cut_at_another_block_size_counts_whole() {
     let tokens: Vec<u32> = (0..4_096).collect();
@@ -304,14 +240,6 @@ fn a_frame_cut_at_another_block_size_counts_whole() {
     assert_eq!(booked_on(store), (vec![2_048.0], 1), "its half is held");
 }
 
-/// The end of a send gives back what the send put in. The worker holds the
-/// first half of two prompts, and both requests are in flight: the load
-/// limit reads the half left of each. The first lease's `Completed` frame
-/// restates nothing, and the upkeep behind it reads the second request's
-/// half. The file lends the end what its record keeps of the pick's
-/// statement, as it lends the dispatch. An end that read no holding took
-/// the whole prompt out, and the load limit then read nothing of the
-/// request in flight.
 #[test]
 fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     let (bed, _) = holding_a_head(16_384);
@@ -326,19 +254,13 @@ fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     assert_eq!(booked_on(store), unmoved, "an end restates nothing");
     assert_eq!(swept(store), (vec![LEFT], 0), "the second's half stands");
 
-    // An end that no dispatch came ahead of ends no send: no count took it,
-    // and it takes nothing of the request in flight.
+    // Completion without dispatch ends a booking but must not subtract a send.
     let unsent = leased(&bed, prompt_of(3, true, None));
     assert_eq!(booked_on(store), (vec![2.0 * LEFT], 1), "a send and a part");
     completed(store, &hand, &a_completed(unsent.id.0, unsent.booked)).expect("the frame reads");
     assert_eq!(swept(store), (vec![LEFT], 0), "the second's half counts on");
 }
 
-/// A release that finds its lease dispatched gives back the same. No
-/// `Completed` frame follows a gateway's `Released` frame behind its own
-/// `Dispatched`, so that release ends the send, by the tokens the dispatch
-/// counted. Three requests whose head the worker holds are in flight. One
-/// is released and one completes: the load limit reads the third's half.
 #[test]
 fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
     let (bed, _) = holding_a_head(16_384);
@@ -355,11 +277,6 @@ fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
     assert_eq!(swept(store), (vec![LEFT], 0), "the third's half stands");
 }
 
-/// A load limit of whole sends reads each end whole under a profile that
-/// credits. The profile writes `spill.uncached_credit: true`, and the load
-/// limit reads `sent.tokens`: its count takes each send whole, whatever
-/// the profile's own count credits. Two requests whose head the worker
-/// holds count two whole prompts, and the first's end leaves one.
 #[test]
 fn a_load_limit_of_whole_sends_reads_whole_under_a_profile_that_credits() {
     let head: Vec<u64> = (1..=HEAD).collect();
@@ -372,4 +289,690 @@ fn a_load_limit_of_whole_sends_reads_whole_under_a_profile_that_credits() {
 
     completed(store, &hand, &a_completed(first.id.0, first.booked)).expect("the frame reads");
     assert_eq!(swept(store), (vec![WHOLE], 0), "one whole prompt stands");
+}
+
+fn pair_sizing_spec(plan: &str, mode: &str, prefill_cap: u32, decode_cap: u32) -> AppliedSpec {
+    let encode = if plan == "epd" {
+        r#", "encode": "d""#
+    } else {
+        ""
+    };
+    let document = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{
+            "p": {{
+              "score": [
+                {{ "least-load": {{ "mean_prefill_tokens": 64 }} }},
+                {{ "prefix-affinity": {{ "spill": {{ "uncached_credit": false }} }} }}
+              ],
+              "pick": "best"
+            }},
+            "d": {{ "pick": "round-robin" }}
+          }},
+          "admissions": {{
+            "batch": {{
+              "load_limits": {{
+                "prefill": [{{ "limit": {prefill_cap}, "metrics": [{{ "name": "sent.uncached_tokens" }}] }}],
+                "decode": [{{ "limit": {decode_cap}, "metrics": [{{ "name": "sent.uncached_tokens" }}] }}]
+              }},
+              "scheduler": {{
+                "mode": "{mode}",
+                "retry_after_s": {{ "min": 1, "max": 2 }},
+                "queues": [{{ "priority": -1, "size": 8, "timeout_ms": 60000 }}]
+              }}
+            }}
+          }},
+          "bindings": [{{
+            "plan": "{plan}",
+            "profile": {{ "prefill": "p", "decode": "d"{encode} }},
+            "admission": "batch"
+          }}]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+    AppliedSpec::validate_in(&document, &served, &[])
+        .expect("a controller takes sent.uncached_tokens on prefill and decode")
+}
+
+fn pair_holding_head(document: AppliedSpec, encode: bool) -> (Bed, WorkerId, WorkerId) {
+    let head: Vec<u64> = (1..=HEAD).collect();
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(document).expect("above the unbound start");
+    let add = |name: &str, role: Role| {
+        let key = format!("http://{name}:8000");
+        let handoff = match role {
+            Role::Encode | Role::Prefill if encode => EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                producer: role == Role::Encode,
+                consumer: role == Role::Prefill,
+                connector: Some("a".to_owned()),
+                references: false,
+                contract: None,
+            },
+            _ => EncodeOffer::default(),
+        };
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            encode: handoff,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let prefill = add("p0", Role::Prefill);
+    let decode = add("d0", Role::Decode);
+    if encode {
+        add("e0", Role::Encode);
+    }
+    assert_eq!(
+        stored_chain(&tables, prefill, 1, &head),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+    ((store, objects), prefill, decode)
+}
+
+fn pair_prompt_of(id: u8, held: bool, ticket: Option<u64>, items: bool) -> proto::DecideRequest {
+    let mut frame = prompt_of(id, held, ticket);
+    let facts = frame.facts.as_mut().expect("the frame's facts");
+    facts.phase = if items {
+        proto::Phase::Encode.into()
+    } else {
+        proto::Phase::Prefill.into()
+    };
+    if items {
+        frame.encode = Some(proto::EncodeItems {
+            keys: vec![proto::Identity {
+                form: Some(proto::identity::Form::Plain("item-a".to_owned())),
+            }],
+            one: None,
+            references: false,
+            decode_images: false,
+        });
+    }
+    frame
+}
+
+fn pair_leased((store, objects): &Bed, frame: proto::DecideRequest, encode: bool) -> Lease {
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let filed = store.deciding(|world| {
+        let decided = if encode {
+            decide_encode(store, world, objects, &taken, &mut frames, &loads, &own)
+        } else {
+            decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+        };
+        let (decision, booked) = decided.expect("the engine decides");
+        issue_pair(store, world, objects, &taken, 1, &decision, booked)
+    });
+    filed
+        .expect("the store files the leases")
+        .expect("a pick")
+        .0
+}
+
+fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, encode: bool) -> Decision {
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let mut taken = taken_at(&request, GATEWAY, (now, now), None);
+    taken.term = TERM;
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    store
+        .deciding(|world| {
+            if encode {
+                decide_encode(store, world, objects, &taken, &mut frames, &loads, &own)
+            } else {
+                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+            }
+        })
+        .expect("the engine decides")
+        .0
+}
+
+#[test]
+fn a_pair_part_stands_at_prefill_tokens_left_and_decode_whole() {
+    for (plan, encode) in [("pd-pair", false), ("epd", true)] {
+        let spec = pair_sizing_spec(plan, "enforce", 16_384, 32_768);
+        let (bed, prefill, decode) = pair_holding_head(spec, encode);
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+
+        let lease = pair_leased(&bed, pair_prompt_of(1, true, None, encode), encode);
+        assert_eq!(lease.booked, prefill, "{plan}");
+        assert_eq!(
+            booked_on(store),
+            (vec![LEFT, WHOLE], 1),
+            "{plan}: prefill booked at uncached, decode at whole"
+        );
+        let prefill_sent = sent(&lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(store, &hand, &prefill_sent, Instant::now())
+            .expect("the frame reads");
+        assert_eq!(
+            swept(store),
+            (vec![LEFT, WHOLE], 0),
+            "{plan}: prefill sent at tokens left, decode counted whole at issue"
+        );
+
+        let whole = pair_leased(&bed, pair_prompt_of(2, false, None, encode), encode);
+        assert_eq!(
+            booked_on(store),
+            (vec![LEFT + WHOLE, 2.0 * WHOLE], 1),
+            "{plan}: unheld prompt books whole on both sides"
+        );
+        lifecycle::released(store, &hand, &a_released(whole.id.0)).expect("the frame reads");
+        assert_eq!(
+            booked_on(store),
+            (vec![LEFT, 2.0 * WHOLE], 0),
+            "{plan}: release drops prefill booking"
+        );
+
+        let prefill_end = proto::Completed {
+            side: proto::Side::Prefill.into(),
+            ..a_completed(lease.id.0, prefill)
+        };
+        completed(store, &hand, &prefill_end).expect("the frame reads");
+        let decode_end = proto::Completed {
+            side: proto::Side::Decode.into(),
+            ..a_completed(lease.id.0, decode)
+        };
+        completed(store, &hand, &decode_end).expect("the frame reads");
+        assert_eq!(swept(store).0[0], 0.0, "{plan}: prefill load back to zero");
+    }
+}
+
+#[test]
+fn a_held_pair_request_passes_where_a_prefill_part_of_tokens_left_ends() {
+    let spec = pair_sizing_spec("pd-pair", "enforce", 8_192, 32_768);
+    let (bed, prefill, _) = pair_holding_head(spec, false);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let first = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    let first_sent = sent(&first, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &first_sent, Instant::now()).expect("the frame reads");
+    let second = pair_leased(&bed, pair_prompt_of(2, true, None, false), false);
+    let second_sent = sent(&second, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &second_sent, Instant::now()).expect("the frame reads");
+    assert_eq!(swept(store), (vec![2.0 * LEFT, 2.0 * WHOLE], 0));
+
+    let ticket = ticket_of(&pair_answered(
+        &bed,
+        pair_prompt_of(3, true, None, false),
+        false,
+    ));
+    swept(store);
+    let waits = pair_answered(&bed, pair_prompt_of(3, true, Some(ticket), false), false);
+    assert_eq!(ticket_of(&waits), ticket, "the ticket waits on");
+
+    let prefill_end = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(first.id.0, prefill)
+    };
+    completed(store, &hand, &prefill_end).expect("the frame reads");
+    swept(store);
+    let turned = pair_answered(&bed, pair_prompt_of(3, true, Some(ticket), false), false);
+    assert!(turned.pick().is_some(), "its turn came: {turned:?}");
+}
+
+#[test]
+fn a_pair_under_count_only_counts_at_its_prefill_estimate() {
+    let spec = pair_sizing_spec("pd-pair", "count-only", 4_096, 32_768);
+    let (bed, prefill, _) = pair_holding_head(spec, false);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let first = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    let first_sent = sent(&first, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &first_sent, Instant::now()).expect("the frame reads");
+    swept(store);
+    let _second = pair_leased(&bed, pair_prompt_of(2, false, None, false), false);
+    let mut judged = [0u64; 2];
+    store.with_snapshot(|world| {
+        world.front().admission_counts(|count| {
+            if count.band == Some(-100) {
+                match count.result {
+                    AdmissionResult::Passed => judged[0] += count.count,
+                    AdmissionResult::WouldHold => judged[1] += count.count,
+                    _ => {}
+                }
+            }
+        });
+    });
+    assert_eq!(judged, [1, 1], "cached fits 4096, unheld over 4096");
+    let prefill_end = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(first.id.0, prefill)
+    };
+    completed(store, &hand, &prefill_end).expect("the frame reads");
+}
+
+#[test]
+fn a_sized_pair_with_a_token_rate_limit_charges_and_books_at_its_estimate() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "p": {
+          "score": [
+            { "least-load": { "mean_prefill_tokens": 64 } },
+            { "prefix-affinity": { "spill": { "uncached_credit": false } } }
+          ],
+          "pick": "best"
+        },
+        "d": { "pick": "round-robin" }
+      },
+      "admissions": {
+        "batch": {
+          "rate_limits": [{ "shared": true, "mode": "enforce", "tokens_per_minute": 10000, "burst_s": 60 }],
+          "load_limits": {
+            "prefill": [{ "limit": 16384, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+          },
+          "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
+          }
+        }
+      },
+      "bindings": [{
+        "plan": "pd-pair",
+        "profile": { "prefill": "p", "decode": "d" },
+        "admission": "batch"
+      }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+    let (bed, prefill, decode) = pair_holding_head(spec, false);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let mut frame = pair_prompt_of(1, true, None, false);
+    frame.body_tokens = 9_000;
+    let lease = pair_leased(&bed, frame, false);
+    assert_eq!(lease.booked, prefill);
+    assert_eq!(booked_on(store), (vec![LEFT, WHOLE], 1));
+
+    let mut second = pair_prompt_of(2, true, None, false);
+    second.body_tokens = 9_000;
+    let refused = pair_answered(&bed, second, false);
+    assert!(
+        matches!(refused, Decision::Shed(ref s) if s.reason == ShedReason::FlowLimit),
+        "token rate debit must block a second request before settlement: {refused:?}"
+    );
+
+    let prefill_sent = sent(&lease, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &prefill_sent, Instant::now()).expect("the frame reads");
+    assert_eq!(swept(store), (vec![LEFT, WHOLE], 0));
+
+    let prefill_end = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(lease.id.0, prefill)
+    };
+    completed(store, &hand, &prefill_end).expect("the frame reads");
+    let decode_end = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(lease.id.0, decode)
+    };
+    completed(store, &hand, &decode_end).expect("the frame reads");
+    assert_eq!(swept(store).0[0], 0.0);
+
+    let mut third = pair_prompt_of(3, true, None, false);
+    third.body_tokens = 9_000;
+    let settled = pair_answered(&bed, third, false);
+    assert!(
+        settled.pick().is_some(),
+        "completion settlement must restore token rate room: {settled:?}"
+    );
+}
+
+#[test]
+fn an_unmatched_pair_request_is_declined_not_held_on_a_saturated_limit() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "p": {
+          "score": [
+            { "least-load": { "mean_prefill_tokens": 64 } },
+            { "prefix-affinity": { "spill": { "uncached_credit": false } } }
+          ],
+          "pick": "best"
+        },
+        "d": { "pick": "round-robin" }
+      },
+      "admissions": {
+        "batch": {
+          "load_limits": {
+            "prefill": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+          },
+          "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
+          }
+        }
+      },
+      "bindings": [{
+        "match": { "model": "model-http", "uncached_tokens": { "max": 4096 } },
+        "plan": "pd-pair",
+        "profile": { "prefill": "p", "decode": "d" },
+        "admission": "batch"
+      }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+    let (bed, _, _) = pair_holding_head(spec, false);
+
+    let _first = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    assert!(
+        matches!(
+            pair_answered(&bed, pair_prompt_of(2, true, None, false), false),
+            Decision::Queue(_)
+        ),
+        "matched warm request queues on saturated prefill limit"
+    );
+    let cold = pair_answered(&bed, pair_prompt_of(3, false, None, false), false);
+    assert!(
+        matches!(cold, Decision::Shed(_)),
+        "unmatched cold request must be declined, not queued: {cold:?}"
+    );
+}
+
+#[test]
+fn a_pair_frame_of_no_stated_block_size_is_sized_over_a_cache_group() {
+    let spec = pair_sizing_spec("pd-pair", "enforce", 16_384, 32_768);
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let add = |name: &str, role: Role| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let prefill = add("p0", Role::Prefill);
+    let _decode = add("d0", Role::Decode);
+    let head: Vec<u64> = (1..=HEAD).collect();
+    assert_eq!(
+        stored_chain(&tables, prefill, 1, &head),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        stored_state_group(&tables, prefill, 2, (1, &head), 4 * BLOCK, &[200]),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+
+    let mut frame = pair_prompt_of(1, true, None, false);
+    frame.facts.as_mut().expect("facts").block_size = 0;
+    let bed = (Arc::clone(&store), objects);
+    let lease = pair_leased(&bed, frame, false);
+    assert_eq!(lease.booked, prefill);
+    let expected_left = f64::from((u32::try_from(PROMPT).expect("prompt") - 200) * BLOCK);
+    assert_eq!(
+        booked_on(&store),
+        (vec![expected_left, WHOLE], 1),
+        "omitted block_size must use spec default for grouped cache lookup"
+    );
+}
+
+#[test]
+fn a_pair_sizing_step_ignores_an_ineligible_cached_prefill() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "view": { "labels": ["tier=fast"] },
+      "profiles": {
+        "p": {
+          "score": [
+            { "least-load": { "mean_prefill_tokens": 64 } },
+            { "prefix-affinity": { "spill": { "uncached_credit": false } } }
+          ],
+          "pick": "best"
+        },
+        "d": { "pick": "round-robin" }
+      },
+      "admissions": {
+        "batch": {
+          "load_limits": {
+            "prefill": [{ "limit": 16384, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+          },
+          "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
+          }
+        }
+      },
+      "bindings": [{
+        "plan": "pd-pair",
+        "labels": ["tier=fast"],
+        "profile": { "prefill": "p", "decode": "d" },
+        "admission": "batch"
+      }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin())
+        .holding_requests()
+        .holding_labels();
+    let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let add = |name: &str, role: Role, fast: bool| {
+        let key = format!("http://{name}:8000");
+        let labels = if fast {
+            [("tier".to_owned(), "fast".to_owned())].into()
+        } else {
+            Default::default()
+        };
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            labels,
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let cached = add("p0", Role::Prefill, false);
+    let cold = add("p1", Role::Prefill, true);
+    let _decode = add("d0", Role::Decode, true);
+    let head: Vec<u64> = (1..=HEAD).collect();
+    assert_eq!(
+        stored_chain(&tables, cached, 1, &head),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+
+    let bed = (Arc::clone(&store), objects);
+    let lease = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    assert_eq!(lease.booked, cold);
+    assert_eq!(
+        booked_on(&store),
+        (vec![WHOLE, WHOLE], 1),
+        "ineligible cached prefill must not reduce sized booking"
+    );
+}
+
+#[test]
+fn a_pair_sizing_step_credits_a_shallower_eligible_cached_prefill() {
+    for (plan, encode) in [("pd-pair", false), ("epd", true)] {
+        let encode_profile = if encode { r#", "encode": "d""# } else { "" };
+        let document = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{ "labels": ["tier=fast"] }},
+              "profiles": {{
+                "p": {{
+                  "score": [
+                    {{ "least-load": {{ "mean_prefill_tokens": 64 }} }},
+                    {{ "prefix-affinity": {{ "spill": {{ "uncached_credit": false }} }} }}
+                  ],
+                  "pick": "best"
+                }},
+                "d": {{ "pick": "round-robin" }}
+              }},
+              "admissions": {{
+                "batch": {{
+                  "load_limits": {{
+                    "prefill": [{{ "limit": 16384, "metrics": [{{ "name": "sent.uncached_tokens" }}] }}],
+                    "decode": [{{ "limit": 32768, "metrics": [{{ "name": "sent.uncached_tokens" }}] }}]
+                  }},
+                  "scheduler": {{
+                    "mode": "enforce",
+                    "retry_after_s": {{ "min": 1, "max": 2 }},
+                    "queues": [{{ "priority": -1, "size": 8, "timeout_ms": 60000 }}]
+                  }}
+                }}
+              }},
+              "bindings": [{{
+                "plan": "{plan}",
+                "labels": ["tier=fast"],
+                "profile": {{ "prefill": "p", "decode": "d"{encode_profile} }},
+                "admission": "batch"
+              }}]
+            }}"#
+        );
+        let document: PolicySpec =
+            serde_json::from_str(&document).expect("a document of this build");
+        let served = Controller::served_catalog(StageRegistry::builtin())
+            .holding_requests()
+            .holding_labels();
+        let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+        let store = Arc::new(MemoryStore::new());
+        let workers = WorkerObjects::new(Arc::clone(&store));
+        store.lend_cache_indexes(workers.cache_indexes());
+        let (objects, tables) = (workers.holder(), workers.kv_tables());
+        store.apply(spec).expect("above the unbound start");
+        let add = |name: &str, role: Role, fast: bool| {
+            let key = format!("http://{name}:8000");
+            let labels = if fast {
+                [("tier".to_owned(), "fast".to_owned())].into()
+            } else {
+                Default::default()
+            };
+            let handoff = match role {
+                Role::Encode | Role::Prefill if encode => EncodeOffer {
+                    handoff: EncodeHandoff::Push,
+                    producer: role == Role::Encode,
+                    consumer: role == Role::Prefill,
+                    connector: Some("a".to_owned()),
+                    references: false,
+                    contract: None,
+                },
+                _ => EncodeOffer::default(),
+            };
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                engine_kind: "one".to_owned(),
+                incarnation: 1,
+                role,
+                wire_modes: WireModes::HTTP,
+                models: vec![BOOKED.to_owned()],
+                labels,
+                dp_size: 1,
+                max_running: Some(4),
+                encode: handoff,
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            };
+            written_ready(&store, &objects, facts)
+        };
+        let deeper_ineligible = add("p0", Role::Prefill, false);
+        let shallower_eligible = add("p1", Role::Prefill, true);
+        let _cold_eligible = add("p2", Role::Prefill, true);
+        let _decode = add("d0", Role::Decode, true);
+        if encode {
+            add("e0", Role::Encode, true);
+        }
+        let head: Vec<u64> = (1..=HEAD).collect();
+        let half = HEAD / 2;
+        assert_eq!(
+            stored_chain(&tables, deeper_ineligible, 1, &head),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            stored_chain(
+                &tables,
+                shallower_eligible,
+                1,
+                &head[..usize::try_from(half).expect("half")]
+            ),
+            BatchOutcome::Applied
+        );
+        MemoryStore::set_term(&store, 1);
+
+        let bed = (Arc::clone(&store), objects);
+        let lease = pair_leased(&bed, pair_prompt_of(1, true, None, encode), encode);
+        assert_eq!(lease.booked, shallower_eligible, "{plan}");
+        let expected_left = f64::from(
+            (u32::try_from(PROMPT).expect("prompt") - u32::try_from(half).expect("half")) * BLOCK,
+        );
+        assert_eq!(expected_left, 6_144.0);
+        assert_eq!(
+            booked_on(&store),
+            (vec![expected_left, WHOLE], 1),
+            "{plan}: shallower eligible prefill must still receive cache credit when deeper holder is ineligible"
+        );
+    }
 }

@@ -1,0 +1,28 @@
+shows: A header match with no values takes every request that carries the header, and a request without it falls through to the catch-all.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: a match that read the wrong header, or the
+  # value, would move a total.
+  - send: { as: gold, count: 1, headers: { x-tier: gold } }
+  - send: { as: other-value, count: 2, headers: { x-tier: anything } }
+  # Another header, which the view does not list: no x-tier is carried.
+  - send: { as: other-header, count: 4, headers: { x-class: gold } }
+  - send: { as: bare, count: 8 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: other-value, status: 200 }
+  - answers: { of: other-header, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: carried }
+      is: 3
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 12
+  - received: { a: 15 }

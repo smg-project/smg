@@ -1,0 +1,18 @@
+# A request whose x-tier is long takes the first binding, held to the
+# workers that state 65536. Every other request takes the default binding,
+# which lists no label and so takes every worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+  labels: [max_model_len=65536]
+profiles:
+  pinned:
+    pick: round-robin
+  spread:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [long] } }
+    labels: [max_model_len=65536]
+    profile: pinned
+  - match: { model: "*" }
+    profile: spread

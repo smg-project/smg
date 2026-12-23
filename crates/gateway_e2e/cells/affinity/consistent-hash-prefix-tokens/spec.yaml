@@ -1,0 +1,12 @@
+# A ring that keys a request with no routing key by its prompt's first 32
+# tokens.
+apiVersion: smg.policy/v1
+profiles:
+  ring:
+    filter: [healthy]
+    score:
+      - consistent-hash: { prefix_tokens: 32 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring

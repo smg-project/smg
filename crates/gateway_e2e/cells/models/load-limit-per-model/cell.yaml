@@ -1,0 +1,83 @@
+shows: Where one model's only worker holds the load limit's one request, that model's next request is held while the other model's passes at once.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: plain
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: code
+    args: [--model, code-model, --engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts each worker: see the README (#11676).
+  - send:
+      as: prime-plain
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: prime-code
+      headers: { x-smg-priority: bulk }
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Its first token comes with the prefill, then 23 passes of 250 ms: this
+  # request runs 5.75 seconds at the least, and fills the load limit of
+  # mock-model's one worker while it runs.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  # The script goes on within 1 second of that send, or the cell fails.
+  - until:
+      report_read: { worker: plain, running: 1 }
+      within_ms: 1000
+  - send:
+      as: other-model
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: prime-plain, status: 200, worker: { plain: 1 } }
+  - answers: { of: prime-code, status: 200, worker: { code: 1 } }
+  # Its own worker has room: placed at once, it is answered in its prefill.
+  - answers:
+      of: other-model
+      status: 200
+      worker: { code: 1 }
+      took_ms: { max: 1000 }
+  # Sent within 2 seconds of `ahead`, 1 for the report and 1 for
+  # `other-model`, it is held for what is left of the 5.75 seconds: 3.75 at
+  # the least. Placed at once, it would be answered within a second.
+  - answers:
+      of: behind
+      status: 200
+      worker: { plain: 1 }
+      took_ms: { min: 3000, max: 9000 }
+  - received: { plain: 3, code: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1
+  # The fleet serves two models, so the gateway reads each body whole for
+  # its model, though an open request turns the retries off.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 5

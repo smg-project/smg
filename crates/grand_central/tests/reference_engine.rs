@@ -1,18 +1,5 @@
-//! The engine against a reference engine written for clarity, not speed: a
-//! profile's filters, then the weighted sum of its scorers, then its picker.
-//! Specs, pools and requests are generated from fixed seeds.
-//!
-//! `best` picks a row the reference scores best, `count-first` the best of
-//! the survivors with the fewest requests in flight, `passthrough` the first
-//! survivor, and `round-robin` each survivor once a row over a whole cycle.
-//! Every target of a drawn picker is a survivor, named once, and a two-draw
-//! picker names both its draws, the better first. Where the hard filters
-//! keep a row only once a veto is lifted, every picker takes a row with the
-//! fewest requests in flight.
-//!
-//! The scorers are those that read a row's count and report alone. The
-//! generated values are small multiples of powers of two, so the engine's
-//! costs equal the reference's exactly; only the scores' rounding differs.
+//! Checks the engine against a reference engine written for clarity, not speed, over generated
+//! specs, pools and requests.
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 use std::fmt;
@@ -21,8 +8,8 @@ use serde_json::{json, Map, Value};
 use smg_grand_central::{
     document::PolicySpec,
     engine::{
-        Candidate, Constraints, Decision, Engine, LoadRow, PoolFacts, RequestFacts, Role, Scratch,
-        WorkerId,
+        Candidate, Constraints, Decision, Engine, LiftedVeto, LoadRow, PoolFacts, RequestFacts,
+        Role, Scratch, WorkerId,
     },
 };
 
@@ -36,10 +23,8 @@ const MEAN_PREFILL_TOKENS: f64 = 1024.0;
 /// The tie band of a scorer whose values are exact (`TieBand::NORMALIZED`).
 const EXACT_BAND: f64 = 1e-6;
 
-/// How far the engine's `f32` sums may stray from these `f64` ones.
 const ROUNDING: f64 = 1e-5;
 
-/// SplitMix64: a fixed stream per case, so a failure names its case.
 struct Generator(u64);
 
 impl Generator {
@@ -95,42 +80,27 @@ impl Filter {
         }
     }
 
-    fn keeps(self, row: &Candidate, lifted: Lifted) -> bool {
+    fn keeps(self, row: &Candidate, lifted: LiftedVeto) -> bool {
         let health = row.health;
+        let passes_load = !health.overloaded || lifted != LiftedVeto::None;
         match self {
             Self::Healthy => {
                 health.healthy
                     && !health.breaker_open
-                    && (!health.stalled || lifted.stall)
+                    && (!health.stalled || lifted == LiftedVeto::Liveness)
                     && !health.draining
             }
-            Self::NotOverloaded => !health.overloaded || lifted.overload,
-            Self::HasCapacity => row.has_capacity && (!health.overloaded || lifted.overload),
+            Self::NotOverloaded => passes_load,
+            Self::HasCapacity => row.has_capacity && passes_load,
             Self::HasRoom => row.has_room,
         }
     }
 
-    /// A soft filter that would keep no row keeps every row.
     fn soft(self) -> bool {
         self == Self::HasRoom
     }
 }
 
-/// The vetoes a pass sets aside.
-#[derive(Clone, Copy)]
-struct Lifted {
-    overload: bool,
-    stall: bool,
-}
-
-impl Lifted {
-    const NONE: Self = Self {
-        overload: false,
-        stall: false,
-    };
-}
-
-/// A value `least-cost` sums.
 #[derive(Clone, Copy, Debug)]
 enum Term {
     InFlight,
@@ -169,7 +139,6 @@ impl Term {
         !matches!(self, Self::InFlight)
     }
 
-    /// The row's value, `None` where the row lacks it.
     fn value(self, row: &Candidate) -> Option<f64> {
         let value = match self {
             Self::InFlight => row.in_flight,
@@ -194,11 +163,9 @@ impl Term {
     }
 }
 
-/// What `least-cost` charges a row that lacks a value.
 #[derive(Clone, Copy, Debug)]
 enum Unreported {
     MissingAsZero,
-    /// The least complete cost, plus this much per request in flight.
     OverLeast(f64),
 }
 
@@ -266,8 +233,6 @@ impl Scorer {
         }
     }
 
-    /// The scores of `rows`, higher better, and the band within which two
-    /// of them tie.
     fn scores(&self, pool: &[Candidate], rows: &[usize]) -> (Vec<f64>, f64) {
         match self {
             Self::LeastRequests { .. } => {
@@ -308,8 +273,6 @@ impl Scorer {
     }
 }
 
-/// Lower cost scores higher: the least scores 1, the greatest 0, and all
-/// score 1 where every cost is equal. The span of the costs comes back.
 fn normalized(costs: Vec<f64>) -> (Vec<f64>, f64) {
     let least = costs.iter().copied().fold(f64::INFINITY, f64::min);
     let greatest = costs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -324,10 +287,6 @@ fn normalized(costs: Vec<f64>) -> (Vec<f64>, f64) {
     (costs.into_iter().map(score).collect(), span.max(0.0))
 }
 
-/// The context tokens each row holds, and `request_tokens` for each request
-/// on it. A row whose report counts no resident tokens costs the least of
-/// the rows that do, plus its requests in flight at the mean prompt; where
-/// no row counts them, the requests in flight alone decide.
 fn resident_work(pool: &[Candidate], rows: &[usize], request_tokens: f64) -> Vec<f64> {
     let counted = |row: &Candidate| row.load.filter(|report| report.resident_counted);
     let reported_cost = |row: &Candidate, report: LoadRow| {
@@ -363,9 +322,6 @@ fn resident_work(pool: &[Candidate], rows: &[usize], request_tokens: f64) -> Vec
         .collect()
 }
 
-/// Each row's terms times their coefficients. A row that lacks a value
-/// sums the rest under `missing-as-zero`, and under `over-least` costs the
-/// least complete sum (zero where none is) plus its price per request.
 fn least_cost(
     pool: &[Candidate],
     rows: &[usize],
@@ -441,13 +397,11 @@ impl Picker {
         }
     }
 
-    /// The two-draw pickers compare their draws by the profile's scorers.
     fn needs_a_scorer(self) -> bool {
         matches!(self, Self::PowerOfTwo | Self::PowerOfTwoCountFirst)
     }
 }
 
-/// A generated profile, and the reference's reading of it.
 #[derive(Debug)]
 struct Profile {
     filters: Vec<Filter>,
@@ -508,10 +462,8 @@ impl Profile {
         spec.validate().expect("a generated document validates")
     }
 
-    /// The rows every hard filter keeps, narrowed by each soft filter that
-    /// keeps one of them.
-    fn survivors(&self, pool: &[Candidate]) -> Vec<usize> {
-        let hard = self.hard_survivors(pool);
+    fn survivors(&self, pool: &[Candidate]) -> (Vec<usize>, LiftedVeto) {
+        let (hard, lifted) = self.hard_survivors(pool);
         let soft: Vec<usize> = hard
             .iter()
             .copied()
@@ -519,23 +471,15 @@ impl Profile {
                 self.filters
                     .iter()
                     .filter(|filter| filter.soft())
-                    .all(|filter| filter.keeps(&pool[i], Lifted::NONE))
+                    .all(|filter| filter.keeps(&pool[i], lifted))
             })
             .collect();
-        if soft.is_empty() {
-            hard
-        } else {
-            soft
-        }
+        (if soft.is_empty() { hard } else { soft }, lifted)
     }
 
-    /// Where the hard filters keep no row, the last resort: a pass with the
-    /// overload veto lifted, where it ran and a row is overloaded, then one
-    /// with a stalled row's doubt lifted too, where the health filter ran
-    /// and a row is refused for that doubt alone.
-    fn hard_survivors(&self, pool: &[Candidate]) -> Vec<usize> {
-        let mut emptied_by = match self.hard_pass(pool, Lifted::NONE) {
-            Ok(rows) => return rows,
+    fn hard_survivors(&self, pool: &[Candidate]) -> (Vec<usize>, LiftedVeto) {
+        let mut emptied_by = match self.hard_pass(pool, LiftedVeto::None) {
+            Ok(rows) => return (rows, LiftedVeto::None),
             Err(filter) => filter,
         };
         let overloaded = pool.iter().any(|row| row.health.overloaded);
@@ -543,12 +487,8 @@ impl Profile {
             && (self.ran_by(Filter::NotOverloaded, emptied_by)
                 || self.ran_by(Filter::HasCapacity, emptied_by))
         {
-            let lifted = Lifted {
-                overload: true,
-                stall: false,
-            };
-            match self.hard_pass(pool, lifted) {
-                Ok(rows) => return rows,
+            match self.hard_pass(pool, LiftedVeto::Overload) {
+                Ok(rows) => return (rows, LiftedVeto::Overload),
                 Err(filter) => emptied_by = filter,
             }
         }
@@ -557,17 +497,14 @@ impl Profile {
             health.stalled && health.healthy && !health.breaker_open && !health.draining
         });
         if stalled_alone && self.ran_by(Filter::Healthy, emptied_by) {
-            let lifted = Lifted {
-                overload: true,
-                stall: true,
-            };
-            return self.hard_pass(pool, lifted).unwrap_or_default();
+            if let Ok(rows) = self.hard_pass(pool, LiftedVeto::Liveness) {
+                return (rows, LiftedVeto::Liveness);
+            }
         }
-        Vec::new()
+        (Vec::new(), LiftedVeto::None)
     }
 
-    /// The rows every hard filter keeps, or the first filter that keeps none.
-    fn hard_pass(&self, pool: &[Candidate], lifted: Lifted) -> Result<Vec<usize>, Filter> {
+    fn hard_pass(&self, pool: &[Candidate], lifted: LiftedVeto) -> Result<Vec<usize>, Filter> {
         let mut rows: Vec<usize> = (0..pool.len()).collect();
         for &filter in self.filters.iter().filter(|filter| !filter.soft()) {
             rows.retain(|&i| filter.keeps(&pool[i], lifted));
@@ -578,20 +515,11 @@ impl Profile {
         Ok(rows)
     }
 
-    /// Whether the hard filters keep a row only with a veto lifted: the
-    /// engine then picks the fewest requests in flight, whatever the picker.
-    fn steers(&self, pool: &[Candidate]) -> bool {
-        self.hard_pass(pool, Lifted::NONE).is_err()
-    }
-
-    /// Whether `veto` is a hard filter at or before `emptied_by`.
     fn ran_by(&self, veto: Filter, emptied_by: Filter) -> bool {
         let at = |wanted: Filter| self.filters.iter().position(|&filter| filter == wanted);
         matches!((at(veto), at(emptied_by)), (Some(veto), Some(ended)) if veto <= ended)
     }
 
-    /// The survivors whose weighted score lies within the tie band of the
-    /// best, or within the rounding of it.
     fn best(&self, pool: &[Candidate], survivors: &[usize]) -> Vec<usize> {
         let total: f64 = self.scorers.iter().map(Scorer::weight).sum();
         let mut sums = vec![0.0; survivors.len()];
@@ -617,8 +545,6 @@ impl Profile {
             .collect()
     }
 
-    /// A two-draw picker names both its draws, or the one survivor, and the
-    /// better of the two leads. Other pickers are not held to it.
     fn keeps_the_two_draw_rule(
         &self,
         pool: &[Candidate],
@@ -641,7 +567,6 @@ impl Profile {
     }
 }
 
-/// The rows of `survivors` with the fewest requests in flight.
 fn fewest_in_flight(pool: &[Candidate], survivors: &[usize]) -> Vec<usize> {
     let fewest = survivors.iter().map(|&i| pool[i].in_flight).min();
     let rows = survivors.iter().copied();
@@ -674,8 +599,6 @@ fn least_cost_scorer(generator: &mut Generator, weight: f64) -> Scorer {
     }
 }
 
-/// One to twenty workers, some refused by each filter, some without a
-/// report, many alike so that ties are common.
 fn generate_pool(generator: &mut Generator) -> Vec<Candidate> {
     let size = 1 + generator.up_to(19);
     (0..size)
@@ -717,15 +640,13 @@ fn generate_report(generator: &mut Generator) -> LoadRow {
     report
 }
 
-/// One generated case: its profile, its engine, its pool and the rows the
-/// reference keeps.
 struct Case {
     number: u64,
     profile: Profile,
     engine: Engine,
     pool: Vec<Candidate>,
     survivors: Vec<usize>,
-    steered: bool,
+    lifted: LiftedVeto,
     scratch: Scratch,
 }
 
@@ -738,21 +659,22 @@ impl Case {
     }
 
     fn of(number: u64, profile: Profile, pool: Vec<Candidate>) -> Self {
+        let (survivors, lifted) = profile.survivors(&pool);
         Self {
             number,
             engine: profile.engine(),
-            survivors: profile.survivors(&pool),
-            steered: profile.steers(&pool),
+            survivors,
+            lifted,
             profile,
             pool,
             scratch: Scratch::new(),
         }
     }
 
-    /// The engine's targets for the request of `seed`: a shed exactly where
-    /// nothing survives, else each target a survivor named once, led in a
-    /// steered pool by a survivor with the fewest requests in flight, and
-    /// elsewhere keeping the two-draw rule.
+    fn uses_picker(&self) -> bool {
+        self.lifted != LiftedVeto::Liveness
+    }
+
     fn targets(&mut self, seed: u64) -> Vec<usize> {
         let mut facts = RequestFacts::default();
         facts.model = "m";
@@ -772,6 +694,7 @@ impl Case {
         let targets: Vec<usize> = decision
             .pick()
             .map(|pick| {
+                assert_eq!(pick.trace.lifted, self.lifted, "{self}");
                 pick.targets
                     .iter()
                     .map(|target| target.position as usize)
@@ -795,17 +718,16 @@ impl Case {
                 "target {target} of {targets:?} is no fresh survivor of {survivors:?}\n{self}"
             );
         }
-        if let (true, Some(&pick)) = (self.steered, targets.first()) {
-            let fewest = fewest_in_flight(&self.pool, survivors);
-            assert!(fewest.contains(&pick), "steered to {pick}\n{self}");
-        }
-        assert!(
-            self.steered
-                || self
-                    .profile
+        if self.uses_picker() {
+            assert!(
+                self.profile
                     .keeps_the_two_draw_rule(&self.pool, survivors, &targets),
-            "{targets:?} breaks the two-draw rule\n{self}"
-        );
+                "{targets:?} breaks the two-draw rule\n{self}"
+            );
+        } else {
+            let fewest = fewest_in_flight(&self.pool, survivors);
+            assert!(fewest.contains(&targets[0]), "picked {targets:?}\n{self}");
+        }
         targets
     }
 }
@@ -830,7 +752,7 @@ fn best_picks_a_row_the_reference_scores_best() {
         let mut case = Case::new(number, Picker::Best);
         let best = case.profile.best(&case.pool, &case.survivors);
         for seed in 1..=4 {
-            if let (false, Some(&pick)) = (case.steered, case.targets(seed).first()) {
+            if let (true, Some(&pick)) = (case.uses_picker(), case.targets(seed).first()) {
                 assert!(best.contains(&pick), "picked {pick}, best {best:?}\n{case}");
             }
         }
@@ -844,7 +766,7 @@ fn count_first_picks_the_best_of_the_fewest_in_flight() {
         let fewest = fewest_in_flight(&case.pool, &case.survivors);
         let best = case.profile.best(&case.pool, &fewest);
         for seed in 1..=4 {
-            if let (false, Some(&pick)) = (case.steered, case.targets(seed).first()) {
+            if let (true, Some(&pick)) = (case.uses_picker(), case.targets(seed).first()) {
                 assert!(best.contains(&pick), "picked {pick}, best {best:?}\n{case}");
             }
         }
@@ -856,15 +778,12 @@ fn passthrough_picks_the_first_survivor() {
     for number in 0..CASES {
         let mut case = Case::new(number, Picker::Passthrough);
         let targets = case.targets(1);
-        if !case.steered {
+        if case.uses_picker() {
             assert_eq!(targets.first(), case.survivors.first(), "{case}");
         }
     }
 }
 
-/// A turn of the pool lands on each row once, and a turn that lands on a
-/// refused row goes to the survivors' own rotation. Over as many turns of
-/// the pool as there are survivors, each survivor is picked once a row.
 #[test]
 fn round_robin_picks_each_survivor_once_a_row_over_a_cycle() {
     for number in 0..CASES {
@@ -879,7 +798,9 @@ fn round_robin_picks_each_survivor_once_a_row_over_a_cycle() {
         let expected: Vec<usize> = (0..rows)
             .map(|i| usize::from(case.survivors.contains(&i)) * rows)
             .collect();
-        assert!(case.steered || picks == expected, "{picks:?}\n{case}");
+        if case.uses_picker() {
+            assert_eq!(picks, expected, "{case}");
+        }
     }
 }
 
@@ -895,10 +816,8 @@ fn every_target_of_a_drawn_pick_is_a_survivor_named_once() {
     }
 }
 
-/// Two rows a lifted veto keeps, the busier first and scored best: every
-/// picker takes the second.
 #[test]
-fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
+fn only_liveness_replaces_the_picker_with_fewest_in_flight() {
     let refused_by = [Filter::Healthy, Filter::NotOverloaded, Filter::HasCapacity];
     for (number, (veto, picker)) in refused_by
         .into_iter()
@@ -910,21 +829,25 @@ fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
             row.health.stalled = veto == Filter::Healthy;
             row.health.overloaded = veto != Filter::Healthy;
         }
-        let profile = Profile {
+        let profile = || Profile {
             filters: vec![veto],
             scorers: vec![busier_costs_less()],
             picker,
         };
-        let mut case = Case::of(number as u64, profile, pool);
-        assert!(case.steered, "{case}");
+        let mut case = Case::of(number as u64, profile(), pool);
+        let mut ready = Case::of(number as u64, profile(), pool_in_flight(&[3, 1]));
         assert_eq!(case.profile.best(&case.pool, &[0, 1]), [0], "{case}");
         for seed in 1..=4 {
-            assert_eq!(case.targets(seed).first(), Some(&1), "{case}");
+            let targets = case.targets(seed);
+            match (veto, picker) {
+                (Filter::Healthy, _) => assert_eq!(targets[0], 1, "{case}"),
+                (_, Picker::Best) => assert_eq!(targets[0], 0, "{case}"),
+                _ => assert_eq!(targets, ready.targets(seed), "{case}"),
+            }
         }
     }
 }
 
-/// Over rows with 2, 6 and 4 in flight, which picks the two-draw rule allows.
 #[test]
 fn the_two_draw_rule_names_both_draws_the_better_first() {
     let pool = pool_in_flight(&[2, 6, 4]);
@@ -950,7 +873,6 @@ fn the_two_draw_rule_names_both_draws_the_better_first() {
             assert_eq!(verdict, keeps, "{picker:?} {targets:?} of {survivors:?}");
         }
     }
-    // Scored busier first, the lead `power-of-two` wants is the one count-first refuses.
     for (picker, keeps) in [
         (Picker::PowerOfTwo, true),
         (Picker::PowerOfTwoCountFirst, false),
@@ -965,7 +887,6 @@ fn the_two_draw_rule_names_both_draws_the_better_first() {
     }
 }
 
-/// A `least-cost` scorer that ranks the row with more requests in flight first.
 fn busier_costs_less() -> Scorer {
     Scorer::LeastCost {
         weight: 1.0,
@@ -976,7 +897,6 @@ fn busier_costs_less() -> Scorer {
     }
 }
 
-/// Ready rows with these requests in flight.
 fn pool_in_flight(counts: &[u32]) -> Vec<Candidate> {
     (0..)
         .zip(counts)
@@ -988,7 +908,6 @@ fn pool_in_flight(counts: &[u32]) -> Vec<Candidate> {
         .collect()
 }
 
-/// No case's stream starts on a draw of the case before it.
 #[test]
 fn consecutive_cases_draw_apart() {
     for number in 1..CASES {

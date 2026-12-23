@@ -53,7 +53,7 @@ fn test_app_state(
             .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
             .worker_monitor(None)
             .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
             .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .unwrap(),
@@ -71,8 +71,6 @@ fn test_app_state(
     })
 }
 
-/// The admission layer under the server's edge (the metrics layer, which
-/// builds the one body wrapper that holds the token).
 fn echo_app(app_state: Arc<AppState>) -> Router {
     Router::new()
         .route(ECHO_PATH, echo_route())
@@ -80,8 +78,6 @@ fn echo_app(app_state: Arc<AppState>) -> Router {
         .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()))
 }
 
-/// App with a one-shot channel-fed streaming route plus `/echo`,
-/// queueing disabled.
 fn stream_app(bucket: Arc<TokenBucket>) -> (Router, mpsc::Sender<Result<Bytes, Infallible>>) {
     let (frame_tx, frame_rx) = mpsc::channel(4);
     let frame_rx = Arc::new(std::sync::Mutex::new(Some(frame_rx)));
@@ -129,8 +125,6 @@ async fn wait_for_bucket_waiters(bucket: &TokenBucket, expected: usize) {
     }
 }
 
-/// Sets `polled` on the first poll, so a test can detect any body
-/// collection that happens while the request is parked at admission.
 struct PollRecordingBody {
     polled: Arc<AtomicBool>,
     payload: Option<Bytes>,
@@ -165,8 +159,6 @@ fn response_body_holds_token_until_dropped() {
     assert_eq!(bucket.available_tokens(), 1.0);
 }
 
-/// A body complete when it reaches the edge (an empty answer) returns its
-/// token there: nothing is left to deliver.
 #[test]
 fn an_already_complete_body_returns_the_token_at_the_edge() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
@@ -180,8 +172,6 @@ fn an_already_complete_body_returns_the_token_at_the_edge() {
     drop(response);
 }
 
-/// A streaming response keeps its token after the handler returns: a
-/// request beyond the cap sheds until the stream is consumed and dropped.
 #[tokio::test]
 async fn streaming_response_holds_token_until_stream_consumed() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
@@ -229,7 +219,6 @@ async fn streaming_response_holds_token_until_stream_consumed() {
     assert_eq!(admitted.status(), StatusCode::OK);
 }
 
-/// Dropping the response mid-stream (client disconnect) returns the token.
 #[tokio::test]
 async fn client_disconnect_mid_stream_returns_token() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
@@ -253,8 +242,6 @@ async fn client_disconnect_mid_stream_returns_token() {
     assert_eq!(admitted.status(), StatusCode::OK);
 }
 
-/// A buffered response also spans the write: the token frees only once
-/// the body has been consumed.
 #[tokio::test]
 async fn buffered_response_holds_token_until_body_consumed() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
@@ -306,9 +293,6 @@ async fn cancellation_returns_acquired_token() {
     assert_eq!(bucket.available_tokens(), 1.0);
 }
 
-/// With the cap saturated, exactly `queue_size` requests park; the next
-/// arrival sheds 429 immediately, and the parked ones admit FIFO once
-/// capacity frees.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -363,8 +347,6 @@ async fn queue_admits_exactly_queue_size_waiters_then_sheds() {
     wait_for_slots(&queue, 2).await;
 }
 
-/// A parked request that is cancelled (client disconnect) frees its
-/// queue slot for the next arrival.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -389,8 +371,6 @@ async fn cancelled_parked_request_frees_queue_slot() {
     assert_eq!(admitted.status(), StatusCode::OK);
 }
 
-/// A request parked in the admission queue must keep its body unpolled;
-/// collection may only happen at handler extraction after admission.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -468,8 +448,6 @@ async fn queued_request_body_stays_unpolled_until_admitted() {
     assert!(polled.load(Ordering::SeqCst));
 }
 
-/// Queue depth and inflight gauges move as requests park, and a full
-/// queue rejects with reason="full".
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -525,8 +503,6 @@ fn admission_metrics_track_depth_inflight_and_full_queue() {
     });
 }
 
-/// A request that outlives the queue timeout sheds as 503 + Retry-After
-/// with reason="timeout" and releases its queue-depth slot.
 #[test]
 fn admission_metrics_record_timeout_rejections() {
     let recorder = PrometheusBuilder::new().build_recorder();

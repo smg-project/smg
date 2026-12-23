@@ -1,0 +1,7 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin }, trial: { pick: random } }
+bindings:
+  - profile: main
+    canary:
+      profile: trial
+      header: { name: x-canary, values: ["on"] }

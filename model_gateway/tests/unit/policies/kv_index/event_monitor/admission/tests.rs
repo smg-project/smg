@@ -10,10 +10,13 @@ use smg_worker::kv_events::{apply::convert_kv_block, batch_facts};
 use super::*;
 use crate::{
     policies::kv_index::event_monitor::recovery::{Cursor, GAP_CLEAR_THRESHOLD, RESTART_WINDOW},
-    routers::common::snapshot::test_support::kv_cache_cleared,
+    routers::{
+        common::snapshot::test_support::kv_cache_cleared, grpc::backend_client::BasicWorkerBuilder,
+    },
 };
 
-/// Token ids for engine block `id`: distinct content per id.
+mod memory_returned;
+
 fn tokens_for(id: i64) -> Vec<u32> {
     (0..4u32).map(|i| (id as u32) * 16 + i).collect()
 }
@@ -48,7 +51,6 @@ fn removed(ids: &[i64]) -> KvCacheEvent {
     }
 }
 
-/// One stored block of `width` tokens under `parent`, its tokens unique to `id`.
 fn stored_width(parent: Option<i64>, id: i64, width: i32) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
@@ -76,9 +78,6 @@ fn batch(seq: u64, rank: Option<i32>, events: Vec<KvCacheEvent>) -> KvEventBatch
     }
 }
 
-/// `smg_kv_index_blocks{worker}` is set where applied batches are counted,
-/// from the index's own per-worker counter: it follows stores, removals and
-/// a clear, and costs the lookup path nothing.
 #[test]
 fn index_block_gauge_follows_stores_removals_and_a_clear() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -126,11 +125,6 @@ fn index_block_gauge_follows_stores_removals_and_a_clear() {
     });
 }
 
-/// A subscription served by a relay snapshot accounts its blocks the way
-/// the live path does: once the chunks are applied the worker's gauge
-/// reads the index's count, the snapshot's blocks are counted under
-/// `op="snapshot"`, the live events after it keep counting from there,
-/// and only a live batch's apply is a sample of the stream's pace.
 #[test]
 fn a_relay_snapshot_sets_the_worker_gauge_and_counts_its_blocks() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -148,7 +142,6 @@ fn a_relay_snapshot_sets_the_worker_gauge_and_counts_its_blocks() {
     let worker = "worker=\"grpc://w1:9000\"";
     metrics::with_local_recorder(&recorder, || {
         let mut sim = Sim::new();
-        // The relay's live set at the cut (sequence 5): five blocks in two chunks.
         let chunks = snapshot_chunks(
             5,
             None,
@@ -183,7 +176,6 @@ fn a_relay_snapshot_sets_the_worker_gauge_and_counts_its_blocks() {
             "a snapshot chunk's apply is not the live stream's pace"
         );
 
-        // Live events after the cut keep both moving.
         assert_eq!(
             sim.feed(&batch(6, None, vec![stored(Some(5), &[6, 7])])),
             BatchOutcome::Applied
@@ -215,14 +207,61 @@ fn a_relay_snapshot_sets_the_worker_gauge_and_counts_its_blocks() {
     });
 }
 
-/// The production subscriber's per-worker state next to a reference that
-/// sees the stream the subscriber *should* have applied.
+#[test]
+fn a_relay_snapshot_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut chunks = snapshot_chunks(
+            5,
+            None,
+            &[
+                vec![stored(None, &[1, 2, 3])],
+                vec![stored(Some(3), &[4, 5])],
+            ],
+            5,
+        );
+        for chunk in &mut chunks {
+            chunk.timestamp = STAMPED_AT;
+            assert_eq!(sim.feed(chunk), BatchOutcome::Applied);
+        }
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "snapshot chunks must not observe smg_kv_event_lag_seconds"
+        );
+
+        let mut live = batch(6, None, vec![stored(Some(5), &[6, 7])]);
+        live.timestamp = STAMPED_AT;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0),
+            "only live batches should observe smg_kv_event_lag_seconds"
+        );
+    });
+}
+
 struct Sim {
     indexer: KvIndex,
     worker: u32,
     state: WorkerStreamState,
     reference: ReferenceIndexer,
-    /// The reference's block of record: the widest block stored so far.
+    /// Widest block in tokens since the last clear, or zero until the first store.
     block_of_record: i32,
 }
 
@@ -239,7 +278,6 @@ impl Sim {
         }
     }
 
-    /// Feed a batch through the real admission path.
     fn feed(&mut self, b: &KvEventBatch) -> BatchOutcome {
         KvEventMonitor::admit_batch(
             b,
@@ -252,9 +290,6 @@ impl Sim {
         )
     }
 
-    /// Apply a batch to the reference with the subscriber's semantics
-    /// (a store whose parent is unknown starts a new chain; a store
-    /// narrower than the block of record is left out).
     fn reference_apply(&mut self, b: &KvEventBatch) {
         let seed = namespace_seed(None, None);
         for event in &b.events {
@@ -295,14 +330,11 @@ impl Sim {
         }
     }
 
-    /// Feed to both: what a correctly delivered batch does.
     fn deliver(&mut self, b: &KvEventBatch) -> BatchOutcome {
         self.reference_apply(b);
         self.feed(b)
     }
 
-    /// A clear of the reference: its index and its block of record go
-    /// together, as production's do on a clear.
     fn reference_clear(&mut self) {
         self.reference.apply_cleared(self.worker);
         self.block_of_record = 0;
@@ -321,12 +353,10 @@ impl Sim {
         }
     }
 
-    /// Lookups: every stored chain, plus a mutated copy of each.
     fn queries(&self) -> Vec<Vec<ContentHash>> {
         let mut chains: Vec<Vec<ContentHash>> = Vec::new();
         let blocks = self.reference.blocks();
         let max_pos = blocks.iter().map(|b| b.1).max().unwrap_or(0);
-        // Rebuild chains by walking positions from the reference content.
         let mut by_pos: Vec<Vec<ContentHash>> = vec![Vec::new(); max_pos + 1];
         for (_, pos, content, _) in &blocks {
             if !by_pos[*pos].contains(content) {
@@ -376,8 +406,7 @@ fn recovery_in_order_stream_matches_reference() {
 
 #[test]
 fn recovery_stream_numbered_from_zero_matches_reference() {
-    // vLLM and SGLang publishers count from 0; 0 must not be treated as
-    // "no cursor" once a batch carried it.
+    // vLLM and SGLang publishers start at zero, so an applied zero is a live cursor.
     let mut sim = Sim::new();
     assert_eq!(
         sim.deliver(&batch(
@@ -404,7 +433,6 @@ fn recovery_gap_filled_by_replay_matches_reference() {
     let mut sim = Sim::new();
     sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
     sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-    // Batch 3 is lost on the wire; 4 arrives: one replay is asked for.
     let b3 = batch(3, None, vec![removed(&[3])]);
     let b4 = batch(4, None, vec![stored(Some(2), &[7])]);
     assert_eq!(
@@ -415,7 +443,6 @@ fn recovery_gap_filled_by_replay_matches_reference() {
         }
     );
     assert_eq!(sim.state.resume_sequence(), 2);
-    // Resuming after 2, the server replays 3 and continues live.
     assert_eq!(sim.deliver(&b3), BatchOutcome::Applied);
     assert_eq!(sim.deliver(&b4), BatchOutcome::Applied);
     assert_eq!(
@@ -431,8 +458,6 @@ fn recovery_gap_without_replay_keeps_state_and_continues() {
     let mut sim = Sim::new();
     sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
     sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-    // Batches 3 and 4 are lost; the server has no history (the Rust
-    // relay): after the replay request it streams 5 again.
     let b5 = batch(5, None, vec![stored(Some(3), &[9])]);
     assert_eq!(
         sim.feed(&b5),
@@ -443,14 +468,11 @@ fn recovery_gap_without_replay_keeps_state_and_continues() {
     );
     assert_eq!(sim.deliver(&b5), BatchOutcome::Applied);
     assert!(sim.state.ranks[&0].is_degraded());
-    // Everything after keeps applying; no reconnect loop.
     assert_eq!(
         sim.deliver(&batch(6, None, vec![stored(Some(9), &[10])])),
         BatchOutcome::Applied
     );
-    // The reference saw the same stream minus the lost batches.
     sim.assert_matches_reference();
-    // A later gap starts a fresh single replay attempt.
     assert_eq!(
         sim.feed(&batch(8, None, vec![])),
         BatchOutcome::Gap {
@@ -460,9 +482,6 @@ fn recovery_gap_without_replay_keeps_state_and_continues() {
     );
 }
 
-/// The value of one series of a local recorder: the line that starts
-/// with `name{` and carries every label (the render's label order is
-/// not part of the contract).
 fn series_value(
     handle: &metrics_exporter_prometheus::PrometheusHandle,
     name: &str,
@@ -479,9 +498,6 @@ fn series_value(
         .and_then(|value| value.parse().ok())
 }
 
-/// The gap series of the worker under test, read from a recorder of the
-/// test's own: the gap sightings by outcome, the missed batches and the
-/// resyncs by reason.
 struct GapCounters {
     recorder: metrics_exporter_prometheus::PrometheusRecorder,
     handle: metrics_exporter_prometheus::PrometheusHandle,
@@ -496,7 +512,6 @@ impl GapCounters {
         Self { recorder, handle }
     }
 
-    /// `smg_kv_event_gaps_total` for `outcome`, if the series exists.
     fn gaps(&self, outcome: &str) -> Option<f64> {
         series_value(
             &self.handle,
@@ -505,7 +520,6 @@ impl GapCounters {
         )
     }
 
-    /// `smg_kv_event_missed_batches_total`, if the series exists.
     fn missed(&self) -> Option<f64> {
         series_value(
             &self.handle,
@@ -514,7 +528,6 @@ impl GapCounters {
         )
     }
 
-    /// `smg_kv_event_resyncs_total` for `reason`, if the series exists.
     fn resyncs(&self, reason: &str) -> Option<f64> {
         series_value(
             &self.handle,
@@ -524,19 +537,14 @@ impl GapCounters {
     }
 }
 
-/// A gap the publisher replays in full loses no batch: the sighting is
-/// counted under `outcome="replay_requested"` and
-/// `smg_kv_event_missed_batches_total` stays at zero.
 #[test]
 fn a_replayed_gap_counts_no_missed_batches() {
     let counters = GapCounters::new();
     metrics::with_local_recorder(&counters.recorder, || {
-        // The subscription start creates the worker's series at zero.
         Metrics::init_kv_event_series("grpc://w1:9000");
         let mut sim = Sim::new();
         sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
         sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-        // Batch 3 is lost on the wire; 4 arrives: one replay is asked for.
         let b3 = batch(3, None, vec![removed(&[3])]);
         let b4 = batch(4, None, vec![stored(Some(2), &[7])]);
         assert_eq!(
@@ -547,7 +555,6 @@ fn a_replayed_gap_counts_no_missed_batches() {
             }
         );
         let at_request = counters.missed();
-        // Resuming after 2, the server replays 3 and continues live.
         assert_eq!(sim.deliver(&b3), BatchOutcome::Applied);
         assert_eq!(sim.deliver(&b4), BatchOutcome::Applied);
         assert_eq!(
@@ -566,9 +573,6 @@ fn a_replayed_gap_counts_no_missed_batches() {
     });
 }
 
-/// A gap the publisher cannot replay counts its lost batches once, on
-/// the unrecovered outcome: neither the request before it nor a later
-/// gap's request adds to `smg_kv_event_missed_batches_total`.
 #[test]
 fn an_unrecovered_gap_counts_its_missed_batches_once() {
     let counters = GapCounters::new();
@@ -577,8 +581,6 @@ fn an_unrecovered_gap_counts_its_missed_batches_once() {
         let mut sim = Sim::new();
         sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
         sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-        // Batches 3 and 4 are lost; the server has no history: after the
-        // replay request it streams 5 again.
         let b5 = batch(5, None, vec![stored(Some(3), &[9])]);
         assert_eq!(
             sim.feed(&b5),
@@ -593,7 +595,6 @@ fn an_unrecovered_gap_counts_its_missed_batches_once() {
         assert_eq!(counters.gaps("replay_requested"), Some(1.0));
         assert_eq!(counters.gaps("unrecovered_kept"), Some(1.0));
         assert_eq!(counters.gaps("unrecovered_cleared"), Some(0.0));
-        // A later gap is a sighting again: a fresh replay request, no loss yet.
         assert_eq!(
             sim.feed(&batch(7, None, vec![])),
             BatchOutcome::Gap {
@@ -610,10 +611,6 @@ fn an_unrecovered_gap_counts_its_missed_batches_once() {
     });
 }
 
-/// A replay the server refuses (`OUT_OF_RANGE` on the resume, or
-/// `DATA_LOSS` on the stream) never reaches an unrecovered outcome: the
-/// subscriber drops the worker's state, and the batches the pending
-/// replay was asked for count as missed there, once, beside the resync.
 #[test]
 fn a_refused_replay_counts_its_pending_gap_as_missed_once() {
     let counters = GapCounters::new();
@@ -622,7 +619,6 @@ fn a_refused_replay_counts_its_pending_gap_as_missed_once() {
         let mut sim = Sim::new();
         sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
         sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-        // Batches 3 to 5 are lost; 6 arrives and a replay from 3 is asked for.
         assert_eq!(
             sim.feed(&batch(6, None, vec![stored(Some(3), &[9])])),
             BatchOutcome::Gap {
@@ -635,8 +631,6 @@ fn a_refused_replay_counts_its_pending_gap_as_missed_once() {
             Some(0.0),
             "nothing is known lost at the request"
         );
-        // The server no longer holds 3 and refuses the resume: the
-        // subscriber drops the worker's state, the pending replay with it.
         KvEventMonitor::reset_worker(
             &sim.indexer,
             sim.worker,
@@ -654,10 +648,6 @@ fn a_refused_replay_counts_its_pending_gap_as_missed_once() {
     });
 }
 
-/// A publisher restart the gateway notices itself (a sequence below the
-/// cursor on a fresh connection) drops a pending replay as a refused
-/// resume does: the batches it was asked for count as missed there, once,
-/// beside the restart.
 #[test]
 fn a_restart_the_gateway_notices_counts_the_pending_gap_as_missed_once() {
     let counters = GapCounters::new();
@@ -666,7 +656,6 @@ fn a_restart_the_gateway_notices_counts_the_pending_gap_as_missed_once() {
         let mut sim = Sim::new();
         sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
         sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-        // Batches 3 to 5 are lost; 6 arrives and a replay from 3 is asked for.
         assert_eq!(
             sim.feed(&batch(6, None, vec![stored(Some(3), &[9])])),
             BatchOutcome::Gap {
@@ -679,8 +668,6 @@ fn a_restart_the_gateway_notices_counts_the_pending_gap_as_missed_once() {
             Some(0.0),
             "nothing is known lost at the request"
         );
-        // The worker came back before any replay: the stream reconnected
-        // and the new publisher counts from 1 with an empty cache.
         sim.state.ranks.get_mut(&0).unwrap().reconnected();
         let fresh = batch(1, None, vec![stored(None, &[7])]);
         sim.reference_clear();
@@ -697,24 +684,16 @@ fn a_restart_the_gateway_notices_counts_the_pending_gap_as_missed_once() {
     });
 }
 
-/// A restart one rank's stream shows (a sequence below its cursor on a
-/// fresh connection) starts the other ranks' cursors over with the index;
-/// a replay pending on one of them goes with its cursor, and the batches
-/// it was asked for count as missed there, once, as the restarting rank's
-/// own would.
 #[test]
 fn a_restart_another_rank_notices_counts_a_pending_gap_as_missed_once() {
     let counters = GapCounters::new();
     metrics::with_local_recorder(&counters.recorder, || {
         Metrics::init_kv_event_series("grpc://w1:9000");
         let mut sim = Sim::new();
-        // Two publishers, each numbering from 1, interleaved on one stream.
         sim.deliver(&batch(1, Some(0), vec![stored(None, &[1, 2])]));
         sim.deliver(&batch(2, Some(0), vec![stored(Some(2), &[3])]));
         sim.deliver(&batch(1, Some(1), vec![stored(None, &[101, 102])]));
         sim.deliver(&batch(2, Some(1), vec![stored(Some(102), &[103])]));
-        // Rank 1's batches 3 to 5 are lost; 6 arrives and a replay from 3
-        // is asked for.
         assert_eq!(
             sim.feed(&batch(6, Some(1), vec![stored(Some(103), &[109])])),
             BatchOutcome::Gap {
@@ -727,8 +706,6 @@ fn a_restart_another_rank_notices_counts_a_pending_gap_as_missed_once() {
             Some(0.0),
             "nothing is known lost at the request"
         );
-        // The engine came back before any replay: the stream reconnected
-        // and rank 0's new publisher counts from 1 with an empty cache.
         sim.state.reconnected();
         let fresh = batch(1, Some(0), vec![stored(None, &[7])]);
         sim.reference_clear();
@@ -749,11 +726,6 @@ fn a_restart_another_rank_notices_counts_a_pending_gap_as_missed_once() {
     });
 }
 
-/// A gap one rank cannot replay and too large to keep (`Unrecovered {
-/// cleared: true }`) clears the worker and starts the other ranks'
-/// cursors over with the index; a replay pending on one of them goes with
-/// its cursor, and the batches it was asked for count as missed beside
-/// the clearing rank's own gap, once.
 #[test]
 fn a_cleared_gap_on_another_rank_counts_a_pending_gap_as_missed_once() {
     let counters = GapCounters::new();
@@ -762,8 +734,6 @@ fn a_cleared_gap_on_another_rank_counts_a_pending_gap_as_missed_once() {
         let mut sim = Sim::new();
         sim.deliver(&batch(1, Some(0), vec![stored(None, &[1, 2])]));
         sim.deliver(&batch(1, Some(1), vec![stored(None, &[101, 102])]));
-        // Rank 1's batches 2 to 4 are lost; 5 arrives and a replay from 2
-        // is asked for.
         assert_eq!(
             sim.feed(&batch(5, Some(1), vec![stored(Some(102), &[105])])),
             BatchOutcome::Gap {
@@ -771,8 +741,6 @@ fn a_cleared_gap_on_another_rank_counts_a_pending_gap_as_missed_once() {
                 received: 5
             }
         );
-        // Rank 0's batches 2 and 3 are lost too; 4 arrives and a replay
-        // from 2 is asked for.
         assert_eq!(
             sim.feed(&batch(4, Some(0), vec![stored(Some(2), &[4])])),
             BatchOutcome::Gap {
@@ -785,9 +753,6 @@ fn a_cleared_gap_on_another_rank_counts_a_pending_gap_as_missed_once() {
             Some(0.0),
             "nothing is known lost at the requests"
         );
-        // The server skips far ahead on rank 0 instead of replaying: a gap
-        // too large to keep, the worker is cleared, every rank's cursor
-        // starts over with the index.
         let far = 2 + GAP_CLEAR_THRESHOLD + 1;
         let skip = batch(far, Some(0), vec![stored(None, &[7])]);
         sim.reference_clear();
@@ -818,9 +783,6 @@ fn recovery_duplicates_and_out_of_order_batches_are_skipped() {
     sim.deliver(&b1);
     sim.deliver(&b2);
     sim.deliver(&b3);
-    // Replayed overlap after a reconnect: already applied, must not re-apply.
-    // (A duplicate of sequence 1 would be taken as a new publisher: see
-    // `a_counter_at_its_start_below_the_cursor_is_a_restart`.)
     assert_eq!(sim.feed(&b2), BatchOutcome::Skipped);
     assert_eq!(sim.feed(&b3), BatchOutcome::Skipped);
     sim.deliver(&b4);
@@ -834,7 +796,6 @@ fn recovery_publisher_restart_clears_the_rank() {
     for seq in 2..=(RESTART_WINDOW + 5) {
         sim.deliver(&batch(seq, None, vec![]));
     }
-    // The engine restarts: its cache is empty and it counts from 0 again.
     let fresh = batch(0, None, vec![stored(None, &[21, 22])]);
     sim.reference_clear();
     sim.reference_apply(&fresh);
@@ -847,10 +808,6 @@ fn recovery_publisher_restart_clears_the_rank() {
     sim.assert_matches_reference();
 }
 
-/// The engine restarts with a narrower block than it stored before: the
-/// clear takes the block of record with the blocks, so the fresh stores
-/// are indexed as they come (none counted as a sub-block store) and
-/// production matches the reference, whose record resets the same way.
 #[test]
 fn recovery_publisher_restart_with_a_narrower_block_matches_reference() {
     let mut sim = Sim::new();
@@ -863,8 +820,6 @@ fn recovery_publisher_restart_with_a_narrower_block_matches_reference() {
         sim.deliver(&batch(seq, None, vec![]));
     }
     assert_eq!(sim.state.index.counters.sub_block_stores, 0);
-    // The engine restarts at a 4-token block: its cache is empty and it
-    // counts from 0 again.
     let fresh = batch(
         0,
         None,
@@ -888,9 +843,6 @@ fn recovery_restart_seen_on_a_fresh_connection_clears_the_rank() {
     let mut sim = Sim::new();
     sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
     sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-    // The worker died and came back: the stream reconnected and the new
-    // publisher counts from 1 with an empty cache (the relay and the mock
-    // engine stream live; neither can replay).
     sim.state.ranks.get_mut(&0).unwrap().reconnected();
     let fresh = batch(1, None, vec![stored(None, &[7])]);
     sim.reference_clear();
@@ -905,14 +857,12 @@ fn recovery_clear_below_the_cursor_is_a_restart() {
     let mut sim = Sim::new();
     sim.deliver(&batch(1, None, vec![stored(None, &[1, 2])]));
     sim.deliver(&batch(2, None, vec![stored(Some(2), &[3])]));
-    // SGLang's first batch after a restart carries AllBlocksCleared and
-    // its counter starts over, with the servicer's stream still up.
+    // SGLang can send AllBlocksCleared on its first batch after restart on the same stream.
     let first = batch(0, None, vec![kv_cache_cleared(), stored(None, &[9])]);
     sim.reference_clear();
     sim.reference_apply(&first);
     assert_eq!(sim.feed(&first), BatchOutcome::Applied);
     sim.assert_matches_reference();
-    // A residency agent's clear below the cursor is just a duplicate.
     let agent = KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
@@ -939,7 +889,6 @@ fn recovery_cleared_event_matches_reference() {
 #[test]
 fn recovery_dp_ranks_keep_independent_cursors() {
     let mut sim = Sim::new();
-    // Two publishers, each numbering from 1, interleaved on one stream.
     sim.deliver(&batch(1, Some(0), vec![stored(None, &[1, 2])]));
     sim.deliver(&batch(1, Some(1), vec![stored(None, &[101, 102])]));
     sim.deliver(&batch(2, Some(1), vec![stored(Some(102), &[103])]));
@@ -948,7 +897,6 @@ fn recovery_dp_ranks_keep_independent_cursors() {
         sim.deliver(&batch(3, Some(0), vec![removed(&[3])])),
         BatchOutcome::Applied
     );
-    // Each rank dedups against its own cursor.
     assert_eq!(
         sim.feed(&batch(2, Some(1), vec![stored(None, &[200])])),
         BatchOutcome::Skipped
@@ -961,9 +909,7 @@ fn recovery_dp_ranks_keep_independent_cursors() {
     assert_eq!(sim.state.degraded_ranks(), 0);
     assert_eq!(sim.state.resume_sequence(), 3);
     sim.assert_matches_reference();
-    // Rank 1's publisher restarts: the worker's pooled index state is
-    // cleared and rank 0's cursor starts over, so its next batch is taken
-    // as a first one rather than clearing the index again.
+    // Resetting rank 0's cursor on rank 1's restart prevents a second clear on rank 0's next batch.
     sim.state.reconnected();
     let fresh = batch(1, Some(1), vec![stored(None, &[111])]);
     sim.reference_clear();
@@ -979,9 +925,6 @@ fn recovery_dp_ranks_keep_independent_cursors() {
 
 #[test]
 fn recovery_resync_forgets_copy_counts() {
-    // Copy counts live in the pooled index state and cursors in the rank
-    // state; a restart clears the counts with the blocks, so no stale
-    // host copy keeps a block routable afterwards.
     let mut sim = Sim::new();
     let mut on_host = stored(None, &[1, 2]);
     if let Some(kv_cache_event::Data::Stored(st)) = on_host.data.as_mut() {
@@ -1002,8 +945,6 @@ fn recovery_resync_forgets_copy_counts() {
     assert_eq!(sim.reference.worker_block_count(sim.worker), 1);
 }
 
-/// The chunks a relay sends for a live set, stamped up to `through`:
-/// chunk 0 begins with the clear, every chunk is marked.
 fn snapshot_chunks(
     through: u64,
     rank: Option<i32>,
@@ -1037,10 +978,6 @@ fn snapshot_chunks(
         .collect()
 }
 
-/// A data-parallel engine's stream names every rank's batches. A
-/// rank worker runs them all through admission (each rank's cursor, so
-/// the resubscribe cursor and the gap detection are the unpinned
-/// worker's) and indexes its own rank's and the unranked ones only.
 #[test]
 fn another_ranks_batch_moves_its_cursor_and_stays_out_of_the_index() {
     let mut sim = Sim::new();
@@ -1065,7 +1002,6 @@ fn another_ranks_batch_moves_its_cursor_and_stays_out_of_the_index() {
         BatchOutcome::Applied
     );
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
-    // Rank 0's next batch continues on its cursor: no gap, not indexed.
     assert_eq!(
         sim.feed(&batch(3, Some(0), vec![stored(None, &[6])])),
         BatchOutcome::Skipped
@@ -1074,9 +1010,6 @@ fn another_ranks_batch_moves_its_cursor_and_stays_out_of_the_index() {
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
 }
 
-/// A relay snapshot is one sequence over every rank: a rank worker runs
-/// every chunk through the snapshot's bookkeeping (chunk 0's clear, each
-/// chunk's cursor, the count) and indexes its own rank's chunks only.
 #[test]
 fn another_ranks_snapshot_chunk_counts_toward_the_snapshot_and_stays_out_of_the_index() {
     let mut sim = Sim::new();
@@ -1102,10 +1035,36 @@ fn another_ranks_snapshot_chunk_counts_toward_the_snapshot_and_stays_out_of_the_
     assert_eq!(sim.state.resume_sequence(), 4);
 }
 
-/// Another rank's publisher restart says nothing about this worker's
-/// blocks: under a rank-1 state, rank 0's restart leaves the index and
-/// rank 1's cursor in place and records no resync, while rank 1's own
-/// restart clears the worker once, as on an unpinned worker.
+/// The relay sends no chunk for a rank that holds no block, so another rank's first chunk
+/// can be all a pinned worker hears of a snapshot: its blocks gauge follows that clear.
+#[test]
+fn another_ranks_snapshot_clears_a_pinned_workers_index_blocks_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_index_blocks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[1, 2, 3])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(3.0));
+        let chunks = snapshot_chunks(5, Some(0), &[vec![stored(None, &[7])]], 1);
+        assert_eq!(sim.feed(&chunks[0]), BatchOutcome::Skipped);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert_eq!(gauge(), Some(0.0), "the gauge after the snapshot's clear");
+    });
+}
+
 #[test]
 fn another_ranks_restart_leaves_this_ranks_index_and_cursor() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -1135,8 +1094,6 @@ fn another_ranks_restart_leaves_this_ranks_index_and_cursor() {
             BatchOutcome::Applied
         );
         assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
-        // Rank 0's publisher restarts: a sequence below its cursor on a
-        // fresh connection.
         sim.state.reconnected();
         assert_eq!(
             sim.feed(&batch(1, Some(0), vec![stored(None, &[7])])),
@@ -1163,13 +1120,11 @@ fn another_ranks_restart_leaves_this_ranks_index_and_cursor() {
             0,
             "rank 0's cursor is not this worker's gauge"
         );
-        // Rank 1 continues on its cursor: no gap, indexed.
         assert_eq!(
             sim.feed(&batch(3, Some(1), vec![stored(Some(103), &[104])])),
             BatchOutcome::Applied
         );
         assert_eq!(sim.indexer.worker_block_count(sim.worker), 4);
-        // Rank 1's own restart clears the worker, once.
         sim.state.reconnected();
         assert_eq!(
             sim.feed(&batch(1, Some(1), vec![stored(None, &[111])])),
@@ -1180,9 +1135,6 @@ fn another_ranks_restart_leaves_this_ranks_index_and_cursor() {
     });
 }
 
-/// A batch that names no rank is every rank's: a pinned worker indexes it
-/// on rank 0's cursor, so that cursor joins the worker's degraded-ranks
-/// gauge once such a batch has ridden it, and not before.
 #[test]
 fn an_unranked_batch_puts_rank_zeros_cursor_in_a_pinned_workers_gauge() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -1229,15 +1181,63 @@ fn an_unranked_batch_puts_rank_zeros_cursor_in_a_pinned_workers_gauge() {
     });
 }
 
+/// A pinned worker counts rank 0's degraded cursor from its first batch naming no rank on,
+/// also where the cursor answers that batch with a gap or drops it as stale.
+#[test]
+fn a_first_unranked_batch_the_cursor_does_not_apply_still_moves_a_pinned_workers_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        // Beside a worker pinned to rank 1, rank 0 lost a gap for good: degraded, not yet counted.
+        let pinned = || {
+            Metrics::init_kv_event_series("grpc://w1:9000");
+            let mut sim = Sim::new();
+            sim.state.rank = Some(1);
+            for seq in [1, 4, 4] {
+                sim.feed(&batch(seq, Some(0), vec![]));
+            }
+            assert_eq!((sim.state.degraded_ranks(), gauge()), (0, Some(0.0)));
+            sim
+        };
+
+        let mut sim = pinned();
+        assert_eq!(
+            sim.feed(&batch(6, None, vec![])),
+            BatchOutcome::Gap {
+                expected: 5,
+                received: 6
+            }
+        );
+        let at_the_gap = (sim.state.degraded_ranks(), gauge());
+        assert_eq!(sim.feed(&batch(5, None, vec![])), BatchOutcome::Applied);
+        assert_eq!(sim.feed(&batch(6, None, vec![])), BatchOutcome::Applied);
+        let after_the_replay = (sim.state.degraded_ranks(), gauge());
+
+        let mut sim = pinned();
+        assert_eq!(sim.feed(&batch(4, None, vec![])), BatchOutcome::Skipped);
+        let at_the_stale_batch = (sim.state.degraded_ranks(), gauge());
+
+        assert_eq!(
+            [at_the_gap, after_the_replay, at_the_stale_batch],
+            [(1, Some(1.0)); 3],
+            "degraded ranks and their gauge at the gap, after the replay, at the stale batch"
+        );
+    });
+}
+
 fn index_blocks(sim: &Sim) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
     sim.indexer.debug_blocks().into_iter().collect()
 }
 
-/// A gateway that starts after the relay's history rolled receives the
-/// live set as a snapshot: applied as one `snapshot` resync, it leaves
-/// the index equal to the one that saw the whole stream (and to the
-/// reference), and the live stream continues from the cut with nothing
-/// skipped or repeated.
 #[test]
 fn a_relay_snapshot_is_applied_as_a_resync_and_rebuilds_the_live_set() {
     let mut seen = Sim::new();
@@ -1248,7 +1248,6 @@ fn a_relay_snapshot_is_applied_as_a_resync_and_rebuilds_the_live_set() {
     seen.deliver(&batch(5, None, vec![stored(Some(2), &[6])]));
     seen.assert_matches_reference();
 
-    // Live set at the cut (sequence 5): 1, 2, 3, 4 and the branch 6.
     let chunks = snapshot_chunks(
         5,
         None,
@@ -1276,7 +1275,6 @@ fn a_relay_snapshot_is_applied_as_a_resync_and_rebuilds_the_live_set() {
         "against the reference"
     );
 
-    // The cut's own sequence is behind the cursor; the next one applies.
     assert_eq!(
         fresh.feed(&batch(5, None, vec![stored(None, &[99])])),
         BatchOutcome::Skipped
@@ -1293,14 +1291,10 @@ fn a_relay_snapshot_is_applied_as_a_resync_and_rebuilds_the_live_set() {
     assert_eq!(seen.reference.worker_block_count(seen.worker), 5);
 }
 
-/// The snapshot lists a block once per physical copy the engine still
-/// holds, so the copy counts after it match a gateway that saw every
-/// store and removal: the same removals evict the same blocks.
 #[test]
 fn a_relay_snapshot_carries_the_copies_the_engine_still_holds() {
     let mut seen = Sim::new();
     seen.feed(&batch(1, None, vec![stored(None, &[1, 2])]));
-    // A second copy of 1 and of 2, one copy of 1 removed since.
     seen.feed(&batch(
         2,
         None,
@@ -1325,9 +1319,6 @@ fn a_relay_snapshot_carries_the_copies_the_engine_still_holds() {
     assert!(index_blocks(&fresh).is_empty(), "every copy is gone");
 }
 
-/// A snapshot chunk is a resync wherever the rank's cursor stands: the
-/// gap and duplicate rules do not apply to it, the worker's old blocks
-/// go, the cursor moves to the chunk's stamp.
 #[test]
 fn a_snapshot_replaces_whatever_the_rank_held_and_moves_its_cursor() {
     let mut sim = Sim::new();
@@ -1340,7 +1331,6 @@ fn a_snapshot_replaces_whatever_the_rank_held_and_moves_its_cursor() {
             received: 9
         }
     );
-    // The relay's answer to the resubscription: its window had rolled.
     let chunks = snapshot_chunks(40, None, &[vec![stored(None, &[7, 8])]], 2);
     assert_eq!(sim.feed(&chunks[0]), BatchOutcome::Applied);
     sim.reference_apply(&chunks[0]);
@@ -1355,9 +1345,6 @@ fn a_snapshot_replaces_whatever_the_rank_held_and_moves_its_cursor() {
     assert_eq!(sim.reference.worker_block_count(sim.worker), 1);
 }
 
-/// A snapshot whose relay joined the publisher late and could not replay
-/// the start leaves the rank degraded, as an unrecovered gap would; a
-/// whole one lifts it.
 #[test]
 fn a_snapshot_that_starts_late_marks_the_rank_degraded() {
     let mut sim = Sim::new();
@@ -1377,9 +1364,6 @@ fn a_snapshot_that_starts_late_marks_the_rank_degraded() {
     assert_eq!(sim.state.degraded_ranks(), 0);
 }
 
-/// A stream that ends with chunks still owed leaves a partial live set:
-/// the cursors are forgotten so the next subscription asks from zero and
-/// gets a whole snapshot; a complete one leaves nothing to abandon.
 #[test]
 fn a_stream_that_ends_mid_snapshot_starts_the_next_subscription_from_zero() {
     let mut sim = Sim::new();
@@ -1410,9 +1394,6 @@ fn a_stream_that_ends_mid_snapshot_starts_the_next_subscription_from_zero() {
     assert!(!sim.state.abandon_snapshot());
 }
 
-/// A store whose parent the index does not hold is placed from the root
-/// and counted, per worker, so a soak can see how much of a chain's
-/// content arrives detached (where the chain index fragments first).
 #[test]
 fn parentless_stores_are_counted_per_worker() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -1435,7 +1416,6 @@ fn parentless_stores_are_counted_per_worker() {
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             None
         );
-        // The parent of this store was never seen (dropped or evicted).
         sim.deliver(&batch(2, None, vec![stored(Some(99), &[3, 4, 5])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
@@ -1446,7 +1426,6 @@ fn parentless_stores_are_counted_per_worker() {
             Some(3.0)
         );
         assert_eq!(sim.state.index.counters.parentless_stores, 1);
-        // A chained store after a held parent is not counted.
         sim.deliver(&batch(3, None, vec![stored(Some(2), &[6])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
@@ -1456,14 +1435,6 @@ fn parentless_stores_are_counted_per_worker() {
     });
 }
 
-/// A store the index declines at an arena cap is counted per worker from
-/// the block declined, on either attempt. A run's child table at its cap
-/// (2^18 slots hold 196,608 live children) is filled by two-block chains
-/// sharing their first block, the churn bench's fan-out shape; the next
-/// chain's first block is placed and its second declined (one store, one
-/// block), and a chain under a parent never seen takes the same refusal on
-/// the parent-less retry. The reference has no cap, so this feeds the real
-/// path alone.
 #[test]
 fn cap_refusals_are_counted_per_worker_on_either_attempt() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -1477,8 +1448,7 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
             .and_then(|value| value.parse().ok())
     }
 
-    // The first chain's second block is the run's own; every later chain is a
-    // child of the run.
+    // The run owns the first chain's second block. Its 2^18 child slots fit 196,608 live children.
     const CHAINS: i64 = 196_609;
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -1497,7 +1467,6 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
             sim.indexer.worker_block_count(sim.worker),
             CHAINS as usize + 1
         );
-        // The first block is placed, the second declined: one block refused.
         sim.feed(&batch(2, None, vec![stored(None, &[1, 2_000_000])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_cap_refused_stores_total"),
@@ -1509,8 +1478,6 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         );
         assert_eq!(sim.state.index.counters.cap_refused_stores, 1);
         assert_eq!(sim.state.index.counters.cap_refused_blocks, 1);
-        // Under a parent never seen, the parent-less retry is declined the same
-        // way and counted on both counters.
         sim.feed(&batch(3, None, vec![stored(Some(99), &[1, 2_000_001])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_cap_refused_stores_total"),
@@ -1524,8 +1491,6 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
         );
-        // The declined blocks are held by nothing; the placed first block was
-        // held already.
         assert_eq!(
             sim.indexer.worker_block_count(sim.worker),
             CHAINS as usize + 1
@@ -1533,10 +1498,6 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
     });
 }
 
-/// A store narrower than the block of record (a hybrid engine's prefix
-/// entry at its hash granularity, under a parent it never publishes) is
-/// counted under its own metric and never as parent-less, and the index
-/// holds what the full blocks made it.
 #[test]
 fn sub_block_stores_are_counted_and_not_indexed() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -1554,8 +1515,6 @@ fn sub_block_stores_are_counted_and_not_indexed() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         let mut sim = Sim::new();
-        // Two full blocks, then the tail entry under a parent never
-        // published, in the one batch the engine sends them in.
         sim.deliver(&batch(
             1,
             None,
@@ -1580,7 +1539,6 @@ fn sub_block_stores_are_counted_and_not_indexed() {
         );
         assert_eq!(sim.state.index.counters.sub_block_stores, 1);
         assert_eq!(sim.state.index.counters.parentless_stores, 0);
-        // The chain continues from the full block.
         sim.deliver(&batch(2, None, vec![stored_width(Some(2), 4, 32)]));
         assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
         assert_eq!(
@@ -1591,13 +1549,6 @@ fn sub_block_stores_are_counted_and_not_indexed() {
     });
 }
 
-/// A hybrid engine whose hash granularity is narrower than its block
-/// registers a prompt's tail entry at that granularity once the request's
-/// computed tokens reach the next block boundary: in the step that stores
-/// the full block, a one-hash store of a fraction of the block under an
-/// intermediate hash the engine never publishes. Its eviction later lists
-/// the entry beside the full hash. The index keeps the full blocks only:
-/// no parent-less store, no root chain of one entry.
 #[test]
 fn a_tail_entry_beside_a_full_block_under_a_wider_record_is_not_parent_less() {
     fn run(parent: Option<i64>, ids: &[i64], width: u32) -> KvCacheEvent {
@@ -1619,20 +1570,14 @@ fn a_tail_entry_beside_a_full_block_under_a_wider_record_is_not_parent_less() {
         }
     }
     let mut sim = Sim::new();
-    // The prefix: thirteen full blocks in one store.
     let prefix: Vec<i64> = (1..=13).collect();
     sim.deliver(&batch(1, None, vec![run(None, &prefix, 256)]));
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 13);
-    // A turn's decode crosses the next block boundary: the full block,
-    // then the prompt's eight-token tail entry under the intermediate
-    // hash one hash-block before it.
     sim.deliver(&batch(
         2,
         None,
         vec![run(Some(13), &[14], 256), run(Some(9001), &[901], 8)],
     ));
-    // The next turn: the same full block again (a second copy) and its
-    // own tail entry.
     sim.deliver(&batch(
         3,
         None,
@@ -1656,7 +1601,6 @@ fn a_tail_entry_beside_a_full_block_under_a_wider_record_is_not_parent_less() {
         14,
         "the full blocks only"
     );
-    // The eviction of each block lists the entry beside the full hash.
     sim.deliver(&batch(4, None, vec![removed(&[14, 901])]));
     assert_eq!(
         sim.indexer.worker_block_count(sim.worker),
@@ -1666,4 +1610,290 @@ fn a_tail_entry_beside_a_full_block_under_a_wider_record_is_not_parent_less() {
     sim.deliver(&batch(5, None, vec![removed(&[14, 902])]));
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 13);
     sim.assert_matches_reference();
+}
+
+#[test]
+fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
+    use super::RankTarget;
+
+    let mut sim = Sim::new();
+    sim.state.rank = Some(0);
+    let rank1_url = "grpc://w1:9000@1";
+    let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
+    sim.state.targets = Some(HashMap::from([
+        (
+            0,
+            RankTarget {
+                worker_id: sim.worker,
+                worker_url: "grpc://w1:9000".to_string(),
+                worker: Arc::new(BasicWorkerBuilder::new("grpc://w1:9000").build()),
+                index: WorkerIndexState::default(),
+            },
+        ),
+        (
+            1,
+            RankTarget {
+                worker_id: rank1_id,
+                worker_url: rank1_url.to_string(),
+                worker: Arc::new(BasicWorkerBuilder::new(rank1_url).build()),
+                index: WorkerIndexState::default(),
+            },
+        ),
+    ]));
+
+    assert_eq!(
+        sim.feed(&batch(1, Some(0), vec![stored(None, &[1, 2])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[101, 102])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![stored(Some(102), &[103])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 3);
+
+    sim.state.reconnected();
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[201])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 1);
+
+    assert_eq!(
+        sim.feed(&batch(2, None, vec![stored(None, &[301])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 1);
+}
+
+#[test]
+fn a_pinned_single_target_restart_resets_sibling_cursors_so_unranked_store_does_not_re_clear() {
+    let mut sim = Sim::new();
+    sim.state.rank = Some(1);
+
+    assert_eq!(
+        sim.feed(&batch(5, None, vec![stored(None, &[1])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(5, Some(1), vec![stored(None, &[2])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[10])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.ranks[&0].cursor(), Cursor::Initial);
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+
+    assert_eq!(
+        sim.feed(&batch(1, None, vec![stored(None, &[20])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+}
+
+#[test]
+fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_url() {
+    use super::RankTarget;
+
+    let counters = GapCounters::new();
+    metrics::with_local_recorder(&counters.recorder, || {
+        let mut sim = Sim::new();
+        sim.state.rank = Some(0);
+        let rank1_url = "grpc://w1:9000@1";
+        let rank1_label = format!("worker=\"{rank1_url}\"");
+        let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
+        sim.state.targets = Some(HashMap::from([
+            (
+                0,
+                RankTarget {
+                    worker_id: sim.worker,
+                    worker_url: "grpc://w1:9000".to_string(),
+                    worker: Arc::new(BasicWorkerBuilder::new("grpc://w1:9000").build()),
+                    index: WorkerIndexState::default(),
+                },
+            ),
+            (
+                1,
+                RankTarget {
+                    worker_id: rank1_id,
+                    worker_url: rank1_url.to_string(),
+                    worker: Arc::new(BasicWorkerBuilder::new(rank1_url).build()),
+                    index: WorkerIndexState::default(),
+                },
+            ),
+        ]));
+
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            sim.feed(&batch(5, Some(1), vec![stored(None, &[105])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+
+        KvEventMonitor::reset_worker(
+            &sim.indexer,
+            sim.worker,
+            &mut sim.state,
+            "grpc://w1:9000",
+            ResyncReason::DataLoss,
+        );
+
+        let chunk0 = KvEventBatch {
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 1,
+                ..Default::default()
+            }),
+            ..batch(10, Some(0), vec![stored(None, &[201])])
+        };
+        assert_eq!(sim.feed(&chunk0), BatchOutcome::Applied);
+
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_batches_total",
+                &[&rank1_label, "disposition=\"stale\""],
+            ),
+            Some(1.0),
+            "stale batch recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_gaps_total",
+                &[&rank1_label, "outcome=\"replay_requested\""],
+            ),
+            Some(1.0),
+            "replay_requested recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank1_label],
+            ),
+            Some(3.0),
+            "pending gap missed batches attributed to sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"data_loss\""],
+            ),
+            Some(1.0),
+            "reset_worker resync recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"snapshot\""],
+            ),
+            Some(1.0),
+            "snapshot resync recorded under sibling URL"
+        );
+    });
+}
+
+#[test]
+fn a_lost_unranked_gap_marks_a_pinned_workers_degraded_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, Some(0), vec![stored(None, &[1])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![removed(&[1])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        sim.state.reconnected();
+        assert_eq!(
+            sim.feed(&batch(5, Some(0), vec![stored(None, &[2])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+#[test]
+fn an_in_band_ranked_clear_keeps_a_pinned_workers_degraded_gauge_steady() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, None, vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![stored(None, &[2])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![stored(None, &[2])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+    });
 }

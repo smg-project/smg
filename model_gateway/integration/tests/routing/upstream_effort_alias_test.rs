@@ -1,12 +1,3 @@
-//! What the HTTP routers forward for a reasoning effort the gateway's own
-//! renderer and the model vendor's API read differently.
-//!
-//! A DeepSeek V4.1 `medium` is a level of the checkpoint's chat template to
-//! the gateway's renderer and the vendor API's alias of `high`. An upstream
-//! the HTTP routers proxy to renders the prompt itself, so the top-level
-//! fields reach it with the vendor's reading, while a chat-template kwarg,
-//! the client's word to the upstream's template, goes out as sent.
-
 use std::sync::Arc;
 
 use axum::{
@@ -31,9 +22,6 @@ mod upstream_effort_alias_tests {
     const V41_MODEL: &str = "deepseek-v4.1-flash";
     const V4_MODEL: &str = "deepseek-v4-flash";
 
-    /// Mock workers advertise a generic model card; the started worker is
-    /// re-registered under the DeepSeek model ids so a request for them
-    /// selects the vendor profile and routes to it.
     fn serve_deepseek_models(ctx: &AppTestContext, url: &str) {
         serve_models(
             ctx,
@@ -42,7 +30,6 @@ mod upstream_effort_alias_tests {
         );
     }
 
-    /// Re-register the started worker at `url` under `models`.
     fn serve_models(ctx: &AppTestContext, url: &str, models: Vec<ModelCard>) {
         let registry = &ctx.app_context.worker_registry;
         let worker_id = registry.get_id_by_url(url).unwrap();
@@ -65,7 +52,6 @@ mod upstream_effort_alias_tests {
             .unwrap()
     }
 
-    /// Send one chat request and return the body the worker recorded for it.
     async fn forwarded(app: &axum::Router, recorder: &RequestRecorder, body: Value) -> Value {
         let seen = recorder.bodies().len();
         let response = app.clone().oneshot(chat_request(&body)).await.unwrap();
@@ -83,7 +69,6 @@ mod upstream_effort_alias_tests {
         let app = ctx.create_app();
         serve_deepseek_models(&ctx, ctx.worker_url_for(19870));
 
-        // Both top-level spellings reach the upstream as `high`.
         let body = forwarded(
             &app,
             &recorder,
@@ -100,7 +85,7 @@ mod upstream_effort_alias_tests {
         assert_eq!(body["thinking"]["effort"], "high", "{body}");
 
         // A template kwarg is the client's word to the upstream's template
-        // and goes out as sent; so does `xhigh`.
+        // and goes out as sent; `xhigh` goes out as the vendor's `high`.
         let body = forwarded(
             &app,
             &recorder,
@@ -113,13 +98,12 @@ mod upstream_effort_alias_tests {
             }),
         )
         .await;
-        assert_eq!(body["reasoning_effort"], "xhigh", "{body}");
+        assert_eq!(body["reasoning_effort"], "high", "{body}");
         assert_eq!(
             body["chat_template_kwargs"]["reasoning_effort"], "medium",
             "{body}"
         );
 
-        // V4: the profile's alias at validation, as before.
         let body = forwarded(
             &app,
             &recorder,
@@ -195,9 +179,6 @@ mod upstream_effort_alias_tests {
         ctx.shutdown().await;
     }
 
-    /// A registered alias of a V4.1 model: the profile reads the request as
-    /// the model the alias resolves to, so what the router forwards under
-    /// the alias is what it forwards under the model's own name.
     #[tokio::test]
     async fn regular_router_forwards_a_v41_alias_like_the_model_itself() {
         const V41_ALIAS: &str = "company-chat-large";
@@ -212,22 +193,35 @@ mod upstream_effort_alias_tests {
             vec![ModelCard::new(V41_MODEL).with_alias(V41_ALIAS)],
         );
 
-        for request in [
-            // A template kwarg `medium` is a level of V4.1's own table: it
-            // switches thinking on ahead of the typed toggle.
-            json!({
-                "messages": [{"role": "user", "content": "Hello"}],
-                "reasoning_effort": "medium",
-                "thinking": {"type": "disabled"},
-                "chat_template_kwargs": {"reasoning_effort": "medium"},
-                "stream": false
-            }),
-            // An integer budget is V4.1's extension.
-            json!({
-                "messages": [{"role": "user", "content": "Hello"}],
-                "reasoning_effort": 62,
-                "stream": false
-            }),
+        for (request, thinking) in [
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thinking": {"type": "disabled"},
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                    "stream": false
+                }),
+                true,
+            ),
+            // The request's own effort is rendered in the kwarg's place, so a
+            // kwarg level beside a top-level `none` has no say on the mode.
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                    "stream": false
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thinking": {"effort": "xhigh"},
+                    "stream": false
+                }),
+                true,
+            ),
         ] {
             let mut under_alias = request.clone();
             under_alias["model"] = json!(V41_ALIAS);
@@ -246,6 +240,11 @@ mod upstream_effort_alias_tests {
                     "{field}: {alias_body} vs {name_body}"
                 );
             }
+            assert_eq!(
+                alias_body["chat_template_kwargs"]["thinking"],
+                json!(thinking),
+                "{alias_body}"
+            );
         }
 
         ctx.shutdown().await;

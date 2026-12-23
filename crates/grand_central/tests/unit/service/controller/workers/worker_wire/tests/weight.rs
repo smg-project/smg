@@ -1,6 +1,3 @@
-//! A row's weight on the wire and the store's measure of it, and the
-//! bounds a row and a page of rows are held to.
-
 use super::*;
 use crate::store::HttpVersion;
 
@@ -17,8 +14,6 @@ fn a_row_at_its_bound_is_taken_and_one_byte_over_is_refused_whole() {
 
 #[test]
 fn a_rows_weight_is_its_bytes_on_the_wire_with_its_numbers_at_their_widest() {
-    // A row whose every text holds `bytes`, a model id and a label's key
-    // left empty, under `labels` more labels of no value.
     let edge = |bytes: usize, labels: usize| WorkerRow {
         facts: WorkerFacts {
             key: text(bytes),
@@ -41,7 +36,6 @@ fn a_rows_weight_is_its_bytes_on_the_wire_with_its_numbers_at_their_widest() {
         facts: facts(&spec(), None).expect("a bare row"),
         ..full()
     };
-    // A row that names a runtime and scrapes nothing tells no family.
     let idle = WorkerRow {
         facts: WorkerFacts {
             signals: Signals {
@@ -52,10 +46,7 @@ fn a_rows_weight_is_its_bytes_on_the_wire_with_its_numbers_at_their_widest() {
         },
         ..full()
     };
-    // The widest a row of these facts is told: the controller's numbers
-    // at their most, under a status that sets a health bit, its overload
-    // block stated in full. The sum is the wire's own length at each
-    // side of a length's second byte, and with a field left empty.
+    // Ready sets the health bit. The 127/128 cases straddle the length varint boundary.
     for stored in [
         full(),
         bare,
@@ -79,7 +70,6 @@ fn a_rows_weight_is_its_bytes_on_the_wire_with_its_numbers_at_their_widest() {
         let key = widest.facts.key.len();
         assert_eq!(weight(&widest.facts), told.encoded_len(), "a key of {key}");
     }
-    // No status a row moves to tells more, and no revision.
     for status in [
         WorkerStatus::Pending,
         WorkerStatus::Ready,
@@ -122,8 +112,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         },
         ..WorkerFacts::default()
     };
-    // The same row where its worker states each demand fact at its
-    // widest: the store charges the wire's block beside the numbers.
     let stating = WorkerFacts {
         demand_facts: DemandFacts {
             runtime: u32::MAX,
@@ -146,14 +134,10 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         numbers.admitted_age_ms = u64::MAX;
         numbers.encoded_len()
     };
-    // The same row again where its worker takes images too: the store
-    // charges the wire's bit beside the block.
     let seeing = WorkerFacts {
         vision: true,
         ..stating.clone()
     };
-    // The same row again where its worker states every role of an encode
-    // offer and no connector: the store charges the wire's block.
     let offering = WorkerFacts {
         encode: EncodeOffer {
             handoff: EncodeHandoff::Rendezvous,
@@ -167,21 +151,13 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
     };
     let (plain, block) = (numeric(&widest), numeric(&stating));
     assert!(plain <= WorkerFacts::NUMBERS, "{plain} numeric bytes");
-    // What the store charges for the block is the block at its widest.
     assert_eq!(block - plain, WorkerFacts::DEMAND_FACTS);
-    // What it charges for the bit is the bit.
     assert_eq!(numeric(&seeing) - block, WorkerFacts::VISION);
-    // The measure adds that charge for a row that takes images. A row's
-    // texts leave more room than the bit takes, so no row below needs
-    // the charge to fit its measure, and it is read here.
+    // Text allowances can mask a missing vision charge in the overall bound. Check it directly.
     let charged = |facts: &WorkerFacts| facts.weight(&Registrant::Control);
     assert_eq!(charged(&seeing) - charged(&stating), WorkerFacts::VISION);
-    // What it charges for an offer is the offer's block with no connector,
-    // and the measure adds it for a row whose offer states anything.
     assert_eq!(numeric(&offering) - numeric(&seeing), WorkerFacts::ENCODE);
     assert_eq!(charged(&offering) - charged(&seeing), WorkerFacts::ENCODE);
-    // A connector is charged as any text is, beside the block: its bytes
-    // and a text's frame, and no byte more.
     let on = WorkerFacts {
         encode: EncodeOffer {
             connector: Some(text(300)),
@@ -190,7 +166,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         ..offering.clone()
     };
     assert_eq!(charged(&on) - charged(&offering), 300 + WorkerFacts::FRAME);
-    // A contract is charged the same way.
     let under = WorkerFacts {
         encode: EncodeOffer {
             contract: Some(text(300)),
@@ -202,9 +177,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         charged(&under) - charged(&offering),
         300 + WorkerFacts::FRAME
     );
-    // The same row again where its worker states a priority, and then a
-    // drain window too, each at its widest. The store charges the wire's
-    // number for each, and the measure adds each where the row states it.
     let ranked = WorkerFacts {
         priority: i32::MIN,
         ..offering.clone()
@@ -223,9 +195,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         charged(&waiting) - charged(&ranked),
         WorkerFacts::DRAIN_WINDOW
     );
-    // The same row again where its worker answered an HTTP version: the
-    // store charges the wire's number, and the measure adds it where the
-    // row states one.
     let answered = WorkerFacts {
         http_version: HttpVersion::Http2,
         ..waiting.clone()
@@ -246,9 +215,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
     ];
     for long in [false, true] {
         let sized = |least, most| text(if long { most } else { least });
-        // With a scrape and with none: the block stated and not, the bit
-        // beside the block, and an offer beside both, whose connector is
-        // a text of the row.
         let cells = [
             (false, &widest),
             (true, &widest),
@@ -294,11 +260,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         }
     }
 
-    // The row whose texts leave the measure the least room: a long
-    // address, engine and runtime, and no other text, as a snapshot
-    // tells it, with its age. The texts' own room is less than the
-    // block there, so the block's charge is what keeps the measure
-    // over the row's bytes.
     let lean = WorkerFacts {
         key: text(2_048),
         engine: text(2_048),
@@ -339,7 +300,6 @@ fn a_page_of_rows_at_their_bound_is_half_a_frame_and_an_answer_far_less() {
     };
     // A page frames each row in four bytes.
     assert!(page.encoded_len() <= FRAME / 2 + 4 * PAGE + 2);
-    // A replacement's answer carries two rows.
     let answer = event(replaced(&fat, &fat, true), u64::MAX, u64::MAX, u64::MAX);
     assert!(answer.encoded_len() <= 2 * ROW_BYTES + 64);
 }

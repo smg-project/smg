@@ -1,8 +1,3 @@
-//! A kept decision as JSON, for a host that answers one outside the control
-//! call: what the record holds, under the field names of the contract's
-//! `DecisionRecord` at every level, each number in the form of its width
-//! in the contract.
-
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -14,7 +9,6 @@ use crate::engine::{
     view::WorkerId,
 };
 
-/// A shed's reason, in the contract's word for it.
 const fn shed_reason(reason: ShedReason) -> &'static str {
     match reason {
         ShedReason::Saturated => "SHED_REASON_SATURATED",
@@ -25,7 +19,6 @@ const fn shed_reason(reason: ShedReason) -> &'static str {
     }
 }
 
-/// The amount a limit's shed names, in the contract's word for it.
 const fn limit_amount(amount: LimitAmount) -> &'static str {
     match amount {
         LimitAmount::Requests => "LIMIT_AMOUNT_REQUESTS",
@@ -37,7 +30,6 @@ const fn limit_amount(amount: LimitAmount) -> &'static str {
     }
 }
 
-/// The veto a pick lifted, in the contract's word for it.
 const fn lifted(veto: LiftedVeto) -> &'static str {
     match veto {
         LiftedVeto::None => "LIFTED_VETO_NONE",
@@ -46,7 +38,6 @@ const fn lifted(veto: LiftedVeto) -> &'static str {
     }
 }
 
-/// `value` with every field that holds no value left out, at every level.
 fn stated(value: Value) -> Value {
     match value {
         Value::Object(fields) => {
@@ -59,41 +50,8 @@ fn stated(value: Value) -> Value {
 }
 
 impl DecisionRecord {
-    /// The record as JSON, under the field names of the contract's
-    /// `DecisionRecord` at every level. The names of its plan, its profile
-    /// and that profile's stages stand where `engine` holds the record's
-    /// generation ([`Self::names`]).
-    ///
-    /// The JSON holds what the record holds but for the decode side's
-    /// shadow (`decode_shadow`, `decode_shadow_target`), which no kept
-    /// record holds yet. The worker the binding's shadow picked
-    /// (`shadow_target`) stands under the contract's own name for it,
-    /// `shadow_pick` in the trace, where the record holds one. The JSON
-    /// states neither `request_id` nor `gateway_id`: the record holds
-    /// neither, and a caller holds the id it asked by. A field of the
-    /// contract that no kept record holds is left out as well.
-    ///
-    /// A number is written by the width the contract carries it in. One of
-    /// 64 bits is a decimal string, since it does not fit a JSON number: a
-    /// worker's id, a seed, a ticket, a generation and the instant. A
-    /// narrower one and a score are JSON numbers. A score that is no number
-    /// has no JSON form: its row is written without it. An enum is the
-    /// contract's word. An option that holds no value is left out, and a
-    /// zero, a `false` and an empty list are written. The instant is the
-    /// wall clock's, in microseconds since the epoch.
-    ///
-    /// Four names stand beside the contract's, which has no field for
-    /// them. `shadow` at the record is what the binding's shadow said
-    /// beside the decision. `url` beside a target's `id` and a top row's
-    /// `worker_id`, and `decode_url` beside a pair's `decode_id`, are what
-    /// `url` answers for the worker of that id: its host's address for it,
-    /// where the host still holds one. `side` in a shed is the side of a
-    /// pair its refusal names, `prefill` or `decode`
-    /// ([`Shed::side`](crate::engine::decision::Shed::side)): left out
-    /// where the refusal names none.
-    ///
-    /// A record holds no fact of its request: no id, no routing value, no
-    /// session key, no header, no prompt and no credential stand in it.
+    /// 64-bit integers are decimal strings to preserve precision. Time is in wall-clock
+    /// microseconds since the Unix epoch.
     #[must_use]
     pub fn json(&self, engine: &Engine, url: &dyn Fn(WorkerId) -> Option<String>) -> Value {
         let trace = self.decision.trace();

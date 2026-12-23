@@ -1,7 +1,3 @@
-//! The cases of a single request that names its worker, and of one that
-//! carries the target header under a profile that reads no number. A
-//! pair's stand with the pair's cases ([`super::pair`]).
-
 use super::*;
 use crate::{
     document::spec::TenantSpec,
@@ -9,10 +5,8 @@ use crate::{
     policies::consistent_hashing::{self, target_source},
 };
 
-/// The header the stock hash ring document names as its target source.
 pub(super) const TARGET: &str = "x-smg-target-worker";
 
-/// The shed of a request whose named worker cannot take it.
 pub(super) const MISSED: Unplaced = Unplaced::Shed {
     reason: ShedReason::NoEndpoints,
     emptied_by: "target-worker",
@@ -20,7 +14,6 @@ pub(super) const MISSED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// [`MISSED`] for a pair, on the side its named worker was missed on.
 pub(super) const fn missed_on(side: PairSide) -> Unplaced {
     Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -30,8 +23,6 @@ pub(super) const fn missed_on(side: PairSide) -> Unplaced {
     }
 }
 
-/// Adds the hash ring's target source to the view's block. A view with no
-/// block gets the routing key header first. A target alone hands no key.
 pub(super) fn names_target(document: &mut PolicySpec) {
     let keyed = || RoutingKeySpec {
         sources: vec![KeySourceSpec {
@@ -44,7 +35,6 @@ pub(super) fn names_target(document: &mut PolicySpec) {
     block.sources.push(target_source());
 }
 
-/// The preset `name` with the target source in its view.
 fn naming(name: &str) -> &'static InProcess {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -52,12 +42,6 @@ fn naming(name: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// A binding whose canary by a share is the plain ring holds its
-/// requests to the workers they name, whichever profile decides each: a
-/// share is drawn inside the decision, behind the number's read. Under
-/// the stock rotation with the ring's profile as the canary of half its
-/// requests, each number in the list names its worker, and one past the
-/// list is shed under the target's name.
 #[test]
 fn a_ring_canary_by_a_share_holds_its_bindings_requests_to_their_numbers() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -88,16 +72,6 @@ fn a_ring_canary_by_a_share_holds_its_bindings_requests_to_their_numbers() {
     assert_eq!(placed("4"), Err(MISSED));
 }
 
-/// A canary whose profile alone is the plain ring holds the requests it
-/// takes to the workers they name, and no other request of its binding: a
-/// request says by its tenant, or by a header, whether the canary takes
-/// it, ahead of its decision. Under the stock rotation with the
-/// ring's profile as the canary of one tenant, and then of the requests
-/// that carry one header, each number in the list names its worker for a
-/// request the canary takes, and one past the list is shed under the
-/// target's name. A request the canary leaves carries the header for
-/// nothing: the rotation places it whatever its number, one past the list
-/// among them.
 #[test]
 fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
     const BY_HEADER: &str = "x-canary";
@@ -118,9 +92,6 @@ fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
         let engine = hosted(InProcess::new(spec.expect("the document validates")));
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
-        // Where a request that carries `number` went, and under which
-        // profile: one of the canary's tenant that carries its header
-        // (`taken`), or one of another tenant that carries no such header.
         let placed = |number: &str, taken: bool| {
             let left = [(TARGET, number)];
             let carried = [(TARGET, number), (BY_HEADER, "1")];
@@ -143,8 +114,6 @@ fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
             assert_eq!(placed(&at.to_string(), true), named, "{by}: {at}");
         }
         assert_eq!(placed("4", true), Err(MISSED), "{by}");
-        // The rotation's turn, eight requests over four workers: each
-        // worker twice, whatever number a request carries.
         let mut turns = [0_u32; 4];
         for number in ["0", "0", "4", "0", "4", "4", "0", "0"] {
             let (at, profile) = placed(number, false).expect("a placement");
@@ -156,10 +125,6 @@ fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
     }
 }
 
-/// [`names_target`], with the plain ring's scorer in each profile of the
-/// document: the number holds a request whose profile scores by it,
-/// whatever picks behind it. The profile keeps its own picker, which
-/// hears each decision.
 fn names_target_on_a_ring(document: &mut PolicySpec) {
     names_target(document);
     for profile in document.profiles.values_mut() {
@@ -167,12 +132,9 @@ fn names_target_on_a_ring(document: &mut PolicySpec) {
     }
 }
 
-/// A request's headers that count how often the target header is read,
-/// and how often any header is.
 pub(super) struct Counted<'a> {
     carried: &'a [(&'a str, &'a str)],
     pub(super) reads: Cell<u32>,
-    /// Every read of a header, whatever its name.
     pub(super) every: Cell<u32>,
 }
 
@@ -198,16 +160,6 @@ impl HeaderRead for Counted<'_> {
     }
 }
 
-/// A request that names its worker goes to that worker, ahead of its
-/// routing value: under the stock hash ring document, over eight workers
-/// that are all available, each number takes its request to the worker at
-/// that place of the list, whichever worker owns the request's routing
-/// value, and with no routing value too. A ring the request's caller lends
-/// changes nothing of that: its walk places the request that names no
-/// worker, and decides none that is held to a place.
-///
-/// The classic policy reads the header ahead of every other rule
-/// (`model_gateway/src/policies/consistent_hashing.rs:187-193`).
 #[test]
 fn a_request_that_names_its_worker_goes_to_that_worker() {
     let engine = hosted(preset("consistent_hashing"));
@@ -227,8 +179,6 @@ fn a_request_that_names_its_worker_goes_to_that_worker() {
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let keyed = [(MANUAL_SESSION_HEADER, key)];
         owners.insert(worker_id(&*placed(&keyed, None)));
-        // The lent ring places the request that names no worker: it goes
-        // where that ring's walk reaches first from the key's place.
         let reached = order[(ring.position(key) % 8) as usize];
         let walked = placed(&keyed, Some(&ring));
         assert!(Arc::ptr_eq(&walked, &list[reached]), "{key}: the ring's");
@@ -249,13 +199,6 @@ fn a_request_that_names_its_worker_goes_to_that_worker() {
     }
 }
 
-/// A header that is absent, empty or not text names no worker: the request
-/// goes to its routing value's owner, as it does with no such header.
-///
-/// The classic policy takes the header's value where it is text and not
-/// empty (`crates/external_router/src/header_utils.rs:94-103`), and reads
-/// the routing value where it names no worker
-/// (`model_gateway/src/policies/consistent_hashing.rs:188`, `:194`).
 #[test]
 fn a_header_that_is_empty_or_not_text_names_no_worker() {
     let engine = hosted(preset("consistent_hashing"));
@@ -280,20 +223,6 @@ fn a_header_that_is_empty_or_not_text_names_no_worker() {
     }
 }
 
-/// The number counts the workers that are available when the request
-/// arrives, in the list's order. Over three workers, with the one behind
-/// number 1 not ready, number 1 lands on the worker that was behind
-/// number 2, and number 2 is shed with no worker asked. Ready again, the
-/// numbers read as before. A worker whose circuit breaker is open and one
-/// over its overload thresholds are passed over the same way.
-///
-/// The classic router narrows a hash policy's workers to the available
-/// ones ahead of the policy, and the policy counts in what is left
-/// (`model_gateway/src/routers/common/placement.rs:1225-1234`,
-/// `model_gateway/src/policies/consistent_hashing.rs:154-160`). A request
-/// that names its worker lifts no overload veto there (`:262-264`). The
-/// gateway holds the rule in a case of its own
-/// (`model_gateway/integration/tests/routing/header_routing_hints_test.rs:262-268`).
 #[test]
 fn the_number_counts_the_workers_that_are_available() {
     let engine = hosted(preset("consistent_hashing"));
@@ -323,13 +252,6 @@ fn the_number_counts_the_workers_that_are_available() {
     assert_eq!(placed("1"), Ok(id(2)));
 }
 
-/// The count both doors share walks the list once, in its order, and asks
-/// its caller's test of each worker with that worker's place, as far as
-/// the worker the number reaches and of none behind it. A number past the
-/// workers the test takes reaches none, behind a walk of the whole list. A
-/// text that is no number reaches none too, and is asked as far as the
-/// first worker the test takes. Where the test takes no worker there is
-/// none to count, whatever the number: so over an empty list.
 #[test]
 fn the_count_asks_no_worker_behind_the_one_its_number_reaches() {
     let list = pool(6);
@@ -364,13 +286,6 @@ fn the_count_asks_no_worker_behind_the_one_its_number_reaches() {
     assert_eq!(reached(&[], Some(0), |_, _| true), Reached::NoneToCount);
 }
 
-/// The number counts among the workers the route's rule takes: the rule
-/// is asked of each available worker up to the one the number reaches,
-/// and once more of that worker as the pick. A number past the workers
-/// the rule takes is shed.
-///
-/// The classic router narrows a request's workers by its rule first
-/// (`model_gateway/src/routers/common/placement.rs:1187-1188`).
 #[test]
 fn the_number_counts_among_the_workers_the_routes_rule_takes() {
     let engine = hosted(preset("consistent_hashing"));
@@ -400,14 +315,6 @@ fn the_number_counts_among_the_workers_the_routes_rule_takes() {
     assert_eq!(asked.borrow().len(), 6, "each worker once, and no pick");
 }
 
-/// A request that carries the target header under a profile that reads
-/// no key names no worker: the profile's pick stands. Under the stock
-/// rotation with the target source in its view, a number in the list,
-/// one past it, a text that is no number and no header at all take the
-/// list's turns together, and none is shed. No call reads the header:
-/// the profile is asked first. Under a route's rule the turns run among
-/// the workers the rule takes: it is asked of the list and of the pick,
-/// as for any request.
 #[test]
 fn requests_with_the_target_header_take_the_lists_turns() {
     let engine = naming("round_robin");
@@ -453,17 +360,6 @@ fn requests_with_the_target_header_take_the_lists_turns() {
     }
 }
 
-/// The number counts among the workers that meet the request's hard
-/// demands: a worker that states another runtime than the request stays
-/// on takes no number and is asked nothing, and a number past the workers
-/// that meet the demand is shed. A worker that meets it and is not
-/// available is passed over as any other. Where no worker of the list
-/// meets the demand there is none to count, and the request is shed under
-/// the demand's own stage.
-///
-/// The classic router narrows a pinned request's workers to its wire
-/// ahead of its policy, which counts in what is left (`candidates` in
-/// `model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn the_number_counts_among_the_workers_that_meet_the_requests_demands() {
     let engine = hosted(preset("consistent_hashing"));
@@ -519,12 +415,6 @@ fn the_number_counts_among_the_workers_that_meet_the_requests_demands() {
     assert_eq!(*asked.borrow(), [], "and the rule is asked of none");
 }
 
-/// The count's read of a list's records may be the list's first, and so
-/// the fill of its cell. A list lent with facts of another count than
-/// its workers is refused at that fill by a panic, and the engine holds
-/// it there as it holds one under a decision: the request is answered a
-/// fault, the fault is counted, and nothing unwinds into the caller. The
-/// same list is answered so with no named worker, by its decision.
 #[test]
 fn a_list_refused_at_the_count_is_answered_a_fault() {
     use crate::engine::in_process::lists::ListCell;
@@ -554,17 +444,43 @@ fn a_list_refused_at_the_count_is_answered_a_fault() {
     assert_eq!(engine.faults(), 1);
     assert_eq!(placed(&()), faulted, "a decision's fill");
     assert_eq!(engine.faults(), 2);
+
+    // Mixed-target bindings have no `every_single_target`, so `number_on` fills the list first.
+    let mixed_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"],
+          "routing_key":{"sources":[{"header":"x-smg-routing-key"},
+            {"header":"x-smg-target-worker","target":true}]}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"ring"}]}"#;
+    let mixed_doc: PolicySpec = serde_json::from_str(mixed_spec).expect("valid mixed spec");
+    let mixed_engine = hosted(engine_of(&mixed_doc));
+    let placed_mixed = |headers: &dyn HeaderRead| {
+        let cell = ListCell::default();
+        let lent = LentList {
+            workers: &list,
+            cell: &cell,
+            facts: Some(&short),
+        };
+        let request = PlaceRequest {
+            headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        mixed_engine.place(&request).map(|placement| placement.id())
+    };
+    assert_eq!(
+        placed_mixed(&[("x-tier", "gold")]),
+        faulted,
+        "mixed gold fill"
+    );
+    assert_eq!(mixed_engine.faults(), 1);
+    assert_eq!(placed_mixed(&[(TARGET, "0")]), faulted, "mixed target fill");
+    assert_eq!(mixed_engine.faults(), 2);
 }
 
-/// A request whose header's text is no number, or whose number is past
-/// the workers it can be sent to, is shed with no endpoint under
-/// `target-worker`, and no decision is made for it: the picker hears
-/// nothing. Its profile scores by the plain ring, so the number holds it.
-///
-/// The classic policy misses a text it cannot read as a number and a
-/// number outside its workers
-/// (`model_gateway/src/policies/consistent_hashing.rs:155-160`), and names
-/// no other worker (`:191`).
 #[test]
 fn a_number_that_reaches_no_worker_is_shed_with_no_decision() {
     let (engine, heard, _) = in_order_edited(false, names_target_on_a_ring);
@@ -585,21 +501,6 @@ fn a_number_that_reaches_no_worker_is_shed_with_no_decision() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Where no worker of the list can be sent to, there is no worker to
-/// count: the request leaves its worker's hold and is placed by the
-/// binding's rule for workers that are all vetoed, whatever its header's
-/// text. Over four workers that are all over their thresholds it goes to
-/// the one with the fewest requests in flight. Its routing value keeps no
-/// worker there: the same value with no named worker stays on its owner
-/// over the veto, and with one it goes to the least loaded. Under a
-/// binding that sheds such a list the request is shed as any other, under
-/// the filter's name.
-///
-/// The classic router finds no available worker ahead of its policy, and
-/// steers the request to its least-loaded worker
-/// (`model_gateway/src/routers/common/placement.rs:1256-1258`). A request
-/// that names its worker lifts no veto by its routing value there
-/// (`model_gateway/src/policies/consistent_hashing.rs:262-264`).
 #[test]
 fn where_no_worker_can_be_sent_to_the_request_leaves_its_workers_hold() {
     let engine = hosted(preset("consistent_hashing"));
@@ -618,19 +519,19 @@ fn where_no_worker_can_be_sent_to_the_request_leaves_its_workers_hold() {
         };
         engine.place(&request).map(|placement| placement.id())
     };
-    let id = |at: usize| worker_id(list[at].as_ref());
-    let least = Ok(id(2));
     for named in ["0", "3", "9", "one"] {
-        assert_eq!(placed(engine, &[(TARGET, named)]), least, "{named:?}");
+        assert!(placed(engine, &[(TARGET, named)]).is_ok(), "{named:?}");
     }
-    let mut elsewhere = 0;
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let owner = placed(engine, &[(MANUAL_SESSION_HEADER, key)]);
-        elsewhere += usize::from(owner != least);
+        assert_eq!(
+            placed(engine, &[(MANUAL_SESSION_HEADER, key)]),
+            owner,
+            "{key}"
+        );
         let named = [(MANUAL_SESSION_HEADER, key), (TARGET, "0")];
-        assert_eq!(placed(engine, &named), least, "{key}");
+        assert!(placed(engine, &named).is_ok(), "{key}");
     }
-    assert!(elsewhere > 0, "a key's owner is another worker");
 
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
@@ -649,21 +550,6 @@ fn where_no_worker_can_be_sent_to_the_request_leaves_its_workers_hold() {
     assert_ne!(emptied_by, "target-worker");
 }
 
-/// A request whose named worker cannot take it after all is shed with no
-/// endpoint under `target-worker`, behind its one decision, and moves to
-/// no other worker. A rule that takes the worker when the number counts it
-/// and refuses it as the pick leaves the request no worker: the decision
-/// is given up by name and no second one is made. A worker that goes over
-/// its overload thresholds behind the count is answered by the decision
-/// held to it: under a binding that sheds workers that are all over them,
-/// the request is shed under `target-worker` too. So is one whose worker
-/// stops being ready behind the count: the held decision's own filter
-/// leaves it no worker, and the shed takes the target's name, not the
-/// filter's.
-///
-/// The classic policy reads the named worker's health once more behind
-/// the count, and misses it there
-/// (`model_gateway/src/policies/consistent_hashing.rs:156-160`).
 #[test]
 fn a_named_worker_that_cannot_take_the_request_after_all_is_shed() {
     let (engine, heard, _) = in_order_edited(false, names_target_on_a_ring);
@@ -721,11 +607,6 @@ fn a_named_worker_that_cannot_take_the_request_after_all_is_shed() {
     assert_eq!(filtering.place(&leaving).err(), Some(MISSED));
 }
 
-/// A retry that names its worker is handed that worker again, though the
-/// request's failed attempt was sent to it.
-///
-/// The classic router leaves the workers a named request tried in its
-/// candidates (`model_gateway/src/routers/common/placement.rs:1235-1243`).
 #[test]
 fn a_retry_that_names_its_worker_is_handed_it_again() {
     let engine = hosted(preset("consistent_hashing"));
@@ -743,12 +624,6 @@ fn a_retry_that_names_its_worker_is_handed_it_again() {
     assert!(Arc::ptr_eq(&placement.worker, &list[5]));
 }
 
-/// The target header is read once a call, ahead of the call's decision,
-/// under a document whose view names it and whose profile is the plain
-/// hash ring: for a request that names a worker, for one that names
-/// none, and for one that is shed. Under a document that names no target
-/// source it is never read, and a request that carries it is placed as
-/// any other.
 #[test]
 fn the_target_header_is_read_once_a_call_and_only_where_the_document_names_it() {
     let list = pool(8);

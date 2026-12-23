@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "index"
+  - "chat"
+  - "a hash index needs view.boundaries"

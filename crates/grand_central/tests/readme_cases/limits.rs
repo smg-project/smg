@@ -1,8 +1,3 @@
-//! The guarantees page's table of limits, read against the crate's source:
-//! the page shows the rows this file holds, and each row's constants stand
-//! in the source as written here. Cases of the pages' test: two more hold
-//! the walk of the table, and its rule of a row, to short texts.
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -10,17 +5,12 @@ use std::{
 
 use crate::{cells_between, fence, guarantees};
 
-/// One limit of the guarantees page: a row's first cell, its value's cell,
-/// and where the crate holds the value, as a source file under `src` and the
-/// constant's line there. A row names the constant of each limit that has
-/// one: a header's position is held to a byte's range, and names none.
 type Limit = (
     &'static str,
     &'static str,
     &'static [(&'static str, &'static str)],
 );
 
-/// The guarantees page's limits, in the order of its table.
 const LIMITS: [Limit; 25] = [
     (
         "An incoming `Decide` frame, unknown fields included",
@@ -45,10 +35,10 @@ const LIMITS: [Limit; 25] = [
     ),
     (
         "The credits of a decide stream",
-        "128",
+        "1,024",
         &[(
             "service/controller/decide.rs",
-            "pub(crate) const WINDOW: u32 = 128;",
+            "pub(crate) const WINDOW: u32 = 1_024;",
         )],
     ),
     (
@@ -92,18 +82,30 @@ const LIMITS: [Limit; 25] = [
     (
         "The leases a `Hello` counts for its pages",
         "65,536, held until the last page in 6.5 MiB",
-        &[(
-            "service/controller/hello_pages.rs",
-            "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
-        )],
+        &[
+            (
+                "service/controller/hello_pages.rs",
+                "pub(crate) const LEASES_MAX: u32 = HELLO_LEASES;",
+            ),
+            (
+                "service/protocol/frame_ranges.rs",
+                "pub(crate) const HELLO_LEASES: u32 = 65_536;",
+            ),
+        ],
     ),
     (
         "The pins a `Hello` counts for its pages",
         "65,536, held until the last page in 2 MiB",
-        &[(
-            "service/controller/hello_pages.rs",
-            "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
-        )],
+        &[
+            (
+                "service/controller/hello_pages.rs",
+                "pub(crate) const LEASES_MAX: u32 = HELLO_LEASES;",
+            ),
+            (
+                "service/protocol/frame_ranges.rs",
+                "pub(crate) const HELLO_LEASES: u32 = 65_536;",
+            ),
+        ],
     ),
     (
         "A gateway's grace after a disconnect",
@@ -245,16 +247,10 @@ const LIMITS: [Limit; 25] = [
     ),
 ];
 
-/// The crate's source folder.
 fn source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
-/// A row of a table as exactly `count` cells. `None` where the row is not
-/// `count` cells between bars of its own, the first bar at the line's
-/// start and the last at its end. A bar behind a backslash is a cell's
-/// own, at the row's end too. The text between the two bars is split as
-/// every row of the pages is (`cells_between`).
 fn framed_cells(row: &str, count: usize) -> Option<Vec<String>> {
     let inner = row.strip_prefix('|')?.strip_suffix('|')?;
     if inner.ends_with('\\') {
@@ -264,16 +260,6 @@ fn framed_cells(row: &str, count: usize) -> Option<Vec<String>> {
     (cells.len() == count).then_some(cells)
 }
 
-/// The rows of the table of limits on `page`, each as its two cells, and
-/// into `faults` each thing that keeps the table from being whole.
-///
-/// Fence lines (`fence`) open and close a block by turns: a fence line
-/// and a line of a block read as blank lines here. A line is read less
-/// the blanks at its end. The header and its ruled line stand at their
-/// lines' start, one right behind the other: where they do not, that is
-/// the one fault and no line is read as a row. The table ends at a blank
-/// line or with the page: each line before that is a row of two cells
-/// ([`framed_cells`]), and any other line there is a fault.
 fn limits_table(page: &str, faults: &mut Vec<String>) -> Vec<Vec<String>> {
     let mut fenced = false;
     let mut lines = page
@@ -310,7 +296,6 @@ fn limits_table(page: &str, faults: &mut Vec<String>) -> Vec<Vec<String>> {
 fn the_guarantees_page_states_each_limit_as_the_crates_source_holds_it() {
     let page = fs::read_to_string(guarantees()).expect("the guarantees page is readable");
     let mut faults = Vec::new();
-    // The table of limits: a row a limit, in this list's order.
     let rows = limits_table(&page, &mut faults);
     let shown: Vec<(&str, &str)> = rows
         .iter()
@@ -330,9 +315,7 @@ fn the_guarantees_page_states_each_limit_as_the_crates_source_holds_it() {
             "the table shows {shown:?}, and this case holds {held:?}"
         ));
     }
-    // Each value at its constant: the constant's line, trimmed, stands once
-    // in its file. Where the line's text changes or stands there no more,
-    // this fails: the page's row and this list are then read again.
+    // Each value at its constant: the constant's line, trimmed, stands once in its file.
     for (limit, _, constants) in LIMITS {
         for (file, line) in constants {
             let text = fs::read_to_string(source().join(file))
@@ -365,9 +348,6 @@ fn a_row_of_two_cells_stands_between_three_bars_of_its_own() {
         Some(vec!["a \\| c".to_owned(), "b".to_owned()]),
         "a bar behind a backslash is its cell's own"
     );
-    // Each of these breaks one condition of the rule: no bar ahead, none
-    // behind, a row set in, a bar too many ahead and one behind, three
-    // cells, one cell, and a last bar that is its cell's own.
     for row in [
         "a | b |",
         "| a | b",
@@ -387,7 +367,6 @@ fn a_row_of_two_cells_stands_between_three_bars_of_its_own() {
 
 #[test]
 fn the_walk_of_the_table_of_limits_reads_a_whole_table_and_nothing_else() {
-    // The rows read and the faults named, by their counts, on a short page.
     let read = |page: &str| {
         let mut faults = Vec::new();
         let rows = limits_table(page, &mut faults).len();
@@ -407,19 +386,16 @@ fn the_walk_of_the_table_of_limits_reads_a_whole_table_and_nothing_else() {
             (1, 0),
             "blanks behind each line",
         ),
-        // A block that closed ahead of the table keeps no line of it.
         (
             format!("```text\n| x | y |\n```\n{table}"),
             (2, 0),
             "a closed block ahead of the table",
         ),
-        // A fence line ends the table: a table behind the block is none of it.
         (
             format!("{table}```text\n```\n | Other | Value |\n |---|---|\n"),
             (2, 0),
             "a fenced block right behind the table",
         ),
-        // What keeps a table from being whole.
         (
             format!("{table}extra | 9\n"),
             (2, 1),
@@ -451,7 +427,6 @@ fn the_walk_of_the_table_of_limits_reads_a_whole_table_and_nothing_else() {
     for (page, counts, what) in pages {
         assert_eq!(read(&page), counts, "{what}");
     }
-    // The rows themselves: each as its two cells, in the page's order.
     let mut faults = Vec::new();
     assert_eq!(
         limits_table(table, &mut faults),

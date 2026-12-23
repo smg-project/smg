@@ -1,0 +1,18 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  power_of_two:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - resident-work: { weight: 1.0, request_tokens: 256 }
+    pick: best
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }] }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }] }
+bindings:
+  - match: { model: "*" }
+    profile: power_of_two
+    admission: worker_load_single

@@ -1,14 +1,14 @@
 # Notes on the tables
 
-Each table under `src/formats/` reads one family's output; its module doc says what the table reads,
-names the recorded group and shows one turn. The notes here are the rest: what the family's template
-writes around the markers, what the table decides beyond the others, what it leaves open, and the
-bellwether issues those decisions wait on. A table whose module doc says everything has no section.
+Each table under `src/formats/` reads one family's output. The notes here say what the table alone
+does not: what the family's template writes around the markers, what the table decides beyond the
+others, what it leaves open, and the bellwether issues those decisions wait on. A table with nothing
+to add has no section.
 
 ## Qwen3 (`qwen3`)
 
-The definition is the table below; the `Engine` runs it, and decides everything the module doc of
-`engine` lists. Two things are Qwen3's own:
+The `Engine` runs the table, and decides everything the [notes on the engine](engine.md) list. Two
+things are Qwen3's own:
 
 - `calls + call_open = calls`: a new `<tool_call>` before the previous block closed ends the
   call that was open and starts the next.
@@ -1220,8 +1220,9 @@ What the table says:
 - **The text between the messages is framing.** The turn's own state (`message`) holds the
   headers, the block around a call, `<|start|>assistant` between messages, and whatever the model
   writes outside a message; the template's reader drops all of it, and so does the table
-  (`Format::framing`): dropped as wrapping, never malformed, never content. An output with no
-  message at all is dropped whole, as the reader gives nothing for it.
+  (`Format::framing`): dropped as wrapping, never malformed, never content (except after a stop
+  token under `Engine::past_the_end`). An output with no message at all is dropped whole, as the
+  reader gives nothing for it.
 - **A call is the invoke, wherever its message put it.** `<atem:invoke` opens a call given as data
   ([`CallSyntax::Shaped`]) from the turn's own state only: its header skips other attributes
   (`id="1"`) and names the tool, and an invoke without a name is framing. Inside the thought or an

@@ -1,0 +1,60 @@
+shows: Over an index with no block the warm-up slice diverts nothing, so its profile places every request where the profile without it does.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Until the load limit counts the workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  # Placement reads the engine's stored copy of the reports, and the engine
+  # sets this gauge just before it stores them. A prime open at a poll counts
+  # 1 and no resident tokens: only both stated loads sum to 5 of 2 * 64.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0390625 }
+  # So the gauge at a later load proves 5 stored: only 3 and 3 sum to 6,
+  # and `b` stays the lighter.
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_resident_tokens: 1000 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.046875 }
+  # Token ids route before any text: a request hashed by its text is never
+  # sliced, so these reach the slice's reading of the index.
+  - send:
+      as: plain
+      count: 8
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
+  # A worker the slice took would lead at eight times resident-work's
+  # weight, so the count below would differ from plain's.
+  - send:
+      as: sliced
+      count: 8
+      headers:
+        x-profile: sliced
+        x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32"
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: plain
+      status: 200
+      worker: { b: 8 }
+  - answers:
+      of: sliced
+      status: 200
+      worker: { b: 8 }
+  - received: { a: 1, b: 17 }
+  # Each profile placed its own eight: the comparison is of two profiles.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: plain }
+      is: 8
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: sliced }
+      is: 8

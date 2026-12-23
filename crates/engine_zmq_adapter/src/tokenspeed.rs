@@ -23,13 +23,13 @@ use engine_zmq_client::{
     ConnectedEngine, EngineId,
 };
 use futures::Stream;
-use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerType};
+use openai_protocol::worker::WorkerType;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto, vllm_proto as vllm};
 use tracing::warn;
 
 use crate::{
     abort_status::engine_abort_status,
-    client::declared_worker_type,
+    client::{declared_worker_type, ObservedRankLoad},
     context_window::admit_prompt,
     fanout::fan_out_n,
     pin_yield::PinYieldNote,
@@ -48,45 +48,43 @@ pub use mrope::{qwen35_lineage, MropeLayout, OmniLayout, PositionFacts, Position
 /// Cache ownership supplied by a trusted gateway on a regular generation.
 #[derive(Clone, Copy)]
 pub enum TokenSpeedCacheSession<'a> {
-    /// Attach the owner to the worker request.
     Tag(&'a str),
-    /// Also lower the eviction priority of idle children when their parent returns.
     DemoteIdleChildren {
         id: &'a str,
         parent: Option<&'a str>,
     },
 }
 
-/// Streaming generate output for one TokenSpeed sub-request, mapping each
-/// `TokenSpeedOutput` to a vLLM-proto `GenerateResponse`, tagged with this
-/// sub's choice `index`.
+/// Streaming generate output for one TokenSpeed sub-request, mapping each `TokenSpeedOutput` to a
+/// vLLM-proto `GenerateResponse`, tagged with this sub's choice `index`.
 pub struct TokenSpeedGenerateStream {
     inner: TokenSpeedStream,
     session: Option<session_cache::SessionUse>,
     state: StreamState,
+    requested_ranks: usize,
     /// Choice index stamped on every chunk/complete (0 for n=1; the fan-out
     /// position for n>1) — the proto field the pipeline demuxes choices by.
     index: u32,
-    /// Terminal `Complete` held back when the finish tick also carried new
-    /// tokens: streaming frontends decode text/logprobs from chunks only, so
-    /// the tick's delta goes out as a `Chunk` first.
+    /// Terminal `Complete` held back when the finish tick also carried new tokens: streaming
+    /// frontends decode text/logprobs from chunks only, so the delta goes out as a `Chunk` first.
     pending: Option<vllm::GenerateResponse>,
-    /// Whether the prompt logprobs went out on a chunk already (the proto
-    /// carries them on the first token-bearing chunk only).
+    /// The proto carries prompt logprobs on the first token-bearing chunk only.
     input_logprobs_emitted: bool,
 }
 
 impl TokenSpeedGenerateStream {
     pub(crate) fn new(
         inner: TokenSpeedStream,
-        index: u32,
+        index: usize,
+        requested_ranks: i32,
         session: Option<session_cache::SessionUse>,
     ) -> Self {
         Self {
             inner,
             session,
             state: StreamState::default(),
-            index,
+            requested_ranks: usize::try_from(requested_ranks).unwrap_or(0),
+            index: index as u32,
             pending: None,
             input_logprobs_emitted: false,
         }
@@ -102,10 +100,15 @@ impl TokenSpeedGenerateStream {
         self.inner.request_id()
     }
 
-    /// The data-parallel rank this choice's request went to; `None` for an
-    /// engine whose identity names no index.
+    /// The data-parallel rank this choice's request went to; `None` for an engine whose identity
+    /// names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
+    }
+
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &EngineId {
+        self.inner.engine_id()
     }
 }
 
@@ -124,11 +127,8 @@ impl finish::Parts for TokenSpeedGenerateStream {
     }
 }
 
-/// A vLLM-proto response of a TokenSpeed stream as the TokenSpeed proto the
-/// `TokenSpeedScheduler` service answers with, under `request_id` (the
-/// vLLM proto carries none): the two carry the same chunk and completion
-/// fields (TokenSpeed's `OutputLogProbs` has no prompt side, and the ZMQ wire
-/// reports no speculative counters).
+/// Convert a vLLM-proto response of a TokenSpeed stream to the TokenSpeed proto, adding the
+/// `request_id` the vLLM proto has no slot for.
 pub fn to_tokenspeed_response(
     request_id: &str,
     response: vllm::GenerateResponse,
@@ -241,7 +241,7 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
         Ok(map_slim_output(
             &mut self.state,
             self.index,
-            slim_record(output),
+            slim_record(output, self.requested_ranks),
             finish,
             &mut self.pending,
             &mut self.input_logprobs_emitted,
@@ -249,11 +249,8 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
     }
 }
 
-/// A TokenSpeed output as the slim record the wires share: the same per
-/// request columns, a prompt position without alternatives (the first)
-/// reading as an empty candidate list.
-fn slim_record(output: TokenSpeedOutput) -> SglangOutput {
-    SglangOutput {
+fn slim_record(output: TokenSpeedOutput, requested_ranks: usize) -> SglangOutput {
+    let mut record = SglangOutput {
         request_id: output.request_id,
         output_ids: output.output_ids,
         finish_reason: output.finish_reason,
@@ -279,7 +276,35 @@ fn slim_record(output: TokenSpeedOutput) -> SglangOutput {
             .map(Option::unwrap_or_default)
             .collect(),
         ..SglangOutput::default()
+    };
+    // Remove scheduler padding before a chunk and its cumulative completion
+    // share the row. A row whose ids and scores differ in width pairs nothing.
+    let outputs = record
+        .output_top_logprobs_idx
+        .iter_mut()
+        .zip(&mut record.output_top_logprobs_val);
+    let inputs = record
+        .input_top_logprobs_idx
+        .iter_mut()
+        .zip(&mut record.input_top_logprobs_val);
+    let mut unpaired = 0;
+    for (ids, values) in outputs.chain(inputs) {
+        let width = if ids.len() == values.len() {
+            requested_ranks
+        } else {
+            unpaired += 1;
+            0
+        };
+        ids.truncate(width);
+        values.truncate(width);
     }
+    if unpaired > 0 {
+        warn!(
+            request_id = %record.request_id,
+            unpaired, "Dropped ranked logprob rows whose ids and values differ in width"
+        );
+    }
+    record
 }
 
 impl Stream for TokenSpeedGenerateStream {
@@ -293,14 +318,6 @@ impl Stream for TokenSpeedGenerateStream {
     }
 }
 
-/// Split an `n > 1` TokenSpeed proto request into `n` single-sample
-/// sub-requests, the TokenSpeed analogue of [`fan_out_requests`] (the wire has
-/// no per-sample demux, so `generate` fans out here). An `n <= 1` request passes
-/// through untouched. Seed handling matches [`fan_out_requests`]: omission
-/// delegates independent seed assignment to the engine, while explicit seed
-/// `s` derives deterministic per-sample seeds `s + i`.
-///
-/// [`fan_out_requests`]: crate::vllm::fan_out_requests
 pub(crate) fn fan_out_tokenspeed_requests(
     req: tokenspeed_proto::GenerateRequest,
 ) -> impl ExactSizeIterator<Item = tokenspeed_proto::GenerateRequest> {
@@ -314,41 +331,21 @@ pub(crate) fn fan_out_tokenspeed_requests(
     })
 }
 
-/// What a multimodal item's `image_grid_thw` / `video_grid_thw` tensors are
-/// for the model served: the inputs of an MRoPE position table this
-/// translation computes with the engine's own rule for the family, the inputs
-/// of one it has no rule for, or the layout of the patches a vision tower
-/// reads while the language model keeps 1-D positions.
+/// What a multimodal item's `image_grid_thw` / `video_grid_thw` tensors mean for the model served:
+/// the inputs of an MRoPE position table, or the patch layout a vision tower reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridTensors {
-    /// The grid feeds the MRoPE positions of a family whose rule this
-    /// translation has (the Qwen3.5 lineage, Qwen3-Omni), computed as the
-    /// engine's input processor computes them on the path this wire bypasses
-    /// (the `mrope` module) and shipped in the request's position slots.
     Computed(PositionRule),
-    /// A checkpoint of a family with a rule whose launcher shipped no layout
-    /// facts: the rule cannot run, and a request of this family must never
-    /// reach the engine with empty position slots (its executor would take
-    /// 1-D positions without a word), so every multimodal item is refused.
+    /// A request of this family must never reach the engine with empty position slots (its executor
+    /// would take 1-D positions silently), so every multimodal item is refused.
     Unavailable(RuleFamily),
-    /// The grid feeds MRoPE positions by a rule this wire does not have
-    /// (another MRoPE family, or a model not known either way): an item that
-    /// carries one is refused, since a 1-D fallback would silently degrade
-    /// grounding.
     Positions,
-    /// The grid only describes the patch layout: the language model's rotary
-    /// positions are 1-D (Muse Spark's `rope_type: default`), so the item
-    /// passes through as the engine expects it.
     PatchLayout,
 }
 
 impl GridTensors {
-    /// From the facts a TokenSpeed engine declares at its handshake (a subset
-    /// of the facts a launcher hands the Rust servicer: the three layout
-    /// facts, none of the Omni clock, so a Qwen3-Omni engine's items are
-    /// refused by name on this path until the handshake carries the clock);
-    /// an engine that declares nothing keeps the conservative reading
-    /// ([`Self::Positions`]).
+    /// The reading of the facts a TokenSpeed engine declared at its handshake; an engine that
+    /// declares nothing gets [`Self::Positions`].
     pub fn declared(ready: &EngineCoreReadyResponse) -> Self {
         Self::for_model(
             &ready.architectures,
@@ -363,17 +360,8 @@ impl GridTensors {
         )
     }
 
-    /// From the launcher's model facts: the checkpoint's `architectures` and
-    /// `model_type` (the engine's own dispatch picks the family's rule by
-    /// them, [`RuleFamily::of`]), its `mrope_positions` reading of the text
-    /// rope config (`Some(false)` is a patch layout; `Some(true)`, and `None`
-    /// for a launcher that does not say, keep the conservative reading), and
-    /// the `facts` the rule reads (without the ones it needs, a family's
-    /// multimodal items are refused outright). The family comes first: a
-    /// checkpoint with a rule takes it whatever `mrope_positions` says (a
-    /// `Some(false)` there would otherwise ship empty position slots, which
-    /// the engine fills with 1-D positions), and the reading decides only the
-    /// families without a rule.
+    /// The family comes first: a checkpoint with a rule takes it whatever `mrope_positions` says,
+    /// since `Some(false)` would ship empty position slots the engine fills with 1-D positions.
     pub fn for_model(
         architectures: &[String],
         model_type: &str,
@@ -392,45 +380,15 @@ impl GridTensors {
     }
 }
 
-/// What the translation of a request reads of its connection: the model's
-/// reading of a grid, the prompt bound and what the ranks declared at their
-/// handshakes.
 pub(crate) struct TokenSpeedConnection<'a> {
-    /// What a multimodal item's grid tensors are: the inputs of a position
-    /// table computed here, of one this wire cannot derive (refused), or a
-    /// patch layout that passes ([`GridTensors`]).
     pub(crate) grid_tensors: GridTensors,
-    /// The bound the prompt admission applies ([`admit_prompt`]): the context
-    /// window the scheduler reported at the handshake, where an empty prompt,
-    /// or one that fills the window, is refused before it reaches the
-    /// scheduler; `0` bounds no prompt from above (a scheduler that reported
-    /// no window, or one that cuts a long prompt down itself).
+    /// `0` bounds no prompt from above; an empty prompt or one that fills the window is refused.
     pub(crate) max_model_len: u64,
-    /// How the connected attention data-parallel ranks are reached
-    /// ([`RankIndices`]), which places the request as the engine's own
-    /// dispatcher would ([`rendezvous_rank`]).
     pub(crate) ranks: &'a RankIndices,
-    /// Which logprob columns every connected rank reports beside the sampled
-    /// tokens' ([`LogprobColumns`]): a request for prompt logprobs or top-k
-    /// candidates goes on when every rank declares the column and is refused
-    /// otherwise, rather than answered short.
     pub(crate) logprobs: LogprobColumns,
-    /// The connection's note of a pin's yield to a room, logged at WARN once
-    /// and at DEBUG after.
     pub(crate) yields: &'a PinYieldNote,
 }
 
-/// Translate a TokenSpeed proto `GenerateRequest` into the wire
-/// `TokenizedGenerateReqInput` for the connection it goes out on
-/// ([`TokenSpeedConnection`]). ZMQ mode requires pre-tokenized input (SMG
-/// tokenizes upstream).
-///
-/// The disaggregation fields ride as the Python servicer forwards them: the
-/// prefill/decode rendezvous (`kv_bootstrap_info`) onto the request's
-/// bootstrap slots, an EPD request's per-item encode rendezvous
-/// (`encode_bootstrap_info`) onto each named item, and an item without an
-/// `encoder_input` keeps its metadata with no feature when its embedding
-/// arrives out of band (an encode worker's, or the prefill side's KV).
 pub(crate) fn translate_request_tokenspeed_for(
     req: tokenspeed_proto::GenerateRequest,
     connection: &TokenSpeedConnection<'_>,
@@ -448,10 +406,6 @@ pub(crate) fn translate_request_tokenspeed_for(
             return Err("ZMQ mode requires pre-tokenized input; no input provided".to_string());
         }
     };
-    // PD: the gateway sends the same rendezvous to both sides; the engine
-    // keys the transfer on the room and reaches the prefill's bootstrap
-    // server at host:port. The Python servicer's rule: an empty host is
-    // None, the port and the room ride as given.
     let (bootstrap_host, bootstrap_port, bootstrap_room) = match req.kv_bootstrap_info {
         Some(info) => (
             (!info.bootstrap_host.is_empty()).then_some(info.bootstrap_host),
@@ -481,9 +435,6 @@ pub(crate) fn translate_request_tokenspeed_for(
         }
         None => (None, None),
     };
-    // EPD: per-item encode->prefill rendezvous, attached onto its item so it
-    // rides with the item through the engine (the gateway splits the media
-    // one item per encode request, so `item_index` indexes the items 1:1).
     if let Some(encode) = req.encode_bootstrap_info {
         let Some(mm) = multimodal_inputs.as_mut() else {
             return Err(
@@ -510,15 +461,8 @@ pub(crate) fn translate_request_tokenspeed_for(
             });
         }
     }
-    // An item without a feature is one whose embedding this worker never
-    // computes: an EPD prefill's item (the encode worker named by its
-    // handshake ships it) or a decode side's item (the KV comes from the
-    // prefill, the item's metadata keeps the prompt the same on both
-    // sides). The translator cannot tell the prefill side apart (the
-    // rendezvous rides on both sides), so a disaggregated request passes the
-    // item on either side, as the Python servicer does; the gateway sends the
-    // pixel-free clone to the decode side only. An aggregated request has
-    // nowhere else to get it from.
+    // The translator cannot tell the prefill side apart (the rendezvous rides on both), so a
+    // disaggregated request passes a feature-less item on either side, as the Python servicer does.
     if let Some(mm) = multimodal_inputs.as_ref() {
         for (index, item) in mm.mm_items.iter().enumerate() {
             if item.feature.is_none() && item.encode_handshake.is_none() && bootstrap_room.is_none()
@@ -532,23 +476,27 @@ pub(crate) fn translate_request_tokenspeed_for(
             }
         }
     }
-    // The prompt as the scheduler will hold it (the multimodal translation
-    // keeps its length). The engine's own bound on the prompt lives in the
-    // frontend this wire bypasses; its scheduler admits any length and clamps
-    // the output budget, so the window is judged here as on every wire. An
-    // unset `max_new_tokens` stays unset: the scheduler caps it at the
-    // remaining context itself.
-    admit_prompt(input_ids.len(), max_model_len)?;
-    // Beside the sampled token's logprob, TokenSpeed reports top-k candidates
-    // (`top_logprobs_num > 1`) and prompt logprobs (`logprob_start_len >=
-    // 0`) where its handshake declares their columns; an engine that does not
-    // gets neither, and no engine reports selected-token logprobs
-    // (`token_ids_logprob`). What cannot be answered is refused rather than
-    // returned short. A bare `logprobs: true` (count 0/1) is the plain
-    // sampled-token logprob, wired end-to-end via `return_logprob`.
-    if req.top_logprobs_num > 1 && !logprobs.top {
-        return Err("top_logprobs are not supported over the TokenSpeed ZMQ backend".to_string());
-    }
+    // The engine's prompt bound lives in the frontend this wire bypasses and its scheduler admits
+    // any length, so the window is judged here; an unset `max_new_tokens` stays unset.
+    let room = admit_prompt(input_ids.len(), max_model_len)?;
+    // The smallest ranked row has two entries. Declared columns can be
+    // prefill-only, so asking for that row on a decode step can abort generation.
+    let budget = req
+        .sampling_params
+        .as_ref()
+        .and_then(|sp| sp.max_new_tokens)
+        .map_or(room, |limit| limit.min(room));
+    let prefill_only = !ranks.is_decode() && budget == 1;
+    let top_logprobs_num = match req.top_logprobs_num {
+        1 if req.return_logprob && !req.stream && logprobs.top && prefill_only => 2,
+        ..=1 => 0,
+        count if logprobs.top => count.unsigned_abs(),
+        _ => {
+            return Err(
+                "top_logprobs are not supported over the TokenSpeed ZMQ backend".to_string(),
+            );
+        }
+    };
     let logprob_start_len = req.logprob_start_len.unwrap_or(-1);
     if logprob_start_len >= 0 && !logprobs.prompt {
         return Err(
@@ -575,11 +523,7 @@ pub(crate) fn translate_request_tokenspeed_for(
             }),
         return_logprob: req.return_logprob,
         logprob_start_len,
-        top_logprobs_num: if req.top_logprobs_num > 1 {
-            req.top_logprobs_num.unsigned_abs()
-        } else {
-            0
-        },
+        top_logprobs_num,
         stream: req.stream,
         input_ids_unpadded,
         multimodal_inputs,
@@ -599,14 +543,12 @@ pub(crate) fn translate_request_tokenspeed_for(
 /// a column for the request to ask for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LogprobColumns {
-    /// Prompt logprobs.
     pub(crate) prompt: bool,
     /// Each new token's top-k candidates.
     pub(crate) top: bool,
 }
 
 impl LogprobColumns {
-    /// The columns every one of `engines` declares.
     pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
         let layouts: Vec<SlimOutputLayout> = engines
             .iter()
@@ -622,26 +564,30 @@ impl LogprobColumns {
     }
 }
 
-/// How the attention data-parallel ranks are reached over the direct wire:
-/// the engine index (the ZMQ identity the connector pins a request by) of
-/// each rank, in rank order, read off the ranks' own handshakes rather than
-/// the order they connected in. The decode side's receiver looks the KV up
-/// on the prefill rank of the room's residue, so a request placed by
-/// residue must reach the rank the engine itself numbers that way; a
-/// mismatch would be a silent transfer miss. A group whose handshakes do
-/// not declare distinct ranks (an engine that sends none reads 0 on every
-/// one) is reached by its indices in order, which the headless launch
-/// numbers 0..n in rank order.
+/// Indices follow the ranks' declared order, not connection order: the decode receiver looks up KV
+/// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
     indices: Vec<u32>,
-    /// Whether every rank declared itself a decode engine, which takes a
-    /// disaggregated request on the rank it is pinned to ([`rendezvous_rank`]).
+    rank_by_index: std::collections::HashMap<u32, u32>,
     decode: bool,
 }
 
 impl RankIndices {
-    /// The ranks behind `engines`, each read at its handshake.
+    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+        let mut rank_by_index = std::collections::HashMap::with_capacity(indices.len());
+        for (rank, &index) in indices.iter().enumerate() {
+            if let Ok(rank) = u32::try_from(rank) {
+                rank_by_index.insert(index, rank);
+            }
+        }
+        Self {
+            indices,
+            rank_by_index,
+            decode,
+        }
+    }
+
     pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
         let decode = !engines.is_empty()
             && engines.iter().all(|engine| {
@@ -663,77 +609,57 @@ impl RankIndices {
                 .enumerate()
                 .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
         if permutation {
-            return Self {
-                indices: declared.into_iter().map(|(_, index)| index).collect(),
+            return Self::from_indices(
+                declared.into_iter().map(|(_, index)| index).collect(),
                 decode,
-            };
+            );
         }
         let mut indices: Vec<u32> = engines
             .iter()
             .filter_map(|engine| engine.engine_id.engine_index())
             .collect();
         indices.sort_unstable();
-        Self { indices, decode }
+        Self::from_indices(indices, decode)
     }
 
-    /// The indices in rank order, as given, of an engine that is not a
-    /// decode engine.
     #[cfg(test)]
     pub(crate) fn new(indices_by_rank: Vec<u32>) -> Self {
-        Self {
-            indices: indices_by_rank,
-            decode: false,
-        }
+        Self::from_indices(indices_by_rank, false)
     }
 
-    /// The indices in rank order, as given, of a decode engine.
     #[cfg(test)]
     pub(crate) fn decode(indices_by_rank: Vec<u32>) -> Self {
-        Self {
-            indices: indices_by_rank,
-            decode: true,
-        }
+        Self::from_indices(indices_by_rank, true)
     }
 
-    /// How many ranks there are: the engine's `dp_size` for the residue.
     pub(crate) fn len(&self) -> usize {
         self.indices.len()
     }
 
-    /// Whether the ranks are a decode engine's.
     pub(crate) fn is_decode(&self) -> bool {
         self.decode
     }
 
-    /// The engine index that is rank `rank`, `None` past the last rank.
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
         self.indices.get(usize::try_from(rank).ok()?).copied()
     }
+
+    pub(crate) fn rank_of_index(&self, index: u32) -> Option<u32> {
+        self.rank_by_index.get(&index).copied()
+    }
 }
 
-/// What the ranks of a connection declared at their handshakes, as its
-/// generate path and its load report read it. A handshake is fixed for a
-/// connection, so this is read once, when the connection is made.
 #[derive(Debug)]
 pub(crate) struct TokenSpeedHandshakes {
     pub(crate) can_tag_sessions: bool,
-    /// Whether any rank takes generate requests; a disaggregated encode
-    /// worker lists `encode` alone and runs no language model.
     pub(crate) takes_generate: bool,
-    /// How the ranks are reached ([`RankIndices`]).
     pub(crate) ranks: RankIndices,
-    /// Encode destinations in the order a bootstrap room selects them.
     pub(crate) encoders: Vec<EngineId>,
-    /// The logprob columns every rank reports ([`LogprobColumns`]).
     pub(crate) logprobs: LogprobColumns,
-    /// What a multimodal item's grid tensors are by the facts the first rank
-    /// declared ([`GridTensors::declared`]), for a caller without the
-    /// launcher's; no rank keeps the conservative reading.
     pub(crate) grid_tensors: GridTensors,
 }
 
 impl TokenSpeedHandshakes {
-    /// Read off the handshakes of `engines`.
     pub(crate) fn declared(engines: &[ConnectedEngine]) -> Self {
         let ranks = RankIndices::of(engines);
         let takes_encode = |engine: &ConnectedEngine| {
@@ -741,10 +667,8 @@ impl TokenSpeedHandshakes {
                 .ready_response
                 .lists_request_kind(REQUEST_KIND_ENCODE)
         };
-        // A registered encoder group consists entirely of encoders. A room
-        // minted for a rank must follow its declared rank even if the ZMQ
-        // identities are numbered in a different order. A mixed connection
-        // still distributes unpinned rooms over its encode-capable engines.
+        // A room minted for a rank must follow its declared rank even if the ZMQ identities are
+        // numbered in a different order.
         let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
             ranks
                 .indices
@@ -777,36 +701,25 @@ impl TokenSpeedHandshakes {
     }
 }
 
-/// The load of each rank of `ranks` that has one, numbered by rank:
-/// `load_of` reads an engine's by its index. A rank worker reads its own
-/// rank's entry, so the entries carry the number a pin reaches the rank by.
+/// A rank worker reads its own rank's entry, so the entries carry the number a pin reaches the rank
+/// by.
 pub(crate) fn loads_by_rank(
     ranks: &RankIndices,
-    load_of: impl Fn(u32) -> Option<SchedulerLoadSnapshot>,
-) -> Vec<SchedulerLoadSnapshot> {
+    load_of: impl Fn(u32) -> Option<ObservedRankLoad>,
+) -> Vec<ObservedRankLoad> {
     (0..ranks.len())
         .filter_map(|rank| {
             let rank = u32::try_from(rank).ok()?;
             let mut load = load_of(ranks.index_of(rank)?)?;
-            load.dp_rank = i32::try_from(rank).ok()?;
+            load.snapshot.dp_rank = i32::try_from(rank).ok()?;
             Some(load)
         })
         .collect()
 }
 
-/// The attention data-parallel rank a request goes to, the engine's own
-/// dispatch rule over `ranks` connected ranks (its data-parallel controller
-/// and input processor, which the direct wire bypasses). A disaggregated
-/// request (one with a `bootstrap_room`) goes to `room % ranks` on a prefill
-/// engine, since the decode side's receiver locates the KV on the prefill
-/// rank of that residue: a pin that disagrees yields, logged on `yields` (at
-/// WARN once per connection, at DEBUG after), never refused. A `decode`
-/// engine finds the prefill rank from the room on any of
-/// its ranks, so it takes a disaggregated request on its pin, and on the
-/// room's residue without one. An in-range pin is otherwise honoured and an
-/// out-of-range one refused as the engine refuses it. A single rank takes
-/// everything, pin or not, and `None` leaves an unpinned aggregated request
-/// to the least-loaded selection.
+/// On a prefill engine a disaggregated request goes to `room % ranks`, where the decode receiver
+/// finds the KV, so a disagreeing pin yields there and is never refused; a decode engine finds the
+/// KV from any rank, so it honours a pin.
 pub(crate) fn rendezvous_rank(
     bootstrap_room: Option<i64>,
     pin: Option<i32>,
@@ -845,14 +758,6 @@ pub(crate) fn rendezvous_rank(
     }
 }
 
-/// Map the proto multimodal payload onto the TokenSpeed wire structs, doing
-/// the work the engine's `InputProcessor` does on other transports but the
-/// msgpack path bypasses: derive each item's pad value from its content hash
-/// and substitute it into the placeholder ranges of `input_ids`, and, for a
-/// family whose rule this wire has, compute the MRoPE position table from the
-/// original ids and the items' grids ([`mrope`]). Returns the original ids
-/// (for `input_ids_unpadded`, which detokenization reads) and the wire
-/// payload.
 pub(crate) fn translate_tokenspeed_multimodal(
     mm: tokenspeed_proto::MultimodalInputs,
     input_ids: &mut [u32],
@@ -879,10 +784,8 @@ pub(crate) fn translate_tokenspeed_multimodal(
     let mut mm_items = Vec::with_capacity(mm.items.len());
     let mut rule_inputs = Vec::with_capacity(mm.items.len());
     for item in mm.items {
-        // The proto and engine modality enums disagree (proto: AUDIO=2,
-        // VIDEO=3; engine: VIDEO=2, AUDIO=3) — translate, never pass through.
-        // Unknown values are rejected, mirroring the gRPC servicer's
-        // `_modality_from_proto`.
+        // The proto and engine modality enums disagree (proto: AUDIO=2, VIDEO=3; engine: VIDEO=2,
+        // AUDIO=3): translate, never pass through.
         let (modality, hash, pad_value) = mm_item_identity(&item)?;
         let offsets = mm_item_offsets(&item.placeholders)?;
         for &(start, end) in &offsets {
@@ -910,14 +813,9 @@ pub(crate) fn translate_tokenspeed_multimodal(
         // No `encoder_input`: the embedding arrives out of band (the caller
         // checks that it does, once the request's rendezvous fields are read).
         let feature = item.encoder_input.map(wire_tensor_tokenspeed).transpose()?;
-        // The position rule reads an item's grid rows, and the Omni rule a
-        // video's clock, off the same tensors the engine reads them from,
-        // before they join the wire payload.
         let grid = match rule {
-            // The Omni rule reads the modality's own grid, as the engine's
-            // `_omni_media_segments` does (an image item's `video_grid_thw`
-            // is not its grid); the Qwen3.5 rule the first key an item
-            // carries, image before video, as the engine's fast path does.
+            // The Omni rule reads the modality's own grid, as the engine's `_omni_media_segments`
+            // does; the Qwen3.5 rule the first key an item carries, image before video.
             Some(PositionRule::Qwen3Omni(_)) => match GridKind::of_modality(modality) {
                 Some(kind) => item
                     .model_specific_tensors
@@ -955,13 +853,6 @@ pub(crate) fn translate_tokenspeed_multimodal(
         for (name, tensor) in item.model_specific_tensors {
             model_specific_data.insert(name, wire_tensor_tokenspeed(tensor)?);
         }
-        // An MRoPE family this translation has no position rule for (the
-        // engine's InputProcessor, bypassed here, is the only other place
-        // that computes one), where shipping nil silently degrades image
-        // grounding to 1-D positions: the grid tensors are the tell; fail
-        // loudly rather than succeed wrong. A model whose grid only lays out
-        // the patches (`GridTensors::PatchLayout`) keeps 1-D positions, and
-        // its items pass.
         for key in ["image_grid_thw", "video_grid_thw"] {
             if grid_tensors == GridTensors::Positions && model_specific_data.contains_key(key) {
                 return Err(format!(
@@ -1000,9 +891,6 @@ pub(crate) fn translate_tokenspeed_multimodal(
             (Some(table.positions), Some(table.delta), Some(table.scalar))
         }
         None => {
-            // Surface the position-tensor gap in the gateway's own logs (once
-            // per process): a model outside the computed families receives no
-            // mrope_positions on this wire.
             static MROPE_POSITIONS_NOTE: std::sync::Once = std::sync::Once::new();
             MROPE_POSITIONS_NOTE.call_once(|| {
                 warn!(
@@ -1026,13 +914,8 @@ pub(crate) fn translate_tokenspeed_multimodal(
     ))
 }
 
-/// A multimodal item's wire identity: its modality (the proto and engine
-/// enums disagree, so it is translated, never passed through; an unknown value
-/// is refused as the gRPC servicer's `_modality_from_proto` refuses it), its
-/// hash (the u64 little-endian fold of the leading content-hash bytes, the
-/// fold the gRPC servicer applies with `int.from_bytes(content_hash[:8],
-/// "little")`, so an item hashes identically on both transports) and the pad
-/// value the engine derives from the hash.
+/// The hash is the u64 little-endian fold of the leading content-hash bytes, as the gRPC servicer's
+/// `int.from_bytes(content_hash[:8], "little")`, so an item hashes identically on both transports.
 fn mm_item_identity(
     item: &tokenspeed_proto::MultimodalItem,
 ) -> Result<(TokenSpeedWireModality, u64, u32), String> {
@@ -1058,10 +941,6 @@ fn mm_item_identity(
     Ok((modality, hash, mm_pad_value(modality, hash)))
 }
 
-/// An item's placeholder spans as the engine's inclusive `offsets`; an item
-/// without placeholders, or a placeholder of length 0, is refused as the gRPC
-/// servicer refuses it. The spans are not checked against a prompt here: the
-/// generate path checks them against its ids, an encode request has none.
 fn mm_item_offsets(
     placeholders: &[tokenspeed_proto::PlaceholderRange],
 ) -> Result<Vec<(u64, u64)>, String> {
@@ -1080,24 +959,16 @@ fn mm_item_offsets(
         .collect()
 }
 
-/// The encode worker's own rendezvous, which every encode request names: the
-/// worker hosts the transfer the prefill side pulls the embedding from, at
-/// its host and `--disaggregation-bootstrap-port` (the gRPC servicer fills
-/// them the same way, from the launch).
+/// The encode worker's host and `--disaggregation-bootstrap-port`, named by every encode request
+/// so the prefill side can pull the embedding from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodeRendezvous {
     pub bootstrap_host: String,
     pub bootstrap_port: i32,
 }
 
-/// Translate an `Encode` RPC into the encode worker's wire request, with the
-/// gRPC servicer's rules: `mm_inputs` is required and carries exactly one
-/// item with exactly one room assignment (the engine's request names one
-/// room), the item's feature is required (the worker runs the tower on it;
-/// SHM and remote payloads are refused as on the generate path), its hash,
-/// pad value and offsets are the generate path's. An empty request id is
-/// refused rather than invented: the id names the request in the worker's
-/// log and nothing answers it.
+/// Translate an `Encode` RPC into the encode worker's wire request; an error unless it carries
+/// exactly one multimodal item, with an inline feature, and one room assignment.
 pub fn translate_encode_request(
     req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
     rendezvous: &EncodeRendezvous,
@@ -1145,12 +1016,8 @@ pub fn translate_encode_request(
     })
 }
 
-/// Convert an inline proto tensor to the wire `(dtype, shape, data)` tuple,
-/// viewing the request's bytes rather than copying them: a tensor of the
-/// auxiliary size then travels to the engine as a frame sharing that view.
-/// SHM/remote payloads never reach this translate: ZMQ assembly runs with SHM
-/// disabled and RDMA staging off. The mock worker reads a request's tensors
-/// through it too, so it refuses exactly the tensors this wire refuses.
+/// Convert an inline proto tensor to the wire `(dtype, shape, data)` tuple without copying its
+/// bytes; an error for a non-inline payload or a byte length that does not fit a known dtype.
 pub fn wire_tensor_tokenspeed(tensor: tokenspeed_proto::TensorData) -> Result<WireTensor, String> {
     let bytes = match tensor.payload {
         Some(tokenspeed_proto::tensor_data::Payload::Inline(bytes)) => bytes,
@@ -1163,8 +1030,7 @@ pub fn wire_tensor_tokenspeed(tensor: tokenspeed_proto::TensorData) -> Result<Wi
         None => return Err("multimodal tensor carried no payload".to_string()),
     };
     let shape: Vec<usize> = tensor.shape.iter().map(|&d| d as usize).collect();
-    // The engine views raw bytes as the named dtype, and a malformed frame is
-    // silently dropped engine-side (no terminal frame back) — so a byte-count
+    // The engine silently drops a malformed frame with no terminal frame back, so a byte-count
     // mismatch must fail here, where the client still gets an error.
     if let Some(width) = tensor_dtype_width(&tensor.dtype) {
         let numel =
@@ -1181,9 +1047,7 @@ pub fn wire_tensor_tokenspeed(tensor: tokenspeed_proto::TensorData) -> Result<Wi
     Ok(WireTensor::from_raw_bytes(tensor.dtype, shape, bytes))
 }
 
-/// Byte width of the wire dtypes the gateway emits; `None` for dtypes we do
-/// not recognize (passed through unvalidated rather than rejected). The mock
-/// worker reads an SHM handle's byte length with it.
+/// `None` for unrecognized dtypes, which pass through unvalidated rather than rejected.
 pub fn tensor_dtype_width(dtype: &str) -> Option<usize> {
     match dtype {
         "float64" | "int64" | "uint64" => Some(8),
@@ -1194,13 +1058,8 @@ pub fn tensor_dtype_width(dtype: &str) -> Option<usize> {
     }
 }
 
-/// Map TokenSpeed proto sampling params onto the wire `SamplingParams`, in the
-/// normalized form: the engine skips its decode-time re-derivation once
-/// `is_normalized` is set, so [`TokenSpeedSamplingParams::normalize`] resolves
-/// the derived fields (top_k sentinel, greedy collapse) before encoding.
-///
-/// String `stop` sequences are not forwarded — the token-only engine cannot
-/// match them; the router-side stop decoder trims them from the text instead.
+/// The engine skips its decode-time re-derivation once `is_normalized` is set, so derived fields
+/// must be resolved before encoding.
 pub(crate) fn translate_sampling_tokenspeed(
     sp: tokenspeed_proto::SamplingParams,
 ) -> TokenSpeedSamplingParams {
@@ -1222,8 +1081,6 @@ pub(crate) fn translate_sampling_tokenspeed(
         spaces_between_special_tokens: sp.spaces_between_special_tokens,
         no_stop_trim: sp.no_stop_trim,
         seed: sp.sampling_seed,
-        // Proto `0` means unspecified; TokenSpeed expects at least one sample.
-        // n>1 is fanned out before translation, so this is always 1 on the wire.
         n: sp.n.max(1),
         logit_bias: (!sp.logit_bias.is_empty()).then(|| {
             sp.logit_bias
@@ -1238,9 +1095,6 @@ pub(crate) fn translate_sampling_tokenspeed(
     params
 }
 
-/// Map the proto structured-output `constraint` oneof onto the wire's dedicated
-/// fields. The oneof is single-valued, so at most one field is set; the rest
-/// stay `None`.
 pub(crate) fn apply_tokenspeed_constraint(
     params: &mut TokenSpeedSamplingParams,
     constraint: Option<tokenspeed_proto::sampling_params::Constraint>,
@@ -1255,9 +1109,6 @@ pub(crate) fn apply_tokenspeed_constraint(
     }
 }
 
-/// The request's constraint as the shared refusal reads it
-/// ([`crate::structured_outputs::refuse_unenforceable_constraint`]): the
-/// proto `constraint` one-of by kind, with its text.
 pub(crate) fn constraint_ref(sp: &tokenspeed_proto::SamplingParams) -> Option<ConstraintRef<'_>> {
     use tokenspeed_proto::sampling_params::Constraint;
     Some(match sp.constraint.as_ref()? {
@@ -1268,10 +1119,6 @@ pub(crate) fn constraint_ref(sp: &tokenspeed_proto::SamplingParams) -> Option<Co
     })
 }
 
-/// A structural tag that is a JSON answer's schema alone, swapped for that
-/// schema where the engine's backend is not the one the tag is spelled for
-/// ([`crate::structured_outputs::answer_schema_in_place_of_tag`]); every
-/// other constraint stays as it came.
 pub(crate) fn send_answer_tag_as_schema(
     sp: &mut tokenspeed_proto::SamplingParams,
     support: StructuredOutputsSupport,
@@ -1285,19 +1132,9 @@ pub(crate) fn send_answer_tag_as_schema(
     }
 }
 
-/// The words of an engine abort whose reason does not travel the wire: an
-/// engine that declares no finish-detail columns, or an abort the engine
-/// published without any.
 pub(crate) const BARE_ENGINE_ABORT: &str =
     "the engine aborted the request (its reason stays in the engine's log on this wire)";
 
-/// The status an engine `abort` finish ends the stream with, as the engine's
-/// Python servicer answers the same finish: a status the engine attached goes
-/// through the shared table with the engine's words; an abort without one is
-/// internal, with the engine's words when the wire carries them and
-/// [`BARE_ENGINE_ABORT`] when it does not. The caller's own abort never comes
-/// this way: it is answered from the parked completion
-/// ([`FrontendFinish::complete_aborted`](crate::FrontendFinish::complete_aborted)).
 pub(crate) fn engine_abort(status: Option<u16>, message: Option<String>) -> tonic::Status {
     engine_abort_status(
         status,
@@ -1305,12 +1142,6 @@ pub(crate) fn engine_abort(status: Option<u16>, message: Option<String>) -> toni
     )
 }
 
-/// Normalize a TokenSpeed wire finish-reason string into the canonical set the
-/// gateway's response layer exact-matches (`stop`, `length`, `abort`, `error`) —
-/// the same set the vLLM path emits via
-/// [`finish_reason_str`](crate::vllm::finish_reason_str). TokenSpeed emits
-/// `stop`/`length`/`abort`; an unknown value falls back to `stop` with a warning
-/// so a non-canonical string never mis-renders downstream.
 pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
     match reason {
         "stop" => "stop",
@@ -1328,12 +1159,14 @@ pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use engine_zmq_client::mock_engine::default_ready_response;
     use openai_protocol::worker::RuntimeType;
 
     use super::*;
     use crate::test_support::{connected_pair, two_logprob_chunks_then_the_complete};
+
+    mod logprobs;
 
     fn cache_ready() -> EngineCoreReadyResponse {
         let mut ready = default_ready_response();
@@ -1421,7 +1254,6 @@ mod tests {
             item.unwrap();
         }
 
-        // Withhold the control reply: the parent must still reach the input socket.
         let parent_request = tokenspeed_proto::GenerateRequest {
             request_id: "r2".into(),
             ..ts_tokenized_req(Default::default())
@@ -1459,7 +1291,6 @@ mod tests {
         assert!(matches!(result, Err(status) if status.code() == tonic::Code::FailedPrecondition));
     }
 
-    /// The translation under the mock scheduler's context window, one rank.
     fn translate_for(
         req: tokenspeed_proto::GenerateRequest,
         grid_tensors: GridTensors,
@@ -1476,11 +1307,6 @@ mod tests {
         )
     }
 
-    /// End-to-end over ipc:// for a TokenSpeed backend: the adapter frames a
-    /// tagged `TokenizedGenerateReqInput`, and maps `BatchTokenIDOutSlim`
-    /// batches back to vLLM-proto responses. The mock engine speaks the shared
-    /// transport with raw frames (it decodes/encodes the TokenSpeed structs
-    /// directly).
     #[tokio::test]
     async fn generate_e2e_translates_and_streams_tokenspeed() {
         use engine_zmq_client::{
@@ -1510,7 +1336,6 @@ mod tests {
             assert_eq!(request.sampling_params.max_new_tokens, Some(2));
             // The adapter always emits the normalized sampling form.
             assert!(request.sampling_params.is_normalized);
-            // A plain sampled-token logprob request (logprobs=1) sets the flag.
             assert!(request.return_logprob);
 
             let chunk = BatchTokenIDOutSlim {
@@ -1557,7 +1382,6 @@ mod tests {
                 max_new_tokens: Some(2),
                 ..Default::default()
             }),
-            // Plain sampled-token logprob; must be wired through.
             return_logprob: true,
             stream: true,
             ..Default::default()
@@ -1570,8 +1394,6 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    /// The proto's `logit_bias` map rides the wire as the engine's record
-    /// (token id text to a bias); an empty map rides as `None`.
     #[test]
     fn tokenspeed_sampling_forwards_logit_bias() {
         let mapped = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams {
@@ -1590,9 +1412,6 @@ mod tests {
     fn tokenspeed_sampling_maps_top_k_sentinel_and_floors_n() {
         use engine_zmq_client::protocol::tokenspeed::sampling::TOP_K_DISABLED;
 
-        // Unset top_k rides the API convention `-1` ("all tokens") and normalizes
-        // to the engine's disabled sentinel; n=0 floors to 1; max_new_tokens
-        // forwards.
         let mapped = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams {
             top_k: None,
             sampling_seed: Some(1_234),
@@ -1604,18 +1423,14 @@ mod tests {
         assert_eq!(mapped.seed, Some(1_234));
         assert_eq!(mapped.n, 1);
         assert_eq!(mapped.max_new_tokens, Some(8));
-        // The wire form is always normalized (the engine skips re-derivation).
         assert!(mapped.is_normalized);
 
-        // An explicit top_k passes through unchanged.
         let mapped = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams {
             top_k: Some(40),
             ..Default::default()
         });
         assert_eq!(mapped.top_k, 40);
 
-        // A near-zero temperature collapses to greedy on the wire, with the
-        // seed pinned to 0 as the engine pins it (a request seed included).
         let mapped = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams {
             temperature: Some(0.0),
             sampling_seed: Some(1_234),
@@ -1625,27 +1440,15 @@ mod tests {
         assert_eq!(mapped.top_k, 1);
         assert_eq!(mapped.seed, Some(0));
 
-        // Empty stop_token_ids ride as None (the normalized encoding).
         let mapped = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams::default());
         assert_eq!(mapped.stop_token_ids, None);
     }
 
-    /// The sampling values the engine takes from this wire are the ones the
-    /// engine's in-process path derived for the same gateway request: the
-    /// servicer there forwarded the proto's set fields and the engine's
-    /// `SamplingParams.__post_init__` derived the rest (`0 <= temperature <
-    /// 1e-6` is greedy: temperature 1.0 and top_k 1; top_k 1 pins the seed to
-    /// 0; top_k -1 becomes the disabled sentinel; the stop ids are a set or
-    /// None; a negative temperature stays for the range check to refuse).
-    /// `engine_derivation` transcribes that path and every case compares the
-    /// whole wire struct against it. String stops are no sampling field: the
-    /// servicer matches them itself, so no case carries one.
     #[test]
     fn tokenspeed_sampling_equals_the_engine_derivation_of_the_in_process_path() {
         use engine_zmq_client::protocol::tokenspeed::sampling::TOP_K_DISABLED;
 
         fn engine_derivation(sp: &tokenspeed_proto::SamplingParams) -> TokenSpeedSamplingParams {
-            // The set fields as forwarded, the class defaults for the rest.
             let mut params = TokenSpeedSamplingParams {
                 max_new_tokens: sp.max_new_tokens,
                 temperature: sp.temperature.map_or(1.0, f64::from),
@@ -1670,7 +1473,6 @@ mod tests {
                 }),
                 ..TokenSpeedSamplingParams::default()
             };
-            // `__post_init__`.
             let mut ids = sp.stop_token_ids.clone();
             ids.sort_unstable();
             ids.dedup();
@@ -1685,7 +1487,6 @@ mod tests {
             if params.top_k == -1 {
                 params.top_k = TOP_K_DISABLED;
             }
-            // `normalize()`: no stop strings, so an empty list.
             params.stop_strs = Vec::new();
             params.stop_str_max_len = 0;
             params.is_normalized = true;
@@ -1752,8 +1553,6 @@ mod tests {
         ];
         for (name, sp) in cases {
             let mut wire = translate_sampling_tokenspeed(sp.clone());
-            // The wire sends the stop ids as the gateway did; the engine
-            // reads them as a set, which is what the derivation holds.
             if let Some(ids) = wire.stop_token_ids.as_mut() {
                 ids.sort_unstable();
                 ids.dedup();
@@ -1762,9 +1561,6 @@ mod tests {
         }
     }
 
-    /// A chat request's `min_tokens` survives the whole path to the engine:
-    /// the gateway's chat builder writes it to the proto, the translation
-    /// copies it, and the request decoded from the wire's bytes carries it.
     #[test]
     fn a_chat_requests_min_tokens_survive_the_wire() {
         use engine_zmq_client::codec::{decode_msgpack, encode_msgpack};
@@ -1806,11 +1602,6 @@ mod tests {
         }
     }
 
-    /// A structural tag that is a JSON answer's schema alone reaches an engine
-    /// whose backend is pinned to another name than the tags are spelled for
-    /// as that schema, its keys in the order written; a call's tag by its
-    /// `structures` and `triggers`, the spelling that backend reads, reaches
-    /// it as it came.
     #[tokio::test]
     async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
         use engine_zmq_client::codec::decode_msgpack;
@@ -1847,14 +1638,11 @@ mod tests {
 
     #[test]
     fn tokenspeed_return_logprob_flag_passes_through() {
-        // The request-level `return_logprob` drives the plain sampled-token
-        // logprob (count 0/1 in `top_logprobs_num` is the same case).
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.return_logprob = true;
         let wire = translate_for(req, GridTensors::Positions).expect("return_logprob accepted");
         assert!(wire.return_logprob);
 
-        // Unset -> the flag stays false.
         let wire = translate_for(
             ts_tokenized_req(tokenspeed_proto::SamplingParams::default()),
             GridTensors::Positions,
@@ -1865,23 +1653,18 @@ mod tests {
 
     #[test]
     fn tokenspeed_rejects_top_logprobs_and_prompt_logprobs() {
-        // Top-k logprobs (count > 1) cannot be honored over the wire.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.top_logprobs_num = 5;
         assert!(translate_for(req, GridTensors::Positions).is_err());
 
-        // Prompt (input) logprobs are not reported by an engine that does not
-        // declare their columns.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.logprob_start_len = Some(0);
         assert!(translate_for(req, GridTensors::Positions).is_err());
 
-        // Selected-token logprobs are reported by no TokenSpeed engine.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.token_ids_logprob = vec![1, 2];
         assert!(translate_for(req, GridTensors::Positions).is_err());
 
-        // A bare count of 0/1 is the plain sampled-token case: accepted.
         for count in [0, 1] {
             let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
             req.top_logprobs_num = count;
@@ -1889,49 +1672,6 @@ mod tests {
         }
     }
 
-    /// An engine that declares the prompt-logprob and top-k columns takes
-    /// requests for them, which ride on the wire's own fields; a count of
-    /// 0/1 stays the plain sampled-token logprob.
-    #[test]
-    fn an_engine_declaring_the_columns_takes_top_and_prompt_logprobs() {
-        let columns = LogprobColumns {
-            prompt: true,
-            top: true,
-        };
-        let translate = |req| {
-            translate_request_tokenspeed_for(
-                req,
-                &TokenSpeedConnection {
-                    grid_tensors: GridTensors::Positions,
-                    max_model_len: default_ready_response().max_model_len,
-                    ranks: &RankIndices::new(vec![0]),
-                    logprobs: columns,
-                    yields: &PinYieldNote::default(),
-                },
-            )
-        };
-        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
-        req.return_logprob = true;
-        req.top_logprobs_num = 5;
-        req.logprob_start_len = Some(0);
-        let wire = translate(req).expect("both columns declared");
-        assert_eq!((wire.top_logprobs_num, wire.logprob_start_len), (5, 0));
-
-        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
-        req.return_logprob = true;
-        req.top_logprobs_num = 1;
-        let wire = translate(req).expect("plain logprobs");
-        assert_eq!((wire.top_logprobs_num, wire.logprob_start_len), (0, -1));
-
-        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
-        req.token_ids_logprob = vec![1, 2];
-        assert!(translate(req).is_err());
-    }
-
-    /// A TokenSpeed engine's prompt logprobs and top-k candidates, read by
-    /// its declared column names, reach the stream: the prompt logprobs on
-    /// the first token chunk and the `Complete`, the candidates on each chunk
-    /// and accumulated on the `Complete`.
     #[tokio::test]
     async fn the_stream_carries_a_tokenspeed_engines_prompt_logprobs_and_candidates() {
         use crate::test_support::connected_pair_declaring;
@@ -2067,9 +1807,6 @@ mod tests {
         }
     }
 
-    /// The prefill/decode rendezvous rides onto the request's bootstrap slots
-    /// with the Python servicer's rule (an empty host is None, the port and
-    /// the room as given, 0 kept); an aggregated request carries none.
     #[test]
     fn tokenspeed_carries_the_kv_bootstrap_rendezvous_as_the_python_servicer_does() {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
@@ -2107,11 +1844,6 @@ mod tests {
         assert_eq!(wire.data_parallel_rank, None);
     }
 
-    /// A pin's yield to the room goes through the note of the connection it
-    /// came on (the note's own test pins the WARN-once-then-DEBUG levels): a
-    /// conflicting pin on a prefill engine marks that note, a pin a decode
-    /// engine honours marks nothing, and a second connection's conflicting
-    /// pin marks the second note.
     #[test]
     fn a_pins_yield_to_the_room_is_noted_on_the_connection() {
         let connection = PinYieldNote::default();
@@ -2139,12 +1871,6 @@ mod tests {
         assert!(other.noted(), "each connection keeps its own note");
     }
 
-    /// Placement is the engine's own dispatch rule: a disaggregated request
-    /// goes to its room's residue on a prefill engine (a disagreeing pin is
-    /// ignored) and to its pin on a decode engine, an aggregated one to its
-    /// pin when in range (out of range is the engine's refusal), a single
-    /// rank takes everything, and an unpinned aggregated request is left to
-    /// the least-loaded selection.
     #[test]
     fn tokenspeed_places_a_request_as_the_engines_dispatcher_would() {
         let note = PinYieldNote::default();
@@ -2189,9 +1915,6 @@ mod tests {
         );
         assert!(rendezvous_rank(None, Some(-1), 2, false, "r", &note).is_err());
 
-        // A decode engine takes a disaggregated request on its pin (any of
-        // its ranks finds the prefill rank from the room), on the room's
-        // residue without one, and refuses an out-of-range pin.
         assert_eq!(
             rendezvous_rank(Some(7), Some(0), 2, true, "r", &note).unwrap(),
             Some(0)
@@ -2205,9 +1928,6 @@ mod tests {
             "data_parallel_rank must be in [0, 2), got 2"
         );
 
-        // Through the translation, over two ranks whose engine indices are
-        // the reverse of their ranks (rank 0 dialled in as index 1): the
-        // request is pinned to the INDEX of the rank it belongs on.
         let window = default_ready_response().max_model_len;
         let reversed = RankIndices::new(vec![1, 0]);
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
@@ -2281,38 +2001,47 @@ mod tests {
         );
     }
 
-    /// A rank's load is numbered by the rank, not by the index its engine
-    /// dialled in at, and a rank that has not reported has no entry.
     #[test]
     fn loads_are_numbered_by_rank_not_by_engine_index() {
+        use openai_protocol::worker::SchedulerLoadSnapshot;
+
         let load_of = |index: u32| {
-            (index != 7).then(|| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(index).unwrap(),
-                num_running_reqs: i32::try_from(index).unwrap() * 10,
-                ..Default::default()
+            let waiting = match index {
+                0 => None,
+                1 => Some(0),
+                _ => Some(u64::from(index) * 100),
+            };
+            (index != 7).then(|| ObservedRankLoad {
+                snapshot: SchedulerLoadSnapshot {
+                    dp_rank: i32::try_from(index).unwrap(),
+                    num_running_reqs: i32::try_from(index).unwrap() * 10,
+                    ..Default::default()
+                },
+                waiting_uncached_tokens: waiting,
             })
         };
-        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32)> {
+        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32, Option<u64>)> {
             loads_by_rank(&ranks, load_of)
                 .into_iter()
-                .map(|load| (load.dp_rank, load.num_running_reqs))
+                .map(|load| {
+                    (
+                        load.snapshot.dp_rank,
+                        load.snapshot.num_running_reqs,
+                        load.waiting_uncached_tokens,
+                    )
+                })
                 .collect()
         };
         assert_eq!(
             running_by_rank(RankIndices::new(vec![1, 0])),
-            vec![(0, 10), (1, 0)]
+            vec![(0, 10, Some(0)), (1, 0, None)]
         );
         assert_eq!(
             running_by_rank(RankIndices::new(vec![4, 7, 3])),
-            vec![(0, 40), (2, 30)]
+            vec![(0, 40, Some(400)), (2, 30, Some(300))]
         );
     }
 
-    /// The ranks are read off the engines' own handshakes: an engine that
-    /// dialled in as index 0 but declares rank 1 IS rank 1 (the decode
-    /// receiver numbers the prefill ranks as the engine does); a group that
-    /// declares no ranks (every handshake reads 0) is reached by its indices
-    /// in order; an engine with no index is not a rank.
     #[test]
     fn rank_indices_follow_the_engines_declared_ranks_not_the_connection_order() {
         use engine_zmq_client::{protocol::handshake::EngineCoreReadyResponse, EngineId};
@@ -2357,11 +2086,19 @@ mod tests {
             RankIndices::new(vec![4, 3]),
             "declared ranks over arbitrary indices"
         );
+        let arbitrary = RankIndices::new(vec![4, 7, 3]);
+        assert_eq!(
+            (
+                arbitrary.rank_of_index(4),
+                arbitrary.rank_of_index(7),
+                arbitrary.rank_of_index(3),
+                arbitrary.rank_of_index(0),
+            ),
+            (Some(0), Some(1), Some(2), None)
+        );
         assert_eq!(RankIndices::of(&[]).len(), 0);
         assert!(!swapped.is_decode());
 
-        // A group whose every rank declares the decode role is a decode
-        // engine's.
         let decode = |index: u32| ConnectedEngine {
             engine_id: EngineId::from_engine_index(index),
             ready_response: EngineCoreReadyResponse {
@@ -2374,9 +2111,6 @@ mod tests {
         assert!(!RankIndices::of(&[decode(0), engine(1, 1)]).is_decode());
     }
 
-    /// An EPD prefill request: each named item carries its encode rendezvous
-    /// and no feature (the encode worker ships the embedding); an item not
-    /// named keeps its own; the prompt is padded for both as always.
     #[test]
     fn tokenspeed_attaches_each_items_encode_rendezvous() {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
@@ -2417,9 +2151,6 @@ mod tests {
         assert!(mm.mm_items[1].feature.is_some());
     }
 
-    /// The two refusals the Python servicer raises, in its words: an encode
-    /// rendezvous on a request without items, and one naming an item index
-    /// outside the items.
     #[test]
     fn tokenspeed_refuses_an_encode_rendezvous_that_names_no_item() {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
@@ -2450,10 +2181,6 @@ mod tests {
         );
     }
 
-    /// An item without an encoder input passes on a disaggregated side (the
-    /// pixel-less decode clone: its KV comes from the prefill) with its
-    /// metadata intact, and is refused on an aggregated request, which has
-    /// nowhere else to get the embedding from.
     #[test]
     fn tokenspeed_accepts_a_feature_less_item_only_where_its_embedding_arrives_out_of_band() {
         let feature_less = || {
@@ -2481,8 +2208,6 @@ mod tests {
 
     #[test]
     fn tokenspeed_maps_structured_output_constraints() {
-        // The `constraint` oneof maps 1:1 onto the wire's dedicated fields; the
-        // oneof is single-valued, so the other three stay unset.
         use tokenspeed_proto::sampling_params::Constraint;
 
         let json = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams {
@@ -2513,7 +2238,6 @@ mod tests {
         });
         assert_eq!(tag.structural_tag.as_deref(), Some("<tag>"));
 
-        // No constraint leaves all four structured-output fields unset.
         let none = translate_sampling_tokenspeed(tokenspeed_proto::SamplingParams::default());
         assert_eq!(none.json_schema, None);
         assert_eq!(none.regex, None);
@@ -2523,9 +2247,6 @@ mod tests {
 
     #[test]
     fn tokenspeed_forwards_stop_token_ids_and_drops_stop_strings() {
-        // String stops are resolved upstream; any that reach here are dropped
-        // (the token-only engine cannot match them) while stop token ids ride
-        // through and the router-side decoder trims residual text.
         let req = translate_for(
             ts_tokenized_req(tokenspeed_proto::SamplingParams {
                 stop: vec!["</s>".to_string()],
@@ -2568,9 +2289,6 @@ mod tests {
 
     #[test]
     fn tokenspeed_translates_multimodal_inputs() {
-        // The translate does the engine InputProcessor's job (bypassed on the
-        // msgpack path): pad-value substitution into input_ids, unpadded ids
-        // preserved, offsets converted to inclusive [start, end] pairs.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.tokenized.as_mut().unwrap().input_ids = vec![10, 20, 30, 40, 50];
         req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs {
@@ -2597,9 +2315,6 @@ mod tests {
         assert_eq!(item.model_specific_data["vit_grid"].dtype, "uint32");
     }
 
-    /// Prompt bounds apply before the scheduler, with or without an output
-    /// limit, under the window the handshake reported; the request's own
-    /// limit is kept as it is (an unset one stays the scheduler's to cap).
     #[test]
     fn tokenspeed_validates_prompt_length_even_with_explicit_max_new_tokens() {
         for sampling in [
@@ -2616,8 +2331,6 @@ mod tests {
                 (4, 4, false),
                 (5, 4, false),
                 (1_049_692, 1_048_576, false),
-                // A scheduler that reported no window bounds nothing but
-                // emptiness.
                 (1_049_692, 0, true),
                 (0, 0, false),
             ] {
@@ -2651,9 +2364,6 @@ mod tests {
         }
     }
 
-    /// A multimodal prompt is judged as the scheduler will hold it, after the
-    /// pad substitution (which keeps its length): one that fills the window
-    /// is refused with its items in order, one position short of it passes.
     #[test]
     fn tokenspeed_judges_a_multimodal_prompt_after_its_translation() {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
@@ -2691,9 +2401,6 @@ mod tests {
 
     #[test]
     fn tokenspeed_translates_audio_items_as_the_engine_reads_them() {
-        // An audio item: the waveform rows travel as they were written
-        // (bfloat16 [samples, 1]) with the per-clip row count beside them;
-        // the pad value carries the audio tag; no token id is collected.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.tokenized.as_mut().unwrap().input_ids = vec![1, 7, 100, 100, 100, 8, 2];
         let samples: u32 = 1_920;
@@ -2756,7 +2463,6 @@ mod tests {
 
     #[test]
     fn tokenspeed_multimodal_rejects_bad_items() {
-        // Out-of-bounds placeholder: prompt has 3 tokens, range needs 4.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs {
             items: vec![ts_mm_item(b"12345678", 1, 3)],
@@ -2765,7 +2471,6 @@ mod tests {
             .unwrap_err()
             .contains("exceeds"));
 
-        // Missing content hash: pad value cannot be derived.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs {
             items: vec![ts_mm_item(b"", 0, 1)],
@@ -2774,8 +2479,6 @@ mod tests {
             .unwrap_err()
             .contains("content hash"));
 
-        // Byte-length mismatch would be silently dropped engine-side; the
-        // translate must catch it while the client can still see an error.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         let mut item = ts_mm_item(b"12345678", 0, 1);
         item.encoder_input.as_mut().unwrap().shape = vec![3, 4];
@@ -2784,7 +2487,6 @@ mod tests {
             .unwrap_err()
             .contains("byte length"));
 
-        // Unspecified modality is rejected, mirroring the gRPC servicer.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         let mut item = ts_mm_item(b"12345678", 0, 1);
         item.modality = common::Modality::Unspecified as i32;
@@ -2793,8 +2495,6 @@ mod tests {
             .unwrap_err()
             .contains("modality"));
 
-        // Known MRoPE families fail loudly: nothing derives mrope_positions
-        // on this wire, and 1-D fallback would silently degrade grounding.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         let mut item = ts_mm_item(b"12345678", 0, 1);
         item.model_specific_tensors.insert(
@@ -2830,10 +2530,6 @@ mod tests {
             req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs { items: vec![item] });
             req
         };
-        // The model's rope facts decide: a model whose grid only lays out the
-        // patches (1-D positions) keeps the tensor on the wire; one that
-        // needs MRoPE positions by a rule this wire lacks, or a launcher that
-        // does not say, is refused as before.
         let outside = vec!["MuseSparkForConditionalGeneration".to_string()];
         let no_facts = PositionFacts::default();
         assert_eq!(
@@ -2860,14 +2556,12 @@ mod tests {
             .contains("MRoPE"));
     }
 
-    /// The engine's own test checkpoint facts (`test/runtime/test_multimodal_mrope.py`).
     const QWEN35: MropeLayout = MropeLayout {
         spatial_merge_size: 2,
         image_token_id: 151655,
         video_token_id: 151656,
     };
 
-    /// The same facts as a launcher ships them.
     fn qwen35_facts() -> PositionFacts {
         PositionFacts {
             spatial_merge_size: Some(QWEN35.spatial_merge_size),
@@ -2877,8 +2571,6 @@ mod tests {
         }
     }
 
-    /// The engine's own Omni test facts (`test/runtime/models/test_qwen3_omni.py`):
-    /// the merge size alone, the clock left to the engine's defaults.
     const OMNI_FACTS: PositionFacts = PositionFacts {
         spatial_merge_size: Some(2),
         image_token_id: None,
@@ -2924,11 +2616,6 @@ mod tests {
             .collect()
     }
 
-    /// The facts a TokenSpeed engine declares at its handshake pick the same
-    /// rule a launcher's facts do: a Qwen3.5 checkpoint with its layout gets
-    /// the position table, one that declares only part of the layout gets
-    /// none, and an engine that declares nothing keeps the conservative
-    /// reading.
     #[test]
     fn the_facts_an_engine_declares_pick_the_position_rule() {
         let mut ready = default_ready_response();
@@ -2947,15 +2634,10 @@ mod tests {
             GridTensors::declared(&ready),
             GridTensors::Computed(PositionRule::Qwen35(QWEN35))
         );
-        // A model whose rope config is plain lays out patches only.
         let mut patches = default_ready_response();
         patches.architectures = vec!["Llama4ForConditionalGeneration".to_string()];
         patches.mrope_positions = Some(false);
         assert_eq!(GridTensors::declared(&patches), GridTensors::PatchLayout);
-        // A Qwen3-Omni engine: the handshake carries no clock (and, at the
-        // pinned engine, no merge size for a thinker checkpoint), so this
-        // path refuses the family's items by name rather than run its rule
-        // on a guessed clock, with or without the merge size declared.
         let mut omni = default_ready_response();
         omni.model_type = Some("qwen3_omni_moe".to_string());
         omni.architectures = vec![OMNI_ARCHITECTURE.to_string()];
@@ -2970,24 +2652,15 @@ mod tests {
         );
     }
 
-    /// A Qwen3.5-lineage checkpoint's grid feeds the position table this
-    /// translation computes from the ORIGINAL ids (the engine's rule checks
-    /// the placeholder spans before the pad values replace them): the
-    /// engine's own image case, its table in slot 3, the delta in slot 4 and
-    /// as the scalar in slot 5, while the ids on the wire carry the pad value.
     #[test]
     fn a_qwen35_grid_feeds_the_position_table_the_engine_would_compute() {
         let lineage = vec!["Qwen3_5ForConditionalGeneration".to_string()];
         let rule = GridTensors::for_model(&lineage, "qwen3_5", Some(true), qwen35_facts());
         assert_eq!(rule, GridTensors::Computed(PositionRule::Qwen35(QWEN35)));
-        // Without the layout facts the lineage's items are refused outright:
-        // with or without a grid, never empty position slots for this lineage.
         assert_eq!(
             GridTensors::for_model(&lineage, "qwen3_5", Some(true), PositionFacts::default()),
             GridTensors::Unavailable(RuleFamily::Qwen35)
         );
-        // The lineage comes first: a launcher reading `Some(false)` does not
-        // send a lineage checkpoint down the patch-layout path.
         assert_eq!(
             GridTensors::for_model(&lineage, "qwen3_5", Some(false), qwen35_facts()),
             GridTensors::Computed(PositionRule::Qwen35(QWEN35))
@@ -3043,8 +2716,6 @@ mod tests {
         assert_eq!(i64_values(&delta), vec![-3]);
         assert_eq!(mm.mrope_position_delta_scalar, Some(-3));
 
-        // A span the engine's rule would not accept (its tokens are not the
-        // placeholder id) is a refusal naming it, not a guessed table.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.tokenized.as_mut().unwrap().input_ids = vec![10, 20, 30, 40, 50, 60, 70, 80, 90];
         req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs {
@@ -3053,7 +2724,6 @@ mod tests {
         let err = translate_for(req, rule).unwrap_err();
         assert!(err.contains("other than the placeholder id"), "{err}");
 
-        // Outside the lineage the same grid is refused as before.
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.tokenized.as_mut().unwrap().input_ids = vec![QWEN35.image_token_id; 9];
         req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs {
@@ -3064,8 +2734,6 @@ mod tests {
             .contains("MRoPE"));
     }
 
-    /// A multimodal request of the lineage whose item carries no grid gets
-    /// what the engine gives such a prompt: linear positions, zero delta.
     #[test]
     fn a_qwen35_item_without_a_grid_gets_linear_positions() {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
@@ -3083,13 +2751,6 @@ mod tests {
         assert_eq!(mm.mrope_position_delta_scalar, Some(0));
     }
 
-    /// A Qwen3-Omni checkpoint's items feed the table the engine's Omni rule
-    /// computes: the engine's own mixed case (an audio run, an image, a
-    /// one-second-per-grid video, handed over out of order) lands in the
-    /// request's position slots, the video's `video_second_per_grid` read as
-    /// the float32 the gateway sends; without the merge size the items are
-    /// refused by the fact's name; a video that asks for its audio
-    /// interleaved is refused as the engine refuses it.
     #[test]
     fn a_qwen3_omni_request_carries_the_table_the_engines_omni_rule_computes() {
         let omni = vec![OMNI_ARCHITECTURE.to_string()];
@@ -3171,12 +2832,10 @@ mod tests {
             vec![4]
         );
         assert_eq!(mm.mrope_position_delta_scalar, Some(4));
-        // The side tensors ride to the engine as before.
         assert!(mm.mm_items.iter().any(|item| item
             .model_specific_data
             .contains_key("video_second_per_grid")));
 
-        // The facts without the merge size: refused by the fact's name.
         let err = translate_for(
             request(vec![image]),
             GridTensors::Unavailable(RuleFamily::Qwen3Omni),
@@ -3187,10 +2846,6 @@ mod tests {
             "{err}"
         );
 
-        // The grid is the modality's own: a video item carrying only an
-        // `image_grid_thw` has no grid to the Omni rule (the engine refuses
-        // it naming the missing key), and one carrying both is laid out over
-        // its video rows, not the image rows a first-key reading would take.
         let mut mislabelled = video.clone();
         let rows = mislabelled
             .model_specific_tensors
@@ -3212,7 +2867,6 @@ mod tests {
         let values = i64_values(&mm.mrope_positions.expect("the table"));
         assert_eq!(&values[15..23], &[15, 15, 15, 15, 28, 28, 28, 28]);
 
-        // A video that asks for its audio interleaved: the engine's refusal.
         video.model_specific_tensors.insert(
             "use_audio_in_video".to_string(),
             tensor("bool", vec![1], vec![1]),
@@ -3252,10 +2906,6 @@ mod tests {
             .is_none()));
     }
 
-    /// n=2 over TokenSpeed: two engine-side requests with distinct sub-rids
-    /// (delivered in one wire batch), two indexed `Complete`s, and the shared
-    /// prompt reported in full on each (the pipeline de-duplicates via max, so
-    /// prompt tokens are not counted n times).
     #[tokio::test]
     async fn generate_e2e_fans_out_n2_tokenspeed() {
         use engine_zmq_client::{
@@ -3294,8 +2944,6 @@ mod tests {
                 vec!["r1-0".to_string(), "r1-1".to_string()],
                 "sub-rids must be unique per sub"
             );
-            // Both subs finish in one wire batch (the batch demux fans them
-            // back out to their sub-streams).
             let done = BatchTokenIDOutSlim {
                 rids: vec!["r1-0".into(), "r1-1".into()],
                 output_ids: vec![vec![10], vec![11]],
@@ -3337,8 +2985,6 @@ mod tests {
         assert_eq!(completes[0].output_ids, vec![10]);
         assert_eq!(completes[1].index, 1);
         assert_eq!(completes[1].output_ids, vec![11]);
-        // Each sub reports the full shared prompt; the pipeline maxes, so
-        // usage is not double-counted.
         assert!(completes.iter().all(|complete| complete.prompt_tokens == 3));
 
         engine_task.await.unwrap();
@@ -3383,18 +3029,9 @@ mod tests {
         assert_eq!(normalize_finish_reason("length"), "length");
         assert_eq!(normalize_finish_reason("abort"), "abort");
         assert_eq!(normalize_finish_reason("error"), "error");
-        // An unknown wire value falls back to "stop".
         assert_eq!(normalize_finish_reason("garbage"), "stop");
     }
 
-    /// An engine abort ends the stream as the engine's Python servicer ends
-    /// the same finish. On an engine that declares the finish-detail columns:
-    /// a status goes through the shared table with the engine's words (a 400
-    /// at admission is INVALID_ARGUMENT, a full queue's 429
-    /// RESOURCE_EXHAUSTED), an abort without a status is INTERNAL with its
-    /// words. On an engine that declares no such column the same 400 frame
-    /// is INTERNAL with the fixed sentence: the columns are never read by a
-    /// pinned position, and the reason did not travel.
     #[tokio::test]
     async fn an_attributed_abort_ends_the_stream_with_the_engines_status_and_words() {
         use engine_zmq_client::{
@@ -3420,12 +3057,10 @@ mod tests {
                 .map(str::to_string)
                 .collect(),
         );
-        /// One abort frame and what the client reads for it.
         struct Case {
             rid: &'static str,
             status: Option<u16>,
             words: Option<&'static str>,
-            /// Whether the engine declares the finish-detail columns.
             declared: bool,
             expected_code: tonic::Code,
             expected_words: &'static str,
@@ -3529,15 +3164,6 @@ mod tests {
         }
     }
 
-    /// An engine has no abort code for its grammar: an `abort` the engine did
-    /// not attribute (no status on the frame, or an engine without the
-    /// finish-detail columns) on a constrained request is as often a pause
-    /// aborting every request in flight (the finish an RL driver resubmits
-    /// on) as anything else, an `error` a transfer or numerical failure. Both
-    /// keep the shape every request has, the `abort` the internal status
-    /// naming an engine abort and the `error` the engine's own report;
-    /// neither is the constraint-failure status, which only an engine's own
-    /// attribution raises.
     #[tokio::test]
     async fn an_abort_or_error_finish_of_a_constrained_request_keeps_the_engines_own_shape() {
         use engine_zmq_client::{
@@ -3625,7 +3251,9 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    fn encode_proto(room: i64) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
+    pub(crate) fn encode_proto(
+        room: i64,
+    ) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
         use smg_grpc_client::tokenspeed_encoder_proto::{EncodeItemAssignment, EncodeRequest};
 
         let tensor = |dtype: &str, shape: Vec<u32>, bytes: Vec<u8>| tokenspeed_proto::TensorData {
@@ -3663,12 +3291,6 @@ mod tests {
         }
     }
 
-    /// An `Encode` translates with the gRPC servicer's rules: the worker's
-    /// own rendezvous and the room, the item's identity as the generate path
-    /// derives it (the content-hash fold, the pad value, the placeholder
-    /// spans as offsets), its feature and model-specific tensors; no
-    /// `mm_inputs`, two items, no room, no feature, an empty request id are
-    /// refused in the servicer's words.
     #[test]
     fn an_encode_request_translates_with_the_grpc_servicers_rules() {
         let rendezvous = EncodeRendezvous {

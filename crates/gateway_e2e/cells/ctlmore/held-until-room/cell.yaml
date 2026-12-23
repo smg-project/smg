@@ -1,0 +1,88 @@
+shows: Under a controller a request that finds the load limit crossed is held by the controller, and placed once the request ahead of it ends.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Under count-only no request is held, so `behind` is placed beside `ahead` and ends before it.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway takes the hold on a ticket of its own when the controller's
+  # answer takes longer than this wait (5 ms unwritten): the cell waits the
+  # most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # The prefill gives the first output token; each later one takes a 250 ms decode pass.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the controller's load limit counts the worker: see the README
+  # (#11676). It goes in band -100, which no count of the cell reads.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 15 decode passes of 250 ms after prefill: this request runs about 3.75 s,
+  # and fills the load limit while it runs.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # Two output tokens: one 250 ms decode pass after prefill.
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Held until `ahead` frees the worker, so it ends after `ahead`.
+  - answers:
+      of: behind
+      status: 200
+      worker: { a: 1 }
+      ended_after: ahead
+  - received: { a: 3 }
+  # The controller's page counts the hold: `ahead` passed, `behind` was
+  # held, and its ticket ended by its turn.
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 3

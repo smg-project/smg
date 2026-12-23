@@ -1,0 +1,18 @@
+shows: With the breaker turned off, a worker whose every answer times out keeps its round-robin share.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --disable-circuit-breaker, --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: fast
+
+script:
+  - send: { as: turns, count: 6 }
+
+expect:
+  # Under a breaker of threshold 1, slow would take one of these.
+  - answers: { of: turns, status: { 200: 3, 504: 3 } }
+  - answers: { of: turns, only: 504, status: 504, code: call_upstream_timeout }
+  - received: { slow: 3, fast: 3 }

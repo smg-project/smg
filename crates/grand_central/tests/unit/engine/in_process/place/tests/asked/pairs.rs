@@ -1,14 +1,5 @@
-//! Cases of a controller's pair: its placing on the host's two objects,
-//! a target the host's own word lets through or refuses, a pair no
-//! target of which holds, and an answer of another kind.
-
 use super::*;
 
-/// A controller's pair is placed on the host's own two objects, each
-/// found in its own list by its record. The frame is a prefill's, and
-/// states the workers the pair tried on either side by their records. The
-/// placement names both workers by the host's own ids, its decode never
-/// stands chosen, and each side's words ride the link under its record.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_pair_is_placed_on_the_hosts_two_objects() {
     let mut peer = Peer::new(1);
@@ -65,12 +56,6 @@ async fn a_controllers_pair_is_placed_on_the_hosts_two_objects() {
     assert!(silent(&mut peer));
 }
 
-/// A pair's target holds where the host's own word lets it through: what
-/// the host states beside its lists crosses in no frame, and is read of
-/// the answer's targets. A decode that is not ready, a prefill at its
-/// limit, a decode with no room and a place the host's veto masks are
-/// passed over. The admission is asked of a target's two places, and the
-/// route's rule of both workers of a target the host lets through.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_target_holds_where_the_hosts_own_word_lets_it_through() {
     let mut peer = Peer::new(1);
@@ -125,10 +110,6 @@ async fn a_pairs_target_holds_where_the_hosts_own_word_lets_it_through() {
     assert_eq!((sent.lease_id, sent.target_index), (LEASE, 3));
 }
 
-/// A pair none of whose targets holds is given up whole, in one release,
-/// and the host's engine decides it: a pair the host's classes do not
-/// pair, a decode outside the places the host holds that side to, and a
-/// decode the route's rule refuses hold for nothing.
 #[tokio::test(start_paused = true)]
 async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     let mut peer = Peer::new(1);
@@ -166,11 +147,6 @@ async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     );
 }
 
-/// Each word a pair's host states beside its lists refuses a target by
-/// itself: the places its prefill side may take, those of its decode side,
-/// a veto on the prefill's place, one on the decode's, a prefill at its
-/// limit and a decode with no room. Behind each the pair's lease is
-/// released whole, in one release, and the host's engine decides.
 #[tokio::test(start_paused = true)]
 async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
     let mut peer = Peer::new(6);
@@ -222,9 +198,6 @@ async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
     assert!(silent(&mut peer));
 }
 
-/// An answer of the other kind than its request holds for nothing: a
-/// single request answered a pair's targets, and a pair answered targets
-/// that name no decode, are given up and decided by the host's engine.
 #[tokio::test(start_paused = true)]
 async fn an_answer_of_another_kind_than_its_request_is_given_up() {
     let mut peer = Peer::new(2);

@@ -1,14 +1,11 @@
-//! A controller's own pass of a document. The overload switch of a
-//! document's bindings: bindings that differ on it are refused, and a
-//! generation that enters states its word on the holder. The uncached
-//! credit: a document that writes it passes, on every pass of the door.
-//! An admission that is on: the catalog a controller serves takes it
-//! under `count-only` and under `enforce`.
+use std::{ptr, sync::Arc, time::Duration};
 
-use std::{sync::Arc, time::Duration};
-
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    health::overload::OverloadThresholds, identity::basic::Worker, registry::WorkerRegistry,
+    health::overload::OverloadThresholds,
+    identity::basic::Worker,
+    registry::{Generation, WorkerRegistry},
+    test_support::ready_worker,
     worker::WorkerStatus as ObjectStatus,
 };
 
@@ -23,20 +20,18 @@ use crate::{
             test_support::{standing, stock},
             DocumentManager, Format, SpecRejected,
         },
-        spec::AppliedSpec,
+        spec::{AppliedSpec, Pairing},
     },
-    engine::view::WorkerId,
+    engine::{framework::admission::edges::tests::logged, view::WorkerId, ListCell, Role},
     service::{controller::Controller, elector::Fence},
     stages::registry::StageRegistry,
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
-    worker_host::{Members, Objects},
+    store::{
+        pairing::PairingDescriptor, EncodeHandoff, EncodeOffer, MemoryStore, Registrant,
+        WorkerFacts, WorkerStatus,
+    },
+    worker_host::{take_remainders_calls, Members, Objects},
 };
 
-/// A controller's door refuses a document whose bindings differ on the
-/// overload switch, by the path of the first binding that differs and
-/// in the words a start ends on. An apply leaves the standing
-/// generation, and a dry run answers what the apply would. Bindings
-/// that say one word pass, by their blocks or by none.
 #[test]
 fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_words() {
     let (store, door) = generations();
@@ -52,7 +47,6 @@ fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_wor
         panic!("the pass refuses it: {refused:?}");
     };
     assert_eq!(invalid.field_path(), "bindings[1].overload.enabled");
-    // The other way round, the second binding says off.
     let refused = yaml(&door, switched(None, Some(false))).expect_err("they differ");
     let other = DIFFERS.replace("true is not the false", "false is not the true");
     assert_eq!(refused.to_string(), other);
@@ -68,14 +62,6 @@ fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_wor
     assert_eq!(standing(&store), own, "a dry run applies nothing");
 }
 
-/// A controller's door takes a document that writes the uncached credit,
-/// on every pass of it: a source's hand, a dry run, a spec store's bind,
-/// an enforce, a rollback, and a leader's generation that a standby
-/// follows. A controller's file of leases keeps what a pick states of its
-/// first target, so its count of sends takes a send to a holder at the
-/// prompt left to prefill. Behind each pass the standing generation's
-/// count says that it credits a remainder. The door refused the word as
-/// not in this build while the file kept no statement.
 #[test]
 fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers_door() {
     let credited = |credit: bool| {
@@ -85,7 +71,6 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     };
     let credits =
         |store: &MemoryStore| store.deciding(|world| world.spec().engine().credits_a_remainder());
-    // A source's hand, behind a dry run of the same document.
     let (store, door) = generations();
     yaml(&door, credited(false)).expect("the word off");
     assert!(!credits(&store), "the word off credits nothing");
@@ -97,7 +82,6 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     assert_eq!(standing(&store).0, 2);
     assert!(credits(&store), "a source's hand");
 
-    // A spec store's bind: the newest generation on file writes the word.
     let dir = tempfile::tempdir().expect("a temp dir");
     {
         let (_, earlier) = generations();
@@ -109,14 +93,11 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     bind(&door, dir.path());
     assert_eq!(standing(&store).0, 2, "the newest generation on file");
     assert!(credits(&store), "a bind");
-    // An enforce of the word off, and a rollback to the generation that
-    // writes it.
     enforce(&door, credited(false)).expect("a changed document");
     assert!(!credits(&store));
     roll_back(&door, 2).expect("on file");
     assert!(credits(&store), "a rollback");
 
-    // A leader's generation that a standby follows.
     let (_, leader) = generations();
     yaml(&leader, credited(true)).expect("the credit");
     let elector = election();
@@ -125,13 +106,6 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     assert!(credits(&store), "a followed generation");
 }
 
-/// A controller's door takes a document with an admission that is on
-/// under `count-only`, by the catalog a controller validates over: its
-/// engine is told each publication of its load monitor, so its load limits are
-/// restated. The same admission under `enforce` is taken too: the
-/// catalog a controller serves says that it holds requests. A dry run
-/// answers what the apply would and applies nothing, and the apply then
-/// runs as a later generation.
 #[test]
 fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
     let admitting = |mode: &str| {
@@ -165,22 +139,15 @@ fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
     );
 }
 
-/// The thresholds a start states, as the holder of these cases is
-/// handed them.
 const START: OverloadThresholds = OverloadThresholds {
     waiting_requests: Some(8),
     token_usage: Some(0.8),
 };
 
-/// A door that states its generations' overload switch on a holder
-/// handed [`START`]: the store, the holder and the door, of a replica
-/// alone over its lease.
 fn stating() -> (Arc<MemoryStore>, Arc<Objects<Members>>, Generations) {
     stating_under(None)
 }
 
-/// [`stating`] with the door built under `fence`: a replica's under a
-/// shared lease where one is handed.
 fn stating_under(
     fence: Option<Arc<Fence>>,
 ) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Generations) {
@@ -192,8 +159,6 @@ fn stating_under(
     (store, holder, door)
 }
 
-/// An engine's worker that names no threshold, registered through the
-/// holder as a control call registers one: its row.
 fn register(store: &MemoryStore, holder: &Objects<Members>, url: &str) -> WorkerId {
     let facts = WorkerFacts {
         key: url.to_owned(),
@@ -206,30 +171,18 @@ fn register(store: &MemoryStore, holder: &Objects<Members>, url: &str) -> Worker
     written.expect("the store takes the registration").id()
 }
 
-/// The status the table holds for `row`.
 fn told(store: &MemoryStore, holder: &Objects<Members>, row: WorkerId) -> WorkerStatus {
     holder.told_row(store, row).expect("the row").status
 }
 
-/// The object that stands under `url`.
 fn object(holder: &Objects<Members>, url: &str) -> Arc<dyn Worker> {
     holder.registry().get_by_url(url).expect("an object")
 }
 
-/// The thresholds the object under `url` states.
 fn stated(holder: &Objects<Members>, url: &str) -> OverloadThresholds {
     object(holder, url).metadata().overload
 }
 
-/// A generation that enters by an apply states its overload switch on
-/// the holder before the apply returns. Every binding off leaves a
-/// worker that names no threshold none, and on again the start's. The
-/// same word under another document lays no object again. Bindings
-/// that differ are refused at the pass, so no word is stated. Two
-/// entries in a row leave the rows of the last word, and a row that
-/// comes behind them is built by it. A status that moved on the
-/// standing object with no word to the table stands in the table when
-/// the apply returns: this replica leads, and the lay settles the two.
 #[test]
 fn an_applied_document_states_its_overload_switch_on_the_holder() {
     let (a, b) = ("http://a:8000", "http://b:8000");
@@ -238,11 +191,10 @@ fn an_applied_document_states_its_overload_switch_on_the_holder() {
     let row = register(&store, &holder, a);
     assert_eq!(stated(&holder, a), START, "the unbound start says on");
     let unbound = object(&holder, a);
-    // On, by a block and by none: the word stands and nothing is laid.
     yaml(&door, switched(Some(true), None)).expect("one word");
     assert!(Arc::ptr_eq(&object(&holder, a), &unbound));
 
-    // A health driver's move whose telling finds the object replaced.
+    // Model a health update that reaches the object before replacement but misses the row.
     unbound.set_status(ObjectStatus::Ready);
     assert_eq!(told(&store, &holder, row), WorkerStatus::Pending);
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
@@ -254,18 +206,14 @@ fn an_applied_document_states_its_overload_switch_on_the_holder() {
     );
     let off = object(&holder, a);
     assert_eq!(off.status(), ObjectStatus::Ready);
-    // The same word under another document lays nothing.
     let other = switched_by("round-robin", Some(false), Some(false));
     yaml(&door, other).expect("off again");
     assert!(Arc::ptr_eq(&object(&holder, a), &off));
 
-    // Bindings that differ are refused at the pass: no generation
-    // enters, and the word and its objects stand.
     let other = switched_by("round-robin", Some(false), None);
     yaml(&door, other).expect_err("they differ");
     assert!(Arc::ptr_eq(&object(&holder, a), &off));
 
-    // Two entries in a row: the rows of the last word.
     yaml(&door, switched(Some(false), Some(false))).expect("off");
     yaml(&door, switched(None, None)).expect("on");
     assert_eq!(stated(&holder, a), START);
@@ -274,10 +222,6 @@ fn an_applied_document_states_its_overload_switch_on_the_holder() {
     assert_eq!(standing(&store).0, 5);
 }
 
-/// A document whose bindings differ on the overload switch does not
-/// pass a controller's door. Where one stands past the pass, under a
-/// door with the stock pass, the hook keeps the start's default on,
-/// either binding first: it reads such a document as the unbound start.
 #[test]
 fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     let a = "http://a:8000";
@@ -299,17 +243,11 @@ fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     assert!(Arc::ptr_eq(&object(&holder, a), &differ), "on stands");
 }
 
-/// A spec store's bind, an enforce and a rollback each enter a
-/// generation, and each states its overload switch on the holder. A
-/// start over a store whose newest generation switches the default off
-/// states the word at the bind: a worker that stood is laid again, and
-/// one registered behind the bind is built once, with none.
 #[test]
 fn a_spec_stores_bind_and_its_writes_state_the_overload_switch_on_the_holder() {
     let (a, b) = ("http://a:8000", "http://b:8000");
     let none = OverloadThresholds::default();
     let dir = tempfile::tempdir().expect("a temp dir");
-    // An earlier run left generation 1 on file: every binding off.
     {
         let (_, earlier) = generations();
         bind(&earlier, dir.path());
@@ -323,20 +261,12 @@ fn a_spec_stores_bind_and_its_writes_state_the_overload_switch_on_the_holder() {
     assert_eq!(stated(&holder, a), none, "stated at the bind");
     register(&store, &holder, b);
     assert_eq!(stated(&holder, b), none, "built once, by the word");
-    // An enforce's write: every binding on.
     enforce(&door, switched(None, None)).expect("a changed document");
     assert_eq!((stated(&holder, a), stated(&holder, b)), (START, START));
-    // A rollback to the generation on file that switches off.
     roll_back(&door, 1).expect("on file");
     assert_eq!((stated(&holder, a), stated(&holder, b)), (none, none));
 }
 
-/// A standby's followed generation enters through the same door: its
-/// leader's word is stated on the standby's holder when it lands. A
-/// worker laid again keeps its id and its count in flight. The standby
-/// is under a shared lease and has not led, so it writes no row: a
-/// status that moved on its object with no word to the table gives way
-/// to the one its row holds.
 #[test]
 fn a_followed_generation_states_its_overload_switch_on_the_holder() {
     let a = "http://a:8000";
@@ -364,14 +294,11 @@ fn a_followed_generation_states_its_overload_switch_on_the_holder() {
         "no row is written"
     );
     assert_eq!((after.status(), after.load()), (ObjectStatus::Ready, 1));
-    // Its leader's next generation says on again.
     yaml(&leader, switched(None, None)).expect("a changed document");
     followed(&standby, &sent(&leader)).expect("above the first");
     assert_eq!(stated(&holder, a), START);
 }
 
-/// A door that was handed no hook states nothing: its generation
-/// enters, and a holder beside its store keeps the word it had.
 #[test]
 fn a_door_with_no_hook_states_no_word_on_a_holder() {
     let a = "http://a:8000";
@@ -382,4 +309,274 @@ fn a_door_with_no_hook_states_no_word_on_a_holder() {
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
     assert_eq!(standing(&store).0, 1);
     assert_eq!(stated(&holder, a), START, "nobody stated the word");
+}
+
+fn cell_values(cell: &ListCell) -> usize {
+    let shown = format!("{cell:?}");
+    let after = shown.split("values: ").nth(1).expect("formatted count");
+    let digits = after.split(',').next().expect("count before comma");
+    digits.parse().expect("numeric value count")
+}
+
+#[test]
+fn controller_applies_republish_worker_lists_with_fresh_cells() {
+    let a = "http://a:8000";
+    let (store, holder, door) = stating();
+    register(&store, &holder, a);
+
+    let said = logged(|| {
+        for generation in 1..=20 {
+            let pick = if generation % 2 == 0 {
+                "round-robin"
+            } else {
+                "random"
+            };
+            yaml(&door, switched_by(pick, None, None)).expect("applies");
+            let world = store.snapshot();
+            let model_gen = holder
+                .registry()
+                .model_generation("m")
+                .expect("model generation");
+            let global_gen = holder.registry().global_generation();
+            let model_lent = holder.lent(&model_gen, Role::Single);
+            let global_lent = holder.lent(&global_gen, Role::Single);
+            let _ = world.front().members_of(model_lent);
+            let _ = world.front().members_of(global_lent);
+            assert_eq!(
+                cell_values(model_lent.cell),
+                1,
+                "generation {generation}: model list cell holds one value"
+            );
+            assert_eq!(
+                cell_values(global_lent.cell),
+                1,
+                "generation {generation}: global list cell holds one value"
+            );
+        }
+    });
+    assert_eq!(
+        said.lines()
+            .filter(|line| line.contains("worker list cell chain holds"))
+            .count(),
+        0,
+        "controller republish emits no chain-growth warning: {said}"
+    );
+}
+
+fn register_role(
+    store: &MemoryStore,
+    holder: &Objects<Members>,
+    model: &str,
+    url: &str,
+    role: Role,
+) {
+    let mut facts = WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
+        role,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        engine_kind: "vllm".to_owned(),
+        ..WorkerFacts::default()
+    };
+    if matches!(role, Role::Prefill | Role::Decode) {
+        facts.pairing = Some(Arc::new(PairingDescriptor {
+            transport: Some("t".to_owned()),
+            ..PairingDescriptor::default()
+        }));
+    }
+    if matches!(role, Role::Encode | Role::Prefill) {
+        facts.encode = EncodeOffer {
+            handoff: EncodeHandoff::Rendezvous,
+            ..EncodeOffer::default()
+        };
+    }
+    holder
+        .upsert(store, facts, Registrant::Control)
+        .expect("the store takes the registration");
+}
+
+#[test]
+fn policy_only_controller_reload_does_not_rescan_fixed_facts() {
+    let (store, holder, door) = stating();
+    register_role(&store, &holder, "m", "http://single:8000", Role::Single);
+    register_role(&store, &holder, "idle", "http://idle:8000", Role::Single);
+    // One stray worker per model makes every `Objects::fixed_facts` pass add 1 to `unstated()`.
+    assert!(holder
+        .registry()
+        .register(ready_worker("http://stray-m:8000", "m"))
+        .is_some());
+    assert!(holder
+        .registry()
+        .register(ready_worker("http://stray-idle:8000", "idle"))
+        .is_some());
+
+    yaml(&door, switched_by("random", None, None)).expect("first policy");
+    let gen1 = holder.registry().model_generation("m").expect("model m");
+    let global1 = holder.registry().global_generation();
+    let idle1 = holder
+        .registry()
+        .model_generation("idle")
+        .expect("idle model");
+
+    let lent1 = holder.lent(&gen1, Role::Single);
+    let reach1 = holder.reach(&gen1, Role::Single);
+    let ring1 = holder.ring(&gen1, "m");
+    let _ = store.snapshot().front().members_of(lent1);
+    assert_eq!(holder.unstated(), 1, "one fixed_facts pass for model m");
+
+    let global_lent1 = holder.lent(&global1, Role::Single);
+    let _ = store.snapshot().front().members_of(global_lent1);
+    assert_eq!(holder.unstated(), 3, "global generation saw both strays");
+
+    yaml(&door, switched_by("round-robin", None, None)).expect("policy-only reload");
+    let gen2 = holder.registry().model_generation("m").expect("model m");
+    let global2 = holder.registry().global_generation();
+    let idle2 = holder
+        .registry()
+        .model_generation("idle")
+        .expect("idle model");
+    assert!(!Arc::ptr_eq(&gen1, &gen2));
+    assert!(!Arc::ptr_eq(&global1, &global2));
+    assert!(!Arc::ptr_eq(&idle1, &idle2));
+    assert_eq!(
+        holder.unstated(),
+        3,
+        "publish_again does not scan idle models"
+    );
+
+    let lent2 = holder.lent(&gen2, Role::Single);
+    let reach2 = holder.reach(&gen2, Role::Single);
+    let ring2 = holder.ring(&gen2, "m");
+    let global_lent2 = holder.lent(&global2, Role::Single);
+    assert_eq!(
+        holder.unstated(),
+        3,
+        "first frame after policy-only reload must not re-run fixed_facts"
+    );
+    assert!(Arc::ptr_eq(lent1.workers, lent2.workers));
+    assert!(ptr::eq(reach1, reach2));
+    assert!(ptr::eq(ring1, ring2));
+    assert!(Arc::ptr_eq(global_lent1.workers, global_lent2.workers));
+    assert!(!ptr::eq(lent1.cell, lent2.cell), "model cell rotated");
+    assert!(
+        !ptr::eq(global_lent1.cell, global_lent2.cell),
+        "global cell rotated"
+    );
+    let world = store.snapshot();
+    let _ = world.front().members_of(lent2);
+    let _ = world.front().members_of(global_lent2);
+    assert_eq!(cell_values(lent2.cell), 1);
+    assert_eq!(cell_values(global_lent2.cell), 1);
+
+    let _ = holder.lent(&idle2, Role::Single);
+    assert_eq!(holder.unstated(), 4, "idle model cut only on first ask");
+
+    yaml(&door, switched_by("random", Some(false), Some(false))).expect("switch off");
+    assert_eq!(
+        holder.unstated(),
+        6,
+        "overload-switch replacement precomputes model generations while leaving fleet lazy"
+    );
+    let gen3 = holder.registry().model_generation("m").expect("model m");
+    let lent3 = holder.lent(&gen3, Role::Single);
+    assert!(!Arc::ptr_eq(lent2.workers, lent3.workers));
+    assert_eq!(
+        holder.unstated(),
+        6,
+        "first lent after switch does not rescan"
+    );
+}
+
+#[test]
+fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
+    let (store, holder, door) = stating();
+    register_role(&store, &holder, "m", "http://prefill:8000", Role::Prefill);
+    register_role(&store, &holder, "m", "http://decode:8000", Role::Decode);
+    register_role(&store, &holder, "m", "http://encode:8000", Role::Encode);
+
+    yaml(&door, switched_by("random", None, None)).expect("first policy");
+    let gen1 = holder.registry().model_generation("m").expect("model m");
+    let _ = take_remainders_calls();
+    let pairs1 = holder.pair_classes(&gen1, Pairing::Lenient);
+    let encode1 = holder.encode_columns(&gen1);
+    assert_eq!(
+        take_remainders_calls(),
+        2,
+        "first pair_classes and encode_columns asks derive via remainders"
+    );
+    assert_eq!((pairs1.prefills(), pairs1.decodes()), (&[1][..], &[1][..]));
+    assert_eq!(encode1.prefill_classes(), [1]);
+    let prefill1 = holder.lent(&gen1, Role::Prefill);
+    let decode1 = holder.lent(&gen1, Role::Decode);
+    let encode_list1 = holder.lent(&gen1, Role::Encode);
+    let world1 = store.snapshot();
+    for list in [prefill1, decode1, encode_list1] {
+        let _ = world1.front().members_of(list);
+    }
+
+    yaml(&door, switched_by("round-robin", None, None)).expect("policy-only reload");
+    let gen2 = holder.registry().model_generation("m").expect("model m");
+    assert!(!Arc::ptr_eq(&gen1, &gen2));
+    let pairs2 = holder.pair_classes(&gen2, Pairing::Lenient);
+    let encode2 = holder.encode_columns(&gen2);
+    assert_eq!(
+        take_remainders_calls(),
+        0,
+        "warmed pair_classes and encode_columns after policy-only reload must not call remainders"
+    );
+    assert!(
+        ptr::eq(pairs1, pairs2),
+        "PD pair classes must be reused across policy-only reload without re-running remainders"
+    );
+    assert!(
+        ptr::eq(encode1, encode2),
+        "EPD encode columns must be reused across policy-only reload without re-running remainders"
+    );
+
+    let prefill2 = holder.lent(&gen2, Role::Prefill);
+    let decode2 = holder.lent(&gen2, Role::Decode);
+    let encode_list2 = holder.lent(&gen2, Role::Encode);
+    let world2 = store.snapshot();
+    for (before, after) in [
+        (prefill1, prefill2),
+        (decode1, decode2),
+        (encode_list1, encode_list2),
+    ] {
+        assert!(Arc::ptr_eq(before.workers, after.workers));
+        assert!(!ptr::eq(before.cell, after.cell));
+        let _ = world2.front().members_of(after);
+        assert_eq!(cell_values(after.cell), 1);
+    }
+
+    let strict2 = holder.pair_classes(&gen2, Pairing::Strict);
+    assert_eq!(
+        take_remainders_calls(),
+        1,
+        "first Strict ask calls remainders once"
+    );
+    yaml(&door, switched_by("random", None, None)).expect("second policy-only reload");
+    let gen3 = holder.registry().model_generation("m").expect("model m");
+    let strict3 = holder.pair_classes(&gen3, Pairing::Strict);
+    assert_eq!(
+        take_remainders_calls(),
+        0,
+        "warmed Strict ask after second policy-only reload must not call remainders"
+    );
+    assert!(ptr::eq(strict2, strict3));
+
+    let worker = Arc::clone(&gen3.members()[0]);
+    let cards = vec![ModelCard::new("m"), ModelCard::new("other")];
+    assert!(holder.registry().refresh_models(&worker, cards));
+    let gen4 = holder.registry().model_generation("m").expect("model m");
+    assert!(!ptr::eq(
+        pairs2,
+        holder.pair_classes(&gen4, Pairing::Lenient)
+    ));
+    assert!(!ptr::eq(encode2, holder.encode_columns(&gen4)));
+    assert_eq!(
+        take_remainders_calls(),
+        2,
+        "card refresh drops shared cut so pairs and encode re-run remainders"
+    );
 }

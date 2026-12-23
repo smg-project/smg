@@ -277,6 +277,7 @@ gateway each, so a step never inherits the previous step's queue.
 | `http.rs` | a small HTTP/1.1 client over `std::net` for the loopback endpoints (no TLS, no runtime) |
 | `counters.rs` | `/proc` CPU time and memory, the allocator gauges, `perf stat`, jemalloc's exit statistics |
 | `cells.rs` | a cell, the per-request arithmetic, `results.json`, the outputs of a run, the `mem` soak, the bed smoke |
+| `results.rs` | a run's results, the shape of `results.json` |
 | `report.rs` | the Numbers table |
 | `gate.rs` | the verdict rule and its table (`scripts/bench_gate.py`'s, with its gate file) |
 | `live.rs` | the ramp and the capacity rule |

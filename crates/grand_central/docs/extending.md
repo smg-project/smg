@@ -83,17 +83,21 @@ Over any other it refuses the field as not in this build.
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
 | `answering_refusal_blocks` | It lends each placing call an empty cell, `PlaceRequest::refusal_block_kept`, and answers a refused request by the block that `PlaceRequest::refusal_block` reads: its status, and its headers added. | `refusal` on a rate limit or a scheduler of an admission that a binding names. |
+| `counting_worker_load` | It keeps a `WorkerLoadGuard` on the worker from dispatch until completion (via `Placed::guard` / `Placed::ahead`, `Unsent::ahead` for a pair's prefill, or `Placement::guard` / `Placement::guard_ahead`) for every route sharing the pool. | `candidate.in_flight` in a `single` or `prefill` load limit of an admission that a binding names. |
+| `asking_controller` | It forwards decisions to a standalone controller over the wire. | No field. A load-limited spec keeps its priority table for frames sent before a push. |
 
 Each call takes the catalog by value, and a catalog can say more than one, as in `StageRegistry::builtin().stating_tenants().lending_rings()`.
-`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
+When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
 
 The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
 The standalone controller does not declare `answering_refusal_blocks`.
 It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
+It holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.
@@ -559,6 +563,9 @@ That costs one call of the rule for each prefill and for each decode, ahead of t
 The stock `bucket` answers `true` too, and it orders a prefill's rows alone.
 A stock picker that draws two workers is the exception: under it no scorer holds a pair, and the rule is asked of the pick.
 
+The engine build reads that hint per phase through `Scorer::orders_by_its_rows_at`, which defaults to `orders_by_its_rows() && orders_at(phase)`.
+A plugin's scorer answers as its fallback does, at the phases the fallback orders, and an adapter over a `Box<dyn Scorer>` forwards both `orders_by_its_rows` and `orders_by_its_rows_at`.
+
 These methods may move behind one `hints()` value before the first release.
 [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.
 
@@ -610,12 +617,11 @@ The gRPC benchmark times the same floor as `policy_grpc/native/<n>`.
 ### What a factory can ask
 
 A factory of the three `_with` calls takes a build context, `StageBuild`.
-It reads its parameters there, and it can ask three things more.
+It reads its parameters there, and it can ask two things more.
 
 | Call | What it hands |
 |---|---|
 | `build.dispatch_credit()` | The profile's tally of sends, a `DispatchCredit`. |
-| `build.load_report_reader()` | The view's reading of a load report, a `LoadReportReader`. |
 | `build.signal_column(name)` | The column of a signal the spec declares. [Named signals](#named-signals) covers it. |
 
 **The tally of sends.**
@@ -623,7 +629,7 @@ It reads its parameters there, and it can ask three things more.
 - A factory of any of the three `_with` calls can call `build.dispatch_credit()`.
   The tally holds the host's sends to each row that still count, as the rules below say.
 
-- A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages asks for the tally.
+- A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages or a bound admission load limit reads the tally.
   Otherwise the validator refuses the field.
 
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.
@@ -659,19 +665,6 @@ It reads its parameters there, and it can ask three things more.
 - `DispatchCreditPass::sends` hands the sends that have an entry of their own and no folded send.
 
 - A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
-
-**The load report reader.**
-
-- A factory of any of the three `_with` calls can call `build.load_report_reader()`.
-
-- A scorer keeps the `LoadReportReader` value, opens one pass a decision with `pass(facts)` and asks `of(row)` for a row's report.
-  A filter calls `read(facts, row)` in `keep`.
-
-- Under `view.max_report_age_ms` a report older than the limit reads as none, as it does for the built-in scorers.
-  A report exactly at the limit is still read.
-
-- A spec that sets no limit reads every report.
-  A stage that reads `row.load` itself gets the report at any age.
 
 ### Named signals
 
@@ -770,8 +763,10 @@ stages.scorer_with("least-pending", |build| {
 
 - A polled report that keeps a rank's pushed record takes the earlier of two instants.
   One is the poll's own.
-  The other is that of the last pushed record the monitor took for the worker, of whatever rank.
+  The other is the newest kept record's, of a rank that has reported where one has.
   Each kept rank keeps its own record's instant.
+
+- While a worker's ranks are renumbered, a polled report that reads none of the poll's own ranks takes the second instant alone.
 
 - Where one row's report lists several ranks, the row has a value only where every rank it lists states the name under one unit.
   The listed values are then made one as `across_ranks` says, under the oldest sample among them.

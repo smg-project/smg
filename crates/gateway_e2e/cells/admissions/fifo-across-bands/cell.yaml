@@ -1,0 +1,86 @@
+shows: In a fifo queue a bulk request held first is placed before a default-band request held second.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676). It
+  # goes in band 100, which no count of the cell reads.
+  - send:
+      as: prime
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 24 passes of 250 ms: `ahead` runs 6 seconds and fills the limit.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send:
+      as: bulk
+      open: true
+      held: true
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - send:
+      as: default
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
+  # `ahead` ends after 6 seconds; the first ticket held goes first, though
+  # its band is the lower.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "-100", end: turn }
+        is: 1
+      within_ms: 15000
+  # `bulk` runs 6 seconds, so `default` has had no turn yet.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 1000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric: { name: smg_router_request_body_path_total, labels: { path: streamed }, is: 4 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

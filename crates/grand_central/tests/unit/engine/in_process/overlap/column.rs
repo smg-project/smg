@@ -1,14 +1,5 @@
-//! A column of entries, one a worker: what a pair side's column holds, the
-//! write behind its pick and one handed no entry for its worker, a side and a
-//! request of text beside an index, a decode request asked alone, and the
-//! row of a recorded worker by its id.
-
 use super::*;
 
-/// A pair side's column holds one entry a worker of the side's list, in the
-/// list's order: the leading blocks of the request the worker holds by the
-/// index, what the index holds for the worker and what that gained since
-/// its admission, and the worker's age at the request's instant.
 #[test]
 fn a_sides_column_holds_each_workers_facts_and_what_it_holds_of_the_request() {
     let (affinity, _, index) = hosted(true);
@@ -26,18 +17,15 @@ fn a_sides_column_holds_each_workers_facts_and_what_it_holds_of_the_request() {
     let (first, _) = bed.column(&request(&asked, 7, NOW), Phase::Prefill);
     assert_eq!(held(&first), [(2, 0), (0, 0), (4, 0), (0, 0)]);
     assert_eq!(indexed(&first), [(2, 0), (0, 0), (7, 0), (0, 0)]);
-    // Half a second on, by the table that stands, each worker is half a
-    // second older.
+    // Age advances even while the table stays the same.
     let (second, _) = bed.column(&request(&asked, 7, NOW + SECOND / 2), Phase::Prefill);
     for (then, later) in first.iter().zip(&second) {
         assert_eq!(later.admitted_age_ms, then.admitted_age_ms + 500);
     }
-    // The table read a second on holds what the index gained since.
     store(&index, 0, &hashes_of(&prompt(5_000, 5)));
     let (third, _) = bed.column(&request(&asked, 7, NOW + SECOND), Phase::Prefill);
     assert_eq!(indexed(&third), [(7, 5), (0, 0), (7, 0), (0, 0)]);
     assert_eq!(held(&third), held(&first));
-    // A request hashed by nothing is held by nobody, and its column is whole.
     let bare = RequestFacts {
         model: MODEL,
         now_micros: NOW + SECOND,
@@ -46,10 +34,6 @@ fn a_sides_column_holds_each_workers_facts_and_what_it_holds_of_the_request() {
     assert_eq!(held(&bed.column(&bare, Phase::Prefill).0), [(0, 0); 4]);
 }
 
-/// With no index the record of sent prefixes speaks for a pair side's
-/// workers: a pick written behind a column is what the side's next column
-/// holds for its worker, and the two lists of a pair keep their workers
-/// apart in the model's one record.
 #[test]
 fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     let (affinity, _, _) = hosted(false);
@@ -70,8 +54,6 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     let sent_to_one = [(0, 0), (0, 4), (0, 0), (0, 0)];
     let (column_of, read) = prefills.column(&facts, Phase::Prefill);
     assert_eq!(held(&column_of), sent_to_one);
-    // A worker that is not of the list writes nothing, and neither does a
-    // write for another place than the list's table stands for.
     let read = read.expect("the record speaks for the prefills");
     let (list, stranger) = (&prefills.pool, WorkerId(999));
     record_by_column(list, Phase::Prefill, &facts, read, &column_of, stranger);
@@ -87,7 +69,6 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
         held(&prefills.column(&facts, Phase::Prefill).0),
         sent_to_one
     );
-    // The decodes are another list of the model, with workers of their own.
     let decode_pool = PoolAffinity::default();
     let (decodes, _) = pool(3);
     let decode_ids: Vec<WorkerId> = (100..103).map(WorkerId).collect();
@@ -124,17 +105,6 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// A write behind a column reads the picked worker's own entry of it, and a
-/// worker the column holds no entry for is written as no repeat. The first
-/// prefill is sent a prompt, so the next read finds the record holding the
-/// prompt whole, its end used at this tick: a pick the column names among
-/// the prompt's holders is a repeat, which writes nothing. The second
-/// prefill's entry names it no holder, though the column's first entry
-/// names one: its pick is recorded. The write for the third prefill is
-/// handed an empty column: no entry says the fill found that worker there,
-/// so the prompt is recorded for it. The fill gives every worker of its
-/// list an entry, so no decision of the engine hands such a column: this
-/// case hands one itself, to hold the write's own contract.
 #[test]
 fn a_write_handed_no_entry_for_its_worker_is_no_repeat() {
     let (affinity, _, _) = hosted(false);
@@ -151,33 +121,18 @@ fn a_write_handed_no_entry_for_its_worker_is_no_repeat() {
     let read = read.expect("the record speaks for the prefills");
     write_for(&filled, read, 0);
 
-    // The record holds the prompt whole and fresh for the first prefill.
     let (filled, read) = prefills.column(&facts, Phase::Prefill);
     assert_eq!(held(&filled), [(0, 4), (0, 0), (0, 0)]);
     let read = read.expect("the record speaks for the prefills");
     assert!(read.read.whole && read.read.fresh, "{read:?}");
-    // The second prefill's own entry names it no holder.
     write_for(&filled, read, 1);
     assert_eq!(holds(), [(0, 4), (0, 4), (0, 0)]);
-    // The column holds no entry for the third prefill.
+    // An engine fill covers the list. The empty column tests the writer in isolation.
     write_for(&[], read, 2);
     assert_eq!(holds(), [(0, 4); 3]);
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// A pair side's column holds a text's prefix for a worker the index holds
-/// blocks for. A request hashed by its text asks no index, so the record of
-/// sent prefixes speaks for every worker of the side's list: its pick is
-/// written behind the column for such a worker, and the side's next column
-/// holds it. So where the index holds a block for every worker of the list.
-/// The classic router keeps a tree of sent texts a side, and reads and
-/// writes it for a request with no token ids whatever its index holds
-/// (`select_worker_scanned` and `select_worker_with_text`,
-/// `model_gateway/src/policies/cache_aware.rs`).
-///
-/// A request hashed by token blocks answers as before beside it: a pick of
-/// a worker the index speaks for writes nothing, and a list whose every
-/// worker the index speaks for reads no record.
 #[test]
 fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -190,7 +145,6 @@ fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     let said = text(1_000, 4);
     let asked = worded(&said);
 
-    // The index holds no block for the third prefill yet.
     let facts = request(&asked, 7, NOW);
     let (column_of, read) = prefills.column(&facts, Phase::Prefill);
     assert_eq!(held(&column_of), [(0, 0); 3]);
@@ -226,7 +180,6 @@ fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
         by_index
     );
 
-    // The table read a second on finds a block for every prefill.
     store(&index, 2, &other);
     let later = NOW + SECOND;
     let (column_of, read) = prefills.column(&request(&asked, 7, later), Phase::Prefill);
@@ -238,10 +191,6 @@ fn a_sides_column_holds_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// Each side of a pair is decided at its own phase and keeps both records
-/// beside an index that holds a block: its column holds the index's blocks
-/// for a worker the index speaks for and the prefix sent for another. The
-/// index decides a single request alone.
 #[test]
 fn a_sides_column_keeps_the_record_beside_an_index() {
     let (affinity, _, index) = hosted(true);
@@ -265,13 +214,6 @@ fn a_sides_column_keeps_the_record_beside_an_index() {
     assert_eq!(held(&column_of), [(2, 0), (0, 4), (0, 0), (0, 0)]);
 }
 
-/// A decode request asked alone is a single decision read at its own phase,
-/// where the index does not decide alone. Under a profile that is named no
-/// row and reads cache events too, its pick of a worker the index holds
-/// blocks for writes nothing, as a pick over named rows writes nothing
-/// there. So the same list, read next by a profile that reads sent prefixes
-/// alone, is handed no send for that worker. Its pick of a worker the index
-/// holds nothing for is written, and the first profile reads that send next.
 #[test]
 fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -306,16 +248,12 @@ fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_bloc
     let merged = Bed::new(affinity, handed_whole(), 4);
     assert!(merged.decide(&decode(), Some(1)).is_none());
     assert_eq!(handed(&merged), by_index);
-    // The record took nothing of that pick: a reader of the record alone
-    // is handed the index's blocks and no send.
     let alone = Bed {
         pool: PoolAffinity::default(),
         spec: named_no_row(reading_alone),
         ..merged
     };
     assert_eq!(handed(&alone), by_index);
-    // A pick of a worker the index holds nothing for is written: the index
-    // does not decide a decode request alone.
     let merged = Bed {
         pool: PoolAffinity::default(),
         spec: handed_whole(),
@@ -325,11 +263,6 @@ fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_bloc
     assert_eq!(handed(&merged), [(0, 0), (2, 0), (0, 0), (0, 4)]);
 }
 
-/// The record names a worker by its id, and a list finds that worker's row
-/// in one read: each id of the list answers its row and an id of another
-/// list answers none. Two workers at one address state one id: that id
-/// answers the row a search of the ids in ascending order finds, as it did
-/// while the lookup was that search.
 #[test]
 fn a_list_finds_a_recorded_workers_row_by_its_id() {
     let ids = [WorkerId(40), WorkerId(7), WorkerId(13), WorkerId(2)];
@@ -356,4 +289,120 @@ fn a_list_finds_a_recorded_workers_row_by_its_id() {
     let rows = rows_by_id(&twice);
     assert_eq!(rows.get(&WorkerId(40)), Some(&ascending[searched].1));
     assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let asked = prompt(1_000, 4);
+    let hashes = hashes_of(&asked);
+    store(&index, 0, &hashes[..2]);
+    store(&index, 2, &hashes);
+    let bed = Bed::new(affinity, paired(), 4);
+    let facts = request(&asked, 7, NOW);
+    let list = Asked {
+        affinity: &bed.affinity,
+        spec: &bed.spec,
+        workers: &bed.workers,
+        ids: &bed.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    let fill_deepest =
+        |bed: &Bed, list: &Asked<'_>, facts: &RequestFacts<'_>, eligible: Eligible<'_>, rows| {
+            bed.pool.with_table(list, |table| {
+                let (mut buffers, mut col) = (Buffers::new(), Column::default());
+                table.fill(facts, None, (true, eligible), &mut buffers, &mut col, rows);
+                (col.deepest(), held(col.rows()))
+            })
+        };
+    let mask_of = |places: &[u32]| {
+        let mut word = 0u64;
+        for &row in places {
+            word |= 1 << row;
+        }
+        [word]
+    };
+    let full = [(2, 0), (0, 0), (4, 0), (0, 0)];
+    let (deepest, rows) = fill_deepest(&bed, &list, &facts, Eligible::All, 4);
+    assert_eq!(deepest, 4, "index fill with Eligible::All");
+    assert_eq!(rows, full);
+    for (places, want) in [
+        (&[][..], 0),
+        (&[1, 3][..], 0),
+        (&[0][..], 2),
+        (&[0, 1, 3][..], 2),
+        (&[0, 2][..], 4),
+        (&[2][..], 4),
+    ] {
+        let bits = mask_of(places);
+        for eligible in [Eligible::Places(places), Eligible::Bits(&bits)] {
+            let (deepest, rows) = fill_deepest(&bed, &list, &facts, eligible, 4);
+            assert_eq!(deepest, want, "index fill with {eligible:?}");
+            assert_eq!(rows, full, "filtering deepest must keep full column rows");
+        }
+    }
+
+    let (affinity, _, wide_index) = hosted(true);
+    let wide_index = wide_index.expect("the wide index");
+    store(&wide_index, 64, &hashes[..2]);
+    store(&wide_index, 65, &hashes);
+    let wide = Bed::new(affinity, paired(), 70);
+    let wide_list = Asked {
+        affinity: &wide.affinity,
+        spec: &wide.spec,
+        workers: &wide.workers,
+        ids: &wide.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    let word1 = [0u64, 1u64];
+    for eligible in [Eligible::Bits(&word1), Eligible::Places(&[64])] {
+        let (deepest, rows) = fill_deepest(&wide, &wide_list, &facts, eligible, 70);
+        assert_eq!(deepest, 2, "word-boundary fill with {eligible:?}");
+        assert_eq!(rows[64], (2, 0));
+        assert_eq!(rows[65], (4, 0));
+    }
+
+    let (affinity, _, _) = hosted(false);
+    let rec = Bed::new(affinity, paired(), 4);
+    let (column_of, read) = rec.column(&facts, Phase::Prefill);
+    let read = read.expect("the record speaks for the prefills");
+    record_by_column(
+        &rec.pool,
+        Phase::Prefill,
+        &facts,
+        read,
+        &column_of,
+        rec.ids[1],
+    );
+    let rec_list = Asked {
+        affinity: &rec.affinity,
+        spec: &rec.spec,
+        workers: &rec.workers,
+        ids: &rec.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    let rec_full = [(0, 0), (0, 4), (0, 0), (0, 0)];
+    let (deepest, rows) = fill_deepest(&rec, &rec_list, &facts, Eligible::All, 4);
+    assert_eq!(deepest, 4, "record fill with Eligible::All");
+    assert_eq!(rows, rec_full);
+    for (places, want) in [
+        (&[][..], 0),
+        (&[0, 2, 3][..], 0),
+        (&[1][..], 4),
+        (&[0, 1, 2][..], 4),
+    ] {
+        let bits = mask_of(places);
+        for eligible in [Eligible::Places(places), Eligible::Bits(&bits)] {
+            let (deepest, rows) = fill_deepest(&rec, &rec_list, &facts, eligible, 4);
+            assert_eq!(deepest, want, "record fill with {eligible:?}");
+            assert_eq!(rows, rec_full);
+        }
+    }
 }

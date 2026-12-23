@@ -1,40 +1,37 @@
-//! The engine port over each family's client, against a scripted engine of
-//! every family behind one address: each call of the port answers what the
-//! engine said, in the worker's own words; a call a family's wire lacks
-//! answers `Unimplemented` and reaches no engine; a runtime with no gRPC
-//! family is refused by name; and the gRPC connector connects, dials and
-//! refuses the host-local wire.
-
 use std::{
+    any::Any,
+    collections::VecDeque,
+    net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use smg_grpc_client::{
     common_proto as common, engine_load::LOAD_SECTIONS, engine_port, mlx_proto, sglang_proto,
-    tokenspeed_proto, trtllm_proto, vllm_proto,
+    tokenspeed_proto, trtllm_proto, vllm_proto, MlxEngineClient, SglangSchedulerClient,
 };
 use smg_worker::{
-    connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+    connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        liveness,
+    },
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
     labels::SUPPORTS_VISION_LABEL,
-    worker::{ProfileOptions, RuntimeType, WorkerType},
+    runtime::StallReason,
+    worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
 };
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::{
+    wrappers::{ReceiverStream, TcpListenerStream},
+    StreamExt,
+};
 use tonic::{transport::Server, Code, Request, Response, Status};
 
-/// The health word of an engine that can serve: the message beside a healthy
-/// verdict, and the whole answer of a family that reports a status alone.
 const READY: &str = "OK";
-/// What a subscription answers on the wire of the one family with no stream:
-/// the gateway's own words there.
 const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
-/// The model every scripted engine serves.
 const MODEL: &str = "scripted-model";
 
-/// The five families: the runtime, the name its scripted engine notes a call
-/// under, and what its wire carries beside the calls every family has (the
-/// load read, the admin calls, the two streams).
 const FAMILIES: [(RuntimeType, &str, bool, bool, bool); 5] = [
     (RuntimeType::Sglang, "sglang", true, true, true),
     (RuntimeType::Vllm, "vllm", true, true, true),
@@ -43,8 +40,6 @@ const FAMILIES: [(RuntimeType, &str, bool, bool, bool); 5] = [
     (RuntimeType::TokenSpeed, "tokenspeed", true, true, true),
 ];
 
-/// The named value a scripted engine states on its rank's load, on each
-/// wire whose answer has the list.
 fn stated_value() -> common::NamedValue {
     common::NamedValue {
         name: "queue_age".to_string(),
@@ -56,26 +51,21 @@ fn stated_value() -> common::NamedValue {
 
 type EventStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
 
-/// What the scripted engines were asked.
 #[derive(Default)]
 struct Seen {
-    /// Each scripted call an engine served, as `<family> <call>`, in order.
     calls: Mutex<Vec<&'static str>>,
-    /// The sections of the last load read.
     load_sections: Mutex<Vec<String>>,
-    /// The wait of the last flush.
     flush: Mutex<Option<f32>>,
-    /// The last profile request.
     profile: Mutex<Option<common::StartProfileRequest>>,
     /// Every subscription request, in order.
     subscribes: Mutex<Vec<common::SubscribeKvEventsRequest>>,
+    sub_replies: Mutex<VecDeque<Vec<Result<common::KvEventBatch, Status>>>>,
 }
 
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A scripted engine of every family: one value serves the five services.
 #[derive(Clone)]
 struct Engine {
     health: &'static str,
@@ -116,27 +106,34 @@ impl Engine {
         })
     }
 
-    /// One batch numbered as the request asked, then the stream's end.
     async fn subscribed(
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
         let asked = request.into_inner();
-        let (tx, rx) = mpsc::channel(1);
-        let batch = common::KvEventBatch {
-            sequence_number: asked.start_sequence_number,
-            ..Default::default()
-        };
-        tx.send(Ok(batch))
-            .await
-            .map_err(|_| Status::internal("the stream's reader is gone"))?;
+        let scripted = lock(&self.seen.sub_replies).pop_front();
+        let (tx, rx) = mpsc::channel(4);
+        match scripted {
+            Some(items) => {
+                for item in items {
+                    let _ = tx.send(item).await;
+                }
+            }
+            None => {
+                let batch = common::KvEventBatch {
+                    sequence_number: asked.start_sequence_number,
+                    ..Default::default()
+                };
+                tx.send(Ok(batch))
+                    .await
+                    .map_err(|_| Status::internal("the stream's reader is gone"))?;
+            }
+        }
         lock(&self.seen.subscribes).push(asked);
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
 
-/// The five scripted engines behind one address, each reporting `health`,
-/// with what they were asked.
 #[expect(
     clippy::expect_used,
     reason = "a host that gives the engines no port stops the case"
@@ -184,8 +181,6 @@ async fn connect(url: &str, runtime: RuntimeType) -> Arc<dyn EngineConnection> {
         .unwrap_or_else(|reason| panic!("no connection for {runtime}: {reason}"))
 }
 
-/// The answer of a call a family's wire lacks: `Unimplemented` in `words`,
-/// with no engine asked (`seen` is what the engines served before it).
 fn assert_refused<T>(answer: Result<T, Status>, words: &str, seen: &Seen, served: usize) {
     let status = answer.err();
     assert_eq!(status.as_ref().map(Status::code), Some(Code::Unimplemented));
@@ -193,7 +188,6 @@ fn assert_refused<T>(answer: Result<T, Status>, words: &str, seen: &Seen, served
     assert_eq!(lock(&seen.calls).len(), served, "an engine was asked");
 }
 
-/// [`assert_refused`] in the words that name the call.
 fn assert_lacks<T>(answer: Result<T, Status>, call: &str, seen: &Seen, served: usize) {
     let words = format!("{call} RPC not supported for this backend");
     assert_refused(answer, &words, seen, served);
@@ -264,8 +258,6 @@ async fn a_load_read_asks_every_section_and_answers_the_ranks() {
                 .map(|rank| rank.num_running_reqs)
                 .collect();
             assert_eq!(running, [3], "{runtime}");
-            // A rank's named values arrive as the engine stated them, on
-            // each wire whose answer has the list.
             let values: Vec<_> = answer
                 .loads
                 .iter()
@@ -346,7 +338,6 @@ async fn the_admin_calls_answer_the_engine_or_unimplemented() {
 #[tokio::test]
 async fn the_label_reads_answer_what_the_engine_reports() {
     let (url, _seen) = engines(READY).await;
-    // The model's name and one fact of the server, under each family's keys.
     for (runtime, model_key, server_key, server_value) in [
         (RuntimeType::Sglang, "served_model_name", "version", "1.0"),
         (
@@ -384,7 +375,6 @@ async fn the_label_reads_answer_what_the_engine_reports() {
             Some(server_value),
             "{runtime}"
         );
-        // The derived read of the transfer engine id stands on the server's labels.
         let engine_id = port.kv_engine_id().await.expect("the engine id's read");
         assert_eq!(
             engine_id.as_deref(),
@@ -405,17 +395,19 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
             let batch = events.message().await.expect("a read").expect("a batch");
             assert_eq!(batch.sequence_number, 7, "{runtime}");
             let mut loads = port.subscribe_load_records().await.expect("the records");
-            loads.message().await.expect("a read").expect("a batch");
+            loads.next().await.expect("a batch").expect("a read");
             let asked = [
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 7,
                     load_records_before_first_batch: true,
                     loads_only: false,
+                    content_hashes_only: false,
                 },
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 0,
                     load_records_before_first_batch: true,
                     loads_only: true,
+                    content_hashes_only: false,
                 },
             ];
             assert_eq!(
@@ -446,7 +438,6 @@ async fn the_grpc_connector_connects_dials_and_refuses_the_host_local_wire() {
     assert!(port.health_check().await.expect("a verdict"));
     assert_eq!(lock(&seen.calls).last().copied(), Some("vllm HealthCheck"));
 
-    // A dial asks the server nothing, and fails where nothing listens.
     let served = lock(&seen.calls).len();
     let bound = Duration::from_secs(5);
     connector.dial_grpc(&url, bound).await.expect("the dial");
@@ -998,4 +989,1166 @@ impl mlx_proto::mlx_engine_server::MlxEngine for Engine {
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         Err(Status::unimplemented("not scripted"))
     }
+}
+
+struct RunningEngine {
+    addr: SocketAddr,
+    seen: Arc<Seen>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningEngine {
+    #[expect(
+        clippy::expect_used,
+        reason = "a test server that cannot bind stops the case"
+    )]
+    async fn start(addr: Option<SocketAddr>) -> Self {
+        let listener = match addr {
+            Some(addr) => {
+                let socket = tokio::net::TcpSocket::new_v4().expect("an IPv4 socket");
+                socket.set_reuseaddr(true).expect("reuseaddr");
+                socket.bind(addr).expect("rebind address");
+                socket.listen(16).expect("listen")
+            }
+            None => tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port"),
+        };
+        let bound = listener.local_addr().expect("bound address");
+        let seen = Arc::new(Seen::default());
+        let engine = Engine {
+            health: READY,
+            seen: Arc::clone(&seen),
+        };
+        let router = Server::builder()
+            .add_service(sglang_proto::sglang_scheduler_server::SglangSchedulerServer::new(engine));
+        let (stop, rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test server stopped explicitly at the end of each phase"
+        )]
+        let task = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Self {
+            addr: bound,
+            seen,
+            stop,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("grpc://{}", self.addr)
+    }
+
+    async fn stop(self) -> SocketAddr {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+        self.addr
+    }
+}
+
+fn grpc_worker(url: &str, api_key: Option<&str>) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::<NoConnector>::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .engine_connector(Arc::new(engine_port::GrpcConnector))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        });
+    if let Some(key) = api_key {
+        builder = builder.api_key(key);
+    }
+    Arc::new(builder.build())
+}
+
+async fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn primary_driver_drop_arms_unreachable_without_kv_errors_and_primary_reconnect_clears_it() {
+    let server = RunningEngine::start(None).await;
+    let worker = grpc_worker(&server.url(), None);
+    let runtime = worker.runtime_state().expect("basic worker runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc connection");
+    assert!(conn.health_answer().await.expect("health").healthy);
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.stall_reason(), None);
+
+    let addr = server.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        runtime.transport_failure_pending()
+            && worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "primary driver exit must arm transport_failure_pending and Unreachable without KV errors \
+         (transport_failed={}, stall={:?}, contact_age={:?})",
+        runtime.transport_failure_pending(),
+        worker.stall_reason(),
+        runtime.contact_age()
+    );
+
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let restarted = RunningEngine::start(Some(addr)).await;
+    assert!(conn.flush_cache(1.0).await.expect("reconnect rpc").success);
+    assert!(
+        !runtime.transport_failure_pending(),
+        "primary reconnect must clear transport_failure_pending"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "primary reconnect must lift Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "primary reconnect lifting Unreachable must reset the circuit breaker"
+    );
+    let _ = restarted.stop().await;
+}
+
+#[tokio::test]
+async fn primary_transport_liveness_tracks_adopted_replacement_and_ignores_retired_or_unadopted() {
+    let server1 = RunningEngine::start(None).await;
+    let old_worker = grpc_worker(&server1.url(), None);
+    let conn1 = old_worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc connection");
+    assert!(conn1.health_answer().await.expect("health").healthy);
+    drop(conn1);
+
+    let new_worker = grpc_worker(&server1.url(), None);
+    assert!(new_worker.inherit_shared_state_from(old_worker.as_ref()));
+    old_worker.abort_background_tasks();
+    drop(old_worker);
+    let new_rt = new_worker.runtime_state().expect("replacement runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(new_rt.contact_age());
+    tokio::time::sleep(wait).await;
+
+    let addr1 = server1.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        new_rt.transport_failure_pending()
+            && new_worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "adopted channel must still drive liveness after compatible worker replacement"
+    );
+    new_worker.record_circuit_breaker_outcome(false);
+    assert_eq!(new_worker.circuit_breaker_state(), CircuitState::Open);
+    let restarted1 = RunningEngine::start(Some(addr1)).await;
+    let new_conn = new_worker
+        .engine_connection()
+        .await
+        .expect("adopted conn")
+        .expect("grpc conn");
+    assert!(
+        new_conn
+            .flush_cache(1.0)
+            .await
+            .expect("reconnect rpc")
+            .success
+    );
+    assert_eq!(new_worker.stall_reason(), None);
+    assert_eq!(new_worker.circuit_breaker_state(), CircuitState::Closed);
+    let _ = restarted1.stop().await;
+
+    let server2 = RunningEngine::start(None).await;
+    let retired = grpc_worker(&server2.url(), None);
+    let retired_conn = retired
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(retired_conn.health_answer().await.expect("health").healthy);
+    retired.abort_background_tasks();
+    let _ = server2.stop().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let retired_rt = retired.runtime_state().expect("retired runtime");
+    assert!(
+        !retired_rt.transport_failure_pending(),
+        "retired worker must ignore primary transport callbacks"
+    );
+    assert_eq!(retired.stall_reason(), None);
+    drop(retired_conn);
+
+    let server3 = RunningEngine::start(None).await;
+    let keyed_old = grpc_worker(&server3.url(), Some("old-key"));
+    let old_conn = keyed_old
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(old_conn.health_answer().await.expect("health").healthy);
+    let keyed_new = grpc_worker(&server3.url(), Some("new-key"));
+    assert!(keyed_new.inherit_shared_state_from(keyed_old.as_ref()));
+    keyed_old.abort_background_tasks();
+    drop(keyed_old);
+    let _ = server3.stop().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let keyed_rt = keyed_new.runtime_state().expect("replacement runtime");
+    assert!(
+        !keyed_rt.transport_failure_pending(),
+        "unadopted channel from replaced worker must not poison replacement runtime"
+    );
+    drop(old_conn);
+}
+
+#[tokio::test]
+async fn retired_worker_late_dial_does_not_overwrite_replacement_liveness_guard() {
+    let server1 = RunningEngine::start(None).await;
+    let old_unadopted = grpc_worker(&server1.url(), Some("old-key"));
+    let new_unadopted = grpc_worker(&server1.url(), Some("new-key"));
+    assert!(new_unadopted.inherit_shared_state_from(old_unadopted.as_ref()));
+    old_unadopted.abort_background_tasks();
+    let new_conn = new_unadopted
+        .engine_connection()
+        .await
+        .expect("replacement connect")
+        .expect("grpc conn");
+    assert!(new_conn.health_answer().await.expect("health").healthy);
+    let _late_old = old_unadopted
+        .engine_connection()
+        .await
+        .expect("late retired dial")
+        .expect("grpc conn");
+    let new_rt = new_unadopted.runtime_state().expect("replacement runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(new_rt.contact_age());
+    tokio::time::sleep(wait).await;
+    let _ = server1.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        new_rt.transport_failure_pending()
+            && new_unadopted.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "retired worker late dial (unadopted slot) must not disable replacement primary liveness"
+    );
+
+    let server2 = RunningEngine::start(None).await;
+    let old_adopted = grpc_worker(&server2.url(), None);
+    let new_adopted = grpc_worker(&server2.url(), None);
+    assert!(new_adopted.inherit_shared_state_from(old_adopted.as_ref()));
+    old_adopted.abort_background_tasks();
+    let _first_from_retired = old_adopted
+        .engine_connection()
+        .await
+        .expect("retired initializes adopted empty slot")
+        .expect("grpc conn");
+    let shared_conn = new_adopted
+        .engine_connection()
+        .await
+        .expect("replacement shares adopted conn")
+        .expect("grpc conn");
+    assert!(shared_conn.health_answer().await.expect("health").healthy);
+    let adopted_rt = new_adopted.runtime_state().expect("replacement runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(adopted_rt.contact_age());
+    tokio::time::sleep(wait).await;
+    let _ = server2.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        adopted_rt.transport_failure_pending()
+            && new_adopted.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "retired worker late dial initializing adopted empty slot must not disable replacement primary liveness"
+    );
+}
+
+#[tokio::test]
+async fn subscription_empty_or_first_message_error_over_channel_leaves_unreachable_and_breaker_open(
+) {
+    let server = RunningEngine::start(None).await;
+    let worker = grpc_worker(&server.url(), None);
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(conn.health_answer().await.expect("health").healthy);
+
+    let runtime = worker.runtime_state().expect("runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    let addr = server.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(armed);
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let restarted = RunningEngine::start(Some(addr)).await;
+    lock(&restarted.seen.sub_replies).push_back(vec![Err(Status::unavailable("first failed"))]);
+    lock(&restarted.seen.sub_replies).push_back(Vec::new());
+    lock(&restarted.seen.sub_replies).push_back(vec![Ok(common::KvEventBatch {
+        sequence_number: 1,
+        ..Default::default()
+    })]);
+
+    let mut failing = conn
+        .subscribe_kv_events(0)
+        .await
+        .expect("initial headers arrive before first message error");
+    assert!(
+        matches!(failing.next().await, Some(Err(status)) if status.code() == Code::Unavailable)
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "stream failing on first message over Channel must not clear Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "stream failing on first message over Channel must not reset circuit breaker"
+    );
+
+    let mut empty = conn
+        .subscribe_load_records()
+        .await
+        .expect("initial headers arrive before empty stream ends");
+    assert!(empty.next().await.is_none());
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "empty subscription stream over Channel must not clear Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "empty subscription stream over Channel must not reset circuit breaker"
+    );
+
+    let mut delivered = conn
+        .subscribe_load_records()
+        .await
+        .expect("stream delivering batch");
+    assert!(matches!(delivered.next().await, Some(Ok(_))));
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "SubscribeKvEvents raw DATA over Channel leaves recovery to decoded subscription callbacks"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "SubscribeKvEvents raw DATA over Channel must not reset circuit breaker"
+    );
+
+    assert!(conn.flush_cache(1.0).await.expect("flush").success);
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "foreground RPC over Channel clears Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "foreground RPC over Channel closes circuit breaker"
+    );
+    let _ = restarted.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_oversized_first_data_frame_over_channel_leaves_unreachable_and_breaker_open()
+{
+    use tonic::codegen::{http, Bytes};
+
+    let server = RunningEngine::start(None).await;
+    let worker = grpc_worker(&server.url(), None);
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(conn.health_answer().await.expect("health").healthy);
+
+    let runtime = worker.runtime_state().expect("runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    let addr = server.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(armed);
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("rebind");
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only oversized frame peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("response");
+                    let mut send = respond.send_response(reply, false).expect("headers");
+                    if req.uri().path().ends_with("/SubscribeKvEvents") {
+                        send.send_data(Bytes::from_static(&[0, 0x04, 0x00, 0x00, 0x01, 0]), false)
+                            .expect("oversized prefix");
+                        held.push(send);
+                    } else {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
+                            .expect("health reply");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("trailers");
+                    }
+                }
+            }
+        }
+    });
+
+    let mut oversized = conn
+        .subscribe_kv_events(0)
+        .await
+        .expect("initial headers arrive before oversized DATA frame");
+    let err = oversized
+        .next()
+        .await
+        .expect("first item")
+        .expect_err("oversized batch fails decoding");
+    assert_eq!(err.code(), Code::OutOfRange);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "oversized SubscribeKvEvents DATA frame must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "oversized SubscribeKvEvents DATA frame must not clear transport_failed"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "oversized SubscribeKvEvents DATA frame must not reset circuit breaker"
+    );
+
+    assert!(conn.flush_cache(1.0).await.expect("flush").success);
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "foreground RPC on the same connection still confirms Connected"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+}
+
+#[tokio::test]
+async fn partial_health_check_after_subscription_failure_leaves_unreachable_and_breaker_open() {
+    use tonic::codegen::{http, Bytes};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (fail_sub_tx, fail_sub_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only partial probe peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut fail_sub_rx = Some(fail_sub_rx);
+        let mut sub_send: Option<h2::SendStream<Bytes>> = None;
+        let mut held = Vec::new();
+        let mut health_calls = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = async {
+                    if let Some(rx) = fail_sub_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if fail_sub_rx.is_some() && sub_send.is_some() => {
+                    fail_sub_rx = None;
+                    if let Some(mut send) = sub_send.take() {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
+                        send.send_trailers(trailers).expect("sub unavailable");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("response");
+                    let mut send = respond.send_response(reply, false).expect("headers");
+                    let path = req.uri().path();
+                    if path.ends_with("/SubscribeKvEvents") {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                            .expect("sub record");
+                        sub_send = Some(send);
+                    } else if path.ends_with("/HealthCheck") {
+                        health_calls += 1;
+                        if health_calls == 1 {
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x08]), false)
+                                .expect("partial health data");
+                            held.push(send);
+                        } else {
+                            let body: &'static [u8] = if health_calls == 2 {
+                                &[0, 0, 0, 0, 0]
+                            } else {
+                                &[0, 0, 0, 0, 2, 0x08, 0x01]
+                            };
+                            send.send_data(Bytes::from_static(body), false)
+                                .expect("health reply");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("health trailers");
+                        }
+                    } else {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
+                            .expect("rpc reply");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("rpc trailers");
+                    }
+                }
+            }
+        }
+    });
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{addr}"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .engine_connector(Arc::new(engine_port::GrpcConnector))
+            .health_config(HealthCheckConfig {
+                timeout_secs: 1,
+                disable_health_check: false,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+
+    let mut sub = conn.subscribe_kv_events(0).await.expect("sub headers");
+    assert!(matches!(sub.next().await, Some(Ok(_))));
+    liveness::on_contact(&worker);
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    let _ = fail_sub_tx.send(());
+    let err = sub
+        .next()
+        .await
+        .expect("sub error")
+        .expect_err("unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    liveness::on_contact_failed(&worker, "kv stream");
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(
+        worker.check_health_async().await.is_err(),
+        "partial HealthCheck must time out"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "partial timed-out HealthCheck DATA frame must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "partial timed-out HealthCheck DATA frame must not clear transport_failed"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "partial timed-out HealthCheck DATA frame must not reset circuit breaker"
+    );
+
+    assert!(
+        worker.check_health_async().await.is_err(),
+        "unhealthy HealthCheck must fail"
+    );
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(
+        worker.check_health_async().await.is_ok(),
+        "passing HealthCheck decodes cleanly"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "HealthCheck confirmation stays deferred to decoded probe handler"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(conn.flush_cache(1.0).await.expect("flush").success);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+}
+
+#[tokio::test]
+async fn partial_generate_after_get_loads_failure_leaves_unreachable_and_breaker_open() {
+    use mlx_proto::generate_response::Response as MlxResponse;
+    use tonic::codegen::{http, Bytes};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (send_partial_tx, send_partial_rx) = oneshot::channel::<()>();
+    let (send_rest_tx, send_rest_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only partial generate peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut send_partial_rx = Some(send_partial_rx);
+        let mut send_rest_rx = Some(send_rest_rx);
+        let mut gen_send: Option<h2::SendStream<Bytes>> = None;
+        let mut partial_sent = false;
+        let mut load_calls = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = async {
+                    if let Some(rx) = send_partial_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if send_partial_rx.is_some() && gen_send.is_some() => {
+                    send_partial_rx = None;
+                    if let Some(send) = gen_send.as_mut() {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x0a]), false)
+                            .expect("partial generate data");
+                        partial_sent = true;
+                    }
+                }
+                () = async {
+                    if let Some(rx) = send_rest_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if send_rest_rx.is_some() && partial_sent => {
+                    send_rest_rx = None;
+                    if let Some(mut send) = gen_send.take() {
+                        send.send_data(Bytes::from_static(&[0x02, b'r', b'1']), false)
+                            .expect("generate remainder");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("generate trailers");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let path = req.uri().path();
+                    if path.ends_with("/GetLoads") {
+                        load_calls += 1;
+                        if load_calls == 1 {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(reply, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("loads data");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("loads trailers");
+                        } else {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "14")
+                                .body(())
+                                .expect("response");
+                            let _ = respond.send_response(reply, true);
+                        }
+                    } else if path.ends_with("/Generate") {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let send = respond.send_response(reply, false).expect("headers");
+                        gen_send = Some(send);
+                    } else {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let mut send = respond.send_response(reply, false).expect("headers");
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                            .expect("rpc data");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("rpc trailers");
+                    }
+                }
+            }
+        }
+    });
+
+    let worker = grpc_worker(&format!("grpc://{addr}"), None);
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let client = (&*conn as &dyn Any)
+        .downcast_ref::<SglangSchedulerClient>()
+        .expect("sglang client");
+
+    let _ = conn.get_loads().await.expect("initial GetLoads ok");
+    liveness::on_contact(&worker);
+
+    let mut stream = client
+        .generate(sglang_proto::GenerateRequest {
+            request_id: "r1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("in-flight Generate headers");
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+
+    let err = conn
+        .get_loads()
+        .await
+        .expect_err("second GetLoads unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    liveness::on_contact_failed(&worker, "load poll");
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_partial_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), stream.next())
+            .await
+            .is_err(),
+        "partial Generate DATA frame must not yield a decoded message"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "partial Generate DATA frame after GetLoads failure must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "partial Generate DATA frame must not clear transport_failed"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "partial Generate DATA frame must not reset circuit breaker"
+    );
+
+    let _ = send_rest_tx.send(());
+    let decoded = stream
+        .next()
+        .await
+        .expect("decoded item")
+        .expect("decoded GenerateResponse");
+    assert_eq!(decoded.request_id, "r1");
+    stream.mark_completed();
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "Generate recovery stays deferred to decoded TrackedStream progress handler"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    liveness::on_token_progress_on(&runtime, &worker, liveness::now_ms());
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+
+    let mlx_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mlx bind");
+    let mlx_addr = mlx_listener.local_addr().expect("mlx addr");
+    let (mlx_partial_tx, mlx_partial_rx) = oneshot::channel::<()>();
+    let (mlx_rest_tx, mlx_rest_rx) = oneshot::channel::<()>();
+    let (mlx_stop_tx, mut mlx_stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only mlx generate peer")]
+    let mlx_peer = tokio::spawn(async move {
+        let (io, _) = mlx_listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut mlx_partial_rx = Some(mlx_partial_rx);
+        let mut mlx_rest_rx = Some(mlx_rest_rx);
+        let mut gen_send: Option<h2::SendStream<Bytes>> = None;
+        let mut partial_sent = false;
+        loop {
+            tokio::select! {
+                _ = &mut mlx_stop_rx => break,
+                () = async {
+                    if let Some(rx) = mlx_partial_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if mlx_partial_rx.is_some() && gen_send.is_some() => {
+                    mlx_partial_rx = None;
+                    if let Some(send) = gen_send.as_mut() {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 5, 0x0a]), false)
+                            .expect("mlx partial");
+                        partial_sent = true;
+                    }
+                }
+                () = async {
+                    if let Some(rx) = mlx_rest_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if mlx_rest_rx.is_some() && partial_sent => {
+                    mlx_rest_rx = None;
+                    if let Some(mut send) = gen_send.take() {
+                        send.send_data(Bytes::from_static(&[0x03, 0x0a, 0x01, 0x07]), false)
+                            .expect("mlx remainder");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("mlx trailers");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((_req, mut respond))) = next else { break };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("response");
+                    let send = respond.send_response(reply, false).expect("headers");
+                    gen_send = Some(send);
+                }
+            }
+        }
+    });
+
+    let mlx_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{mlx_addr}"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .engine_connector(Arc::new(engine_port::GrpcConnector))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let mlx_rt = mlx_worker.runtime_state().expect("mlx runtime");
+    let mlx_conn = mlx_worker
+        .engine_connection()
+        .await
+        .expect("mlx connect")
+        .expect("mlx conn");
+    let mlx_client = (&*mlx_conn as &dyn Any)
+        .downcast_ref::<MlxEngineClient>()
+        .expect("mlx client");
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(mlx_rt.contact_age());
+    tokio::time::sleep(wait).await;
+    liveness::on_contact_failed(&mlx_worker, "primary transport");
+    mlx_worker.record_circuit_breaker_outcome(false);
+    assert_eq!(mlx_worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(mlx_worker.circuit_breaker_state(), CircuitState::Open);
+
+    let mut mlx_stream = mlx_client
+        .generate(mlx_proto::GenerateRequest {
+            request_id: "m1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("mlx generate headers");
+    let _ = mlx_partial_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), mlx_stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(mlx_worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(mlx_worker.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = mlx_rest_tx.send(());
+    let mlx_decoded = mlx_stream
+        .next()
+        .await
+        .expect("mlx decoded item")
+        .expect("mlx decoded GenerateResponse");
+    assert!(matches!(
+        mlx_decoded.response,
+        Some(MlxResponse::Chunk(chunk)) if chunk.token_ids == [7]
+    ));
+    mlx_stream.mark_completed();
+    liveness::on_token_progress_on(&mlx_rt, &mlx_worker, liveness::now_ms());
+    assert_eq!(mlx_worker.stall_reason(), None);
+    assert!(!mlx_rt.transport_failure_pending());
+    assert_eq!(mlx_worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = mlx_stop_tx.send(());
+    let _ = mlx_peer.await;
+}
+
+#[tokio::test]
+async fn truncated_unary_flush_cache_after_get_loads_failure_leaves_unreachable_and_breaker_open() {
+    use tonic::codegen::{http, Bytes};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (trunc_sent_tx, trunc_sent_rx) = oneshot::channel::<()>();
+    let (send_trailers_tx, send_trailers_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only truncated unary peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut trunc_sent_tx = Some(trunc_sent_tx);
+        let mut send_trailers_rx = Some(send_trailers_rx);
+        let mut delayed_flush: Option<h2::SendStream<Bytes>> = None;
+        let mut load_calls = 0usize;
+        let mut flush_calls = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = async {
+                    if let Some(rx) = send_trailers_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if send_trailers_rx.is_some() && delayed_flush.is_some() => {
+                    send_trailers_rx = None;
+                    if let Some(mut send) = delayed_flush.take() {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("delayed flush trailers");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let path = req.uri().path();
+                    if path.ends_with("/GetLoads") {
+                        load_calls += 1;
+                        if load_calls == 1 {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(reply, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("loads data");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("loads trailers");
+                        } else {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "14")
+                                .body(())
+                                .expect("response");
+                            let _ = respond.send_response(reply, true);
+                        }
+                    } else if path.ends_with("/FlushCache") {
+                        flush_calls += 1;
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let mut send = respond.send_response(reply, false).expect("headers");
+                        match flush_calls {
+                            1 => {
+                                send.send_data(Bytes::from_static(&[0]), false)
+                                    .expect("truncated 1-byte data");
+                                delayed_flush = Some(send);
+                                if let Some(tx) = trunc_sent_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            2 => {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x08]), false)
+                                    .expect("truncated payload");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                            3 => {
+                                send.send_data(
+                                    Bytes::from_static(&[0, 0, 0, 0, 2, 0xff, 0xff]),
+                                    false,
+                                )
+                                .expect("corrupt protobuf");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                            _ => {
+                                send.send_data(
+                                    Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]),
+                                    false,
+                                )
+                                .expect("valid FlushCacheResponse");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let worker = grpc_worker(&format!("grpc://{addr}"), None);
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+
+    let _ = conn.get_loads().await.expect("initial GetLoads ok");
+    liveness::on_contact(&worker);
+
+    let flush_conn = Arc::clone(&conn);
+    #[expect(clippy::disallowed_methods, reason = "test-only concurrent unary rpc")]
+    let flush_task = tokio::spawn(async move { flush_conn.flush_cache(0.0).await });
+    trunc_sent_rx.await.expect("1-byte FlushCache DATA sent");
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+
+    let err = conn
+        .get_loads()
+        .await
+        .expect_err("second GetLoads unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    liveness::on_contact_failed(&worker, "load poll");
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_trailers_tx.send(());
+    let flush_err = flush_task
+        .await
+        .expect("flush task")
+        .expect_err("1-byte truncated FlushCache must fail decoding");
+    assert_eq!(flush_err.code(), Code::Internal);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "truncated 1-byte FlushCache with OK trailers must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "truncated 1-byte FlushCache must not clear transport_failure_pending"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "truncated 1-byte FlushCache must not reset circuit breaker"
+    );
+
+    assert!(conn.flush_cache(0.0).await.is_err());
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(conn.flush_cache(0.0).await.is_err());
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let ok = conn
+        .flush_cache(0.0)
+        .await
+        .expect("complete decoded FlushCache succeeds");
+    assert!(ok.success);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
 }

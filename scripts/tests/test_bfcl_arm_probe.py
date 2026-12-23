@@ -20,7 +20,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "bfcl" / "arm_probe.py"
 SPEC = importlib.util.spec_from_file_location("bfcl_arm_probe", SOURCE)
 probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
-MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 
 
 @contextlib.contextmanager

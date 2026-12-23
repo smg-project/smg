@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    slice,
+};
 
 use serde_json::json;
 
@@ -17,7 +20,6 @@ fn every_path_and_choice_of_the_spec_is_used_by_a_cell_or_listed_as_a_known_gap(
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
-/// Each form the walk reads, in the shapes the spec's schema writes them.
 fn schema() -> Value {
     json!({
         "type": "object",
@@ -92,6 +94,7 @@ expect: [{ answers: { of: one, status: 200 } }]
         dir: PathBuf::from(name),
         cell,
         spec_text: spec.as_bytes().to_vec(),
+        specs: BTreeMap::new(),
     }
 }
 
@@ -250,7 +253,78 @@ fn a_row_names_the_cells_that_use_it_and_a_kind_no_cell_writes_names_none() {
     assert_eq!(coverage.cells_by_path["mode"], ["a", "b"]);
     assert_eq!(coverage.cells_by_path["mode = enforce"], ["a"]);
     assert_eq!(coverage.cells_by_kind["script[].wait"], ["a", "b"]);
+    assert_eq!(coverage.cells_by_kind["expect[].answers"], ["a", "b"]);
     assert!(coverage.cells_by_kind["expect[].metric"].is_empty());
+}
+
+#[test]
+fn every_kind_has_a_row_that_counts_each_cell_once() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells/scorers");
+    let cells = [
+        cell_with("basic", "{}"),
+        cell::load(&root, &root.join("fewest-sessions"))?,
+        cell::load(&root, &root.join("least-cost"))?,
+    ];
+    let empty = Coverage::of(&schema(), "", &[])?;
+    let coverage = Coverage::read(&cells)?;
+    assert!(empty.cells_by_kind.values().all(Vec::is_empty));
+    assert!(empty.cells_by_kind.keys().eq(coverage.cells_by_kind.keys()));
+    let all = &["basic", "fewest-sessions", "least-cost"];
+    let scorers = &["fewest-sessions", "least-cost"];
+    let rows: &[(&str, &[&str])] = &[
+        ("script[].send", all),
+        ("script[].wait", &["basic"]),
+        ("script[].until", &["least-cost"]),
+        ("script[].state_load", &["least-cost"]),
+        ("expect[].answers", all),
+        ("expect[].received", scorers),
+        ("expect[].metric", scorers),
+    ];
+    let unsupported: Cell = serde_yaml::from_str(
+        "
+shows: Kinds the harness can read but cannot run.
+workers: [{ name: a }]
+script:
+  - mark: start
+  - join: a
+  - leave: a
+  - restart: a
+  - replace: a
+  - pause: a
+  - resume: a
+  - kill: a
+  - health: { worker: a, serving: false }
+  - fault: { worker: a, status: 503 }
+  - reports: { worker: a, muted: true }
+  - spec: { file: other.yaml }
+  - load: { as: traffic, rate: 1 }
+  - load_rate: { of: traffic, rate: 2 }
+  - end_load: traffic
+  - together: [{ send: { as: one } }]
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - peak: { a: 1 }
+",
+    )?;
+    let steps = unsupported
+        .script
+        .iter()
+        .map(|step| format!("script[].{}", step.word()));
+    let expectations = unsupported
+        .expect
+        .iter()
+        .map(|entry| format!("expect[].{}", entry.word()));
+    assert_eq!(
+        coverage.cells_by_kind.len(),
+        rows.len() + unsupported.script.len() + unsupported.expect.len()
+    );
+    for kind in steps.chain(expectations) {
+        assert!(coverage.cells_by_kind[&kind].is_empty(), "{kind}");
+    }
+    for &(kind, names) in rows {
+        assert_eq!(coverage.cells_by_kind[kind].as_slice(), names, "{kind}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -415,4 +489,75 @@ fn a_ref_that_names_no_definition_or_one_it_stands_inside_is_refused() {
         let refusal = format!("{:#}", Coverage::of(&schema, "", &[]).unwrap_err());
         assert!(refusal.contains(refused), "{refusal}");
     }
+}
+
+#[test]
+fn coverage_counts_accepted_replacement_specs_once_and_skips_refused() {
+    let cell = cell::parse(
+        "
+shows: Switches mode in a live spec edit.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: bad.yaml, refused: true }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "switch".to_string(),
+        dir: PathBuf::from("switch"),
+        cell,
+        spec_text: b"mode: count-only\n".to_vec(),
+        specs: BTreeMap::from([
+            ("spec-2.yaml".to_string(), b"mode: enforce\n".to_vec()),
+            ("bad.yaml".to_string(), b"not: [valid\n".to_vec()),
+        ]),
+    };
+    let coverage = Coverage::of(&schema(), "", slice::from_ref(&loaded)).unwrap();
+    assert_eq!(coverage.cells_by_path["mode"], ["switch"]);
+    assert_eq!(coverage.cells_by_path["mode = count-only"], ["switch"]);
+    assert_eq!(coverage.cells_by_path["mode = enforce"], ["switch"]);
+
+    let mut missing = loaded;
+    missing.specs.remove("spec-2.yaml");
+    let refusal = format!("{:#}", Coverage::of(&schema(), "", &[missing]).unwrap_err());
+    assert!(refusal.contains("spec-2.yaml"), "{refusal}");
+}
+
+#[test]
+fn coverage_counts_accepted_rollback_to_spec_file_when_spec_text_differs() {
+    let cell = cell::parse(
+        "
+shows: Rolls back to spec.yaml after an accepted edit.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: spec.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "rollback".to_string(),
+        dir: PathBuf::from("rollback"),
+        cell,
+        spec_text: b"apiVersion: v1\n".to_vec(),
+        specs: BTreeMap::from([
+            ("spec-2.yaml".to_string(), b"mode: enforce\n".to_vec()),
+            (SPEC_FILE.to_string(), b"mode: count-only\n".to_vec()),
+        ]),
+    };
+    let coverage = Coverage::of(&schema(), "", slice::from_ref(&loaded)).unwrap();
+    assert_eq!(coverage.cells_by_path["apiVersion"], ["rollback"]);
+    assert_eq!(coverage.cells_by_path["mode = enforce"], ["rollback"]);
+    assert_eq!(coverage.cells_by_path["mode = count-only"], ["rollback"]);
+    assert_eq!(coverage.cells_by_path["mode"], ["rollback"]);
+
+    let mut missing = loaded;
+    missing.specs.remove(SPEC_FILE);
+    let refusal = format!("{:#}", Coverage::of(&schema(), "", &[missing]).unwrap_err());
+    assert!(refusal.contains(SPEC_FILE), "{refusal}");
 }

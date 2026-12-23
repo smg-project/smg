@@ -1,0 +1,31 @@
+shows: Under best two workers with equal scores split the requests by a fair draw, and the worker with the worse score serves none.
+
+workers:
+  - name: a
+  - name: b
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: c
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # 6,000 passes: the request stays in flight on `c` for the cell's whole length.
+  - send:
+      as: held-on-c
+      open: true
+      headers: { x-pin: c }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # Sent one after the other: each finds none in flight on `a` and `b`.
+  - send: { as: ties, count: 200 }
+
+expect:
+  # Half of 200 is 100; 72 lies four standard deviations below it. A tie
+  # broken by the list's order would send one worker all 200.
+  - answers:
+      of: ties
+      status: 200
+      worker: { a: { min: 72 }, b: { min: 72 }, c: 0 }
+  - received: { a: { min: 72 }, b: { min: 72 }, c: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: least }
+      is: 201

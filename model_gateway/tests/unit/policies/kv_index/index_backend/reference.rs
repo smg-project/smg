@@ -1,7 +1,3 @@
-//! The reference indexer behind the [`KvIndex`](super::KvIndex) surface:
-//! interning and the per-worker membership set the chain index keeps in
-//! its map, over `kv_index`'s single-threaded model.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kv_index::{

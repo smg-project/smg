@@ -1,29 +1,5 @@
-//! What the crate adds to one tool call: a measurement, not a check. Run in
-//! release, by name:
-//!
-//! ```text
-//! cargo test -p smg-mcp --release --lib tool_call_cost -- --ignored --nocapture
-//! ```
-//!
-//! The tool server is rmcp's own, served in process over a pipe, and its one
-//! tool answers at once, so a row holds the client's work, not a server's.
-//! A call's clock starts once its input is built, as a caller hands in a call
-//! it already holds. Rows, each in microseconds a call:
-//!
-//! 1. `bare`: the protocol call on the configured server's connection;
-//! 2. `configured`: the same tool through a request's session, on that
-//!    configured server;
-//! 3. `named`: through a session on a server the request names, its
-//!    connection pooled and listed by the crate's own connect;
-//! 4. `turn_at_once`: the four calls of one turn through `execute_tools`, on
-//!    the configured server; `turn_one_by_one`: the same four, one after
-//!    another.
-//!
-//! The last line, `added`, is row 2 less row 1: what the crate adds to one
-//! call. Each row is timed twice, the second time in turned order, and its
-//! line gives the mean of the two and their spread: a difference inside the
-//! spread is no difference. Each line also gives the host's parallelism,
-//! which sizes the maps a call builds.
+//! A measurement, not a check: what the crate adds to one tool call. Run:
+//! `cargo test -p smg-mcp --release --lib tool_call_cost -- --ignored --nocapture`.
 
 use rmcp::{
     model::{
@@ -37,20 +13,13 @@ use rmcp::{
 use super::*;
 use crate::core::session::{McpServerBinding, McpToolSession};
 
-/// The server's one tool.
 const TOOL: &str = "answer";
-/// The calls of a row, each time it is timed.
 const CALLS: u32 = 20_000;
-/// The calls of a row before the first timing: more than the 10,000
-/// decisions the approval log keeps, so every timed call finds it full, as
-/// it is in a gateway that has run a while.
+/// More than the 10,000 decisions the approval log keeps, so every timed call finds it full.
 const WARM_UP: u32 = 12_000;
-/// The call ids of one turn's four calls.
 const TURN: [&str; 4] = ["call_0", "call_1", "call_2", "call_3"];
-/// The rows, in their order.
 const ROWS: usize = 5;
 
-/// A tool server whose one tool answers at once.
 struct Answers;
 
 impl ServerHandler for Answers {
@@ -106,19 +75,6 @@ impl Row {
     }
 }
 
-/// A server a configuration or a request gives by `name` at `url`.
-fn streamable(name: &str, url: &str) -> McpServerConfig {
-    McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: url.to_string(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server(name, url)
-    }
-}
-
-/// A call of the server's tool, as a model gives it.
 fn input(call_id: &str) -> ToolExecutionInput {
     ToolExecutionInput {
         call_id: call_id.to_string(),
@@ -127,8 +83,6 @@ fn input(call_id: &str) -> ToolExecutionInput {
     }
 }
 
-/// Fails the measurement on a call that did not reach the tool: an error
-/// path would be timed as a faster call.
 fn answered(output: ToolExecutionOutput) {
     assert!(
         !output.is_error,
@@ -137,22 +91,14 @@ fn answered(output: ToolExecutionOutput) {
     );
 }
 
-/// What the rows call through.
 struct Bench<'a> {
-    /// The two servers' ends: a server stops with its end.
     _servers: [RunningService<RoleServer, Answers>; 2],
-    /// The configured server's connection, as its entry holds it.
     connection: Arc<McpClientWithHandler>,
-    /// A request's session on the configured server.
     configured: McpToolSession<'a>,
-    /// A request's session on the server it names.
     named: McpToolSession<'a>,
 }
 
 impl<'a> Bench<'a> {
-    /// Puts a configured server in place as start-up leaves one (its entry
-    /// under its name, the tools its listing gave in the inventory) and
-    /// pools a server a request names, listed by the crate's connect.
     async fn connect(orchestrator: &'a McpOrchestrator) -> Self {
         let name = "configured";
         let handler = Arc::new(SmgClientHandler::new(
@@ -165,7 +111,7 @@ impl<'a> Bench<'a> {
             (*handler).clone().serve(client_io)
         );
         let connection = Arc::new(connection.unwrap());
-        let tools = tools_of(connection.as_ref(), name, ToolCategory::Static).await;
+        let tools = tools_of(connection.as_ref(), name, name, ToolCategory::Static).await;
         for entry in tools.unwrap() {
             orchestrator.tool_inventory().insert_entry(entry);
         }
@@ -226,9 +172,6 @@ impl<'a> Bench<'a> {
         }
     }
 
-    /// Times `calls` calls of `row`, in whole turns for a turn's row:
-    /// microseconds a call. Each call, or each turn of a turn's row, is timed
-    /// alone, from once its input is built to once its answers are checked.
     async fn micros_a_call(&self, row: Row, calls: u32) -> f64 {
         let mut elapsed = Duration::ZERO;
         let made = match row {
@@ -267,7 +210,6 @@ impl<'a> Bench<'a> {
                     let turn = Vec::from(TURN.map(input));
                     let start = Instant::now();
                     let outputs = self.configured.execute_tools(turn).await;
-                    // A call the turn dropped would be timed as a faster one.
                     assert_eq!(outputs.len(), TURN.len(), "each call of the turn answers");
                     outputs.into_iter().for_each(answered);
                     elapsed += start.elapsed();
@@ -290,8 +232,6 @@ impl<'a> Bench<'a> {
         elapsed.as_secs_f64() * 1e6 / f64::from(made)
     }
 
-    /// Warms every row up, then times each twice: in the rows' order, then in
-    /// turned order. Microseconds a call, by row, of each run.
     async fn runs(&self) -> ([f64; ROWS], [f64; ROWS]) {
         for row in Row::ALL {
             self.micros_a_call(row, WARM_UP).await;
@@ -308,8 +248,6 @@ impl<'a> Bench<'a> {
     }
 }
 
-/// One result line a row, then the line of what the crate adds to a call
-/// (row 2 less row 1, with the two rows' spreads summed).
 #[expect(
     clippy::print_stdout,
     reason = "the measurement reports its rows on stdout under --nocapture"
@@ -338,7 +276,6 @@ fn report(first: &[f64; ROWS], second: &[f64; ROWS]) {
     );
 }
 
-/// The rows of the module's text, in five minutes at most.
 #[tokio::test]
 #[ignore = "a measurement, not a check: run in release with --ignored --nocapture"]
 async fn what_the_crate_adds_to_one_tool_call() {

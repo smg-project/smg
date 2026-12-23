@@ -1,22 +1,16 @@
-//! The metadata read's cases.
-
 use std::sync::Arc;
 
 use super::*;
 use crate::{
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
-        host::testing::{serve_json_routes, worker_client},
+        host::testing::{serve_json_routes, serve_router, worker_client},
         runtimes::HTTP_RUNTIMES,
     },
 };
 
-/// The path of the table's row whose metadata is the model list and its own
-/// path.
 const ROW_PATH: &str = "/version";
 
-/// The info routes as registration reads them: a failed read is an empty
-/// map.
 async fn info_routes_labels(
     client: &Client,
     url: &str,
@@ -27,8 +21,6 @@ async fn info_routes_labels(
         .unwrap_or_default()
 }
 
-/// The model list and the row's path as registration reads them: a failed
-/// read is an empty map.
 async fn model_list_labels(
     client: &Client,
     url: &str,
@@ -39,8 +31,6 @@ async fn model_list_labels(
         .unwrap_or_default()
 }
 
-/// Every engine's spelling of the parallelism widths folds into the
-/// canonical labels, and an existing canonical label is never overwritten.
 #[test]
 fn normalize_grpc_keys_canonicalises_every_parallelism_spelling() {
     let mut labels = labels_of(&[
@@ -61,7 +51,6 @@ fn normalize_grpc_keys_canonicalises_every_parallelism_spelling() {
     assert!(!labels.contains_key("block_size"));
     assert!(!labels.contains_key("uptime_seconds"));
 
-    // An engine that reports both keeps its own `tp_size`.
     let mut attn = labels_of(&[("tp_size", "8"), ("attn_tp_size", "2")]);
     normalize_grpc_keys(&mut attn);
     assert_eq!(attn.get("tp_size").map(String::as_str), Some("8"));
@@ -76,9 +65,34 @@ fn label<'a>(labels: &'a HashMap<String, String>, key: &str) -> Option<&'a str> 
     labels.get(key).map(String::as_str)
 }
 
-/// The info routes' read asks `/server_info`, `/model_info` and
-/// `/v1/models` and combines them: the engine's own labels first, the
-/// model list filling in what they left out.
+#[tokio::test]
+async fn registration_and_refresh_keep_the_query_on_info_routes_and_fallbacks() {
+    use http::{StatusCode, Uri};
+
+    let answer = |uri: Uri| async move {
+        if uri.query() != Some("token=v") {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        match uri.path() {
+            "/prefix/server_info" => Ok(r#"{"dp_size":2}"#),
+            "/prefix/get_model_info" => Ok(r#"{"tokenizer_path":"org/tokenizer"}"#),
+            "/prefix/v1/models" => Ok(r#"{"data":[{"id":"served"}]}"#),
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    };
+    let base = serve_router(axum::Router::new().fallback(answer)).await;
+    let url = format!("{base}/prefix?token=v");
+    let client = worker_client();
+    for strict in [false, true] {
+        let labels = read_info_routes(&client, &url, None, strict)
+            .await
+            .expect("the engine serves all three routes");
+        assert_eq!(label(&labels, "dp_size"), Some("2"));
+        assert_eq!(label(&labels, "tokenizer_path"), Some("org/tokenizer"));
+        assert_eq!(label(&labels, "served_model_name"), Some("served"));
+    }
+}
+
 #[tokio::test]
 async fn the_info_routes_read_combines_the_three_endpoints_with_the_engines_own_labels_first() {
     use http::StatusCode;
@@ -132,9 +146,6 @@ async fn the_info_routes_read_combines_the_three_endpoints_with_the_engines_own_
     assert_eq!(label(&labels, "max_model_len"), Some("32768"));
 }
 
-/// An endpoint gone to 404 is read at its older `/get_` spelling; one
-/// that answers 404 under both spellings is one the engine does not
-/// offer, tolerated by the strict read as by registration.
 #[tokio::test]
 async fn the_info_routes_read_takes_the_older_spelling_and_tolerates_an_endpoint_not_offered() {
     use http::StatusCode;
@@ -170,8 +181,6 @@ async fn the_info_routes_read_takes_the_older_spelling_and_tolerates_an_endpoint
     assert_eq!(strict, tolerant);
 }
 
-/// An endpoint that fails leaves a gap in the registration read and
-/// fails a strict read, named.
 #[tokio::test]
 async fn an_endpoint_that_fails_leaves_a_gap_for_registration_and_fails_a_strict_read_by_name() {
     use http::StatusCode;
@@ -209,9 +218,6 @@ async fn an_endpoint_that_fails_leaves_a_gap_for_registration_and_fails_a_strict
     );
 }
 
-/// The model list's read takes the model's identity and window from
-/// `/v1/models` and the build from the row's path; a path the engine
-/// does not offer leaves no label and fails no read.
 #[tokio::test]
 async fn the_model_list_read_takes_the_model_list_and_the_rows_path() {
     use http::StatusCode;
@@ -244,8 +250,6 @@ async fn the_model_list_read_takes_the_model_list_and_the_rows_path() {
     assert_eq!(label(&labels, "version"), None, "{labels:?}");
 }
 
-/// An engine that refuses the connection leaves registration with no
-/// labels and fails a strict read on the first endpoint, named.
 #[tokio::test]
 async fn an_engine_that_refuses_the_connection_leaves_registration_empty_and_fails_a_strict_read() {
     let refused = RefusedAddress::reserve();
@@ -267,9 +271,6 @@ async fn an_engine_that_refuses_the_connection_leaves_registration_empty_and_fai
 
 #[test]
 fn the_server_info_surfaces_max_running_requests_as_a_label() {
-    // Subset of an actual /server_info response. The full payload has
-    // many more fields; `serde(deny_unknown_fields)` is off by default so
-    // they're silently ignored.
     for (dp_size, attn_dp_size) in [(4, None), (1, Some(4))] {
         let body = serde_json::json!({
             "model_path": "Qwen/Qwen3-8B",
@@ -291,9 +292,6 @@ fn the_server_info_surfaces_max_running_requests_as_a_label() {
     }
 }
 
-/// The attention-DP split reaches the labels on this path too, so a
-/// registration of one worker a rank over HTTP gives each its share of
-/// the window as the gRPC path does.
 #[test]
 fn the_server_info_surfaces_the_attention_dp_split() {
     let body = serde_json::json!({
@@ -312,8 +310,6 @@ fn the_server_info_surfaces_the_attention_dp_split() {
     );
     assert_eq!(labels.get("attn_dp_size").map(String::as_str), Some("8"));
 
-    // Absent fields make no label, so a rank worker of an engine that
-    // reports neither keeps its window as it is.
     let plain: ServerInfo = serde_json::from_value(serde_json::json!({
         "model_path": "Qwen/Qwen3-8B",
         "tp_size": 1,
@@ -330,7 +326,6 @@ fn the_server_info_surfaces_the_attention_dp_split() {
 
 #[test]
 fn the_server_infos_max_running_requests_is_optional() {
-    // Older engine versions or special configurations may omit the field.
     let body = serde_json::json!({
         "model_path": "Qwen/Qwen3-8B",
         "tp_size": 1,
@@ -340,6 +335,51 @@ fn the_server_infos_max_running_requests_is_optional() {
 
     let labels = flat_labels(&info);
     assert!(!labels.contains_key("max_running_requests"));
+}
+
+#[test]
+fn the_server_info_surfaces_pd_pairing_metadata() {
+    let body = serde_json::json!({
+        "model_path": "org/model",
+        "disaggregation_mode": "prefill",
+        "disaggregation_transfer_backend": "mooncake",
+        "disaggregation_bootstrap_port": 8999,
+        "kv_cache_dtype": "fp8_e4m3",
+        "page_size": 256,
+        "attention_backend": null,
+        "dsv4_attn_backend": "flashmla_mega",
+        "dtype": "bfloat16",
+        "pairing_protocol": "v2",
+    });
+    let info: ServerInfo = serde_json::from_value(body).expect("deserialize ServerInfo");
+    let labels = flat_labels(&info);
+    assert_eq!(
+        labels
+            .get("disaggregation_transfer_backend")
+            .map(String::as_str),
+        Some("mooncake")
+    );
+    assert_eq!(
+        labels
+            .get("disaggregation_bootstrap_port")
+            .map(String::as_str),
+        Some("8999")
+    );
+    assert_eq!(
+        labels.get("kv_cache_dtype").map(String::as_str),
+        Some("fp8_e4m3")
+    );
+    assert_eq!(labels.get("page_size").map(String::as_str), Some("256"));
+    assert!(!labels.contains_key("attention_backend"));
+    assert_eq!(
+        labels.get("dsv4_attn_backend").map(String::as_str),
+        Some("flashmla_mega")
+    );
+    assert_eq!(labels.get("dtype").map(String::as_str), Some("bfloat16"));
+    assert_eq!(
+        labels.get("pairing_protocol").map(String::as_str),
+        Some("v2")
+    );
 }
 
 #[tokio::test]
@@ -379,11 +419,6 @@ async fn the_info_routes_read_uses_the_model_lists_identity() {
     );
 }
 
-/// A registration reads tolerantly: a server info that fails to read leaves
-/// a gap, the engine's data-parallel size in it, so the worker registers as
-/// one worker. The failure is said in one warn line that names the route.
-/// A server info the engine does not offer is no failure, and no such line
-/// is written for it.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn a_tolerant_read_says_a_server_info_that_failed_to_read() {
@@ -424,10 +459,6 @@ async fn a_tolerant_read_says_a_server_info_that_failed_to_read() {
     assert!(logs_contain(said));
 }
 
-/// A credentialed worker that answers 401 (a wrong password): the error
-/// text names the address masked, never the secret. The status error is
-/// the likeliest failure of such a worker, and it ends in a registration's
-/// warning and a refresh's failure message.
 #[tokio::test]
 async fn a_status_error_names_the_address_masked() {
     use axum::{http::StatusCode, Router};
@@ -468,9 +499,6 @@ async fn a_status_error_names_the_address_masked() {
     );
 }
 
-/// An address registered with a query, at a port nobody listens on: the
-/// failure does not repeat the query. The HTTP client's own error text
-/// ends with the request URL, the query kept.
 #[tokio::test]
 async fn a_refused_connection_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -483,9 +511,6 @@ async fn a_refused_connection_goes_without_the_clients_url() {
     assert!(!err.contains("s3cret"), "{err}");
 }
 
-/// An address registered with a query that answers a body that is no
-/// JSON: the failure does not repeat the query. The HTTP client's text of
-/// a failed body read ends with the request URL too.
 #[tokio::test]
 async fn an_unparsed_answer_goes_without_the_clients_url() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -517,9 +542,6 @@ async fn an_unparsed_answer_goes_without_the_clients_url() {
     assert!(!err.contains("s3cret"), "{err}");
 }
 
-/// The row of a runtime says how its metadata is read: the first row's
-/// runtime by the model list and the row's path, every other runtime by the
-/// info routes, a runtime with no row among them.
 #[tokio::test]
 async fn the_row_of_the_runtime_says_how_its_metadata_is_read() {
     use http::StatusCode;
@@ -577,22 +599,34 @@ fn describing(
     )
 }
 
-/// The runtime the gRPC cases' engine answers as.
 const GRPC_RUNTIME: RuntimeType = HTTP_RUNTIMES[0].runtime;
 const GRPC_URL: &str = "grpc://worker-a:9000";
 
 #[tokio::test]
-async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
+async fn a_keyed_grpc_label_refresh_requires_a_grpc_url_before_dialing() {
     let connector = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
     let client = worker_client();
     let port = RefusedAddress::reserve();
     let grpc = format!("grpc://{}", port.addr());
     let grpcs = format!("GRPCS://{}", port.addr());
-    for (url, mode) in [
-        (GRPC_URL, ConnectionMode::Grpc),
-        ("http://worker-a:9000", ConnectionMode::Grpc),
-        (grpc.as_str(), ConnectionMode::Http),
-        (grpcs.as_str(), ConnectionMode::Http),
+    for (url, mode, reason) in [
+        (
+            "http://worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (
+            "worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (grpc.as_str(), ConnectionMode::Http, "requires gRPC"),
+        (grpcs.as_str(), ConnectionMode::Http, "authenticated TLS"),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            "authenticated TLS",
+        ),
     ] {
         let error = discover_engine_labels(
             &client,
@@ -604,16 +638,13 @@ async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
             true,
         )
         .await
-        .expect_err("the gRPC read needs authenticated TLS");
-        assert!(error.contains("authenticated TLS"), "{url} {mode}: {error}");
+        .expect_err("the requested transport is refused");
+        assert!(error.contains(reason), "{url} {mode}: {error}");
         assert!(!error.contains("worker-secret"));
         assert_eq!(connector.connects(), 0);
     }
 }
 
-/// The gRPC read joins the model labels and the server labels under the
-/// canonical keys, drops what is the engine's passing state, and says the
-/// runtime it read as.
 #[tokio::test]
 async fn the_grpc_read_joins_the_model_and_the_server_labels_under_canonical_keys() {
     let connector = describing(
@@ -633,8 +664,6 @@ async fn the_grpc_read_joins_the_model_and_the_server_labels_under_canonical_key
     assert_eq!(label(&labels, "active_requests"), None);
 }
 
-/// An engine that offers no server labels keeps its model labels on a plain
-/// read and on a strict one.
 #[tokio::test]
 async fn an_engine_without_server_labels_keeps_its_model_labels_on_both_reads() {
     let connector = describing(
@@ -654,8 +683,6 @@ async fn an_engine_without_server_labels_keeps_its_model_labels_on_both_reads() 
     }
 }
 
-/// A server read that fails leaves a gap for registration and fails a strict
-/// read by name. A model read that fails fails both reads by name.
 #[tokio::test]
 async fn a_failing_read_is_a_gap_or_a_failure_by_name() {
     let connector = describing(
@@ -686,8 +713,6 @@ async fn a_failing_read_is_a_gap_or_a_failure_by_name() {
     }
 }
 
-/// A text that names no runtime is refused before any connect, in the words
-/// the read had before it moved.
 #[tokio::test]
 async fn a_text_that_names_no_runtime_is_refused_before_a_connect() {
     let connector = ScriptedConnector::default();
@@ -701,4 +726,85 @@ async fn a_text_that_names_no_runtime_is_refused_before_a_connect() {
         "Failed to connect to gRPC: Unknown runtime type: no-such-runtime"
     );
     assert_eq!(connector.connects(), 0);
+}
+
+#[tokio::test]
+async fn keyed_grpcs_label_refresh_honors_connector_tls_for_grpc_mode_only() {
+    use crate::identity::metadata::{KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_TLS};
+
+    let client = worker_client();
+    let tls = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[])).with_tls();
+    let (labels, detected) = discover_engine_labels(
+        &client,
+        &tls,
+        "grpcs://worker-a:9000",
+        ConnectionMode::Grpc,
+        GRPC_RUNTIME.as_str(),
+        Some("worker-secret"),
+        true,
+    )
+    .await
+    .expect("TLS-capable connector accepts keyed grpcs:// in gRPC mode");
+    assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
+    assert_eq!(detected.as_deref(), Some(GRPC_RUNTIME.as_str()));
+    assert_eq!(
+        tls.dials(),
+        [(
+            "grpcs://worker-a:9000".to_owned(),
+            Some("worker-secret".to_owned())
+        )]
+    );
+
+    let plain = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
+    let plain_err = discover_engine_labels(
+        &client,
+        &plain,
+        "grpcs://worker-a:9000",
+        ConnectionMode::Grpc,
+        GRPC_RUNTIME.as_str(),
+        Some("worker-secret"),
+        true,
+    )
+    .await
+    .expect_err("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain.connects(), 0);
+
+    let tls_refused = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[])).with_tls();
+    for (url, mode, reason) in [
+        (
+            "grpcs://worker-a:9000",
+            ConnectionMode::Http,
+            "requires gRPC",
+        ),
+        (
+            "grpcs://worker-a:9000",
+            ConnectionMode::Zmq,
+            "requires gRPC",
+        ),
+        (
+            "GRPCS://worker-a:9000",
+            ConnectionMode::Grpc,
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+    ] {
+        let err = discover_engine_labels(
+            &client,
+            &tls_refused,
+            url,
+            mode,
+            GRPC_RUNTIME.as_str(),
+            Some("worker-secret"),
+            true,
+        )
+        .await
+        .expect_err("refused");
+        assert!(err.contains(reason), "{url} {mode}: {err}");
+    }
+    assert_eq!(tls_refused.connects(), 0);
 }

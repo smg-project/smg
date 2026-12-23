@@ -1,9 +1,3 @@
-//! A refused start-up flushes the tracer. The spans the batch exporter still
-//! holds when the gateway refuses to start (here: the HTTP port another
-//! process holds) reach the collector before the error is returned, the
-//! tracer is shut down, and the error is the bind's own. The shutdown used
-//! to follow the result's `?`, so a refusal skipped it and the spans were
-//! lost with the process.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -36,7 +30,6 @@ use tonic::{
 use tracing::info_span;
 use tracing_subscriber::prelude::*;
 
-/// An OTLP collector that counts the spans it is sent.
 #[derive(Clone, Default)]
 struct Collector {
     spans: Arc<AtomicUsize>,
@@ -62,11 +55,8 @@ impl TraceService for Collector {
     }
 }
 
-/// The tracer is process-wide and initialised once: this binary runs the one
-/// start-up that needs it.
 #[test]
 fn a_refused_startup_flushes_the_spans_the_exporter_holds() {
-    // The collector, on a runtime of its own, bound before the tracer dials it.
     let collector = Collector::default();
     let collector_runtime = tokio::runtime::Runtime::new().unwrap();
     let endpoint = collector_runtime.block_on(async {
@@ -87,7 +77,6 @@ fn a_refused_startup_flushes_the_spans_the_exporter_holds() {
         endpoint
     });
 
-    // The HTTP port the gateway is refused: held by this test throughout.
     let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = held.local_addr().unwrap().port();
 
@@ -98,9 +87,7 @@ fn a_refused_startup_flushes_the_spans_the_exporter_holds() {
         .block_on(async { otel_trace::otel_tracing_init(true, Some(&endpoint)) })
         .expect("the tracer initialises against a bound collector");
 
-    // A span the exporter holds when the start-up fails, recorded through the
-    // gateway's own layer as a request span is, and closed: it sits in the
-    // batch, half a second short of the timer's export.
+    // The span sits in the batch, half a second short of the timer's export.
     let layer = otel_trace::get_otel_layer().expect("the layer follows the tracer");
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
         info_span!(target: "smg::otel-trace", "before_the_refusal").in_scope(|| {});
@@ -120,7 +107,6 @@ fn a_refused_startup_flushes_the_spans_the_exporter_holds() {
     let started = Instant::now();
     let refused = server::run(&runtime, config);
     let elapsed = started.elapsed();
-    // Read at once: the spans were to arrive before the result did.
     let received = collector.spans.load(Ordering::SeqCst);
 
     let error = refused.expect_err("the port is held").to_string();

@@ -1,0 +1,43 @@
+shows: A header value the table does not list states nothing, so the request takes its tenant's priority, and with none the default.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # `interactive` is on the stock table, which this spec's table replaces.
+  # Counts of 1, 2 and 4: a request read into the wrong band would move a
+  # total.
+  - send:
+      as: acme
+      count: 1
+      headers: { x-smg-tenant-id: acme, x-smg-priority: interactive }
+  - send:
+      as: other
+      count: 2
+      headers: { x-smg-tenant-id: other, x-smg-priority: interactive }
+  - send:
+      as: gold
+      count: 4
+      headers: { x-smg-tenant-id: acme, x-smg-priority: gold }
+
+expect:
+  - answers: { of: acme, status: 200 }
+  - answers: { of: other, status: 200 }
+  - answers: { of: gold, status: 200 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "100", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "-100", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "200", result: passed }
+      is: 4
+  - received: { a: 7 }

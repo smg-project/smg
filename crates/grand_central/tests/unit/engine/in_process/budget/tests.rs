@@ -1,7 +1,6 @@
-//! What the gateway's own routing answers here: it states no budget for
-//! a selection and has no stage that reads one, so it passes no request
-//! by for want of time (`model_gateway/src/policies/mod.rs:486`, the
-//! facts a selection carries).
+//! The gateway's own routing sets no selection budget and has no stage that reads one, so it skips
+//! no request for lack of time. A plugin can read zero as time spent, so stages here see `u32::MAX`
+//! for an unspecified budget.
 
 use std::{sync::Arc, time::Instant};
 
@@ -28,15 +27,10 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// A budget a host states, in microseconds.
 const STATED: u32 = 25_000;
 
-/// The budget each open of a scope was shown, in order.
 type Noted = Arc<Mutex<Vec<u32>>>;
 
-/// A filter of a host's own build that opens a scope over its rows, as
-/// a plugin's stage does. It keeps every row and notes the budget its
-/// request shows it.
 #[derive(Debug)]
 struct Notes(Noted);
 
@@ -64,9 +58,6 @@ impl Filter for Notes {
     }
 }
 
-/// A filter of a host's own build that opens no scope: the engine asks
-/// no stage of an encode side that opens one. It keeps every row and
-/// notes the budget the row's request shows it.
 #[derive(Debug)]
 struct NotesRows(Noted);
 
@@ -83,16 +74,11 @@ impl Filter for NotesRows {
     }
 }
 
-/// The engine of `document` with a stage that notes its budget in every
-/// profile, and what that stage noted.
 fn noting(document: PolicySpec) -> (InProcess, Noted) {
     let (engine, noted, _) = noting_each_side(document);
     (engine, noted)
 }
 
-/// [`noting`], with what the encode side's stage noted told apart: the
-/// stage of the profile named `encode` opens no scope and notes at each
-/// row it is asked for.
 fn noting_each_side(mut document: PolicySpec) -> (InProcess, Noted, Noted) {
     let (noted, rows) = (Noted::default(), Noted::default());
     let (kept, kept_rows) = (Arc::clone(&noted), Arc::clone(&rows));
@@ -119,8 +105,6 @@ fn noting_each_side(mut document: PolicySpec) -> (InProcess, Noted, Noted) {
     (engine, noted, rows)
 }
 
-/// Every budget a stage was shown since the last call was `shown`, and
-/// at least one stage was shown one.
 #[track_caller]
 fn all_shown(noted: &Noted, shown: u32, entry: &str) {
     let seen = std::mem::take(&mut *noted.lock());
@@ -131,7 +115,6 @@ fn all_shown(noted: &Noted, shown: u32, entry: &str) {
     );
 }
 
-/// A request of `phase` that states `budget_micros` and nothing else.
 fn stating(phase: Phase, budget_micros: u32) -> Request<'static> {
     Request {
         id: b"request",
@@ -145,7 +128,6 @@ fn stating(phase: Phase, budget_micros: u32) -> Request<'static> {
     }
 }
 
-/// A request stated ahead, with the lists its host hands for it.
 struct Hands<'a>(Request<'a>, WorkerLists<'a>);
 
 impl RequestMaker for Hands<'_> {
@@ -170,7 +152,6 @@ fn fleet(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
-/// Two ready workers of `worker_type`.
 fn side(name: &str, worker_type: WorkerType) -> Arc<[Arc<dyn Worker>]> {
     let ready = |at: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::from_spec(WorkerSpec {
@@ -185,7 +166,6 @@ fn side(name: &str, worker_type: WorkerType) -> Arc<[Arc<dyn Worker>]> {
     (0..2).map(ready).collect()
 }
 
-/// Every prefill has capacity and every decode a room.
 #[derive(Debug)]
 struct Open;
 
@@ -199,8 +179,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// The turning itself: none stated is the widest, and a stated budget
-/// is shown as stated, the widest one too.
 #[test]
 fn a_budget_is_shown_as_stated_and_none_as_the_widest() {
     assert_eq!(super::shown(0), u32::MAX);
@@ -209,10 +187,6 @@ fn a_budget_is_shown_as_stated_and_none_as_the_widest() {
     }
 }
 
-/// A single request that states no budget shows a stage the widest
-/// value at both kinds of entry, where the stage was shown `0` and a
-/// plugin's stage read its time as spent. A stated budget is shown as
-/// stated. The host's own request is not written.
 #[test]
 fn a_single_request_with_no_budget_shows_a_stage_the_widest_at_both_kinds_of_entry() {
     let preset = PolicySpec::preset("random").expect("a built-in preset");
@@ -237,10 +211,6 @@ fn a_single_request_with_no_budget_shows_a_stage_the_widest_at_both_kinds_of_ent
     }
 }
 
-/// A pair that states no budget shows each side's stage the widest
-/// value: at its first decision with a lease and without, and at its
-/// decode asked again behind the prefill. A stated budget is shown as
-/// stated.
 #[test]
 fn a_pair_with_no_budget_shows_each_side_the_widest_at_both_kinds_of_entry() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -287,14 +257,6 @@ fn a_pair_with_no_budget_shows_each_side_the_widest_at_both_kinds_of_entry() {
     }
 }
 
-/// The two calls a host makes with no engine above its lists turn a
-/// request's `0` too, in the host's own request: a pair's two lists and
-/// an encode request's three show each side's stage the widest value,
-/// where each was shown `0`. A stated budget is shown as stated.
-///
-/// An encode request with no item is its pair's alone, and no stage of
-/// the encode side is asked for it: that side's stage is read under a
-/// request with an item.
 #[test]
 fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
     let preset = "power_of_two";
@@ -318,7 +280,6 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
         decode_stalled: &[],
         decode_held: &[],
     };
-    // Each encoder hands to both prefills.
     let hands = [EncoderFacts {
         class: 1,
         ..EncoderFacts::default()
@@ -331,6 +292,7 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
         encoders_held: &[],
         facts: &hands,
         prefill_classes: &[1, 1],
+        prepared_input: false,
     };
     let item = [Identity::plain("item")];
     let now = Instant::now();
@@ -361,9 +323,7 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
     }
 }
 
-/// The placing call states no budget unless its caller writes one
-/// ([`PlaceRequest::of`]): its stage is shown the widest value, and a
-/// budget the caller writes as written.
+/// `PlaceRequest::of` defaults to an unspecified budget.
 #[test]
 fn a_placing_call_with_no_budget_shows_a_stage_the_widest() {
     let preset = PolicySpec::preset("random").expect("a built-in preset");

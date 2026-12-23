@@ -41,12 +41,6 @@ fn model_is_query_encoded() {
     );
 }
 
-/// The upgrade line names the worker masked, read through a served
-/// route: a client upgrades, the proxy's connection to a worker
-/// registered with credentials at a port nobody listens on fails, and no
-/// line the handler wrote carries the credentials. The handler runs on
-/// the server's task, so it borrows the test's span for the capture to
-/// read its lines.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn the_upgrade_line_names_the_worker_masked() {
@@ -85,7 +79,6 @@ async fn the_upgrade_line_names_the_worker_masked() {
     let (mut client, _) = tokio_tungstenite::connect_async(gateway_url)
         .await
         .expect("an upgraded connection");
-    // The proxy cannot reach the worker and ends the client's socket.
     while let Some(frame) = client.next().await {
         if matches!(frame, Err(_) | Ok(TungsteniteMessage::Close(_))) {
             break;

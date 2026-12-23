@@ -1,10 +1,3 @@
-//! A non-streamed Responses tool loop on a gateway whose policy spec lets a
-//! queue put a placed request out, through the gateway's own app, so that
-//! the handler's watch runs. A loop put out while its first model call runs
-//! reads the 503 under `policy_preempted`, and no tool of it runs. A loop
-//! whose first tool has run is put out no more: an arrival that finds no
-//! room waits for the loop's end.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -13,7 +6,7 @@ use axum::{
     response::Response,
     Router,
 };
-use openai_protocol::model_card::ModelCard;
+use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::{json, Value};
 use smg_grand_central::document::PolicySpec;
 use smg_test_harness::{
@@ -21,6 +14,7 @@ use smg_test_harness::{
         grpc_router, grpc_router_config, grpc_test_context_with_tokenizer, grpc_worker,
     },
     held_worker::HeldWorker,
+    metrics_capture::{render_after, sample},
     mock_mcp_server::MockMCPServer,
     scripted_tokenizer::ScriptedTokenizer,
     test_app::create_test_app_with_context,
@@ -32,17 +26,12 @@ use tower::ServiceExt;
 
 const MODEL: &str = "responses-tool-loop-put-out-model";
 
-/// What the model says until the loop has answered its call.
 const TOOL_CALL: &str = r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#;
 
-/// How long the worker holds the first token of each generation: a model
-/// call is in flight for that long.
 const HELD: Duration = Duration::from_millis(700);
 
-/// The longest a case waits for a state that another task reaches.
 const BOUND: Duration = Duration::from_secs(20);
 
-/// A gateway that runs Grand Central over one gRPC worker and a hosted tool.
 struct Gateway {
     app: Router,
     worker: Arc<dyn Worker>,
@@ -56,16 +45,16 @@ impl Drop for Gateway {
     }
 }
 
-/// The gateway of the cases. Its spec gives the worker one place: a load
-/// limit of one sent request. A request of band 0 or above that finds no
-/// room may put a placed request of a lower band out (`can_preempt`). The
-/// model calls the hosted tool once and then answers.
+async fn gateway() -> Gateway {
+    gateway_with_timeout(60_000).await
+}
+
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted with the gateway"
 )]
-async fn gateway() -> Gateway {
+async fn gateway_with_timeout(timeout_ms: u64) -> Gateway {
     let tool = MockMCPServer::start().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -84,9 +73,9 @@ async fn gateway() -> Gateway {
                 "mode": "enforce",
                 "retry_after_s": { "min": 3, "max": 3 },
                 "queues": [
-                    { "priority": 200, "size": 2, "timeout_ms": 60_000,
+                    { "priority": 200, "size": 2, "timeout_ms": timeout_ms,
                       "can_preempt": true },
-                    { "priority": -1, "size": 2, "timeout_ms": 60_000,
+                    { "priority": -1, "size": 2, "timeout_ms": timeout_ms,
                       "preemptible": "before_first_byte" },
                 ],
             },
@@ -126,8 +115,7 @@ async fn gateway() -> Gateway {
     }
 }
 
-/// One `POST` of `body` to `uri`, of the priority class `class`: `bulk` is
-/// band -100, and a request of no class band 0.
+/// `bulk` maps to priority -100. Omitting the header gives priority 0.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 fn post(uri: &str, class: Option<&str>, body: &Value) -> Request<Body> {
     let request = Request::builder()
@@ -141,8 +129,6 @@ fn post(uri: &str, class: Option<&str>, body: &Value) -> Request<Body> {
     request.body(Body::from(body.to_string())).unwrap()
 }
 
-/// A non-streamed Responses request that offers the hosted tool: its
-/// route runs a tool loop.
 fn tool_loop(class: Option<&str>) -> Request<Body> {
     let body = json!({
         "model": MODEL, "stream": false, "store": false, "max_output_tokens": 16,
@@ -158,17 +144,13 @@ fn tool_loop(class: Option<&str>) -> Request<Body> {
     post("/v1/responses", class, &body)
 }
 
-/// A completion of no class. It renders no chat template. The scripted
-/// tokenizer keeps one word for all its requests, what the last rendered
-/// prompt held of tool results: a second loop's first prompt would turn
-/// that word under a model call of the first.
+/// A completion skips the chat template. A second loop's first prompt would clear the scripted
+/// tokenizer's shared final-answer flag during the first loop's model call.
 fn completion() -> Request<Body> {
     let body = json!({ "model": MODEL, "prompt": "What is new in Rust?", "max_tokens": 16 });
     post("/v1/completions", None, &body)
 }
 
-/// An answer's status, its `X-SMG-Preempted` and `Retry-After` headers, and
-/// its body.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, Value) {
     let status = answer.status();
@@ -182,40 +164,133 @@ async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, 
     (status, preempted, retry, body)
 }
 
-/// A loop of a low band is placed, and its first model call is in flight.
-/// A request of a band that holds the right finds no room and puts it out:
-/// the loop reads the 503 under `policy_preempted`, with its two headers.
-/// The arrival takes its place and runs its own loop. So the one call the
-/// tool server took by the end is the arrival's: the loop that was put out
-/// ran no tool.
-#[tokio::test]
+#[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"
 )]
-async fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
-    let gateway = gateway().await;
-    let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
-    let placed = || gateway.worker.load() == 1;
-    wait_until("the loop's first model call is in flight", BOUND, placed).await;
-    let arrival = tokio::spawn(gateway.app.clone().oneshot(tool_loop(None)));
+fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
+    let rendered = render_after(|| async {
+        let gateway = gateway().await;
+        let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
+        let placed = || gateway.worker.load() == 1;
+        wait_until("the loop's first model call is in flight", BOUND, placed).await;
+        let arrival = tokio::spawn(gateway.app.clone().oneshot(tool_loop(None)));
 
-    let (status, preempted, retry, body) = read(victim.await.unwrap().unwrap()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "policy_preempted", "{body}");
-    assert_eq!(preempted.as_deref(), Some("true"));
-    assert_eq!(retry.as_deref(), Some("1"));
+        let (status, preempted, retry, body) = read(victim.await.unwrap().unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "policy_preempted", "{body}");
+        assert_eq!(preempted.as_deref(), Some("true"));
+        assert_eq!(retry.as_deref(), Some("1"));
 
-    let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let calls = gateway.tool.call_count();
-    assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
+        let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let calls = gateway.tool.call_count();
+        assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
+    });
+
+    let rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{rendered}");
+    let model_label = format!(r#"model="{MODEL}""#);
+    for expected in [
+        r#"router_type="grpc""#,
+        r#"backend_type="regular""#,
+        r#"connection_mode="grpc""#,
+        model_label.as_str(),
+        r#"endpoint="responses""#,
+        r#"error_type="unavailable""#,
+        r#"reason="overload_shed""#,
+    ] {
+        assert!(
+            rows[0].contains(expected),
+            "missing {expected} in {}",
+            rows[0]
+        );
+    }
+    assert!(rows[0].ends_with(" 1"), "{}", rows[0]);
+
+    let requests: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_router_requests_total{")
+                && line.contains(r#"endpoint="responses""#)
+        })
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
+    assert!(requests[0].ends_with(" 2"), "{}", requests[0]);
+
+    assert_eq!(
+        sample(
+            &rendered,
+            "smg_router_request_duration_seconds",
+            "count",
+            &[r#"endpoint="responses""#],
+        ),
+        Some(1.0),
+        "{rendered}"
+    );
 }
 
-/// A loop of a low band has run its first tool, and its second model call
-/// holds the worker's one place. A request of a band that holds the right
-/// finds no room and nobody to put out: it waits for the loop's end. The
-/// loop reads its own answer, and the arrival is answered behind it.
+#[test]
+fn a_non_preemption_responses_error_records_router_error_and_no_duration() {
+    let rendered = render_after(|| async {
+        let gateway = gateway_with_timeout(5).await;
+        gateway.worker.set_status(WorkerStatus::NotReady);
+        let answer = gateway.app.clone().oneshot(tool_loop(None)).await.unwrap();
+        let (status, preempted, _, body) = read(answer).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["error"]["code"], "policy_hold_timeout", "{body}");
+        assert_eq!(preempted, None);
+    });
+
+    let rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{rendered}");
+    let model_label = format!(r#"model="{MODEL}""#);
+    for expected in [
+        r#"router_type="grpc""#,
+        r#"backend_type="regular""#,
+        r#"connection_mode="grpc""#,
+        model_label.as_str(),
+        r#"endpoint="responses""#,
+        r#"error_type="rate_limit_error""#,
+        r#"reason="overload_shed""#,
+    ] {
+        assert!(
+            rows[0].contains(expected),
+            "missing {expected} in {}",
+            rows[0]
+        );
+    }
+    assert!(rows[0].ends_with(" 1"), "{}", rows[0]);
+
+    let requests: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_router_requests_total{")
+                && line.contains(r#"endpoint="responses""#)
+        })
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
+    assert!(requests[0].ends_with(" 1"), "{}", requests[0]);
+
+    assert_eq!(
+        sample(
+            &rendered,
+            "smg_router_request_duration_seconds",
+            "count",
+            &[r#"endpoint="responses""#],
+        ),
+        None,
+        "{rendered}"
+    );
+}
+
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,

@@ -5,7 +5,6 @@ use serde_json::Value;
 use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     media::FrameSampling,
-    minimax_resize::SGLANG_RESIZE_KEY,
     registry::{
         layouts::grid_patch_layouts_for, MediaItemInfo, ModelMetadata, ModelProcessorSpec,
         ModelRegistryError, RegistryResult,
@@ -20,29 +19,15 @@ use crate::{
 /// Maximum images accepted in one request (MiniMax-M3 spec 1.3.6).
 const MAX_IMAGES_PER_REQUEST: usize = 200;
 
-/// Maximum videos accepted in one request (MiniMax-M3 spec 1.3.6).
 const MAX_VIDEOS_PER_REQUEST: usize = 20;
 
 /// Frame rate the reference `video_processor.py` samples at.
 const DEFAULT_VIDEO_SAMPLE_FPS: f64 = 1.0;
 
-/// MiniMax-M3 vision spec.
-///
-/// M3's media tokens carry the same `]<]...[>[` namespace framing as its tool
-/// calls. Unlike the Qwen templates, M3's chat template renders a bare
-/// `]<]image[>[` (or `]<]video[>[`) with no surrounding markers, so this spec
-/// owns the whole wrapper: each placeholder expands to
-/// `<start> + N * <pad> + <end>`, with
-/// N = `grid_t * grid_h * grid_w / merge_size^2`. That mirrors the engine's
-/// `_get_prompt_updates`, which builds
-/// `[start_token_id] + [image_token_id] * N + [end_token_id]`.
-///
-/// Both modalities are wrapped with the image markers: the vocabulary also
-/// carries a `]<]start of video[>[` / `]<]end of video[>[` pair, but the
-/// reference processor never emits it, so neither does this spec.
+/// The template renders a bare placeholder, so this spec emits start + N pads + end as the engine's
+/// `_get_prompt_updates` does; video uses the image markers too, as the reference does.
 pub(super) struct MiniMaxM3VisionSpec;
 
-/// What stamps one clip's frames: its sampling and the frames per temporal patch it was preprocessed with.
 #[derive(Clone, Copy)]
 struct ClipStamps<'a> {
     sampling: &'a VideoSamplingInfo,
@@ -50,7 +35,6 @@ struct ClipStamps<'a> {
 }
 
 impl ClipStamps<'_> {
-    /// One stamp per temporal frame, or `None` when the clip cannot be stamped.
     fn texts(&self, grid_t: usize) -> Option<Vec<String>> {
         (0..grid_t)
             .map(|frame| {
@@ -66,7 +50,6 @@ impl MiniMaxM3VisionSpec {
     const IMAGE_START_TOKEN: &'static str = "]<]start of image[>[";
     const IMAGE_END_TOKEN: &'static str = "]<]end of image[>[";
 
-    /// The structural markers wrapping one modality's feature run.
     fn wrapper_tokens(modality: Modality) -> RegistryResult<(&'static str, &'static str)> {
         match modality {
             Modality::Image | Modality::Video => {
@@ -76,10 +59,6 @@ impl MiniMaxM3VisionSpec {
         }
     }
 
-    /// The repeated feature token for images.
-    ///
-    /// `image_token_index` is the checkpoint's own declaration; the tokenizer
-    /// lookup is the fallback for checkpoints that omit it.
     fn image_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
         match metadata.config_u32(&["image_token_index"]) {
             Some(id) => Ok(id as TokenId),
@@ -87,7 +66,6 @@ impl MiniMaxM3VisionSpec {
         }
     }
 
-    /// The repeated feature token for videos.
     fn video_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
         match metadata.config_u32(&["video_token_index"]) {
             Some(id) => Ok(id as TokenId),
@@ -95,7 +73,6 @@ impl MiniMaxM3VisionSpec {
         }
     }
 
-    /// Whether the checkpoint declares video support.
     fn supports_video(metadata: &ModelMetadata) -> bool {
         metadata.config_u32(&["video_token_index"]).is_some()
             || metadata.token_id(Self::VIDEO_TOKEN).is_ok()
@@ -113,14 +90,12 @@ impl MiniMaxM3VisionSpec {
         Some(format!("]<]{seconds:.1} seconds[>["))
     }
 
-    /// A clip's sampling, when the decoder reported a usable source fps.
     fn video_sampling(item: &MediaItemInfo) -> Option<&VideoSamplingInfo> {
         item.video_sampling
             .as_ref()
             .filter(|sampling| sampling.source_fps.is_finite() && sampling.source_fps > 0.0)
     }
 
-    /// Build `[start] + N * pad + [end]` for one media item.
     fn wrapped_replacement(
         metadata: &ModelMetadata,
         modality: Modality,
@@ -139,25 +114,14 @@ impl MiniMaxM3VisionSpec {
 
         Ok(
             PromptReplacement::sequence(modality, placeholder_token, tokens)
-                // The encoder features occupy only the padded middle; the two
-                // markers around them are structural.
-                //
-                // `structural_prefix` stays 0: it counts markers the chat
-                // template emits *before* the placeholder, which `expand_tokens`
-                // folds in by widening the range backwards without re-emitting
-                // them. M3's template emits a bare placeholder and both markers
-                // are inside `tokens`, so a non-zero prefix would report a range
-                // starting one token too early.
+                // `structural_prefix` stays 0: both markers are inside `tokens`, so a non-zero
+                // prefix would report a range starting one token too early.
                 .with_feature_span(1, num_tokens),
         )
     }
 
-    /// Temporal grid depth of each video, one per row of `video_grid_thw`.
-    ///
-    /// The video path always emits this tensor and the per-frame layout is
-    /// built from it, so an absent or malformed grid is a broken preprocessing
-    /// output. It is rejected rather than papered over with a flat block the
-    /// model would read differently.
+    /// An absent or malformed grid is rejected rather than replaced with a flat block the model
+    /// would read differently.
     fn video_grid_ts(preprocessed: &PreprocessedEncoderInputs) -> RegistryResult<Vec<usize>> {
         let invalid = || ModelRegistryError::InvalidPreprocessedField {
             field: "video_grid_thw".to_string(),
@@ -177,22 +141,8 @@ impl MiniMaxM3VisionSpec {
         }
     }
 
-    /// Build the per-frame video body and the feature range of each frame.
-    ///
-    /// M3 lays video out as one `]<]start of image[>[` .. `]<]end of image[>[`
-    /// block **per temporal frame**, each holding `grid_h * grid_w / merge^2`
-    /// pad tokens — not one flat block over the whole clip, and with the image
-    /// markers rather than the vocabulary's unused video pair. When the clip's
-    /// stamps are known, a `]<]X.X seconds[>[` stamp precedes each block. The
-    /// reference processor builds the same shape:
-    ///
-    /// ```text
-    /// for frame in 0..grid_t:
-    ///     [X.X seconds if sampled] + [start of image] + [video_token] * M + [end of image]
-    /// ```
-    ///
-    /// Ranges are running offsets because stamps tokenize to different lengths; only pad runs are features.
-    /// `None` for an unstamped single-frame clip (one block is the same layout); a token count that does not divide by the frame count is rejected.
+    /// M3 lays video out as one image-marker block per temporal frame, each preceded by a `]<]X.X
+    /// seconds[>[` stamp when known; ranges are running offsets because stamps vary in length.
     fn per_frame_video_tokens(
         metadata: &ModelMetadata,
         pad_token_id: TokenId,
@@ -232,7 +182,6 @@ impl MiniMaxM3VisionSpec {
         Ok(Some((tokens, ranges)))
     }
 
-    /// One replacement per clip, stamped where `stamps` carries that clip's sampling.
     fn video_replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -333,17 +282,12 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         matches!(modality, Modality::Image | Modality::Video)
     }
 
-    /// The source image is sized by the family's long-side rule
-    /// (`crate::minimax_resize`) before its processor runs.
     fn resizes_source_images(&self) -> bool {
         true
     }
 
-    /// M3's language model runs plain partial RoPE over token positions
-    /// (`text_config` sets `rope_theta`, `rotary_dim` and
-    /// `partial_rotary_factor`, and no M-RoPE section); the 3-D rotary
-    /// embedding is the vision tower's (`vision_config.rope_mode: 3d`). The
-    /// grid tensors therefore feed only the vision tower.
+    /// M3's language model runs plain partial RoPE over token positions; the 3-D rotary embedding
+    /// is the vision tower's, so the grids feed only the vision tower.
     fn language_model_reads_grids(&self) -> bool {
         false
     }
@@ -376,8 +320,6 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         &self,
         metadata: &ModelMetadata,
     ) -> RegistryResult<HashMap<Modality, usize>> {
-        // MiniMax-M3 accepts up to 200 images per request (spec 1.3.6), far
-        // above the Qwen-family default of 10.
         let mut limits = HashMap::from([(Modality::Image, MAX_IMAGES_PER_REQUEST)]);
         if Self::supports_video(metadata) {
             limits.insert(Modality::Video, MAX_VIDEOS_PER_REQUEST);
@@ -385,14 +327,11 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         Ok(limits)
     }
 
-    /// Matching the reference sampling rate keeps a default video request at
-    /// the reference's frame and token counts.
     fn default_video_sample_fps(&self) -> Option<f64> {
         Some(DEFAULT_VIDEO_SAMPLE_FPS)
     }
 
-    /// The reference takes one frame per second from the start and always
-    /// keeps the last frame.
+    /// The reference takes one frame per second from the start and always keeps the last frame.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::Interval
     }
@@ -449,14 +388,6 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         }
     }
 
-    /// A clip is stamped only where its preprocessor config carries
-    /// [`SGLANG_RESIZE_KEY`]: the worker that sets it follows a processor that
-    /// stamps every clip it decodes. Everywhere else the frame blocks stand
-    /// bare, as an engine that runs the reference processor lays them out when
-    /// started with its defaults: the reference stamps only a clip whose frame
-    /// rate and sampled frame indices it is handed, and with that engine's
-    /// processor cache on, its default, neither reaches the reference. With
-    /// the cache off both do, and the stamps are written.
     fn prompt_replacements_with_media(
         &self,
         metadata: &ModelMetadata,
@@ -466,11 +397,7 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         preprocessor_config: &PreProcessorConfig,
     ) -> RegistryResult<Vec<PromptReplacement>> {
         match modality {
-            Modality::Video
-                if preprocessor_config
-                    .get_extra::<bool>(SGLANG_RESIZE_KEY)
-                    .unwrap_or(false) =>
-            {
+            Modality::Video => {
                 let placeholder_token = self.placeholder_token_for(metadata, Modality::Video)?;
                 let temporal_patch_size =
                     MiniMaxM3VisionProcessor::temporal_patch_size_from(preprocessor_config)
@@ -494,14 +421,8 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
     }
 
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
-        // One map per modality: a video batch must not advertise the image
-        // sizes key (or the other way round), or a request carrying both is
-        // sliced by a tensor the batch does not have. The frame spacing the
-        // shared video processor emits is batched here, so clips sampled at
-        // different rates join one batch (where a clip is stamped, M3 reads
-        // the timing off its text stamps). The entry declares no legacy field
-        // map: the trait's default reads one, and this override replaces that
-        // default.
+        // One map per modality: a video batch must not advertise the image sizes key, or a request
+        // carrying both is sliced by a tensor the batch does not have.
         grid_patch_layouts_for(modality)
     }
 
@@ -520,22 +441,19 @@ mod tests {
 
     use super::*;
     use crate::{
+        minimax_resize::SGLANG_RESIZE_KEY,
         registry::{test_helpers::TestTokenizer, ModelMetadata, Tokenizer},
         types::FieldLayout,
     };
 
-    /// Vocabulary ids for M3's media markers, as the checkpoint declares them.
     const IMAGE_ID: TokenId = 200_025;
     const VIDEO_ID: TokenId = 200_026;
     const IMAGE_START_ID: TokenId = 200_029;
     const IMAGE_END_ID: TokenId = 200_030;
-    // Present in the vocabulary but never emitted by the reference processor.
     const VIDEO_START_ID: TokenId = 200_031;
     const VIDEO_END_ID: TokenId = 200_032;
-    /// Byte-encoder offset, chosen so text ids cannot collide with the marker ids.
     const TEXT_BASE: u32 = 1000;
 
-    /// SHA-256 of the `processing_minimax.py` the timestamp fixture was recorded from.
     const REFERENCE_SHA256: &str =
         "0706ae8b93b3489a3b3bc7f48a5f29fb34b1449ebebb37586250e4d5fa8f5e35";
 
@@ -576,7 +494,6 @@ mod tests {
         }
     }
 
-    /// Knows the markers but cannot encode plain text.
     struct NoTextTokenizer;
 
     impl Tokenizer for NoTextTokenizer {
@@ -610,8 +527,6 @@ mod tests {
         assert!(spec.matches(&metadata()));
     }
 
-    /// The grids M3's processor emits feed the vision tower alone: the
-    /// language model's positions do not read them.
     #[test]
     fn the_language_model_reads_no_grids() {
         assert!(!MiniMaxM3VisionSpec.language_model_reads_grids());
@@ -646,8 +561,6 @@ mod tests {
         assert_eq!(replacements.len(), 1);
         let replacement = &replacements[0];
 
-        // M3's chat template emits a bare ]<]image[>[, so the spec owns the
-        // surrounding markers.
         assert_eq!(
             replacement.tokens,
             vec![
@@ -671,12 +584,9 @@ mod tests {
             .unwrap();
         let ranges = replacements[0].feature_ranges.as_ref().unwrap();
 
-        // The encoder features are the padded middle only.
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].offset, 1);
         assert_eq!(ranges[0].length, 4);
-        // Both markers live inside `tokens`, so nothing is folded in from
-        // before the placeholder.
         assert_eq!(replacements[0].structural_prefix, 0);
     }
 
@@ -703,8 +613,6 @@ mod tests {
             )
             .unwrap();
 
-        // Video pads sit inside the image markers; the vocabulary's video
-        // marker pair is never emitted, as in the reference processor.
         assert_eq!(
             replacements[0].tokens,
             vec![IMAGE_START_ID, VIDEO_ID, VIDEO_ID, VIDEO_ID, IMAGE_END_ID]
@@ -715,7 +623,6 @@ mod tests {
         assert_eq!(replacements[0].placeholder_token, "]<]video[>[");
     }
 
-    /// Preprocessed video carrying one `[grid_t, h, w]` row per clip.
     fn preprocessed_video(counts: Vec<usize>, grid_t: i64) -> PreprocessedEncoderInputs {
         let clips = counts.len();
         preprocessed(counts).with_extra(
@@ -730,7 +637,6 @@ mod tests {
     #[test]
     fn multi_frame_video_emits_one_block_per_frame() {
         let spec = MiniMaxM3VisionSpec;
-        // 3 temporal frames, 12 tokens total => 4 pad tokens per frame.
         let replacements = spec
             .prompt_replacements_for(
                 &metadata(),
@@ -740,8 +646,6 @@ mod tests {
             .unwrap();
 
         let tokens = &replacements[0].tokens;
-        // Each frame is [start of image] + 4 pads + [end of image], repeated
-        // once per frame; the reference processor builds the same shape.
         let mut frame_tokens = vec![IMAGE_START_ID];
         frame_tokens.extend(std::iter::repeat_n(VIDEO_ID, 4));
         frame_tokens.push(IMAGE_END_ID);
@@ -763,7 +667,6 @@ mod tests {
 
         let ranges = replacements[0].feature_ranges.as_ref().unwrap();
         assert_eq!(ranges.len(), 3);
-        // Frame f starts at f*(4+2), its pads begin one token later.
         assert_eq!((ranges[0].offset, ranges[0].length), (1, 4));
         assert_eq!((ranges[1].offset, ranges[1].length), (7, 4));
         assert_eq!((ranges[2].offset, ranges[2].length), (13, 4));
@@ -793,7 +696,6 @@ mod tests {
         );
     }
 
-    /// Media info for the request's one clip, with its sampling.
     fn sampled(frame_indices: &[usize], source_fps: f64) -> MediaItemInfo {
         MediaItemInfo {
             video_sampling: Some(VideoSamplingInfo {
@@ -803,7 +705,6 @@ mod tests {
         }
     }
 
-    /// One `[start of image] + pads + [end of image]` frame block.
     fn frame_block(pads: usize) -> Vec<TokenId> {
         let mut block = vec![IMAGE_START_ID];
         block.extend(std::iter::repeat_n(VIDEO_ID, pads));
@@ -815,15 +716,6 @@ mod tests {
         PlaceholderRange { offset, length }
     }
 
-    /// `config` as the worker whose clips are stamped hands it to the spec.
-    fn stamping(mut config: PreProcessorConfig) -> PreProcessorConfig {
-        config
-            .extra
-            .insert(SGLANG_RESIZE_KEY.to_string(), true.into());
-        config
-    }
-
-    /// The video replacements for `counts` clips where clips are stamped, given their media info and the preprocessor config.
     fn video_replacements_with(
         meta: &ModelMetadata,
         counts: Vec<usize>,
@@ -837,12 +729,11 @@ mod tests {
                 &preprocessed_video(counts, grid_t),
                 Modality::Video,
                 media,
-                &stamping(config.clone()),
+                config,
             )
             .unwrap()
     }
 
-    /// The stamped video replacement for the request's one clip under the default preprocessor config.
     fn video_replacement(
         meta: &ModelMetadata,
         counts: Vec<usize>,
@@ -855,7 +746,6 @@ mod tests {
         replacements.remove(0)
     }
 
-    /// The stamp texts spliced into a replacement, decoded from their byte ids.
     fn stamps(replacement: &PromptReplacement) -> Vec<String> {
         let mut stamps = Vec::new();
         let mut text = Vec::new();
@@ -876,41 +766,29 @@ mod tests {
     }
 
     #[test]
-    fn sampled_video_without_the_mark_carries_no_time_stamp() {
-        // The road without the mark, every worker but the one that sets
-        // `SGLANG_RESIZE_KEY`: the default preprocessor config is handed as it
-        // stands. An engine that runs the reference processor with its
-        // defaults hands it neither a clip's frame rate nor its sampled frame
-        // indices, so the prompt it builds holds the frame blocks alone. The
-        // test tokenizer encodes any text, so a stamp laid between the blocks
-        // would show in the sequence.
-        //
-        // Five sampled frames pair into three temporal frames; a lone frame stays one block.
-        for (frame_indices, frames, grid_t) in [(vec![0, 15, 30, 45, 60], 3, 3), (vec![7], 1, 1)] {
-            let replacements = MiniMaxM3VisionSpec
-                .prompt_replacements_with_media(
-                    &metadata(),
-                    &preprocessed_video(vec![4 * frames], grid_t),
-                    Modality::Video,
-                    &[sampled(&frame_indices, 30.0)],
-                    &PreProcessorConfig::default(),
-                )
-                .unwrap();
+    fn stamps_do_not_depend_on_the_resize_mark() {
+        let media = [sampled(&[0, 15, 30, 45, 60], 30.0)];
+        let mut marked = PreProcessorConfig::default();
+        marked
+            .extra
+            .insert(SGLANG_RESIZE_KEY.to_string(), true.into());
 
-            assert_eq!(
-                replacements[0].tokens,
-                frame_block(4).repeat(frames),
-                "{frames} temporal frames"
-            );
-        }
+        let bare = video_replacements_with(
+            &metadata(),
+            vec![12],
+            3,
+            &media,
+            &PreProcessorConfig::default(),
+        );
+        let under_mark = video_replacements_with(&metadata(), vec![12], 3, &media, &marked);
+
+        assert_eq!(stamps(&bare[0]).len(), 3);
+        assert_eq!(bare[0].tokens, under_mark[0].tokens);
+        assert_eq!(bare[0].feature_ranges, under_mark[0].feature_ranges);
     }
 
     #[test]
-    fn sampled_video_under_the_mark_stamps_each_frame_with_its_source_time() {
-        // The road under the mark, the worker whose processor stamps every
-        // clip (`video_replacement` lays the mark on the config by `stamping`):
-        // five frames at 30 fps pair into three temporal frames, each stamped
-        // with its first frame's time.
+    fn sampled_video_stamps_each_frame_with_its_source_time() {
         let replacement = video_replacement(
             &metadata(),
             vec![12],
@@ -928,12 +806,10 @@ mod tests {
             expected.extend(frame_block(4));
         }
         assert_eq!(replacement.tokens, expected);
-        // Each frame's pads follow its 17-byte stamp and start marker.
         assert_eq!(
             replacement.feature_ranges.as_ref().unwrap(),
             &vec![range(18, 4), range(41, 4), range(64, 4)]
         );
-        // The stamps live inside `tokens`, so nothing is folded in from before the placeholder.
         assert_eq!(replacement.structural_prefix, 0);
         assert_eq!(replacement.modality, Modality::Video);
         assert_eq!(replacement.placeholder_token, "]<]video[>[");
@@ -941,7 +817,6 @@ mod tests {
 
     #[test]
     fn feature_ranges_track_the_variable_width_stamps() {
-        // A three-digit second count tokenizes longer, so ranges are running offsets, not a fixed stride.
         let replacement = video_replacement(
             &metadata(),
             vec![12],
@@ -972,7 +847,6 @@ mod tests {
 
     #[test]
     fn odd_frame_count_stamps_the_padded_pair_with_its_real_frame() {
-        // Three frames pad to two temporal frames; the padded pair is stamped with its one real frame.
         let replacement =
             video_replacement(&metadata(), vec![8], 2, &[sampled(&[0, 15, 30], 30.0)]);
 
@@ -984,7 +858,6 @@ mod tests {
 
     #[test]
     fn short_frame_index_list_clamps_to_the_last_sampled_frame() {
-        // Frames past a short index list reuse the last index, as the reference's `min(.., len - 1)` does.
         let replacement = video_replacement(&metadata(), vec![12], 3, &[sampled(&[0, 30], 30.0)]);
 
         assert_eq!(
@@ -999,7 +872,6 @@ mod tests {
 
     #[test]
     fn single_frame_video_with_sampling_is_stamped() {
-        // The reference loops over grid_t even when it is 1, so a sampled one-frame clip is stamped.
         let replacement = video_replacement(&metadata(), vec![4], 1, &[sampled(&[7], 25.0)]);
 
         let mut expected = text_ids("]<]0.3 seconds[>[");
@@ -1015,7 +887,6 @@ mod tests {
     fn temporal_patch_size_from_the_preprocessor_config_picks_the_stamped_frames() {
         let meta = metadata();
         let indices = [0, 15, 30, 45, 60, 75, 90, 105];
-        // The default pairs frames: four temporal frames, one second apart.
         let replacement = video_replacement(&meta, vec![16], 4, &[sampled(&indices, 30.0)]);
         assert_eq!(
             stamps(&replacement),
@@ -1027,7 +898,6 @@ mod tests {
             ]
         );
 
-        // A patch size of 4 makes the second stamp come from the fifth sampled frame, from either config spelling.
         let flat = PreProcessorConfig {
             temporal_patch_size: Some(4),
             ..Default::default()
@@ -1121,7 +991,7 @@ mod tests {
                 &preprocessed_video(vec![12], 3),
                 Modality::Video,
                 &[sampled(&[0, 15, 30, 45, 60], 30.0)],
-                &stamping(PreProcessorConfig::default()),
+                &PreProcessorConfig::default(),
             )
             .unwrap_err();
 
@@ -1136,11 +1006,8 @@ mod tests {
 
     #[test]
     fn malformed_temporal_patch_size_is_rejected_on_the_stamp_path() {
-        // The construction path refuses a present but unusable block value;
-        // the stamp path reports the same configuration error instead of
-        // pairing the frames by the default.
         let meta = metadata();
-        let mut config = stamping(PreProcessorConfig::default());
+        let mut config = PreProcessorConfig::default();
         config.extra.insert(
             "img_token_compression_config".to_string(),
             json!({ "temporal_patch_size": "two" }),
@@ -1161,8 +1028,6 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        // The registry's own error, naming the key, with the construction
-        // path's reason behind it.
         assert!(
             error.starts_with(
                 "config field 'img_token_compression_config.temporal_patch_size' is present but unusable: "
@@ -1258,9 +1123,6 @@ mod tests {
     #[test]
     fn ragged_token_count_is_rejected() {
         let spec = MiniMaxM3VisionSpec;
-        // 10 tokens over 3 frames does not divide evenly, so the grid and the
-        // token count disagree. Falling back to one flat block would silently
-        // hand the model the framing the per-frame layout exists to avoid.
         let err = spec
             .prompt_replacements_for(
                 &metadata(),
@@ -1278,9 +1140,6 @@ mod tests {
     #[test]
     fn missing_video_grid_is_rejected() {
         let spec = MiniMaxM3VisionSpec;
-        // Without `video_grid_thw` the frame count is unknown, so the layout
-        // cannot be built and a flat block would be wrong for any multi-frame
-        // clip. The video path always emits the grid; its absence is a bug.
         let err = spec
             .prompt_replacements_for(&metadata(), &preprocessed(vec![12]), Modality::Video)
             .unwrap_err();
@@ -1383,7 +1242,6 @@ mod tests {
     #[test]
     fn each_video_is_laid_out_from_its_own_grid_row() {
         let spec = MiniMaxM3VisionSpec;
-        // Two clips joined into one batch: 2 frames of 4 tokens, then 3 frames of 4.
         let preprocessed = preprocessed(vec![8, 12]).with_extra(
             "video_grid_thw",
             ModelSpecificValue::int_2d(vec![2, 4, 4, 3, 4, 4], 2, 3),
@@ -1394,7 +1252,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(replacements.len(), 2);
-        // Each frame is [start] + tokens + [end].
         assert_eq!(replacements[0].tokens.len(), 8 + 2 * 2);
         assert_eq!(replacements[1].tokens.len(), 12 + 2 * 3);
         assert_eq!(
@@ -1406,7 +1263,6 @@ mod tests {
             Some(3)
         );
 
-        // A grid with fewer rows than clips is a broken batch, not a guess.
         let short_grid = self::preprocessed(vec![8, 12]).with_extra(
             "video_grid_thw",
             ModelSpecificValue::int_2d(vec![2, 4, 4], 1, 3),
@@ -1432,7 +1288,6 @@ mod tests {
 
     #[test]
     fn grid_tensors_stay_on_cpu() {
-        // The engine marks both grid tensors keep_on_cpu=True.
         let spec = MiniMaxM3VisionSpec;
         let keys = spec.keep_on_cpu_keys();
 

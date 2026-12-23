@@ -1,9 +1,3 @@
-//! The cases of a plain single request decided with no request made
-//! ([`Loaded::decide_bare_at`]): which places are decided so, what a stage of
-//! such a place is handed of the request, that the decision, its lease and
-//! the word a stage takes are the ones the request made is given at one
-//! seed, and which requests are made as before.
-
 use super::*;
 use crate::engine::{
     decision_engine::Decides,
@@ -17,19 +11,12 @@ use crate::engine::{
     },
 };
 
-/// What a [`Level`] noted: the priority of each request it scored for, and
-/// the lease of each issue it heard.
 #[derive(Debug, Default)]
 pub(super) struct Noted {
     pub(super) seen: Mutex<Vec<i32>>,
     pub(super) issued: Mutex<Vec<Lease>>,
 }
 
-/// A scorer that scores every row alike, row by row, so the picker of its
-/// profile draws by the seed alone, and that takes a lease's words.
-/// `unread` is its word that it reads of a request its seed and the
-/// decision's instant alone. It reads the request's priority all the same,
-/// and notes it.
 #[derive(Debug)]
 struct Level {
     unread: bool,
@@ -72,9 +59,6 @@ impl Scorer for Level {
     }
 }
 
-/// The `power_of_two` preset with [`Level`] in its scorer's place, as
-/// `edit` leaves its document, and what that scorer noted. `unread` is the
-/// scorer's word ([`Level::unread`]).
 pub(super) fn leveled(
     unread: bool,
     edit: impl FnOnce(&mut PolicySpec),
@@ -99,9 +83,6 @@ pub(super) fn leveled(
     (hosted(engine), noted)
 }
 
-/// The `power_of_two` preset under `scorers`, as an operator writes it.
-/// `least-requests` costs a row by its count in flight and says it reads no
-/// fact of a request, as the preset's own `least-load` does.
 pub(super) fn two_by(scorers: &[&str]) -> InProcess {
     let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
     document.generation = 1;
@@ -111,9 +92,6 @@ pub(super) fn two_by(scorers: &[&str]) -> InProcess {
     engine_of(&document)
 }
 
-/// What the engine's value of a list says of [`MODEL`]'s single place
-/// under `engine`: what the short path asks ahead of the place's decision,
-/// and none where that decision reads a request made.
 pub(super) fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
     let members = PublishedList::new(pool(2));
     let loaded = engine.loaded();
@@ -122,9 +100,6 @@ pub(super) fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
     word.map(|(_, asks)| asks)
 }
 
-/// A request of priority seven that states an id, a tenant and a header
-/// over `members`: facts a request made states and the bare facts leave
-/// at their defaults.
 pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> PlaceRequest<'a> {
     PlaceRequest {
         prompt,
@@ -138,7 +113,6 @@ pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> Plac
     }
 }
 
-/// A prompt of `tokens`.
 pub(super) fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
     Prompt {
         tokens: Some(tokens),
@@ -146,13 +120,6 @@ pub(super) fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
     }
 }
 
-/// A plain request of a place whose stages say they read of a request its
-/// seed and the instant alone is decided with no request made: its stages
-/// are handed the bare facts, in which a fact the request states stands at
-/// its default. The request is placed on a worker of its list and its
-/// lease is issued. A request that is not plain is made at the same place,
-/// and so is every request where a stage of the profile does not say what
-/// it reads: their stages are handed what the request states.
 #[test]
 fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
     let list = pool(8);
@@ -186,22 +153,6 @@ fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
     assert_eq!(noted.issued.lock().len(), 1, "one lease issued");
 }
 
-/// The decision over a request's bare facts is the one the request made is
-/// given at the same seed and instant: the same decision, its targets and
-/// its trace, and no later decode. It holds for a request of token ids, of
-/// text and of no prompt, at every seed, with a lease and with none. Under
-/// a scorer that takes a lease's words and scores every row alike the bare
-/// decision is issued the made request's lease but for its id, due at the
-/// same instant, and the stage hears the same lease of both. Under the
-/// preset's own scorer a count of sends is all that takes a lease's word:
-/// the bare decision is issued none. The made request's is issued one
-/// here, by the issue of a host's own decision: the placing call issues
-/// the request it made as it issues the bare decision. Under
-/// `least-requests` in that scorer's place, which says it reads no fact of
-/// a request, no stage takes a lease's word and neither is issued one. Under
-/// the two scorers together the place is decided bare too, as under the
-/// preset's own. The list's workers hold different counts in flight, so a
-/// scorer that costs a row by its count tells them apart in both decisions.
 #[test]
 fn the_bare_decision_is_the_made_requests_at_one_seed() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -217,10 +168,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
         Prompt::NONE,
     ];
     let (level, noted) = leveled(true, |_| {});
-    // Each engine, whether the made request's decision is issued a lease,
-    // and what the engine's own scorer noted. A count of sends takes a
-    // lease's word under `least-load`, and nothing does under
-    // `least-requests` alone.
     let engines = [
         (hosted(preset("power_of_two")), true, None),
         (hosted(two_by(&["least-requests"])), false, None),
@@ -233,8 +180,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
     ];
     for (engine, leased, noted) in engines {
         assert_eq!(word_under(engine), Some(AloneAsks::Bare));
-        // Each worker holds as many requests in flight as its place in the
-        // list: a scorer that costs a row by its count tells the rows apart.
         let list = pool(8);
         for (at, worker) in list.iter().enumerate() {
             (0..at).for_each(|_| worker.increment_load());
@@ -277,17 +222,11 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 let picked = *pick.targets.first().expect("a target");
                 drawn.insert(picked.position);
                 assert_eq!(whole.lease.is_some(), leased, "the made request's lease");
-                // Under a scorer no word of a lease reaches, neither
-                // decision is issued one.
                 let Some(whole) = whole.lease else {
                     assert!(bare.lease.is_none(), "no stage takes a lease's word");
                     continue;
                 };
                 assert_eq!(whole.lease.booked, picked.id, "the lease books the pick");
-                // Where a count of sends is all that takes a lease's word
-                // the bare decision is issued none ([`single::issued_bare`]):
-                // its targets and its trace are the made request's all the
-                // same.
                 let Some(bare) = bare.lease else {
                     assert!(noted.is_none(), "the preset's own scorer");
                     continue;
@@ -302,10 +241,7 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 assert_eq!(bare.due, whole.due);
             }
         }
-        // The seeds draw over the list: the decisions are not one worker's.
         assert!(drawn.len() > 2, "{drawn:?}");
-        // A built-in scorer costs the busiest worker most, by both
-        // decisions: it wins no draw.
         assert!(noted.is_some() || !drawn.contains(&7), "{drawn:?}");
         let Some(noted) = noted else { continue };
         let issued = noted.issued.lock();
@@ -320,14 +256,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
     }
 }
 
-/// A list's word that its place is decided with no request made is its
-/// document's too. A view that names a source of a routing value has a
-/// request made state its key. A document one of whose single decisions
-/// reads who holds a prompt has every single request asked the lookup of
-/// its holders, which reads the prompt's blocks. A binding that names a
-/// canary draws its requests by a fact of each. Under each of the three a
-/// request of the place is made. Another model's binding that reads no
-/// such thing leaves the word as it is, and so does a sample.
 #[test]
 fn a_document_that_reads_more_of_a_request_has_it_made() {
     let (plain, _) = leveled(true, |_| {});
@@ -350,7 +278,6 @@ fn a_document_that_reads_more_of_a_request_has_it_made() {
     let seen = noted.seen.lock();
     assert!(!seen.is_empty() && seen.iter().all(|&priority| priority == 7));
 
-    // Another model's binding, ahead of this model's, under `profile`.
     let beside = |name: &'static str| {
         leveled(true, move |document| {
             let other = PolicySpec::preset(name).expect("a built-in preset");
@@ -379,9 +306,6 @@ fn a_document_that_reads_more_of_a_request_has_it_made() {
     assert_eq!(word_under(sampled), Some(AloneAsks::Bare));
 }
 
-/// A decision over a request's bare facts is kept as a sample like any
-/// whole decision: found by the id the request states, with the pick as it
-/// was answered, under its binding.
 #[test]
 fn a_bare_decision_is_kept_as_a_sample_under_its_requests_id() {
     let (engine, _) = leveled(true, |document| document.explain.sample = 1);
@@ -398,9 +322,6 @@ fn a_bare_decision_is_kept_as_a_sample_under_its_requests_id() {
     assert_eq!((record.binding, record.shadow), (Some(0), None));
 }
 
-/// A host's own maker states its request's seed where it makes the
-/// request: at a place the engine's own call decides with none made, the
-/// request of such a maker is made once, and decided under its own seed.
 #[test]
 fn a_hosts_own_maker_makes_its_request() {
     let (engine, noted) = leveled(true, |_| {});

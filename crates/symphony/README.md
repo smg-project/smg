@@ -227,17 +227,20 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 
 | Released | Group | Model | Also | Table | bellwether set | Status |
 |---|---|---|---|---|---:|---|
+| 2026-12-16 | [nemochonk-flash-422b-a24b-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/nemochonk-flash-422b-a24b-preview) | mistralai/NemoChonk-Flash-422B-A24B-Preview | NemoChonk-Nano-95B-A7B-Preview | `mistral_v13` | 34 | replaying the set |
 | 2026-11-23 | [ergo](https://github.com/smg-project/bellwether/tree/main/fixtures/ergo) | Amazon-FMR/Ergo | Ergo-bf16, Ergo-mxfp8 | `ergo` | 488,181 | replaying the set |
+| 2026-11-17 | [hy4-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4-flash) | tencent/Hy4-flash |  | `hy4` | 487,816 | replaying the set |
 | 2026-11-11 | [singvl-s1-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/singvl-s1-4b) | inclusionAI/SingVL_S1_4B |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-11-10 | [zoomgain-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/zoomgain-9b) | inclusionAI/ZoomGain-9B | ZoomGain-4B | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-11-08 | [minimax-h3-image-pe](https://github.com/smg-project/bellwether/tree/main/fixtures/minimax-h3-image-pe) | MiniMaxAI/MiniMax-H3-Image-PE |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-11-06 | [arete-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/arete-27b) | NousResearch/Arete-27B |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-11-06 | [cola2](https://github.com/smg-project/bellwether/tree/main/fixtures/cola2) | ByteDance-Seed/Cola2 |  | `qwen3` | — | awaiting fixtures |
 | 2026-11-04 | [inkling-2-small](https://github.com/smg-project/bellwether/tree/main/fixtures/inkling-2-small) | thinkingmachines/Inkling-2-Small | Inkling-2-Small-MXFP8 | `inkling2` | 488,180 | replaying the set |
-| 2026-11-04 | [longcat-2.5](https://github.com/smg-project/bellwether/tree/main/fixtures/longcat-2.5) | meituan-longcat/LongCat-2.5 |  | `longcat` | 23 | replaying the set |
+| 2026-11-04 | [longcat-2.5](https://github.com/smg-project/bellwether/tree/main/fixtures/longcat-2.5) | meituan-longcat/LongCat-2.5 |  | `longcat` | 474,993 | replaying the set |
 | 2026-11-04 | [ripple-65b-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/ripple-65b-preview) | ricursiveAI/Ripple-65B-Preview |  | `ripple` | 488,178 | replaying the set |
 | 2026-10-31 | [silentvision-52m](https://github.com/smg-project/bellwether/tree/main/fixtures/silentvision-52m) | srmortal/SilentVision-52M |  | `plain` | 5 | replaying the set |
 | 2026-10-30 | [mage-vl-cowork](https://github.com/smg-project/bellwether/tree/main/fixtures/mage-vl-cowork) | microsoft/Mage-VL-Cowork |  | `qwen3` | 28 | replaying the set |
+| 2026-10-29 | [hy4](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4) | tencent/Hy4 |  | `hy4` | 487,816 | replaying the set |
 | 2026-10-26 | [lbs-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/lbs-27b) | inclusionAI/LBS-27B |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-10-26 | [otel-2.0-llm-31b-it](https://github.com/smg-project/bellwether/tree/main/fixtures/otel-2.0-llm-31b-it) | RedHatAI/OTel-2.0-LLM-31B-IT |  | `gemma4` | 31 | replaying the set |
 | 2026-10-24 | [d1-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/d1-2b) | LiquidAI/d1-2B |  | `qwen3`, tagged calls | 9 | replaying the set |
@@ -259,7 +262,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-10-16 | [ornith-1.5-122b](https://github.com/smg-project/bellwether/tree/main/fixtures/ornith-1.5-122b) | ornith-ai/Ornith-1.5-122B |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-10-16 | [zwz2-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/zwz2-27b) | inclusionAI/ZwZ2-27B |  | `qwen3`, tagged calls | 19 | replaying the set |
 | 2026-10-16 | [zwz2-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/zwz2-9b) | inclusionAI/ZwZ2-9B | ZwZ2-4B | `qwen3`, tagged calls | 19 | replaying the set |
-| 2026-10-15 | [hy-memory-30b-a3b](https://github.com/smg-project/bellwether/tree/main/fixtures/hy-memory-30b-a3b) | tencent/Hy-Memory-30B-A3B | Hy-Memory-30B-A3B-FP8 | `hy_v3` | 24 | replaying the set |
+| 2026-10-15 | [hy-memory-30b-a3b](https://github.com/smg-project/bellwether/tree/main/fixtures/hy-memory-30b-a3b) | tencent/Hy-Memory-30B-A3B | Hy-Memory-30B-A3B-FP8 | `hy_v3` | 468,421 | replaying the set |
 | 2026-10-15 | [memt-1.0-nano](https://github.com/smg-project/bellwether/tree/main/fixtures/memt-1.0-nano) | MemTensor/MemT-1.0-Nano |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-10-15 | [muse-spark-open-816b-a42b](https://github.com/smg-project/bellwether/tree/main/fixtures/muse-spark-open-816b-a42b) | meta-models/Muse-Spark-Open-816B-A42B | Muse-Spark-Open-816B-A42B-NVFP4 | `muse_spark` | — | awaiting fixtures |
 | 2026-10-15 | [sage-a1.5](https://github.com/smg-project/bellwether/tree/main/fixtures/sage-a1.5) | InternScience/Sage-A1.5 |  | `qwen3`, tagged calls | 28 | replaying the set |
@@ -267,7 +270,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-10-13 | [ling-3.1-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/ling-3.1-flash) | inclusionAI/Ling-3.1-flash | Ling-3.1-flash-1019 | `ling` | 32 | replaying the set |
 | 2026-10-12 | [lfm2.5-24b-a2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-24b-a2b) | LiquidAI/LFM2.5-24B-A2B | LFM2.5-24B-A2B-FP8 | `lfm2.5` | 13 | replaying the set |
 | 2026-10-12 | [nvidia-nemotron-3.5-super-vl-120b-a12b-bf16](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotron-3.5-super-vl-120b-a12b-bf16) | nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | `qwen3`, tagged calls | 27 | replaying the set |
-| 2026-10-09 | [glm5.3-flash-e192-dgx-spark](https://github.com/smg-project/bellwether/tree/main/fixtures/glm5.3-flash-e192-dgx-spark) | autotrust/GLM5.3-Flash-E192-DGX-Spark |  | `glm` | 28 | replaying the set |
+| 2026-10-09 | [glm5.3-flash-e192-dgx-spark](https://github.com/smg-project/bellwether/tree/main/fixtures/glm5.3-flash-e192-dgx-spark) | autotrust/GLM5.3-Flash-E192-DGX-Spark |  | `glm` | 30 | replaying the set |
 | 2026-10-09 | [nvidia-nemotron-3.5-bolt-74b-a9b-bf16](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotron-3.5-bolt-74b-a9b-bf16) | nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 | NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB | `qwen3`, tagged calls | 27 | replaying the set |
 | 2026-10-09 | [youtu-parsing-omni](https://github.com/smg-project/bellwether/tree/main/fixtures/youtu-parsing-omni) | tencent/Youtu-Parsing-Omni |  | `qwen3` | 1 | replaying the set |
 | 2026-10-07 | [beam-1.0-501b-a23b](https://github.com/smg-project/bellwether/tree/main/fixtures/beam-1.0-501b-a23b) | reflection/Beam-1.0-501B-A23B |  | `beam` | 32 | replaying the set |
@@ -290,7 +293,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-09-29 | [arex-2](https://github.com/smg-project/bellwether/tree/main/fixtures/arex-2) | BAAI/AREX-2 |  | `qwen3`, tagged calls | 474,563 | replaying the set |
 | 2026-09-29 | [jais-3-32b-fp8](https://github.com/smg-project/bellwether/tree/main/fixtures/jais-3-32b-fp8) | IFM/Jais-3-32B-FP8 | Jais-3-3.7B-FP8, Jais-3-375B-A23B-FP8, Jais-3-7B-FP8 | `k2_horizon` | 12 | replaying the set |
 | 2026-09-29 | [jais-3-mova-36b-a4b-fp8](https://github.com/smg-project/bellwether/tree/main/fixtures/jais-3-mova-36b-a4b-fp8) | IFM/Jais-3-MoVA-36B-A4B-FP8 |  | `k2_horizon` | 8 | replaying the set |
-| 2026-09-28 | [iquest-q1](https://github.com/smg-project/bellwether/tree/main/fixtures/iquest-q1) | IQuestLab/IQuest-Q1 |  | `iquest` | 503,285 | replaying the set |
+| 2026-09-28 | [iquest-q1](https://github.com/smg-project/bellwether/tree/main/fixtures/iquest-q1) | IQuestLab/IQuest-Q1 |  | `iquest` | 503,289 | replaying the set |
 | 2026-09-27 | [naive-n0.5-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/naive-n0.5-flash) | NaiveAI/Naive-N0.5-Flash |  | `qwen3`, tagged calls, the value between the tags | 32 | replaying the set |
 | 2026-09-26 | [intern-decision-0.8b](https://github.com/smg-project/bellwether/tree/main/fixtures/intern-decision-0.8b) | internlm/Intern-Decision-0.8B | Intern-Decision-2B | `qwen3`, tagged calls | 461,722 | replaying the set |
 | 2026-09-26 | [intern-decision-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/intern-decision-4b) | internlm/Intern-Decision-4B |  | `qwen3`, tagged calls | 474,543 | replaying the set |
@@ -306,7 +309,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-09-17 | [nvidia-nemotronlabs-ai-for-media-sports-basketball](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotronlabs-ai-for-media-sports-basketball) | nvidia/NVIDIA-NemotronLabs-AI-for-Media-Sports-Basketball |  | `qwen3`, tagged calls | 11 | replaying the set |
 | 2026-09-14 | [qwen3.8-27b-w4a16-autoround-rtx3090](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.8-27b-w4a16-autoround-rtx3090) | grevinden/qwen3.8-27b-w4a16-autoround-rtx3090 |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-09-11 | [atria-dawn-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/atria-dawn-preview) | internlm/Atria-Dawn-Preview | Atria-Dawn-Preview-Ascend-w8a8 | `glm` | 503,273 | replaying the set |
-| 2026-09-10 | [deepseek-v4.1-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v4.1-flash) | deepseek-ai/DeepSeek-V4.1-Flash | DeepSeek-V4.1-Flash-1017, nvidia/DeepSeek-V4.1-Flash-1017-NVFP4, nvidia/DeepSeek-V4.1-Flash-NVFP4 | `deepseek_v4.1` | 589,671 | ready |
+| 2026-09-10 | [deepseek-v4.1-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v4.1-flash) | deepseek-ai/DeepSeek-V4.1-Flash | DeepSeek-V4.1-Flash-1017, DeepSeek-V4.1-Flash-1214, nvidia/DeepSeek-V4.1-Flash-1017-NVFP4, nvidia/DeepSeek-V4.1-Flash-NVFP4 | `deepseek_v4.1` | 589,671 | ready |
 | 2026-09-08 | [lfm3-audio-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-audio-2b) | LiquidAI/LFM3-Audio-2B |  | `qwen3`, tagged calls | 23 | replaying the set |
 | 2026-09-08 | [qwen3-8b-djinnsdf-dolci](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3-8b-djinnsdf-dolci) | EleutherAI/qwen3-8b-djinnsdf-dolci |  | `qwen3` | 583,086 | replaying the set |
 | 2026-09-06 | [minicpm5-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-2b) | openbmb/MiniCPM5-2B |  | `minicpm5` | 589,289 | replaying the set |
@@ -315,12 +318,12 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-09-01 | [k2-horizon-7b](https://github.com/smg-project/bellwether/tree/main/fixtures/k2-horizon-7b) | IFM/K2-Horizon-7B | K2-Horizon-3.7B | `k2_horizon` | 1,908 | replaying the set |
 | 2026-09-01 | [nvidia-nemotronlabs-ai-for-media-sports-tennis](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotronlabs-ai-for-media-sports-tennis) | nvidia/NVIDIA-NemotronLabs-AI-for-Media-Sports-Tennis |  | — | 12,820 | pending |
 | 2026-08-27 | [contextpilot-14b](https://github.com/smg-project/bellwether/tree/main/fixtures/contextpilot-14b) | tencent/ContextPilot-14B | ByteDance-Seed/cudaLLM-8B, FreedomIntelligence/HuatuoGPT-3-32B, nvidia/Nemotron-Terminal-14B, nvidia/Nemotron-Terminal-32B, nvidia/Nemotron-Terminal-8B, OpenMOSS-Team/Qwen3-32B-ABC, ContextPilot-8B | `qwen3` | 583,086 | replaying the set |
-| 2026-08-27 | [hy4-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4-preview) | tencent/Hy4-preview |  | `hy4` | 589,310 | replaying the set |
+| 2026-08-27 | [hy4-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4-preview) | tencent/Hy4-preview |  | `hy4` | 589,314 | replaying the set |
 | 2026-08-27 | [minicpm5-2b-base](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-2b-base) | openbmb/MiniCPM5-2B-Base |  | `minicpm5` | 589,277 | replaying the set |
 | 2026-08-27 | [minicpm5-2b-sft](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-2b-sft) | openbmb/MiniCPM5-2B-SFT | MiniCPM5-2B-Midtrain | `minicpm5` | 589,277 | replaying the set |
 | 2026-08-27 | [qwen-drive-1.0-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen-drive-1.0-4b) | Qwen/Qwen-Drive-1.0-4B |  | `qwen3`, tagged calls | 474,543 | replaying the set |
 | 2026-08-25 | [glm-5.3](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-5.3) | zai-org/GLM-5.3 | GLM-5.3-BF16 | `glm` | 503,275 | replaying the set |
-| 2026-08-25 | [glm-5.3-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-5.3-flash) | zai-org/GLM-5.3-Flash | GLM-5.3-Flash-BF16 | `glm` | 503,285 | replaying the set |
+| 2026-08-25 | [glm-5.3-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-5.3-flash) | zai-org/GLM-5.3-Flash | GLM-5.3-Flash-BF16 | `glm` | 503,287 | replaying the set |
 | 2026-08-24 | [qwen3.8-flash-next](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.8-flash-next) | Qwen/Qwen3.8-Flash-Next | autotrust/Qwen3.8-Flash-Next-E384-FP4-Local, nvidia/Qwen3.8-Flash-Next-FP4-Local | `qwen3`, tagged calls | 474,563 | replaying the set |
 | 2026-08-14 | [mathform-8b](https://github.com/smg-project/bellwether/tree/main/fixtures/mathform-8b) | openbmb/MathForm-8B |  | `qwen3` | 583,086 | replaying the set |
 | 2026-08-14 | [ui-mate-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/ui-mate-9b) | tencent/UI-Mate-9B |  | `qwen3`, tagged calls | 474,543 | replaying the set |
@@ -331,7 +334,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-08-05 | [qwen3.8-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.8-27b) | Qwen/Qwen3.8-27B | JetBrains/Qwen3.8-3.6-27B-blend | `qwen3`, tagged calls | 474,563 | replaying the set |
 | 2026-08-04 | [pi-mem-35b-a3b](https://github.com/smg-project/bellwether/tree/main/fixtures/pi-mem-35b-a3b) | JetLM/PI-Mem-35B-A3B |  | `qwen3`, tagged calls | 474,543 | replaying the set |
 | 2026-08-02 | [ling-3.0-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/ling-3.0-flash) | inclusionAI/Ling-3.0-flash | Ling-3.0-flash-fp4, Ling-3.0-flash-Sante | `ling` | 589,298 | replaying the set |
-| 2026-08-01 | [lfm2.5-2.6b-base](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-2.6b-base) | LiquidAI/LFM2.5-2.6B-Base |  | `lfm2.5_single_quoted` | 576,780 | replaying the set |
+| 2026-08-01 | [lfm2.5-2.6b-base](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-2.6b-base) | LiquidAI/LFM2.5-2.6B-Base |  | `lfm2.5_single_quoted` | 576,784 | replaying the set |
 | 2026-08-01 | [nvidia-nemotron-3.5-lightning-30b-a3b-bf16](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotron-3.5-lightning-30b-a3b-bf16) | nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 |  | `qwen3`, tagged calls | 12,829 | replaying the set |
 | 2026-07-31 | [deepseek-v4-flash-0731](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v4-flash-0731) | deepseek-ai/DeepSeek-V4-Flash-0731 |  | `deepseek_v4` | — | awaiting fixtures |
 | 2026-07-28 | [lfm2.5-2.6b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-2.6b) | LiquidAI/LFM2.5-2.6B |  | `lfm2.5` | 12,885 | replaying the set |
@@ -351,14 +354,14 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-07-02 | [harc-qwen2.5-7b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/harc-qwen2.5-7b-instruct) | microsoft/HARC-Qwen2.5-7B-Instruct |  | `qwen2.5` | 576,772 | replaying the set |
 | 2026-07-01 | [cosmos3-edge](https://github.com/smg-project/bellwether/tree/main/fixtures/cosmos3-edge) | nvidia/Cosmos3-Edge |  | `qwen3`, tagged calls | 12,829 | replaying the set |
 | 2026-07-01 | [setox-qwen2.5-3b](https://github.com/smg-project/bellwether/tree/main/fixtures/setox-qwen2.5-3b) | thu-coai/SeTox-Qwen2.5-3B | SeTox-Qwen2.5-7B | `qwen2.5` | 576,772 | replaying the set |
-| 2026-06-24 | [lfm2.5-230m](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-230m) | LiquidAI/LFM2.5-230M |  | `lfm2.5_single_quoted` | 589,669 | replaying the set |
+| 2026-06-24 | [lfm2.5-230m](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-230m) | LiquidAI/LFM2.5-230M |  | `lfm2.5_single_quoted` | 589,673 | replaying the set |
 | 2026-06-24 | [nvidia-nemotron-labs-3-puzzle-75b-a9b-bf16](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotron-labs-3-puzzle-75b-a9b-bf16) | nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16 |  | `qwen3`, tagged calls | 12,829 | replaying the set |
 | 2026-06-22 | [qwen-agentworld-35b-a3b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen-agentworld-35b-a3b) | Qwen/Qwen-AgentWorld-35B-A3B |  | `qwen3`, tagged calls | 474,575 | replaying the set |
 | 2026-06-21 | [tmax-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/tmax-27b) | allenai/tmax-27b |  | `qwen3`, tagged calls | 474,563 | replaying the set |
 | 2026-06-17 | [tmax-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/tmax-2b) | allenai/tmax-2b |  | `qwen3`, tagged calls | 461,722 | replaying the set |
 | 2026-06-16 | [glm-5.2](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-5.2) | zai-org/GLM-5.2 |  | `glm` | 492,391 | replaying the set |
 | 2026-06-16 | [granite-4.0-h-3b-ar](https://github.com/smg-project/bellwether/tree/main/fixtures/granite-4.0-h-3b-ar) | ibm-research/granite-4.0-h-3b-ar |  | `qwen2.5` | 576,772 | replaying the set |
-| 2026-06-16 | [lfm2.5-230m-base](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-230m-base) | LiquidAI/LFM2.5-230M-Base |  | `lfm2.5_single_quoted` | 576,780 | replaying the set |
+| 2026-06-16 | [lfm2.5-230m-base](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-230m-base) | LiquidAI/LFM2.5-230M-Base |  | `lfm2.5_single_quoted` | 576,784 | replaying the set |
 | 2026-06-13 | [kimi-k3](https://github.com/smg-project/bellwether/tree/main/fixtures/kimi-k3) | moonshotai/Kimi-K3 | Kimi-K3.1-Pro, nvidia/Kimi-K3.1-Pro-NVFP4 | `kimi_k3` | 54,430 | ready |
 | 2026-06-12 | [vista-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/vista-9b) | inclusionAI/VISTA-9B | VISTA-4B | `qwen3`, tagged calls | 474,543 | replaying the set |
 | 2026-06-11 | [kimi-k2.7-code](https://github.com/smg-project/bellwether/tree/main/fixtures/kimi-k2.7-code) | moonshotai/Kimi-K2.7-Code |  | `kimi_k2` | 28 | replaying the set |
@@ -400,7 +403,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-04-15 | [qwen3.6-35b-a3b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.6-35b-a3b) | Qwen/Qwen3.6-35B-A3B |  | `qwen3`, tagged calls | 474,563 | replaying the set |
 | 2026-04-14 | [kimi-k2.6](https://github.com/smg-project/bellwether/tree/main/fixtures/kimi-k2.6) | moonshotai/Kimi-K2.6 |  | `kimi_k2` | 24 | replaying the set |
 | 2026-04-09 | [minimax-m2.7](https://github.com/smg-project/bellwether/tree/main/fixtures/minimax-m2.7) | MiniMaxAI/MiniMax-M2.7 |  | `minimax_m2` | 12,829 | replaying the set |
-| 2026-04-08 | [lfm2.5-vl-450m](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-vl-450m) | LiquidAI/LFM2.5-VL-450M |  | `lfm2.5_quoted` | 576,772 | replaying the set |
+| 2026-04-08 | [lfm2.5-vl-450m](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2.5-vl-450m) | LiquidAI/LFM2.5-VL-450M |  | `lfm2.5_quoted` | 576,774 | replaying the set |
 | 2026-04-06 | [granite-4.1-3b](https://github.com/smg-project/bellwether/tree/main/fixtures/granite-4.1-3b) | ibm-granite/granite-4.1-3b | granite-4.1-30b | `qwen2.5` | 576,772 | replaying the set |
 | 2026-04-04 | [exaone-4.5-33b](https://github.com/smg-project/bellwether/tree/main/fixtures/exaone-4.5-33b) | LGAI-EXAONE/EXAONE-4.5-33B |  | `qwen3` | 503,634 | replaying the set |
 | 2026-04-03 | [glm-5.1](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-5.1) | zai-org/GLM-5.1 |  | `glm` | 163,748 | replaying the set |
@@ -430,7 +433,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-03-01 | [areal-sea-235b-a22b](https://github.com/smg-project/bellwether/tree/main/fixtures/areal-sea-235b-a22b) | inclusionAI/AReaL-SEA-235B-A22B | AReaL-tau2-merge-sft-235B | `qwen3` | 554,276 | replaying the set |
 | 2026-02-28 | [qwen3.5-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.5-2b) | Qwen/Qwen3.5-2B | ATH-MaaS/OvisOCR2, Qwen3.5-0.8B | `qwen3`, tagged calls | 461,722 | replaying the set |
 | 2026-02-27 | [qwen3.5-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.5-9b) | Qwen/Qwen3.5-9B | microsoft/FrogNano-4B-2609, microsoft/UserRepGen-4B, Qwen3.5-4B | `qwen3`, tagged calls | 474,543 | replaying the set |
-| 2026-02-24 | [lfm2-24b-a2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-24b-a2b) | LiquidAI/LFM2-24B-A2B |  | `lfm2.5` | 589,657 | replaying the set |
+| 2026-02-24 | [lfm2-24b-a2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-24b-a2b) | LiquidAI/LFM2-24B-A2B |  | `lfm2.5` | 589,662 | replaying the set |
 | 2026-02-24 | [qwen3.5-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.5-27b) | Qwen/Qwen3.5-27B |  | `qwen3`, tagged calls | 54,179 | ready |
 | 2026-02-24 | [qwen3.5-35b-a3b](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.5-35b-a3b) | Qwen/Qwen3.5-35B-A3B | Qwen3.5-122B-A10B, Qwen3.5-397B-A17B, xlangai/Qwen-CUA, xlangai/RoboFine-VLM-397B-A17B | `qwen3`, tagged calls | 474,543 | replaying the set |
 | 2026-02-20 | [olmo-hybrid-instruct-dpo-7b](https://github.com/smg-project/bellwether/tree/main/fixtures/olmo-hybrid-instruct-dpo-7b) | allenai/Olmo-Hybrid-Instruct-DPO-7B |  | `olmo3` | 570,199 | replaying the set |
@@ -488,7 +491,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-11-23 | [sage-mm-qwen3-vl-4b-sft-rl](https://github.com/smg-project/bellwether/tree/main/fixtures/sage-mm-qwen3-vl-4b-sft-rl) | allenai/SAGE-MM-Qwen3-VL-4B-SFT_RL | SAGE-MM-Qwen3-VL-8B-SFT_RL | `qwen3` | 576,772 | replaying the set |
 | 2025-11-23 | [sage-mm-qwen3-vl-8b-sft](https://github.com/smg-project/bellwether/tree/main/fixtures/sage-mm-qwen3-vl-8b-sft) | allenai/SAGE-MM-Qwen3-VL-8B-SFT | SAGE-MM-Qwen3-VL-4B-SFT | `qwen3` | 576,772 | replaying the set |
 | 2025-11-21 | [spatial-ssrl-qwen3vl-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/spatial-ssrl-qwen3vl-4b) | internlm/Spatial-SSRL-Qwen3VL-4B |  | `qwen3` | 576,772 | replaying the set |
-| 2025-11-19 | [olmo-3-7b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/olmo-3-7b-instruct) | allenai/Olmo-3-7B-Instruct |  | `olmo3` | 570,207 | replaying the set |
+| 2025-11-19 | [olmo-3-7b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/olmo-3-7b-instruct) | allenai/Olmo-3-7B-Instruct |  | `olmo3` | 570,209 | replaying the set |
 | 2025-11-17 | [hermes-4.3-36b](https://github.com/smg-project/bellwether/tree/main/fixtures/hermes-4.3-36b) | NousResearch/Hermes-4.3-36B |  | `qwen2.5` | 576,772 | replaying the set |
 | 2025-11-04 | [kimi-k2-thinking](https://github.com/smg-project/bellwether/tree/main/fixtures/kimi-k2-thinking) | moonshotai/Kimi-K2-Thinking |  | `kimi_k2` | 23 | replaying the set |
 | 2025-10-31 | [dots.ocr.base](https://github.com/smg-project/bellwether/tree/main/fixtures/dots.ocr.base) | dots-studio/dots.ocr.base |  | `plain` | 328,662 | replaying the set |
@@ -541,7 +544,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-09-09 | [qwen3-next-80b-a3b-thinking](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3-next-80b-a3b-thinking) | Qwen/Qwen3-Next-80B-A3B-Thinking |  | `qwen3` | 554,276 | replaying the set |
 | 2025-09-08 | [ernie-4.5-21b-a3b-thinking](https://github.com/smg-project/bellwether/tree/main/fixtures/ernie-4.5-21b-a3b-thinking) | baidu/ERNIE-4.5-21B-A3B-Thinking |  | — | — | pending |
 | 2025-09-03 | [kimi-k2-instruct-0905](https://github.com/smg-project/bellwether/tree/main/fixtures/kimi-k2-instruct-0905) | moonshotai/Kimi-K2-Instruct-0905 |  | `kimi_k2` | 19 | replaying the set |
-| 2025-09-03 | [lfm2-1.2b-rag](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-1.2b-rag) | LiquidAI/LFM2-1.2B-RAG |  | `lfm2.5` | 328,662 | replaying the set |
+| 2025-09-03 | [lfm2-1.2b-rag](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-1.2b-rag) | LiquidAI/LFM2-1.2B-RAG |  | `lfm2.5` | 328,665 | replaying the set |
 | 2025-09-03 | [lfm2-350m-extract](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-350m-extract) | LiquidAI/LFM2-350M-Extract | LFM2-1.2B-Extract, LFM2-1.2B-Tool, LFM2-350M-ENJP-MT | `lfm2.5` | 328,662 | replaying the set |
 | 2025-09-01 | [apertus-70b-instruct-2509](https://github.com/smg-project/bellwether/tree/main/fixtures/apertus-70b-instruct-2509) | swiss-ai/Apertus-70B-Instruct-2509 |  | — | 137,178 | pending |
 | 2025-08-30 | [hermes-4-14b](https://github.com/smg-project/bellwether/tree/main/fixtures/hermes-4-14b) | NousResearch/Hermes-4-14B |  | `qwen2.5` | 576,780 | replaying the set |
@@ -550,7 +553,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-08-25 | [internvl3-5-30b-a3b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/internvl3-5-30b-a3b-instruct) | OpenGVLab/InternVL3_5-30B-A3B-Instruct | InternVL3_5-241B-A28B-Instruct, InternVL3_5-241B-A28B-Pretrained, InternVL3_5-30B-A3B-Pretrained | `qwen3` | 583,086 | replaying the set |
 | 2025-08-25 | [internvl3-5-8b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/internvl3-5-8b-instruct) | OpenGVLab/InternVL3_5-8B-Instruct | InternVL3_5-14B-Instruct, InternVL3_5-14B-Pretrained, InternVL3_5-1B-Instruct, InternVL3_5-1B-Pretrained, InternVL3_5-2B-Instruct, InternVL3_5-2B-Pretrained, InternVL3_5-38B-Instruct, InternVL3_5-38B-Pretrained, InternVL3_5-4B-Instruct, InternVL3_5-4B-Pretrained, InternVL3_5-8B-Pretrained | `qwen3` | 583,086 | replaying the set |
 | 2025-08-25 | [lfm2-350m-math](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-350m-math) | LiquidAI/LFM2-350M-Math |  | `lfm2.5` | 328,662 | replaying the set |
-| 2025-08-21 | [deepseek-v3.1](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v3.1) | deepseek-ai/DeepSeek-V3.1 | DeepSeek-V3.1-Base, tencent/DeepSeek-V3.1-Terminus-W4AFP8 | `deepseek_v3.1` | 19,300 | replaying the set |
+| 2025-08-21 | [deepseek-v3.1](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v3.1) | deepseek-ai/DeepSeek-V3.1 | DeepSeek-V3.1-Base, tencent/DeepSeek-V3.1-Terminus-W4AFP8 | `deepseek_v3.1` | 19,304 | replaying the set |
 | 2025-08-20 | [llama-3.1-nemotron-safety-guard-8b-v3](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-3.1-nemotron-safety-guard-8b-v3) | nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3 |  | `json` | 458,185 | replaying the set |
 | 2025-08-20 | [seed-oss-36b-base](https://github.com/smg-project/bellwether/tree/main/fixtures/seed-oss-36b-base) | ByteDance-Seed/Seed-OSS-36B-Base |  | `seed_oss` | 495,977 | replaying the set |
 | 2025-08-20 | [seed-oss-36b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/seed-oss-36b-instruct) | ByteDance-Seed/Seed-OSS-36B-Instruct | Seed-OSS-36B-Base-woSyn | `seed_oss` | 495,995 | replaying the set |
@@ -584,7 +587,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-07-11 | [kimi-k2-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/kimi-k2-instruct) | moonshotai/Kimi-K2-Instruct |  | `kimi_k2` | 19 | replaying the set |
 | 2025-07-11 | [video-xl-2-stage3](https://github.com/smg-project/bellwether/tree/main/fixtures/video-xl-2-stage3) | BAAI/Video-XL-2-Stage3 |  | `qwen2.5` | 576,772 | replaying the set |
 | 2025-07-10 | [a.x-3.1-light](https://github.com/smg-project/bellwether/tree/main/fixtures/a.x-3.1-light) | skt/A.X-3.1-Light |  | `qwen2.5` | 576,772 | replaying the set |
-| 2025-07-10 | [lfm2-1.2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-1.2b) | LiquidAI/LFM2-1.2B | LFM2-350M, LFM2-700M | `lfm2.5` | 576,772 | replaying the set |
+| 2025-07-10 | [lfm2-1.2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-1.2b) | LiquidAI/LFM2-1.2B | LFM2-350M, LFM2-700M | `lfm2.5` | 576,776 | replaying the set |
 | 2025-07-02 | [a.x-4.0](https://github.com/smg-project/bellwether/tree/main/fixtures/a.x-4.0) | skt/A.X-4.0 |  | `qwen2.5` | 576,772 | replaying the set |
 | 2025-07-02 | [a.x-4.0-light](https://github.com/smg-project/bellwether/tree/main/fixtures/a.x-4.0-light) | skt/A.X-4.0-Light |  | `qwen2.5` | 576,772 | replaying the set |
 | 2025-07-02 | [tar-1.5b](https://github.com/smg-project/bellwether/tree/main/fixtures/tar-1.5b) | ByteDance-Seed/Tar-1.5B |  | `qwen2.5` | 576,772 | replaying the set |
@@ -640,7 +643,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-04-02 | [llama-4-scout-17b-16e](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-4-scout-17b-16e) | meta-llama/Llama-4-Scout-17B-16E |  | — | 576,758 | pending |
 | 2025-04-02 | [llama-4-scout-17b-16e-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-4-scout-17b-16e-instruct) | meta-llama/Llama-4-Scout-17B-16E-Instruct |  | `llama4` | 576,438 | replaying the set |
 | 2025-04-01 | [llama-4-maverick-17b-128e-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-4-maverick-17b-128e-instruct) | meta-llama/Llama-4-Maverick-17B-128E-Instruct | Llama-4-Maverick-17B-128E-Instruct-FP8 | `llama4` | 576,438 | replaying the set |
-| 2025-03-27 | [llama-xlam-2-8b-fc-r](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-xlam-2-8b-fc-r) | Salesforce/Llama-xLAM-2-8b-fc-r |  | `xlam` | 483,069 | replaying the set |
+| 2025-03-27 | [llama-xlam-2-8b-fc-r](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-xlam-2-8b-fc-r) | Salesforce/Llama-xLAM-2-8b-fc-r |  | `xlam` | 483,073 | replaying the set |
 | 2025-03-27 | [xlam-2-1b-fc-r](https://github.com/smg-project/bellwether/tree/main/fixtures/xlam-2-1b-fc-r) | Salesforce/xLAM-2-1b-fc-r |  | `xlam` | 483,066 | replaying the set |
 | 2025-03-26 | [granite-speech-3.2-8b](https://github.com/smg-project/bellwether/tree/main/fixtures/granite-speech-3.2-8b) | ibm-granite/granite-speech-3.2-8b |  | — | 328,662 | pending |
 | 2025-03-25 | [llama-xlam-2-70b-fc-r](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-xlam-2-70b-fc-r) | Salesforce/Llama-xLAM-2-70b-fc-r |  | `xlam` | 483,062 | replaying the set |

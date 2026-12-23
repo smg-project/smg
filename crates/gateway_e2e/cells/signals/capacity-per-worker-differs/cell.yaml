@@ -1,0 +1,47 @@
+shows: Two workers stating 1 and 3 slots take exactly 1 and 3 sends, and the next request is shed.
+
+workers:
+  # 64 decode passes of 3 seconds: every open request stays in flight.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
+
+script:
+  # One waiting request marks the report that carries the slots.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, values: [{ name: slots, value: 1, unit: requests }] } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 1, values: [{ name: slots, value: 3, unit: requests }] } }
+  - until:
+      report_read: { worker: a, waiting: 1 }
+  - until:
+      report_read: { worker: b, waiting: 1 }
+  # One send a step, so each placement counts the sends before it.
+  - send:
+      as: first
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send:
+      as: second
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send:
+      as: third
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send:
+      as: fourth
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send: { as: over }
+
+expect:
+  - received: { a: 1, b: 3 }
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 5

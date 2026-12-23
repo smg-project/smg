@@ -1,0 +1,27 @@
+shows: A tenant's priority places its requests that state none in its band, while another tenant's stay in the default band.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1 and 2: a priority given to the wrong tenant would move a
+  # total.
+  - send: { as: acme, count: 1, headers: { x-smg-tenant-id: acme } }
+  - send: { as: other, count: 2, headers: { x-smg-tenant-id: other } }
+
+expect:
+  - answers: { of: acme, status: 200 }
+  - answers: { of: other, status: 200 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "100", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "0", result: passed }
+      is: 2
+  - received: { a: 3 }

@@ -1,0 +1,54 @@
+shows: Under a bare consistent-hash scorer every request of one session key lands on the one worker the key hashes to, and sixty keys reach all three workers.
+
+workers:
+  # Three passes of 100 ms a request: the six requests of a key overlap.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: c
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # Past the rule's cap of one, each request is placed by the profile
+  # again: only the ring sends all six back to the key's worker.
+  - send:
+      as: alpha
+      count: 6
+      at_once: true
+      headers: { x-session-id: alpha }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: beta
+      count: 6
+      at_once: true
+      headers: { x-session-id: beta }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: gamma
+      count: 6
+      at_once: true
+      headers: { x-session-id: gamma }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  # Sixty keys, one request each: the ring spreads them over its members.
+  - send:
+      as: spread
+      count: 60
+      headers: { x-session-id: "key-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Least requests in flight would spread each key's six requests.
+  - answers: { of: alpha, status: 200, one_worker: true }
+  - answers: { of: beta, status: 200, one_worker: true }
+  - answers: { of: gamma, status: 200, one_worker: true }
+  # Ring shares vary with the workers' ports: a worker misses all sixty
+  # keys with a chance under one in a billion.
+  - answers:
+      of: spread
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 }, c: { min: 1 } }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 78

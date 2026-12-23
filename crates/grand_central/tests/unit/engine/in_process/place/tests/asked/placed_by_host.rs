@@ -1,26 +1,17 @@
-//! Cases of the count of requests a host under a controller placed by its
-//! own engine (`smg_policy_placed_without_controller_total`): one for each reason its
-//! asked call hands a request to that engine. A request placed by its
-//! answer, a refusal and a host that asks no controller count nothing.
-
 use super::{
     held_lists::{held_pair, pair_held},
     *,
 };
 use crate::engine::ByHost;
 
-/// The family's name, as the host's page writes it.
 const FAMILY: &str = "smg_policy_placed_without_controller_total";
 
-/// The host's page, as a scrape reads it.
 fn page(host: &Host) -> String {
     let mut out = String::new();
     host.engine.render_series(&mut out);
     out
 }
 
-/// The count the host's page reads under `reason`: 0 where it writes no
-/// such row.
 fn by_host(host: &Host, reason: &str) -> u64 {
     let row = format!("{FAMILY}{{reason=\"{reason}\"}} ");
     let page = page(host);
@@ -28,8 +19,6 @@ fn by_host(host: &Host, reason: &str) -> u64 {
     count.map_or(0, |count| count.parse().expect("a count"))
 }
 
-/// Whether the host's page writes the family: its two head lines once, and
-/// no row under another reason than `reasons`.
 fn written(host: &Host, reasons: &[&str]) -> bool {
     let page = page(host);
     let heads = [
@@ -48,12 +37,6 @@ fn written(host: &Host, reasons: &[&str]) -> bool {
     heads.iter().all(once) && rows.clone().count() == reasons.len() && rows.into_iter().all(listed)
 }
 
-/// A request the call asks of no controller by its own rule counts under
-/// `not-asked` where the host's engine places it: a pair held to one
-/// runtime whose two lists name their held workers by no one number, once
-/// for its two sides. One over no list, which that engine refuses, counts
-/// nothing, and neither does the engine's own call: a host that asks no
-/// controller writes no such family.
 #[tokio::test(start_paused = true)]
 async fn not_asked_counts_a_request_the_call_asks_of_no_controller() {
     let mut peer = Peer::speaking(4, 3);
@@ -78,8 +61,6 @@ async fn not_asked_counts_a_request_the_call_asks_of_no_controller() {
     assert!(written(host, &["not-asked"]));
 }
 
-/// A request whose link holds no session at the ask counts under
-/// `no-session`.
 #[tokio::test(start_paused = true)]
 async fn no_session_counts_a_request_whose_link_holds_none() {
     let mut peer = Peer::new(1);
@@ -92,7 +73,6 @@ async fn no_session_counts_a_request_whose_link_holds_none() {
     assert!(written(&host, &["no-session"]));
 }
 
-/// An ask with no answer within its wait counts under `late`.
 #[tokio::test(start_paused = true)]
 async fn late_counts_an_ask_with_no_answer_in_its_wait() {
     let mut peer = Peer::new(1);
@@ -106,9 +86,6 @@ async fn late_counts_an_ask_with_no_answer_in_its_wait() {
     assert!(written(&host, &["late"]));
 }
 
-/// A request its controller leaves to its host counts under `busy`,
-/// whatever reason and wait the answer names. A pick placed on the worker
-/// it names, a controller's shed and its queue count nothing.
 #[tokio::test(start_paused = true)]
 async fn busy_counts_a_request_its_controller_leaves_to_its_host() {
     let mut peer = Peer::new(8);
@@ -158,7 +135,6 @@ async fn busy_counts_a_request_its_controller_leaves_to_its_host() {
     assert!(written(&host, &["busy"]));
 }
 
-/// An ask on a stream that holds no credit counts under `no-credit`.
 #[tokio::test(start_paused = true)]
 async fn no_credit_counts_an_ask_on_a_stream_with_none() {
     let mut peer = Peer::new(1);
@@ -177,9 +153,6 @@ async fn no_credit_counts_an_ask_on_a_stream_with_none() {
     assert!(written(&host, &["no-credit"]));
 }
 
-/// A pair whose prefills are all full counts nothing while it waits for a
-/// slot. The request sent from the slot counts, under the reason its host
-/// states from the first ask.
 #[tokio::test(start_paused = true)]
 async fn late_counts_a_pair_that_waits_for_a_prefill_slot_when_it_is_placed() {
     let mut peer = Peer::new(1);
@@ -210,9 +183,6 @@ async fn late_counts_a_pair_that_waits_for_a_prefill_slot_when_it_is_placed() {
     assert_eq!(by_host(&pair.host, "late"), 1, "sent from the slot");
 }
 
-/// A request its host asks of the engine again behind a miss counts under
-/// the miss's reason where it is sent, and not at its selection; one that
-/// states none counts nothing.
 #[tokio::test(start_paused = true)]
 async fn the_engines_own_call_counts_the_miss_its_request_states() {
     let mut peer = Peer::new(1);
@@ -231,7 +201,6 @@ async fn the_engines_own_call_counts_the_miss_its_request_states() {
     assert!(written(&host, &["no-session"]));
 }
 
-/// An ask under an id whose answer is still due counts under `in-flight`.
 #[tokio::test(start_paused = true)]
 async fn in_flight_counts_an_ask_under_an_id_still_out() {
     let mut peer = Peer::new(2);
@@ -246,7 +215,6 @@ async fn in_flight_counts_an_ask_under_an_id_still_out() {
     assert!(written(&host, &["in-flight"]));
 }
 
-/// An ask whose answer could not be read counts under `unsent`.
 #[tokio::test(start_paused = true)]
 async fn unsent_counts_an_ask_that_could_not_leave() {
     let mut peer = Peer::new(1);
@@ -260,9 +228,6 @@ async fn unsent_counts_an_ask_that_could_not_leave() {
     assert!(written(&host, &["unsent"]));
 }
 
-/// An answer held past its lease's dispatch deadline counts under
-/// `past-deadline`: a single request once, and a pair once for its two
-/// sides.
 #[tokio::test(start_paused = true)]
 async fn past_deadline_counts_an_answer_held_past_its_lease() {
     let mut peer = Peer::new(2);
@@ -286,7 +251,6 @@ async fn past_deadline_counts_an_answer_held_past_its_lease() {
     assert!(written(&pair.host, &["past-deadline"]));
 }
 
-/// An answer none of whose targets holds counts under `no-target-held`.
 #[tokio::test(start_paused = true)]
 async fn no_target_held_counts_an_answer_none_of_whose_targets_holds() {
     let mut peer = Peer::new(1);
@@ -299,4 +263,44 @@ async fn no_target_held_counts_an_answer_none_of_whose_targets_holds() {
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
     assert_eq!(by_host(&host, "no-target-held"), 1);
     assert!(written(&host, &["no-target-held"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_from_a_host_placed_unleased_request_keeps_its_count_and_tells_its_end() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::of(preset("power_of_two"), 3, &peer);
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(placement.owes_events() && !placement.leased());
+    assert!(placement.decode.is_none() && placement.routing_key.is_none());
+    let next = host.engine.own_id().0;
+    let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+    let at = host
+        .workers
+        .iter()
+        .position(listed)
+        .expect("a listed worker");
+    let taken = placement.id();
+    let counted = || unleased::counted(host.engine, taken).0[0];
+
+    let placed = Placed::try_from(placement).expect("single placement");
+    assert_eq!(by_host(&host, "busy"), 0, "selection alone counts nothing");
+    placed.take_count().count();
+    placed.take_count().count();
+    assert_eq!(by_host(&host, "busy"), 1, "take_count counts once");
+    assert!(written(&host, &["busy"]));
+
+    let guard = placed.guard_keeping_end(None);
+    assert_eq!(counted(), 1, "the send is counted once");
+    assert!(silent(&mut peer), "no dispatch is said");
+    placed.ended(200, || true);
+    drop(guard);
+
+    let told = told_of(report(&mut peer).await);
+    assert_eq!(told.served, host.rows[at].0);
+    assert_eq!(told.lease_id, next - 1, "one of the engine's count");
+    assert_eq!(counted(), 1, "an end counts nothing more");
+    assert!(silent(&mut peer));
 }

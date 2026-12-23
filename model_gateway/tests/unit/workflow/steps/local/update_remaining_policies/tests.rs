@@ -13,8 +13,6 @@ use crate::{
 
 const MODEL: &str = "llama-3";
 
-/// An app context whose policy for [`MODEL`] is cache-aware with an empty
-/// tree: the registry made the policy, nothing routed a worker through it.
 fn context_with_cache_aware_model() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .policy(PolicyConfig::RoundRobin)
@@ -26,7 +24,6 @@ fn context_with_cache_aware_model() -> Arc<AppContext> {
     app_context
 }
 
-/// The worker URLs the model's cache-aware tree routes to.
 fn tree(app_context: &AppContext) -> Vec<String> {
     let policy = app_context
         .policy_registry
@@ -37,9 +34,6 @@ fn tree(app_context: &AppContext) -> Vec<String> {
         .tree_tenants_for_test(MODEL)
 }
 
-/// The step routes the model's remaining workers through its cache-aware
-/// tree: with one worker gone from the registry, the tree holds the one
-/// that stays and never learns the one that left.
 #[tokio::test]
 async fn the_step_routes_the_remaining_workers_through_the_cache_aware_tree() {
     let app_context = context_with_cache_aware_model();

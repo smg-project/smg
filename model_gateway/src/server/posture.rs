@@ -1,15 +1,5 @@
-//! The gateway's authentication posture, named once at startup.
-//!
-//! Nothing is authenticated unless a key is configured: the admin and
-//! worker-management routes, the serving routes and the metrics listener
-//! all answer whoever can reach them. That default keeps a local start to
-//! one command, but a deployment that reaches it by omission should learn
-//! so from its first log lines, not from an audit. One WARN record names
-//! every open surface and the flag that closes it.
-//!
-//! A keyed start names where its secrets came from instead: the command
-//! line, the environment or a file. One INFO record carries the sources;
-//! no record carries a value.
+//! The gateway's authentication posture, named once at startup; nothing is authenticated unless a
+//! key is configured.
 
 use std::net::SocketAddr;
 
@@ -21,19 +11,13 @@ use crate::{middleware::AuthConfig, observability::metrics::PrometheusConfig};
 /// Where a secret (a serving key, a store URL) was read from at start-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretSource {
-    /// Given on the command line.
     Flag,
-    /// Read from an environment variable.
     Environment,
-    /// Read from a file the command line or the environment named.
     File,
-    /// Given as a value by the launcher that started this gateway, from
-    /// its flag or its environment, which the binding does not see.
     Launcher,
 }
 
 impl SecretSource {
-    /// The one word the start-up record uses.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Flag => "flag",
@@ -44,25 +28,17 @@ impl SecretSource {
     }
 }
 
-/// The sources of the secrets a start was given, for the start-up record;
-/// `None` is a secret that was not given. The values are not here: the
-/// record names sources alone.
+/// The sources of the secrets a start was given; `None` is a secret that was not given.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SecretSources {
-    /// The shared serving API key.
     pub api_key: Option<SecretSource>,
-    /// The per-tenant serving keys, with how many entries the source held.
     pub tenant_api_keys: Option<(SecretSource, usize)>,
-    /// The control-plane API keys, with how many entries the source held.
     pub control_plane_api_keys: Option<(SecretSource, usize)>,
-    /// The PostgreSQL connection URL.
     pub postgres_db_url: Option<SecretSource>,
-    /// The Redis connection URL.
     pub redis_url: Option<SecretSource>,
 }
 
 impl SecretSources {
-    /// Whether any secret was given.
     pub fn any(&self) -> bool {
         self.api_key.is_some()
             || self.tenant_api_keys.is_some()
@@ -72,14 +48,9 @@ impl SecretSources {
     }
 }
 
-/// The headline of the sources record.
 pub(crate) const SOURCES_HEADLINE: &str =
     "CREDENTIAL SOURCES: where this start read its secrets (the values are never logged)";
 
-/// Logs the sources record, one INFO, when a secret was given: one field per
-/// secret naming its source, `flag`, `env`, `file` or `launcher`, and whether the key
-/// files are watched for changes (`secrets_auto_reload`: `off`, or `on` with
-/// the names of the settings whose files are watched).
 pub(crate) fn log_secret_sources(sources: &SecretSources, secrets_auto_reload: &str) {
     if !sources.any() {
         return;
@@ -100,14 +71,9 @@ pub(crate) fn log_secret_sources(sources: &SecretSources, secrets_auto_reload: &
     );
 }
 
-/// The headline of the gated-routes record.
 pub(crate) const GATED_HEADLINE: &str =
     "GATED CONTROL-PLANE ROUTES: mounted only behind control-plane authentication";
 
-/// Logs the gated-routes record, one INFO: whether the routes that exist
-/// only behind control-plane authentication are mounted on this start,
-/// and which they are, so an operator reading a 404 for one of them
-/// finds the reason in the start-up log.
 pub(crate) fn log_gated_routes(control_plane_auth: bool, routes: &[(&str, &str)]) {
     let routes = routes
         .iter()
@@ -126,36 +92,26 @@ pub(crate) fn log_gated_routes(control_plane_auth: bool, routes: &[(&str, &str)]
     }
 }
 
-/// The planes a start leaves open, judged the way `build_app` guards them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OpenSurfaces {
-    /// The admin and worker-management routes answer without a credential:
-    /// no control-plane auth and no shared `--api-key` to fall back to.
-    /// Tenant keys alone close them (every request is denied), so they do
-    /// not count as open.
+    /// Tenant keys alone close the admin routes (every request is denied), so they do not count as
+    /// open.
     pub control_plane: bool,
-    /// The serving routes answer without a credential.
     pub data_plane: bool,
-    /// The mesh listener, when the mesh runs without TLS: it gossips
-    /// membership and state with any peer that connects.
+    /// The mesh listener, when the mesh runs without TLS: it gossips with any peer that connects.
     pub mesh_without_tls: Option<SocketAddr>,
 }
 
 impl OpenSurfaces {
-    /// `control_plane_auth` says whether control-plane auth (API keys or
-    /// JWT) initialised; `serving_auth` and `admin_auth` are the serving
-    /// check and the admin routes' shared-key fallback; `mesh` is the mesh
-    /// configuration of this start, if any.
     pub(crate) fn judge(
         serving_auth: &AuthConfig,
         admin_auth: &AuthConfig,
         control_plane_auth: bool,
         mesh: Option<&MeshServerConfig>,
     ) -> Self {
-        // Mirrors `build_app`: control-plane auth guards the admin routes;
-        // without it, tenant keys without a shared key deny every request;
-        // otherwise the shared-key check runs, which passes everything when
-        // there is no key at all.
+        // Mirrors `build_app`: control-plane auth guards the admin routes; without it, tenant keys
+        // without a shared key deny every request, else the shared-key check passes all when no key
+        // is set.
         let control_plane =
             !control_plane_auth && !admin_auth.is_enabled() && !serving_auth.is_enabled();
         Self {
@@ -172,14 +128,9 @@ impl OpenSurfaces {
     }
 }
 
-/// The headline of the record; the fields name the surfaces.
 pub(crate) const HEADLINE: &str = "SECURITY POSTURE: this gateway runs without authentication; \
                                   every surface named here answers any caller that can reach it";
 
-/// The warning for an open start: one field per open surface, each naming
-/// the routes and the flag that closes them. `None` when both planes are
-/// keyed. The metrics listener has no authentication of its own, so it is
-/// named whenever the record is emitted, with the binding to narrow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostureWarning {
     pub control_plane: Option<String>,
@@ -197,8 +148,7 @@ pub(crate) fn open_posture_warning(
     }
     let mut control_plane_parts = Vec::new();
     if open.control_plane {
-        // With an admin listener the routes answer there alone: the record
-        // names it, so the address to fence is the one in the record.
+        // With an admin listener the routes answer there alone, so the record names its address.
         let listener = admin_listener.map_or_else(String::new, |addr| {
             format!(" (on the admin listener {addr})")
         });
@@ -227,7 +177,6 @@ pub(crate) fn open_posture_warning(
             .to_string()
     });
     let metrics_listener = metrics.map(|metrics| {
-        // An IPv6 host is bracketed so the address reads as one token.
         let host = if metrics.host.contains(':') {
             format!("[{}]", metrics.host)
         } else {
@@ -247,8 +196,6 @@ pub(crate) fn open_posture_warning(
     })
 }
 
-/// Logs the record, one WARN, when a plane is open. `admin_listener` is the
-/// admin listener's address when the control plane has one.
 pub(crate) fn log_open_posture(
     serving_auth: &AuthConfig,
     admin_auth: &AuthConfig,

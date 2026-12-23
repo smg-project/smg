@@ -1,18 +1,8 @@
-//! The tickets a controller's file holds for its gateways: the turns it
-//! lists for a gateway and tells a session that starts, what leaves with
-//! a ticket or with a gateway let go, a call that is lent an earlier
-//! document and the door's one ask more, a gateway's own request at its
-//! turn, and a session's take of the leases named to be put out.
-
 #[cfg(feature = "controller")]
 use std::{sync::mpsc, thread};
 
 use super::*;
 
-/// A ticket's turn is listed for the gateway that holds it, in the order
-/// the turns come, and the list's word ends the wait of that gateway's
-/// session. The list is taken once. A host's own ticket is listed
-/// nowhere: its host waits on the ticket.
 #[tokio::test]
 async fn a_turn_is_listed_for_the_gateway_that_holds_its_ticket() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -38,8 +28,7 @@ async fn a_turn_is_listed_for_the_gateway_that_holds_its_ticket() {
     assert!(locals.take().is_empty(), "a host's own ticket");
 }
 
-/// A ticket whose turn comes where a later document is put in force is
-/// listed for its gateway too: the later document holds its band no more.
+/// Get the list before the new spec stops holding this band. A new session would replay the turn.
 #[test]
 fn a_turn_at_a_later_document_is_listed_for_its_gateway() {
     let (tickets, before, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -53,7 +42,6 @@ fn a_turn_at_a_later_document_is_listed_for_its_gateway() {
         floor: -50,
         ..Pool::with_room(0)
     };
-    // The list is held ahead: a session that starts lists a turn anew.
     let turns = tickets.turned_of(north);
     tickets
         .pushing()
@@ -61,12 +49,6 @@ fn a_turn_at_a_later_document_is_listed_for_its_gateway() {
     assert_eq!(turns.take(), [id]);
 }
 
-/// A session that starts is told every turn that stands for its gateway,
-/// in the order the turns came, and its wait ends at once. A session
-/// before it may have taken a turn that its stream never carried. A turn
-/// that was given up is listed no more, and one that came since is told
-/// behind the turns that stood before it. A ticket that waits and
-/// another gateway's turn are not listed.
 #[tokio::test]
 async fn a_session_that_starts_is_told_every_turn_that_stands() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -80,11 +62,8 @@ async fn a_session_that_starts_is_told_every_turn_that_stands() {
     let _theirs = held(tickets.admit(&of(south, 3), spec.pool(), &spec, now));
     spec.pool().free.set(3);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    // The three turns took the room: the next request waits.
     let waits = held(tickets.admit(&of(north, 4), spec.pool(), &spec, now));
     let patience = Duration::from_secs(5);
-    // The session that stands is woken and takes the list. Its stream
-    // ends with the frame.
     let stood = tickets.turned_of(north);
     let said = tokio::time::timeout(patience, stood.told()).await;
     said.expect("the list's word was said");
@@ -95,19 +74,11 @@ async fn a_session_that_starts_is_told_every_turn_that_stands() {
     said.expect("the word is said for the session that starts");
     assert_eq!(turns.take(), [first, second], "every turn that stands");
 
-    // The room the first gives up is the waiting ticket's. Its turn is
-    // listed as it comes, and the turn that stood before it is told ahead.
     tickets.give_up(first, &spec, now);
     let turns = tickets.turned_of(north).take();
     assert_eq!(turns, [second, waits], "in the order the turns came");
 }
 
-/// A gateway's list holds no ticket that left the file, whatever a
-/// session takes of it. Here no session takes a turn. Each ticket whose
-/// turn came leaves the list where it leaves the file: by its host's
-/// give-up, by the ask that takes its turn, and at the upkeep's pass
-/// behind a turn that no ask followed. The list then holds the one turn
-/// that stands.
 #[test]
 fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -119,23 +90,18 @@ fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     };
     let waits = |seed, at| held(tickets.admit(&theirs(seed), spec.pool(), &spec, at));
     let ids = [1, 2, 3].map(|seed| waits(seed, now));
-    // The list is the gateway's from here, and no session takes it.
     let turns = tickets.turned_of(north);
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
 
-    // Given up: the room it frees is the third ticket's, a moment later.
     tickets.give_up(ids[0], &spec, later);
     assert_eq!(stands(&tickets, ids[2]), Some(Wait::Now));
-    // Asked again at its turn: the request passes, and its ticket leaves.
     let asks = Asked {
         ticket: Some(ids[1]),
         ..theirs(2)
     };
     let passed = tickets.admit(&asks, spec.pool(), &spec, later);
     assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
-    // A fourth request waits. The upkeep ends the third ticket's turn,
-    // which no ask followed, and the fourth takes the room.
     let fourth = waits(4, later);
     tickets.sweep(&spec, later + DISPATCH_TTL);
     let left = ids.map(|id| tickets.waiter(id).is_none());
@@ -143,16 +109,6 @@ fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     assert_eq!(turns.take(), [fourth], "and the list with it");
 }
 
-/// A gateway that its controller lets go takes its tickets with it. One
-/// that waits leaves its order, one whose turn stood booked ends its
-/// booking, and the list of its turns goes. The room that opens is the
-/// next ticket's, another gateway's.
-///
-/// The list goes behind the tickets. A ticket that leaves can give the
-/// gateway's next ticket its turn, which is listed until that one leaves
-/// too. The case runs with the turn on the gateway's first ticket and
-/// then on its second: whichever the file yields first, one run has the
-/// turned ticket leave ahead of the waiting one.
 #[test]
 fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     for second in [-100, -10] {
@@ -190,12 +146,6 @@ fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     }
 }
 
-/// A session that says its gateway holds nothing lets the gateway's
-/// tickets go as a gateway that is let go does, and the gateway stays
-/// ([`Tickets::let_go_unless`]). A session that a newer one replaced takes
-/// none off: each ticket stands in its place, with its turn's booking and
-/// the list of the gateway's turns, and no end is counted. The call is
-/// taken all the same: its caller asks no second time.
 #[test]
 fn a_replaced_sessions_word_takes_no_ticket_off() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -225,11 +175,6 @@ fn a_replaced_sessions_word_takes_no_ticket_off() {
     assert_eq!(spec.pool().booked.get(), 0, "no part stays booked");
 }
 
-/// The gateway of a session that says it holds nothing stays, and so does
-/// the list of its turns ([`Tickets::let_go_unless`]). Each ticket that
-/// leaves takes its own place off the list. A session that took the list
-/// ahead of that word hears the turn of the gateway's next ticket through
-/// it: no second list stands beside it for that turn.
 #[test]
 fn a_gateway_that_stays_keeps_its_list_of_turns() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -242,7 +187,6 @@ fn a_gateway_that_stays_keeps_its_list_of_turns() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, gone), Some(Wait::Now), "its turn came");
-    // A session of the gateway holds the list across the word.
     let turns = tickets.turned_of(north);
 
     assert!(tickets.let_go_unless(north, &spec, now, || false), "taken");
@@ -255,13 +199,6 @@ fn a_gateway_that_stays_keeps_its_list_of_turns() {
     assert_eq!(turns.take(), [next], "the list it holds hears that turn");
 }
 
-/// A gateway's give-up and a gateway let go keep the rule of a host's own
-/// give-up ([`Tickets::give_up`]). A call that is lent an earlier document
-/// than the file last heard put in force takes no ticket off. A turn's
-/// booking stands on the load limits in force, which that call could not end.
-/// The same calls under the document in force take the tickets, and end
-/// the booking there. Each call answers whether it was taken: the engine's
-/// door asks once more where it was not.
 #[cfg(feature = "controller")]
 #[test]
 fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
@@ -279,9 +216,8 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     wake(&tickets, ADMISSION, MODEL, after.pool(), now);
     assert_eq!(after.pool().booked.get(), 1, "the turn, booked in force");
 
-    // Calls that read the earlier document ahead of the apply.
     assert!(
-        !tickets.give_up_of(north, turned, &before, now),
+        !tickets.give_up_of(north, turned, TicketEnd::Client, &before, now),
         "not taken"
     );
     assert!(!tickets.let_go(north, &before, now), "not taken");
@@ -290,7 +226,8 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 1, "the booking stands");
     assert_eq!(tickets.turned_of(north).take(), [turned], "and the list");
 
-    assert!(tickets.give_up_of(north, turned, &after, now), "taken");
+    let taken = tickets.give_up_of(north, turned, TicketEnd::Client, &after, now);
+    assert!(taken, "taken");
     assert!(tickets.waiter(turned).is_none(), "given up in force");
     let given_up = (-100, TicketEnd::Client, Duration::ZERO);
     assert_eq!(ended(after.pool()), [given_up], "counted as its host's");
@@ -301,9 +238,45 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 0, "no part stays booked");
 }
 
-/// A door of the engine asks the file once more where its first ask was
-/// not taken, and no more than that. An ask that was taken is not asked
-/// again.
+/// An expiry ahead of the deadline counts to `now`; a turned ticket counts `waited` to its turn.
+#[cfg(feature = "controller")]
+#[test]
+fn an_expired_ticket_counts_the_wait_it_stood_to_its_deadline_at_most_or_to_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let theirs = |seed| Asked {
+        gateway: north,
+        ..asked(-100, seed)
+    };
+    let waits = |seed, at| held(tickets.admit(&theirs(seed), spec.pool(), &spec, at));
+    let [turned, early, next] = [1, 2, 3].map(|seed| waits(seed, now));
+    let turn = now + Duration::from_millis(50);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), turn);
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now), "its turn came");
+    let late = waits(4, turn);
+    let expired = |id, at| tickets.give_up_of(north, id, TicketEnd::Waited, &spec, at);
+
+    let stood = Duration::from_millis(200);
+    assert!(expired(early, now + stood), "ahead of its deadline");
+    assert!(expired(turned, now + stood), "behind its turn");
+    let held_turn = (stands(&tickets, next), spec.pool().booked.get());
+    assert_eq!(
+        held_turn,
+        (Some(Wait::Now), 1),
+        "the next holds the booking"
+    );
+    let past = turn + TERMS.queue_timeout + Duration::from_secs(1);
+    assert!(expired(late, past), "behind its deadline");
+    let waited =
+        [stood, turn - now, TERMS.queue_timeout].map(|wait| (-100, TicketEnd::Waited, wait));
+    assert_eq!(
+        ended(spec.pool()),
+        waited,
+        "to the word, the turn, the deadline"
+    );
+}
+
 #[cfg(feature = "controller")]
 #[test]
 fn a_door_asks_once_more_where_its_ask_was_not_taken() {
@@ -318,13 +291,6 @@ fn a_door_asks_once_more_where_its_ask_was_not_taken() {
     assert_eq!(asks.get(), 1, "taken at once");
 }
 
-/// A gateway's request at its turn is not held again either, whichever
-/// admission the document in force names for it: a controller reads the
-/// rule of a host's own ticket. The turn's booking ends on the ticket's
-/// own room, and the next ticket of that order takes the room. A ticket
-/// that still waits is answered again under its own admission alone.
-/// Stated under another one it leaves the file, and its request is a new
-/// arrival there.
 #[test]
 fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_before_it() {
     let next = "daily";
@@ -348,29 +314,21 @@ fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_befor
         ticket: Some(ticket),
         ..theirs(seed)
     };
-    // At its turn: the request passes, and its room is the next ticket's.
     assert_eq!(
         tickets.admit(&moved(1, first), other, &spec, now),
         Admitted::Passed { booked: None }
     );
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!((spec.pool().booked.get(), other.booked.get()), (1, 0));
-    // Before its turn: the ticket leaves, and the request waits anew.
     let anew = held(tickets.admit(&moved(3, third), other, &spec, now));
     assert_ne!(anew, third, "a ticket of the other admission");
     assert!(tickets.waiter(third).is_none(), "the ticket left the file");
 }
 
-/// A session asks for the leases named to be put out at each wake of its
-/// list, and most wakes are a turn's. Where no lease stands named the take
-/// reads one word and takes no lock: it answers while another thread holds
-/// the lock of the named leases. A lease named is taken by the next take,
-/// once, and the word is clear again behind that take.
 #[cfg(feature = "controller")]
 #[test]
 fn a_take_with_no_lease_named_takes_no_lock() {
-    // What a take answers while this thread holds the lock of the named
-    // leases: a take that asked for the lock would wait for the drop.
+    // A taker that needs the lock cannot reply before the timeout.
     let taken_under_the_lock = |turned: &Arc<Turned>| {
         let held = turned.named.lock();
         let (said, heard) = mpsc::channel();
@@ -390,4 +348,216 @@ fn a_take_with_no_lease_named_takes_no_lock() {
     turned.tell_named(41);
     assert_eq!(turned.take_named(), [41], "a lease named is taken");
     assert_eq!(taken_under_the_lock(&turned), none, "the word is clear");
+}
+
+#[test]
+fn a_turned_waker_runs_after_the_file_lock_is_released() {
+    use std::{
+        pin::pin,
+        task::{Context, Wake, Waker},
+    };
+
+    struct CheckUnlocked {
+        tickets: Arc<Tickets>,
+        woke: AtomicBool,
+        unlocked: AtomicBool,
+    }
+
+    impl Wake for CheckUnlocked {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            self.unlocked
+                .store(self.tickets.file.0.try_lock().is_some(), Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Arc::new(Tickets::default());
+    let (spec, now) = (Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let _id = held(tickets.admit(
+        &Asked {
+            gateway: north,
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now,
+    ));
+    let turns = tickets.turned_of(north);
+    let check = Arc::new(CheckUnlocked {
+        tickets: Arc::clone(&tickets),
+        woke: AtomicBool::new(false),
+        unlocked: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&check));
+    let mut cx = Context::from_waker(&waker);
+    let mut told = pin!(turns.told());
+    assert!(told.as_mut().poll(&mut cx).is_pending());
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert!(check.woke.load(Ordering::SeqCst));
+    assert!(check.unlocked.load(Ordering::SeqCst));
+
+    check.woke.store(false, Ordering::SeqCst);
+    check.unlocked.store(false, Ordering::SeqCst);
+    let mut told_again = pin!(turns.told());
+    assert!(told_again.as_mut().poll(&mut cx).is_pending());
+    let _ = tickets.turned_of(north);
+    assert!(check.woke.load(Ordering::SeqCst));
+    assert!(check.unlocked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_batch_of_panicking_wakers_notifies_every_waiter_and_resumes_the_first_panic() {
+    use std::{
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        pin::pin,
+        task::{Context, Wake, Waker},
+    };
+
+    struct PanicWaker {
+        msg: &'static str,
+        ran: AtomicBool,
+    }
+
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.ran.store(true, Ordering::SeqCst);
+            panic_any(self.msg);
+        }
+    }
+
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Tickets::default();
+    let (spec, now) = (Spec::of(0), Instant::now());
+    let t1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let t3 = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    let p1 = Arc::new(PanicWaker {
+        msg: "first waker panic",
+        ran: AtomicBool::new(false),
+    });
+    let p2 = Arc::new(PanicWaker {
+        msg: "second waker panic",
+        ran: AtomicBool::new(false),
+    });
+    let f3 = Arc::new(FlagWaker(AtomicBool::new(false)));
+
+    let w1 = tickets.waiter(t1).expect("t1 waiter");
+    let w2 = tickets.waiter(t2).expect("t2 waiter");
+    let w3 = tickets.waiter(t3).expect("t3 waiter");
+    let waker1 = Waker::from(Arc::clone(&p1));
+    let waker2 = Waker::from(Arc::clone(&p2));
+    let waker3 = Waker::from(Arc::clone(&f3));
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut cx3 = Context::from_waker(&waker3);
+    let mut e1 = pin!(w1.ended());
+    let mut e2 = pin!(w2.ended());
+    let mut e3 = pin!(w3.ended());
+    assert!(e1.as_mut().poll(&mut cx1).is_pending());
+    assert!(e2.as_mut().poll(&mut cx2).is_pending());
+    assert!(e3.as_mut().poll(&mut cx3).is_pending());
+
+    spec.pool().free.set(3);
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    }))
+    .expect_err("first waker panic must resume after draining the batch");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"first waker panic"));
+    assert!(p1.ran.load(Ordering::SeqCst), "first waker ran");
+    assert!(
+        p2.ran.load(Ordering::SeqCst),
+        "second waker ran without aborting"
+    );
+    assert!(f3.0.load(Ordering::SeqCst), "third waiter still notified");
+    assert!(tickets.file.0.try_lock().is_some(), "file lock released");
+
+    // A panicking waker dropped while already unwinding must not abort.
+    let tickets2 = Tickets::default();
+    let spec2 = Spec::of(0);
+    let u1 = held(tickets2.admit(&asked(-100, 1), spec2.pool(), &spec2, now));
+    let u2 = held(tickets2.admit(&asked(-100, 2), spec2.pool(), &spec2, now));
+    let up1 = Arc::new(PanicWaker {
+        msg: "inner unwind waker panic",
+        ran: AtomicBool::new(false),
+    });
+    let uf2 = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let uw1 = tickets2.waiter(u1).expect("u1 waiter");
+    let uw2 = tickets2.waiter(u2).expect("u2 waiter");
+    let uwaker1 = Waker::from(Arc::clone(&up1));
+    let uwaker2 = Waker::from(Arc::clone(&uf2));
+    let mut ucx1 = Context::from_waker(&uwaker1);
+    let mut ucx2 = Context::from_waker(&uwaker2);
+    let mut ue1 = pin!(uw1.ended());
+    let mut ue2 = pin!(uw2.ended());
+    assert!(ue1.as_mut().poll(&mut ucx1).is_pending());
+    assert!(ue2.as_mut().poll(&mut ucx2).is_pending());
+
+    spec2.pool().free.set(2);
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let mut file = tickets2.file.lock();
+        let lent = file.under;
+        let ages = spec2.pool().entries().ages();
+        file.wake(ADMISSION, MODEL, spec2.pool(), ages, lent, now);
+        panic!("outer panic while wakes are queued");
+    }))
+    .expect_err("outer panic must unwind cleanly");
+    assert_eq!(
+        outer.downcast_ref::<&str>(),
+        Some(&"outer panic while wakes are queued")
+    );
+    assert!(up1.ran.load(Ordering::SeqCst));
+    assert!(uf2.0.load(Ordering::SeqCst));
+    assert!(tickets2.file.0.try_lock().is_some());
+
+    // Single queued wake (`WakesInner::One`) panicking during unwind also must not abort.
+    let tickets3 = Tickets::default();
+    let spec3 = Spec::of(0);
+    let s1 = held(tickets3.admit(&asked(-100, 1), spec3.pool(), &spec3, now));
+    let sp1 = Arc::new(PanicWaker {
+        msg: "single unwind waker panic",
+        ran: AtomicBool::new(false),
+    });
+    let sw1 = tickets3.waiter(s1).expect("s1 waiter");
+    let swaker1 = Waker::from(Arc::clone(&sp1));
+    let mut scx1 = Context::from_waker(&swaker1);
+    let mut se1 = pin!(sw1.ended());
+    assert!(se1.as_mut().poll(&mut scx1).is_pending());
+    spec3.pool().free.set(1);
+    let outer_one = catch_unwind(AssertUnwindSafe(|| {
+        let mut file = tickets3.file.lock();
+        let lent = file.under;
+        let ages = spec3.pool().entries().ages();
+        file.wake(ADMISSION, MODEL, spec3.pool(), ages, lent, now);
+        panic!("outer panic while single wake is queued");
+    }))
+    .expect_err("outer panic must unwind cleanly");
+    assert_eq!(
+        outer_one.downcast_ref::<&str>(),
+        Some(&"outer panic while single wake is queued")
+    );
+    assert!(sp1.ran.load(Ordering::SeqCst));
+    assert!(tickets3.file.0.try_lock().is_some());
 }

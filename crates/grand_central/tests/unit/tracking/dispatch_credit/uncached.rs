@@ -1,13 +1,5 @@
-//! Cases of the uncached credit: what a send to a holder counts, a
-//! decode's send and an unsized one, the credit's floor, a profile
-//! without it, two profiles that differ in it, a load limit's own count,
-//! and a host's own dispatch.
-
 use super::*;
 
-/// [`document`] under a profile whose `prefix-affinity` writes the uncached
-/// credit, beside a `least-load` whose mean prefill is `floor` where one
-/// is written.
 fn credited(floor: Option<u32>) -> PolicySpec {
     let load = match floor {
         Some(floor) => json!({ "least-load": { "mean_prefill_tokens": floor } }),
@@ -24,8 +16,6 @@ fn credited(floor: Option<u32>) -> PolicySpec {
     .expect("a document")
 }
 
-/// One send of `tokens` to `row` on `side`, whose decision says the worker
-/// holds `held` tokens of the prompt.
 fn send_held(engine: &Engine, row: &Candidate, side: Side, tokens: u32, held: u32) {
     let lease = Lease {
         issued_micros: START,
@@ -35,18 +25,11 @@ fn send_held(engine: &Engine, row: &Candidate, side: Side, tokens: u32, held: u3
     engine.dispatched_held(&lease, &target(row), side, DELAY, || true, || held);
 }
 
-/// Under a profile whose `prefix-affinity` writes the uncached credit a
-/// send to a worker that holds part of the prompt counts what is left to
-/// prefill: the tokens stated less the tokens held, never under the mean
-/// prefill of the profile's `least-load` and never over the tokens stated,
-/// as the classic policy credits a pick on a holder. A send whose decision
-/// states no holding counts whole.
 #[test]
 fn under_the_uncached_credit_a_send_to_a_holder_counts_what_is_left_to_prefill() {
     let (engine, sent) = counting(credited(Some(100)));
     assert!(sent.credits_remainder());
     let facts = clock(START + 700);
-    // The worker, the tokens stated, the tokens held and the tokens counted.
     let sends = [
         (401, 1_000, 600, 400),
         (409, 1_000, 950, 100),
@@ -65,9 +48,6 @@ fn under_the_uncached_credit_a_send_to_a_holder_counts_what_is_left_to_prefill()
     }
 }
 
-/// A decode's send counts whole under the word: a decode worker prefills
-/// nothing. A send of no stated size counts as it did too, as a request
-/// each reader prices.
 #[test]
 fn under_the_uncached_credit_a_decodes_send_and_an_unsized_one_count_as_they_did() {
     let (engine, sent) = counting(credited(Some(100)));
@@ -85,8 +65,6 @@ fn under_the_uncached_credit_a_decodes_send_and_an_unsized_one_count_as_they_did
     );
 }
 
-/// The least a send to a holder counts is the mean prefill the profile's
-/// `least-load` writes, and that parameter's default where it writes none.
 #[test]
 fn the_uncached_credits_floor_is_the_mean_prefill_of_the_profiles_least_load() {
     for (written, floor) in [(Some(100), 100), (None, DEFAULT_MEAN_PREFILL_TOKENS)] {
@@ -97,10 +75,6 @@ fn the_uncached_credits_floor_is_the_mean_prefill_of_the_profiles_least_load() {
     }
 }
 
-/// A profile that does not write the word counts a send whole whatever
-/// its worker holds, and its engine never asks what the worker holds: one
-/// count is told in line, and two counts that both count whole are told
-/// with no holding read.
 #[test]
 fn a_profile_without_the_uncached_credit_counts_a_send_whole_and_asks_no_holding() {
     let lease = Lease {
@@ -138,10 +112,6 @@ fn a_profile_without_the_uncached_credit_counts_a_send_whole_and_asks_no_holding
     }
 }
 
-/// Two profiles that differ in the word read two counts, and each send is
-/// told to both: the profile that writes the word counts what is left to
-/// prefill, and the other the whole send. The holding is read once for
-/// the send.
 #[test]
 fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
     let credited = credited(Some(100));
@@ -188,9 +158,6 @@ fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
     assert_eq!(asked.get(), 1);
 }
 
-/// [`credited`] at a mean prefill of 100 with an admission on its one
-/// binding, whose load limit reads the tokens left to prefill: the profile
-/// credits a send's remainder under the floor of the load limit's count.
 #[cfg(feature = "in-process")]
 fn credited_under_a_load_limit() -> PolicySpec {
     let mut document = credited(Some(100));
@@ -208,14 +175,6 @@ fn credited_under_a_load_limit() -> PolicySpec {
     document
 }
 
-/// A load limit that reads the tokens left to prefill keeps a count of its
-/// own, apart from a profile's that credits under the same floor: each
-/// send is told to both, and the two differ on a send of text alone. The
-/// load limit's count takes it by its text's bytes over four less the
-/// tokens held, never under the floor and never over that size. The
-/// profile's own counts it whole, as a request each reader prices. A send
-/// of text that states no holding counts whole in both, and so does a
-/// decode's.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() {
@@ -234,8 +193,6 @@ fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() 
         estimated_tokens: u64::from(tokens),
         ..one(0)
     };
-    // The worker, the side, the text's bytes, the tokens held, and the
-    // tokens that the load limit's count keeps of the send.
     let sends = [
         (463, Side::Single, 4_000, 600, 400),
         (467, Side::Single, 4_000, 950, 100),
@@ -258,12 +215,147 @@ fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() 
     }
 }
 
-/// A host that tells the engine a dispatch itself states no holding of
-/// the send's worker: under the word such a send counts whole.
 #[test]
 fn a_dispatch_a_host_tells_the_engine_itself_counts_whole_under_the_uncached_credit() {
     let (engine, sent) = counting(credited(Some(100)));
     let worker = row(461, 3);
     send(&engine, &worker, START, 1_000);
     assert_eq!(sent.read(&clock(START + 700), &worker), one(1_000));
+}
+
+#[cfg(feature = "in-process")]
+fn report_only_holding() -> (Engine, Arc<DispatchCredit>) {
+    let mut document = credited(Some(100));
+    let admission = json!({
+        "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }] }] },
+    });
+    let admission = serde_json::from_value(admission).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let binding = json!({ "match": { "model": "*" }, "profile": POOL, "admission": "batch" });
+    document.bindings = vec![serde_json::from_value(binding).expect("a binding")];
+    let (catalog, readers) = catalog();
+    let engine = document
+        .validate_in(&catalog, &[])
+        .expect("the document validates");
+    let sent = Arc::clone(&readers.lock()[0]);
+    sent.ends_from(4);
+    (engine, sent)
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_holding_count_under_a_report_only_load_limit_cuts_off_superseded_sends_and_ends_by_remainder()
+{
+    let (engine, sent) = report_only_holding();
+    let worker = row(471, 3);
+    let rank = (worker.id, worker.dp_rank);
+    let lease = |generation, issued_micros| Lease {
+        generation,
+        issued_micros,
+        tokens: 1_000,
+        ..Lease::default()
+    };
+    let early = lease(3, START);
+    let live_cached = lease(4, START + 1);
+    let live_plain = lease(4, START + 2);
+    engine.dispatched_held(
+        &early,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        || 600,
+    );
+    engine.dispatched_held(
+        &live_cached,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        || 600,
+    );
+    engine.dispatched_held(
+        &live_plain,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        || 0,
+    );
+    let counts = || {
+        let pass = sent.pass(&clock(START + 700));
+        let counts = pass.counts(&worker);
+        (counts.requests, counts.tokens)
+    };
+    let flying = || {
+        let pass = sent.pass(&clock(START + 700));
+        let counts = pass.flying(&worker);
+        (counts.requests, counts.tokens)
+    };
+    assert_eq!(
+        counts(),
+        (3, 1_800),
+        "profile scorers still see superseded sends until a report"
+    );
+    assert_eq!(flying(), (2, 1_400), "superseded send is born ended");
+    assert!(
+        engine.ends_by_holding(),
+        "report-only limit ends by remainder"
+    );
+    let held = if engine.ends_by_holding() { 600 } else { 0 };
+    engine.send_ended(&live_cached, rank, Side::Single, held);
+    assert_eq!(
+        counts(),
+        (3, 1_800),
+        "ending a send keeps held counts until a report"
+    );
+    assert_eq!(
+        flying(),
+        (1, 1_000),
+        "ended cached send gives back remainder only"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn an_unleased_holding_send_under_a_report_only_load_limit_ends_by_remainder() {
+    use crate::tracking::rank_credit::{RankSend, SendSize};
+
+    let (engine, sent) = report_only_holding();
+    let worker = row(473, 3);
+    let rank = (worker.id, worker.dp_rank);
+    let cached = RankSend {
+        rank,
+        at_micros: START + 1,
+        size: SendSize::stated(1_000),
+        share: decision::Overlap::in_map(600, 1_000).share(),
+    };
+    let plain = RankSend {
+        rank,
+        at_micros: START + 2,
+        size: SendSize::stated(1_000),
+        share: decision::Overlap::NONE.share(),
+    };
+    assert_eq!(cached.held(), 600);
+    engine.sent(cached, || true);
+    engine.sent(plain, || true);
+    let counts = || {
+        let pass = sent.pass(&clock(START + 700));
+        let counts = pass.counts(&worker);
+        (counts.requests, counts.tokens)
+    };
+    let flying = || {
+        let pass = sent.pass(&clock(START + 700));
+        let counts = pass.flying(&worker);
+        (counts.requests, counts.tokens)
+    };
+    assert_eq!(counts(), (2, 1_400));
+    assert_eq!(flying(), (2, 1_400));
+    engine.sent_ended(cached);
+    assert_eq!(counts(), (2, 1_400));
+    assert_eq!(
+        flying(),
+        (1, 1_000),
+        "unleased cached send gives back remainder only"
+    );
 }

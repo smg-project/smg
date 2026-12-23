@@ -1,23 +1,3 @@
-//! A pair's sides inside the token trees their host lends, a tree a side:
-//! what a side reads there and stores, a side in its tree beside one in
-//! the record, the requests that walk no tree, and the entry asked for
-//! once a decision.
-//!
-//! The gateway's own selection asks each side's policy object in turn
-//! (`pair_pass`, `model_gateway/src/routers/common/placement.rs`), and a
-//! `cache_aware` object keeps trees of its own: a side is decided in one
-//! walk of its tree, which stores the request for the worker picked
-//! (`select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
-//!
-//! That selection was read for these cases on main `3b2e8fa29`, in
-//! `model_gateway/src`: `pair_pass` at `routers/common/placement.rs:2861`
-//! (no prefill with an open partner, and neither policy asked, `:2942`;
-//! the prefills' policy asked `:3068`; a prefill at its admission limit
-//! refused behind that store `:3092`; the decodes' policy asked `:3130`)
-//! and `decode_again` at `:2795`; `select_worker_with_tokens` at
-//! `policies/cache_aware.rs:3394`, its one walk at `:3425`; and
-//! `select_sticky` at `policies/registry.rs:809`.
-
 use std::{
     borrow::Cow,
     sync::{
@@ -37,15 +17,8 @@ use crate::engine::{
     TokenKey,
 };
 
-/// What the trees of a prompt no side stored hold of it, a side.
 const NOBODY: [Vec<String>; 2] = [Vec::new(), Vec::new()];
 
-/// A host that keeps a token tree for a side of the model's pair, of the
-/// prompts it sent to that side's workers, and lends it for that side's
-/// phase alone, and none while `lends` is off. The crate's own owner of
-/// lent trees lends a tree a side the same way, and a gateway lends
-/// through it (`EngineCaches::token_tree`,
-/// `crates/grand_central/src/engine/in_process/lent_trees.rs`).
 struct SideTrees {
     trees: [Option<Arc<TokenTree>>; 2],
     index: Option<Arc<ChainIndex>>,
@@ -74,14 +47,13 @@ impl overlap::CacheIndexes for SideTrees {
     }
 }
 
-/// A pair's request whose host names its entry in a token tree, its
-/// prompt's token ids behind a marker of `marker` ids, where `named`,
-/// and sends it to the pick's first target, where `sends`. It keeps the
-/// pages it was asked its entry by. Where `unit` is above zero its ids
-/// are no token ids, and a page of them stands for that many tokens.
+/// `marker` counts IDs before the prompt. With a positive `unit`, IDs are not tokens and each
+/// page represents `unit` tokens. `asked` records page sizes even when `named` is false.
 struct Entered<'a> {
     asks: Asks<'a>,
     tokens: &'a [u32],
+    prefill_tokens: Option<Vec<u32>>,
+    event_seed: u64,
     marker: usize,
     unit: u32,
     named: bool,
@@ -105,6 +77,17 @@ impl RequestMaker for Entered<'_> {
         self.named.then_some(key)
     }
 
+    fn prefill_token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        let tokens = self.prefill_tokens.as_deref()?;
+        let mut key = TokenKey::of(Cow::Borrowed(tokens), self.marker);
+        key.page_tokens = self.unit;
+        self.named.then_some(key)
+    }
+
+    fn event_seed(&self) -> u64 {
+        self.event_seed
+    }
+
     fn sends_to(&self, _: &Target) -> bool {
         self.sends
     }
@@ -116,34 +99,25 @@ impl LendsLists for Entered<'_> {
     }
 }
 
-/// The token ids of a prompt of `blocks` whole blocks of sixteen tokens,
-/// counted from `first`.
 fn tokens(first: u32, blocks: u32) -> Vec<u32> {
     (first..first + 16 * blocks).collect()
 }
 
-/// The stock pair document with `cache_aware` on both sides.
 fn aware() -> PolicySpec {
     PolicySpec::pair_presets("cache_aware", "cache_aware").expect("the pair presets")
 }
 
-/// A host of four workers a side whose host lends the token trees of
-/// `trees`, the prefills' first: none for a side it lends no tree.
 struct Lent {
     host: Host,
     trees: [Option<Arc<TokenTree>>; 2],
-    /// What the host lends: a case turns its lending off and on.
     lender: Arc<SideTrees>,
 }
 
 impl Lent {
-    /// Under `cache_aware` on both sides, with a tree of that many tokens
-    /// a page for each side `pages` names, and no index of cache events.
     fn of(pages: [Option<usize>; 2]) -> Self {
         Self::under(aware(), pages, None)
     }
 
-    /// [`Self::of`] under `document`, beside the host's `index`.
     fn under(
         document: PolicySpec,
         pages: [Option<usize>; 2],
@@ -166,9 +140,6 @@ impl Lent {
         }
     }
 
-    /// Runs `ask` over a request of the prompt `tokens` that draws by
-    /// `seed`, as `turn` leaves its maker: what `ask` answers, and the
-    /// pages the maker was asked its entry by.
     fn asked<R>(
         &self,
         tokens: &[u32],
@@ -182,8 +153,6 @@ impl Lent {
         self.asked_of(&hashes, tokens, seed, turn, ask)
     }
 
-    /// [`Self::asked`] for a request its host hashed as `hashes`: by its
-    /// token ids, or by its text.
     fn asked_of<R>(
         &self,
         hashes: &PromptHashes,
@@ -194,7 +163,6 @@ impl Lent {
     ) -> (R, Vec<usize>) {
         let classes = every(self.host.prefills.len(), self.host.decodes.len() as u32);
         let mut asks = self.host.asks(&classes, false);
-        // The prompt's own size, as its hashing counts it.
         asks.0.facts = RequestFacts {
             seed,
             prompt_tokens: 0,
@@ -204,6 +172,8 @@ impl Lent {
         let mut maker = Entered {
             asks,
             tokens,
+            prefill_tokens: None,
+            event_seed: HashSeeds::PLAIN.event,
             marker: 0,
             unit: 0,
             named: true,
@@ -215,14 +185,10 @@ impl Lent {
         (answer, maker.asked.into_inner())
     }
 
-    /// The pair a decision alone of the prompt `tokens` picks under the
-    /// draw `seed`, and the pages its maker was asked by.
     fn decide(&self, tokens: &[u32], seed: u64) -> ((usize, usize), Vec<usize>) {
         self.asked(tokens, seed, |_| {}, alone)
     }
 
-    /// The addresses each side's tree holds the prompt `tokens` whole
-    /// for, the prefills' first: none for a side that is lent no tree.
     fn holders(&self, tokens: &[u32]) -> [Vec<String>; 2] {
         self.trees.each_ref().map(|tree| {
             let found = tree
@@ -235,8 +201,6 @@ impl Lent {
         })
     }
 
-    /// The workers the engine's own record of sent prefixes holds a place
-    /// for, in the order of their ids.
     fn recorded(&self) -> Vec<WorkerId> {
         let held = self.host.engine.affinity().held();
         let mut held: Vec<WorkerId> = held.into_iter().flat_map(|(_, workers)| workers).collect();
@@ -244,7 +208,6 @@ impl Lent {
         held
     }
 
-    /// The address and the id of the worker at each place of `pair`.
     fn workers(&self, pair: (usize, usize)) -> [(String, WorkerId); 2] {
         let of = |worker: &Arc<dyn Worker>| (worker.url().to_owned(), worker_id(worker.as_ref()));
         [
@@ -254,8 +217,6 @@ impl Lent {
     }
 }
 
-/// The pair a decision alone picks for `maker`'s request: the engine's
-/// entry that takes no lease.
 fn alone(host: &Host, maker: &Entered<'_>) -> (usize, usize) {
     let decided = host.engine.decide_without_lease(maker, Instant::now());
     host.picked(&decided.expect("a decision").0)
@@ -296,16 +257,6 @@ fn a_prefill_side_walks_its_tree_where_its_requests_binding_reads_holders() {
     assert_eq!(lent.decide(&long, 1).1, [16]);
 }
 
-/// A prompt sent to a pair whose host lends a tree a side is stored in
-/// each side's own tree for that side's worker, and in neither for the
-/// other's: the prompt's next decisions read it there and go to that pair
-/// under any draw. The entry is asked for once a decision, by the trees'
-/// page, and the engine's own record of sent prefixes takes nothing.
-/// Prompts nobody was sent are placed by their draws, on more than one
-/// pair. The gateway's own selection keeps a tree a side the same way:
-/// each side's policy walks its own tree and stores the request there for
-/// the worker it selects (`select_worker_with_tokens`,
-/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
     let lent = Lent::of([Some(16); 2]);
@@ -319,8 +270,6 @@ fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
         assert_eq!((again, pages.as_slice()), (first, &[16][..]), "seed {seed}");
     }
     assert_eq!(lent.recorded(), [], "a side in its tree writes no record");
-    // The pick states what its prefill holds, in the request's blocks, as
-    // under a host that lends no tree.
     let (stated, _) = lent.asked(
         &sent,
         34,
@@ -341,17 +290,12 @@ fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
     assert!(fresh.len() > 1, "{fresh:?}");
 }
 
-/// A side's match is counted behind its key's marker: the ids a host
-/// puts ahead of a prompt in its trees' keys are no part of the prompt.
-/// A prompt sent as four blocks behind a marker of one block is held as
-/// four blocks of its next turn's eight, and the pick states so.
 #[test]
 fn a_sides_match_is_counted_behind_its_keys_marker() {
     let lent = Lent::of([Some(16); 2]);
     let spec = lent.host.engine.spec();
     let keyed = |blocks| [tokens(7, 1), tokens(1_000, blocks)].concat();
     let stated = |key: &[u32], seed| {
-        // The request is hashed and sized by its prompt alone.
         let (prompt, seeds) = (Some(&key[16..]), HashSeeds::PLAIN);
         let hashes = PromptHashes::under_document(&spec, Some(16), prompt, None, seeds);
         let marked = |maker: &mut Entered<'_>| maker.marker = 16;
@@ -368,20 +312,12 @@ fn a_sides_match_is_counted_behind_its_keys_marker() {
     assert_eq!((next.blocks, next.of), (4, 8));
 }
 
-/// A side's match is counted by the unit its key states
-/// ([`TokenKey::page_tokens`]): a host whose trees hold one page of two
-/// ids a block states the block's sixteen tokens a page. A prompt sent as
-/// four blocks behind a marker of one page is held as four blocks of its
-/// next turn's eight, and the pick states so. With no unit the same eight
-/// ids would be eight tokens, and no block.
 #[test]
 fn a_sides_match_is_counted_by_the_unit_its_key_states() {
     let lent = Lent::of([Some(2); 2]);
     let spec = lent.host.engine.spec();
-    // One page of a partition, then a page a block.
     let paged = |blocks: u32| -> Vec<u32> { (9_000..9_002 + 2 * blocks).collect() };
     let stated = |blocks: u32, seed| {
-        // The request is hashed and sized by its prompt alone.
         let (prompt, seeds) = (tokens(1_000, blocks), HashSeeds::PLAIN);
         let hashes = PromptHashes::under_document(&spec, Some(16), Some(&prompt), None, seeds);
         let marked = |maker: &mut Entered<'_>| (maker.marker, maker.unit) = (2, 16);
@@ -399,17 +335,11 @@ fn a_sides_match_is_counted_by_the_unit_its_key_states() {
     assert_eq!((next.blocks, next.of), (4, 8));
 }
 
-/// A side walks its tree whatever the profile a request of its phase asked
-/// alone is named: under profiles that are named no row, each handed its
-/// column whole, the list's table asks for the side's tree all the same,
-/// and a prompt sent to a pair is stored in each side's tree.
 #[test]
 fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
     use crate::document::spec::{ScoreStage, WarmupSliceParams};
 
     let mut document = aware();
-    // A second warm-up stage that rules by another window: no one ruling
-    // names a profile's warming rows, so it is named no row.
     for profile in document.profiles.values_mut() {
         let stage = WarmupSliceParams {
             weight: 1.0,
@@ -431,13 +361,6 @@ fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// A pair's request of text reads the record of sent prefixes on both
-/// sides, whatever its host lends: a side walks its token tree for a
-/// request hashed by token blocks alone, and the maker is asked for no
-/// entry. The gateway's own selection reads a side's string tree for such
-/// a request (`select_worker_with_text`,
-/// `model_gateway/src/policies/cache_aware.rs`): a side's string tree is
-/// not read here yet.
 #[test]
 fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
     let lent = Lent::of([Some(16); 2]);
@@ -457,16 +380,10 @@ fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
     }
 }
 
-/// A conversation longer than the record keeps returns to its pair inside
-/// its sides' trees. A request carries its first 256 block hashes, so the
-/// record of sent prefixes holds that much of a prompt of 1,024 blocks: a
-/// quarter, under the share a match needs. A tree holds the prompt whole,
-/// as the gateway's own selection matches it whole
-/// (`select_worker_with_tokens`,
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// The record stops at 4,096 hashes by default. Both trees match all 14,000 blocks, as in the gateway.
 #[test]
 fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees() {
-    let long = tokens(1_000, 1_024);
+    let long = tokens(1_000, 14_000);
     let lent = Lent::of([Some(16); 2]);
     let first = lent.decide(&long, 1).0;
     for seed in 2..18 {
@@ -478,10 +395,6 @@ fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees() {
     assert!(pairs.len() > 1, "by the record: {pairs:?}");
 }
 
-/// The two sides answer apart: where the host lends one side a tree, that
-/// side is decided inside it and the other reads and writes the record,
-/// as on a host that lends none. The prompt goes to its pair again under
-/// any draw.
 #[test]
 fn a_side_in_its_tree_stands_beside_a_side_in_the_record() {
     for walks in [0, 1] {
@@ -506,8 +419,6 @@ fn a_side_in_its_tree_stands_beside_a_side_in_the_record() {
     }
 }
 
-/// A request whose host names no entry walks no tree: both sides read and
-/// write the record, as on main, and the maker is asked once.
 #[test]
 fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
     let lent = Lent::of([Some(16); 2]);
@@ -521,9 +432,6 @@ fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
     for seed in 2..18 {
         assert_eq!(unnamed(seed).0, first, "seed {seed}");
     }
-    // The decision that asks for a tree and walks none reads the same
-    // pairs, seed by seed, as the decision over two columns under a host
-    // that lends none: a prompt nobody was sent, then the same again.
     let (lends, unlent) = (Lent::of([Some(16); 2]), Lent::of([None; 2]));
     for at in 0..32_u32 {
         let fresh = tokens(100_000 + 1_000 * at, 4);
@@ -537,12 +445,6 @@ fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
     }
 }
 
-/// A tree a host lends late is walked behind the table that finds it: a
-/// list's word of its side's trees is as old as its last table. Lent no
-/// tree, a pair reads the record. The decision that reads the first
-/// table lent a tree still reads the record, and the next is decided
-/// inside the trees. A host that lends from its start meets no such
-/// step, and the gateway's own selection keeps its trees from its start.
 #[test]
 fn a_tree_lent_late_is_walked_behind_the_table_that_finds_it() {
     let lent = Lent::of([Some(16); 2]);
@@ -560,29 +462,18 @@ fn a_tree_lent_late_is_walked_behind_the_table_that_finds_it() {
     assert!(asked.is_empty(), "no tree is lent: {asked:?}");
     let [(_, prefill), (_, decode)] = lent.workers(first);
     assert_eq!(lent.recorded(), [prefill, decode]);
-    // The host lends its trees, and each list's table is read anew two
-    // seconds on: the words the tables before left sent that decision
-    // over its two columns.
+    // At two seconds the tables refresh, but this decision still uses the previous status.
     lent.lender.lends.store(true, Ordering::Relaxed);
     let (again, asked) = lent.asked(&sent, 2, |_| {}, at(2));
     assert_eq!(again, first, "by the record still");
     assert!(asked.is_empty(), "{asked:?}");
     assert_eq!(lent.holders(&sent), NOBODY);
-    // The next is decided inside the trees, which hold nothing yet: it
-    // is asked its entry, and each tree stores it for the pair's worker.
     let (inside, asked) = lent.asked(&sent, 3, |_| {}, at(2));
     assert_eq!(asked, [16]);
     let [(prefill, _), (decode, _)] = lent.workers(inside);
     assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
 }
 
-/// Under a model whose index of cache events holds a block no side walks
-/// a tree: the side reads the index and the record, as on main, and the
-/// maker is not asked for its entry. The index here holds a block for a
-/// worker of neither list, so the record speaks for every worker. So
-/// under sides that read sent prefixes alone too, whose tables ask for a
-/// tree beside the index: a request of their phase asked alone is decided
-/// inside it, and a pair's side is not.
 #[test]
 fn a_side_under_an_index_that_holds_a_block_walks_no_tree() {
     use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
@@ -607,9 +498,7 @@ fn a_side_under_an_index_that_holds_a_block_walks_no_tree() {
     }
 }
 
-/// An index of cache events that holds a block for a worker of no list.
-fn another_workers_block() -> Arc<ChainIndex> {
-    let index = Arc::new(ChainIndex::new());
+fn store_another_workers_block(index: &ChainIndex) {
     let number = index.intern_worker("grpc://elsewhere:9000");
     let content_hash = ContentHash(7);
     let blocks: Vec<StoredBlock> = request_prefix_hashes(&[content_hash])
@@ -626,14 +515,14 @@ fn another_workers_block() -> Arc<ChainIndex> {
         &mut ChainBlockMap::new(),
     );
     stored.expect("the block is stored");
+}
+
+fn another_workers_block() -> Arc<ChainIndex> {
+    let index = Arc::new(ChainIndex::new());
+    store_another_workers_block(&index);
     index
 }
 
-/// A request its caller sends to none of the pick's targets is stored in
-/// no tree, as a single request's is stored in none. The gateway's own
-/// selection stores at its selection, whether or not the request is then
-/// sent: a prefill at its admission limit is refused behind its policy's
-/// store (`pair_pass`, `model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_request_sent_to_no_target_is_stored_in_no_tree() {
     let lent = Lent::of([Some(16); 2]);
@@ -644,11 +533,6 @@ fn a_request_sent_to_no_target_is_stored_in_no_tree() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// A request its decision sheds is stored in no tree: with no decode
-/// ready the pair names no target, and neither side's tree holds the
-/// prompt. The gateway's own selection stores nothing there either: it
-/// finds no prefill with an open partner and asks neither side's policy
-/// (`pair_pass`, `model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_request_that_is_shed_is_stored_in_no_tree() {
     let lent = Lent::of([Some(16); 2]);
@@ -667,13 +551,6 @@ fn a_request_that_is_shed_is_stored_in_no_tree() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// A side its binding's sessions rule placed alone and keeps from the
-/// profile stores nothing in its tree: a key's pin is followed, and the
-/// prompt that followed it is in neither tree. Under the rule's default
-/// word the request is the profile's own, and each tree stores it for
-/// the pinned worker. A gateway's sticky map hands a request it places to
-/// no policy, so no tree of the policy's stores it (`select_sticky`,
-/// `model_gateway/src/policies/registry.rs`).
 #[test]
 fn a_side_the_sessions_rule_keeps_from_the_profile_is_stored_in_no_tree() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
@@ -682,8 +559,6 @@ fn a_side_the_sessions_rule_keeps_from_the_profile_is_stored_in_no_tree() {
         let keyed = |maker: &mut Entered<'_>| {
             maker.asks.0.facts.session_key = Identity::hashed(500);
         };
-        // The key is pinned by its first request, and its next follows
-        // the pin.
         let (pinned, _) = lent.asked(&tokens(1_000, 4), 1, keyed, alone);
         let sent = tokens(2_000, 4);
         let (followed, _) = lent.asked(&sent, 2, keyed, alone);
@@ -697,19 +572,6 @@ fn a_side_the_sessions_rule_keeps_from_the_profile_is_stored_in_no_tree() {
     }
 }
 
-/// The decode asked again walks the decodes' tree alone: behind a held
-/// prefill that is not the prompt's, it goes to the decode the prompt was
-/// sent to and writes nothing in the prefills' tree. A prompt nobody was
-/// sent is stored there for the decode it takes, and in the decodes' tree
-/// alone. The gateway's own selection asks no decode again
-/// (`decode_again`, `model_gateway/src/routers/common/placement.rs`): the
-/// rule is the record's of main.
-///
-/// No case holds what that call's decision is handed as the prefills'
-/// rows, since no decision of a decode asked again reads them: the engine
-/// asks the pair's pools for the decode side alone there
-/// (`Engine::decide_decode`, and the decode's shadow beside it), and the
-/// pair states what its prefill holds at a first decision alone.
 #[test]
 fn the_decode_asked_again_walks_the_decodes_tree_alone() {
     let lent = Lent::of([Some(16); 2]);
@@ -743,10 +605,6 @@ fn the_decode_asked_again_walks_the_decodes_tree_alone() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// The entry is asked for once a decision, so of two trees of two pages
-/// one is walked: the prefills', the side asked first, and the decode
-/// side reads and writes the record. Where the prefills are lent no tree
-/// the decodes' is asked by its own page and walked.
 #[test]
 fn of_two_trees_of_two_pages_the_side_asked_first_walks() {
     let sent = tokens(1_000, 4);
@@ -767,10 +625,6 @@ fn of_two_trees_of_two_pages_the_side_asked_first_walks() {
     assert_eq!(lent.recorded(), [prefill]);
 }
 
-/// The leasing entries hand the maker's entry as the decisions alone do:
-/// a guard's first decision stores the prompt in each side's tree, and
-/// its decode call, asked again behind the held prefill, goes to the
-/// prompt's decode. Each decision asks the maker once.
 #[test]
 fn the_leasing_entries_walk_the_sides_trees_too() {
     let lent = Lent::of([Some(16); 2]);
@@ -796,17 +650,8 @@ fn the_leasing_entries_walk_the_sides_trees_too() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// The crate's own owner of the lent trees over a case's host.
 type Owner = LentTrees<TreesHost>;
 
-/// A host of four workers a side under `document`, whose engine reads the
-/// crate's own owner of the lent trees through the one object a host
-/// hands it ([`EngineCaches`]), with no index of cache events behind it:
-/// what a gateway's engine reads. The owner is made as a gateway makes
-/// it, by the document's own word that it reads sent prefixes
-/// ([`LentTrees::under`]). The host stands in a [`Lent`] for its asks:
-/// that one's own lender lends nothing here, and it holds no tree until a
-/// case reads the owner's.
 fn owned(document: PolicySpec) -> (Lent, Arc<Owner>, Arc<dyn overlap::CacheIndexes>) {
     let host = host_of(document.clone(), 4, 4);
     let spec = host.engine.spec();
@@ -835,16 +680,6 @@ fn owned(document: PolicySpec) -> (Lent, Arc<Owner>, Arc<dyn overlap::CacheIndex
     (lent, owner, caches)
 }
 
-/// The crate's own owner of the lent trees lends each side of a pair a
-/// token tree of the side's own. Under the stock pair document, whose
-/// sides alone read sent prefixes, a prompt sent to a pair is stored in
-/// the prefills' tree for the pair's prefill and in the decodes' tree for
-/// its decode, and in neither for the other's worker. The owner made a
-/// map a side for them, at the sides' asks. The entry is asked for once,
-/// by the owner's page. The tree of the model's single requests holds
-/// nothing, and the engine's own record of sent prefixes takes nothing.
-/// The prompt's next decisions read it in the sides' trees and go to that
-/// pair under any draw.
 #[test]
 fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
     let (mut lent, owner, caches) = owned(aware());
@@ -853,9 +688,7 @@ fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
     let (first, pages) = lent.decide(&sent, 1);
     assert_eq!(pages, [16], "asked once, by the owner's page");
     assert_eq!(owner.side_maps(), 2, "a map a side");
-    // What the owner lends a side now is the tree the decision walked.
-    // The engine asks for a list's trees by the id its workers registered
-    // under, which no card of these workers states.
+    // Use the workers' registered model ID for the lookup. Their cards do not state it.
     let registered = lent.host.prefills[0].model_id().to_owned();
     let lends = |side| caches.token_tree(&registered, side);
     lent.trees = [Phase::Prefill, Phase::Decode].map(lends);
@@ -871,12 +704,6 @@ fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
     assert_eq!(owner.side_maps(), 2, "the two maps stand");
 }
 
-/// Where no side of a pair reads sent prefixes the owner makes no side's
-/// map, so no pass goes over one. The document is the routing settings'
-/// plan of two families: a pair whose sides take turns, bound over the
-/// sides' phases, ahead of a single request's `cache_aware`. The single
-/// profile reads sent prefixes, so the owner stands. A pair's decision
-/// asks the maker for no entry and the owner for no side's tree.
 #[test]
 fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
     let pair = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -894,4 +721,299 @@ fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
         assert!(pages.is_empty(), "no entry is asked for: {pages:?}");
     }
     assert_eq!(owner.side_maps(), 0, "no side asked for a tree");
+}
+
+#[test]
+fn a_prefill_token_key_overrides_the_prefill_tree_alone() {
+    let lent = Lent::of([Some(16); 2]);
+    let raw = tokens(1_000, 4);
+    let red = tokens(2_000, 4);
+    let blue = tokens(3_000, 4);
+
+    let (first, pages) = lent.asked(&raw, 1, |m| m.prefill_tokens = Some(red.clone()), alone);
+    assert_eq!(pages, [16], "decode still asks token_key once");
+    let [(prefill_red, _), (decode_url, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&red), [vec![prefill_red.clone()], vec![]]);
+    assert_eq!(lent.holders(&raw), [vec![], vec![decode_url.clone()]]);
+
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+    }
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&raw, seed, |m| m.prefill_tokens = Some(red.clone()), alone);
+        assert_eq!(again, first, "same prefill key hits the warmed pair");
+    }
+
+    let ((blue_p, blue_d), _) =
+        lent.asked(&raw, 1, |m| m.prefill_tokens = Some(blue.clone()), alone);
+    assert_ne!(
+        blue_p, first.0,
+        "distinct prefill key must miss loaded holder of red"
+    );
+    assert_eq!(blue_d, first.1, "decode stays pinned to raw token key");
+    let [(prefill_blue, _), _] = lent.workers((blue_p, blue_d));
+    assert_eq!(lent.holders(&blue), [vec![prefill_blue], vec![]]);
+    assert_eq!(lent.holders(&red), [vec![prefill_red], vec![]]);
+    assert_eq!(lent.holders(&raw), [vec![], vec![decode_url]]);
+}
+
+fn assert_prefill_predictor_distinguishes_images(lent: &Lent) {
+    let raw = tokens(1_000, 4);
+    let red = tokens(2_000, 4);
+    let blue = tokens(3_000, 4);
+
+    let (first, pages) = lent.asked(&raw, 1, |m| m.prefill_tokens = Some(red.clone()), alone);
+    assert!(pages.is_empty(), "column path asks no shared tree entry");
+    assert_eq!(lent.holders(&red), NOBODY);
+    assert_eq!(lent.holders(&raw), NOBODY);
+    let [(_, prefill_red_id), (_, decode_id)] = lent.workers(first);
+    let mut expected = vec![prefill_red_id, decode_id];
+    expected.sort_unstable();
+    assert_eq!(lent.recorded(), expected);
+
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+        lent.host.decodes[first.1].increment_load();
+    }
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&raw, seed, |m| m.prefill_tokens = Some(red.clone()), alone);
+        assert_eq!(again, first, "same prefill key hits warmed predictor pair");
+    }
+
+    let ((blue_p, blue_d), _) =
+        lent.asked(&raw, 1, |m| m.prefill_tokens = Some(blue.clone()), alone);
+    assert_ne!(
+        blue_p, first.0,
+        "distinct prefill key must miss loaded predictor holder of red"
+    );
+    assert_eq!(
+        blue_d, first.1,
+        "decode predictor stays pinned to raw hashes"
+    );
+
+    for _ in 0..3 {
+        lent.host.prefills[blue_p].increment_load();
+    }
+    for seed in 2..18 {
+        let ((again_p, again_d), _) =
+            lent.asked(&raw, seed, |m| m.prefill_tokens = Some(blue.clone()), alone);
+        assert_eq!(
+            again_p, blue_p,
+            "blue repeat must hit predictor written for blue"
+        );
+        assert_eq!(again_d, first.1, "decode stays pinned to raw hashes");
+    }
+}
+
+#[test]
+fn a_prefill_token_key_distinguishes_images_in_the_prefill_predictor_under_an_indexed_block() {
+    let index = Arc::new(ChainIndex::new());
+    let lent = Lent::under(aware(), [Some(16); 2], Some(Arc::clone(&index)));
+    let (_, pages) = lent.decide(&tokens(90_000, 4), 1);
+    assert_eq!(pages, [16], "initial decision latches lent trees");
+    store_another_workers_block(&index);
+    assert_prefill_predictor_distinguishes_images(&lent);
+}
+
+#[test]
+fn a_prefill_token_key_distinguishes_images_in_decide_by_columns() {
+    let lent = Lent::under(aware(), [None, None], None);
+    assert_prefill_predictor_distinguishes_images(&lent);
+}
+
+#[test]
+fn a_page_encoded_prefill_token_key_skips_the_predictor_without_falling_back_to_raw_hashes() {
+    let raw = tokens(1_000, 4);
+    let paged_red: Vec<u32> = (9_000..9_010).collect();
+    let paged_blue: Vec<u32> = (9_100..9_110).collect();
+
+    for indexed in [false, true] {
+        let index = indexed.then(|| Arc::new(ChainIndex::new()));
+        let pages = if indexed { [Some(2); 2] } else { [None, None] };
+        let lent = Lent::under(aware(), pages, index.clone());
+        if let Some(index) = &index {
+            let _ = lent.asked(
+                &tokens(90_000, 4),
+                1,
+                |m| (m.marker, m.unit) = (2, 16),
+                alone,
+            );
+            store_another_workers_block(index);
+        }
+
+        let (first, _) = lent.asked(
+            &raw,
+            1,
+            |m| {
+                m.prefill_tokens = Some(paged_red.clone());
+                (m.marker, m.unit) = (2, 16);
+            },
+            alone,
+        );
+        let [(_, _), (_, decode_id)] = lent.workers(first);
+        assert_eq!(
+            lent.recorded(),
+            [decode_id],
+            "page-encoded prefill override must not write unmarked raw hashes into prefill predictor (indexed={indexed})"
+        );
+
+        let (unmarked, _) = lent.decide(&raw, 1);
+        for _ in 0..3 {
+            lent.host.prefills[unmarked.0].increment_load();
+            lent.host.decodes[unmarked.1].increment_load();
+        }
+        for seed in 1..17 {
+            let ((blue_p, blue_d), _) = lent.asked(
+                &raw,
+                seed,
+                |m| {
+                    m.prefill_tokens = Some(paged_blue.clone());
+                    (m.marker, m.unit) = (2, 16);
+                },
+                alone,
+            );
+            assert_ne!(
+                blue_p, unmarked.0,
+                "page-encoded prefill override must not fall back to unmarked predictor hashes (indexed={indexed}, seed={seed})"
+            );
+            assert_eq!(
+                blue_d, unmarked.1,
+                "decode predictor stays pinned to unmarked raw hashes (indexed={indexed}, seed={seed})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_salted_direct_request_shares_unchanged_prefix_blocks_with_prefill_token_key() {
+    let lent = Lent::under(aware(), [None, None], None);
+    let spec = lent.host.engine.spec();
+    let mut seeds = HashSeeds::PLAIN;
+    seeds.event = 0x9e37_79b9_7f4a_7c15;
+    seeds.partition = 0x517c_c1b7_2722_0a95;
+
+    let unmarked = tokens(1_000, 4);
+    let mut marked = tokens(1_000, 2);
+    marked.extend(tokens(2_000, 2));
+    let other = tokens(3_000, 4);
+    let hashes = PromptHashes::under_document(&spec, Some(16), Some(&unmarked), None, seeds);
+
+    let decide = |host: &Host, maker: &Entered<'_>| {
+        let decision = host
+            .engine
+            .decide_at(maker, Instant::now)
+            .expect("a decision")
+            .whole()
+            .expect("pair")
+            .0
+            .decision;
+        let overlap = decision.pick().expect("a pick").overlap();
+        (host.picked(&decision), overlap)
+    };
+
+    let ((first, _), _) = lent.asked_of(&hashes, &unmarked, 1, |_| {}, decide);
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+        lent.host.decodes[first.1].increment_load();
+    }
+
+    for seed in 2..18 {
+        let ((picked, overlap), _) = lent.asked_of(
+            &hashes,
+            &unmarked,
+            seed,
+            |m| {
+                m.prefill_tokens = Some(marked.clone());
+                m.event_seed = seeds.event;
+                m.sends = false;
+            },
+            decide,
+        );
+        assert_eq!(
+            (picked, overlap.blocks),
+            (first, 2),
+            "marked request must match unchanged salted prefix blocks via decide_at (seed={seed})"
+        );
+    }
+
+    let (unleased, _) = lent.asked_of(
+        &hashes,
+        &unmarked,
+        2,
+        |m| {
+            m.prefill_tokens = Some(marked.clone());
+            m.event_seed = seeds.event;
+            m.sends = false;
+        },
+        alone,
+    );
+    assert_eq!(
+        unleased, first,
+        "marked request must match unchanged salted prefix blocks via decide_without_lease"
+    );
+
+    let ((other_picked, other_overlap), _) = lent.asked_of(
+        &hashes,
+        &unmarked,
+        1,
+        |m| {
+            m.prefill_tokens = Some(other.clone());
+            m.event_seed = seeds.event;
+        },
+        decide,
+    );
+    assert_ne!(
+        other_picked.0, first.0,
+        "distinct salted prefill key must miss loaded holder"
+    );
+    assert_eq!(other_overlap.blocks, 0);
+}
+
+#[test]
+fn a_prefill_token_key_preserves_unmarked_event_index_overlap_on_prefill() {
+    let raw = tokens(1_000, 4);
+    let blue = tokens(3_000, 4);
+    let index = Arc::new(ChainIndex::new());
+    let lent = Lent::under(aware(), [Some(16); 2], Some(Arc::clone(&index)));
+    let indexed_prefill = 2;
+    let url = lent.host.prefills[indexed_prefill].url();
+    let number = index.intern_worker(url).expect("worker number");
+    let content_hashes =
+        kv_index::salt::request_content_hashes_with_seed(&raw, 16, kv_index::XXH3_SEED);
+    let blocks: Vec<StoredBlock> = request_prefix_hashes(&content_hashes)
+        .into_iter()
+        .zip(content_hashes)
+        .map(|(seq_hash, content_hash)| StoredBlock {
+            seq_hash,
+            content_hash,
+        })
+        .collect();
+    index
+        .apply_stored(number, &blocks, None, &mut ChainBlockMap::new())
+        .expect("store raw blocks");
+
+    for _ in 0..3 {
+        lent.host.prefills[indexed_prefill].increment_load();
+    }
+    for seed in 1..17 {
+        let ((picked_p, _), _) =
+            lent.asked(&raw, seed, |m| m.prefill_tokens = Some(blue.clone()), alone);
+        assert_eq!(
+            picked_p, indexed_prefill,
+            "event index lookup must keep unmarked hashes despite prefill_token_key"
+        );
+        let ((paged_p, _), _) = lent.asked(
+            &raw,
+            seed,
+            |m| {
+                m.prefill_tokens = Some((9_000..9_010).collect());
+                (m.marker, m.unit) = (2, 16);
+            },
+            alone,
+        );
+        assert_eq!(
+            paged_p, indexed_prefill,
+            "event index lookup must keep unmarked hashes despite page-encoded prefill_token_key"
+        );
+    }
 }

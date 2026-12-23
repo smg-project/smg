@@ -1,20 +1,3 @@
-//! Watchdog for request bodies the handlers buffer at extraction.
-//!
-//! A typed-JSON handler collects its body after admission granted a permit.
-//! Nothing bounded that read: a client that stopped sending, or trickled,
-//! kept its connection, its in-flight entry and its admission permit for as
-//! long as it liked. [`RequestBodyTimeouts::layer`] wraps the body so the
-//! read fails once a single wait on the client lasts the stream-body stall
-//! timeout, or once the body is still incomplete at the request timeout; the
-//! layer then answers 408 and the admission guard around the response
-//! releases the permit as the response drops. Both clocks run only while the
-//! consumer is waiting on the client: a parsed body, a request parked at
-//! admission or a slow handler never trips them. A read the payload limit
-//! ended is answered here too, as 413: the limit layers sit outside this
-//! wrapper, which boxes their error once more, past where the JSON
-//! extractor's own 413 branch looks for it. Under `stall_only` the
-//! handler's own answer to such a read stands.
-
 use std::{
     future::Future,
     pin::Pin,
@@ -43,9 +26,6 @@ pub const REQUEST_BODY_TIMEOUT: &str = "request_body_timeout";
 /// Error code of a body that crossed the payload limit (`max_payload_size`).
 pub const REQUEST_BODY_TOO_LARGE: &str = "request_body_too_large";
 
-/// The refusal of a body over the payload limit: one code and one message
-/// for every framing (the chunked read here, a declared length at the edge
-/// in `body_limit`).
 pub(crate) fn request_body_too_large_response() -> Response {
     create_error(
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -54,10 +34,6 @@ pub(crate) fn request_body_too_large_response() -> Response {
     )
 }
 
-/// The refusal of a body whose client made no progress for the stall
-/// timeout, under [`REQUEST_BODY_STALLED`]: one code and one message for
-/// every framing (the buffered read here, the streamed read in the HTTP
-/// router).
 pub(crate) fn request_body_stalled_response(timeout_secs: u64) -> Response {
     create_error(
         StatusCode::REQUEST_TIMEOUT,
@@ -71,16 +47,12 @@ const STALLED: u8 = 1;
 const TIMED_OUT: u8 = 2;
 const TOO_LARGE: u8 = 3;
 
-/// The two clocks of a buffered body read, from the router config.
+/// The stall and total timeouts that bound reading a request body, taken from the router config.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestBodyTimeouts {
-    /// Longest single wait on the client (`stream_body_stall_timeout_secs`);
     /// `None` disables the stall watchdog.
     stall: Option<Duration>,
-    /// Longest read overall (`request_timeout_secs`).
     total: Duration,
-    /// Whether a body that crosses the payload limit is answered 413 here;
-    /// where not, the handler's own answer to the cut body stands.
     answers_too_large: bool,
 }
 
@@ -96,11 +68,6 @@ impl RequestBodyTimeouts {
         }
     }
 
-    /// The stall clock alone, with no bound on the read overall: for a body
-    /// that may be long and still live (an upload), where only a client that
-    /// stops sending is ended. A total no instant can hold is a deadline that
-    /// never comes ([`deadline_from_now`]). A body over the payload limit
-    /// keeps the handler's own answer to it.
     pub(crate) fn stall_only(self) -> Self {
         Self {
             total: Duration::MAX,
@@ -110,21 +77,15 @@ impl RequestBodyTimeouts {
     }
 }
 
-/// `request` with its body under the two clocks, and the flag the read's end
-/// is written to.
 fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body>, Arc<AtomicU8>) {
     let outcome = Arc::new(AtomicU8::new(READING));
-    // The request timeout counts from here, inside the admission layers: a
-    // wait for a permit is bounded by its own timeout and is not time the
-    // client had to send its body, so the deadline is read at this layer,
-    // not taken from the edge's entry stamp.
+    // The request timeout counts from here, inside the admission layers: a wait for a permit
+    // is not time the client had to send its body, so the edge's entry stamp is not used.
     let request =
         request.map(|body| Body::new(TimedBody::new(body, timeouts, Arc::clone(&outcome))));
     (request, outcome)
 }
 
-/// The response a request leaves with once its body read is settled: the
-/// inner service's own, or the 408 / 413 the read's end calls for.
 fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response) -> Response {
     match outcome.load(Ordering::Acquire) {
         STALLED => {
@@ -153,17 +114,13 @@ fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response
 }
 
 impl RequestBodyTimeouts {
-    /// The body watchdog as a route layer: the body is wrapped before the
-    /// inner service is called and the response is settled from the
-    /// service's own future when it is ready. Hand-written rather than an
-    /// `axum::middleware::from_fn`, which clones the inner service and boxes
-    /// a future on every request.
+    /// Hand-written because `axum::middleware::from_fn` clones the inner service and boxes a future
+    /// on every request.
     pub fn layer(self) -> RequestBodyTimeoutLayer {
         RequestBodyTimeoutLayer { timeouts: self }
     }
 }
 
-/// [`RequestBodyTimeouts::layer`].
 #[derive(Clone, Copy, Debug)]
 pub struct RequestBodyTimeoutLayer {
     timeouts: RequestBodyTimeouts,
@@ -180,7 +137,6 @@ impl<S> Layer<S> for RequestBodyTimeoutLayer {
     }
 }
 
-/// The service [`RequestBodyTimeoutLayer`] wraps a route in.
 #[derive(Clone, Debug)]
 pub struct RequestBodyTimeoutService<S> {
     inner: S,
@@ -210,7 +166,6 @@ where
 }
 
 pin_project! {
-    /// The inner service's future, its response settled by the body read's end.
     pub struct SettledFuture<F> {
         #[pin]
         inner: F,
@@ -232,11 +187,8 @@ where
     }
 }
 
-/// Whether a failed read is the payload limit's `LengthLimitError`, however
-/// many body wrappers boxed it on the way in. The limit layers sit outside
-/// this one, and every `Body::new` over a wrapped body adds a layer of
-/// `axum::Error`; the JSON extractor's 413 branch, like axum's own, looks
-/// two layers deep, which this wrapper's layer put the limit error beyond.
+/// Every `Body::new` over a wrapped body adds an `axum::Error` layer, and the JSON extractor's 413
+/// branch looks only two layers deep, so walk the whole source chain.
 pub(super) fn crossed_payload_limit(err: &axum::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(err) = source {
@@ -248,22 +200,11 @@ pub(super) fn crossed_payload_limit(err: &axum::Error) -> bool {
     false
 }
 
-/// Body wrapper that fails the read when the client stalls or the total
-/// read time runs out. The timers are polled only while the inner body is
-/// pending, i.e. while the consumer is waiting on the client.
 struct TimedBody {
     inner: Body,
     stall: Option<Duration>,
-    /// Boxed on the first pending poll of the first wait and held for the
-    /// body: progress disarms it, and the next wait sets it again in place of
-    /// a new box, so a body read in many waits boxes one stall timer.
     stall_timer: Option<Pin<Box<Sleep>>>,
-    /// Whether `stall_timer` times the wait in progress.
     stall_armed: bool,
-    /// When the request timeout ends, read once at the wrap; the timer that
-    /// waits for it is built on the first poll that has to wait, as the stall
-    /// timer is: a body that arrives whole never waits, and a timer boxed at
-    /// the wrap was one allocation per request for nothing.
     deadline_at: tokio::time::Instant,
     deadline: Option<Pin<Box<Sleep>>>,
     outcome: Arc<AtomicU8>,
@@ -271,32 +212,23 @@ struct TimedBody {
     upload_wait: UploadWait,
 }
 
-/// `now + total`, saturated to a far future when the sum does not fit an
-/// instant: seconds too large to hold (the "no timeout" idiom of
-/// `request_timeout_secs`, a shutdown grace written as the largest number)
-/// are a deadline that never comes, as `tokio::time::sleep` treats them.
+/// A total too large to hold, such as the "no timeout" idiom of `request_timeout_secs`, is a
+/// deadline that never comes, as `tokio::time::sleep` treats it.
 pub(crate) fn deadline_from_now(total: Duration) -> tokio::time::Instant {
     deadline_after(tokio::time::Instant::now(), total)
 }
 
-/// [`deadline_from_now`] from a `now` the caller has read.
 fn deadline_after(now: tokio::time::Instant, total: Duration) -> tokio::time::Instant {
     now.checked_add(total)
         .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
 }
 
-/// How long one read of a request body waited for the client: from its first
-/// poll that found the body pending to where the reader drops the body. The
-/// drop adds it to the request's stamp (`RequestStarted::upload_waited`), for
-/// the dispatch wait counted without the upload. A body that never waited
-/// reads no clock and writes nothing.
+/// The reader's drop adds the wait to `RequestStarted::upload_waited`, so the dispatch wait is
+/// counted without the upload; a body that never waited reads no clock.
 #[derive(Default)]
 struct UploadWait(Option<tokio::time::Instant>);
 
 impl UploadWait {
-    /// A poll found the body pending. `Some(now)` on the first such poll,
-    /// which starts the wait: its one clock read, handed back for a timer
-    /// armed at the same poll.
     fn pending(&mut self) -> Option<tokio::time::Instant> {
         if self.0.is_some() {
             return None;
@@ -315,9 +247,6 @@ impl Drop for UploadWait {
     }
 }
 
-/// `body` under the upload wait this layer's body measures, for a reader
-/// outside the layer: the WASM request hook, which reads the body ahead of
-/// it.
 pub(crate) fn upload_measured(body: Body) -> Body {
     Body::new(UploadMeasured {
         inner: body,
@@ -415,8 +344,8 @@ impl http_body::Body for TimedBody {
                 "request body still incomplete at the request timeout",
             );
         }
-        // The body waits for the client. Its first wait starts the upload
-        // wait, on the clock read the stall timer of that wait is built on.
+        // The first wait starts the upload wait, on the same clock read the stall timer is built
+        // on.
         let first_wait = this.upload_wait.pending();
         if let Some(stall) = this.stall {
             let rearm = !this.stall_armed;

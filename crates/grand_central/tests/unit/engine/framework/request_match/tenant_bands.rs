@@ -1,27 +1,21 @@
-//! The cases of the table of a document's priorities: the band a request
-//! asks, by its header, its host's number and its tenant's words, and the
-//! cap that the band is cut to.
-
 use super::super::*;
 use crate::{
     document::spec::PolicySpec,
-    engine::{framework::limits::TENANTS, view::fingerprint, HeaderRead},
-    stages::registry::StageRegistry,
+    engine::{
+        framework::limits::TENANTS, view::fingerprint, Candidate, HeaderRead, Picker, RequestFacts,
+        Targets, TieBand,
+    },
+    stages::{registry::StageRegistry, Lifecycle},
 };
 
-/// The section that the JSON object `written` states.
 fn section(written: &str) -> BTreeMap<String, TenantSpec> {
     serde_json::from_str(written).expect("a well-formed section")
 }
 
-/// The table of that section under the unwritten priority table.
 fn bands(written: &str) -> TenantBands {
     TenantBands::of(&section(written), &PrioritySpec::default())
 }
 
-/// The table of the design page's example: a header of the spec's own with
-/// three values, a tenant with a cap, one with a priority, and a cap for
-/// every other request.
 fn example() -> TenantBands {
     let priority = r#"{"header":"x-importance","values":{"high":100,"normal":0,"low":-100}}"#;
     let priority: PrioritySpec = serde_json::from_str(priority).expect("a well-formed table");
@@ -30,10 +24,6 @@ fn example() -> TenantBands {
     TenantBands::of(&section(tenants), &priority)
 }
 
-/// The engine of a document of one profile and one binding, with the
-/// members `more` behind them, under a host that states each request's
-/// tenant. `matched` is what the binding asks of a request beside its
-/// model.
 fn engine(matched: &str, more: &str) -> Engine {
     let written = format!(
         r#"{{"apiVersion":"smg.policy/v1",
@@ -46,13 +36,6 @@ fn engine(matched: &str, more: &str) -> Engine {
     engine.expect("the document validates")
 }
 
-/// An engine holds the table under a document that states a priority or
-/// reads one: one an entry of whose `tenants` writes a priority or a cap,
-/// one that writes `view.priority`, one a binding of which matches by
-/// priority and one a binding of which names an admission that states a
-/// load limit. It then cuts a request's band by it. One whose document
-/// does none of the four holds no table, and hands each band back as it
-/// was stated: an entry that only lists its tenant is none of the four.
 #[test]
 fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_one() {
     let admitted = r#"{"apiVersion":"smg.policy/v1",
@@ -82,6 +65,97 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     let matched = engine(r#","priority":{"max":-1}"#, "");
     assert!(matched.cuts_bands());
     assert_eq!(matched.cut_band(Identity::NONE, 3), 0);
+    let plain = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
+        "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#;
+    let plain: PolicySpec = serde_json::from_str(plain).expect("a well-formed document");
+    let held = plain.validate_in(&StageRegistry::builtin().holding_requests(), &[]);
+    assert!(
+        !held.expect("the document validates").cuts_bands(),
+        "a local host that holds requests needs no table for a plain spec"
+    );
+    let remote_plain = plain.validate_in(&StageRegistry::builtin().asking_controller(), &[]);
+    assert!(
+        !remote_plain.expect("the document validates").cuts_bands(),
+        "a plain spec needs no table even under a controller"
+    );
+
+    let load_only = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
+        "admissions":{"worker_load":{
+            "load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}},
+        "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"worker_load"}]}"#;
+    let load_only: PolicySpec = serde_json::from_str(load_only).expect("a well-formed document");
+    let local_load = load_only
+        .validate_in(&StageRegistry::builtin().holding_requests(), &[])
+        .expect("the document validates");
+    assert!(
+        !local_load.cuts_bands(),
+        "built-in load limits alone read no band locally"
+    );
+    let remote_load = load_only
+        .validate_in(&StageRegistry::builtin().asking_controller(), &[])
+        .expect("the document validates");
+    assert!(
+        remote_load.cuts_bands(),
+        "a controller-backed host keeps the table for load-limited specs"
+    );
+    let bulk: &dyn HeaderRead = &[("x-smg-priority", "bulk")];
+    assert_eq!(remote_load.asked_band(Identity::NONE, 0, &bulk), -100);
+
+    #[derive(Debug)]
+    struct CustomPick;
+    impl Lifecycle for CustomPick {}
+    impl Picker for CustomPick {
+        fn name(&self) -> &'static str {
+            "custom-pick"
+        }
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            _: &[f32],
+            _: TieBand,
+            _: &mut Targets,
+        ) {
+        }
+    }
+    let mut with_picker = StageRegistry::builtin();
+    with_picker
+        .picker("custom-pick", || Box::new(CustomPick))
+        .expect("custom picker registers");
+    let picker_plain: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{"turns":{"filter":["healthy"],"pick":"custom-pick"}},
+            "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#,
+    )
+    .expect("a well-formed document");
+    let picker_plain = picker_plain
+        .validate_in(&with_picker, &[])
+        .expect("picker-only spec validates");
+    assert!(
+        !picker_plain.cuts_bands(),
+        "a custom stage without load limits preserves host priority pass-through"
+    );
+    assert_eq!(picker_plain.cut_band(Identity::NONE, 9), 9);
+
+    let picker_load: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{"turns":{"filter":["healthy"],"pick":"custom-pick"}},
+            "admissions":{"worker_load":{
+                "load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"worker_load"}]}"#,
+    )
+    .expect("a well-formed document");
+    let picker_load = picker_load
+        .validate_in(&with_picker, &[])
+        .expect("picker + load-limit spec validates");
+    assert!(
+        picker_load.cuts_bands(),
+        "a custom stage with load limits keeps the priority table"
+    );
+    assert_eq!(picker_load.asked_band(Identity::NONE, 0, &bulk), -100);
     for more in ["", r#","tenants":{"acme":{}}"#] {
         let free = engine("", more);
         assert!(!free.cuts_bands(), "{more}");
@@ -89,10 +163,6 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     }
 }
 
-/// The engine asks a request's tenant of its host where the section
-/// states a priority under a tenant's id: its own, or its cap. It asks
-/// none for the key `"*"` alone, which reads no tenant, nor for an entry
-/// that only lists its tenant.
 #[test]
 fn a_document_reads_the_tenant_whose_entry_states_a_priority() {
     for stated in [r#""max_priority":5"#, r#""priority":-5"#] {
@@ -106,9 +176,6 @@ fn a_document_reads_the_tenant_whose_entry_states_a_priority() {
     assert_eq!(engine("", "").asks_of_callers(), (false, false));
 }
 
-/// A request's band is cut to its tenant's cap, and never raised to it. An
-/// entry that writes no cap reads that of `"*"`, as every other request
-/// does: one of another tenant, and one of no tenant.
 #[test]
 fn a_band_is_cut_to_its_tenants_cap_and_every_other_to_the_stars() {
     let bands = bands(r#"{"acme":{"max_priority":-1},"free":{},"*":{"max_priority":5}}"#);
@@ -124,14 +191,10 @@ fn a_band_is_cut_to_its_tenants_cap_and_every_other_to_the_stars() {
     assert_eq!(bands.cut(of("other"), 9), 5);
     assert_eq!(bands.cut(of("other"), 5), 5);
     assert_eq!(bands.cut(Identity::NONE, 9), 5, "no tenant lifts no cap");
-    // The key names no tenant: a request of a tenant `*` is one that no
-    // id names.
+    // `*` is a fallback key even for a request whose tenant ID is literally `*`.
     assert_eq!(bands.cut(of("*"), 9), 5);
 }
 
-/// With no key `"*"` a tenant that writes no cap is held at the table's
-/// default: so is every request under a table of no `tenants` at all. A
-/// request may still lower its band.
 #[test]
 fn a_tenant_with_no_cap_is_held_at_the_tables_default() {
     let named = bands(r#"{"acme":{"max_priority":4}}"#);
@@ -146,11 +209,6 @@ fn a_tenant_with_no_cap_is_held_at_the_tables_default() {
     assert_eq!(raised.cut(Identity::NONE, 9), 2);
 }
 
-/// The band a request asks is the first that is stated of four: its
-/// header's value through the table, the number its host states, its
-/// tenant's own priority, the table's default. The header's value is read
-/// trimmed and with no regard to ASCII case, and one that the table lacks,
-/// or that is no text, states nothing.
 #[test]
 fn the_band_a_request_asks_is_the_first_stated_of_four() {
     let bands = example();
@@ -178,8 +236,6 @@ fn the_band_a_request_asks_is_the_first_stated_of_four() {
     assert_eq!(bands.asked(Identity::NONE, 0, None), 0);
 }
 
-/// A document that writes no table reads the four built-in values of the
-/// header, with no regard to their case and to the blanks around them.
 #[test]
 fn the_unwritten_table_reads_the_four_built_in_values() {
     let stock = bands("{}");
@@ -195,9 +251,6 @@ fn the_unwritten_table_reads_the_four_built_in_values() {
     }
 }
 
-/// The design page's example, row for row: the band a request asks, cut
-/// to its tenant's cap. The call that makes a request's copy reads the two
-/// by one lookup of the tenant, and answers as the two reads do.
 #[test]
 fn the_design_pages_example_reads_row_for_row() {
     let bands = example();
@@ -225,10 +278,6 @@ fn the_design_pages_example_reads_row_for_row() {
     assert_eq!(made("other", None), 0, "the table's default");
 }
 
-/// An entry that writes no priority reads that of `"*"`, and asks it
-/// whole: where it stands above the entry's own cap, the cut lowers it as
-/// it lowers a header's value, so a controller that such a request is asked
-/// of cuts it by its own document.
 #[test]
 fn a_priority_read_from_the_star_is_asked_whole_and_cut_to_the_entrys_cap() {
     let bands = bands(r#"{"*":{"priority":40,"max_priority":50},"low":{"max_priority":10}}"#);
@@ -239,8 +288,6 @@ fn a_priority_read_from_the_star_is_asked_whole_and_cut_to_the_entrys_cap() {
     assert_eq!(bands.asked(Identity::NONE, 0, None), 40);
 }
 
-/// The table reads its header among a request's headers by the header's
-/// name: the unwritten one, and one that the document names.
 #[test]
 fn the_table_reads_its_header_by_its_name() {
     let headers = [("x-smg-priority", "bulk"), ("x-importance", "high")];
@@ -257,8 +304,6 @@ fn the_table_reads_its_header_by_its_name() {
     assert_eq!(own.stated_by(&none), None);
 }
 
-/// The values that no request can claim are those above every cap of the
-/// document: above the default alone where it writes no cap.
 #[test]
 fn the_values_no_request_can_claim_stand_above_every_cap() {
     let unclaimed = |written: &str| {
@@ -277,8 +322,6 @@ fn the_values_no_request_can_claim_stand_above_every_cap() {
     );
 }
 
-/// A request that states its tenant's fingerprint alone reads that
-/// tenant's cap. Among the most ids a section lists, each is found.
 #[test]
 fn a_tenant_is_found_by_its_fingerprint_alone_among_the_most_ids() {
     let most = i32::try_from(TENANTS).expect("the bound fits a number");
@@ -301,10 +344,6 @@ fn a_tenant_is_found_by_its_fingerprint_alone_among_the_most_ids() {
     assert_eq!(bands.cut(Identity::plain(&past), 7), 0, "the default");
 }
 
-/// Two ids of one fingerprint are told apart by their text, byte for
-/// byte. A request that states the fingerprint alone reads the first of
-/// the two. One that states another text of that fingerprint is of no
-/// tenant that the section names.
 #[test]
 fn two_ids_of_one_fingerprint_are_told_apart_by_their_text() {
     // No two ids of one fingerprint are at hand: the rows' are forged.

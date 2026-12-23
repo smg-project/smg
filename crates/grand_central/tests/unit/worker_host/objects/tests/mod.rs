@@ -62,7 +62,6 @@ fn rank_facts(key: &str, engine: &str, rank: u16) -> WorkerFacts {
     }
 }
 
-/// [`facts`] with one label.
 fn labelled(key: &str, incarnation: u64, tier: &str) -> WorkerFacts {
     WorkerFacts {
         labels: BTreeMap::from([("tier".to_string(), tier.to_string())]),
@@ -77,7 +76,6 @@ fn labels(tier: &str) -> WorkerPatch {
     }
 }
 
-/// What a registry told since the last read of `events`, in its order.
 fn told(events: &mut Receiver<WorkerEvent>) -> Vec<(&'static str, ObjectId)> {
     let mut told = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -91,8 +89,6 @@ fn told(events: &mut Receiver<WorkerEvent>) -> Vec<(&'static str, ObjectId)> {
     told
 }
 
-/// One replica with its store and holder. Its registry tells what
-/// happened to the objects.
 struct Replica {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -110,19 +106,14 @@ impl Replica {
         }
     }
 
-    /// Have the holder lay each row written around it, by its pass
-    /// over a cut's rows.
     fn lay_standing(&self) {
         lay_standing(&self.objects, &self.store);
     }
 
-    /// Have the store keep the rows its holder wrote: a case's writes
-    /// around the holder are decided over them from here.
     fn keep_rows(&self) {
         keep_rows(&self.objects, &self.store);
     }
 
-    /// What the registry told since the last call, in its order.
     fn told(&mut self) -> Vec<(&'static str, ObjectId)> {
         told(&mut self.events)
     }
@@ -131,8 +122,6 @@ impl Replica {
         self.objects.registry().get_by_url(url).expect("an object")
     }
 
-    /// A registration's write as a door over the holder makes it,
-    /// decided over the object that stands.
     fn write(&self, facts: WorkerFacts) -> WorkerId {
         let store = self.store.as_ref();
         let change = self.objects.upsert(store, facts, Registrant::Control);
@@ -143,31 +132,26 @@ impl Replica {
         self.objects.registry().get_id_by_url(url).expect("an id")
     }
 
-    /// The row under `url`: the one the store kept, where a writer
-    /// around the holder laid it, and else the one the holder states.
+    /// Prefer a row kept by the store, which can reflect a write that bypassed the holder.
     fn row(&self, url: &str) -> WorkerRow {
         let kept = self.store.by_key(url);
         let row = kept.or_else(|| self.objects.told_row_under(&self.store, url));
         row.expect("a row")
     }
 
-    /// A patch through the holder.
     fn patch(&self, url: &str, patch: WorkerPatch) {
         let (store, row) = (self.store.as_ref(), self.row(url));
         let change = self.objects.patch(store, row.id, patch, row.revision);
         assert_eq!(change, Some(MembershipChange::Relabelled { id: row.id }));
     }
 
-    /// A removal through the holder.
     fn remove(&self, url: &str) {
         let (store, row) = (self.store.as_ref(), self.row(url));
         let removed = self.objects.remove(store, row.id, row.revision);
         assert!(removed.is_some());
     }
 
-    /// Another writer's patch, around the holder: the store's own entry
-    /// over a row the store kept, and over a member the holder wrote the
-    /// entry that is handed the row the holder states.
+    /// A direct patch or removal needs the holder's row if the store kept no row for the member.
     fn patch_around(&self, url: &str, patch: WorkerPatch) {
         let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
         let id = row.id;
@@ -179,8 +163,6 @@ impl Replica {
         assert_eq!(change, Some(MembershipChange::Relabelled { id }));
     }
 
-    /// Another writer's removal, around the holder, as
-    /// [`Self::patch_around`] writes a patch.
     fn remove_around(&self, url: &str) {
         let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
         let removed = if kept {
@@ -196,8 +178,6 @@ impl Replica {
     }
 }
 
-/// The decision of a retry that demands `runtime`, made by `engine`
-/// over the list a holder lends.
 #[cfg(feature = "in-process")]
 fn retry_demanding(
     engine: &crate::engine::InProcess,
@@ -212,8 +192,6 @@ fn retry_demanding(
     demanding(engine, lent, id, demands)
 }
 
-/// The decision of a request that states `demands`, made by `engine` over
-/// the list a holder lends.
 #[cfg(feature = "in-process")]
 fn demanding(
     engine: &crate::engine::InProcess,
@@ -230,7 +208,6 @@ fn demanding(
         },
     };
 
-    /// A request stated ahead, with the list its host hands for it.
     struct Asks<'a>(Request<'a>, WorkerLists<'a>);
 
     impl RequestMaker for Asks<'_> {
@@ -268,13 +245,6 @@ fn demanding(
     }
 }
 
-/// The holder lends what each stored worker states for a request's hard
-/// demands, and a decision over its list reads it. A retry that demands
-/// a runtime lands on the worker that states that runtime, whichever
-/// request it is, and one that demands a runtime no worker states is
-/// shed under the stage `wires`. The classic router holds a retry to
-/// its first plan's runtime and transport by one test of each worker
-/// (`model_gateway/src/routers/common/placement.rs:84-93`).
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
@@ -284,7 +254,6 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
     };
 
     let replica = Replica::new();
-    // A stored worker that states `runtime`, ready by its connect signal.
     let ready = |key: &str, runtime: u32| {
         let stated = WorkerFacts {
             demand_facts: DemandFacts {
@@ -328,7 +297,6 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
     document.generation = 1;
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let engine = InProcess::new(applied);
-    // A retry that demands `runtime`, decided over the list lent.
     let decide = |id: &'static [u8], runtime: u32| retry_demanding(&engine, lent, id, runtime);
     let landed = |id: &'static [u8], runtime: u32| match decide(id, runtime) {
         Decision::Pick(pick) => pick.targets.first().map(|target| target.id),
@@ -349,13 +317,6 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
     }
 }
 
-/// Whether a stored worker takes a realtime session is no fact its row
-/// states: the holder asks the worker's object, by the worker crate's own
-/// test of its labels, and lends the answer beside the row's statement.
-/// A label of another value states nothing, as that test reads it. A
-/// set-up that demands a realtime session lands on the worker that takes
-/// one, and over a list no worker of which takes one it is shed under the
-/// stage `realtime`.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
@@ -365,8 +326,6 @@ fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
     };
 
     let replica = Replica::new();
-    // A stored worker of `model` with the label `realtime` at `value`,
-    // ready by its connect signal.
     let ready = |key: &str, model: &str, value: &str| {
         let stated = WorkerFacts {
             models: vec![model.to_string()],
@@ -436,13 +395,6 @@ fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
     }
 }
 
-/// A registration that changes the runtime a stored worker states is
-/// read by the decisions behind it. The door writes the row in place,
-/// and the holder lends the new statement under the worker's id, in the
-/// registry's next generation and with no publication by the store. A retry
-/// that demands the new runtime lands on the worker, and one that demands
-/// the old runtime is shed under the stage `wires`, as no worker states
-/// it any more. A list cut ahead of the write keeps the old statement.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
@@ -457,7 +409,6 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
 
     let replica = Replica::new();
     let door = HolderDoor::new(Arc::clone(&replica.store), Arc::clone(&replica.objects));
-    // The registration of the worker at `A` as one that states `runtime`.
     let registers = |runtime: u32| {
         let stating = |_: Option<&WorkerFacts>| WorkerFacts {
             demand_facts: DemandFacts {
@@ -468,8 +419,6 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
         };
         door.found(&Registrant::Control, Precondition::Any, A, &stating)
     };
-    // What the holder lends of the model's workers as they stand: each
-    // worker's id and the runtime it states.
     let lends = |replica: &Replica| {
         let registry = replica.objects.registry();
         let generation = registry
@@ -488,8 +437,6 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     document.generation = 1;
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let engine = InProcess::new(applied);
-    // Where a retry that demands `runtime` lands over the list the
-    // holder lends now, or the stage it is shed under.
     let retry = |replica: &Replica, runtime: u32| {
         let (generation, _) = lends(replica);
         let lent = replica.objects.lent(&generation, Role::Single);
@@ -515,31 +462,20 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     assert_eq!(retry(&replica, 7), Ok(Some(first)));
     assert_eq!(retry(&replica, 9), unstated);
 
-    // The same worker registers again and states another runtime: the
-    // row is written in place, under the worker's id.
     let world = replica.store.snapshot();
     let wrote = registers(9);
     assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(first)));
     assert_eq!(lends(&replica).1, [(Some(first), 9)], "under the same id");
     assert_eq!(retry(&replica, 9), Ok(Some(first)));
     assert_eq!(retry(&replica, 7), unstated);
-    // No publication of the store carried the statement to those
-    // decisions.
     assert!(Arc::ptr_eq(&replica.store.snapshot(), &world));
-    // A list cut ahead of the write keeps what its generation read: a
-    // decision that took it there decides over the old statement.
     let kept = replica.objects.lent(&ahead, Role::Single);
     let kept = kept.facts.expect("the holder lends facts");
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].demands.runtime, 7);
 }
 
-/// One side alone is no pair: the holder makes no member and does not run
-/// the rule, and every worker lent takes class `0`, which is what the rule
-/// answers over one side. In a debug build the rule refuses to read a
-/// descriptor that stands between blanks, and no write of the store
-/// leaves one so. So the case lays such a row by the holder's own step:
-/// nobody reads it.
+/// `restate` bypasses normalization so pairing would reject the padded value in debug builds.
 #[cfg(feature = "in-process")]
 #[test]
 fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
@@ -566,8 +502,6 @@ fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
         let generation = registry
             .model_generation("m")
             .expect("the model's generation");
-        // The side as the rule can read it: two members that report
-        // nothing.
         let members = [A, B].map(|url| {
             let id = replica.row(url).id;
             Member::new(id, WireModes::default(), "", None)
@@ -586,17 +520,6 @@ fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
     }
 }
 
-/// A lent worker says the revision of the row its object was built from,
-/// while that object stands for the row. A status its worker takes lays
-/// no object and moves no revision. A patch lays another object: the list
-/// cut ahead of it says the row moved, and the next generation's list says
-/// the patched row's revision. A row nobody wrote says what it said. A
-/// list that lends no worker under the id says so, whatever the holder
-/// holds for the row.
-///
-/// The asker states where it holds the worker to stand in the list, and
-/// every answer is one whatever it states: no place, the worker's own,
-/// another worker's, or one past the list.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
@@ -614,7 +537,6 @@ fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
         let generation = registry.model_generation("m");
         generation.expect("the model's generation")
     };
-    // The prefill list holds the two workers, at its places 0 and 1.
     let says = |generation: &Members, role: Role, id: WorkerId| {
         let list = replica.objects.lent(generation, role);
         let at = |place| replica.objects.row_lent(list, id, place);
@@ -645,11 +567,6 @@ fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
     }
 }
 
-/// The holder keeps the ring it laid last under a model's name, the
-/// latest lay first, for [`RINGS_KEPT`] names: one name more, and the
-/// earliest lay falls out. An ask that finds a ring laid keeps nothing
-/// again. A name's next generation lays its ring over the kept one, and
-/// that ring takes the kept one's place.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_holder_keeps_the_last_ring_of_a_few_models() {
@@ -693,9 +610,6 @@ fn the_holder_keeps_the_last_ring_of_a_few_models() {
     assert_eq!(kept.iter().filter(|(name, _)| name == last).count(), 1);
 }
 
-/// An alias and its model keep one ring: the holder keeps a ring under the
-/// name the registry finds the generation by, whichever name a request
-/// states.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_alias_and_its_model_keep_one_ring() {
@@ -720,10 +634,7 @@ fn an_alias_and_its_model_keep_one_ring() {
     }
 }
 
-/// One batch of `sequence` that stores a chain of blocks from the root,
-/// one for each of `contents`, written through `row`'s lane at rank 0
-/// as the body of an admitted batch writes it. A block is named by its
-/// batch and its content, so no two blocks of a case read alike.
+/// Keep sequence hashes distinct across batches in the same lane.
 pub(crate) fn stored_chain(
     tables: &KvTables,
     row: WorkerId,
@@ -749,13 +660,7 @@ pub(crate) fn stored_chain(
     })
 }
 
-/// One batch of `sequence` that writes `row`'s view of a second cache
-/// group, through its lane at rank 0: a state group, number 1, whose
-/// blocks are `width` tokens wide. The view names the main blocks that
-/// the batch `chain` stored for `contents` ([`stored_chain`]), and the
-/// group retains the block that ends on each main block of `ends`. Its one
-/// caller is a case of the stock controller, so it is built with that
-/// feature alone.
+/// `chain` and `contents` must be the `sequence` and `contents` given to `stored_chain`.
 #[cfg(feature = "controller")]
 pub(crate) fn stored_state_group(
     tables: &KvTables,
@@ -783,8 +688,6 @@ pub(crate) fn stored_state_group(
     })
 }
 
-/// A row whose block states nothing takes references by its worker's labels.
-/// A stated block is the row's word, its `false` on references included.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
@@ -824,4 +727,67 @@ fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
     };
     assert_eq!(references(unstated), Some(true));
     assert_eq!(references(refusing), Some(false));
+}
+
+#[cfg(feature = "controller")]
+impl<G> Objects<G> {
+    pub(crate) fn lock_staged_for_test(&self) -> impl Drop + '_ {
+        self.staged.lock()
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn warm_all_collect_deduplicates_distinct_rings_sharing_a_non_fleet_subset() {
+    let replica = Replica::new();
+    let shared_models: Vec<String> = (0..20).map(|i| format!("shared-{i}")).collect();
+    for key in [A, B] {
+        let id = replica.write(WorkerFacts {
+            models: shared_models.clone(),
+            ..facts(key, 1)
+        });
+        let row = replica.objects.read_row(id).expect("registered row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+    }
+    let other = replica.write(WorkerFacts {
+        models: vec!["other".to_owned()],
+        ..facts(C, 1)
+    });
+    let row = replica.objects.read_row(other).expect("registered row");
+    replica
+        .objects
+        .connect_row(&replica.store, other, row.revision);
+
+    let registry = replica.objects.registry();
+    for model in &shared_models {
+        let g = registry.model_generation(model).expect("model generation");
+        let _ = replica.objects.ring(&g, model);
+    }
+    let first = registry
+        .model_generation(&shared_models[0])
+        .expect("first model");
+    let second = registry
+        .model_generation(&shared_models[1])
+        .expect("second model");
+    assert!(
+        !std::ptr::eq(
+            replica.objects.ring(&first, &shared_models[0]),
+            replica.objects.ring(&second, &shared_models[1]),
+        ),
+        "independent cold builds start with distinct Arcs"
+    );
+
+    let carried = replica.objects.warm_all(true);
+    let max_bucket = carried.strong.values().map(Vec::len).max().unwrap_or(0);
+    let total_entries: usize = carried.strong.values().map(Vec::len).sum();
+    assert_eq!(
+        max_bucket, 1,
+        "distinct rings with identical worker membership must not pile up in one carry bucket"
+    );
+    assert_eq!(
+        total_entries, 3,
+        "fleet, shared subset, and other subset each occupy one carry entry"
+    );
 }

@@ -38,8 +38,9 @@ pub use media::{
     VideoFetchConfig,
 };
 pub use registry::{
-    EncoderInputFormat, MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec,
-    ModelRegistry, Tokenizer, DEEPSEEK_V41_IMAGE_PLACEHOLDER,
+    mistral3_config_from_tekken_file, mistral3_config_from_tekken_json, EncoderInputFormat,
+    MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec, ModelRegistry, Tokenizer,
+    DEEPSEEK_V41_IMAGE_PLACEHOLDER,
 };
 pub use tracker::{
     sample_fps_in_range, AsyncMultiModalTracker, FetchObserver, FetchOutcome, FetchReport,
@@ -59,7 +60,6 @@ pub use vision::{
 };
 pub use wire_bytes::WireBytes;
 
-/// Support for this crate's unit tests.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::process::Command;
@@ -73,21 +73,14 @@ pub(crate) mod test_support {
         vision::processor::{ModelSpecificValue, PreprocessedEncoderInputs},
     };
 
-    /// Set to a non-empty value where the video tools must be installed (CI
-    /// sets it on the shards that install ffmpeg): the tests that decode or
-    /// write a clip then fail, instead of skipping, when ffmpeg, ffprobe or
-    /// an encoder they use is missing.
+    /// Set to a non-empty value where the video tools must be installed: tests then fail, instead
+    /// of skipping, when ffmpeg, ffprobe or an encoder is missing.
     pub(crate) const REQUIRE_VIDEO_TOOLS: &str = "SMG_REQUIRE_VIDEO_TOOLS";
 
-    /// Set to a non-empty value where libjpeg-turbo must be installed (CI
-    /// sets it on the jobs that install the library): the TurboJPEG decode
-    /// tests then fail, instead of skipping, when the library does not load.
+    /// Set to a non-empty value where libjpeg-turbo must be installed: TurboJPEG tests then fail,
+    /// instead of skipping, when the library does not load.
     pub(crate) const REQUIRE_TURBOJPEG: &str = "SMG_REQUIRE_TURBOJPEG";
 
-    /// Whether the TurboJPEG library loads, for a test that needs it: where
-    /// it does not, a failure where [`REQUIRE_TURBOJPEG`] is set, else a
-    /// skip said on stderr, so a run that requires the library cannot pass
-    /// `test` without running it.
     #[expect(
         clippy::print_stderr,
         reason = "a skip says so; the harness shows it under --nocapture"
@@ -105,11 +98,8 @@ pub(crate) mod test_support {
         false
     }
 
-    /// Whether the TurboJPEG library loads and reads a call's warning
-    /// (`tjGetErrorCode`, TurboJPEG 2.0 and later), for a test of a frame
-    /// kept after a warning: a 1.x library decodes the same files and keeps
-    /// none, so where the reading is missing, a failure where
-    /// [`REQUIRE_TURBOJPEG`] is set, else a skip said on stderr.
+    /// Warning reading (`tjGetErrorCode`) needs TurboJPEG 2.0 or later; a 1.x library decodes the
+    /// same files and keeps no warning.
     #[expect(
         clippy::print_stderr,
         reason = "a skip says so; the harness shows it under --nocapture"
@@ -130,8 +120,6 @@ pub(crate) mod test_support {
         false
     }
 
-    /// Reports that `missing` keeps a test or a case from running: a failure
-    /// where [`REQUIRE_VIDEO_TOOLS`] is set, a skip said on stderr elsewhere.
     #[expect(
         clippy::print_stderr,
         reason = "a skip says so; the harness shows it under --nocapture"
@@ -142,7 +130,6 @@ pub(crate) mod test_support {
         eprintln!("{missing}: skipping; the tests that need no clip still run");
     }
 
-    /// Whether ffmpeg and ffprobe run on this host; says so when they do not.
     pub(crate) fn video_tools_available() -> bool {
         let runs = |tool: &str| {
             Command::new(tool)
@@ -157,10 +144,8 @@ pub(crate) mod test_support {
         available
     }
 
-    /// The HTTP client builder for the tests' media connectors. The library
-    /// takes its client's builder from the caller; the tests make it here,
-    /// with the process-level TLS crypto provider installed first (reqwest's
-    /// `rustls-no-provider` client panics at build time without one).
+    /// The TLS crypto provider is installed first: reqwest's `rustls-no-provider` client panics at
+    /// build time without one.
     #[expect(
         clippy::disallowed_methods,
         reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -170,16 +155,12 @@ pub(crate) mod test_support {
         reqwest::Client::builder()
     }
 
-    /// A solid image of the given size and colour: what the vision tests
-    /// build their inputs with.
     pub(crate) fn create_test_image(width: u32, height: u32, color: Rgb<u8>) -> DynamicImage {
         DynamicImage::from(RgbImage::from_pixel(width, height, color))
     }
 
-    /// `len` bytes from a linear congruential generator seeded with `seed`
-    /// (`state * 1103515245 + 12345`, masked to 31 bits, byte = bits 16..24):
-    /// the pixels the kernel tests feed the reference libraries to pin their
-    /// outputs, reproducible in any language.
+    /// The pixels the kernel tests feed the reference libraries to pin their outputs, reproducible
+    /// in any language.
     pub(crate) fn lcg_bytes(len: usize, seed: u32) -> Vec<u8> {
         let mut state = seed;
         (0..len)
@@ -190,20 +171,15 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    /// A `width` by `height` RGB image of [`lcg_bytes`], interleaved.
     pub(crate) fn lcg_rgb_image(width: u32, height: u32, seed: u32) -> DynamicImage {
         let bytes = lcg_bytes((width * height * 3) as usize, seed);
         DynamicImage::ImageRgb8(RgbImage::from_raw(width, height, bytes).expect("image size"))
     }
 
-    /// `bytes` as lowercase hex, two digits a byte: the form the kernel tests
-    /// pin their reference digests in.
     pub(crate) fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// `w` by `h` RGB bytes that vary with the position and `seed`: the
-    /// resamplers' parity inputs.
     pub(crate) fn gradient_rgb(w: usize, h: usize, seed: usize) -> Vec<u8> {
         let mut data = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -217,10 +193,6 @@ pub(crate) mod test_support {
         data
     }
 
-    /// The audio processors' frame-geometry corpus: three clips per count in
-    /// `sample_counts` at 16 kHz (a sine with LCG noise, quiet at 0.001, mid at
-    /// 0.5, loud at 1.0; named `<samples> samples <label>`), then one 8 kHz clip
-    /// of 8,000 samples through the resampler.
     pub(crate) fn waveform_corpus(sample_counts: &[usize]) -> Vec<(String, DecodedAudio)> {
         let mut corpus = Vec::new();
         for &samples in sample_counts {
@@ -253,8 +225,6 @@ pub(crate) mod test_support {
         corpus
     }
 
-    /// `actual` is `expected` byte for byte; otherwise the test fails naming
-    /// `what`, the first differing byte and the two values there.
     pub(crate) fn assert_same_bytes(actual: &[u8], expected: &[u8], what: &str) {
         assert_eq!(actual.len(), expected.len(), "{what}: length");
         if let Some(first) = actual.iter().zip(expected).position(|(a, b)| a != b) {
@@ -265,9 +235,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The assertions the processors' two-image tests share: both images
-    /// present, a 2-D encoder input, a grid of two rows of (T, H, W) and a
-    /// per-image patch count that sums to the encoder input's rows.
     pub(crate) fn assert_two_image_batch(result: &PreprocessedEncoderInputs) {
         assert_eq!(result.item_sizes.len(), 2);
         assert_eq!(result.feature_token_counts.len(), 2);

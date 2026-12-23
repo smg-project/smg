@@ -1,0 +1,21 @@
+# Count-first over the fewest sessions in flight. A request carrying
+# `x-pin: a` or `x-pin: b` is held to that worker by the context it alone
+# is labelled with: 65,536 or 32,768 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  fewest:
+    filter: [healthy]
+    score: [fewest-sessions]
+    pick: count-first
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: fewest
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: fewest
+  - match: { model: "*" }
+    profile: fewest

@@ -1,0 +1,55 @@
+shows: A sessions rule keeps every streamed chat of one key on one worker, and the next key's first pick in turn pins it to the other.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One request after the other: never two in flight, so the rule's cap of
+  # 2 never moves a key. Three of the first key: whether pinned requests
+  # turn the cursor or not, the second key's first pick is the other worker.
+  - send:
+      as: first-key
+      count: 3
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  - send:
+      as: second-key
+      count: 5
+      headers: { x-session-id: talk-2 }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  # Two at once stay within the rule's cap.
+  - send:
+      as: pinned
+      count: 2
+      at_once: true
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  - answers:
+      of: first-key
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: second-key
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: pinned
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "text/event-stream"
+  # Three and two of the first key, five of the second: a pinned request
+  # sent to the other worker, or both keys on one worker, moves a count.
+  - received: { a: 5, b: 5 }
+  # Both keys stay pinned: a table that kept only the last key would place
+  # the last two afresh, and round-robin could still pick the first worker.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 2

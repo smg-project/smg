@@ -5,7 +5,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
-    common::Tool as ChatTool,
+    common::{Tool as ChatTool, ToolChoice as ChatToolChoice},
     completion::CompletionRequest,
     decisions::DecisionsRequest,
     embedding::EmbeddingRequest,
@@ -14,6 +14,7 @@ use openai_protocol::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
+    profile::ProviderProfile,
     responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
@@ -25,11 +26,9 @@ use uuid::Uuid;
 use super::{
     common::{
         responses::{
-            background,
-            handlers::cancel_response_impl,
-            streaming::build_sse_response_from_stream,
-            utils::{refuse_tools_without_a_direct_caller, validate_worker_availability},
-            BackgroundResponses, BackgroundStream, ResponsesContext,
+            background, handlers::cancel_response_impl, streaming::build_sse_response_from_stream,
+            utils::refuse_tools_without_a_direct_caller, BackgroundResponses, BackgroundStream,
+            ResponsesContext,
         },
         stages::{
             context_length_exceeded, helpers::resolve_request_id_stamp, smallest_context_length,
@@ -69,14 +68,6 @@ use crate::{
 };
 
 /// The gRPC family router: one router over the gRPC request pipelines, built for one `Mode`.
-///
-/// A single `Mode`-parameterized router serving Regular, PrefillDecode, and
-/// EncodePrefillDecode. `mode` selects the disaggregation params baked into
-/// every pipeline and drives the per-mode retry-metric labels, `Debug` output,
-/// and `router_type`. Optional members are `None` when the mode doesn't serve
-/// them and the corresponding endpoints 501: `embedding_pipeline` and
-/// `classify_pipeline` are Regular-only; `responses_context` exists in every
-/// mode but EPD.
 #[derive(Clone)]
 pub struct GrpcRouter {
     worker_registry: Arc<WorkerRegistry>,
@@ -91,25 +82,18 @@ pub struct GrpcRouter {
     shared_components: Arc<SharedComponents>,
     responses_context: Option<ResponsesContext>,
     retry_config: RetryConfig,
-    /// The router config's `max_buffered_request_bytes`: a transcription
-    /// whose audio is larger gets one attempt, as on the HTTP router.
     max_buffered_request_bytes: u64,
 }
 
 impl GrpcRouter {
-    /// Regular and PD build the responses context and require the MCP
-    /// orchestrator; EPD leaves it `None` and 501s that endpoint.
-    /// Embedding/classify pipelines are Regular-only.
+    /// Errs when the multimodal components fail or, outside EPD mode, no MCP orchestrator is set;
+    /// in EPD mode the Responses endpoint answers 501.
     pub fn new(ctx: &Arc<AppContext>, mode: Mode) -> Result<Self, String> {
-        // Get tokenizer registry (no longer requires pre-loaded tokenizer)
         let tokenizer_registry = ctx.tokenizer_registry.clone();
 
         let worker_registry = ctx.worker_registry.clone();
         let policy_registry = ctx.policy_registry.clone();
 
-        // What can fail here is the operator's own setting, so the router
-        // stops rather than coming up with media handling quietly switched
-        // off and every media request failing later for no stated reason.
         let mut multimodal = MultimodalComponents::with_shared_connector(
             ctx.multimodal_config_registry.clone(),
             ctx.router_config.mm_per_request_image_limit,
@@ -122,7 +106,6 @@ impl GrpcRouter {
         multimodal.policy_registry = Some(policy_registry.clone());
         let multimodal = Some(Arc::new(multimodal));
 
-        // Create shared components for pipeline
         let shared_components = Arc::new(SharedComponents {
             tokenizer_registry: tokenizer_registry.clone(),
             worker_registry: worker_registry.clone(),
@@ -138,17 +121,9 @@ impl GrpcRouter {
             templates: Arc::new(Templates::new(tokenizer_registry.clone())),
         });
 
-        // The admission queue's timeout also bounds how long an accepted
-        // request may sit ahead of worker selection.
         let queue_timeout = Duration::from_secs(ctx.router_config.queue_timeout_secs);
-        // The gRPC request timeout bounds each attempt's calls to its workers
-        // and the streams they open; zero, the default, arms no deadline.
+        // Zero, the default, arms no deadline.
         let request_timeout = Duration::from_secs(ctx.router_config.grpc_request_timeout_secs);
-        // `--grouped-dp-sticky`: a sticky request to a grouped data-parallel
-        // worker is pinned to one of its engines at dispatch, and a
-        // disaggregated one to an engine of its grouped prefill worker
-        // through its bootstrap room. EPD requests are not pinned, so only
-        // the regular and PD routers announce the setting.
         let grouped_dp_sticky = ctx.router_config.grouped_dp_sticky;
         if grouped_dp_sticky != GroupedDpSticky::Off {
             match mode {
@@ -183,14 +158,11 @@ impl GrpcRouter {
         let completion_pipeline = RequestPipeline::build(Endpoint::Completion, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no completion pipeline for mode {mode:?}"))?;
 
-        // `None` when the (endpoint, mode) combo is unsupported; those endpoints 501.
         let embedding_pipeline = RequestPipeline::build(Endpoint::Embeddings, mode, &deps);
         let classify_pipeline = RequestPipeline::build(Endpoint::Classify, mode, &deps);
         let decisions_pipeline = RequestPipeline::build(Endpoint::Decisions, mode, &deps);
         let transcription_pipeline = RequestPipeline::build(Endpoint::Transcription, mode, &deps);
 
-        // The responses context is the sole consumer of the MCP orchestrator; EPD
-        // builds none (it doesn't serve /v1/responses).
         let responses_context = if mode == Mode::EncodePrefillDecode {
             None
         } else {
@@ -200,8 +172,6 @@ impl GrpcRouter {
                 .ok_or_else(|| "gRPC router requires MCP manager".to_string())?
                 .clone();
 
-            // The registry of background responses: one cap, one place a
-            // cancel looks a running id up.
             let background_responses = Arc::new(BackgroundResponses::new(
                 ctx.router_config.max_background_responses,
             ));
@@ -214,10 +184,8 @@ impl GrpcRouter {
                 ctx.conversation_item_storage.clone(),
                 mcp_orchestrator,
                 ctx.mcp_format_registry.clone(),
-                // No storage context at start-up (outside any request):
-                // `route_responses_impl` derives this request's context in
-                // the request task, and a cancel runs under the middleware's
-                // live task-local.
+                // No storage context at start-up; `route_responses_impl` derives each request's
+                // context in the request task.
                 None,
                 background_responses,
             ))
@@ -240,30 +208,16 @@ impl GrpcRouter {
         })
     }
 
-    /// The per-model retry override registered by a worker, else the router
-    /// default. Applied at every retrying endpoint
-    /// (chat/generate/messages/completion) in every mode, and at a
-    /// transcription, which Regular mode alone serves.
-    ///
-    /// Retry overrides are keyed by canonical model ID, so `model_id` must
-    /// already be canonical (e.g. via [`Self::resolve_canonical_model_id`]) --
-    /// every `route_*_impl` resolves that once before the retry loop starts,
-    /// so this never needs to resolve an alias itself. Retry overrides are
-    /// read before the pipeline canonicalizes in `RequestContext::new`, so an
-    /// alias reaching this unresolved would miss the override and silently
-    /// fall back to the router default.
+    /// Retry overrides are keyed by canonical model ID, so `model_id` must already be canonical; an
+    /// alias would miss the override and fall back to the router default.
     fn resolve_retry_config_for_canonical(&self, canonical_model_id: &str) -> RetryConfig {
         self.worker_registry
             .get_retry_config(canonical_model_id)
             .unwrap_or_else(|| self.retry_config.clone())
     }
 
-    /// Resolve `model_id` to its canonical form once, before the pipeline
-    /// runs. Every dispatch attempt for that logical request reuses this
-    /// value -- re-resolving mid-request would let an alias repointed during
-    /// the retry window dispatch a different model than whatever the tenant
-    /// rate-limit reservation was actually made for, bypassing that model's
-    /// own policy and settling its usage against the wrong budget.
+    /// Resolved once before the pipeline; re-resolving mid-request would let an alias repointed
+    /// during retries dispatch a different model than the rate-limit reservation was made for.
     fn resolve_canonical_model_id(&self, model_id: &str) -> String {
         self.worker_registry
             .resolve_model_alias(model_id)
@@ -272,15 +226,8 @@ impl GrpcRouter {
             .to_string()
     }
 
-    /// Run a pipeline call for the canonical `model_id` under a tenant
-    /// rate-limit reservation: the cell the pipeline reserves into, the
-    /// model's retry config (keyed by the canonical id, see
-    /// [`Self::resolve_retry_config_for_canonical`]), `run` with those and
-    /// the id, then the close of a reservation a non-2xx answer never
-    /// settled (a 2xx settled it inline or handed it to its stream). Every
-    /// typed route runs its pipeline through here; a Responses request's
-    /// iterations take a reservation each inside the pipeline's Responses
-    /// entry points (see `common/stages/rate_limit.rs`).
+    /// Only a non-2xx answer's reservation is closed here; a 2xx answer must have settled it inline
+    /// or handed it to its stream.
     async fn execute_reserved<Fut>(
         &self,
         model_id: String,
@@ -298,14 +245,10 @@ impl GrpcRouter {
         response
     }
 
-    /// The chat request as the pipeline takes it: validated, its `model`
-    /// field canonical, in the `Arc` the request context holds. Done before
-    /// the async hops of [`Self::route_chat_impl`], so that only the handle
-    /// travels through their state machines, not a copy of the 1 KiB request
-    /// per hop.
+    /// Resolve the route once. Keep the requested name until the chat context selects its wire.
     fn chat_request_for_pipeline(
         &self,
-        mut body: Arc<ChatCompletionRequest>,
+        body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Result<(Arc<ChatCompletionRequest>, String), Response> {
         if let Err(response) = super::validate_text_only_output(&body) {
@@ -314,22 +257,9 @@ impl GrpcRouter {
 
         debug!("Processing chat completion request for model: {}", model_id);
 
-        // Canonicalize once, up front, so every dispatch attempt (and the
-        // reservation) targets the same model -- see
-        // `resolve_canonical_model_id`'s doc comment. The body's own `model`
-        // field is rewritten to match: by this point `model_id_cloned` is
-        // already canonical, so `RequestContext::new`'s own alias resolve
-        // would no-op and otherwise leave the alias sitting in the body for
-        // response metadata and parser selection to read.
-        let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        if body.model != model_id_cloned {
-            Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
-        }
-        Ok((body, model_id_cloned))
+        Ok((body, self.resolve_canonical_model_id(model_id)))
     }
 
-    /// Main route_chat implementation, over the request
-    /// [`Self::chat_request_for_pipeline`] prepared.
     async fn route_chat_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -346,13 +276,13 @@ impl GrpcRouter {
                 pipeline
                     .execute_chat(
                         body,
+                        None,
                         headers.cloned(),
                         model_id,
                         self.shared_components.clone(),
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
                         Some(&retry_config),
-                        None,
                     )
                     .await
             },
@@ -360,7 +290,6 @@ impl GrpcRouter {
         .await
     }
 
-    /// Main route_generate implementation
     async fn route_generate_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -370,17 +299,8 @@ impl GrpcRouter {
     ) -> Response {
         debug!("Processing generate request for model: {}", model_id);
 
-        // slime (and other native RL clients) never send `model` on
-        // `/generate`, so the request lands here carrying the wildcard
-        // placeholder. When the fleet serves exactly one real model there is
-        // only one sane target, so default to it instead of 404ing a
-        // request the registry could otherwise route without ambiguity.
-        // Zero or several served models keep the current behavior:
-        // model_not_found. An untagged worker (no model card, no
-        // `model_id` label) registers under the wildcard itself
-        // (`Worker::model_id`'s fallback), so it is filtered out here:
-        // otherwise it would mask a real single-model fleet behind a
-        // spurious second entry.
+        // Native RL clients never send `model` on `/generate`; with exactly one served model,
+        // default to it. Untagged workers register under the wildcard, so they are filtered out.
         let resolved_model_id: Cow<'_, str> = if model_id == UNKNOWN_MODEL_ID {
             let served_models: Vec<String> = self
                 .worker_registry
@@ -402,9 +322,6 @@ impl GrpcRouter {
             Cow::Borrowed(model_id)
         };
 
-        // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
-        // doc comment. Rewrite the body's `model` field to match; see
-        // `chat_request_for_pipeline`.
         let model_id_cloned = self.resolve_canonical_model_id(&resolved_model_id);
         let mut canonical_body = body;
         canonical_body.model = model_id_cloned.clone();
@@ -428,7 +345,6 @@ impl GrpcRouter {
         .await
     }
 
-    /// Main route_responses implementation
     async fn route_responses_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -443,24 +359,17 @@ impl GrpcRouter {
             );
         };
 
-        // 0. Fast worker validation (fail-fast before expensive operations)
-        if let Some(error_response) = validate_worker_availability(&self.worker_registry, model_id)
-        {
-            return error_response;
-        }
-        // A tool only code may call has no caller on this router, which runs
-        // no programmatic tool calls.
-        if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
-            return error_response;
-        }
-
         let canonical_model_id =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
-        // `background: true` answers the queued object at once and runs the
-        // work behind the response id; with the mode switched off such a
-        // request runs in the foreground, and its object says so.
+        if !self.worker_registry.contains_canonical_model(model_id) {
+            return error::model_not_found(model_id);
+        }
+        if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
+            return error_response;
+        }
+
         clear_unapplied_reasoning_keys(&mut body);
         if body.background == Some(true) {
             if responses_context.background.enabled() {
@@ -476,9 +385,8 @@ impl GrpcRouter {
             body.background = None;
         }
 
-        // This request's storage context, read in the request task: the
-        // stream persists from a task of its own, where the middleware's
-        // task-local is gone.
+        // Read in the request task: the stream persists from a task of its own, where the
+        // middleware's task-local is gone.
         let ctx = ResponsesContext {
             request_context: smg_data_connector::current_request_context(),
             ..responses_context.clone()
@@ -493,10 +401,6 @@ impl GrpcRouter {
         .await
     }
 
-    /// `background: true`: the `queued` Response object is stored under a new
-    /// id and answered (or streamed) at once; the work runs in a task of its
-    /// own behind that id. One beyond the configured number in flight answers
-    /// 429.
     async fn route_background_responses(
         &self,
         ctx: &ResponsesContext,
@@ -550,8 +454,6 @@ impl GrpcRouter {
                 stream,
             )
             .await;
-            // A plain error before the stream opened closes the record as
-            // failed; the stream itself runs behind the id.
             return background::close_before_stream(
                 &ctx.response_storage,
                 ctx.request_context.clone(),
@@ -582,7 +484,6 @@ impl GrpcRouter {
         json_response(&queued)
     }
 
-    /// Main route_embeddings implementation
     async fn route_embeddings_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -598,8 +499,6 @@ impl GrpcRouter {
         };
         debug!("Processing embedding request for model: {}", model_id);
 
-        // One dispatch, no retry loop, as before: the retry config the
-        // reserved execution resolves is not read here.
         self.execute_reserved(
             model_id.to_string(),
             |model_id, rate_limit_cell, _retry_config| async move {
@@ -618,12 +517,6 @@ impl GrpcRouter {
         .await
     }
 
-    /// The Messages request as the pipeline takes it: its `model` field
-    /// canonical, in the `Arc` the request context holds, with the canonical
-    /// model id. Done before the async hops of [`Self::route_messages_impl`],
-    /// as [`Self::chat_request_for_pipeline`] does for chat, so that only the
-    /// handle travels through their state machines, not a copy of the request
-    /// per hop.
     fn messages_request_for_pipeline(
         &self,
         mut body: Arc<CreateMessageRequest>,
@@ -631,25 +524,18 @@ impl GrpcRouter {
     ) -> (Arc<CreateMessageRequest>, String, MessagesTools) {
         debug!("Processing messages request for model: {}", model_id);
 
-        // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
-        // doc comment. Rewrite the body's `model` field to match; see
-        // `chat_request_for_pipeline`.
         let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        // The handler's `Arc` is the only handle at this point, so this
-        // borrows the request in place.
+        // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
         canonical_body.model.clone_from(&model_id_cloned);
-        // The tools leave the request here, before the pipeline shares it:
-        // converted once, by value, into the chat tools the pipeline carries
-        // beside the request; the request's own `tools` reads `None` from
-        // here on, and whether it was set travels with them.
+        // The request's own `tools` reads `None` from here on; the tools, and whether they were
+        // set, travel beside the request in `MessagesTools`.
         let tools = MessagesTools::take_from(canonical_body);
         (body, model_id_cloned, tools)
     }
 
-    /// Fail closed for Gateway API `InferencePool`-scoped requests on local
-    /// tokenizer-only gRPC paths (`max_tokens == 0` and
-    /// `/v1/messages/count_tokens`) that do not enter `WorkerSelectionStage`.
+    /// Paths that skip `WorkerSelectionStage` (`max_tokens: 0`, `count_tokens`) call this to fail
+    /// closed on an `InferencePool` scope.
     fn check_inference_pool_scope(
         &self,
         tenant_meta: &TenantRequestMeta,
@@ -669,10 +555,11 @@ impl GrpcRouter {
                 "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
             )));
         }
-        let drawn = self
+        let snapshot = self
             .worker_registry
-            .get_routing_pool(canonical_model_id, RoutingPool::GrpcPipelineRegular);
-        if !drawn.iter().any(|w| scope.accepts(w.as_ref())) {
+            .get_routing_snapshot(canonical_model_id);
+        let counts = snapshot.routing().inference_pool(scope.key());
+        if counts.is_none_or(|pool| pool.grpc() == 0) {
             return Err(pool_unavailable(format!(
                 "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
             )));
@@ -680,8 +567,6 @@ impl GrpcRouter {
         Ok(())
     }
 
-    /// Main route_messages implementation, over the request
-    /// [`Self::messages_request_for_pipeline`] prepared.
     async fn route_messages_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -690,12 +575,6 @@ impl GrpcRouter {
         model_id_cloned: String,
         tools: MessagesTools,
     ) -> Response {
-        // `max_tokens: 0` is answered as the public API answers it: an empty
-        // message that reports the prompt's token count; nothing is generated.
-        // No worker takes part, so the answer carries no rate-limit
-        // reservation, as count_tokens reserves none; it is counted as a
-        // Messages request, refusals included, where the pipeline counts
-        // its own, so the traffic stays visible.
         if canonical_body.max_tokens == 0 {
             const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
             self.messages_pipeline.record_request(
@@ -742,22 +621,11 @@ impl GrpcRouter {
         .await
     }
 
-    /// `/v1/messages/count_tokens`, answered from the gateway's own
-    /// tokenizer: the request is rendered through the model's chat template
-    /// exactly as `/v1/messages` renders it and the prompt's token count is
-    /// returned. No worker takes part, so every worker type is covered.
-    /// Takes the request by reference: an async fn that takes it by value
-    /// and borrows it across the await holds two copies of it in its task,
-    /// the captured argument and the re-bound local.
-    async fn route_messages_count_tokens_impl(
-        &self,
-        body: &CountMessageTokensRequest,
-        model_id: &str,
-    ) -> Response {
-        let model_id = self.resolve_canonical_model_id(model_id);
+    /// Takes the request by reference: by value and borrowed across the await, the task would hold
+    /// two copies of it.
+    async fn route_messages_count_tokens_impl(&self, body: &CountMessageTokensRequest) -> Response {
         match self
             .count_prompt_tokens(
-                &model_id,
                 &body.model,
                 message_utils::MessagesPrompt::from(body),
                 &body.chat_tools(),
@@ -771,27 +639,9 @@ impl GrpcRouter {
         }
     }
 
-    /// The prompt's token count, as `/v1/messages/count_tokens` reports it:
-    /// the registry's tokenizer for the model, the tools the template renders,
-    /// the request's media and the effort its `output_config` states (in
-    /// `other`, the request's untyped fields) resolved as the preparation
-    /// stage resolves them; no worker takes part. The refusals are
-    /// count_tokens': a model nobody serves is the client's mistake (404),
-    /// whatever a removed worker left in the tokenizer registry; a served
-    /// model whose tokenizer the gateway is still loading is not ready yet
-    /// (503 with a `Retry-After`); one whose tokenizer load was skipped or
-    /// failed for good will not get one on its own (503 without); a served
-    /// model with no tokenizer when the gateway does not load tokenizers
-    /// itself is a gateway fault (500), as is a prompt that does not encode;
-    /// a prompt that does not render is a 400, and a 500 where the model's
-    /// chat template failed on its own account whatever the request holds.
-    /// `record_media` says whether the prompt's media counts in the
-    /// per-request media series: the `max_tokens: 0` answer is a Messages
-    /// request, a token count is not.
     async fn count_prompt_tokens(
         &self,
         model_id: &str,
-        model: &str,
         prompt: message_utils::MessagesPrompt<'_>,
         chat_tools: &[ChatTool],
         tool_choice: Option<&ToolChoice>,
@@ -812,9 +662,13 @@ impl GrpcRouter {
                     .as_ref(),
             ));
         };
-        let tools = message_utils::template_tools(chat_tools, tool_choice);
-        // A token count is not a request the media series count; the
-        // `max_tokens: 0` answer is one, and the caller says which.
+        let narrowed = message_utils::template_tools(chat_tools, tool_choice);
+        let chat_tool_choice = tool_choice.map(ChatToolChoice::from);
+        let tools = message_utils::listed_tools(
+            &narrowed,
+            chat_tool_choice.as_ref(),
+            ProviderProfile::for_model(model_id),
+        );
         let media = message_utils::resolve_messages_media(
             &self.shared_components,
             model_id,
@@ -830,16 +684,12 @@ impl GrpcRouter {
             &tools,
             media.placeholders(),
             media.media_order,
-            &|| reading::call_turns(&self.shared_components, model_id, model),
-            &|| reading::needs_tool_descriptions(&self.shared_components, model_id, model),
+            &|| reading::call_turns(&self.shared_components, model_id, model_id),
+            &|| reading::needs_tool_descriptions(&self.shared_components, model_id, model_id),
         )
         .await
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
-                // A failure that is the template's own whatever the request
-                // holds is the deployment's to fix and gets a line an
-                // operator reads; any other render failure may be the
-                // client's.
                 if e.is_template_failure() {
                     tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
                 } else {
@@ -854,24 +704,6 @@ impl GrpcRouter {
         })
     }
 
-    /// The answer to `max_tokens: 0`, as the public API answers it: a message
-    /// with no content, `stop_reason: max_tokens` and the prompt's token count
-    /// in `usage`, counted as `/v1/messages/count_tokens` counts it; no worker
-    /// takes part, and the message carries the id the pipeline would have
-    /// given it. A streaming request gets that message as `message_start`,
-    /// then `message_delta` with the stop reason and `message_stop`. A request
-    /// with media is counted at the placeholders the template writes for it,
-    /// as count_tokens counts it: the media is neither fetched nor decoded, so
-    /// the count is the template's, not the expanded prompt's; an image or a
-    /// video to a pool whose every worker is language model only, and media
-    /// no worker of the model takes (an image to a pool of engines without
-    /// image input), are refused with `multimodal_not_supported` here as on
-    /// every Messages path. A
-    /// prompt longer than the smallest context window the model's workers
-    /// advertise is refused as the pipeline refuses it after worker selection
-    /// (`context_length_exceeded`), so a 200 here means the prompt fits
-    /// whichever worker a real call lands on; a deployment that advertises no
-    /// window leaves the check to the engine, as the pipeline does.
     async fn empty_message_response(
         &self,
         tenant_meta: &TenantRequestMeta,
@@ -882,7 +714,6 @@ impl GrpcRouter {
         let input_tokens = match self
             .count_prompt_tokens(
                 model_id,
-                &body.model,
                 message_utils::MessagesPrompt::from(&*body),
                 &tools.chat_tools,
                 body.tool_choice.as_ref(),
@@ -959,7 +790,6 @@ impl GrpcRouter {
         build_sse_response_from_stream(futures::stream::iter(frames))
     }
 
-    /// Main route_completion implementation
     async fn route_completion_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -969,9 +799,6 @@ impl GrpcRouter {
     ) -> Response {
         debug!("Processing completion request for model: {}", model_id);
 
-        // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
-        // doc comment. Rewrite the body's `model` field to match; see
-        // `chat_request_for_pipeline`.
         let model_id_cloned = self.resolve_canonical_model_id(model_id);
         let mut canonical_body = body;
         canonical_body.model = model_id_cloned.clone();
@@ -995,7 +822,6 @@ impl GrpcRouter {
         .await
     }
 
-    /// Score Decisions through the regular SGLang pipeline.
     async fn route_decisions_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -1046,7 +872,6 @@ impl GrpcRouter {
         .await
     }
 
-    /// Main route_classify implementation
     async fn route_classify_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -1059,7 +884,6 @@ impl GrpcRouter {
         };
         debug!("Processing classify request for model: {}", model_id);
 
-        // One dispatch, no retry loop, as before.
         self.execute_reserved(
             model_id.to_string(),
             |model_id, rate_limit_cell, _retry_config| async move {
@@ -1210,26 +1034,17 @@ impl RouterTrait for GrpcRouter {
         audio: AudioFile,
         model_id: &str,
     ) -> Response {
-        // Transcription is a first-class pipeline endpoint (Regular-only, so
-        // `None` in PD/EPD). Detection, the chat-shaped request synthesis, and
-        // output parsing all live inside the pipeline's transcription stages.
         let Some(pipeline) = self.transcription_pipeline.as_ref() else {
             return error::not_implemented(
                 "audio_transcriptions_not_implemented",
                 "Audio transcriptions not implemented",
             );
         };
-        // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
-        // doc comment. Rewrite the body's `model` field to match; see
-        // `chat_request_for_pipeline`.
         let model_id = self.resolve_canonical_model_id(model_id);
         let mut canonical_body = body.clone();
         canonical_body.model.clone_from(&model_id);
-        // A failed attempt moves to another worker under the model's retry
-        // settings, as a chat's does: the transcript is read whole, so no
-        // early answer closes the retry window. Audio larger than
-        // `max_buffered_request_bytes` gets one attempt, as on the HTTP
-        // router: a retry holds the built request beside the one it sends.
+        // Audio larger than `max_buffered_request_bytes` gets one attempt, as on the HTTP router: a
+        // retry holds the built request beside the one it sends.
         let retried = audio.bytes.len() as u64 <= self.max_buffered_request_bytes;
         self.execute_reserved(
             model_id,
@@ -1278,15 +1093,14 @@ impl RouterTrait for GrpcRouter {
         &self,
         _headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CountMessageTokensRequest,
+        mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        let canonical_model_id = self.resolve_canonical_model_id(model_id);
-        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &canonical_model_id) {
+        body.model = self.resolve_canonical_model_id(model_id);
+        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &body.model) {
             return refusal;
         }
-        self.route_messages_count_tokens_impl(&body, &canonical_model_id)
-            .await
+        self.route_messages_count_tokens_impl(&body).await
     }
 
     fn router_type(&self) -> &'static str {
@@ -1319,16 +1133,8 @@ fn canonicalize_responses_request<'a>(
     Cow::Owned(canonical_model.to_string())
 }
 
-/// Clears the reasoning config's `mode`, `context` and `generate_summary`,
-/// which no engine behind this router applies.
-///
-/// The router reads only `effort` from the config (the chat request's
-/// `reasoning_effort`). Every Response object it
-/// writes for the request echoes the config: the streamed terminal event,
-/// the non-streamed body and the stored object that
-/// `GET /v1/responses/{id}` reads back. Left in, a `mode: "pro"` request
-/// would read back as run in `pro` mode on an engine that ran in its
-/// default. `effort` and `summary` are echoed as before.
+/// Echoed in every Response object the router writes, so a `mode: "pro"` request would read back as
+/// run in `pro` mode on an engine that ran in its default.
 fn clear_unapplied_reasoning_keys(body: &mut ResponsesRequest) {
     if let Some(reasoning) = body.reasoning.as_mut() {
         reasoning.mode = None;
@@ -1337,6 +1143,9 @@ fn clear_unapplied_reasoning_keys(body: &mut ResponsesRequest) {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/router/reads_by_key.rs"]
+mod reads_by_key;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/router/tests.rs"]
 mod tests;

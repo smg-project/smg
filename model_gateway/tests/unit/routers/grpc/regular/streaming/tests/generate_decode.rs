@@ -1,9 +1,3 @@
-//! A generate stream whose tokenizer cannot decode a chunk fails as the chat
-//! stream does, on the plain loop as on the one that carries logprobs: the
-//! loop returns the failure, the task that owns the response ends it with
-//! the error event and `[DONE]`, the client reads no chunk with empty text,
-//! and the gateway logs the failure with the request id.
-
 use tracing_test::traced_test;
 
 use super::{
@@ -19,7 +13,6 @@ use crate::routers::{
 const REQUEST_ID: &str = "gen-decode-failure";
 const MODEL: &str = "decode-failure-test";
 
-/// The SSE frames the client read, as text, in order.
 async fn collect_frames(mut rx: SseReceiver) -> Vec<String> {
     let mut frames = Vec::new();
     while let Some(frame) = rx.recv().await {
@@ -86,6 +79,7 @@ async fn generated_texts(
         model: "byte-level-test".to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let (tx, rx) = sse_channel();
     let result = if with_logprobs {
@@ -174,11 +168,6 @@ async fn generate_byte_level_decode_releases_held_text_at_stream_end() {
     }
 }
 
-/// A one-choice generate stream of one chunk, read over the plain loop or,
-/// with `with_logprobs`, the loop that carries logprobs, by a tokenizer whose
-/// decode fails, and ended as the streaming task ends a response (the
-/// failure's event when the loop failed, then `[DONE]`): the loop's result
-/// and the frames the client read.
 async fn stream_with_failing_decode(
     with_logprobs: bool,
 ) -> (Result<(), StreamFailure>, Vec<String>) {
@@ -191,6 +180,7 @@ async fn stream_with_failing_decode(
         model: MODEL.to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(FailingTokenizer {
         special_tokens: llm_tokenizer::SpecialTokens::default(),
@@ -210,6 +200,7 @@ async fn stream_with_failing_decode(
             model: MODEL.to_string(),
             created: 1,
             weight_version: None,
+            selection: None,
         };
         let source = StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_GENERATE);
         utils::send_stream_failure(&tx, failure, &source).await;

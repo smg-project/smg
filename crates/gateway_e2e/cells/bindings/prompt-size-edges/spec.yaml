@@ -1,0 +1,13 @@
+# A request of 100 to 200 prompt tokens, both edges included, uses the
+# profile inside; every other request uses outside.
+apiVersion: smg.policy/v1
+profiles:
+  inside:
+    pick: round-robin
+  outside:
+    pick: round-robin
+bindings:
+  - match: { model: "*", prompt_tokens: { min: 100, max: 200 } }
+    profile: inside
+  - match: { model: "*" }
+    profile: outside

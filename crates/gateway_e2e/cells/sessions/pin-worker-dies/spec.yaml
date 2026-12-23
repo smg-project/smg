@@ -1,0 +1,18 @@
+# A round-robin profile over the healthy workers, with a sessions rule: a
+# pin on a worker that the filter refuses is not followed.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+profiles:
+  rr:
+    filter: [healthy]
+    pick: round-robin
+sessions:
+  sticky: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

@@ -1,0 +1,1 @@
+{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }} {% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }} {% elif part['type'] in ['image', 'image_url'] %}<|image_pad|> {% endif %}{% endfor %}{% endif %}{% endfor %}

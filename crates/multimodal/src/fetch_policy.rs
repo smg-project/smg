@@ -1,20 +1,6 @@
-//! Which hosts a client-supplied media URL may be fetched from.
-//!
-//! Two rules, checked on every hop of a fetch (the URL the request named and
-//! each redirect target): an optional allow-list of host names, and an
-//! address policy that refuses a host that names or resolves to an address
-//! that is not public (loopback, link-local, private, shared address space,
-//! unspecified, multicast, broadcast) unless the deployment allows internal
-//! media origins. The address policy is judged on the addresses the host
-//! resolves to, and the connection goes to those same addresses: the
-//! connector resolves the host, checks every address, and pins the answer for
-//! the HTTP client's resolver for as long as the hop is in flight
-//! ([`MediaHostResolver`]), so a DNS answer cannot change between the check
-//! and the connect. Behind an egress proxy the proxy resolves the name; the
-//! check still happens here, on this side's answer. With private media hosts
-//! allowed there is no address to refuse, so a host is admitted by name
-//! alone: no lookup here and no pin, and the client (or the proxy) resolves
-//! it as it did before there was a policy.
+//! Every hop's host is checked, and the checked addresses are pinned for the HTTP client's resolver
+//! so a DNS answer cannot change between the check and the connect; behind an egress proxy the
+//! proxy resolves the name again.
 
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
@@ -29,23 +15,14 @@ use url::{Host, Url};
 
 use crate::error::MediaConnectorError;
 
-/// The allow-list and the address policy of one connector.
 #[derive(Debug)]
 pub(crate) struct MediaHostPolicy {
-    /// Host names a URL may name, lowercase; `None` is any host.
     allowed_domains: Option<HashSet<String>>,
-    /// Whether a host may name or resolve to a non-public address.
     allow_private_hosts: bool,
 }
 
-/// An allow-list as the policy reads it: each entry trimmed and lowercased,
-/// empty entries dropped (a list spelled with a space after each comma names
-/// the same hosts), and a list left with no names is no allow-list (`None`):
-/// any host the address policy passes, the meaning the gateway's settings and
-/// its Python parser already give an empty list. Sorted, without repeats, so
-/// the start-up line that prints it reads the same way every start. The one
-/// reading for every way a list arrives (the CLI, a configuration file, a
-/// worker's flag) and for what is logged about it.
+/// A list left with no names is no allow-list (`None`), as the gateway's settings and its Python
+/// parser already read an empty list.
 pub fn effective_allowed_domains(allowed_domains: Option<&[String]>) -> Option<Vec<String>> {
     let mut domains: Vec<String> = allowed_domains?
         .iter()
@@ -58,8 +35,6 @@ pub fn effective_allowed_domains(allowed_domains: Option<&[String]>) -> Option<V
 }
 
 impl MediaHostPolicy {
-    /// `allowed_domains` by name, as [`effective_allowed_domains`] reads it:
-    /// decided here, once, for every way a list arrives.
     pub(crate) fn new(allowed_domains: Option<Vec<String>>, allow_private_hosts: bool) -> Self {
         Self {
             allowed_domains: effective_allowed_domains(allowed_domains.as_deref())
@@ -68,16 +43,10 @@ impl MediaHostPolicy {
         }
     }
 
-    /// Whether hosts are judged by address at all. With private hosts
-    /// allowed there is no address to refuse, so a host is admitted by name
-    /// alone and left to the client to resolve, as it was before there was
-    /// a policy (through an egress proxy, where there is one).
     fn checks_addresses(&self) -> bool {
         !self.allow_private_hosts
     }
 
-    /// The URL's host against the allow-list, by name as the URL spells it
-    /// (an IP literal counts as its own name); the name, lowercase.
     fn check_name(&self, url: &Url) -> Result<String, MediaConnectorError> {
         let host = url
             .host_str()
@@ -92,9 +61,6 @@ impl MediaHostPolicy {
     }
 }
 
-/// One address of `host` against the address policy, asked only when the
-/// policy checks addresses: a non-public address is refused, named with its
-/// class.
 fn check_address(host: &str, address: IpAddr) -> Result<(), MediaConnectorError> {
     match non_public_address_class(address) {
         Some(class) => Err(MediaConnectorError::DisallowedAddress {
@@ -106,10 +72,6 @@ fn check_address(host: &str, address: IpAddr) -> Result<(), MediaConnectorError>
     }
 }
 
-/// The class of an address media is not fetched from, as the refusal names
-/// it; `None` for a public address. An IPv6 address that carries an IPv4
-/// address a translator or a relay connects to ([`embedded_ipv4`]) is judged
-/// as that IPv4 address.
 pub(crate) fn non_public_address_class(address: IpAddr) -> Option<&'static str> {
     match address {
         IpAddr::V4(address) => ipv4_class(address),
@@ -120,19 +82,8 @@ pub(crate) fn non_public_address_class(address: IpAddr) -> Option<&'static str> 
     }
 }
 
-/// The IPv4 address an IPv6 address carries and leads to, in the forms a
-/// translator or a relay turns into an IPv4 connection: IPv4-mapped
-/// (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`; `::` and `::1` are
-/// addresses of their own), NAT64 on the well-known prefix `64:ff9b::/96`
-/// and on `64:ff9b:1::/96` of the local-use `64:ff9b:1::/48`, and 6to4
-/// (`2002::/16`, the IPv4 address in the next 32 bits). The rest of the
-/// local-use prefix carries no readable address here: RFC 6052's /48, /56
-/// and /64 layouts put the IPv4 address higher, a translator ignores the
-/// suffix bits, and the address alone does not say which layout is in use,
-/// so the low 32 bits of such an address can be made to spell any public
-/// address; [`non_public_address_class`] refuses it outright. (A /96 carved
-/// elsewhere in the local-use prefix is refused with it, under the strict
-/// policy.)
+/// The rest of the local-use prefix yields none: the address alone does not say which layout is in
+/// use, so its low 32 bits can spell any public address.
 fn embedded_ipv4(address: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(mapped) = address.to_ipv4_mapped() {
         return Some(mapped);
@@ -148,8 +99,6 @@ fn embedded_ipv4(address: Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
-/// Whether the address is in the local-use NAT64 prefix `64:ff9b:1::/48`
-/// carved in a layout [`embedded_ipv4`] cannot read.
 fn is_nat64_local_use_with_an_unreadable_layout(address: Ipv6Addr) -> bool {
     matches!(address.segments(), [0x64, 0xff9b, 1, ..]) && embedded_ipv4(address).is_none()
 }
@@ -157,7 +106,6 @@ fn is_nat64_local_use_with_an_unreadable_layout(address: Ipv6Addr) -> bool {
 fn ipv4_class(address: Ipv4Addr) -> Option<&'static str> {
     let [first, second, third, _] = address.octets();
     if first == 0 {
-        // 0.0.0.0/8: "this network", the unspecified address included.
         Some("unspecified")
     } else if address.is_loopback() {
         Some("loopback")
@@ -166,20 +114,16 @@ fn ipv4_class(address: Ipv4Addr) -> Option<&'static str> {
     } else if address.is_link_local() {
         Some("link-local")
     } else if first == 100 && (64..128).contains(&second) {
-        // 100.64.0.0/10, the carrier-grade NAT range.
         Some("shared address space")
     } else if first == 192 && second == 0 && third == 0 {
-        // 192.0.0.0/24, the IETF protocol assignments.
         Some("reserved")
     } else if first == 198 && (second == 18 || second == 19) {
-        // 198.18.0.0/15, the benchmarking range.
         Some("benchmarking")
     } else if address.is_multicast() {
         Some("multicast")
     } else if address.is_broadcast() {
         Some("broadcast")
     } else if first >= 240 {
-        // 240.0.0.0/4, reserved.
         Some("reserved")
     } else {
         None
@@ -198,23 +142,15 @@ fn ipv6_class(address: Ipv6Addr) -> Option<&'static str> {
     } else if address.is_multicast() {
         Some("multicast")
     } else if is_nat64_local_use_with_an_unreadable_layout(address) {
-        // The translator connects to an IPv4 address this side cannot read:
-        // refused, rather than taken for a public one.
         Some("NAT64 local-use with an unreadable layout")
     } else {
         None
     }
 }
 
-/// The connector's HTTP client resolver. A host the connector has admitted
-/// resolves to the addresses it checked, for as long as a fetch of it is in
-/// flight; any other name (an egress proxy's, for one) resolves as the system
-/// resolver answers.
 #[derive(Debug, Default)]
 pub(crate) struct MediaHostResolver {
     pins: Mutex<HashMap<String, Pin>>,
-    /// The answers a test gives for names nothing resolves where it runs
-    /// (the test-only `answer`); empty otherwise, and the system resolver answers.
     answers: Mutex<HashMap<String, Vec<IpAddr>>>,
 }
 
@@ -226,13 +162,8 @@ struct Pin {
 }
 
 impl MediaHostResolver {
-    /// Admit one hop of a fetch under `policy`: the host by name against the
-    /// allow-list, then, when the policy checks addresses, its address (an
-    /// IP literal) or every address it resolves to against the address
-    /// policy. The guard keeps the checked addresses pinned for this resolver
-    /// until the hop is over, so the client connects to what was checked. A
-    /// policy that checks no address (private hosts allowed) admits the host
-    /// by name alone, with no lookup and nothing to pin.
+    /// The returned guard keeps the checked addresses pinned until the hop is over, so the client
+    /// connects to what was checked.
     pub(crate) async fn admit(
         self: &Arc<Self>,
         policy: &MediaHostPolicy,
@@ -262,8 +193,6 @@ impl MediaHostResolver {
         }
     }
 
-    /// The addresses `host` resolves to: a test's answer for it when there
-    /// is one, else the system resolver's, each once.
     async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, MediaConnectorError> {
         let answered = self
             .answers
@@ -277,9 +206,6 @@ impl MediaHostResolver {
         }
     }
 
-    /// What `host` resolves to from now on, for a test: no public name
-    /// resolves where the tests run, and the pin of an admitted hop is
-    /// observed through one.
     #[cfg(test)]
     fn answer(&self, host: &str, addresses: Vec<IpAddr>) {
         self.answers
@@ -343,7 +269,6 @@ impl Resolve for MediaHostResolver {
     }
 }
 
-/// A hop's hold on its host's pinned addresses; dropping it releases them.
 #[derive(Debug)]
 pub(crate) struct HostPin {
     pinned: Option<(Arc<MediaHostResolver>, String)>,
@@ -357,7 +282,6 @@ impl Drop for HostPin {
     }
 }
 
-/// The addresses `host` resolves to, through the system resolver, each once.
 async fn resolve(host: &str) -> Result<Vec<IpAddr>, MediaConnectorError> {
     let answer = tokio::net::lookup_host((host, 0))
         .await
@@ -372,14 +296,8 @@ async fn resolve(host: &str) -> Result<Vec<IpAddr>, MediaConnectorError> {
     Ok(addresses)
 }
 
-/// How many kept items [`each_once`] scans for the next one before a set
-/// tells it: the answer of a name is seldom longer.
 const SCAN_LIMIT: usize = 32;
 
-/// The distinct items of `items`, each once, in the order first seen. Up to
-/// [`SCAN_LIMIT`] kept items the next one is told by a scan of them; past
-/// that a set tells it, so the work stays linear in the items however many
-/// addresses a name server answers.
 fn each_once<T: Copy + Eq + Hash>(items: impl IntoIterator<Item = T>) -> Vec<T> {
     let mut kept: Vec<T> = Vec::new();
     let mut seen: Option<HashSet<T>> = None;
@@ -414,7 +332,6 @@ mod tests {
         IpAddr::from_str(text).expect("an address")
     }
 
-    /// The ranges a client-supplied URL must not lead to, and the ones it may.
     #[test]
     fn non_public_addresses_are_classified_and_public_ones_pass() {
         for (address, class) in [
@@ -443,20 +360,12 @@ mod tests {
             ("198.19.255.255", "benchmarking"),
             ("240.0.0.1", "reserved"),
             ("255.255.255.254", "reserved"),
-            // IPv4 in IPv6 notation is the IPv4 address it carries: mapped,
-            // compatible, NAT64 (both prefixes) and 6to4.
             ("::ffff:127.0.0.1", "loopback"),
             ("::ffff:10.1.2.3", "private"),
             ("::10.1.2.3", "private"),
             ("64:ff9b::a9fe:a9fe", "link-local"),
             ("64:ff9b::7f00:1", "loopback"),
             ("64:ff9b:1::a00:5", "private"),
-            // The local-use prefix anywhere but 64:ff9b:1::/96: the IPv4
-            // address sits where the address alone does not say, so it is
-            // refused whatever the low bits spell (10.0.0.1 and 127.0.0.1 in
-            // the /64 layout read 1.0.0.0 from the low bits; 10.1.0.0 in the
-            // /48 layout with a public address in the suffix; a public
-            // address in the /64 layout; a /96 carved at a non-zero /64).
             (
                 "64:ff9b:1:1:a:0:100:0",
                 "NAT64 local-use with an unreadable layout",
@@ -510,8 +419,6 @@ mod tests {
         }
     }
 
-    /// The allow-list is a name check, case-insensitive, and an IP literal is
-    /// its own name; the address policy judges a literal's address.
     #[tokio::test]
     async fn the_allow_list_and_the_address_policy_each_refuse_their_own() {
         let resolver = Arc::new(MediaHostResolver::default());
@@ -560,10 +467,6 @@ mod tests {
         assert!(pin.pinned.is_none(), "a literal needs no pin");
     }
 
-    /// A name is judged on the addresses it resolves to; the addresses a hop
-    /// was admitted with are handed to the client's resolver for as long as
-    /// the hop is in flight, and after it the name resolves as the system
-    /// does.
     #[tokio::test]
     async fn a_resolved_name_is_judged_and_pinned_for_the_client() {
         let resolver = Arc::new(MediaHostResolver::default());
@@ -582,9 +485,6 @@ mod tests {
             "{error}"
         );
 
-        // The pin of an admitted hop, with the addresses a public name would
-        // have resolved to (none resolves here): the client is handed the
-        // checked addresses, nothing else, until the hop is over.
         let checked = vec![
             ip("93.184.216.34"),
             ip("2606:2800:21f:cb07:6820:80da:af6b:8b2c"),
@@ -604,7 +504,6 @@ mod tests {
             "released with the hop"
         );
 
-        // Two hops of the same host in flight: the pin outlives the first.
         let first = resolver.pin("media.example", checked.clone());
         let second = resolver.pin("media.example", checked);
         drop(first);
@@ -613,9 +512,6 @@ mod tests {
         assert!(resolver.pinned("media.example").is_none());
     }
 
-    /// With private hosts allowed there is no address to judge, so a host is
-    /// admitted by name alone: no lookup, no pin. A deployment that resolves
-    /// external names only at its egress proxy keeps fetching that way.
     #[tokio::test]
     async fn a_name_is_admitted_without_a_lookup_when_private_hosts_are_allowed() {
         let resolver = Arc::new(MediaHostResolver::default());
@@ -642,7 +538,6 @@ mod tests {
         assert!(pin.pinned.is_none(), "nothing was resolved, nothing to pin");
         assert!(resolver.pinned(&host).is_none());
 
-        // The allow-list still holds, by name.
         let listed = MediaHostPolicy::new(Some(vec!["media.example".to_string()]), true);
         assert!(matches!(
             resolver.admit(&listed, &url).await,
@@ -650,10 +545,6 @@ mod tests {
         ));
     }
 
-    /// Under the strict policy a public name is admitted on the addresses it
-    /// resolves to, every one of them judged, and the client is handed those
-    /// same addresses until the hop is over: check, then connect to what was
-    /// checked. The answers are the test's: no public name resolves here.
     #[tokio::test]
     async fn a_public_name_is_admitted_and_its_checked_addresses_pinned() {
         let resolver = Arc::new(MediaHostResolver::default());
@@ -681,8 +572,6 @@ mod tests {
             "released with the hop"
         );
 
-        // One non-public address among the answers refuses the name, and
-        // nothing is pinned for a refused hop.
         resolver.answer("mixed.example", vec![ip("93.184.216.34"), ip("10.0.0.5")]);
         let url = Url::parse("http://mixed.example/a.png").expect("url");
         let error = resolver
@@ -700,9 +589,6 @@ mod tests {
         assert!(resolver.pinned("mixed.example").is_none());
     }
 
-    /// The allow-list a start-up line prints is the one the policy enforces:
-    /// trimmed, lowercased, without empties or repeats, sorted, and `None`
-    /// for a list left with no names.
     #[test]
     fn the_effective_allow_list_is_the_one_logged_and_enforced() {
         let spelled: Vec<String> = [" Media.Example", "", "cdn.example", "cdn.example ", "  "]
@@ -727,11 +613,6 @@ mod tests {
         );
     }
 
-    /// An allow-list entry is matched by its name alone: surrounding blanks
-    /// (a space after the comma of a list) do not make a host unmatchable,
-    /// an empty entry lists nothing, and a list with no names left is no
-    /// allow-list at all (any host the address policy passes), whichever
-    /// way it arrived.
     #[tokio::test]
     async fn allow_list_entries_are_trimmed_and_empty_ones_dropped() {
         let resolver = Arc::new(MediaHostResolver::default());
@@ -774,9 +655,6 @@ mod tests {
         }
     }
 
-    /// A name nothing resolves is the request's error, named. A label over
-    /// 63 characters is refused by the resolver itself wherever the test
-    /// runs (a sinkhole DNS may answer any well-formed name).
     #[tokio::test]
     async fn an_unresolvable_name_is_reported_as_such() {
         let host = format!("{}.invalid", "a".repeat(64));
@@ -787,8 +665,6 @@ mod tests {
         );
     }
 
-    /// The addresses of an answer are kept each once, in the order the
-    /// resolver gave them first, whether a scan or the set tells a repeat.
     #[test]
     fn each_address_of_an_answer_is_kept_once_in_the_order_first_seen() {
         let mixed = [
@@ -812,11 +688,9 @@ mod tests {
     }
 
     thread_local! {
-        /// How often the [`Counted`] keys of this thread were compared.
         static COMPARES: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// A key that counts each compare with another.
     #[derive(Clone, Copy)]
     struct Counted(u32);
 
@@ -835,7 +709,6 @@ mod tests {
         }
     }
 
-    /// What `keys` come back as, and the compares that took.
     fn counted(keys: impl IntoIterator<Item = u32>) -> (Vec<u32>, u64) {
         COMPARES.set(0);
         let kept = each_once(keys.into_iter().map(Counted));
@@ -843,20 +716,14 @@ mod tests {
         (kept.into_iter().map(|key| key.0).collect(), compares)
     }
 
-    /// A short answer is told by a scan of the kept keys: a new key is held
-    /// against every kept one, a repeat against the kept ones up to its own.
     #[test]
     fn a_short_answer_is_told_by_a_scan_of_the_kept_keys() {
         let (kept, compares) = counted([7, 9, 7, 4, 9]);
         assert_eq!(kept, [7, 9, 4]);
-        // None for the first 7, one for 9, one to find 7 again, two for 4,
-        // two to find 9 again.
+        // None for the first 7, one for 9, one to find 7 again, two for 4, two to find 9 again.
         assert_eq!(compares, 6);
     }
 
-    /// A long answer is told in a linear count of compares: 4,096 distinct
-    /// keys and the same keys once more take a few each, where a scan of the
-    /// kept keys alone would take 16,777,216.
     #[test]
     fn a_long_answer_is_told_in_a_linear_count_of_compares() {
         const KEYS: u32 = 4096;

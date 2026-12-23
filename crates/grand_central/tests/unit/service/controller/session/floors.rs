@@ -1,5 +1,3 @@
-//! A gateway's floor above the term: its refusal, its word to the election, and that word's bounds.
-
 use super::*;
 use crate::tests::logs::CapturedLogs;
 
@@ -21,18 +19,11 @@ async fn a_floor_above_the_term_is_refused_at_the_hello_and_at_a_frame() {
 
     let mut session = open(bed.addr).await;
     session.welcomed(1).await;
-    // A floor at the term is a report and nothing else: the session
-    // stands, and the frame after it is the one that is answered.
     session.send(frame(1, None)).await;
     session.send(frame(2, None)).await;
     assert_eq!(session.status().await, refusal);
 }
 
-/// The floor's word. A believed floor above the term is said to the
-/// election once a rising floor, at a later frame or at a `Hello`, and
-/// the refusal reads as before. A floor at the term says nothing. One
-/// past the believed range is refused by its field's name and says
-/// nothing.
 #[tokio::test]
 async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     let mut bed = bed(PATIENT).await;
@@ -51,8 +42,6 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
         hello
     };
 
-    // At a frame after the Welcome. The frame before it, at the term,
-    // says nothing.
     let mut session = open(bed.addr).await;
     session.welcomed(1).await;
     session.send(frame(1, None)).await;
@@ -60,8 +49,6 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     assert_eq!(session.status().await, refused(3));
     assert_eq!(said.terms(), [3]);
 
-    // At a Hello: the same floor is said no second time, a higher one
-    // is, and a lower one after it is refused and not said.
     let mut session = open(bed.addr).await;
     session.send(hello_under(3)).await;
     assert_eq!(session.status().await, refused(3));
@@ -74,8 +61,6 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     assert_eq!(session.status().await, refused(4));
     assert_eq!(said.terms(), [5]);
 
-    // Past the believed range, at a Hello and at a later frame: the
-    // field's name, and no word.
     let far = 2 + FLOOR_BELIEVED;
     let unbelieved = (
         Code::InvalidArgument,
@@ -93,8 +78,6 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     assert!(said.terms().is_empty());
 }
 
-/// The word's log line: one a rising floor, with the gateway, the floor
-/// and the term.
 #[tokio::test]
 async fn the_floors_word_logs_one_line_a_rising_floor() {
     let logs = CapturedLogs::start();
@@ -121,18 +104,8 @@ async fn the_floors_word_logs_one_line_a_rising_floor() {
     );
 }
 
-/// A gateway's floor leaves a fresh leader's list unproven. The
-/// election's own thread takes the first lead over no row, which starts
-/// the list unproven. A gateway that remembers a term of the run before
-/// says it at its `Hello`: the leader leaves the lease and takes it again
-/// above the floor. That take proved no row: the word and its first bound
-/// stand, and the gateway's watch, which resumes from a position of the
-/// run before, is held under the new term.
 #[tokio::test]
 async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven() {
-    /// Waits until the store of `shared` entered `term`, its replica leads
-    /// under it and the list's bound is dated: the take's report tells the
-    /// store the take, then its term, then the opening of its lead.
     async fn leads_under(shared: &Shared, store: &MemoryStore, term: u64) {
         let dated = || !store.list_unproven(Instant::now() + MemoryStore::UNPROVEN_FOR);
         let begun = Instant::now();
@@ -166,8 +139,7 @@ async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven()
         (Code::FailedPrecondition, refusal.to_owned())
     );
     leads_under(&shared, &store, 6).await;
-    // The word stands, and its bound is the first opening's: that opening
-    // came ahead of `first`, and the later one dated nothing anew.
+    // The first opening preceded `first`. A later take must not restart the interval.
     assert!(store.list_unproven(Instant::now()), "a take proved no row");
     assert!(!store.list_unproven(first + MemoryStore::UNPROVEN_FOR));
 
@@ -196,11 +168,7 @@ async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven()
         .expect("the election thread ends within 20 s of its stop");
 }
 
-/// The floors one process says spend a budget of terms. Fifteen of
-/// the whole believed range fit, each above the term the one before it
-/// left and each with its take's term. The sixteenth is past the
-/// budget: refused in the same words, it says nothing, and the log
-/// says so once.
+/// Each full jump also costs the next take's term, so only fifteen fit per process.
 #[tokio::test]
 async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing() {
     let logs = CapturedLogs::start();
@@ -232,9 +200,6 @@ async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing(
     assert_eq!(logged.matches(line).count(), 1, "{logged}");
 }
 
-/// The floors of every process move the lease to the reach and no
-/// further: a floor whose take would land past it is refused in the
-/// same words, it says nothing, and the log says so once.
 #[tokio::test]
 async fn a_floor_past_the_reach_is_refused_as_before_and_says_nothing() {
     let logs = CapturedLogs::start();

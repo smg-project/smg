@@ -1,18 +1,22 @@
-//! The cases of an encode request's rule under a picker that takes turns:
-//! the pair's own hold stands ahead of its first decision
-//! ([`pair::Ahead`]), over the pair's two of the request's three lists,
-//! with the item it carries or with none.
+use std::{cell::RefCell, collections::BTreeMap};
+
+use serde_json::json;
 
 use super::{
     super::pair::{
+        asked_again::{in_turn, Gate, Reads},
         rows::{partners, stated, Answer, SATURATED},
         turns::{by_size, turn_about, LONG, SHORT},
     },
     *,
 };
+use crate::{
+    document::spec::{Admission, BindingSpec, Match, PlanName, ProfileNames},
+    engine::{
+        framework::admission::booked::tests::booked as kept_bookings, in_process::pair::BUFFERS,
+    },
+};
 
-/// A fresh engine under the stock encode document of round robin on each
-/// of its three sides.
 fn turning() -> &'static InProcess {
     let preset = "round_robin";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
@@ -20,10 +24,6 @@ fn turning() -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// The places in its pair's two lists one request of `engine` is placed on
-/// over `three`: a request that carries one item where `item` says so, and
-/// one with its three lists alone otherwise. Its route's rule refuses the
-/// worker `refused` and no other, where it names one.
 fn placed_under(
     engine: &'static InProcess,
     three: &Three,
@@ -33,8 +33,6 @@ fn placed_under(
     placed_with(engine, three, item, None, refused, None)
 }
 
-/// [`placed_under`] for a request whose prompt is `tokens`, where it states
-/// one.
 fn placed_sized(
     engine: &'static InProcess,
     three: &Three,
@@ -45,8 +43,6 @@ fn placed_sized(
     placed_with(engine, three, item, tokens, refused, None)
 }
 
-/// [`placed_under`] for a request that lends `cell` with its rule
-/// ([`PlaceRequest::admits_kept`]), where its caller has one.
 fn placed_lending(
     engine: &'static InProcess,
     three: &Three,
@@ -57,8 +53,6 @@ fn placed_lending(
     placed_with(engine, three, item, None, refused, cell)
 }
 
-/// [`placed_under`] for a request whose prompt is `tokens`, where it states
-/// one, and that lends `cell` with its rule, where its caller has one.
 fn placed_with(
     engine: &'static InProcess,
     three: &Three,
@@ -91,17 +85,8 @@ fn placed_with(
     [prefill, decode]
 }
 
-/// The kinds of an encode request, each by a name and whether it carries
-/// an item: one with none is placed as its pair.
 const KINDS: [(&str, bool); 2] = [("one item", true), ("no item", false)];
 
-/// Under a rotation, an encode request that states a route's rule takes
-/// its turn on each of its pair's two lists among the workers the rule
-/// takes there, as a pair does, with an item or with none. Over three
-/// prefills, three decodes and two encoders, whichever prefill or decode
-/// the rule refuses: six such requests in a row go to that list's two
-/// others turn about and to the other list's three in its order. 600 more
-/// go 300 and 300 on the first list and 200, 200 and 200 on the second.
 #[test]
 fn a_ruled_encode_requests_turn_goes_among_the_workers_its_rule_takes() {
     for (kind, item) in KINDS {
@@ -118,13 +103,6 @@ fn a_ruled_encode_requests_turn_goes_among_the_workers_its_rule_takes() {
     }
 }
 
-/// An encode request that states a route's rule takes no turn of the list
-/// of its pair its rule refuses a worker of, as a pair takes none: the
-/// requests with no rule keep that list's turns to themselves. On the
-/// other list it takes the turn a request with no rule takes. Whichever
-/// prefill or decode the rule refuses, 600 times two requests with no rule
-/// and one ruled request: on the refused worker's list the first go 400,
-/// 400 and 400 and the ruled ones 300 and 300.
 #[test]
 fn a_ruled_encode_request_takes_no_turn_of_the_list_its_rule_narrows() {
     for (kind, item) in KINDS {
@@ -142,9 +120,6 @@ fn a_ruled_encode_request_takes_no_turn_of_the_list_its_rule_narrows() {
     }
 }
 
-/// [`turning`] under two bindings by a prompt's size, which name the same
-/// three profiles ([`by_size`]): the model's first binding asks a fact of
-/// the request.
 fn turning_by_size() -> &'static InProcess {
     let preset = "round_robin";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
@@ -153,13 +128,6 @@ fn turning_by_size() -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// An encode request that states a route's rule is held ahead where its
-/// request's facts choose among its model's `epd` bindings, as a pair is,
-/// with an item or with none: the hold is its pair's, and reads the
-/// pickers of every pair binding the model's requests can take. Whichever
-/// binding its prompt's size names and whichever prefill or decode the
-/// rule refuses, the request takes its turn on each of its pair's two
-/// lists among the workers the rule takes there.
 #[test]
 fn a_ruled_encode_request_is_held_ahead_where_its_facts_choose_its_binding() {
     for (kind, item) in KINDS {
@@ -178,11 +146,6 @@ fn a_ruled_encode_request_is_held_ahead_where_its_facts_choose_its_binding() {
     }
 }
 
-/// The hold reads an `epd` binding's canary as it reads a pair binding's:
-/// the canary is the request's pair's. Under a binding whose own pickers
-/// keep no order and a canary whose prefill profile takes turns, a rule
-/// that refuses the first of three prefills sends six requests the canary
-/// takes to the two others turn about, with an item or with none.
 #[test]
 fn a_ruled_encode_request_is_held_ahead_where_its_bindings_canary_takes_turns() {
     let stages = StageRegistry::builtin().following_first_decisions();
@@ -227,12 +190,6 @@ fn a_ruled_encode_request_is_held_ahead_where_its_bindings_canary_takes_turns() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request whose rule takes no worker of a list of its pair
-/// takes no turn of either list, as a pair takes none, with an item or
-/// with none. Run 600 times over three prefills, three decodes and two
-/// encoders, two requests with no rule and then one whose rule takes no
-/// prefill, or no decode: the requests with no rule go 400, 400 and 400 on
-/// each list of the pair.
 #[test]
 fn an_encode_request_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_either() {
     for (kind, item) in KINDS {
@@ -268,15 +225,6 @@ fn an_encode_request_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_eithe
     }
 }
 
-/// A request that a stage places on the thread at an issue is decided
-/// under no word, where the issue is of the first decision of an encode
-/// request nobody can take, with an item or with none: that decision gives
-/// the word back with the thread's buffers too, as a pair's does. The
-/// decode profile's picker hears the issue of a request whose rule takes
-/// no prefill, and places a request with no item there, held to two of
-/// three prefills. With one such held request ahead of the call and with
-/// two, one at the issue and one behind the call, every held request goes
-/// to the two prefills turn about, each round on a thread of its own.
 #[test]
 fn a_request_a_stage_places_at_an_encode_requests_issue_is_decided_under_no_word() {
     use super::super::pair::turns::{
@@ -323,15 +271,6 @@ fn a_request_a_stage_places_at_an_encode_requests_issue_is_decided_under_no_word
     }
 }
 
-/// An encode request that lends a cell with its rule
-/// ([`RuleCell`]) takes the turns it took with none, with an item or with
-/// none: the hold is its pair's, over the pair's two of its three lists.
-/// Whichever prefill or decode the rule refuses, six such requests in a
-/// row go to that list's two others turn about, and 600 more go 300 and
-/// 300 on that list and 200, 200 and 200 on the other. The cell keeps
-/// two places of the list the rule narrows and no list of the other. Run
-/// 600 times with two requests of no rule ahead of each ruled one, the
-/// requests with no rule keep the narrowed list's turns to themselves.
 #[test]
 fn a_ruled_encode_request_that_lends_a_cell_takes_the_turns_it_took_with_none() {
     let narrowed = ["Some(Some(2))", "Some(None)"];
@@ -361,15 +300,6 @@ fn a_ruled_encode_request_that_lends_a_cell_takes_the_turns_it_took_with_none() 
     }
 }
 
-/// An encode request that lends a cell with its rule takes no turn of
-/// either list of its pair where the rule takes no worker of one, as with
-/// no cell, with an item or with none: the cell's word of the two lists is
-/// the hold's. Run 600 times over three prefills, three decodes and two
-/// encoders, two requests with no rule and then one whose rule takes no
-/// prefill, or no decode: the requests with no rule go 400, 400 and 400 on
-/// each list of the pair, and each ruled one is refused. The cell keeps no
-/// place of the list the rule takes no worker of, and behind such prefills
-/// the decodes are not asked.
 #[test]
 fn an_encode_request_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_list() {
     let words = [
@@ -411,9 +341,6 @@ fn an_encode_request_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_wor
     }
 }
 
-/// A fresh engine under the stock encode document of the preset `picks` on
-/// each of its three sides, under bindings that shed a list wholly over
-/// its thresholds.
 fn shedding(picks: &str) -> &'static InProcess {
     let mut document = PolicySpec::epd_presets(picks, picks, picks).expect("the presets");
     document.generation = 1;
@@ -426,11 +353,6 @@ fn shedding(picks: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// What `engine` answers an encode request of one item, for which the
-/// encode pass is laid, over a row's two lists
-/// ([`rows`](super::super::pair::rows)) and one open encoder: the places
-/// of its pair, or the call's refusal. Its route's rule takes the workers
-/// the row marks, and `gates` is its caller's admission of the prefills.
 fn laid_over(
     engine: &'static InProcess,
     lists: (&str, &str),
@@ -439,9 +361,6 @@ fn laid_over(
     asked_over(engine, lists, gates, true)
 }
 
-/// [`laid_over`] for a request that carries its one item where `item`
-/// says so, and for one with its three lists alone otherwise: the pass is
-/// laid for no such request, and it is its pair's alone.
 fn asked_over(
     engine: &'static InProcess,
     lists: (&str, &str),
@@ -451,8 +370,6 @@ fn asked_over(
     counted_over(engine, lists, gates, item).0
 }
 
-/// [`asked_over`] beside the times the request's rule was asked of a
-/// worker.
 fn counted_over(
     engine: &'static InProcess,
     lists: (&str, &str),
@@ -462,9 +379,6 @@ fn counted_over(
     counted_lending(engine, lists, gates, item, None)
 }
 
-/// [`counted_over`] for a request that lends `cell` with its rule
-/// ([`PlaceRequest::admits_kept`]), where its caller has one. Each call
-/// lays the row's lists anew, at the same places.
 fn counted_lending(
     engine: &'static InProcess,
     (prefills, decodes): (&str, &str),
@@ -518,34 +432,6 @@ fn counted_lending(
     (answer, asked.get())
 }
 
-/// A request the encode pass is laid for is held ahead as any other, and
-/// its first decision judges its lists among the rule's workers. It
-/// answers there what a document that keeps no order answers one decision
-/// later, behind its rule: the gateway's own answer in both states here.
-///
-/// Its shed with no endpoint. The one prefill's partner stands under a
-/// liveness doubt beside an idle decode that pairs with no prefill, and
-/// the rule refuses the idle decode. Over the whole lists the pair's
-/// default crosses no doubt: under a document that keeps no order the
-/// first decision sheds the request, and its rule is asked behind that
-/// shed. Held to the rule's workers the default crosses the doubt, and
-/// the request is placed on the two under both documents.
-///
-/// Its wait. The first prefill stands at its caller's admission limit and
-/// the rule refuses it. The second, which the rule takes, is not ready.
-/// Over the whole lists the first decision says the wait, and under a
-/// document that keeps no order the rule is asked before the call waits.
-/// Held to the rule's prefill, the request is shed with no endpoint under
-/// the health stage, for the prefill side, under both documents. A
-/// request with no item is its pair's alone, and is answered so too.
-///
-/// The gateway's own selection of an encode, prefill and decode set puts
-/// its own rule of the pair in the request's filter's place, and its pair
-/// selection narrows by that rule ahead of every judgment of a worker.
-/// Run over these two states on main `943e7a38d`, that rule refusing the
-/// idle decode and then the prefill at its limit, it places the first
-/// request across the doubt and answers the second that it has no worker
-/// for the prefill's role.
 #[test]
 fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahead() {
     let (turns, keeps) = (shedding("round_robin"), shedding("power_of_two"));
@@ -561,11 +447,9 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
     };
     let unready = (ShedReason::NoEndpoints, "healthy", Some(PairSide::Prefill));
     let limit = ("o- u+", "o+");
-    // The first prefill is at its limit.
     let gates = Capacity(|prefill| prefill != 0);
     for engine in [turns, keeps] {
         assert_eq!(laid_over(engine, doubt, &Open), Ok([0, 1]));
-        // With no item the request is its pair's alone.
         for item in [true, false] {
             let held = shed(asked_over(engine, limit, &gates, item));
             assert_eq!(held, unready);
@@ -573,30 +457,6 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
     }
 }
 
-/// An encode request held ahead to the workers its rule takes of both
-/// lists keeps its first decision's shed and its wait, as a pair does
-/// ([`pair::again`]): the rule is asked of each list once, ahead of that
-/// decision, and no more. With one item the encode pass is laid, and the
-/// request's own hold marks the call. With none the request is its
-/// pair's alone.
-///
-/// Its shed. Every prefill stands over its thresholds, under bindings
-/// that shed such a list. A rule that takes the one prefill and the one
-/// decode is asked of the two. One that takes a prefill of two and the
-/// decode is asked of the three. One that takes no prefill holds
-/// nothing: it is asked of the two prefills ahead, and of the two again
-/// behind the shed, as under a picker that keeps no order.
-///
-/// Its wait. The one prefill stands at its caller's admission limit
-/// beside an open decode, and the rule takes both. It is asked of the
-/// two ahead, and the first decision's wait answers the call.
-///
-/// With a cell lent beside its rule the call is marked by the cell's word
-/// of the two lists, and its shed and its wait stand so too: for the
-/// request that fills the cell, which asks the rule ahead as with none,
-/// and for one that reads it. That one asks the rule of no worker, but in
-/// a build with debug assertions, whose own check of the cell asks both
-/// lists again.
 #[test]
 fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
     let engine = shedding("round_robin");
@@ -608,7 +468,6 @@ fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
             other => panic!("a shed, and not {other:?}"),
         }
     };
-    // Every prefill is at its limit.
     let full = Capacity(|_| false);
     for item in [true, false] {
         let shed = |lists| said(counted_over(engine, lists, &Open, item));
@@ -617,8 +476,8 @@ fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
         assert_eq!(shed(("v- v-", "o+")), (SATURATED, 2 + 2), "item: {item}");
         let waits = counted_over(engine, ("o+", "o+"), &full, item);
         assert_eq!(waits, (Err(Unplaced::PrefillsFull), 2), "item: {item}");
-        // A cell for the shed and one for the wait, each lent by the
-        // request that fills it and then by one that reads it.
+        // Filling the cell checks both lists once, as without a cell. On reuse, only debug
+        // assertions check the rule again on both lists.
         let (shed_cell, wait_cell) = (RuleCell::new(), RuleCell::new());
         let looks = |ahead: usize| if cfg!(debug_assertions) { ahead } else { 0 };
         for asks in [3, looks(3)] {
@@ -631,4 +490,365 @@ fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
             assert_eq!(lent, held, "item: {item}, a cell lent");
         }
     }
+}
+
+#[test]
+fn a_nested_scored_encode_in_header_read_during_a_turnless_probe_keeps_its_scores() {
+    let mut scored =
+        PolicySpec::epd_presets("round_robin", "round_robin", "least_load").expect("presets");
+    for profile in scored.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let least_load_decode = scored.profiles["decode"].clone();
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    for profile in document.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    document.view.headers.push("x".into());
+    document
+        .profiles
+        .insert("least_load_decode".into(), least_load_decode);
+    let nested_binding = BindingSpec {
+        matcher: Match {
+            model: "nested-scored".to_owned(),
+            ..Match::default()
+        },
+        plan: Some(PlanName::Epd),
+        profile: Some(ProfileNames::Sides(BTreeMap::from([
+            ("prefill".to_owned(), "prefill".to_owned()),
+            ("decode".to_owned(), "least_load_decode".to_owned()),
+            ("encode".to_owned(), "encode".to_owned()),
+        ]))),
+        ..document.bindings[0].clone()
+    };
+    document.bindings.insert(0, nested_binding);
+    let engine = hosted(engine_of(&document));
+    let outer = Three::of([2, 3, 1], |_, _| false);
+    let inner = Three::of([1, 4, 1], |_, _| false);
+    for worker in inner.workers[1].iter().take(3) {
+        for _ in 0..20 {
+            worker.increment_load();
+        }
+    }
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let prefills = [outer.id(0, 0), outer.id(0, 1)];
+    let within = RefCell::new(Vec::new());
+    for _ in 0..24 {
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            if !prefills.contains(&worker_id(worker)) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let fired = Cell::new(false);
+        let place_nested = || {
+            if fired.replace(true) {
+                return;
+            }
+            let mut lists = inner.lists((&[PLAIN], &[1]));
+            lists.pair.decode_places = Some(&[0, 1, 2, 3]);
+            let nested = PlaceRequest {
+                encode: Some(items),
+                ..PlaceRequest::of("nested-scored", WorkerLists::Encode(lists))
+            };
+            let placed = engine.place(&nested).expect("nested encode placement");
+            within.borrow_mut().push(inner.places(&placed).1);
+        };
+        let reads = Reads(&place_nested);
+        let lists = outer.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            headers: &reads,
+            admits: Some(&rule),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let _ = engine.place(&request).expect("outer encode placement");
+    }
+    let within = within.into_inner();
+    assert_eq!(
+        within,
+        vec![3; 24],
+        "nested scored encode decodes: {within:?}"
+    );
+}
+
+#[test]
+fn a_nested_round_robin_encode_in_header_read_keeps_its_turn_and_outer_turnless_probe() {
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    for profile in document.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    document.view.headers.push("x".into());
+    let engine = hosted(engine_of(&document));
+    let outer = Three::of([2, 3, 1], |_, _| false);
+    let inner = Three::of([1, 4, 1], |_, _| false);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let prefills = [outer.id(0, 0), outer.id(0, 1)];
+    let rejected_decode = outer.id(1, 2);
+    let unrestricted = || {
+        let lists = outer.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        outer
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let inner_unrestricted = || {
+        let lists = inner.lists((&[PLAIN], &[1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        inner
+            .places(&engine.place(&request).expect("inner unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let inner_before = inner_unrestricted();
+    let mut inner_after = 0;
+    let within = RefCell::new(Vec::new());
+    let mut outer_taken = [0; 3];
+    for i in 0..12 {
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            if id == rejected_decode {
+                return false;
+            }
+            if !prefills.contains(&id) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let fired = Cell::new(false);
+        let place_nested = || {
+            if fired.replace(true) {
+                return;
+            }
+            let lists = inner.lists((&[PLAIN], &[1]));
+            let nested = PlaceRequest {
+                encode: Some(items),
+                ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+            };
+            let placed = engine.place(&nested).expect("nested encode placement");
+            within.borrow_mut().push(inner.places(&placed).1);
+        };
+        let reads = Reads(&place_nested);
+        let lists = outer.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            headers: &reads,
+            admits: Some(&rule),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let placed = engine.place(&request).expect("outer encode placement");
+        outer_taken[outer.places(&placed).1] += 1;
+        if i == 0 {
+            let after = unrestricted();
+            assert_eq!(
+                after,
+                (before + 1) % 3,
+                "outer encode probe advanced A/B/C rotation"
+            );
+            let first = within
+                .borrow()
+                .first()
+                .copied()
+                .expect("first nested encode placement");
+            inner_after = inner_unrestricted();
+            assert_eq!(
+                first,
+                (inner_before + 1) % 4,
+                "nested encode pick broke inner rotation"
+            );
+            assert_eq!(
+                inner_after,
+                (inner_before + 2) % 4,
+                "nested encode pick did not advance inner rotation"
+            );
+        }
+    }
+    let within = within.into_inner();
+    assert_eq!(within.len(), 12, "nested encode placements: {within:?}");
+    assert_eq!(
+        within[1],
+        (inner_after + 1) % 4,
+        "nested encode turns diverged after bracket: {within:?}"
+    );
+    assert!(in_turn(&within[1..], 4), "nested encode turns: {within:?}");
+    assert_eq!(outer_taken, [6, 6, 0]);
+}
+
+#[test]
+fn a_nested_turnless_encode_probe_on_private_scratch_takes_no_rotation_turn() {
+    let engine = turning();
+    let host = Three::of([1, 1, 1], |_, _| false);
+    let inner = Three::of([2, 3, 1], |_, _| false);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let unrestricted = || {
+        let lists = inner.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        inner
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let prefills = [inner.id(0, 0), inner.id(0, 1)];
+    let rejected_decode = inner.id(1, 2);
+    let saw_borrowed = Cell::new(false);
+    let fired = Cell::new(false);
+    let run_probe = || {
+        if fired.replace(true) {
+            return;
+        }
+        saw_borrowed.set(BUFFERS.with(|buffers| buffers.try_borrow_mut().is_err()));
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            if id == rejected_decode {
+                return false;
+            }
+            if !prefills.contains(&id) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let lists = inner.lists((&[PLAIN], &[1, 1]));
+        let probe = PlaceRequest {
+            admits: Some(&rule),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let placed = engine.place(&probe).expect("nested encode probe");
+        assert_ne!(inner.places(&placed).1, 2);
+    };
+    let gate = Gate(&run_probe);
+    let whole = host.lists((&[PLAIN], &[1]));
+    let lists = EncodeLists {
+        pair: PairLists {
+            admission: &gate,
+            ..whole.pair
+        },
+        ..whole
+    };
+    let outer = PlaceRequest {
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+    };
+    let _ = engine.place(&outer).expect("outer encode placement");
+    assert!(fired.get(), "nested encode probe ran");
+    assert!(
+        saw_borrowed.get(),
+        "nested encode probe ran while BUFFERS borrowed"
+    );
+    let after = unrestricted();
+    assert_eq!(
+        after,
+        (before + 1) % 3,
+        "private-scratch encode probe advanced A/B/C rotation"
+    );
+}
+
+#[test]
+fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let admission: Admission = serde_json::from_value(json!({
+        "share": 0.5,
+        "load_limits": {
+            "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
+    let engine = hosted(InProcess::new(applied));
+    let three = Three::of([2, 3, 1], |_, _| false);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let bookings = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted().expect("admission");
+        kept_bookings(admitted)
+    };
+    let unrestricted = || {
+        let lists = three.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            priority: -100,
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        three
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let prefills = [three.id(0, 0), three.id(0, 1)];
+    let rejected_decode = three.id(1, 2);
+    let checks = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        if id == rejected_decode {
+            return false;
+        }
+        if !prefills.contains(&id) {
+            return true;
+        }
+        checks.set(checks.get() + 1);
+        checks.get() > 2
+    };
+    let lists = three.lists((&[PLAIN], &[1, 1]));
+    let probe = PlaceRequest {
+        priority: -100,
+        admits: Some(&rule),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+    };
+    let placed = engine.place(&probe).expect("booked probe placement");
+    assert_eq!(bookings(), 1, "probe kept a booking through decided_booked");
+    assert_ne!(three.places(&placed).1, 2);
+    drop(placed);
+    assert_eq!(bookings(), 0, "dropping placement releases booking");
+    let after = unrestricted();
+    assert_eq!(
+        after,
+        (before + 1) % 3,
+        "booked encode probe advanced A/B/C rotation"
+    );
 }

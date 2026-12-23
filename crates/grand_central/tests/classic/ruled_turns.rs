@@ -1,23 +1,3 @@
-//! The classic ruled-turn rows: a pool of regular workers, each ready and
-//! holding nothing, and one round of requests the gateway placed again and
-//! again under round robin. A request of the round states no rule, or a
-//! rule of its route that refuses the workers at the places it names. A row
-//! holds the workers its first rounds went to and, of each request of the
-//! round, how many of the row's rounds each worker took.
-//!
-//! The rows replay through the engine's one call for a host in process
-//! ([`InProcess::place`]), over worker objects in one list, on two roads:
-//! under the `round_robin` preset as it ships, whose request with no rule
-//! is one pick, and under that preset with `least-load` behind its picker,
-//! which a whole decision decides. A request's rule is stated with it, as
-//! a host states one ([`PlaceRequest::admits`]).
-//!
-//! A row must replay share for share, and rotation for rotation: every set
-//! of a round's requests whose recorded workers go round one rotation goes
-//! round that rotation here. A fresh classic policy and a fresh engine each
-//! start a rotation at a worker of their own, so a rotation is held from
-//! whichever of its workers it starts at, and no row is held pick for pick.
-
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -32,17 +12,12 @@ use smg_worker::{
     worker::{ConnectionMode, HealthCheckConfig, WorkerStatus},
 };
 
-/// What these rows record, as a sheet's head names it: round robin's turns
-/// under a route's rule.
 pub const POLICY: &str = "ruled-turns";
 
 const MODEL: &str = "m";
 
-/// The preset the rows replay under, and its one profile.
 const PRESET: &str = "round_robin";
 
-/// One request of a round: it states no rule, or a rule that refuses the
-/// workers at these places of the row's pool and no other.
 #[derive(Debug, Deserialize)]
 struct Asked {
     refused: Option<Vec<usize>>,
@@ -51,14 +26,10 @@ struct Asked {
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// The pool's size.
     workers: usize,
     round: Vec<Asked>,
-    /// How many rounds the row places.
     rounds: usize,
-    /// The workers the recorded first rounds went to, a round a line.
     first: Vec<Vec<usize>>,
-    /// Of each request of the round, how many rounds each worker took.
     shares: Vec<Vec<usize>>,
 }
 
@@ -67,8 +38,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// A fresh engine that stands, as a host's does: under the preset as it
-/// ships, or under the preset with `least-load` behind its picker.
 fn engine(scored: bool) -> Result<&'static InProcess, String> {
     let mut document = PolicySpec::preset(PRESET).map_err(|err| err.to_string())?;
     document.generation = 1;
@@ -89,8 +58,6 @@ fn engine(scored: bool) -> Result<&'static InProcess, String> {
     Ok(Box::leak(Box::new(InProcess::new(applied))))
 }
 
-/// The worker object at `place` of a row's pool: a regular worker over
-/// HTTP, ready.
 fn object(place: usize) -> Arc<dyn Worker> {
     let built = <BasicWorkerBuilder>::new(format!("http://w{place}:8000"))
         .connection_mode(ConnectionMode::Http)
@@ -104,8 +71,6 @@ fn object(place: usize) -> Arc<dyn Worker> {
     Arc::new(object)
 }
 
-/// The turns of the requests of a round that `set` names, a bit a request,
-/// in the order they were placed.
 fn turns_of(rounds: &[Vec<usize>], set: usize) -> Vec<usize> {
     let named = |round: &Vec<usize>| {
         let of_set = |(request, _): &(usize, &usize)| set & (1 << request) != 0;
@@ -115,10 +80,6 @@ fn turns_of(rounds: &[Vec<usize>], set: usize) -> Vec<usize> {
     rounds.iter().flat_map(named).collect()
 }
 
-/// The rotation `turns` go round, where they go round one: its workers,
-/// each once, in the order of their turns, where every later turn repeats
-/// them and the turns go round at least twice. `None` for turns that go
-/// round no one rotation.
 fn rotation(turns: &[usize]) -> Option<&[usize]> {
     let first = turns.first()?;
     let len = 1 + turns.iter().skip(1).position(|place| place == first)?;
@@ -129,9 +90,7 @@ fn rotation(turns: &[usize]) -> Option<&[usize]> {
 }
 
 impl Row {
-    /// Every round of the row on a fresh pool under `engine`: the place of
-    /// the worker each request went to. A placement is let go unsent, so
-    /// the next request meets the pool as the row states it.
+    /// Drop each placement unsent so the next request sees the same idle pool.
     fn placed(&self, engine: &'static InProcess) -> Result<Vec<Vec<usize>>, String> {
         let list: Arc<[Arc<dyn Worker>]> = (0..self.workers).map(object).collect();
         let cell = ListCell::default();
@@ -157,8 +116,6 @@ impl Row {
             .collect()
     }
 
-    /// What separates the turns placed `here` from the recorded ones, and
-    /// `None` where nothing does.
     fn differs(&self, here: &[Vec<usize>]) -> Option<String> {
         let mut shares = vec![vec![0; self.workers]; self.round.len()];
         for round in here {
@@ -170,7 +127,6 @@ impl Row {
             let recorded = &self.shares;
             return Some(format!("recorded shares {recorded:?}, replayed {shares:?}"));
         }
-        // Every set of the round's requests, a bit a request.
         (1..1_usize << self.round.len()).find_map(|set| {
             let recorded = turns_of(&self.first, set);
             let once = rotation(&recorded)?;
@@ -187,8 +143,6 @@ impl Row {
     }
 }
 
-/// The rows of a sheet replayed on both roads: how many, and what did not
-/// replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -215,7 +169,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The recorded sheet, whole: its rows are few.
 pub const INLINE: &str = r#"{
   "recorded_from": "dff3ce8ab0dd005f17cba68aa4a6f5442395e775",
   "policy": "ruled-turns",

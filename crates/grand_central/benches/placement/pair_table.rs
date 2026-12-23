@@ -1,30 +1,3 @@
-//! The cost of one pair decision by what its pair table holds, at 128
-//! prefills and 384 decodes: the question of which prefill classes have a
-//! partner, then the two profile runs. Ids:
-//! `engine/pair_table/<fleet>/<state>`.
-//!
-//! The fleets differ in which classes pair, never in their rows: every
-//! decode stands once, so the decode pool is 384 rows in each.
-//! - `number`: one class a side and no table; classes pair by number.
-//! - `number_apart`: 128 classes a side and no table.
-//! - `one`: one class a side under a table of one entry.
-//! - `four`: four prefill classes of two decode classes each, one of the
-//!   two shared with another prefill class.
-//! - `apart`: 128 prefill classes, each with a decode class of its own.
-//! - `overlap`: 128 prefill classes, each with a decode class of its own
-//!   and one class of 256 decodes that pairs with them all.
-//! - `widest`: every decode a class of its own, and 128 prefill classes
-//!   that each list every one of them but one: the table at its largest.
-//!
-//! The states differ in which decodes a decision may take:
-//! - `open`: the decodes as a host reads them, most of them routable.
-//! - `last`: one decode routable, the pool's last: a prefill class reads its
-//!   list up to the class of that decode.
-//! - `closed`: no decode routable: the decision sheds, and names the decode
-//!   stage from the lists of the routable prefills.
-//!
-//! A fleet's table is printed once, as
-//! `engine/pair_table/sizes/<fleet>`.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -49,8 +22,7 @@ use smg_grand_central::{
 const PREFILLS: u32 = 128;
 const DECODES: u32 = 384;
 
-/// Which classes pair in one fleet: each row's class by its position, and
-/// each prefill class's list; no list is no table.
+/// Empty `lists` means no table.
 struct Fleet {
     name: &'static str,
     prefill_class: fn(u32) -> u32,
@@ -115,7 +87,6 @@ fn fleets() -> Vec<Fleet> {
     ]
 }
 
-/// `n` rows of the benches' fleet, classed by position.
 fn rows(n: u32, class: fn(u32) -> u32) -> Vec<Candidate> {
     let mut rows = Vec::new();
     build_view(&fleet(n as usize), &mut rows);
@@ -157,7 +128,6 @@ fn pair_table(c: &mut Criterion) {
             })
             .collect();
         let classes = fleet.lists.concat();
-        // Every prefill routable: the states are the decode side's.
         let mut prefills = rows(PREFILLS, fleet.prefill_class);
         for prefill in &mut prefills {
             prefill.health.healthy = true;

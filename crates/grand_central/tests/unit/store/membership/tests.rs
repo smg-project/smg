@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{base, NotRegistrant, WorkerFactsChange, HALF};
+use super::{base, life, NotRegistrant, WorkerFactsChange, COUNT_BITS, HALF};
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -146,10 +146,6 @@ fn equal_facts_move_nothing_a_label_changes_in_place_and_a_role_a_wire_or_a_mode
     );
 }
 
-/// What a worker states for a request's hard demands says which
-/// requests the same worker takes. A registration that changes it
-/// changes the row in place, whichever way a number moves: the runtime,
-/// and the context window.
 #[test]
 fn a_changed_demand_fact_changes_the_row_in_place() {
     let stating = |runtime, window| WorkerFacts {
@@ -178,10 +174,6 @@ fn a_changed_demand_fact_changes_the_row_in_place() {
     );
 }
 
-/// Whether a worker takes images says which requests the same worker
-/// takes, as a demand fact does: the door reads the bit for a request
-/// that needs vision. A registration that changes it changes the row in
-/// place, whichever way it turns.
 #[test]
 fn a_changed_vision_changes_the_row_in_place() {
     let seeing = |vision| WorkerFacts {
@@ -199,6 +191,66 @@ fn a_changed_vision_changes_the_row_in_place() {
         seeing(true).compare_to_standing(&seeing(true)),
         WorkerFactsChange::Unmoved
     );
+}
+
+#[test]
+fn a_life_number_holds_31_bits_of_term_over_33_of_count_at_the_top_of_both() {
+    use crate::tracking::LeaseId;
+
+    assert_eq!((LeaseId::TERM_BITS, COUNT_BITS), (31, 33));
+    let last = (1 << LeaseId::TERM_BITS) - 1;
+    let number = life(last, HALF - 1, HALF - 1);
+    assert_eq!(number >> COUNT_BITS, last);
+    assert_eq!(number & ((1 << COUNT_BITS) - 1), (1 << COUNT_BITS) - 1);
+    assert_eq!(life(last, 0, 0), (last << COUNT_BITS) | 1);
+    assert!(life(last - 1, HALF - 1, HALF - 1) < life(last, 0, 0));
+}
+
+#[test]
+fn a_life_uses_the_remaining_count_bits_without_ever_wrapping() {
+    let last = (1 << 33) - 1;
+    for base in [0, 1, HALF - 1] {
+        let full = last - base;
+        for (used, expected) in [
+            (full - 2, (7 << 33) | (last - 1)),
+            (full - 1, (7 << 33) | last),
+            (full, 0),
+            (full + 1, 0),
+            (u64::MAX, 0),
+        ] {
+            assert_eq!(life(7, base, used), expected, "base {base}, used {used}");
+        }
+    }
+}
+
+#[test]
+fn only_a_higher_term_can_reset_an_incarnation_count() {
+    use super::Incarnations;
+
+    let term = (1 << 31) - 1;
+    let base = HALF - 1;
+    for room in 0..=3 {
+        let lives = Incarnations::after(u64::MAX - room);
+        for needed in 0..=4 {
+            assert_eq!(lives.fits(term, base, needed), needed <= room);
+        }
+        assert_eq!(lives.next(term - 1, base), None);
+        for left in (0..room).rev() {
+            assert_eq!(lives.next(term, base), Some(u64::MAX - left));
+        }
+        assert_eq!(lives.next(term, base), None);
+        assert_eq!(lives.next(term + 1, base), None);
+    }
+    for next in [2, 1 << 24, term] {
+        let lives = Incarnations::after((next << COUNT_BITS) - 1);
+        assert!(lives.fits(next - 1, base, 0));
+        assert!(!lives.fits(next - 1, base, 1));
+        assert_eq!(lives.next(next - 1, base), None);
+        assert!(lives.fits(next, base, HALF));
+        assert!(!lives.fits(next, base, HALF + 1));
+        assert_eq!(lives.next(next, base), Some(life(next, base, 0)));
+        assert_eq!(lives.next(next, base), Some(life(next, base, 1)));
+    }
 }
 
 #[test]
@@ -403,8 +455,6 @@ fn a_long_list_of_model_ids_is_bounded_by_the_rows_size_alone() {
     );
 }
 
-/// A row that stands under the key [`stated`] names, in `status`,
-/// admitted at `admitted_at` and made by a provider.
 fn standing(status: WorkerStatus, admitted_at: Instant) -> Result<WorkerRow, ProviderKeyError> {
     Ok(WorkerRow {
         id: WorkerId(9),
@@ -424,7 +474,6 @@ fn standing(status: WorkerStatus, admitted_at: Instant) -> Result<WorkerRow, Pro
     })
 }
 
-/// The rule's first arm: a key no row stands under.
 #[test]
 fn facts_laid_over_no_row_register_a_pending_row_by_their_maker() -> Result<(), ProviderKeyError> {
     let (maker, now) = (Registrant::provider("pool", "first")?, Instant::now());
@@ -448,9 +497,6 @@ fn facts_laid_over_no_row_register_a_pending_row_by_their_maker() -> Result<(), 
     Ok(())
 }
 
-/// The rule's second arm: the standing row's own incarnation. The row
-/// keeps what is no fact of a registration: its id, its status, when it
-/// was admitted and who made it.
 #[test]
 fn facts_laid_over_their_own_incarnation_change_the_row_in_place() -> Result<(), ProviderKeyError> {
     let earlier = Instant::now();
@@ -469,7 +515,6 @@ fn facts_laid_over_their_own_incarnation_change_the_row_in_place() -> Result<(),
             ..standing.clone()
         };
         assert_eq!(row, relabelled, "over a row that is {status:?}");
-        // A width that moved is told as a resize.
         facts.dp_size = 2;
         let (change, row) =
             WorkerRow::laid_over(facts.clone(), Some(&standing), Registrant::Control, now);
@@ -484,14 +529,9 @@ fn facts_laid_over_their_own_incarnation_change_the_row_in_place() -> Result<(),
     Ok(())
 }
 
-/// The rule's third arm: another incarnation under the key. The same
-/// worker's status is handed on, a drain never, and the key's maker
-/// stands through its new life, whoever states it.
 #[test]
 fn facts_laid_over_another_incarnation_are_the_keys_next_life() -> Result<(), ProviderKeyError> {
     type State = fn(&mut WorkerFacts);
-    // What each next life states, and whether it is the worker the row
-    // was: its role, its models however they are ordered, its wires.
     let lives: [(State, bool); 6] = [
         (|_| {}, true),
         (|facts| facts.models.reverse(), true),
@@ -539,9 +579,6 @@ fn facts_laid_over_another_incarnation_are_the_keys_next_life() -> Result<(), Pr
     Ok(())
 }
 
-/// Ahead of every arm: a blank value of a descriptor or of an encode
-/// offer is no report, and a descriptor that holds none is shared with
-/// the row, never copied.
 #[test]
 fn facts_laid_over_any_row_hold_no_blank_of_a_descriptor_or_of_an_encode_offer(
 ) -> Result<(), ProviderKeyError> {
@@ -556,7 +593,6 @@ fn facts_laid_over_any_row_hold_no_blank_of_a_descriptor_or_of_an_encode_offer(
         protocol: Some("nixl".to_owned()),
         ..PairingDescriptor::default()
     });
-    // A new key, the standing row's own incarnation, and another.
     for (standing, incarnation) in [(None, 1), (Some(&standing), 1), (Some(&standing), 2)] {
         let facts = WorkerFacts {
             incarnation,

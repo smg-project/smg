@@ -1,14 +1,11 @@
-//! Tokenizer registration step for local workers.
-//!
-//! This step submits a Job::AddTokenizer to the job queue, which triggers the
-//! tokenizer_registration workflow. The workflow handles validation, deduplication,
-//! and caching - this step just submits the job.
-
 use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use openai_protocol::UNKNOWN_MODEL_ID;
+use smg_worker::{
+    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -20,11 +17,8 @@ use crate::{
     },
 };
 
-/// Step: Submit tokenizer registration job for the worker's model
-///
-/// This step submits a Job::AddTokenizer to the job queue rather than loading
-/// the tokenizer directly. This ensures tokenizer registration goes through
-/// the unified tokenizer_registration workflow.
+/// Queues a tokenizer load for each model of each new local gRPC or ZMQ worker, unless tokenizer
+/// autoload is off.
 pub struct SubmitTokenizerJobStep;
 
 #[async_trait]
@@ -50,13 +44,11 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
 
-        // Check if tokenizer loading is disabled
         if app_context.router_config.disable_tokenizer_autoload {
             debug!("Tokenizer loading is disabled, skipping tokenizer registration for worker");
             return Ok(StepResult::Success);
         }
 
-        // Get job queue
         let job_queue = match app_context.worker_job_queue.get() {
             Some(queue) => queue,
             None => {
@@ -65,55 +57,52 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             }
         };
 
-        // Get chat_template: first model card in config > global router config
-        let chat_template = context
-            .data
-            .config
-            .models
-            .primary()
-            .and_then(|m| m.chat_template.clone())
-            .or_else(|| app_context.router_config.chat_template.clone());
-
+        let default_tpl = app_context.router_config.chat_template.as_deref();
+        let cfg_models = &context.data.config.models;
         for worker in workers {
-            submit_tokenizer_job(
-                app_context,
-                job_queue,
-                worker.model_id(),
-                labels,
-                chat_template.clone(),
-            )
-            .await;
+            let cards = worker.models();
+            for model_id in worker_model_ids(worker) {
+                let tpl = cfg_models
+                    .find(&model_id)
+                    .and_then(|m| m.chat_template.as_deref())
+                    .or_else(|| {
+                        cards
+                            .iter()
+                            .find(|m| m.id == model_id)
+                            .and_then(|m| m.chat_template.as_deref())
+                    })
+                    .or(default_tpl)
+                    .map(str::to_owned);
+                submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None).await;
+            }
         }
 
         Ok(StepResult::Success)
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false // Job submission failures are not retryable at this level
+        false
     }
 }
 
-/// Submits the job that loads the tokenizer of `model_id` for a worker with
-/// `labels`: a local registration's step and a mesh import share it.
 pub(crate) async fn submit_tokenizer_job(
     app_context: &AppContext,
     job_queue: &JobQueue,
     model_id: &str,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
+    fallback_model_id: Option<&str>,
 ) {
     let tokenizer_path: String = if let Some(source) = tokenizer_source(
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
+        fallback_model_id,
     ) {
         source.to_string()
     } else {
-        // Nothing of this worker's loads the model's tokenizer. Unless
-        // the model has one already (another worker's or the
-        // operator's registration) or a load of it is in flight (that
-        // load decides), record it, so that requests are answered with
-        // the fact instead of a retry hint.
+        // The queue counts accepted loads per model. Only replace the retry hint with a
+        // missing source error when the model has neither a tokenizer nor a load in flight.
         let recorded = !app_context.tokenizer_registry.contains(model_id)
             && app_context
                 .tokenizer_load_failures
@@ -130,16 +119,11 @@ pub(crate) async fn submit_tokenizer_job(
         return;
     };
 
-    // Note: We don't check if tokenizer already exists here.
-    // The registry.load() handles deduplication gracefully (returns AlreadyExists).
-    // This simplifies the code and ensures consistent behavior.
-
     info!(
         "Submitting tokenizer registration job for model {} from {}",
         model_id, tokenizer_path
     );
 
-    // Create tokenizer config request
     let config = TokenizerConfigRequest {
         id: TokenizerRegistry::generate_id(),
         name: model_id.to_string(),
@@ -150,8 +134,6 @@ pub(crate) async fn submit_tokenizer_job(
         for_worker: true,
     };
 
-    // Submit job (fire-and-forget, don't wait for completion); the
-    // queue counts the accepted load in flight for the model.
     if let Err(e) = job_queue
         .submit(Job::AddTokenizer {
             config: Box::new(config),
@@ -169,19 +151,15 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// The source a model's tokenizer is loaded from, in order (an empty value is
-/// no source): the worker's `tokenizer_path` label, its `model_path` label,
-/// the router's `--tokenizer-path`, its `--model-path`, and last the worker's
-/// `model_id` label. A dialect whose model info names the model by its id
-/// only (a path or hub id on the worker's side) still gets a job that way:
-/// for a gRPC worker a local load that fails on the id falls back to the
-/// worker's own bundle (`fetch_tokenizer_from_worker`); a ZMQ worker's id has
-/// to be a path or hub id the gateway itself can load. Coming last, the id
-/// never displaces an operator's flag.
-fn tokenizer_source<'a>(
+/// Some workers report only `model_id`, and imported workers may declare their models only in
+/// `WorkerSpec.models`. After the path labels and router flags, use `labels["model_id"]`, then
+/// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
+/// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
+pub(crate) fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
+    fallback_model_id: Option<&'a str>,
 ) -> Option<&'a str> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
@@ -190,6 +168,7 @@ fn tokenizer_source<'a>(
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
+        .or_else(|| fallback_model_id.filter(|id| !id.trim().is_empty() && *id != UNKNOWN_MODEL_ID))
 }
 
 #[cfg(test)]

@@ -1,17 +1,5 @@
-//! The classic sticky rank rows: one grouped worker, the engines behind it,
-//! and the rank the gateway pins each request to by its sticky key. A row
-//! of steps holds the rank each request carried, `null` where the gateway
-//! set none; a counted row holds how many keys kept one rank, or what each
-//! rank took. The replay lists the worker's ranks as worker objects, one a
-//! rank it registered, and decides each request over that list through the
-//! engine over worker lists ([`InProcess`]) under the
-//! `consistent_hashing` preset, keyed by the request's routing key: the
-//! ring walks from the key and reads the ranks it meets.
-//!
-//! Two hashes place no key alike. A row of steps replays when a request
-//! with no rank there has none here and the requests of one key share one
-//! rank here, as they did there; a pairs row replays count for count and a
-//! spread row share for share. [`APART`] names the rows this crate decides apart.
+//! For hash placement the gateway uses the worker's engine count or, if absent, the connection's
+//! pinnable rank count.
 
 use std::{sync::Arc, time::Instant};
 
@@ -32,24 +20,18 @@ use smg_worker::{
 
 use crate::{same_shares, shares};
 
-/// What these rows record, as a sheet's head names it: the rank the
-/// gateway's hash placement gives a request on one grouped worker.
 pub const POLICY: &str = "sticky_rank";
 
 const MODEL: &str = "m";
 
-/// The worker's engine: what the rows of its ranks share.
 const ENGINE: &str = "ipc:///tmp/w0.ipc";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// A request with this routing key, or with none.
     Pick { key: Option<String> },
 }
 
-/// A counted row's keys, `key-0` to `key-<count - 1>`: asked twice each in a
-/// pairs row, once each in a spread row.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Keys {
     count: u32,
@@ -59,21 +41,17 @@ struct Keys {
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// The rank each request carried, in order: `None` where the gateway
-    /// set none.
+    /// A missing rank means the gateway left the request unpinned.
     Sequence(Vec<Option<u16>>),
-    /// A pairs row: the keys whose two requests took one rank, then the
-    /// other keys. A spread row: what each rank took, the largest count
-    /// first.
+    /// Pairs count keys that kept one rank across two requests, then those that split.
+    /// Spreads list per-rank counts largest first.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
 #[derive(Debug, Deserialize)]
 struct Row {
     name: String,
-    /// The engines the worker names, where it names a count.
     ranks: Option<u16>,
-    /// The ranks the worker's connection places a pin on, where it says.
     pinnable: Option<u16>,
     #[serde(default)]
     steps: Vec<Step>,
@@ -82,10 +60,6 @@ struct Row {
 }
 
 impl Row {
-    /// The rank rows a host lists for the row's worker: the ranks a request
-    /// can be pinned to. Those are the ranks the connection places a pin
-    /// on, where it says, and the engines the worker names otherwise; a
-    /// worker of which neither is known is one row.
     fn listed(&self) -> u16 {
         match (self.ranks, self.pinnable) {
             (Some(ranks), Some(pinnable)) => ranks.min(pinnable),
@@ -101,8 +75,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// The rank objects of the row's worker in one list, the cell kept beside
-/// the list and the engine that decides over them.
 struct Bed {
     engine: InProcess,
     list: Arc<[Arc<dyn Worker>]>,
@@ -111,7 +83,6 @@ struct Bed {
     seed: u64,
 }
 
-/// One request of a bed, over the bed's list as it is lent.
 struct Asked<'a> {
     request: Request<'a>,
     lent: LentList<'a>,
@@ -134,15 +105,12 @@ impl LendsLists for Asked<'_> {
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// preset.
     fn new(ranks: u16) -> Result<Self, String> {
         let mut document =
             PolicySpec::preset("consistent_hashing").map_err(|err| err.to_string())?;
         document.generation = 1;
         let applied = AppliedSpec::validate(&document).map_err(|err| err.to_string())?;
-        // A worker object a rank, the ranks of one engine; a worker of one
-        // rank is one object that registered none.
+        // All ranks share one engine address. A single rank registers no rank number.
         let object = |rank: u16| {
             let mut built = <BasicWorkerBuilder>::new(ENGINE)
                 .model(ModelCard::new(MODEL))
@@ -166,8 +134,6 @@ impl Bed {
         })
     }
 
-    /// One request decided over the rank objects of the worker: the rank of
-    /// its target, or the engine's reason where it picks no worker.
     fn pick(&mut self, key: Option<&str>) -> Result<u16, String> {
         self.seed += 1;
         let asked = Asked {
@@ -194,22 +160,13 @@ impl Bed {
     }
 }
 
-/// A recorded row this crate decides apart from the gateway, by a rule of
-/// its own that `rule` states. Its replay must give every request one of
-/// the worker's listed ranks and the requests of one key one rank. The
-/// entry fails the day its row replays as recorded, so it cannot outlive
-/// its rule.
 struct Apart {
     row: &'static str,
     rule: &'static str,
 }
 
-/// The rows decided apart. The gateway sets no rank on a request with no
-/// sticky key, on a worker of one engine or of no count it knows, and on a
-/// key whose rank its connection places no pin on: the connection then
-/// places the request on any engine. Here every request takes a row of the
-/// worker: a key's owner on the ring of the listed ranks, and the picker's
-/// draw for a request with no key.
+/// The gateway leaves the engine choice to the connection if the key is absent, the
+/// count after fallback is one or unknown, or the connection cannot pin the hashed rank.
 const APART: &[Apart] = &[
     Apart {
         row: "a-request-with-no-key-takes-no-rank",
@@ -229,8 +186,6 @@ const APART: &[Apart] = &[
     },
 ];
 
-/// What a row gives here, in the shape of its recorded outcome, or the
-/// validator's words for a form this crate does not build.
 fn replay(row: &Row) -> Result<Outcome, String> {
     let mut bed = Bed::new(row.listed())?;
     let Some(keys) = row.keys else {
@@ -264,10 +219,6 @@ fn replay(row: &Row) -> Result<Outcome, String> {
     })
 }
 
-/// Whether a row of steps places its requests here as recorded: a request
-/// with no rank there has none here, and the requests of one key share one
-/// rank here. Two hashes place no key alike, so which rank a key takes, and
-/// which keys meet on one, is each side's own.
 fn same_ranks(row: &Row, recorded: &[Option<u16>], here: &[Option<u16>]) -> bool {
     recorded.len() == here.len()
         && recorded
@@ -277,7 +228,6 @@ fn same_ranks(row: &Row, recorded: &[Option<u16>], here: &[Option<u16>]) -> bool
         && one_rank_a_key(row, here)
 }
 
-/// Whether the requests of one key took one rank.
 fn one_rank_a_key(row: &Row, picks: &[Option<u16>]) -> bool {
     let asked = || row.steps.iter().zip(picks);
     asked().enumerate().all(|(at, (Step::Pick { key }, pick))| {
@@ -288,9 +238,6 @@ fn one_rank_a_key(row: &Row, picks: &[Option<u16>]) -> bool {
     })
 }
 
-/// Whether a replayed outcome is the recorded one: a rank for each request
-/// that took one and one rank a key, count for count in a pairs row, share for share in a
-/// spread row.
 fn same_outcome(row: &Row, here: &Outcome) -> bool {
     match (&row.outcome, here) {
         (Outcome::Sequence(recorded), Outcome::Sequence(here)) => same_ranks(row, recorded, here),
@@ -311,8 +258,6 @@ fn same_outcome(row: &Row, here: &Outcome) -> bool {
     }
 }
 
-/// `None` when a row replays as recorded, or as its entry holds it when
-/// [`APART`] names the row; the reason otherwise.
 fn held(row: &Row, here: &Outcome) -> Option<String> {
     let same = same_outcome(row, here);
     let Some(apart) = APART.iter().find(|apart| apart.row == row.name) else {
@@ -339,7 +284,6 @@ fn held(row: &Row, here: &Outcome) -> Option<String> {
     })
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -364,8 +308,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// Every row decided apart is an inline row, so every run of the suite
-/// checks that its rule still decides it.
 #[test]
 fn every_sticky_rank_row_decided_apart_is_an_inline_row() {
     let sheet: Sheet = serde_json::from_str(INLINE).expect("the inline rows");
@@ -378,7 +320,6 @@ fn every_sticky_rank_row_decided_apart_is_an_inline_row() {
     }
 }
 
-/// The recorded sheet, whole: its rows are few.
 pub const INLINE: &str = r#"{
   "recorded_from": "615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc",
   "policy": "sticky_rank",

@@ -1,0 +1,44 @@
+shows: A listed header value beats the tenant's priority, and one over the tenant's cap is cut to the cap and counted.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Under its tenant's 0, freely: band -100.
+  - send:
+      as: lower
+      count: 1
+      headers: { x-smg-tenant-id: acme, x-smg-priority: bulk }
+  # Over the cap: band 200 cut to 100.
+  - send:
+      as: higher
+      count: 2
+      headers: { x-smg-tenant-id: acme, x-smg-priority: system }
+  # Another tenant's cap is 200: no cut.
+  - send:
+      as: other
+      count: 4
+      headers: { x-smg-tenant-id: other, x-smg-priority: system }
+
+expect:
+  - answers: { of: lower, status: 200 }
+  - answers: { of: higher, status: 200 }
+  - answers: { of: other, status: 200 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "-100", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "100", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: bands, band: "200", result: passed }
+      is: 4
+  - metric: { name: smg_policy_tenant_priority_cut_total, is: 2 }
+  - received: { a: 7 }

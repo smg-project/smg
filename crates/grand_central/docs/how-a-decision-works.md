@@ -128,7 +128,8 @@ A kept decision record shows both, as `reason` and `emptied_by` under `decision.
 The gateway's answers:
 
 - A request no worker can take answers 503 `no_available_workers`, with `Retry-After`.
-- Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- Where every usable worker is overloaded and `has-capacity` sets `refuse_when_all_overloaded: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
+  The binding's `overload.shed_when_all_vetoed: true` gives the same answer.
   With that setting on every binding, a request whose chosen worker became overloaded before the gateway sent it gets the same answer.
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
@@ -158,13 +159,14 @@ When the profile itself removes every worker, the refusal as a rule names the fi
 
 A `single` plan does not refuse at once when its filters leave no worker.
 It runs the filters again, first ignoring the overload check.
+Over the workers that pass then, the profile's own scorers and picker choose.
 If that still leaves nobody, it runs them once more, and also lets in workers that only look unresponsive.
-In that fallback it prefers the worker with the fewest requests in flight.
+In that second fallback it prefers the worker with the fewest requests in flight.
 
 Some workers stay out even then:
 
 - A worker that is draining, not ready, or behind an open circuit breaker is never used.
-- With `overload.shed_when_all_vetoed: true` on the binding, overloaded workers stay out, and only the second fallback runs.
+- With a refusal set on `has-capacity` or the binding, overloaded workers stay out, and only the second fallback runs.
 - A pair in process uses both fallbacks, on its prefill side and on its decode side.
 - Encode workers use only the overload fallback.
 

@@ -1,0 +1,32 @@
+shows: Least load under a label picks the idler of the two labelled workers, though the unlabelled worker reports no load at all.
+
+workers:
+  - name: busy
+    args: [--context-length, "65536"]
+  - name: light
+    args: [--context-length, "65536"]
+  - name: idle
+
+script:
+  # Both labelled workers state a queue under the overload threshold of
+  # eight. Their 48,000 tokens apart outweigh the 1,024 the scorer counts
+  # for each request sent that no report shows yet.
+  - state_load: { worker: busy, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: light, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 16000 } }
+  - until:
+      report_read: { worker: busy, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: light, running: 1, waiting: 2 }
+  - send: { as: burst, count: 10 }
+
+expect:
+  # Least load over all three would send every request to idle.
+  - answers:
+      of: burst
+      status: 200
+      worker: { light: 10 }
+  - received: { busy: 0, light: 10, idle: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 10

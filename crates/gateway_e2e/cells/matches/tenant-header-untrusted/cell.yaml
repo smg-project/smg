@@ -1,0 +1,27 @@
+shows: A gateway that does not trust the tenant header keeps each request's tenant at its address, so a tenant header moves no request off the binding of that address.
+
+# No `--trust-tenant-header`: the `x-smg-tenant-id` header names no tenant.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2 and 4: a header read as the tenant would move 1 or 2 to
+  # the second binding.
+  - send: { as: gold, count: 1, headers: { x-smg-tenant-id: gold } }
+  - send: { as: address, count: 2, headers: { x-smg-tenant-id: "ip:127.0.0.1" } }
+  - send: { as: bare, count: 4 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: address, status: 200 }
+  - answers: { of: bare, status: 200 }
+  # Every selection is the first binding's: the second took none.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: by-address }
+      is: 7
+  - metric:
+      name: smg_worker_selection_total
+      is: 7
+  - received: { a: 7 }

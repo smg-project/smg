@@ -1,34 +1,19 @@
-//! The cases of an encode request decided at rest: under a document none
-//! of whose stages reads a count, its rows are written with no read of a
-//! worker object while every worker of its three lists publishes
-//! available. Each decides through the engine's own entry, over the host's
-//! three lists.
-
 use std::cell::RefCell;
 
 use super::*;
 
-/// The presets whose picker reads no count. A document of one of them
-/// is held to the same answers whether its rows rest or each decision
-/// reads its workers.
 const PRESETS: [&str; 3] = ["round_robin", "random", "passthrough"];
 
 thread_local! {
-    /// The workers a case's admission turns not ready while it answers.
     static TURNED: RefCell<Vec<Arc<dyn Worker>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A host under `preset` on each of its three sides, every worker ready
-/// and every gate open: `sizes` prefills, decodes and encoders, the
-/// prefills' first.
 fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
     let spec = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     let spec = AppliedSpec::validate(&spec).expect("a valid document");
     Host::under(spec, prefills, decodes, encoders)
 }
 
-/// Whether the rows of a request the encode side lays its pass for rest
-/// under `spec`, for a request of the host's model.
 fn rests(spec: &AppliedSpec) -> bool {
     let request = RequestFacts {
         model: "model-a",
@@ -37,13 +22,6 @@ fn rests(spec: &AppliedSpec) -> bool {
     spec.engine().rows_stand_under(&request, || true)
 }
 
-/// A host's admission is asked between the test of the three lists'
-/// published states and the write of the encoders' rows. An encoder that
-/// turns not ready while the admission answers takes no item: its row is
-/// read behind the admission, as a decision that is not at rest reads it
-/// and as the gateway's own selection does. Every worker published
-/// available where the decision began, so its pair's rows were written
-/// ready.
 #[test]
 fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     let placed_on = PRESETS.map(|preset| {
@@ -53,10 +31,9 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
         let said = (&[of(1), of(1), of(1)][..], &[1][..]);
         let keys = [Identity::plain("item-a")];
         let mut placed = EncodePlaced::new();
-        // A first decision leaves each list's answer: the three stand.
+        // Prime the cached availability of all three lists.
         let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
         assert_eq!((prefill, encoders.len()), (Some(0), 1), "{preset}");
-        // The admission turns every encoder but the last not ready.
         let turned = [0, 1].map(|place| Arc::clone(host.worker(2, place)));
         TURNED.set(turned.to_vec());
         let turns = |_| {
@@ -73,15 +50,90 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
         TURNED.take();
         encoders
     });
-    // The one encoder left ready, under each preset.
     assert_eq!(placed_on, [[2], [2], [2]]);
 }
 
-/// An encode request at rest is held to what its three lists publish. A
-/// worker of any of them that is not ready takes no part of the request,
-/// at the first decision behind the change and at each one after it, and
-/// the place takes its part again once the worker is ready. A place its
-/// host masks beside a list takes none either.
+#[test]
+fn a_prefill_or_decode_that_turns_not_ready_inside_the_admission_takes_no_encode_pair() {
+    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    for preset in ["round_robin", "random", "passthrough", "power_of_two"] {
+        for pre_unready in [false, true] {
+            let mut host = rested(preset, [3, 3, 2]);
+            let mut placed = EncodePlaced::new();
+            if pre_unready {
+                host.worker(1, 0).set_status(WorkerStatus::NotReady);
+            } else {
+                let (_, prefill, _) = host.decide(said, &keys, None, &mut placed);
+                assert!(prefill.is_some(), "{preset}");
+            }
+            let turned = [
+                Arc::clone(host.worker(0, 0)),
+                Arc::clone(host.worker(0, 1)),
+                Arc::clone(host.worker(1, 0)),
+                Arc::clone(host.worker(1, 1)),
+            ];
+            TURNED.set(turned.to_vec());
+            let turns = |_| {
+                TURNED.with_borrow(|turned| {
+                    for worker in turned {
+                        worker.set_status(WorkerStatus::NotReady);
+                    }
+                });
+                true
+            };
+            host.gates = Gates(turns, |_| true);
+            for seed in 0..8 {
+                host.seed = seed;
+                for worker in &turned {
+                    worker.set_status(WorkerStatus::Ready);
+                }
+                if pre_unready {
+                    host.worker(1, 0).set_status(WorkerStatus::NotReady);
+                }
+                let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+                assert_eq!(
+                    (prefill, decode_of(&decision), encoders.len()),
+                    (Some(2), Some(2), 1),
+                    "{preset}, pre_unready={pre_unready}, seed={seed}"
+                );
+            }
+            TURNED.take();
+        }
+    }
+}
+
+#[test]
+fn an_overloaded_decode_that_stalls_during_encode_admission_is_excluded() {
+    use smg_worker::runtime::StallReason;
+
+    let mut host = rested("least_load", [2, 2, 2]);
+    host.worker(1, 0).set_overloaded(true);
+    host.worker(1, 1).set_overloaded(true);
+    host.worker(1, 1).increment_load();
+    host.worker(1, 1).increment_load();
+    TURNED.set(vec![Arc::clone(host.worker(1, 0))]);
+    let stall_decode = |_| {
+        TURNED.with_borrow(|turned| {
+            for worker in turned {
+                worker.set_stall(Some(StallReason::Unreachable));
+            }
+        });
+        true
+    };
+    host.gates = Gates(|_| true, stall_decode);
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let mut placed = EncodePlaced::new();
+    let (decision, _, encoders) = host.decide(said, &keys, None, &mut placed);
+    TURNED.take();
+    assert_eq!(
+        (decode_of(&decision), encoders.len()),
+        (Some(1), 1),
+        "overloaded decode that stalled during has_room must be excluded when overload lifts"
+    );
+}
+
 #[test]
 fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
@@ -91,8 +143,6 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
         let said = (&[of(1), of(1)][..], &[1, 1][..]);
         let keys = [Identity::plain("item-a")];
         let mut placed = EncodePlaced::new();
-        // The places a decision names: its prefill's, its decode's and
-        // its item's encoder's.
         let mut named = |host: &Host| {
             let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
             [prefill, decode_of(&decision), encoders.first().copied()]
@@ -108,7 +158,6 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
                 host.worker(list, place).set_status(WorkerStatus::Ready);
             }
         }
-        // Every worker ready again: a mask its host states beside a list.
         for place in 0..2 {
             let other = Some(1 - place as usize);
             host.vetoes[0][0] = vec![place];
@@ -124,11 +173,6 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     }
 }
 
-/// An encode request and a pair with no item, decided at rest on one
-/// thread over the same two lists, share the rows the thread keeps of
-/// them: the first decision copies each list once, and a later decision
-/// of either kind copies no row of the pair's lists again. Each names the
-/// places a thread that decides it for the first time names.
 #[test]
 fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     use std::{cell::Cell, thread};
@@ -138,7 +182,6 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     let hosts = [(); 2].map(|()| rested("round_robin", [3, 3, 2]));
     let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
     let keys = [Identity::plain("item-a")];
-    // The places one decision names, and the records its thread wrote.
     let named = |host: &Host, keys: &[Identity<'_>]| {
         let mut placed = EncodePlaced::new();
         RECORDS_WRITTEN.with(|written| written.set(0));
@@ -157,12 +200,91 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
         assert_eq!(kept, fresh.0, "turn {turn}");
         written.push((records, fresh.1));
     }
-    // The pair's two lists are copied by the thread's first decision
-    // alone: every later one writes its encoders' rows at the most, where
-    // a thread of its own copies all three lists.
+    // Only encoder rows may need rewriting. A fresh thread also copies all six pair rows.
     let (first, later) = written.split_first().expect("the first turn");
     assert_eq!(first.0, first.1, "the first decision copies each list");
     for (turn, (kept, fresh)) in later.iter().enumerate() {
         assert_eq!(fresh - kept, 6, "turn {}: the pair's rows stand", turn + 1);
+    }
+}
+
+#[test]
+fn a_multi_item_encode_decision_at_rest_reads_the_prepared_bit_not_facts() {
+    use std::cell::Cell;
+
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let keys = [Identity::plain("item-a"), Identity::plain("item-b")];
+    let prepared = EncoderFacts {
+        class: 2,
+        handoff: EncodeHandoff::PreparedInput,
+        references: false,
+    };
+    for encoders in [2, 64] {
+        let host = rested("round_robin", [3, 3, encoders]);
+        let prefills = [1; 3];
+        let plain = vec![of(1); encoders];
+        let mut with_tail_prepared = plain.clone();
+        with_tail_prepared[encoders - 1] = prepared;
+
+        let decide = |facts: &[EncoderFacts], prepared_input: bool| {
+            let mut lists = host.lists((facts, &prefills));
+            lists.prepared_input = prepared_input;
+            let mut request = Request {
+                id: b"encode",
+                facts: RequestFacts {
+                    model: "model-a",
+                    phase: Phase::Prefill,
+                    media: MediaCounts {
+                        images: 2,
+                        ..MediaCounts::NONE
+                    },
+                    seed: 1,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            };
+            let items = EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            };
+            let mut placed = EncodePlaced::new();
+            let first = lists.decide(
+                &host.engine,
+                None,
+                Instant::now(),
+                &mut request,
+                items,
+                &mut placed,
+            );
+            assert!(first.pick().is_some(), "encoders={encoders}: {first:?}");
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let second = lists.decide(
+                &host.engine,
+                None,
+                Instant::now(),
+                &mut request,
+                items,
+                &mut placed,
+            );
+            assert!(second.pick().is_some(), "encoders={encoders}: {second:?}");
+            RECORDS_WRITTEN.with(Cell::get)
+        };
+
+        assert_eq!(
+            decide(&plain, false),
+            encoders as u32,
+            "encoders={encoders}, plain with prepared_input=false"
+        );
+        assert_eq!(
+            decide(&with_tail_prepared, false),
+            encoders as u32,
+            "encoders={encoders}, prepared tail with prepared_input=false"
+        );
+        assert_eq!(
+            decide(&plain, true),
+            6 + encoders as u32,
+            "encoders={encoders}, plain with prepared_input=true"
+        );
     }
 }

@@ -1,0 +1,24 @@
+shows: Twenty requests of one new key that leave together land on one worker, and the session table holds one key.
+
+workers:
+  # One decode pass every 100 ms: each request runs 4 passes, so the twenty
+  # are in flight together.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # The first decision claims the key's worker; the other nineteen read it.
+  - send:
+      as: burst
+      count: 20
+      at_once: true
+      headers: { x-session-id: burst-1 }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: burst, status: 200, one_worker: true }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

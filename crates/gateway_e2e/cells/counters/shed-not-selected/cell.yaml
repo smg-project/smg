@@ -1,0 +1,40 @@
+shows: A shed request moves the shed counter alone, and no selection, no fallback and no worker's request counter counts it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: placed, count: 4 }
+  # Eight waiting requests reach the spec's load limit.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: shed, count: 3 }
+
+expect:
+  - answers: { of: placed, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: shed, status: 503, code: worker_overload_protection_shed }
+  - received: { a: 2, b: 2 }
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 3
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 0
+  - metric:
+      name: smg_worker_selection_total
+      is: 4
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${a}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${b}" }
+      is: 2

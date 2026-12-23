@@ -1,0 +1,26 @@
+shows: Under an allowed override, a request that names a profile the spec lacks is refused with 400 unknown_policy_profile and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: unknown, count: 3, headers: { x-smg-policy-profile: missing } }
+  # The binding itself still places a request that names no profile.
+  - send: { as: bare, count: 2 }
+
+expect:
+  # The request's own fault: the same name is refused again, so the
+  # refusal carries no retry hint.
+  - answers:
+      of: unknown
+      status: 400
+      code: unknown_policy_profile
+      headers:
+        retry-after: { present: false }
+  - answers: { of: bare, status: 200 }
+  # Only the 2 requests that name no profile are placed.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: own }
+      is: 2
+  - received: { a: 2 }

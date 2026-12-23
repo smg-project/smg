@@ -1,0 +1,19 @@
+shows: The session table counts three live keys, and the sweep forgets all three once they idle past their one-second TTL.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: keys, count: 3, headers: { x-session-id: "talk-${n}" } }
+  # Read at once: well inside the TTL.
+  - until:
+      metric: { name: smg_manual_policy_cache_entries, is: 3 }
+  - wait: { ms: 3000 }
+
+expect:
+  - answers: { of: keys, status: 200, worker: { a: { min: 1 }, b: { min: 1 } } }
+  # Idle three seconds: past the TTL and at least one sweep.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 0

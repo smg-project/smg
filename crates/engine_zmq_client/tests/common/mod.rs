@@ -1,6 +1,3 @@
-//! Common test utilities of the wire crate's integration tests: the counting
-//! allocator, and the frames and add-requests the allocation pins allocate
-//! over and the counted modes count.
 #![allow(dead_code)] // each integration test binary uses a subset of these helpers
 
 pub mod counting_alloc;
@@ -27,8 +24,6 @@ use engine_zmq_client::{
     },
 };
 
-/// One engine step for one request: one new token with its logprob and five
-/// ranked candidates (the sampled token first, as the engine lists them).
 pub fn one_token_five_candidates() -> Vec<Bytes> {
     let entries = (0..6)
         .map(|rank| TokenLogprob {
@@ -50,19 +45,17 @@ pub fn one_token_five_candidates() -> Vec<Bytes> {
         }],
         scheduler_stats: None,
         kv_transfer: None,
+        cache_hits: None,
         timestamp: 0.0,
         finished_requests: None,
     });
     vec![Bytes::from(encode_msgpack(&outputs).expect("encode"))]
 }
 
-/// A request id of the length the gateway mints, numbered.
 fn request_id(index: usize) -> String {
     format!("req-0123456789abcdef0123456789abcdef{index:06}")
 }
 
-/// One engine step of `outputs` plain outputs (one new token each, no
-/// logprobs, none finished) on the vLLM wire.
 pub fn plain_step(outputs: usize) -> Vec<Bytes> {
     let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
@@ -75,15 +68,13 @@ pub fn plain_step(outputs: usize) -> Vec<Bytes> {
             .collect(),
         scheduler_stats: None,
         kv_transfer: None,
+        cache_hits: None,
         timestamp: 0.0,
         finished_requests: None,
     });
     vec![Bytes::from(encode_msgpack(&outputs).expect("encode"))]
 }
 
-/// The two slim wires' step of `outputs` outputs (one new token each, no
-/// logprobs), every output finished with `reason` when it is not empty: the
-/// first wire's batch, then the second's, each as its one frame.
 pub fn slim_steps(outputs: usize, reason: &str) -> (Vec<Bytes>, Vec<Bytes>) {
     let reasons: Vec<String> = (0..outputs).map(|_| reason.to_string()).collect();
     let zeros: Vec<u32> = vec![0; outputs];
@@ -119,8 +110,6 @@ pub fn slim_steps(outputs: usize, reason: &str) -> (Vec<Bytes>, Vec<Bytes>) {
     )
 }
 
-/// The prompt of the add-requests: 8,192 token ids, a long prompt, spread over
-/// the id range so the ids take their usual three bytes each.
 const PINNED_PROMPT_TOKENS: u32 = 8192;
 
 fn prompt_ids() -> Vec<u32> {
@@ -129,10 +118,8 @@ fn prompt_ids() -> Vec<u32> {
         .collect()
 }
 
-/// A request id of the length the gateway mints.
 const PINNED_REQUEST_ID: &str = "req-0123456789abcdef0123456789abcdef012345";
 
-/// The pinned add-request of each wire: the pinned id and prompt.
 pub fn vllm_add() -> EngineCoreRequest {
     EngineCoreRequest {
         request_id: PINNED_REQUEST_ID.to_string(),

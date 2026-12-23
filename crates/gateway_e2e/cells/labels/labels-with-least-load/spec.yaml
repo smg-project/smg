@@ -1,0 +1,13 @@
+# Least load picks among the workers that state 65536 alone.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536]
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: default

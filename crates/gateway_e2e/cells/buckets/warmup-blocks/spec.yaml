@@ -1,0 +1,13 @@
+# The warm-up slice weighs eight times least-load, and a worker is warm
+# after one block. Mock workers send no cache events, so no index grows.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - warmup-slice: { weight: 8, blocks: 1 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

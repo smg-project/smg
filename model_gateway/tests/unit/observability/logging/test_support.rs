@@ -4,20 +4,11 @@ use std::sync::{
 };
 
 use tracing::{subscriber::DefaultGuard, Dispatch, Level};
-use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
+use tracing_subscriber::{layer::SubscriberExt, registry::LookupSpan, Layer, Registry};
 
-/// A test's subscriber: this thread's default until the value drops,
-/// seeing every line the thread writes meanwhile.
-///
-/// `tracing` caches per callsite whether any subscriber wants it, and
-/// while it knows of a single live dispatcher it rebuilds the entry of a
-/// callsite registered for the first time from the registering thread's
-/// default alone. A test running beside this one with no subscriber of
-/// its own, writing a line at such a callsite first, then caches it as
-/// never enabled: the macro skips the line on every thread, this one
-/// included, before any subscriber is asked, until the next dispatcher
-/// registers. The second dispatcher held here keeps every rebuild over
-/// all live dispatchers, the test's among them.
+/// With one live dispatcher, `tracing` caches interest in a new callsite using only the registering
+/// thread's default, so a thread with no subscriber can disable the callsite everywhere; a second
+/// dispatcher keeps all live ones in every cache rebuild.
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct TestSubscriber {
     dispatch: Dispatch,
@@ -26,7 +17,6 @@ pub(crate) struct TestSubscriber {
 }
 
 impl TestSubscriber {
-    /// `subscriber` as this thread's subscriber until the value drops.
     pub(crate) fn install<S>(subscriber: S) -> Self
     where
         S: tracing::Subscriber + Send + Sync + 'static,
@@ -41,16 +31,12 @@ impl TestSubscriber {
         }
     }
 
-    /// Makes this subscriber the default of the thread that calls it, for
-    /// that thread's life: a runtime's `on_thread_start`.
     pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static {
         let dispatch = self.dispatch.clone();
         move || std::mem::forget(tracing::dispatcher::set_default(&dispatch))
     }
 }
 
-/// `layer` over a registry as this thread's subscriber until the value
-/// drops.
 pub(crate) fn test_subscriber<L>(layer: L) -> TestSubscriber
 where
     L: Layer<Registry> + Send + Sync + 'static,
@@ -58,8 +44,6 @@ where
     TestSubscriber::install(Registry::default().with(layer))
 }
 
-/// A callsite first met on a thread with no subscriber, after this thread
-/// took its own, still reaches this thread's subscriber.
 #[test]
 fn a_callsite_first_met_on_another_thread_reaches_this_threads_subscriber() {
     fn span_is_live() -> bool {
@@ -75,8 +59,6 @@ fn a_callsite_first_met_on_another_thread_reaches_this_threads_subscriber() {
     );
 }
 
-/// Every event of the `smg::response` target, as (level, message): the
-/// lines the response-side middleware writes, as a test reads them.
 #[derive(Clone, Default)]
 pub(crate) struct ResponseLines(Arc<Mutex<Vec<(Level, String)>>>);
 
@@ -98,9 +80,6 @@ impl<S: tracing::Subscriber> Layer<S> for ResponseLines {
     }
 }
 
-/// Every event at WARN or ERROR, as (level, message): the lines an
-/// operator's default level shows, as a test reads them to prove which
-/// of them an answer writes.
 #[derive(Clone, Default)]
 pub(crate) struct LinesAtWarnOrAbove(Arc<Mutex<Vec<(Level, String)>>>);
 
@@ -122,7 +101,6 @@ impl<S: tracing::Subscriber> Layer<S> for LinesAtWarnOrAbove {
     }
 }
 
-/// `event` as (level, message).
 fn line_of(event: &tracing::Event<'_>) -> (Level, String) {
     struct Message(String);
     impl tracing::field::Visit for Message {
@@ -137,10 +115,6 @@ fn line_of(event: &tracing::Event<'_>) -> (Level, String) {
     (*event.metadata().level(), message.0)
 }
 
-/// Counts, on this thread's subscriber, the ERROR events and the refusal
-/// lines (the events carrying a `suppressed` field): what a router's tests
-/// read to prove a refusal is written at WARN within the allowance, never
-/// at ERROR.
 pub(crate) struct RefusalLineCounter {
     pub(crate) errors: Arc<AtomicUsize>,
     pub(crate) refusal_lines: Arc<AtomicUsize>,
@@ -161,7 +135,6 @@ impl<S: tracing::Subscriber> Layer<S> for RefusalLineCounter {
     }
 }
 
-/// The bytes a test's log layer wrote.
 #[derive(Clone, Default)]
 pub(crate) struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
 
@@ -190,18 +163,14 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-/// Every line this thread writes until the value drops, of every crate and
-/// at every level, in the plain line format with its fields: what a test
-/// reads to prove that a line, or a secret, is NOT written. The buffer of
-/// `traced_test` holds only the targets that begin with this crate's name,
-/// so an absence read there says nothing of what any other crate writes.
+/// Captures every crate's lines, where `traced_test` only buffers targets starting with this
+/// crate's name; only on this thread and threads started with [`EveryLine::on_thread_start`].
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct EveryLine {
     capture: Capture,
     subscriber: TestSubscriber,
 }
 
-/// This thread's lines from here on, of every crate and level.
 pub(crate) fn every_line() -> EveryLine {
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
@@ -214,17 +183,14 @@ pub(crate) fn every_line() -> EveryLine {
 }
 
 impl EveryLine {
-    /// See [`TestSubscriber::on_thread_start`].
     pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static {
         self.subscriber.on_thread_start()
     }
 
-    /// Whether a line written so far holds `text`.
     pub(crate) fn contain(&self, text: &str) -> bool {
         self.capture.text().lines().any(|line| line.contains(text))
     }
 
-    /// `judge` over the lines written so far; its error fails the test.
     pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {
         let text = self.capture.text();
         let lines: Vec<&str> = text.lines().collect();
@@ -235,9 +201,6 @@ impl EveryLine {
 }
 
 impl Drop for EveryLine {
-    /// A test that panics prints the lines it read, as the writer of
-    /// `traced_test` prints each line it buffers; a passing test prints
-    /// nothing.
     #[expect(
         clippy::print_stdout,
         reason = "the lines of a failed test are its output"
@@ -249,7 +212,52 @@ impl Drop for EveryLine {
     }
 }
 
-/// A line of another crate's target, at TRACE, is among the lines.
+/// Runs the judge outside the lock of the shared log: `logs_assert` filters every line the whole
+/// test process wrote while holding that lock.
+pub(crate) fn traced_lines_assert(judge: impl Fn(&[&str]) -> Result<(), String>) {
+    let scope = tracing::Span::current().with_subscriber(|(id, traced)| {
+        let spans = traced.downcast_ref::<Registry>()?;
+        Some(spans.span(id)?.scope().from_root().next()?.name())
+    });
+    let scope = scope.flatten().expect("a traced test's span");
+    let log = tracing_test::internal::global_buf().lock();
+    let log = log.expect("the traced tests' log").clone();
+    let log = String::from_utf8(log).expect("utf-8 lines");
+    let scoped = format!(" {scope}:");
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains(&scoped)).collect();
+    if let Err(why) = judge(&lines) {
+        panic!("the judge of the lines: {why}");
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+#[should_panic(expected = "the judge of the lines: its own test's one line")]
+fn traced_lines_assert_fails_the_test_whose_judge_refuses_its_own_lines() {
+    tracing::warn!("a line of this test");
+    traced_lines_assert(|lines: &[&str]| match lines {
+        [line] if line.contains("WARN") && line.contains("a line of this test") => {
+            Err("its own test's one line".to_owned())
+        }
+        _ => Ok(()),
+    });
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn traced_lines_assert_under_a_child_span_reads_the_lines_of_its_test() {
+    tracing::warn!("a line of this test");
+    tracing::info_span!("child").in_scope(|| {
+        tracing::warn!("a line under the child");
+        traced_lines_assert(|lines: &[&str]| match lines {
+            [own, under] if own.contains("of this test") && under.contains("under the child") => {
+                Ok(())
+            }
+            _ => Err(format!("the lines read: {lines:?}")),
+        });
+    });
+}
+
 #[test]
 fn every_line_holds_a_trace_line_of_another_crates_target() {
     let logs = every_line();
@@ -260,9 +268,8 @@ fn every_line_holds_a_trace_line_of_another_crates_target() {
     });
 }
 
-/// No unit test of the crate makes a subscriber the default of a thread,
-/// a future or a runtime's threads but through [`TestSubscriber`], and none
-/// sets the process-wide default: only `#[traced_test]` sets that one.
+/// Unit tests must use [`TestSubscriber`] for threads, futures and runtime threads.
+/// Only `#[traced_test]` sets the process-wide default.
 #[test]
 fn every_unit_test_installs_its_subscriber_through_test_subscriber() {
     use std::{
@@ -270,8 +277,7 @@ fn every_unit_test_installs_its_subscriber_through_test_subscriber() {
         path::{Path, PathBuf},
     };
 
-    /// The calls that make a subscriber a default. A bare `with_default(`
-    /// is left out: it names a resolver's constructor too.
+    /// Bare `with_default(` also matches a resolver constructor.
     const INSTALLS: [&str; 8] = [
         "set_default(",
         "set_global_default(",
@@ -282,9 +288,6 @@ fn every_unit_test_installs_its_subscriber_through_test_subscriber() {
         "fmt::init()",
         "try_init()",
     ];
-    /// The installs outside tests, each with the times its file holds it:
-    /// the server's logging, the `check` command's rows, and the no-op
-    /// dispatcher an upstream send is polled under.
     const PRODUCTION: [(&str, &str, usize); 4] = [
         ("src/observability/logging.rs", ".init()", 1),
         ("src/observability/logging.rs", ".try_init()", 2),

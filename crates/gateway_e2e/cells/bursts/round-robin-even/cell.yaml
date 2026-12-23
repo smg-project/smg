@@ -1,0 +1,22 @@
+shows: Under a round-robin profile twelve requests that leave together split four to each of three workers, as the cursor moves on at every decision.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # All twelve are decided before any of them is answered.
+  - send: { as: burst, count: 12, at_once: true }
+
+expect:
+  # Twelve turns of a cursor over three workers: four turns each.
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 4, b: 4, c: 4 }
+  - received: { a: 4, b: 4, c: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 12

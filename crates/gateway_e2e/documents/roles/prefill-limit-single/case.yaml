@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[0].admission"
+  - "whose load_limits.prefill reads the prefill workers"
+  - "is not an admission whose every load limit reads a role of the binding's plan"

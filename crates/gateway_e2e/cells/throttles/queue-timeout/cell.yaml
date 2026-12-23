@@ -1,0 +1,37 @@
+shows: A request that waits in the gateway's queue past its timeout is refused with 503 admission_queue_timeout, and the worker never sees it.
+
+gateway:
+  args: [--max-concurrent-requests, "1", --queue-size, "1", --queue-timeout-secs, "1"]
+
+workers:
+  # Each answer comes 4 seconds after its request arrives.
+  - name: a
+    args: [--gen-ms, "4000"]
+
+script:
+  - send: { as: holding, open: true }
+  - send: { as: waiter }
+  - until:
+      metric: { name: smg_admission_inflight, is: 0 }
+  - send: { as: after }
+
+expect:
+  # Refused at the queue's second, well before `holding` frees its slot
+  # 4 seconds after it arrived.
+  - answers:
+      of: waiter
+      status: 503
+      code: admission_queue_timeout
+      worker: { a: 0 }
+      headers:
+        retry-after: "2"
+      took_ms: { min: 1000, max: 3000 }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 1 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_admission_queue_rejected_total
+      labels: { reason: timeout }
+      is: 1

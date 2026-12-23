@@ -1,0 +1,15 @@
+# A binding of every request is listed first, ahead of one of the gold
+# header: the second binding can take no request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  broad:
+    pick: round-robin
+  narrow:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: broad
+  - match: { model: "*", header: { name: x-tier, values: [gold] } }
+    profile: narrow

@@ -19,13 +19,14 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gateway_perf::{
     base::build_base,
-    bed::{Bed, BedConfig, Fleet, Ports},
-    cells::{self, Results, Settings},
+    bed::{Bed, BedConfig, Fleet, Ports, DEFAULT_GW_ARGS},
+    cells::{self, Settings},
     counters::perf_available,
     gate,
     live::{self, Ramp, Slo},
-    paths::{fleet_paths, DEFAULT_GW_ARGS},
+    paths::fleet_paths,
     report::numbers_table,
+    results::Results,
     stamp, tokenizer,
 };
 

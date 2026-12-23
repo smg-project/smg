@@ -127,18 +127,8 @@ use crate::{
 /// How the model writes a call between the call markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallSyntax {
-    /// One JSON object, `{"name": …, "arguments": {…}}`: Qwen3.
     Json,
-    /// `<function=NAME>` and then `<parameter=KEY>` around each value's text, typed by the
-    /// request's tools, which reach the engine with the request, with the family's spelling of a
-    /// value that is not a string and where its template puts a value between the tags: Qwen 3.5
-    /// and later and Qwen3-Coder (on a line of its own), Seed-OSS and MiMo (between the tags
-    /// directly).
     Tagged(tagged::Spelling, tagged::Placement),
-    /// The call's name as text, then `<arg_key>` and `<arg_value>` pairs, in the family's spelling
-    /// of the four tags, typed by the request's tools: GLM, Hy4, Ling, IQuest. The terminals that
-    /// enter and leave the state are the call's own markers, and the call's end carries the
-    /// closing one.
     Keyed(keyed::Tags),
     /// Python calls, `name(key=value, ...)`, one or several, in the family's dialect: framed as
     /// its template frames them (one per line: Olmo 3; a Python list: LFM2.5, Llama 3.2's
@@ -147,103 +137,26 @@ pub enum CallSyntax {
     /// own `)`, and the region's closing marker is wrapping. The assembler reads either framing
     /// and both spellings; the grammar derived from the table writes the dialect named.
     Pythonic(pythonic::Dialect),
-    /// A JSON list of calls with no markers around it, or content: xLAM. The table's one state is
-    /// an arguments state entered at the output's start, and the assembler decides at the first
-    /// byte that is not whitespace.
     JsonList,
-    /// One JSON call object, or several with `;` or whitespace between them, or a list of them,
-    /// alone in the turn, after the family's call marker where the model writes one, or content:
-    /// Llama 3.1's format, which the gateway's older `json` parser reads. The table's one state is
-    /// an arguments state entered at the output's start, and the assembler decides at the first
-    /// byte that is not whitespace: `{` is one call, and every further object after it, behind a
-    /// `;` or behind whitespace alone, another; `[` a list, anything else content. The marker is
-    /// the one the family's model writes before its first call, when the table names one
-    /// (`<|python_tag|>`, the token Llama 3.1's template reserves for a call): read at the output's
-    /// start only and dropped as the template's wrapping, so that an output with it and one without
-    /// read the same. A table with a row into its arguments state and no call marker (Command)
-    /// reads the same between its markers, where text in place of the calls is malformed. The
-    /// engine picks that reading for the table as a whole, as it picks the framed list for
-    /// [`Self::JsonList`]: every call of such a table reads so, one the turn starts in included.
     JsonAlone(Option<&'static str>),
-    /// Python dict literals, `{'name': 'NAME', 'arguments': {…}}`, in one Python list or one
-    /// alone, with no markers around them, or content: Sarashina. The table's one state is an
-    /// arguments state entered at the output's start, and the assembler decides at the first
-    /// byte that is not whitespace: `[` with a `{` behind it is the list, `{` one call,
-    /// anything else content. Each dict is read whole as the Python literal it is (either
-    /// quote, `True`, `False`, `None`, nested lists and dicts) and its call leaves whole. The
-    /// marker is the one the family's model writes before its calls, when the table names
-    /// one (`<|tool_calls|>`): read once, at the output's start or after the turn's text,
-    /// which is content, and dropped as the template's wrapping. [`Self::JsonAlone`] reads
-    /// its marker at the output's start alone.
     PythonDicts(Option<&'static str>),
-    /// An XML tree of arguments: `<invoke name="…">`, then one element per argument, `<key>` to
-    /// `</key>`, nested for an object and with `<item>` elements for a list, typed by the request's
-    /// tools at every depth: MiniMax M3. The terminal that enters the state is the invoke tag's
-    /// opening, and the one that leaves it is `</invoke>`, which the call's end carries.
     Xml,
-    /// Parameters named by an attribute: the arguments state is one `<invoke name="…">` block
-    /// whose `<parameter name="…">` tags carry the key in the attribute, typed by the request's
-    /// tools or by an attribute of the tag, in the family's spelling of the tags: MiniMax M2,
-    /// dots3, MiniCPM5, DeepSeek's DSML, Kimi K3's XTML. The terminal that enters the state is the
-    /// invoke tag's opening, and the one that leaves it is the invoke's closing tag, which the
-    /// call's end carries.
     Attributed(tagged::attributed::Tags),
-    /// The tool's name as text, then this marker, then one JSON object `{"name": …, "args": …}`:
-    /// Inkling, whose every message starts the arguments state and says what it is only after
-    /// its opener (`<|content_thinking|>`, `<|content_text|>`, or the name and the marker). The
-    /// terminals that leave the state are the message's own; the object's close is the call's end,
-    /// and the message's closing terminal is the region's.
     NamedJson(&'static str),
-    /// The tool's name as text, then `marker`, then the arguments object alone: Mistral's
-    /// `[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}`, where the terminal that enters the state
-    /// is the call's opener, which also opens the next call, the object's close is the call's end,
-    /// and the region ends at the next call's opener or the end of the turn, since the template
-    /// writes no closing marker; or DeepSeek V3.1's and V3's calls in a block, each with a close
-    /// of its own. A terminal spelled inside one of the object's strings is that string's text, as
-    /// the object has not closed. `between_calls` is what the template writes between two calls of
-    /// a block (V3's newline; nothing for V3.1 and Mistral), wrapping the table drops and the
-    /// structural tag writes.
+    /// `between_calls` is what the template writes between two calls of a block (V3's newline;
+    /// nothing for V3.1 and Mistral).
     NamedArguments {
         marker: &'static str,
         between_calls: &'static str,
     },
-    /// The arguments object alone, named by the function the request forces
-    /// (`Declared::forced`): what the engine writes under the JSON-schema constraint the gateway
-    /// builds when `tool_choice` names a function, the one shape known from the request rather
-    /// than from the model. The table's one state is an arguments state entered at the output's
-    /// start; the object's close ends the call, and what follows is wrapping or malformed.
     ForcedArguments,
-    /// The list of `{"name": …, "parameters": …}` objects alone: what the engine writes under the
-    /// JSON-schema constraint the gateway builds for a required call. Read as
-    /// [`Self::JsonAlone`] reads a list with no marker, but for what the end of the stream leaves
-    /// of an open one: the engine held the output to the list, so its separators, an object cut
-    /// before its arguments began and what a started call's object held behind its arguments are
-    /// refused, never content.
     ForcedList,
-    /// Gemma's `call:NAME{key:value,…}`: keys bare, a string between two tokens, numbers and
-    /// words bare, lists and objects nested the same way, the keys sorted by the template, in the
-    /// family's spelling of the string token and the null word (Gemma 4: `<|"|>` and `null`;
-    /// FunctionGemma: `<escape>` and `None`). The terminals that enter and leave the state are the
-    /// call's own markers, and the call's end carries the closing one.
     Gemma(gemma::Spelling),
-    /// A call given as data, as a response template writes one: what follows the region's
-    /// terminal (the header, which may capture the tool's name), how the arguments are written,
-    /// and what comes after them before the region's closing terminal (see
-    /// [`CallShape`]). The terminal that enters the state opens a call only when the header after
-    /// it matches; otherwise it is the text of the state it came in. A closing terminal closes the
-    /// region only where the trailer ends right before it, and is the call's end; otherwise it is
-    /// the call's text. The stream's stop, where [`Format::closes_at_stop`] names the state, closes
-    /// one JSON value or object where the trailer ends with the stream, and tagged parameters
-    /// wherever the trailer stands. The shape is [`intern`](crate::shape::intern)ed, so the syntax
-    /// stays `Copy`.
+    /// The stream's stop closes one JSON value or object where the trailer ends with the stream,
+    /// and tagged parameters wherever the trailer stands.
     Shaped(&'static CallShape),
 }
 
-/// Whether calls of `syntax` are one JSON value each (the object is the call), so that a quoted
-/// spelling inside their arguments is a string's text under the JSON-answer option; the tagged,
-/// keyed, XML, pythonic, Gemma and shaped syntaxes carry their values otherwise. Every syntax is
-/// classed by name: a new one does not compile until it is. One classing for the table's own
-/// calls ([`Format::json_calls`]) and for the syntax an engine builds an assembler of.
 pub(crate) fn json_calls(syntax: Option<&CallSyntax>) -> bool {
     match syntax {
         None
@@ -270,15 +183,8 @@ pub(crate) fn json_calls(syntax: Option<&CallSyntax>) -> bool {
 }
 
 impl CallSyntax {
-    /// The tags the syntax writes inside a call besides the table's terminals: the markers a
-    /// grammar writes inside a call's region, which free text before a call may not write (the
-    /// named-arguments marker excepted: it stands only after the call's opener, a terminal the
-    /// text cannot write, and in one table it is ordinary text a thought may hold, so the
-    /// grammar's `excluded_but` leaves it writable), and which a client that shows a call as
-    /// text has to strip. JSON, Python and xLAM's list have
-    /// none, their calls being their own text, and neither has MiniMax M3's XML tree, whose
-    /// element tags are the arguments' keys. A call given as data has its parameters' (see
-    /// [`CallShape::tag_texts`]).
+    /// The tags the syntax writes inside a call besides the table's terminals, which a client that
+    /// shows a call as text has to strip.
     pub fn tag_texts(&self) -> Vec<&'static str> {
         match self {
             Self::Tagged(..) => tagged::assembler::TAGS.to_vec(),
@@ -288,7 +194,6 @@ impl CallSyntax {
                 tags.value_open,
                 tags.value_close,
             ],
-            // XTML's `<|sep|>` ends a tag's tail and is a marker of its own.
             Self::Attributed(tags) => match tags.tag_end {
                 TagEnd::Marker(marker) => vec![tags.parameter_open, tags.parameter_close, marker],
                 TagEnd::Angle => vec![tags.parameter_open, tags.parameter_close],
@@ -313,17 +218,13 @@ impl CallSyntax {
 pub enum Emits {
     Content,
     Reasoning,
-    /// A call's arguments, assembled by the format's call syntax.
     Arguments,
-    /// The template's wrapping between calls: whitespace is `Dropped { Wrapper }`, anything else
-    /// `Malformed`, the whitespace between two runs of it the model's (`Engine::wrapping`).
     Wrapper,
 }
 
 /// How much whitespace a JSON answer may hold between its tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Whitespace {
-    /// As much as JSON allows, which is without end.
     #[default]
     Free,
     /// Runs of at most so many characters: xgrammar's `max_whitespace_cnt` on the answer's schema
@@ -335,34 +236,20 @@ pub enum Whitespace {
 /// ([`Format::with_forced_call`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ForcedCall {
-    /// The arguments object alone, of the function the request names
-    /// ([`CallSyntax::ForcedArguments`]).
     Arguments,
-    /// A list of `{"name": …, "parameters": …}` objects, as a required call writes them
-    /// ([`CallSyntax::ForcedList`]).
     List,
 }
 
 /// Where a call's id comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CallId {
-    /// The engine's: the request's nonce the call's index steps on (`ids.rs`), the shape the
-    /// gateway's older parsers mint.
     #[default]
     Minted,
-    /// The call's header as the model wrote it, its surrounding whitespace and the literal that
-    /// ends the header left out (`functions.get_weather:0` for the Kimi K2 line): a family whose
-    /// templates render a turn's ids back into the prompt keeps the id the model will see again,
-    /// and a tool result pairs with its call by the id the model gave. A header whose id repeats
-    /// one already given in the response takes the minted id instead, so a response's ids stay
-    /// distinct. Only a call given as data whose header names the call has one.
+    /// A header whose id repeats one already given in the response takes the minted id instead, so
+    /// a response's ids stay distinct.
     Header,
 }
 
-/// The text that opens the model's turn, with its reverse finder built once with the table:
-/// the turn's start is found from the opener's last occurrence, and a request searches for it
-/// two or three times (the replay, the turn, an unopened turn), so the searcher's preprocessing
-/// of the needle is paid here, not on every search.
 #[derive(Clone, Debug)]
 struct TurnOpener {
     text: String,
@@ -377,7 +264,6 @@ impl TurnOpener {
         }
     }
 
-    /// The byte offset where the opener last occurs in `prompt`, as `str::rfind` finds it.
     fn rfind(&self, prompt: &str) -> Option<usize> {
         self.finder.rfind(prompt.as_bytes())
     }
@@ -391,77 +277,42 @@ impl PartialEq for TurnOpener {
 
 impl Eq for TurnOpener {}
 
-/// One format's table. Built with [`Format::new`] and the methods that add a row each; the
-/// first state added is the initial one.
+/// The first state added is the initial one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
     name: String,
     terminals: Vec<Terminal>,
-    /// The terminals' texts as the engine's scanner takes them ([`Self::terminal_texts`]), built
-    /// once here and shared by every scanner the format makes, so that a request copies nothing.
     scanner_markers: Arc<[String]>,
     states: Vec<State>,
     transitions: Vec<Transition>,
     /// Parser-only boundary tolerance; grammars retain the canonical transitions.
     leading_transitions: Vec<Transition>,
-    /// Parser-only recovery rows, followed after text as well, for a terminal the model writes
-    /// where the canonical rows have none; grammars retain the canonical transitions.
     recovery_transitions: Vec<Transition>,
-    /// The ignored terminal that closers are dropped behind, and those closers, a bit per
-    /// terminal ([`Self::drops_closers_behind`]); parser-only, as the recovery rows.
     closer_guard: Option<usize>,
     dropped_behind_guard: u64,
     calls: Option<CallSyntax>,
-    /// Where a call's id comes from.
     call_id: CallId,
     turn_opener: Option<TurnOpener>,
-    /// A turn opener the model can write itself as the first piece of an unprompted output.
     pub(crate) generated_opener: Option<usize>,
-    /// The turn anchors, in the order a match at one place prefers them.
     anchors: Vec<Anchor>,
-    /// The state a turn starts in when it does not start with a terminal.
     start: Option<usize>,
-    /// The state a turn starts in when the prompt opens no turn for the model, and the text that
-    /// ends a turn the model wrote in the prompt.
     unopened: Option<Unopened>,
     structural_tokens: Vec<String>,
-    /// The texts of the tokens the engine stops on that are terminals.
     stop_tokens: Vec<String>,
-    /// The stop tokens a request under the table sends the engine: each text with the id the
-    /// format's own encoding holds it under.
+    extra_stop_tokens: Vec<String>,
     engine_stops: Vec<(String, u32)>,
-    /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
-    /// The turn is a run of addressed messages ([`Format::addressed_messages`]).
     addressed_messages: bool,
-    /// Whether the thought's close ends every message of the conversation alike, so that a
-    /// prompt's end says nothing of the thought.
     close_ends_every_message: bool,
-    /// Whether the table reads a call where the request declares no tool
-    /// ([`Self::reads_calls_without_tools`]).
     reads_undeclared_calls: bool,
-    /// The key under which the model's chat template reads the thought of an assistant turn
-    /// that holds calls ([`Self::thought_key_beside_calls`]).
     thought_key_beside_calls: Option<&'static str>,
-    /// Whether the model's chat template joins the description of every declared tool to a
-    /// text ([`Self::needs_tool_descriptions`]).
     needs_tool_descriptions: bool,
-    /// Whether the model's chat template writes the first call of an assistant message and no
-    /// other ([`Self::one_call_a_message`]).
     one_call_a_message: bool,
-    /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
-    /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
     keeps_exits_out_of_json: bool,
     marker_tokens: Vec<String>,
-    /// How the model's chat template writes a turn, where the table holds one.
     layout: Option<Box<Layout>>,
-    /// How much whitespace the answer's JSON may hold between its tokens.
     answer_whitespace: Whitespace,
-    /// The syntax of the calls a reader of calls takes after this table
-    /// ([`Self::without_calls_as_written`]), where each is one JSON value: under the
-    /// JSON-answer option the engine names the bytes of a handed call's value with its
-    /// assembler.
     handed_calls: Option<CallSyntax>,
 }
 
@@ -469,17 +320,10 @@ pub struct Format {
 struct Terminal {
     name: String,
     text: String,
-    /// Dropped wherever it stands, never a move.
     ignored: bool,
-    /// Read as content text where it moves the engine, in place of being dropped: a table's
-    /// variant shows the markers of the channel a request does not separate.
     shown: bool,
-    /// Frames the turn's messages where the table starts in a message header
-    /// ([`Format::message_framing`]): the template's protocol in every variant, shown by
-    /// [`Format::without_calls_as_written`] alone.
-    /// Set by [`Format::without_calls`], which reads the header before it becomes content, so
-    /// that a variant made after it keeps the framing dropped, or shows all of it where the
-    /// frame is handed on as written.
+    /// Set by [`Format::without_calls`] and [`Format::without_calls_as_written`], so that a variant
+    /// made after it keeps the framing dropped, or shows all of it where the frame is written.
     frames_messages: bool,
 }
 
@@ -487,50 +331,29 @@ struct Terminal {
 struct State {
     name: String,
     emits: Emits,
-    /// The template discards the state's text (the framing row).
     framing: bool,
-    /// The state's text is trimmed stay by stay (the trim row).
     trimmed: bool,
-    /// The state's text stands as written, whitespace alone included (the kept row).
     kept: bool,
-    /// The stream's stop closes the call open in the state (the stop row).
     closes_at_stop: bool,
-    /// A request's variant made the state content ([`Format::without_reasoning`],
-    /// [`Format::without_calls`]): a marker with no row out of it is its text and adds no
-    /// malformed run of its own, as the table the variant was made of added none there (a
-    /// thought's marker is the thought's text; a call's header is the call's to judge).
     remade: bool,
-    /// The state held a call of one JSON value that the variant hands on to a reader of calls
-    /// ([`Format::without_calls_as_written`]).
     json_handed: bool,
 }
 
-/// What the replay of a prompt leaves ([`Format::replayed`]): the state the output starts in,
-/// whether the turn's first piece is still to come, and the stay the output continues.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Replay {
     /// The state the walk ends in; where the prompt left a call open, the state the turn started
     /// in.
     pub(crate) state: usize,
-    /// Whether the turn's first piece is still to come, for a table with a start row.
     pub(crate) at_turn_start: bool,
-    /// Whether the prompt wrote text other than whitespace in the stay the output continues: a
-    /// prefill the output goes on with. The turn opener and the table's markers are the
-    /// template's framing, not the stay's text.
     pub(crate) begun: bool,
 }
 
-/// A literal that starts the model's turn in the prompt, and the state the output starts in after
-/// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Anchor {
     text: String,
     state: usize,
 }
 
-/// The unopened row: the state the output starts in when the prompt opens no turn for the model,
-/// and the text that ends a turn the model wrote in the prompt, after which the turn opener would
-/// have to be written again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Unopened {
     state: usize,
@@ -544,8 +367,6 @@ struct Transition {
     to: usize,
 }
 
-/// A row that names a state or terminal the table does not have. Definitions are written in the
-/// crate, so this is a programming error, and the builder panics with the name.
 #[expect(
     clippy::panic,
     reason = "a definition that names a row it never added is a programming error in the crate"
@@ -576,6 +397,7 @@ impl Format {
             unopened: None,
             structural_tokens: Vec::new(),
             stop_tokens: Vec::new(),
+            extra_stop_tokens: Vec::new(),
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
@@ -593,7 +415,7 @@ impl Format {
         }
     }
 
-    /// A terminal and its text spelling.
+    /// Adds a terminal `name` that the model writes as `text`.
     #[must_use]
     pub fn terminal(mut self, name: &str, text: &str) -> Self {
         self.terminals.push(Terminal {
@@ -622,32 +444,23 @@ impl Format {
         self
     }
 
-    /// The shared marker list follows the terminals: rebuilt when one is added (at build time,
-    /// a handful of times per format), never per request.
     fn rebuild_scanner_markers(&mut self) {
         self.scanner_markers = self.terminal_texts().map(str::to_owned).collect();
     }
 
-    /// A scanner over the format's terminals, numbered as [`Self::terminal_texts`] lists them:
-    /// what [`Scanner::new`] over those texts would be, sharing the format's list.
     pub(crate) fn scanner(&self) -> Scanner {
         Scanner::sharing(Arc::clone(&self.scanner_markers))
     }
 
-    /// A token of the model's vocabulary that the format's tags begin with (`<|open|>`,
-    /// `<|close|>`). It reaches the engine whole or not at all, so a tail at the end of the output
-    /// that begins with one and is the beginning of a terminal the state has a row for is a tag
-    /// the end cut short, never the model's text: the engine drops it as it drops the whole tag,
-    /// instead of releasing it as content. A tail shorter than the token stays text, as every
-    /// parser keeps a partial marker at the end of the output; so does the beginning of a
-    /// terminal the state keeps as text when whole.
+    /// A token reaches the engine whole or not at all, so a tail at the output's end that begins
+    /// with one and starts a terminal the state has a row for is a cut tag and is dropped.
     #[must_use]
     pub fn structural_token(mut self, text: &str) -> Self {
         self.structural_tokens.push(text.to_string());
         self
     }
 
-    /// A state and what its text is; the first one added is where an output starts.
+    /// Adds a state whose text is `emits`; the first state added is the initial one.
     #[must_use]
     pub fn state(mut self, name: &str, emits: Emits) -> Self {
         self.states.push(State {
@@ -663,7 +476,6 @@ impl Format {
         self
     }
 
-    /// `from + on = to`: the terminal `on`, arriving in state `from`, moves the engine to `to`.
     /// Both states and the terminal must already be in the table.
     #[must_use]
     pub fn transition(mut self, from: &str, on: &str, to: &str) -> Self {
@@ -684,8 +496,6 @@ impl Format {
         self
     }
 
-    /// Override a terminal's row only before substantive text in a stay. Once text begins,
-    /// the terminal is literal. Used for M3's boundary closers, not its generated grammar.
     pub(crate) fn leading_transition(mut self, from: &str, on: &str, to: &str) -> Self {
         let row = Transition {
             from: self.state_named(from),
@@ -751,27 +561,22 @@ impl Format {
         self
     }
 
-    /// The syntax of a call inside an arguments state.
+    /// Sets the syntax of a call inside an arguments state.
     #[must_use]
     pub fn calls(mut self, syntax: CallSyntax) -> Self {
         self.calls = Some(syntax);
         self
     }
 
-    /// Where a call's id comes from: the engine's nonce, or the call's header as the model wrote
-    /// it ([`CallId::Header`]).
+    /// Where a call's id comes from: the engine's nonce, or the call's header as the model wrote it
+    /// ([`CallId::Header`]).
     #[must_use]
     pub fn call_id(mut self, source: CallId) -> Self {
         self.call_id = source;
         self
     }
 
-    /// The arguments state `state` closes its call when the stream stops in it: the family ends
-    /// its last call with a stop token, which the stop decoder hides, or a response template's
-    /// reader closes the call's region at the end of its text. A stream cut for length,
-    /// aborted, or ended with any finish but `Stop` is still cut; a driver hands a stop sequence of
-    /// the request's over as such a finish (see the stop row in [`crate::format`]). The state must
-    /// already be in the table.
+    /// A stream cut for length, aborted, or ended with any finish but `Stop` is still cut.
     #[must_use]
     pub fn closes_at_stop(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -779,9 +584,9 @@ impl Format {
         self
     }
 
-    /// The template discards the text in `state`, a content or wrapper state: every byte of it is
-    /// `Dropped { Wrapper }`, held bytes included, at every finish (see the framing row in
-    /// [`crate::format`]). The state must already be in the table.
+    /// Marks `state`, a content or wrapper state, as text the template discards: every byte of it,
+    /// held bytes included, is `Dropped { Wrapper }` at every finish, except after a stop token
+    /// under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn framing(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -789,21 +594,14 @@ impl Format {
         self
     }
 
-    /// The turn is a run of addressed messages: the framing state it starts in is the text
-    /// between two messages, and every marker with a row into or out of that state that is not a
-    /// call's is the header or the end of a message, the thought's as much as the answer's
-    /// ([`Self::without_reasoning`] keeps that frame dropped). A table that starts in a framing
-    /// state for another reason (a response template whose every field has an open) does not say
-    /// it, and its thought keeps the tags the model wrote.
     #[must_use]
     pub(crate) fn addressed_messages(mut self) -> Self {
         self.addressed_messages = true;
         self
     }
 
-    /// The text of `state`, a content or reasoning state, is trimmed stay by stay: whitespace at
-    /// a stay's edges is `Dropped { Whitespace }` (see the trim row in [`crate::format`]). The
-    /// state must already be in the table.
+    /// The text of `state`, a content or reasoning state, is trimmed stay by stay: whitespace at a
+    /// stay's edges is `Dropped { Whitespace }` (see the trim row in [`crate::format`]).
     #[must_use]
     pub fn trims(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -812,7 +610,7 @@ impl Format {
     }
 
     /// The text of `state`, a content state, stands as written: whitespace alone in a stay is
-    /// content (see the kept row in [`crate::format`]). The state must already be in the table.
+    /// content (see the kept row in [`crate::format`]).
     #[must_use]
     pub fn keeps(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -820,38 +618,50 @@ impl Format {
         self
     }
 
-    /// The texts among `stops` (the model's end-of-sequence and stop tokens) that are terminals of
-    /// the table, each kept once in the order given; other texts are not kept. The terminals must
-    /// already be in the table. Parsing does not change, since the stop decoder hides these
-    /// tokens; [`Self::is_stop_token`] tells a constraint derived from the table which closing
-    /// terminals the model's stop writes.
+    /// Records the model's end-of-sequence and stop tokens in the order given: terminal stops
+    /// feed [`Self::is_stop_token`] for grammar constraints, and all declared stops mark the
+    /// text-mode end-of-turn boundary when [`Engine::past_the_end`](crate::Engine::past_the_end)
+    /// runs without [`Engine::with_explicit_stop_ranges`](crate::Engine::with_explicit_stop_ranges).
     #[must_use]
     pub fn stop_tokens<'t>(mut self, stops: impl IntoIterator<Item = &'t str>) -> Self {
         for stop in stops {
+            if stop.is_empty() {
+                continue;
+            }
             let terminal = self.terminals.iter().any(|terminal| terminal.text == stop);
-            if terminal && !self.stop_tokens.iter().any(|known| known == stop) {
-                self.stop_tokens.push(stop.to_string());
+            if terminal {
+                if !self.stop_tokens.iter().any(|known| known == stop) {
+                    self.stop_tokens.push(stop.to_string());
+                }
+            } else if !self.extra_stop_tokens.iter().any(|known| known == stop) {
+                self.extra_stop_tokens.push(stop.to_string());
             }
         }
         self
     }
 
-    /// Whether `text` is a terminal of the table that is a token the engine stops on
-    /// ([`Self::stop_tokens`]): a region it closes ends at the model's stop, so a constraint can
-    /// end that region with no text of its own.
+    /// Whether `text` is a terminal the engine stops on ([`Self::stop_tokens`]), so a constraint
+    /// can end the region it closes with no text of its own.
     pub fn is_stop_token(&self, text: &str) -> bool {
         self.stop_tokens.iter().any(|stop| stop == text)
     }
 
-    /// The stop tokens the table keeps ([`Self::stop_tokens`]), in the order given.
     pub(crate) fn stop_token_texts(&self) -> &[String] {
         &self.stop_tokens
     }
 
-    /// The stop tokens a request under the table sends the engine as stop token ids, in the
-    /// order given ([`Self::engine_stops`]), each with the id the format's own encoding holds
-    /// it under: the engine ends a turn at them whatever end ids the checkpoint's own files
-    /// list.
+    pub(crate) fn extra_stop_tokens(&self) -> &[String] {
+        &self.extra_stop_tokens
+    }
+
+    /// All stop tokens declared on the table, both terminal and non-terminal.
+    pub fn all_stop_tokens(&self) -> impl Iterator<Item = &str> {
+        self.stop_tokens
+            .iter()
+            .chain(self.extra_stop_tokens.iter())
+            .map(String::as_str)
+    }
+
     #[must_use]
     pub(crate) fn stops_the_engine_at<'t>(
         mut self,
@@ -864,53 +674,37 @@ impl Format {
         self
     }
 
-    /// The stop tokens a request under the table sends the engine as stop token ids, in the
-    /// order the table gives them; empty where the table names none. Each is its text and the
-    /// id the format's own encoding holds it under: a caller sends the id the tokenizer its
-    /// worker serves holds the text under. Where that tokenizer holds the text as no single
-    /// token, the id given here stands in only for a model that marks the table itself (by its
-    /// cards, or by its name in the registry where no parser name decides); any other model
-    /// the table reads is sent no id for that stop, since the id given here may be some other
-    /// token of its vocabulary.
+    /// A caller sends the id the tokenizer its worker serves holds the text under; the id given
+    /// here may be another token of a different model's vocabulary.
     pub fn engine_stops(&self) -> &[(String, u32)] {
         &self.engine_stops
     }
 
-    /// The table's shaped calls read their values with `reader`: a tagged value's text by the
-    /// shape's parser, typed by the parameter's schema; a member of JSON arguments held and typed
-    /// where the reader says; a key written twice as it says. Without the row they read as the
-    /// tagged tables read theirs ([`Inferred`](crate::shape::Inferred)). No other call syntax
-    /// reads it.
+    /// Makes the table's shaped calls read and type their values with `reader`.
     #[must_use]
     pub fn reads_values_with(mut self, reader: Arc<dyn ValueRead>) -> Self {
         self.values = Values::Reader(reader);
         self
     }
 
-    /// The reader a shaped call's values read with.
     pub(crate) fn value_reader(&self) -> Values {
         self.values.clone()
     }
 
-    /// The text that opens the turn the model writes, `<|im_start|>assistant` for ChatML: the
-    /// prompt's replay starts at its last occurrence, or, where the text is one of the table's
-    /// terminals, at the opener of the message the prompt left open.
+    /// Sets the text that opens the model's turn (`<|im_start|>assistant` for ChatML), where the
+    /// prompt's replay starts.
     #[must_use]
     pub fn opens_turn(mut self, text: &str) -> Self {
         self.turn_opener = Some(TurnOpener::new(text));
         self
     }
 
-    /// The template's turn opener may also be the first terminal of an output read without a prompt.
     pub(crate) fn accepts_written_opener(mut self, terminal: &str) -> Self {
         self.generated_opener = Some(self.terminal_named(terminal));
         self
     }
 
-    /// A literal that starts the model's turn in the prompt, as a response template's
-    /// `start_anchor`: the prompt's replay starts after the end of the last anchor found (see the
-    /// turn anchors in [`crate::format`]), in the first state. Anchors added earlier are preferred
-    /// where several match at one place.
+    /// Anchors added earlier are preferred where several match at one place.
     #[must_use]
     pub fn turn_anchor(mut self, text: &str) -> Self {
         self.anchors.push(Anchor {
@@ -921,7 +715,7 @@ impl Format {
     }
 
     /// A turn anchor after which the output starts in `state`: an anchor that already opened the
-    /// thought, or closed it. The state must already be in the table.
+    /// thought, or closed it.
     #[must_use]
     pub fn turn_anchor_starting_in(mut self, text: &str, state: &str) -> Self {
         let state = self.state_named(state);
@@ -932,34 +726,24 @@ impl Format {
         self
     }
 
-    /// The state a turn starts in when its first piece is not a terminal whose row leads into
-    /// another state, as a response template's `^` alternative of the state's open (see the start
-    /// row in [`crate::format`]). The state must already be in the table.
+    /// Sets the state a turn starts in when its first piece is not a terminal whose row leads into
+    /// another state.
     #[must_use]
     pub fn starts_in(mut self, state: &str) -> Self {
         self.start = Some(self.state_named(state));
         self
     }
 
-    /// The state the start row names, if the table has one.
     pub(crate) fn start(&self) -> Option<usize> {
         self.start
     }
 
-    /// The state the unopened row names, if the table has one: where a turn starts when the
-    /// prompt opens no turn for the model ([`Self::unopened_turn_starts_in`]).
     pub(crate) fn unopened_start(&self) -> Option<usize> {
         self.unopened.as_ref().map(|unopened| unopened.state)
     }
 
-    /// The state a turn starts in when the prompt opens no turn for the model (see the unopened
-    /// row in [`crate::format`]): the prompt holds no turn opener, or `turn_end`, the text that
-    /// ends a turn the model wrote in the prompt (`<｜end▁of▁sentence｜>`), follows the last one.
-    /// DeepSeek's template writes no turn opener after a system message a latest reminder
-    /// follows (the checkpoint's own encoder file, after no system message at all), so such a
-    /// conversation leaves the turn unopened, and the model, which thinks unless told not to,
-    /// starts inside its thought. Nothing of such a prompt is
-    /// replayed. The state must already be in the table; the table must name a turn opener.
+    /// DeepSeek's template writes no turn opener after a system message a latest reminder follows,
+    /// so the model starts inside its thought. The table must name a turn opener.
     #[must_use]
     pub fn unopened_turn_starts_in(mut self, state: &str, turn_end: &str) -> Self {
         let state = self.state_named(state);
@@ -970,106 +754,71 @@ impl Format {
         self
     }
 
-    /// The template writes the thought before every call and answer it renders: a property of the
-    /// template and its rendering, not of the call syntax. The structural tags write the thought
-    /// first where the prompt has not opened it ([`Format::grammar`], [`Format::answer_grammar`]);
-    /// parsing does not change. The table must have a thought; the tags write it where it opens
-    /// from the turn's own state and closes back there, and give `None` otherwise.
+    /// Marks that the template writes the thought before every call and answer it renders.
     #[must_use]
     pub fn thinks_first(mut self) -> Self {
         self.thinks_first = true;
         self
     }
 
-    /// Whether the template writes the thought before every call and answer.
     pub(crate) fn writes_thought_first(&self) -> bool {
         self.thinks_first
     }
 
-    /// The thought's close ends every message of the conversation alike, a user's and a tool's
-    /// too (gpt-oss's `<|end|>`), so every generation prompt ends with it and with the text the
-    /// layout writes after it, whatever the request says of thinking: such a prompt has closed
-    /// no thought, and [`Self::thought_closed`] reads `false` for the table.
     #[must_use]
     pub(crate) fn close_ends_every_message(mut self) -> Self {
         self.close_ends_every_message = true;
         self
     }
 
-    /// The model writes a call whatever the request declares, so the table reads one where the
-    /// request declares no tool too ([`Self::reads_calls_without_tools`]).
     #[must_use]
     pub(crate) fn reads_undeclared_calls(mut self) -> Self {
         self.reads_undeclared_calls = true;
         self
     }
 
-    /// The model's chat template reads the thought of an assistant turn that holds calls under
-    /// `key`, and under no key a caller writes for every template
-    /// ([`Self::thought_key_beside_calls`]).
     #[must_use]
     pub(crate) fn reads_thought_beside_calls_under(mut self, key: &'static str) -> Self {
         self.thought_key_beside_calls = Some(key);
         self
     }
 
-    /// The model's chat template joins the description of every declared tool to a text, and
-    /// renders no tool that holds none ([`Self::needs_tool_descriptions`]).
     #[must_use]
     pub(crate) fn joins_every_tool_description(mut self) -> Self {
         self.needs_tool_descriptions = true;
         self
     }
 
-    /// The model's chat template writes the first call of an assistant message and no other,
-    /// so a turn of several calls reaches it as one message a call
-    /// ([`Self::one_call_a_message`]).
     #[must_use]
     pub(crate) fn writes_the_first_call_alone(mut self) -> Self {
         self.one_call_a_message = true;
         self
     }
 
-    /// The reader ends a call at the first terminal that leaves it, wherever the JSON of its
-    /// arguments stands, so a string of that JSON that spelled such a terminal would cut the
-    /// call there: the tag the layout writes keeps those terminals out of the JSON
-    /// ([`Self::json_holds_no_exit`]).
     #[must_use]
     pub(crate) fn keeps_exits_out_of_json(mut self) -> Self {
         self.keeps_exits_out_of_json = true;
         self
     }
 
-    /// Whether the tag keeps the terminals that leave a call out of the JSON of its arguments.
     pub(crate) fn json_holds_no_exit(&self) -> bool {
         self.keeps_exits_out_of_json
     }
 
-    /// The answer's JSON holds runs of whitespace of at most `run` characters between its tokens
-    /// ([`Whitespace::Bounded`]): the structural tags write the bound into the answer's schema
-    /// node ([`Format::answer_grammar`], the whole turn's grammar), where JSON otherwise admits
-    /// whitespace without end. For a model that, held to its answer's JSON after a long thought by
-    /// an engine starting the grammar at the first token, drifts into runs of tabs and newlines
-    /// until the budget ends; its arrays and strings stay the schema's, and the calls' values are
-    /// not bounded. Parsing does not change.
+    /// Limits the answer's JSON to runs of at most `run` whitespace characters between its tokens,
+    /// a bound the answer grammar writes into the answer's schema node.
     #[must_use]
     pub fn bounds_answer_whitespace(mut self, run: u32) -> Self {
         self.answer_whitespace = Whitespace::Bounded(run);
         self
     }
 
-    /// How much whitespace the answer's JSON may hold between its tokens.
     pub(crate) fn answer_whitespace(&self) -> Whitespace {
         self.answer_whitespace
     }
 
-    /// The texts among `tokens` (the model's vocabulary's added tokens, by their text) that the
-    /// table's markers are made of: a terminal, a structural token or one of the call syntax's
-    /// tags that is one token, or a token inside one (`<|open|>` in Kimi K3's tags). The
-    /// structural tags write each as that token wherever they write it inside a tag or between
-    /// tags, so the model cannot spell it in ordinary tokens there; a tag's own begin and end and
-    /// its triggers stay text. Parsing does not change. It reads the markers the table has when
-    /// it is called, so it comes after the rows, and called again it replaces the set.
+    /// It reads the markers the table has when it is called, so it comes after the rows, and called
+    /// again it replaces the set.
     #[must_use]
     pub fn marker_tokens<T: AsRef<str>>(mut self, tokens: impl IntoIterator<Item = T>) -> Self {
         let mut markers: Vec<&str> = self
@@ -1097,31 +846,19 @@ impl Format {
         self
     }
 
-    /// The marker texts that are one token each, the longest first.
     pub(crate) fn marker_token_texts(&self) -> &[String] {
         &self.marker_tokens
     }
 
-    /// How the model's chat template writes a turn of this table where the response template's
-    /// patterns leave the text open ([`Layout`]), as whoever compiled the table learned it from a
-    /// rendering. Parsing does not read it. The structural tags of a shaped call are written from
-    /// it, a call under the JSON syntax takes its header and its trailer from it where the call
-    /// it writes fits (the family's spelling otherwise), and every table's tags write a thought
-    /// and an answer as it does ([`Format::grammar_for`], [`Format::answer_grammar`]).
-    /// [`Layout::check`] says whether it fits the table; a shaped call whose layout does not fit
-    /// has no tag, and a call under the JSON syntax is not shaped by one whose call does not
-    /// fit. The text of that call's header is the giver's to get right: nothing reads it back.
-    /// Given again, it replaces the one before.
+    /// The text of a call's header is the giver's to get right: nothing reads it back.
     #[must_use]
     pub fn with_layout(mut self, layout: Layout) -> Self {
         self.layout = Some(Box::new(layout));
         self
     }
 
-    /// The layout's text after the thought's close replaced by `after`, the close kept: a
-    /// checkpoint group whose template writes other text there than its table's (the registry's
-    /// `after`: the NVIDIA Nemotron 3 groups and Step 3.5 Flash write one newline before a call
-    /// where the Qwen 3.5 template writes two). A table without a thought layout is left as it is.
+    /// Replaces the text the layout writes after the thought's close with `after`; a table whose
+    /// layout has no thought is unchanged.
     #[must_use]
     pub fn with_thought_after(mut self, after: &str) -> Self {
         if let Some(thought) = self
@@ -1134,48 +871,12 @@ impl Format {
         self
     }
 
-    /// The table's layout, if it has one.
     pub fn layout(&self) -> Option<&Layout> {
         self.layout.as_deref()
     }
 
-    /// The table for a request that does not separate reasoning (`separate_reasoning: false`), as
-    /// the legacy path runs no reasoning parser then: the thought's text is content, and every
-    /// marker that is not a call's is shown, read as content text where it moves the engine, so
-    /// the bytes stay in the content as the model wrote them. The rows stay, so a call inside or
-    /// after the thought reads as before, from wherever a start row, an anchor or the prompt's
-    /// replay puts the turn. A call's markers are the terminals on the rows into or out of an
-    /// arguments state or a calls wrapper, and the message frame's are the terminals with a row
-    /// into or out of the frame (`Self::message_framing`): a table whose thought is framed by
-    /// them alone (Inkling's, whose kind markers also move between the bodies) shows none, and
-    /// neither does the variant [`Self::without_calls`] made of it. Where the turn starts in its
-    /// own wrapper (Kimi K3's message), the markers with a row between that wrapper and the
-    /// answer (the response tags, the message close) frame the answer, not the thought, and stay
-    /// dropped on every row they move: the think tags the model wrote stay and the answer comes
-    /// back bare, and a thought that the response tag itself ends runs straight into the answer.
-    /// Where the table says its turn is a run of addressed messages
-    /// (`Self::addressed_messages`: Muse Spark's, which starts in the text between two
-    /// messages), every marker with a row into or out of that first state that is not a call's
-    /// is the frame of a message, the thought's as much as the answer's, and stays dropped: the
-    /// thought, an update and the answer come back as their bodies in the order the model wrote
-    /// them, and a plain answer comes back bare. A call's marker reads as a call, or stays shown
-    /// where [`Self::without_calls`] showed it: a call written with no tools declared comes back
-    /// behind those bodies as the invoke the model wrote. Where
-    /// [`Self::without_calls_as_written`] showed that frame, the thought's header is shown with
-    /// it. A table that starts in a framing state
-    /// without that word (one compiled from a response template whose every field has an open)
-    /// shows the tags of its thought as every other table does.
-    /// A marker whose every row stays in a content state (Command's response tags) frames the
-    /// answer inside that state and is not shown here: it stays dropped, or stays shown where
-    /// [`Self::without_calls`] showed it (a call's marker on a row inside its own region). A
-    /// marker that also moves the engine (a template's one close for its answer and its thought)
-    /// is shown as before. A state's own text rows stay with it: a trimmed stay is still
-    /// trimmed, a framing state's text still dropped; and a tag the end cut short is still
-    /// dropped, as the legacy parsers drop it on both their paths.
-    /// A table without a thought changes only in what it shows; the thought-first mark and the
-    /// layout, which serve the tags alone, go. A marker with no row out of the thought's state is
-    /// its text and counts no malformed run, as in the table (`Self::is_remade`), so an output
-    /// counts the same whether the request separates reasoning or not.
+    /// The table for a request with `separate_reasoning: false`: the thought and every marker that
+    /// is not a call's stay in the content as the model wrote them.
     #[must_use]
     pub fn without_reasoning(mut self) -> Self {
         let calls = self.terminals_of_calls();
@@ -1184,8 +885,6 @@ impl Format {
             .states
             .first()
             .is_some_and(|state| state.emits == Emits::Wrapper);
-        // Where the message frame is handed on as written, the thought's opener is too: nothing
-        // is taken out of the text.
         let mut frame = self.terminals.iter();
         let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
         let framed = !written
@@ -1230,29 +929,10 @@ impl Format {
         self
     }
 
-    /// The table for a request that declares no tools or whose `tool_choice` is `none`, as the
-    /// legacy path runs no tool parser then: the arguments states and the calls wrappers are
-    /// content, with no call syntax to read them, and a call's markers are shown, read as content
-    /// text where they move the engine, so a call's bytes stay in the content as the model wrote
-    /// them. The markers that frame the thought and the answer are not shown: a marker that also
-    /// opens the thought, and, where the turn starts in a message header
-    /// (`Self::message_framing`: Inkling's arguments state, which the message opener returns
-    /// to and the thought and the answer open from), every marker of the message frame, which
-    /// stays dropped in a variant made of this one too, but in [`Self::without_calls_as_written`],
-    /// which shows those that open no thought; so the thought and the answer read as
-    /// before, their markers dropped, and a call the model writes anyway is content between
-    /// dropped framing, as the legacy reasoning parser leaves it. The turn's own wrapper, where
-    /// a table starts in one (Kimi K3's message), is the turn's frame, not a calls region: it
-    /// and its markers stay; so does the space between two messages of a message header's table
-    /// (Inkling's ended message), whose whitespace is the template's with or without tools. A
-    /// table whose output starts in its calls (`json`, `xlam`, `forced`) becomes content from
-    /// its first byte. A state's own text rows stay with it, as in [`Self::without_reasoning`].
-    /// A stop that closed a call closes nothing; the layout goes. A marker with no row out of a
-    /// state made content here is its text and adds no malformed run of its own
-    /// (`Self::is_remade`): in the table the call's syntax reads it and says what it is.
+    /// The table for a request that declares no tools or whose `tool_choice` is `none`: a call's
+    /// states and markers become content, so its bytes stay as the model wrote them.
     #[must_use]
     pub fn without_calls(mut self) -> Self {
-        // The variant reads no call, whatever its table says of a request that declares no tool.
         self.reads_undeclared_calls = false;
         let frame = self.message_frame();
         let framing = self.message_framing();
@@ -1293,35 +973,8 @@ impl Format {
         self
     }
 
-    /// [`Self::without_calls`] for a reader that takes the thought out of a whole text and hands
-    /// the rest on to a reader of calls: where the turn starts in a message header
-    /// (`Self::message_framing`: Inkling's), the markers of the message frame that open no
-    /// thought are shown too, read as content text where they move the engine, so the text
-    /// handed on keeps the frame of each message as the model wrote it, and the table reads its
-    /// answer and each of its calls apart. A marker opens a thought where a row on it enters one
-    /// from a state that is none: it stays dropped with the thought. A marker with rows that
-    /// only stay inside a thought (Inkling 2's message opener, said again there) opens none and
-    /// is shown where it frames a message; said inside the thought it is framing of the
-    /// thought, and the engine drops it with the thought, so the text handed on holds no
-    /// opener the reader of calls would take for a name. The space between two messages stays
-    /// the template's. With [`Self::without_reasoning`], whichever is made first, the thought's
-    /// opener is shown with the rest of the frame and every byte of the messages is content.
-    /// Where the turn is a run of addressed messages (`Self::addressed_messages`: Muse Spark's,
-    /// which starts in the text between two messages), the markers with a row into or out of
-    /// that first state are the frame the same way, all but the thought's header: the header of
-    /// an answer and of an update, a call's invoke and its close, and the end of every message
-    /// but a call's closed whole (the thought's too, and the end that cuts a call) are shown, so
-    /// the reader of calls finds the answer, an update and each call apart; the text between the
-    /// messages, a call's ` to=NAME<|message|>` header and what follows its close in it, stays
-    /// the template's, dropped. A
-    /// table without the frame is its [`Self::without_calls`] but for one thing: under the
-    /// JSON-answer option ([`Engine::reads_json_answer`](crate::Engine::reads_json_answer)) the
-    /// engine reads the quote state in a call of one JSON value this variant hands on, over the
-    /// bytes the table's own assembler names as the value: a spelling quoted inside its
-    /// arguments is the arguments' text and the call is handed on whole, and a quote in its
-    /// header, between calls or behind the value moves nothing, as in the table. Made of a
-    /// [`Self::without_calls`] variant, which keeps no word of the calls' syntax, it flags no
-    /// state: a marker quoted inside a call's arguments moves it as it moves that variant.
+    /// Like [`Self::without_calls`], but also shows the message frame's markers that open no
+    /// thought, for a reader that hands the text after the thought on to a reader of calls.
     #[must_use]
     pub fn without_calls_as_written(self) -> Self {
         let reasons = |state: usize| self.emits(state) == Emits::Reasoning;
@@ -1339,8 +992,6 @@ impl Format {
             .chain(self.message_framing())
             .filter(|&on| !thinks(on))
             .collect();
-        // No marker, nothing that reads the quote state: such a table flags no state. A variant
-        // this one is made of has no calls left and keeps what it flagged.
         let json = self
             .calls
             .filter(|_| self.json_calls() && !self.terminals.is_empty())
@@ -1362,39 +1013,8 @@ impl Format {
         kept
     }
 
-    /// The table for a request whose call the gateway's JSON-schema constraint forces, where the
-    /// engine holds the output to the schema only once the model's thought is over: the output
-    /// is the thought, as the table reads it, and then the JSON alone, with no call marker, no
-    /// name outside the JSON and no answer. The thought's states stay, with every row into, out
-    /// of and between them; every other state is one arguments state, the first, which reads
-    /// the JSON as `written` says: the arguments of the function the request names
-    /// ([`Declared::forcing`](crate::Declared::forcing)), or the list a required call writes
-    /// ([`CallSyntax::ForcedList`]: what the end of the stream leaves of an open list is refused,
-    /// never content).
-    /// So the output starts in the call unless the prompt's replay, an anchor or the unopened
-    /// row leaves it inside the thought, and the thought's close, wherever the table's own row
-    /// led, opens the call.
-    ///
-    /// A row out of the arguments state is taken only before the JSON's first byte, where a
-    /// marker is the template's framing: the thought's opener enters the thought, and any other
-    /// marker with a row from a state that is now this one (an answer's opener) is dropped as
-    /// wrapping. From the first byte on every marker is the call's text, which a JSON string
-    /// may hold: the assemblers of the two syntaxes close at no terminal once their value began.
-    /// A marker the table ignores is the call's text inside the value too, and wrapping the
-    /// engine drops before the value and after it, as everywhere. The rows the parser alone
-    /// reads (the leading and the recovery rows) are rows like the others here; where two
-    /// states that are now one read a marker differently, the row the table lists first
-    /// stands. An anchor that named a state other than a thought's names the arguments state.
-    /// An unopened row that named one goes, since the row cannot name a state that holds a
-    /// call ([`Self::validate`]), and so does a start row, the turn's first byte being the
-    /// call's. The layout goes, and the call's id is the engine's. The table keeps its name:
-    /// the model's table reads the output.
-    ///
-    /// A table without a thought becomes the arguments state alone, its markers dropped before
-    /// the JSON: what [`forced`](crate::formats::forced()) and [`json`](crate::formats::json())
-    /// read, for an output that is the JSON from its first byte. The variant
-    /// [`Self::without_reasoning`] makes of this one reads the thought as content and keeps its
-    /// markers dropped, which here are the rows into and out of the call.
+    /// The table for a request whose call a JSON-schema constraint forces: the thought, then the
+    /// call's JSON alone, written as `written` says, with no marker and no answer.
     #[must_use]
     pub fn with_forced_call(mut self, written: ForcedCall) -> Self {
         let mut states = vec![State {
@@ -1407,8 +1027,6 @@ impl Format {
             remade: false,
             json_handed: false,
         }];
-        // Where each state of the table stands in the variant: a thought's state after the
-        // arguments state, in the table's order, every other state at the arguments state.
         let moved: Vec<usize> = self
             .states
             .iter()
@@ -1459,12 +1077,6 @@ impl Format {
         self
     }
 
-    /// The states of the turn's frame where the table starts in a message header: an arguments
-    /// state a row returns to (Inkling's, where the call's name follows the message's opener, so
-    /// the state reads the call, and the thought and the answer open from it too), and the
-    /// wrappers whose every row leads back into the frame (the space between two messages, where
-    /// the thought, the answer and a call all close). All false for a table that starts anywhere
-    /// else, or in its calls, which no row enters (`json`, `xlam`, `forced`).
     pub(crate) fn message_frame(&self) -> Vec<bool> {
         let mut frame = vec![false; self.states.len()];
         let header = self
@@ -1491,10 +1103,6 @@ impl Format {
         }
     }
 
-    /// The terminals that frame the turn's messages ([`Self::message_frame`]): those with a row
-    /// into or out of a state of the frame, which frame the thought and the answer as much as a
-    /// call, and no variant shows but [`Self::without_calls_as_written`]. Empty for a table
-    /// without the frame.
     fn message_framing(&self) -> Vec<usize> {
         let frame = self.message_frame();
         self.transitions
@@ -1519,9 +1127,6 @@ impl Format {
             .collect()
     }
 
-    /// The terminals that are a call's markers: those whose every row enters or leaves a call's
-    /// region ([`Self::calls_regions`]). A terminal with a row between two other states as well
-    /// (Kimi K3's message close) frames the turn, not a call.
     fn terminals_of_calls(&self) -> Vec<usize> {
         let regions = self.calls_regions();
         (0..self.terminals.len())
@@ -1538,14 +1143,10 @@ impl Format {
     }
 
     /// The turn opener, if the table names one: what the template writes before the model's turn.
-    /// The corpus replay feeds it before a generation prompt's tail, since a table may key the
-    /// turn's start on it ([`Self::unopened_turn_starts_in`]).
     pub fn turn_opener(&self) -> Option<&str> {
         self.turn_opener.as_ref().map(|opener| opener.text.as_str())
     }
 
-    /// The texts that start the model's turn: the turn opener, or the turn anchors in the table's
-    /// order; none for a table that names neither.
     pub(crate) fn turn_texts(&self) -> Vec<&str> {
         match self.turn_opener() {
             Some(opener) => vec![opener],
@@ -1553,12 +1154,6 @@ impl Format {
         }
     }
 
-    /// Where the turn opener that opens the model's turn stands in `prompt`: the last one. Where
-    /// the opener is one of the table's terminals, the model writes it at every message, and the
-    /// last one may stand inside a body the prompt left open, where no row reads it as an
-    /// opener: the turn then opens at the first opener after the last close before it, a close
-    /// being another terminal that leads into a state from which the opener leads to the first
-    /// state. A table whose rows name no close keeps the last opener.
     fn turn_opens_at(&self, prompt: &str) -> Option<usize> {
         let opener = self.turn_opener.as_ref()?;
         let last = opener.rfind(prompt)?;
@@ -1581,13 +1176,9 @@ impl Format {
             })
             .map(|close| self.terminals[close.on].text.as_str())
             .peekable();
-        // No close in the rows, or the common prompt, whose last opener follows a close directly:
-        // the last opener opens the turn, and no search is owed.
         if closes.peek().is_none() || closes.clone().any(|close| before.ends_with(close)) {
             return Some(last);
         }
-        // Rows that name one close one after another (Inkling's three into `ended`): its search
-        // is not repeated for the next of them.
         let mut searched = "";
         let closed = closes
             .filter(|&close| std::mem::replace(&mut searched, close) != close)
@@ -1598,10 +1189,6 @@ impl Format {
         Some(first.map_or(last, |at| closed + at))
     }
 
-    /// Where the model's turn starts in `prompt`: where the last turn anchor found
-    /// ([`Self::last_anchor`]), or else the turn's opener ([`Self::turn_opens_at`]), starts, the
-    /// text after it, and the state the output starts in after it. `None` when the prompt holds
-    /// neither.
     pub(crate) fn turn_start<'p>(&self, prompt: &'p str) -> Option<(usize, &'p str, usize)> {
         if !self.anchors.is_empty() {
             let (at, anchor) = self.last_anchor(prompt)?;
@@ -1612,14 +1199,8 @@ impl Format {
         Some((at, &prompt[at + opener.text.len()..], 0))
     }
 
-    /// The part of `prompt` the engine replays to find the state the generation starts in: from
-    /// the turn opener that opens the model's turn (the last one, or the open message's own
-    /// where the opener is a terminal the model writes at every message), or the whole prompt
-    /// when the table names none or the prompt does not hold it; for a table with turn anchors,
-    /// from the start of the last anchor found, or nothing when the prompt holds none. A prompt
-    /// that ends with the turn's end and opens no turn ([`Self::unopened_turn_starts_in`]) is
-    /// not replayed: that end alone stands for it. A caller that keeps the prompt for a later
-    /// `Input::Prompt` need keep only this: replayed again, it gives itself.
+    /// A caller that keeps the prompt for a later `Input::Prompt` need keep only this: replayed
+    /// again, it gives itself.
     pub fn replay<'p>(&self, prompt: &'p str) -> &'p str {
         if !self.anchors.is_empty() {
             let from = self.last_anchor(prompt).map_or(prompt.len(), |(at, _)| at);
@@ -1634,7 +1215,6 @@ impl Format {
         }
     }
 
-    /// The bytes a piece of the replay stands for.
     fn piece_len(&self, piece: &Piece<'_>) -> usize {
         match piece {
             Piece::Text(text) => text.len(),
@@ -1642,9 +1222,6 @@ impl Format {
         }
     }
 
-    /// The text of `prompt` the engine replays, and the state the replay starts in: after the
-    /// last turn anchor, in the state it names; otherwise [`Self::replay`]'s part, from the first
-    /// state.
     pub(crate) fn turn<'p>(&self, prompt: &'p str) -> (&'p str, usize) {
         if self.anchors.is_empty() {
             return (self.replay(prompt), 0);
@@ -1655,28 +1232,14 @@ impl Format {
         }
     }
 
-    /// The last turn anchor in `prompt` and where it starts, found as `finditer` finds the
-    /// alternation of the anchors: the earliest match, the first anchor in the table's order
-    /// where several match there, then on from that match's end. Where the anchors start with
-    /// one byte, the last place an anchor starts at is found by that byte from the prompt's end;
-    /// where they start with different bytes, by each anchor's first byte in the prompt's tail
-    /// alone, where a generation prompt holds its anchor. No match crosses a place that no
-    /// anchor the scan would take crosses, so the scan starts at such a place at or before the
-    /// one found and its matches are the whole scan's. A prompt whose last anchor stands behind
-    /// more places of the anchors' one byte than the passes from its start would cost is scanned
-    /// from its start, as is one whose tail holds none of the anchors that start with different
-    /// bytes: each anchor's next occurrence is searched for again only once the matches have
-    /// passed it, so the prompt costs one pass per anchor. An anchor with no text never matches.
     fn last_anchor(&self, prompt: &str) -> Option<(usize, &Anchor)> {
         let bytes = prompt.as_bytes();
         let anchors = || self.anchors.iter().filter(|anchor| !anchor.text.is_empty());
         let longest = anchors().map(|anchor| anchor.text.len()).max()?;
         let first = anchors().next()?.text.as_bytes()[0];
         let mixed = anchors().any(|anchor| anchor.text.as_bytes()[0] != first);
-        // The anchor the scan takes where it stands at `at`.
         let taken =
             |at: usize| anchors().find(|anchor| bytes[at..].starts_with(anchor.text.as_bytes()));
-        // The last place in `low..high` that `anchor` starts at, read back by its first byte.
         let last_in = |anchor: &Anchor, low: usize, high: usize| {
             let text = anchor.text.as_bytes();
             memchr::memrchr_iter(text[0], &bytes[low..high])
@@ -1694,11 +1257,8 @@ impl Format {
                 }
                 break 'last in_tail;
             }
-            // A place that starts no anchor costs about as much as 384 bytes of one anchor's
-            // pass from the start, and the passes read the whole prompt wherever its last
-            // anchor stands: the walk yields to them once the places read so far cost what
-            // they would. It then costs at most twice the passes, and a prompt that ends some
-            // places behind its last anchor (a message the prompt left open) pays those places.
+            // A place that starts no anchor costs about as much as 384 bytes of one anchor's pass
+            // from the start; the walk yields to the passes once its places cost what they would.
             let yields = bytes.len() * self.anchors.len() / 384;
             for (passed, at) in memchr::memrchr_iter(first, bytes).enumerate() {
                 if taken(at).is_some() {
@@ -1711,7 +1271,6 @@ impl Format {
             return None;
         };
         if let Some(last) = last {
-            // An anchor that crosses `from` starts within its own length before it.
             let mut from = last;
             if mixed {
                 while let Some(crossing) = anchors()
@@ -1772,10 +1331,8 @@ impl Format {
         }
     }
 
-    /// The state the turn starts in once its first piece decides it, for a table with a start row:
-    /// the start row's state, unless the piece is a terminal whose row from `state` leads into
-    /// another one, which wins as the longer match; then `state`. A terminal the table ignores
-    /// decides nothing, and gives `None`. A table without a start row starts where it stands.
+    /// Without a start row the turn starts where it stands; with one, a terminal the table ignores
+    /// decides nothing, and gives `None`.
     pub(crate) fn opening(&self, state: usize, piece: &Piece<'_>) -> Option<usize> {
         let Some(start) = self.start else {
             return Some(state);
@@ -1789,17 +1346,6 @@ impl Format {
         }
     }
 
-    /// Where `prompt` leaves the table: [`Self::turn`]'s text replayed over the rows from the state
-    /// the turn starts in, the turn's first piece deciding its start where the table has a start
-    /// row ([`Self::opening`]), a terminal the table ignores, or one with no row from where the
-    /// walk stands, moving nothing; and the stay the output continues. A call the prompt left
-    /// open is not entered: the walk rests where the turn started. The first state is no such
-    /// call where the turn started elsewhere and a row led the walk back to it (a thought the
-    /// prompt opened and closed, in a table whose first state holds the call, as a forced
-    /// call's variant has it): the output starts there. A prompt that opens no turn
-    /// for the model, where the table has an unopened row ([`Self::unopened_turn`]), is not
-    /// replayed: the output starts in the row's state, with nothing begun. The engine starts the
-    /// output where this leaves it, and [`Self::reasoning_open`] reads the same walk.
     pub(crate) fn replayed(&self, prompt: &str) -> Replay {
         if let Some(state) = self.unopened_turn(prompt) {
             return Replay {
@@ -1809,19 +1355,14 @@ impl Format {
             };
         }
         let (turn, start) = self.turn(prompt);
-        // The turn opener's own bytes, where the replay begins with them: the template's framing,
-        // not text of the stay.
         let framing = self
             .turn_opener()
             .filter(|opener| self.anchors.is_empty() && turn.starts_with(opener))
             .map_or(0, str::len);
         let mut scanner = self.scanner();
         let (mut state, mut rest) = (start, start);
-        // Whether the prompt wrote text other than whitespace in the stay the output continues;
-        // a marker is the template's, whether or not a row reads it here.
         let mut begun = false;
         let mut at = 0;
-        // An anchor that names its own state leaves no start to choose.
         let mut at_turn_start = self.start.is_some() && start == 0;
         let fed = scanner.feed(turn);
         let end = scanner.finish();
@@ -1865,10 +1406,6 @@ impl Format {
         }
     }
 
-    /// The state the unopened row names where `prompt` opens no turn for the model: the prompt is
-    /// not empty and holds no turn opener, or the turn's end follows its last opener. `None` for a
-    /// table without the row, and for a prompt that opens the turn, whose last opener is followed
-    /// by the template's framing or the model's own text and no turn end.
     fn unopened_turn(&self, prompt: &str) -> Option<usize> {
         let unopened = self.unopened.as_ref()?;
         if prompt.is_empty() {
@@ -1884,10 +1421,6 @@ impl Format {
         (!opened).then_some(unopened.state)
     }
 
-    /// The unopened row, where `prompt` ends with the turn's end and no turn opener starts so
-    /// late that it runs into that end: such a prompt opens no turn wherever its last opener
-    /// stands, so the answer takes a suffix compare and a search of the last few bytes, not of
-    /// the prompt. A template that writes no opener ends every generation prompt so.
     fn ends_unopened(&self, prompt: &str) -> Option<&Unopened> {
         let unopened = self.unopened.as_ref().filter(|row| !row.end.is_empty())?;
         let opener = self.turn_opener.as_ref()?;
@@ -1902,48 +1435,17 @@ impl Format {
             .then_some(unopened)
     }
 
-    /// The state `prompt` leaves the table in ([`Self::replayed`]): where the engine starts the
-    /// output.
     pub(crate) fn prompt_state(&self, prompt: &str) -> usize {
         self.replayed(prompt).state
     }
 
     /// Whether `prompt` leaves the model inside its thought: its terminals replayed over the table
     /// from the turn's opener or its last anchor, as the engine replays them before the output.
-    /// The value the structural tags take as `reasoning_open` ([`Format::grammar`],
-    /// [`Format::answer_grammar`]), read where the prompt ends, whatever it writes after the
-    /// opener: Qwen 3.5's and DeepSeek's templates open the thought there, and a template with
-    /// thinking turned off opens and closes it there.
     pub fn reasoning_open(&self, prompt: &str) -> bool {
         self.emits(self.prompt_state(prompt)) == Emits::Reasoning
     }
 
-    /// The prompt to replay in the place of the one a caller does not have, for a whole `text`
-    /// read with no prompt, as a route that parses a text by a parser's name reads it. Where
-    /// `text` began inside a thought its prompt opened: the turn's opener and behind it the
-    /// marker that opens the thought, or the turn anchor that starts in the thought (Hy4's
-    /// prompt opens the thought, so its output holds `</think:opensource>` and nothing that
-    /// opens a thought before it). The first marker of `text` that the turn's start or a thought
-    /// has a row for tells it: the text began inside when that marker's rows all leave one
-    /// thought, and a prompt the table knows replays into that thought. Where the turn starts in
-    /// a wrapper and the prompt opens the answer by a marker of its own (Kimi K3's message and
-    /// its response), the text began inside that answer when the own rows of a marker read up
-    /// to that first one all leave it, a recovery row being the parser's alone, and a marker
-    /// ahead that tells nothing (a call's own) being passed: the turn's opener and behind it the
-    /// marker that opens the answer. Any other text starts
-    /// where the turn does, with the turn's opener: one that opens its thought or a call first,
-    /// one whose table reads the close from the turn's start too (MiniMax M3's), and one with no
-    /// such marker. A text that opens its turn itself, where the table reads the opener from an
-    /// unopened turn's start (Inkling 2's), replays the turn's end, which opens none. The answer
-    /// is a guess from the text alone: a close the model wrote as plain text ahead of every such
-    /// marker (in its answer, in a string of a JSON answer or of a call no marker opens) reads as
-    /// the end of a thought; a reply written into the thought the prompt opened and ended by the
-    /// answer's close (Kimi K3's, which its recovery row reads as the thought's end where the
-    /// prompt is replayed) reads as that answer; and a text that began inside an answer the
-    /// prompt opened by a marker of its own where the turn starts in a framing state (a table
-    /// compiled from a response template) starts where the turn does, outside that answer, which
-    /// is lost there as it is with no prompt at all. A caller that has the prompt replays the
-    /// prompt.
+    /// The answer is a guess from the text alone; a caller that has the prompt replays the prompt.
     pub fn unprompted(&self, text: &str) -> String {
         if self
             .generated_opener
@@ -1964,7 +1466,6 @@ impl Format {
         let thinks = |state: usize| self.emits(state) == Emits::Reasoning;
         let mut scanner = self.scanner();
         let mut rest = text;
-        // In bounded parts, so that the first marker that decides ends the read.
         loop {
             let (part, behind) = rest.split_at(rest.floor_char_boundary(4096));
             let scanned = if part.is_empty() {
@@ -1974,7 +1475,6 @@ impl Format {
             };
             for piece in scanned.pieces() {
                 let Piece::Marker(on) = piece else { continue };
-                // The rows the parser reads the marker by, its recovery rows among them.
                 let rows = || {
                     let recovery = self.recovery_transitions.iter();
                     self.transitions
@@ -1982,7 +1482,6 @@ impl Format {
                         .chain(recovery.filter(move |_| !self.shown(on)))
                         .filter(move |row| row.on == on)
                 };
-                // The table's own rows: the answer a wrapper's turn opens closes by these alone.
                 let own = || self.transitions.iter().filter(move |row| row.on == on);
                 let answer = own().next().map(|row| row.from).filter(|&answer| {
                     self.emits(start) == Emits::Wrapper
@@ -2011,8 +1510,6 @@ impl Format {
         }
     }
 
-    /// The prompt the table knows that leaves the turn in `region`, a thought or an answer: a
-    /// text that starts the turn there, or one and behind it the marker that opens the region.
     fn replay_into(&self, region: usize) -> Option<String> {
         let turns = self.turn_texts();
         turns
@@ -2032,20 +1529,8 @@ impl Format {
             })
     }
 
-    /// Whether `prompt` closed the thought itself and wrote what the template writes after the
-    /// close (a request with thinking switched off: Qwen3's `<think>\n\n</think>\n\n`), so the
-    /// structural tags owe none of it before their first text
-    /// ([`Options::thought_closed`](crate::grammar::Options::thought_closed)). Where the template
-    /// leaves the thought to the model and writes nothing after the close, the table saying so
-    /// with a row on the thought's opener and a row on its close from the turn's own state
-    /// (MiniMax M3), a prompt that ends with that close has closed the thought in the model's
-    /// place, and a call the request forces is written at once. `false` for a prompt that leaves
-    /// the thought open or to the model, for any other table whose layout writes nothing after
-    /// the close, for a prompt that ends with the bare close where the layout writes text after
-    /// it (GLM 4.6's `<think></think>`, whose newline the tag still writes), and for every prompt
-    /// of a table that says its close ends every message of the conversation alike (gpt-oss,
-    /// whose every generation prompt ends with the close of the message before the turn and the
-    /// turn's opener).
+    /// Whether `prompt` itself closed the thought and wrote what the template writes after the
+    /// close, as a request with thinking switched off does.
     pub fn thought_closed(&self, prompt: &str) -> bool {
         match self.layout().and_then(|layout| layout.thought.as_ref()) {
             Some(thought) if !thought.after.is_empty() => {
@@ -2060,55 +1545,36 @@ impl Format {
         }
     }
 
-    /// Whether the table reads a call where the request declares no tool: its model writes one
-    /// whatever the request declares. A caller that reads a response for calls only where the
-    /// request declares a tool reads this beside the declaration, and keeps the table's calls
-    /// where it answers `true` ([`Self::without_calls`] is not asked for). The variant without
-    /// calls answers `false`.
+    /// A caller that reads calls only where the request declares a tool keeps the table's calls
+    /// where this answers `true`; the variant without calls answers `false`.
     pub fn reads_calls_without_tools(&self) -> bool {
         self.reads_undeclared_calls
     }
 
-    /// The key under which the model's chat template reads the thought of an assistant turn
-    /// that holds calls, where the template reads it under a key of its own. A caller that
-    /// renders a conversation for the template writes the thought of such a turn under this
-    /// key where the turn holds no content, or the prompt loses the thought the model called
-    /// on. `None` for a table whose template takes the key the caller writes for every model.
-    /// The variants answer as their table: the key is a fact of the prompt, whatever a request
-    /// asks of the response's channels.
+    /// A caller writes the thought of a call-holding turn with no content under this key, or the
+    /// prompt loses the thought.
     pub fn thought_key_beside_calls(&self) -> Option<&'static str> {
         self.thought_key_beside_calls
     }
 
-    /// Whether the model's chat template joins the description of every declared tool to a
-    /// text, so that it renders no tool declared without one. A caller that renders a
-    /// conversation for the template hands such a tool with an empty description, which the
-    /// template writes as an empty comment. `false` for a table whose template takes a tool
-    /// as it is declared. The variants answer as their table: the fact is one of the prompt.
+    /// A caller hands a tool declared without a description with an empty one, which the template
+    /// writes as an empty comment.
     pub fn needs_tool_descriptions(&self) -> bool {
         self.needs_tool_descriptions
     }
 
-    /// Whether the model's chat template writes the first call of an assistant message and no
-    /// other. A caller that renders a conversation for the template hands a turn that holds
-    /// several calls as one message a call, in the order of the calls, each followed by the
-    /// results of its call, or the prompt loses every call but the first and their results
-    /// follow no call. `false` for a table whose template writes every call of a message. The
-    /// variants answer as their table: the fact is one of the prompt.
+    /// A caller hands a turn of several calls as one message a call, each followed by its results,
+    /// or the prompt loses every call but the first.
     pub fn one_call_a_message(&self) -> bool {
         self.one_call_a_message
     }
 
-    /// The format's name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Whether the table reads calls from the output's first byte, with no marker before them:
-    /// the output starts in an arguments state that no row enters, as xLAM's list and the `json`
-    /// table do. Such a table reads a bare JSON answer as a call. Inkling starts in an arguments
-    /// state too, but a row enters it, and its call has a marker after the tool's name; Llama
-    /// Nemotron writes xLAM's list, but between markers: neither reads a bare answer as a call.
+    /// Whether the output starts in an arguments state no row enters; such a table reads a bare
+    /// JSON answer as a call.
     pub fn starts_in_calls(&self) -> bool {
         let starts_in_arguments = self
             .states
@@ -2135,9 +1601,7 @@ impl Format {
             .unwrap_or_else(|| unknown("terminal", name, &self.name))
     }
 
-    /// The terminals' texts, in the order the engine's scanner numbers them: the markers the
-    /// table's rows move on, and those it ignores. Whoever learns the table's [`Layout`] from a
-    /// rendering reads them to tell a marker from the text the layout writes around it.
+    /// The terminals' texts, in the order the engine's scanner numbers them.
     pub fn terminal_texts(&self) -> impl Iterator<Item = &str> {
         self.terminals.iter().map(|terminal| &*terminal.text)
     }
@@ -2164,49 +1628,38 @@ impl Format {
             })
     }
 
-    /// The text of terminal `index`.
     pub(crate) fn terminal_text(&self, index: usize) -> &str {
         &self.terminals[index].text
     }
 
-    /// Whether terminal `index` is one the engine drops wherever it stands.
     pub(crate) fn ignored(&self, index: usize) -> bool {
         self.terminals[index].ignored
     }
 
-    /// The ignored terminal that closers are dropped behind ([`Self::drops_closers_behind`]).
     pub(crate) fn closer_guard(&self) -> Option<usize> {
         self.closer_guard
     }
 
-    /// Whether terminal `index` is a closer dropped behind the guard where no row reads it in a
-    /// content state ([`Self::drops_closers_behind`]).
     pub(crate) fn dropped_behind_guard(&self, index: usize) -> bool {
         index < 64 && self.dropped_behind_guard & (1 << index) != 0
     }
 
-    /// Whether terminal `index` is read as content text where it moves the engine.
     pub(crate) fn shown(&self, index: usize) -> bool {
         self.terminals[index].shown
     }
 
-    /// Whether terminal `index` frames the turn's messages ([`Self::message_framing`]): shown,
-    /// it is still dropped where its row stays inside a thought.
     pub(crate) fn frames_messages(&self, index: usize) -> bool {
         self.terminals[index].frames_messages
     }
 
-    /// What the text in state `index` is.
     pub(crate) fn emits(&self, index: usize) -> Emits {
         self.states[index].emits
     }
 
-    /// How many states the table has; the first is the one the turn opener leaves the engine in.
     pub(crate) fn states(&self) -> usize {
         self.states.len()
     }
 
-    /// Where terminal `on` takes the engine from state `from`, if the table says.
     pub(crate) fn next(&self, from: usize, on: usize) -> Option<usize> {
         self.transitions
             .iter()
@@ -2214,8 +1667,6 @@ impl Format {
             .map(|transition| transition.to)
     }
 
-    /// The parser's row, including boundary tolerance; shown markers retain their original
-    /// rows so requests without reasoning separation preserve every marker.
     pub(crate) fn next_after_text(&self, from: usize, on: usize, begun: bool) -> Option<usize> {
         if let Some(to) = self.leading_next(from, on) {
             return (!begun).then_some(to);
@@ -2223,7 +1674,6 @@ impl Format {
         self.next(from, on).or_else(|| self.recovery_next(from, on))
     }
 
-    /// A parser-only recovery row, unless the request shows the marker as text.
     pub(crate) fn recovery_next(&self, from: usize, on: usize) -> Option<usize> {
         if self.recovery_transitions.is_empty() || self.shown(on) {
             return None;
@@ -2234,7 +1684,6 @@ impl Format {
             .map(|row| row.to)
     }
 
-    /// Find a parser-only boundary row unless the request preserves reasoning markers.
     pub(crate) fn leading_next(&self, from: usize, on: usize) -> Option<usize> {
         if self.leading_transitions.is_empty() || self.shown(on) {
             return None;
@@ -2245,7 +1694,6 @@ impl Format {
             .map(|row| row.to)
     }
 
-    /// Every row of the table as `(from, on, to)`, in the order the rows were added.
     pub(crate) fn transitions(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         self.transitions
             .iter()
@@ -2253,8 +1701,6 @@ impl Format {
     }
 
     /// The call syntax, for a format with an arguments state: how the model writes a call there.
-    /// For a call given as data it is the shape's patterns, which whoever compiled the table reads
-    /// again to learn the table's [`Layout`] from a rendering of the model's chat template.
     pub fn call_syntax(&self) -> Option<&CallSyntax> {
         self.calls.as_ref()
     }
@@ -2264,69 +1710,40 @@ impl Format {
         self.call_id
     }
 
-    /// Whether the stream's stop closes the call in state `index`.
     pub(crate) fn stop_closes(&self, index: usize) -> bool {
         self.states[index].closes_at_stop
     }
 
-    /// Whether the template discards the text in state `index`.
     pub(crate) fn is_framing(&self, index: usize) -> bool {
         self.states[index].framing
     }
 
-    /// Whether the text of state `index` is trimmed stay by stay.
     pub(crate) fn is_trimmed(&self, index: usize) -> bool {
         self.states[index].trimmed
     }
 
-    /// Whether the text of state `index` stands as written, whitespace alone included.
     pub(crate) fn is_kept(&self, index: usize) -> bool {
         self.states[index].kept
     }
 
-    /// Whether a request's variant made state `index` content: the thought of a request that
-    /// does not separate reasoning ([`Self::without_reasoning`]), the calls of one without tools
-    /// ([`Self::without_calls`]). The engine counts no marker out of place there, as the table
-    /// counted none: a thought's marker is the thought's text, a call's header the call's.
     pub(crate) fn is_remade(&self, index: usize) -> bool {
         self.states[index].remade
     }
 
-    /// Whether state `index` held a call of one JSON value that the variant hands on
-    /// ([`Self::without_calls_as_written`]): under the JSON-answer option the engine reads the
-    /// quote state there, as it does in the table's call.
     pub(crate) fn hands_on_json(&self, index: usize) -> bool {
         self.states[index].json_handed
     }
 
-    /// The syntax of the JSON calls the variant hands on
-    /// ([`Self::without_calls_as_written`]), if it hands any on.
     pub(crate) fn handed_calls(&self) -> Option<CallSyntax> {
         self.handed_calls
     }
 
-    /// Whether the table's calls are one JSON value each ([`json_calls`]).
     pub(crate) fn json_calls(&self) -> bool {
         json_calls(self.calls.as_ref())
     }
 
-    /// What every table must hold before an engine runs it: a state to start in, which does not
-    /// emit reasoning (a thought the output starts inside is entered by the prompt's replay or by
-    /// the start row, either of which pushes `ReasoningStart`; an arguments state at the start has
-    /// its call opened by the engine), a call syntax when a state emits arguments, a text for
-    /// every terminal, a turn opener and turn anchors that are not empty and not both named, a
-    /// start row only where a turn's first byte is read from the first state and no opener replays
-    /// it, an unopened row only with a turn opener, a turn end that is not empty and a state that
-    /// holds no call, a stop row only for an arguments state, a framing row only for a state of
-    /// content or wrapping, a trim row only for a state of content or reasoning that is not
-    /// framing, a kept row only for a content state that is neither framing nor trimmed, a thought
-    /// when the table thinks first, and, for a shaped call, a shape a stream can run,
-    /// opened only through its terminal (the turn does not start in its state), no terminal the
-    /// table ignores, and, when its header is not empty, no row into its state from a state that
-    /// holds a call; and a marker of the dict syntax of two characters at least behind its
-    /// leading whitespace, since its grammar keeps the marker out of the prose by what follows
-    /// the first of them. The builder keeps a row from naming what the table lacks; this checks
-    /// the rest.
+    /// Checks that the table holds what an engine needs to run it; the error describes the first
+    /// rule the table breaks.
     pub fn validate(&self) -> Result<(), String> {
         let Some(first) = self.states.first() else {
             return Err(format!("format {}: a table with no state", self.name));
@@ -2520,12 +1937,6 @@ impl Format {
         Ok(())
     }
 
-    /// What a table with a shaped call must hold besides: a shape a stream can run, every call
-    /// opened by a terminal (a shaped call opens through its terminal and its header, so the
-    /// output does not start in one, nor does a start row lead into one), no terminal the table
-    /// ignores (a shaped call has no place to keep one among the bytes it holds), and, when the
-    /// header is not empty, no row from a state that holds a call into one: a terminal whose
-    /// header does not match is the text of the state it came in, which a closed call cannot take.
     fn validate_shaped(&self, shape: &CallShape) -> Result<(), String> {
         if let Err(why) = shape.check() {
             return Err(format!("format {}: the call's shape: {why}", self.name));
@@ -2645,8 +2056,6 @@ mod tests {
 
     #[test]
     fn a_dict_marker_holds_two_characters_at_least() {
-        // The dicts' grammar keeps the marker out of the prose by what follows the marker's
-        // first character: under a marker of one character the prose could hold it anywhere.
         let dicts = |marker| {
             Format::new("dicts")
                 .state("calls", Emits::Arguments)
@@ -2664,15 +2073,11 @@ mod tests {
         assert_eq!(dicts(Some("")), dicts(Some("|")));
         assert_eq!(dicts(Some("|>")), Ok(()));
         assert_eq!(dicts(None), Ok(()));
-        // The prose's regex takes the whitespace before its first character too, so the
-        // marker's leading whitespace counts for nothing, and whitespace alone is no marker.
         assert_eq!(dicts(Some("\n|")), dicts(Some("|")));
         assert_eq!(dicts(Some("\n|>")), Ok(()));
         assert_eq!(dicts(Some(" \n")), dicts(Some("|")));
     }
 
-    /// A thought and calls, the calls' opener read inside the thought too, as Gemma 4 and dots3
-    /// have it.
     fn with_calls() -> Format {
         Format::new("q")
             .terminal("think_open", "<think>")
@@ -2775,8 +2180,6 @@ mod tests {
         assert_eq!(content, "<think>a thought</think>an answer");
         assert_eq!(reasoning, "");
         assert_eq!(calls, 1);
-        // A prompt that opened the thought leaves the output in it: its text and its closer are
-        // content, and the call after it reads.
         let (content, reasoning, calls) = said(&events(
             format,
             "<|im_start|>assistant\n<think>\n",
@@ -2787,7 +2190,6 @@ mod tests {
             (content.as_str(), reasoning.as_str(), calls),
             ("still a thought</think>", "", 1)
         );
-        // A table without a thought or a marker is itself.
         let plain = Format::new("p").state("c", Emits::Content);
         assert_eq!(plain.clone().without_reasoning(), plain);
     }
@@ -2819,7 +2221,6 @@ mod tests {
         );
         assert_eq!(reasoning, "a thought");
         assert_eq!(calls, 0);
-        // A trimmed stay is still trimmed up to the shown marker; the call's own text is not.
         let trimmed = with_calls().trims("content").without_calls();
         let (content, _, _) = said(&events(
             trimmed,
@@ -2827,11 +2228,9 @@ mod tests {
             "an answer \n<tool_call>\n{}\n</tool_call>",
         ));
         assert_eq!(content, "an answer<tool_call>\n{}\n</tool_call>");
-        // A stop that closed the call closes nothing once the call is content.
         let stopped = with_calls().closes_at_stop("calls").without_calls();
         assert!(stopped.validate().is_ok());
         assert!(!stopped.stop_closes(2));
-        // A table whose output starts in its calls is content from its first byte.
         let alone = Format::new("j")
             .state("calls", Emits::Arguments)
             .calls(CallSyntax::JsonList)
@@ -2846,7 +2245,6 @@ mod tests {
         assert_eq!(calls, 0);
     }
 
-    /// Kimi K3's turn after its opener: a thought, an answer and one call.
     const KIMI_TURN: &str = concat!(
         "<|open|>think<|sep|>a thought<|close|>think<|sep|>",
         "<|open|>response<|sep|>an answer<|close|>response<|sep|>",
@@ -2858,8 +2256,6 @@ mod tests {
 
     #[test]
     fn without_reasoning_shows_kimi_k3s_think_tags_alone_and_still_reads_its_call() {
-        // The think tags are the thought's and stay as text; the response tags and the message
-        // close frame the answer, which the legacy tool parser unwraps too, and the call reads.
         let format = crate::formats::kimi_k3().without_reasoning();
         assert!(format.validate().is_ok());
         let (content, reasoning, calls) = said(&events(format, KIMI_OPENER, KIMI_TURN));
@@ -2869,8 +2265,6 @@ mod tests {
         );
         assert_eq!(reasoning, "");
         assert_eq!(calls, 1);
-        // A request without tools reads by the table without its calls first: the call's
-        // markers are text there, and the answer's frame is dropped the same way.
         let both = crate::formats::kimi_k3()
             .without_calls()
             .without_reasoning();
@@ -2885,8 +2279,6 @@ mod tests {
             )
         );
         assert_eq!(calls, 0);
-        // The flag is the marker's, not the row's: a response tag that itself ends the thought
-        // is dropped too, and the thought runs straight into the answer.
         let joined = "<|open|>think<|sep|>a plan<|open|>response<|sep|>an answer";
         let out = events(
             crate::formats::kimi_k3().without_reasoning(),
@@ -2894,8 +2286,6 @@ mod tests {
             joined,
         );
         assert_eq!(said(&out).0, "<|open|>think<|sep|>a planan answer");
-        // A tag the end cut short is dropped, shown or not: the legacy parsers drop it on both
-        // paths, so a response the length cut inside its closing tag ends the same way.
         let cut = "<|open|>response<|sep|>an answer<|close|>response";
         let out = events(
             crate::formats::kimi_k3().without_reasoning(),
@@ -2937,7 +2327,6 @@ mod tests {
         );
     }
 
-    /// Inkling's turn after its opener: a thought, an answer and one call, then the sampling end.
     const INKLING_TURN: &str = concat!(
         "<|content_thinking|>check sources<|end_message|>",
         "<|message_model|><|content_text|>Here is the answer.<|end_message|>",
@@ -2948,10 +2337,6 @@ mod tests {
 
     #[test]
     fn without_calls_keeps_inklings_framing_dropped_and_reads_its_call_message_as_text() {
-        // The message header is Inkling's arguments state, which every message opens from: its
-        // markers frame the thought and the answer as much as a call, so none is shown, as the
-        // legacy reasoning parser removes them; the thought reads, the answer is bare, the call's
-        // message is text between dropped framing, and the ignored terminal is still dropped.
         let format = crate::formats::inkling().without_calls();
         assert!(format.validate().is_ok());
         assert!(
@@ -2982,10 +2367,6 @@ mod tests {
 
     #[test]
     fn the_gpt_oss_table_alone_reads_a_call_without_tools() {
-        // Its model writes a call whatever the request declares, so the table says it, and a
-        // caller's rule keeps its calls for a request that declares no tool. No other table
-        // of the registry says so: the walk passes that table by its name, so it holds where
-        // the registry lists the table, and it counts the tables it read.
         let own = crate::formats::gpt_oss();
         assert!(own.reads_calls_without_tools());
         let mut read = 0;
@@ -3005,9 +2386,6 @@ mod tests {
 
     #[test]
     fn the_variant_without_calls_reads_no_call_without_tools() {
-        // A caller that took the variant without calls reads no call by it, so the variant
-        // answers `false` where its table answers `true`: the word is the word of the table
-        // as it is handed out.
         let own = crate::formats::gpt_oss();
         assert!(own.reads_calls_without_tools());
         assert!(!own.without_calls().reads_calls_without_tools());
@@ -3015,11 +2393,6 @@ mod tests {
 
     #[test]
     fn the_gpt_oss_table_alone_names_a_key_for_a_thought_beside_calls() {
-        // Its model's chat template reads the thought of an assistant turn with calls under a
-        // key of its own, so the table names it, and a caller that renders such a turn writes
-        // the thought there. No other table of the registry names a key, and the variants
-        // answer as the table: the key is a fact of the prompt, whatever a request asks of
-        // the channels.
         let own = crate::formats::gpt_oss();
         assert_eq!(own.thought_key_beside_calls(), Some("thinking"));
         assert_eq!(
@@ -3048,10 +2421,6 @@ mod tests {
 
     #[test]
     fn the_gpt_oss_table_alone_needs_a_description_of_every_tool() {
-        // Its model's chat template joins the description of every declared tool to a text
-        // and renders no tool that holds none, so the table says so, and a caller hands such
-        // a tool with an empty description. No other table of the registry says it, and the
-        // variants answer as the table.
         let own = crate::formats::gpt_oss();
         assert!(own.needs_tool_descriptions());
         assert!(own.clone().without_calls().needs_tool_descriptions());
@@ -3076,10 +2445,6 @@ mod tests {
 
     #[test]
     fn the_gpt_oss_table_alone_names_engine_stops() {
-        // A request under the table carries the two stop tokens of the format, so a turn ends
-        // at a call whatever end ids the checkpoint's files list. The variants answer as the
-        // table; no other table of the registry names any, so no other model's request
-        // gains a stop id.
         let own = crate::formats::gpt_oss();
         assert_eq!(
             own.engine_stops(),
@@ -3113,10 +2478,6 @@ mod tests {
 
     #[test]
     fn the_gpt_oss_table_alone_takes_one_call_a_message() {
-        // Its model's chat template writes the first call of an assistant message and no
-        // other, so the table says so, and a caller hands a turn of several calls as one
-        // message a call. No other table of the registry says it, and the variants answer as
-        // the table.
         let own = crate::formats::gpt_oss();
         assert!(own.one_call_a_message());
         assert!(own.clone().without_calls().one_call_a_message());
@@ -3141,9 +2502,6 @@ mod tests {
 
     #[test]
     fn without_calls_inklings_space_between_messages_is_the_templates_with_or_without_tools() {
-        // Whitespace after a message's close and before the next opener, or after the last close,
-        // is dropped by the full table; the variant keeps the ended message a wrapper, so it
-        // drops it too, and the content reads the same.
         let output = "<|content_text|>Hi<|end_message|>\n<|message_model|><|content_text|>there\
                       <|end_message|>\n";
         for format in [
@@ -3166,9 +2524,6 @@ mod tests {
 
     #[test]
     fn inklings_message_framing_reads_alike_in_the_variants_composed_in_either_order() {
-        // A request that declares no tools and keeps the reasoning in the content reads with
-        // both variants; the framing is the template's in that reading too, as it is for the
-        // same request with tools, whichever variant is made first.
         for format in [
             crate::formats::inkling()
                 .without_calls()
@@ -3191,9 +2546,6 @@ mod tests {
             );
             assert_eq!((reasoning.as_str(), calls), ("", 0));
         }
-        // Where the frame is handed on as written and the reasoning stays in the content, every
-        // marker of the frame is shown, the thought's opener too, whichever variant is made
-        // first: every byte of the messages is content.
         for table in [crate::formats::inkling, crate::formats::inkling2] {
             for format in [
                 table().without_calls_as_written().without_reasoning(),
@@ -3206,13 +2558,11 @@ mod tests {
                 );
                 let (content, reasoning, calls) =
                     said(&events(format, "<|message_model|>", INKLING_TURN));
-                // All but the end of sampling, which the table ignores wherever it stands.
                 let messages = INKLING_TURN.strip_suffix("<|content_model_end_sampling|>");
                 assert_eq!(Some(content.as_str()), messages);
                 assert_eq!((reasoning.as_str(), calls), ("", 0));
             }
         }
-        // With tools and the reasoning kept, the same bytes read the same way, the call apart.
         let (content, reasoning, calls) = said(&events(
             crate::formats::inkling().without_reasoning(),
             "<|message_model|>",
@@ -3236,10 +2586,6 @@ mod tests {
 
     #[test]
     fn without_reasoning_drops_the_message_frame_of_addressed_messages() {
-        // Muse Spark's turn is a run of addressed messages and starts in the text between two of
-        // them, which the template drops: a header and a message end frame the thought, an
-        // update and the answer alike, with the calls read or, as a request that declares no
-        // tools asks, without them.
         let format = crate::formats::muse_spark().without_reasoning();
         let no_tools = crate::formats::muse_spark()
             .without_calls()
@@ -3277,8 +2623,6 @@ mod tests {
                 (content.as_str(), reasoning.as_str(), calls),
                 (bare, "", read)
             );
-            // With no tools declared a written call is no call: its invoke stays in the content
-            // as the model wrote it, behind the bodies.
             let (content, reasoning, calls) = said(&events(no_tools.clone(), prompt, output));
             assert_eq!(
                 (content, reasoning.as_str(), calls),
@@ -3298,7 +2642,6 @@ mod tests {
 
     #[test]
     fn without_reasoning_reads_a_call_after_a_thought_the_turn_starts_in() {
-        // ERNIE-style: the turn starts inside the thought, with no opener to read.
         let format = Format::new("e")
             .terminal("think_close", "</think>")
             .terminal("call_open", "<tool_call>")
@@ -3332,8 +2675,6 @@ mod tests {
 
     #[test]
     fn without_reasoning_shows_a_close_the_thought_and_the_answer_share() {
-        // A template's one close for its answer and its thought: its row out of the thought moves
-        // the engine, so it stays shown though its other row stays in the content.
         let shared = two_states().transition("content", "close", "content");
         let (content, reasoning, _) = said(&events(shared.without_reasoning(), "", "<a>Hm.</a>OK"));
         assert_eq!((content.as_str(), reasoning.as_str()), ("<a>Hm.</a>OK", ""));
@@ -3363,8 +2704,6 @@ mod tests {
         let _ = two_states().closes_at_stop("call");
     }
 
-    /// Gemma 4's two anchors, spelled from the response template of `google/gemma-4-31B-it` (its
-    /// `tokenizer_config.json`), around a thought and the content.
     fn gemma_anchors() -> Format {
         Format::new("anchors")
             .terminal("think_open", "<|channel>thought\n")
@@ -3413,7 +2752,6 @@ mod tests {
             .turn_anchor("a")
             .turn_anchor("ab");
         assert_eq!(shortest_first.turn("xab"), ("b", 0));
-        // A later anchor that starts inside the last match is not one.
         let overlapping = Format::new("overlapping")
             .state("content", Emits::Content)
             .turn_anchor("<a><b>")
@@ -3424,7 +2762,6 @@ mod tests {
 
     #[test]
     fn the_last_anchor_is_the_last_match_of_a_scan_from_the_prompts_start() {
-        // `finditer` over the alternation, a place at a time.
         fn scanned<'f>(format: &'f Format, prompt: &str) -> Option<(usize, &'f str)> {
             let mut last = None;
             let mut at = 0;
@@ -3443,7 +2780,6 @@ mod tests {
             }
             last
         }
-        // Anchors that overlap themselves and each other, in both orders.
         let tables: [&[&str]; 12] = [
             &["aa"],
             &["ab", "a"],
@@ -3458,10 +2794,6 @@ mod tests {
             &["abab", "a"],
             &["aab", "aba", "a"],
         ];
-        // Frames that hold no anchor, some of characters of several bytes, and one dense in the
-        // letter most anchors start with. Behind the long head the walk from the prompt's end
-        // reads several places of that letter before it yields: it passes the three of the one
-        // tail and finds the anchor in the text, and yields among the fourteen of the other.
         let long = "-".repeat(1536);
         let frames = [
             ("", ""),
@@ -3515,8 +2847,6 @@ mod tests {
 
     #[test]
     fn an_anchor_names_the_state_the_output_starts_in() {
-        // TRL's Nemotron 3 template: the anchor pattern `<\|im_start\|>assistant\n<think>(?:\n|
-        // </think>)?` is three literals, the longer ones first as the greedy `?` tries them.
         let format = Format::new("nemotron 3")
             .terminal("think_close", "</think>")
             .state("content", Emits::Content)
@@ -3538,8 +2868,6 @@ mod tests {
         assert_eq!(format.turn("<|im_start|>assistant\n<think>x"), ("x", 1));
     }
 
-    /// A table whose template writes the turn opener after a user message only: the thought is
-    /// where an unopened turn starts, and `<|end|>` ends a turn the model wrote.
     fn opened_after_a_user_only() -> Format {
         two_states()
             .opens_turn("<|assistant|>")
@@ -3555,16 +2883,13 @@ mod tests {
             at_turn_start: false,
             begun: false,
         };
-        // No turn opener at all: the row's state, nothing replayed, a marker in the text included.
         assert_eq!(format.replayed("User: hi\nSystem: notes"), unopened);
         assert_eq!(format.replayed("User: why </a> there?"), unopened);
-        // The last opener's turn ended and other roles' text followed: the same.
         assert_eq!(
             format.replayed("<|assistant|><a>t</a>answer<|end|>User: more</a>"),
             unopened
         );
         assert!(format.reasoning_open("User: hi"));
-        // An opener last opens the turn: the template's framing after it is replayed as before.
         let opened = |state, begun| Replay {
             state,
             at_turn_start: false,
@@ -3579,14 +2904,11 @@ mod tests {
             format.replayed("User: hi<|assistant|><a></a>"),
             opened(0, false)
         );
-        // A turn continued without its end is the model's own text: a prefill, as before.
         assert_eq!(
             format.replayed("<|assistant|><a></a>Sure,"),
             opened(0, true)
         );
-        // An empty prompt is no prompt.
         assert_eq!(format.replayed(""), opened(0, false));
-        // Without the row, a prompt without an opener replays whole, as before.
         assert_eq!(
             two_states()
                 .opens_turn("<|assistant|>")
@@ -3597,8 +2919,6 @@ mod tests {
 
     #[test]
     fn an_opener_said_again_inside_an_open_message_opens_nothing() {
-        // Messages each opened by `<m>`, which opens the model's turn too, as Inkling's does:
-        // `<t>` makes a message the thought and `</m>` closes it.
         let format = Format::new("messages")
             .terminal("message", "<m>")
             .terminal("thinking", "<t>")
@@ -3611,33 +2931,26 @@ mod tests {
             .transition("thought", "end", "ended")
             .transition("ended", "message", "header")
             .opens_turn("<m>");
-        // The last opener stands inside the thought the prompt left open: the replay starts at
-        // the message's own opener and ends inside the thought.
         let inside = "hi</m><m><t>Par<m>is.";
         assert_eq!(format.replay(inside), "<m><t>Par<m>is.");
         assert_eq!(format.turn_start(inside), Some((6, "<t>Par<m>is.", 0)));
         assert_eq!(format.prompt_state(inside), 1);
-        // An opener after a close opens its message: the last one.
         assert_eq!(format.replay("hi</m><m><t>Plan.</m><m>"), "<m>");
         assert_eq!(
             format.replay("</m><m><t>Plan.</m><m><t>Par<m>is."),
             "<m><t>Par<m>is."
         );
-        // No close before the last opener: the prompt's first opener is the message's.
         assert_eq!(format.replay("<m><t>Par<m>is."), "<m><t>Par<m>is.");
         for prompt in [inside, "hi</m><m>", "<m><t>Par<m>is.", "no opener"] {
             let kept = format.replay(prompt);
             assert_eq!(format.replay(kept), kept, "{prompt:?}");
             assert_eq!(format.replayed(kept), format.replayed(prompt), "{prompt:?}");
         }
-        // A table whose rows name no close keeps the last opener.
         let unclosed = Format::new("unclosed")
             .terminal("message", "<m>")
             .state("content", Emits::Content)
             .opens_turn("<m>");
         assert_eq!(unclosed.replay("<m>a<m>b"), "<m>b");
-        // Under a forced call the states around the thought are one, the first: the opener's row
-        // stays in it and the thought's close leads into it, so a continued thought replays alike.
         let forced = format.with_forced_call(ForcedCall::Arguments);
         assert_eq!(forced.replay(inside), "<m><t>Par<m>is.");
         assert_eq!(forced.prompt_state(inside), 1);
@@ -3659,7 +2972,6 @@ mod tests {
                 "{prompt:?}"
             );
         }
-        // The replay a caller keeps gives itself.
         for prompt in [
             "User: hi",
             "<|assistant|><a>t</a>x<|end|>User: more",
@@ -3668,8 +2980,6 @@ mod tests {
             let kept = format.replay(prompt);
             assert_eq!(format.replayed(kept), format.replayed(prompt), "{prompt:?}");
         }
-        // Without its thought, as a request that keeps the reasoning in the content asks, the row
-        // stays and the thought's close is content.
         let shown = events(format.without_reasoning(), "User: hi", output);
         assert_eq!(
             said(&shown),
@@ -3685,57 +2995,46 @@ mod tests {
         let qwen3 = || qwen3(CallSyntax::Json);
         let straddling = format!("{}</think:opensource>a", "r".repeat(4094));
         for (format, text, prompt) in [
-            // The prompt had opened the thought: its close stands first.
             (
                 hy4(),
                 "r</think:opensource>a",
                 "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>",
             ),
-            // The same, where a turn anchor starts in the thought.
             (
                 deepseek_v3_2(),
                 "r</think>a",
                 "<｜Assistant｜><think>",
             ),
-            // The answer's close stands first, where the turn starts in a wrapper: the text
-            // began inside the answer, and neither the recovery row that reads the close inside
-            // a thought nor the thought's close behind it tells anything.
             (
                 kimi_k3(),
                 "r<|close|>response<|sep|><|close|>think<|sep|>",
                 "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
             ),
-            // The same in the variant a reader of calls alone takes, which has no thought.
             (
                 kimi_k3().without_reasoning(),
                 "Hello!<|close|>response<|sep|>",
                 "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
             ),
-            // A call stands first: the close inside its argument is the argument's text.
             (
                 qwen3(),
                 "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"x\": \"</think>\"}}\n</tool_call>",
                 "<|im_start|>assistant",
             ),
-            // The text opens its turn itself, behind whitespace the table drops.
             (
                 inkling2(),
                 "\n<|message_model|><|content_text|>ok<|end_message|>",
                 "<|end_message|>",
             ),
-            // The thought's close cut in two by the end of the first part the function reads.
             (
                 hy4(),
                 straddling.as_str(),
                 "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>",
             ),
-            // No marker that decides, to the end of the text: the turn's opener.
             (
                 hy4(),
                 "just an answer",
                 "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
             ),
-            // A close the table also reads from the turn's start tells nothing.
             (minimax_m3(), "r</mm:think>a", "]~b]ai\n"),
         ] {
             assert_eq!(format.unprompted(text), prompt, "{text:?}");
@@ -3753,8 +3052,6 @@ mod tests {
             .transition("inside", "close", "content")
             .opens_turn("<|assistant|>")
             .unopened_turn_starts_in("inside", "<|end|>");
-        // No opener at all, and an opener the end follows: the end alone is kept, and the output
-        // starts from it where it starts from the whole prompt.
         for prompt in [
             "User: hi<|end|>",
             "<|assistant|><a>t</a>answer<|end|>User: more<|end|>",
@@ -3766,15 +3063,12 @@ mod tests {
             assert_eq!(format.replayed(kept), format.replayed(prompt), "{prompt:?}");
             assert_eq!(format.prompt_state(prompt), 1, "{prompt:?}");
         }
-        // A prompt that ends elsewhere is searched as before: an opened turn replays from its
-        // opener, and one that opens none is kept whole.
         assert_eq!(
             format.replay("User: hi<|end|><|assistant|><a>"),
             "<|assistant|><a>"
         );
         assert_eq!(format.replay("User: hi<|end|>\n"), "User: hi<|end|>\n");
         assert_eq!(format.prompt_state("User: hi<|end|>\n"), 1);
-        // An opener that runs into the end is followed by no whole end: the turn is opened.
         let crossing = Format::new("crossing")
             .state("content", Emits::Content)
             .state("inside", Emits::Reasoning)
@@ -3844,7 +3138,6 @@ mod tests {
                 .validate(),
             Err("format both: a turn opener and turn anchors; a table names one".to_string())
         );
-        // An empty anchor never matches, even in a table nobody validated.
         let unchecked = Format::new("unchecked")
             .state("c", Emits::Content)
             .turn_anchor("")
@@ -4031,7 +3324,6 @@ mod tests {
         assert!(format.validate().is_ok());
     }
 
-    /// A shape on abstract tags, its header `<n=NAME>` when `header`, empty otherwise.
     fn shape(header: bool) -> CallShape {
         use crate::shape::{Arguments, Atom, Class, Dialect, NameSource, Pattern, Slot};
         let word = Class::new([('a', 'z')], false);
@@ -4133,9 +3425,6 @@ mod tests {
 
     #[test]
     fn the_prompts_replay_walks_the_rows_from_the_last_opener() {
-        // Terminals before the last opener move nothing; after it, each moves the walk where its
-        // row says, a terminal with no row from where the walk stands moving nothing; a terminal
-        // the prompt cut short is text.
         let format = two_states().opens_turn("<turn>");
         assert_eq!(format.prompt_state("<turn>"), 0);
         assert_eq!(format.prompt_state("<turn><a>"), 1);
@@ -4178,8 +3467,6 @@ mod tests {
         let _ = two_states().drops_closers_behind("close", &["close"]);
     }
 
-    /// A start row enters the turn's first state afresh, which would lose the separator held
-    /// before it: a table drops closers behind a separator or starts the turn in a state.
     #[test]
     fn closers_dropped_behind_a_separator_need_a_table_without_a_start_row() {
         let format = two_states()

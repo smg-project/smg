@@ -1,0 +1,11 @@
+# The bare prefix-affinity scorer: a prompt held by one worker goes back
+# there, and a prompt no worker holds finds every worker scored alike.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score: [prefix-affinity]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

@@ -1,0 +1,5 @@
+apiVersion: smg.policy/v1
+profiles:
+  main:
+    score: [least-load]
+    pick: { best: { sample: 65 } }

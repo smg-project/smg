@@ -1,0 +1,10 @@
+# Two scorers at equal weight: prefix-affinity gives the workers that hold
+# the prompt 1 and the others 0.5, and resident-work normalizes resident
+# tokens over the workers. The picker takes the greatest sum.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    score:
+      - prefix-affinity: { weight: 1 }
+      - resident-work: { request_tokens: 0 }
+    pick: best

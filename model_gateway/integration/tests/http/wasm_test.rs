@@ -1,11 +1,3 @@
-//! WASM Module Integration Tests
-//!
-//! This test suite validates the complete WASM module management functionality:
-//! - API endpoints (add, remove, list)
-//! - Workflow integration
-//! - Module execution
-//! - Error handling
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -42,28 +34,21 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 #[expect(clippy::expect_used)]
-/// Create a test AppContext with WASM manager initialized
 async fn create_test_context_with_wasm() -> Arc<AppContext> {
     let config = RouterConfig::default();
 
-    // Initialize WASM manager first
     let wasm_manager = Arc::new(WasmModuleManager::with_default_config());
 
-    // Create AppContext with wasm_manager from the start
     let client = smg::server::http_client();
 
     let tokenizer_registry = Arc::new(TokenizerRegistry::new());
     let worker_registry = Arc::new(WorkerRegistry::new());
     let policy_registry = Arc::new(PolicyRegistry::new(config.policy.clone()));
 
-    // Initialize storage backends
     let response_storage = Arc::new(MemoryResponseStorage::new());
     let conversation_storage = Arc::new(MemoryConversationStorage::new());
     let conversation_item_storage = Arc::new(MemoryConversationItemStorage::new());
 
-    // Initialize the worker monitor with the same interval the
-    // production builder uses so tests exercise the real polling
-    // cadence.
     let worker_monitor = Some(Arc::new(WorkerMonitor::new(
         worker_registry.clone(),
         policy_registry.clone(),
@@ -72,10 +57,9 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
         config.disable_load_monitoring,
     )));
 
-    // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
     use std::sync::OnceLock;
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());
 
     let app_context = Arc::new(
@@ -98,14 +82,10 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
             .expect("Failed to build AppContext with WASM manager"),
     );
 
-    // Mirror production wiring: start the WorkerMonitor event loop so
-    // tests exercise the event-driven group reconciliation path
-    // instead of an inert monitor.
     if let Some(monitor) = &app_context.worker_monitor {
         monitor.start_event_loop();
     }
 
-    // Initialize JobQueue after AppContext is created
     let weak_context = Arc::downgrade(&app_context);
     let job_queue =
         smg::workflow::JobQueue::new(smg::workflow::JobQueueConfig::default(), weak_context);
@@ -114,7 +94,6 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
         .set(job_queue)
         .expect("JobQueue should only be initialized once");
 
-    // Initialize WorkflowEngines
     use smg::workflow::WorkflowEngines;
     let engines = WorkflowEngines::new(&config);
     app_context
@@ -122,7 +101,6 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
         .set(engines)
         .expect("WorkflowEngines should only be initialized once");
 
-    // Initialize MCP orchestrator with empty config
     use smg_mcp::{McpConfig, McpOrchestrator};
     let empty_config = McpConfig {
         servers: vec![],
@@ -145,17 +123,11 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
 }
 
 #[expect(clippy::expect_used, clippy::unwrap_used)]
-/// Create a test WASM component file
-/// Dynamically generates a valid WASM component programmatically without external tools
-/// This ensures tests work in new environments without requiring pre-built files or external tools
 async fn create_test_wasm_component(temp_dir: &TempDir) -> String {
     use wasm_encoder::{Component, Module};
 
-    // Create a minimal valid WASM module first
-    // A minimal module needs at least a type section
     let mut module = Module::new();
 
-    // Add an empty type section (0 types) - this is valid
     let type_section = wasm_encoder::TypeSection::new();
     module.section(&type_section);
     let mut component = Component::new();
@@ -166,7 +138,6 @@ async fn create_test_wasm_component(temp_dir: &TempDir) -> String {
         .await
         .expect("Failed to write WASM component file");
 
-    // Return absolute path
     component_path
         .canonicalize()
         .expect("Failed to canonicalize path")
@@ -176,12 +147,10 @@ async fn create_test_wasm_component(temp_dir: &TempDir) -> String {
 }
 
 #[expect(clippy::expect_used)]
-/// Create a test app with WASM support
 async fn create_test_app_with_wasm() -> (axum::Router, Arc<AppContext>, TempDir) {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
     let app_context = create_test_context_with_wasm().await;
 
-    // Create a dummy router (we only need the app for WASM endpoints)
     let router = RouterFactory::create_router(&app_context)
         .await
         .expect("Failed to create router");
@@ -219,10 +188,6 @@ async fn create_test_app_with_wasm() -> (axum::Router, Arc<AppContext>, TempDir)
     (app, app_context, temp_dir)
 }
 
-// ============================================================================
-// API Endpoint Tests
-// ============================================================================
-
 #[tokio::test]
 async fn test_wasm_api_add_module() {
     let (app, app_context, temp_dir) = create_test_app_with_wasm().await;
@@ -259,13 +224,11 @@ async fn test_wasm_api_add_module() {
     assert_eq!(response_json.modules.len(), 1);
     let module_result = &response_json.modules[0].add_result;
 
-    // Assert module didn't fail with error
     assert!(
         !matches!(module_result, Some(WasmModuleAddResult::Error(_))),
         "Module registration failed: {module_result:?}"
     );
 
-    // If status is not OK, check the error message
     assert_eq!(
         status,
         StatusCode::OK,
@@ -275,7 +238,6 @@ async fn test_wasm_api_add_module() {
 
     assert!(module_result.is_some());
 
-    // Verify module is registered in wasm_manager
     if let Some(wasm_manager) = app_context.wasm_manager.as_ref() {
         let modules = wasm_manager.get_modules().expect("Failed to get modules");
         assert!(!modules.is_empty(), "Module should be registered");
@@ -317,7 +279,6 @@ async fn test_wasm_api_add_module_invalid_file() {
         .await
         .unwrap();
 
-    // A module that failed to load: 400 with the per-module result.
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -327,9 +288,7 @@ async fn test_wasm_api_add_module_invalid_file() {
     let module_result = &response_json.modules[0].add_result;
     assert!(module_result.is_some());
 
-    // Verify it's an error result
     if let Some(WasmModuleAddResult::Error(_)) = module_result {
-        // Expected error
     } else {
         panic!("Expected error result for invalid file path");
     }
@@ -339,7 +298,6 @@ async fn test_wasm_api_add_module_invalid_file() {
 async fn test_wasm_api_add_module_invalid_wasm() {
     let (app, _app_context, temp_dir) = create_test_app_with_wasm().await;
 
-    // Create an invalid WASM file (just random bytes)
     let invalid_wasm_path = temp_dir.path().join("invalid.component.wasm");
     fs::write(&invalid_wasm_path, b"not a valid wasm file")
         .await
@@ -369,7 +327,6 @@ async fn test_wasm_api_add_module_invalid_wasm() {
         .await
         .unwrap();
 
-    // A module that failed to load: 400 with the per-module result.
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -379,9 +336,7 @@ async fn test_wasm_api_add_module_invalid_wasm() {
     let module_result = &response_json.modules[0].add_result;
     assert!(module_result.is_some());
 
-    // Verify it's an error result
     if let Some(WasmModuleAddResult::Error(_)) = module_result {
-        // Expected error
     } else {
         panic!("Expected error result for invalid WASM file");
     }
@@ -392,7 +347,6 @@ async fn test_wasm_api_list_modules() {
     let (app, _app_context, temp_dir) = create_test_app_with_wasm().await;
     let wasm_file_path = create_test_wasm_component(&temp_dir).await;
 
-    // First, add a module
     let add_request = WasmModuleAddRequest {
         modules: vec![WasmModuleDescriptor {
             name: "test_module_list".to_string(),
@@ -421,7 +375,6 @@ async fn test_wasm_api_list_modules() {
     // The add route answers once its job has run: the module is registered.
     assert_eq!(add_response.status(), StatusCode::OK);
 
-    // Now list modules
     let list_response = app
         .oneshot(
             Request::builder()
@@ -449,7 +402,6 @@ async fn test_wasm_api_list_modules() {
         .iter()
         .any(|m| m.module_meta.name == "test_module_list"));
 
-    // Verify metrics are present (total_executions is u64, so always >= 0)
     let _ = response_json.metrics.total_executions;
 }
 
@@ -458,7 +410,6 @@ async fn test_wasm_api_remove_module() {
     let (app, app_context, temp_dir) = create_test_app_with_wasm().await;
     let wasm_file_path = create_test_wasm_component(&temp_dir).await;
 
-    // First, add a module
     let add_request = WasmModuleAddRequest {
         modules: vec![WasmModuleDescriptor {
             name: "test_module_remove".to_string(),
@@ -491,12 +442,10 @@ async fn test_wasm_api_remove_module() {
         .unwrap();
     let response_json: WasmModuleAddResponse = serde_json::from_slice(&body).unwrap();
 
-    // Get the module UUID
     let module_uuid =
         if let Some(WasmModuleAddResult::Success(uuid)) = &response_json.modules[0].add_result {
             *uuid
         } else {
-            // If we can't get UUID from response, try to find it from manager
             if let Some(wasm_manager) = app_context.wasm_manager.as_ref() {
                 let modules = wasm_manager.get_modules().expect("Failed to get modules");
                 modules
@@ -509,7 +458,6 @@ async fn test_wasm_api_remove_module() {
             }
         };
 
-    // Now remove the module
     let remove_response = app
         .oneshot(
             Request::builder()
@@ -529,7 +477,6 @@ async fn test_wasm_api_remove_module() {
     );
 
     // The remove route answers once its job has run.
-    // Verify module is removed
     if let Some(wasm_manager) = app_context.wasm_manager.as_ref() {
         let module = wasm_manager
             .get_module(module_uuid)
@@ -542,7 +489,6 @@ async fn test_wasm_api_remove_module() {
 async fn test_wasm_api_remove_module_not_found() {
     let (app, _app_context, _temp_dir) = create_test_app_with_wasm().await;
 
-    // Try to remove a non-existent module
     let fake_uuid = Uuid::now_v7();
     let remove_response = app
         .oneshot(
@@ -565,8 +511,6 @@ async fn test_wasm_api_remove_module_not_found() {
     );
 }
 
-/// A second valid component whose bytes differ from the first's: the same
-/// empty module twice, so its sha256 is its own.
 #[expect(clippy::expect_used, clippy::unwrap_used)]
 async fn create_second_test_wasm_component(temp_dir: &TempDir) -> String {
     use wasm_encoder::{Component, Module};
@@ -588,8 +532,6 @@ async fn create_second_test_wasm_component(temp_dir: &TempDir) -> String {
         .to_string()
 }
 
-/// Two modules of one name loaded in one request each get the uuid the
-/// job registered them under, and the manager holds both.
 #[tokio::test]
 async fn test_wasm_api_add_two_modules_of_one_name_get_their_own_uuids() {
     let (app, app_context, temp_dir) = create_test_app_with_wasm().await;
@@ -646,7 +588,6 @@ async fn test_wasm_api_add_two_modules_of_one_name_get_their_own_uuids() {
     }
 }
 
-/// The control plane's envelope of a refusal.
 #[expect(clippy::expect_used)]
 async fn envelope(response: axum::response::Response) -> WorkerErrorResponse {
     let body = to_bytes(response.into_body(), usize::MAX)
@@ -698,16 +639,11 @@ async fn test_wasm_api_add_module_body_the_type_does_not_take_is_a_400_in_the_en
     assert!(refusal.error.contains("file_path"), "{}", refusal.error);
 }
 
-// ============================================================================
-// WASM Functionality Tests
-// ============================================================================
-
 #[tokio::test]
 async fn test_wasm_module_duplicate_sha256() {
     let (app, _app_context, temp_dir) = create_test_app_with_wasm().await;
     let wasm_file_path = create_test_wasm_component(&temp_dir).await;
 
-    // Add first module
     let add_request1 = WasmModuleAddRequest {
         modules: vec![WasmModuleDescriptor {
             name: "test_module_dup1".to_string(),
@@ -735,7 +671,6 @@ async fn test_wasm_module_duplicate_sha256() {
 
     assert_eq!(response1.status(), StatusCode::OK);
 
-    // Try to add the same file again (should fail due to duplicate SHA256)
     let add_request2 = WasmModuleAddRequest {
         modules: vec![WasmModuleDescriptor {
             name: "test_module_dup2".to_string(),
@@ -760,7 +695,6 @@ async fn test_wasm_module_duplicate_sha256() {
         .await
         .unwrap();
 
-    // Should return error status for duplicate
     assert_eq!(response2.status(), StatusCode::BAD_REQUEST);
 
     let body = to_bytes(response2.into_body(), usize::MAX).await.unwrap();
@@ -770,7 +704,6 @@ async fn test_wasm_module_duplicate_sha256() {
     let module_result = &response_json.modules[0].add_result;
     assert!(module_result.is_some());
 
-    // Verify it's an error result (duplicate)
     if let Some(WasmModuleAddResult::Error(err_msg)) = module_result {
         assert!(
             err_msg.contains("duplicate")
@@ -787,7 +720,6 @@ async fn test_wasm_module_execution() {
     let (_app, app_context, temp_dir) = create_test_app_with_wasm().await;
     let wasm_file_path = create_test_wasm_component(&temp_dir).await;
 
-    // First, add a module using the workflow directly
     let wasm_manager = app_context
         .wasm_manager
         .as_ref()
@@ -798,7 +730,6 @@ async fn test_wasm_module_execution() {
         .get()
         .expect("Workflow engines should be initialized");
 
-    // Create workflow context for registration
     use smg::workflow::{WasmModuleConfigRequest, WasmRegistrationWorkflowData};
     use wfaas::WorkflowId;
 
@@ -822,14 +753,12 @@ async fn test_wasm_module_execution() {
         app_context: Some(app_context.clone()),
     };
 
-    // Start workflow
     let instance_id = engines
         .wasm_registration
         .start_workflow(WorkflowId::new("wasm_module_registration"), workflow_data)
         .await
         .expect("Failed to start workflow");
 
-    // Wait for workflow to complete
     let timeout = Duration::from_secs(30);
     let start = std::time::Instant::now();
 
@@ -844,7 +773,6 @@ async fn test_wasm_module_execution() {
 
         match state.status {
             wfaas::WorkflowStatus::Completed => {
-                // Extract module UUID from typed workflow data
                 break state
                     .context
                     .data
@@ -860,16 +788,13 @@ async fn test_wasm_module_execution() {
         }
     };
 
-    // Verify module is registered
     let module = wasm_manager
         .get_module(module_uuid)
         .expect("Failed to get module");
     assert!(module.is_some(), "Module should be registered");
 
-    // Get initial metrics
     let (initial_total, initial_success, initial_failed, _, _) = wasm_manager.get_metrics();
 
-    // Execute the module
     use smg::wasm::{
         spec::smg::gateway::middleware_types,
         types::{WasmComponentInput, WasmComponentOutput},
@@ -888,15 +813,12 @@ async fn test_wasm_module_execution() {
     let input = WasmComponentInput::MiddlewareRequest(request);
     let attach_point = WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest);
 
-    // Execute the module
     let result = wasm_manager
         .execute_module_interface(module_uuid, attach_point, input)
         .await;
 
-    // Verify execution result
     match result {
         Ok(WasmComponentOutput::MiddlewareAction(action)) => {
-            // Verify action is valid (should be Continue, Reject, or Modify)
             match action {
                 middleware_types::Action::Continue => {
                     // Expected for a simple middleware
@@ -915,10 +837,8 @@ async fn test_wasm_module_execution() {
         }
     }
 
-    // Verify metrics were updated
     let (final_total, final_success, final_failed, _, _) = wasm_manager.get_metrics();
 
-    // Metrics should have increased (either success or failed)
     assert!(
         final_total > initial_total
             || final_failed > initial_failed

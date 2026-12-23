@@ -1,26 +1,41 @@
 use std::{
+    collections::HashMap,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
-    sync::Barrier,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier,
+    },
     thread,
+    time::Instant,
 };
 
 use smg_worker::{
+    load::state::one_rank_load,
     registry::{Generation, WorkerRegistry},
-    test_support::{ready_worker, worker_with_model_aliases},
-    worker::WorkerType,
+    runtime::published_word,
+    test_support::{
+        count_worker_reads, ready_worker, without_runtime_state, worker_with_model_aliases,
+    },
+    worker::{WorkerLoadResponse, WorkerType},
 };
 
 use super::*;
-use crate::document::spec::{AppliedSpec, PolicySpec};
-// Named by the cases that run under debug assertions alone.
 #[cfg(debug_assertions)]
 use crate::engine::view::WorkerId;
+use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
+    engine::{
+        decision_engine::Decided,
+        framework::{admission::edges::tests::logged, DRAW_FROM},
+        in_process::task::tests::{asks, publish_reports, stock},
+        records::{decide, Live},
+        view::{Constraints, Phase, RequestFacts},
+    },
+    stages::registry::StageRegistry,
+};
 
 impl PublishedList {
-    /// Whether the cell holds a value: whether a decision or the
-    /// engine's task asked it. A case's question: a program asks the
-    /// engine for no value of a list.
     pub(crate) fn filled(&self) -> bool {
         self.cell.0.get().is_some()
     }
@@ -28,10 +43,8 @@ impl PublishedList {
 
 const MODEL: &str = "model-a";
 
-/// The workers the test program says take images.
 const TAKE_IMAGES: [&str; 2] = ["http://worker-1:8000", "http://worker-2:8000"];
 
-/// What the test program knows of a worker beside its object.
 fn stated(worker: &Arc<dyn Worker>) -> FixedFacts {
     FixedFacts {
         vision: TAKE_IMAGES.contains(&worker.url()),
@@ -39,7 +52,6 @@ fn stated(worker: &Arc<dyn Worker>) -> FixedFacts {
     }
 }
 
-/// A list of the program's with what the program knows of its workers.
 type Stated = (Arc<[Arc<dyn Worker>]>, Box<[FixedFacts]>);
 
 fn stated_list(workers: Arc<[Arc<dyn Worker>]>) -> Stated {
@@ -47,11 +59,6 @@ fn stated_list(workers: Arc<[Arc<dyn Worker>]>) -> Stated {
     (workers, facts)
 }
 
-/// A program's value of one generation: the model's shared list, its
-/// decode workers as a list built at its first use, and beside each its
-/// facts and its cell. The registry makes the value under its guard,
-/// where no member is read: the shared list's facts are made at its
-/// first lending.
 #[derive(Debug)]
 struct Lists {
     all: Arc<[Arc<dyn Worker>]>,
@@ -87,7 +94,6 @@ impl Lists {
         }
     }
 
-    /// The decode workers: a list built here, at its first use.
     fn decode(&self) -> LentList<'_> {
         let (workers, facts) = self.decode.get_or_init(|| {
             let all = self.all.iter();
@@ -102,7 +108,6 @@ impl Lists {
     }
 }
 
-/// A program whose lists live in the worker crate's registry.
 #[derive(Debug)]
 struct Program {
     registry: WorkerRegistry<Lists>,
@@ -118,7 +123,6 @@ impl Program {
         Self { registry }
     }
 
-    /// The model's generation as the registry holds it now.
     fn published(&self) -> Arc<Lists> {
         let published = self.registry.model_generation(MODEL);
         published.expect("the model has workers")
@@ -146,27 +150,18 @@ fn regular(at: usize) -> Arc<dyn Worker> {
     ready_worker(&format!("http://worker-{at}:8000"), MODEL)
 }
 
-/// The value a cell took first, where it holds one.
 fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// The words of a cell: two for the engine's values, and two more for the
-/// places where the build follows a controller.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 4 } else { 2 };
+/// Two words for engine values, two for the tagged summary or membership, and two for follower places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 6 } else { 4 };
 
-/// Whether each worker takes images, as the list's records under
-/// `engine` say it, by the worker's place.
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
     records.fixed().iter().map(|row| row.vision).collect()
 }
 
-/// A list's cell is empty when the list is published. The first ask
-/// fills it with the engine's value of that list, and every later ask
-/// reads the same value. Where several threads ask an empty cell at
-/// once, one value is made. The cell is two words beside the list, and
-/// four where the build follows a controller.
 #[test]
 fn a_cell_is_filled_once_beside_its_own_list() {
     let (engine, program) = (engine(), Program::of(&[regular(0), regular(1), regular(2)]));
@@ -193,10 +188,6 @@ fn a_cell_is_filled_once_beside_its_own_list() {
     assert!(ptr::eq(filled, first), "the cell's value");
 }
 
-/// A membership change publishes another list, and its cell is empty:
-/// the engine's value of the old list is not carried over. That value
-/// stands for as long as a reader holds the old generation, and falls
-/// with it: nothing of the engine holds the old list.
 #[test]
 fn a_membership_change_publishes_a_list_with_an_empty_cell() {
     let (engine, program) = (engine(), Program::of(&[regular(0), regular(1)]));
@@ -220,11 +211,6 @@ fn a_membership_change_publishes_a_list_with_an_empty_cell() {
     assert!(old_list.upgrade().is_none(), "the old list fell whole");
 }
 
-/// A program hands each list of a model that it has published so far,
-/// each with its own cell and its own facts: the model's shared list at
-/// once, and a list it builds at its first use from then on. A model it
-/// holds no worker of is handed nothing. The value asked of each handed
-/// list fills that list's own cell.
 #[test]
 fn each_list_of_a_model_is_handed_with_its_own_cell() {
     let decode = worker_with_model_aliases("http://decode-0:8000", MODEL, &[], WorkerType::Decode);
@@ -262,13 +248,6 @@ fn each_list_of_a_model_is_handed_with_its_own_cell() {
     ));
 }
 
-/// The facts lent with a list go into the list's records where its cell
-/// is filled, each worker's at its place: the workers the program names
-/// take images and no other does. One list lent beside two cells keeps
-/// each cell's own facts, and a list lent with none says of no worker
-/// that it takes images. The facts are read at the fill alone: a list
-/// lent again with none, beside its filled cell, answers as the cell
-/// was filled.
 #[test]
 fn the_facts_lent_with_a_list_are_in_its_records_by_place() {
     let (engine, (list, facts)) = (engine(), stated_list((0..5).map(regular).collect()));
@@ -303,11 +282,6 @@ fn the_facts_lent_with_a_list_are_in_its_records_by_place() {
     );
 }
 
-/// A cell asked by a second engine holds a value for each. The first
-/// engine's value stands where it stood and is the one that engine
-/// reads, and the second engine reads its own. Both are over the list
-/// and of the facts lent with it. No two engines share a number, and
-/// the cell is still two words, four where the build follows a controller.
 #[test]
 fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
     let (one, two) = (engine(), engine());
@@ -330,9 +304,6 @@ fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
     assert!(size_of::<ListCell>() <= CELL_WORDS * size_of::<usize>());
 }
 
-/// Engines that ask one empty cell at once each get one value: two
-/// askers of one engine read the same value, and no two engines share
-/// one.
 #[test]
 fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
     let engines = [engine(), engine(), engine()];
@@ -364,21 +335,20 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
     assert!(!ptr::eq(asked[0], asked[2]), "no two engines share one");
 }
 
-/// A cell that many documents asked holds as many values, and they fall
-/// one behind the other: a long chain falls on a small stack.
 #[test]
 fn a_cell_of_many_values_falls_on_a_small_stack() {
     let (engine, list): (_, Arc<[Arc<dyn Worker>]>) = (engine(), Arc::new([]));
     let mut cell = ListCell::default();
     for under in 0..20_000 {
-        // A value with no records made: the fall reads none.
         let made = Box::new(Made {
             under,
+            warned: false,
             members: engine.pool_members(&list),
             next: cell,
         });
         cell = ListCell(
             OnceLock::from(made),
+            None,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         );
@@ -388,7 +358,6 @@ fn a_cell_of_many_values_falls_on_a_small_stack() {
     fall.join().expect("the values fall");
 }
 
-/// What the engine says of an ask that it refuses.
 fn refused(engine: &InProcess, lent: LentList<'_>) -> &'static str {
     let asked = catch_unwind(AssertUnwindSafe(|| {
         let _ = engine.members_of(lent);
@@ -397,10 +366,6 @@ fn refused(engine: &InProcess, lent: LentList<'_>) -> &'static str {
     said.downcast_ref::<&str>().copied().unwrap_or_default()
 }
 
-/// A list lent with fewer facts than its workers, with an empty slice of
-/// them or with more, is refused where its value is made, in every
-/// build, and its cell stays empty: the same list lent right is filled,
-/// of its facts.
 #[test]
 fn facts_of_another_count_than_the_list_are_refused() {
     let (engine, (list, facts)) = (engine(), stated_list((0..3).map(regular).collect()));
@@ -419,11 +384,6 @@ fn facts_of_another_count_than_the_list_are_refused() {
     assert_eq!(take_images(&engine, members), [false, true, true]);
 }
 
-/// A cell lent with another list than the one that filled it is
-/// refused at the ask, in a build with debug assertions: to the engine
-/// whose value fills it, and to a second engine, whose own value would
-/// stand behind that one and be of the other list. The cell takes no
-/// value of the other list.
 #[cfg(debug_assertions)]
 #[test]
 fn a_cell_lent_with_another_list_is_refused() {
@@ -448,8 +408,6 @@ fn a_cell_lent_with_another_list_is_refused() {
     assert!(Arc::ptr_eq(second.members_of(lent).workers(), &list));
 }
 
-/// The values a cell holds fall with it, those made behind the first
-/// too: each holds its list, and the list falls where the cell does.
 #[test]
 fn the_values_behind_the_first_fall_with_their_cell() {
     let engines = [engine(), engine(), engine()];
@@ -470,9 +428,6 @@ fn the_values_behind_the_first_fall_with_their_cell() {
     assert!(fallen.upgrade().is_none(), "every value fell");
 }
 
-/// A cell is formatted as how many values it holds and the number each
-/// was made under, in the order they were made. No record of a worker
-/// is printed, of a list of any size.
 #[test]
 fn a_cell_is_formatted_as_the_numbers_of_its_values() {
     let (one, two) = (engine(), engine());
@@ -485,12 +440,6 @@ fn a_cell_is_formatted_as_the_numbers_of_its_values() {
     assert_eq!(shown(&list), numbers);
 }
 
-/// A published list lends its list, its cell and its facts together,
-/// the same three at every lending. One built with nothing stated lends
-/// no fact. One built with facts asked its workers once each, in the
-/// list's order. The facts are in the list's records by place, whether
-/// a function stated them or the program made them in a pass of its
-/// own.
 #[test]
 fn a_published_list_lends_its_cell_and_its_facts_with_it() {
     let engine = engine();
@@ -522,8 +471,6 @@ fn a_published_list_lends_its_cell_and_its_facts_with_it() {
     assert_eq!(take_images(&engine, unsaid), [false; 5]);
 }
 
-/// Facts of another count than the list are refused where the list is
-/// published with them, in every build.
 #[test]
 #[should_panic(expected = "one fact a worker")]
 fn a_list_published_with_facts_of_another_count_is_refused() {
@@ -532,12 +479,8 @@ fn a_list_published_with_facts_of_another_count_is_refused() {
     let _ = PublishedList::stating(workers, facts);
 }
 
-/// A host's number of a runtime over a transport is the one written here,
-/// for each pair the worker crate's two lists make: a runtime a row, over
-/// its transports in their list's order. None is zero, which states none,
-/// and each is under 16,777,216, where a controller's numbers begin. A
-/// controller tells each above that bound with its rows, so none moves
-/// with the order of either list.
+/// Reordering runtimes or transports must preserve host numbers. Zero means no number.
+/// The controller supplies its own numbers with its rows, starting at 16,777,216.
 #[test]
 fn a_hosts_wire_number_is_each_pairs_own() {
     let runtimes = [
@@ -573,7 +516,6 @@ fn a_hosts_wire_number_is_each_pairs_own() {
     assert!(stated.all(|&number| number != 0 && number < 16_777_216));
 }
 
-/// A list's facts that state `ids` of its workers, in the list's order.
 #[cfg(debug_assertions)]
 fn with_ids(ids: &[u64]) -> Vec<FixedFacts> {
     let stated = |id: &u64| FixedFacts {
@@ -583,9 +525,6 @@ fn with_ids(ids: &[u64]) -> Vec<FixedFacts> {
     ids.iter().map(stated).collect()
 }
 
-/// What the engine says of each of `wrong`, facts lent with a list of
-/// three workers, each beside a cell of its own: every one is refused
-/// with those words, and its cell stays empty.
 #[cfg(debug_assertions)]
 fn refused_ids(wrong: &[Vec<FixedFacts>]) {
     let (engine, list): (_, Arc<[Arc<dyn Worker>]>) = (engine(), (0..3).map(regular).collect());
@@ -602,12 +541,6 @@ fn refused_ids(wrong: &[Vec<FixedFacts>]) {
     }
 }
 
-/// A program states an id for every worker of a list or for none. A
-/// list lent with an id for some of its workers is refused where its
-/// value is made, in a build with debug assertions, and a zero states
-/// none. A list of ids for every worker is filled, and its records
-/// carry them by place. A list of zeros alone states none for every
-/// worker: it is filled too, and its records carry no zero.
 #[cfg(debug_assertions)]
 #[test]
 fn ids_stated_for_some_workers_of_a_list_are_refused() {
@@ -627,33 +560,22 @@ fn ids_stated_for_some_workers_of_a_list_are_refused() {
     assert!(ids_of(&[0, 0, 0]).iter().all(|id| *id != WorkerId(0)));
 }
 
-/// No id is stated twice in a list: a list lent with one id for two of
-/// its workers is refused where its value is made, in a build with
-/// debug assertions.
 #[cfg(debug_assertions)]
 #[test]
 fn an_id_stated_twice_in_a_list_is_refused() {
     refused_ids(&[with_ids(&[7, 5, 7]), with_ids(&[4, 4, 4])]);
 }
 
-/// The place a walk of `workers` answers for `worker`: its first.
 #[cfg(feature = "follower")]
 fn walked(workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
     workers.iter().position(|held| Arc::ptr_eq(held, worker))
 }
 
-/// A cell answers a worker's place as a walk of its list does, for lists
-/// on both sides of the length that is walked: every worker's own place,
-/// the first place of an object that stands at two, and none for a worker
-/// the list does not hold. Each list is asked in its own order and
-/// turned. A list of more than `WALKED` workers makes its places at the
-/// first ask, and one of that many makes none.
 #[cfg(feature = "follower")]
 #[test]
 fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
     let outsider = regular(99);
     for count in [2, WALKED, WALKED + 1, 40] {
-        // The worker at the first place stands again at the last.
         let mut workers: Vec<Arc<dyn Worker>> = (0..count - 1).map(regular).collect();
         workers.push(Arc::clone(&workers[0]));
         let turned: Vec<Arc<dyn Worker>> = workers.iter().rev().cloned().collect();
@@ -665,19 +587,11 @@ fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
             let twice = &list[count - 1];
             assert_eq!(cell.place_of(&list, twice), Some(0), "the first of two");
             assert_eq!(cell.place_of(&list, &outsider), None, "not of the list");
-            assert_eq!(cell.1.get().is_some(), count > WALKED, "{count} workers");
+            assert_eq!(cell.2.get().is_some(), count > WALKED, "{count} workers");
         }
     }
 }
 
-/// Places answer no wrong place for another list than the one they were
-/// made of: the list at hand is asked itself at the place found. The other
-/// list here holds the same workers turned by one place, so each stands at
-/// another place whatever the list's length, and every one of them is
-/// answered no place. A cell lent with that other list is refused in a
-/// build with debug assertions, as an ask of its value is, and answers no
-/// place in a build without. The places hold their list, and fall with the
-/// cell.
 #[cfg(feature = "follower")]
 #[test]
 fn places_made_of_another_list_answer_no_wrong_place() {
@@ -704,4 +618,649 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[test]
+fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+
+    // PublishedList::new stays lock-free even when every worker's routing_summaries mutex is held.
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let workers_for_thread = Arc::clone(&workers);
+    let summary_for_thread = Arc::clone(&summary);
+    let handle = thread::spawn(move || {
+        let engine = engine();
+        let plain = PublishedList::new(Arc::clone(&workers_for_thread));
+        assert!(plain.summary().is_none() && plain.lent().summary().is_none());
+        assert_eq!(size_of::<LentList<'_>>(), 4 * size_of::<usize>());
+
+        let with_sum = PublishedList::with_summary(
+            Arc::clone(&workers_for_thread),
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let facts = workers_for_thread.iter().map(stated).collect();
+        let stated_sum = PublishedList::stating_with_summary(
+            workers_for_thread,
+            facts,
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let lent_plain_sum = with_sum.lent();
+        let lent_stated_sum = stated_sum.lent();
+        assert!(Arc::ptr_eq(
+            lent_plain_sum
+                .summary()
+                .expect("with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        assert!(Arc::ptr_eq(
+            lent_stated_sum
+                .summary()
+                .expect("stating_with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        let members = engine.members_of(lent_stated_sum);
+        assert!(Arc::ptr_eq(members.workers(), stated_sum.workers()));
+        assert!(Arc::ptr_eq(
+            stated_sum.summary().expect("published list keeps summary"),
+            &summary_for_thread,
+        ));
+        tx.send(()).expect("send completion");
+    });
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guards);
+    handle.join().expect("cold fill thread panicked");
+    completed.expect("cold list fill must not acquire worker routing_summaries lock");
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
+}
+
+#[test]
+fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let list = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+    let engine = engine();
+
+    let first = engine.members_of(list.lent());
+    assert!(Arc::ptr_eq(first.workers(), list.workers()));
+    assert!(Arc::ptr_eq(
+        list.lent()
+            .summary()
+            .expect("first generation holds summary"),
+        &summary,
+    ));
+    let tracks = |members: &PoolMembers, gen: u64| {
+        let records = members.records(engine.standing_spec(), engine.clock());
+        assert!(records.stands(), "generation {gen}: every worker available");
+        assert!(workers[0].set_overloaded(true));
+        assert!(!records.stands(), "generation {gen}: a worker overloaded");
+        assert!(workers[0].set_overloaded(false));
+        assert!(records.stands(), "generation {gen}: the worker recovered");
+    };
+    tracks(first, 1);
+
+    // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
+    for gen in 2..=9u64 {
+        let mut next = PolicySpec::preset("round_robin").expect("preset");
+        next.generation = gen;
+        let applied = AppliedSpec::validate(&next).expect("validates");
+        engine.apply(applied).expect("apply higher generation");
+        let lent = list.lent();
+        let members = engine.members_of(lent);
+        assert!(Arc::ptr_eq(members.workers(), list.workers()));
+        assert!(Arc::ptr_eq(
+            lent.summary()
+                .expect("reloaded generation reuses one summary"),
+            &summary,
+        ));
+        tracks(members, gen);
+    }
+
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
+}
+
+fn counted(workers: &[Arc<dyn Worker>]) -> (Arc<AtomicUsize>, Vec<Arc<dyn Worker>>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let behind = |worker| count_worker_reads(Arc::clone(worker), Arc::clone(&reads));
+    let counted = workers.iter().map(behind).collect();
+    (reads, counted)
+}
+
+fn of_another_pool() -> Arc<dyn Worker> {
+    ready_worker("http://another-pool:8000", "model-b")
+}
+
+#[test]
+fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
+    let summary = PoolRoutingSummary::from_workers(&workers);
+    let list = PublishedList::with_summary(Arc::clone(&workers), summary);
+    let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
+    let members = engine.members_of(list.lent());
+    let records = members.records(spec, clock);
+    let (asked, counted) = counted(&workers);
+    let ask = |seed: u64| {
+        let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+        let mut facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+        assert!(decision.pick().is_some(), "seed {seed}: a pick");
+    };
+
+    assert!(records.stands(), "every worker available");
+    ask(1);
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first decision");
+
+    let (another, before) = (of_another_pool(), published_word());
+    assert!(another.set_overloaded(true));
+    assert!(published_word() > before, "the word moved");
+    assert!(records.stands(), "a worker of another pool overloaded");
+    ask(2);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        0,
+        "a decision under a moved word"
+    );
+
+    assert!(workers[63].set_overloaded(true));
+    assert!(!records.stands(), "a worker of the list overloaded");
+    ask(3);
+    let when_overloaded = asked.load(Ordering::Relaxed);
+    assert!(
+        when_overloaded > 0,
+        "a non-standing decision reads counted workers"
+    );
+
+    assert!(workers[63].set_overloaded(false));
+    assert!(records.stands(), "the worker recovered");
+    ask(4);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        when_overloaded,
+        "recovery asks no worker"
+    );
+}
+
+#[test]
+fn a_list_published_with_no_summary_never_stands_and_reads_workers() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
+    let list = PublishedList::new(Arc::clone(&workers));
+    let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
+    let members = engine.members_of(list.lent());
+    let records = members.records(spec, clock);
+    let (asked, counted) = counted(&workers);
+
+    assert!(
+        !records.stands(),
+        "a nonempty list with no summary never stands"
+    );
+    let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+    let mut facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+    assert!(decision.pick().is_some(), "the unsummarized list picks");
+    assert!(
+        asked.load(Ordering::Relaxed) > 0,
+        "without a summary, a decision falls back to reading workers"
+    );
+}
+
+#[test]
+fn a_summary_in_flight_answers_no_and_keeps_no_answer() {
+    use std::{sync::mpsc, time::Duration};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let state = workers[0].runtime_state().expect("the worker's state");
+    let (held, holds) = mpsc::channel();
+    let (lands, landed) = mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        let pending = state.lock_routing_summaries_for_test();
+        held.send(()).expect("the case waits");
+        // The lock falls by itself too: a case that waits for it fails, and does not hang.
+        let _ = landed.recv_timeout(Duration::from_secs(30));
+        drop(pending);
+    });
+    holds.recv().expect("the first worker's summaries are held");
+    let summary = PoolRoutingSummary::from_workers(&workers);
+    let list = PublishedList::with_summary(Arc::clone(&workers), summary);
+    let engine = engine();
+    let members = engine.members_of(list.lent());
+    let records = members.records(engine.standing_spec(), engine.clock());
+
+    assert!(!records.stands(), "an attachment is pending");
+    lands.send(()).expect("the holder waits");
+    holder.join().expect("the holder ended");
+    assert!(records.stands(), "the attachment landed");
+}
+
+#[test]
+fn a_list_of_a_hosts_own_workers_never_stands_though_published_with_a_summary() {
+    let inner: Vec<Arc<dyn Worker>> = (0..4).map(regular).collect();
+    let states: Vec<_> = inner
+        .iter()
+        .map(|worker| worker.runtime_state().expect("the worker's state"))
+        .collect();
+    let summary = PoolRoutingSummary::from_runtimes(&states);
+    assert!(summary.all_available(), "every state published available");
+    let workers: Arc<[Arc<dyn Worker>]> = inner.into_iter().map(without_runtime_state).collect();
+    let list = PublishedList::with_summary(Arc::clone(&workers), Some(summary));
+    let engine = engine();
+    let members = engine.members_of(list.lent());
+    let records = members.records(engine.standing_spec(), engine.clock());
+    assert!(
+        !records.stands(),
+        "an object of the host's type publishes no state"
+    );
+}
+
+#[test]
+fn draws_over_a_list_published_with_a_summary_read_no_worker_after_another_pool_publishes() {
+    let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("the preset validates"));
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
+    let another = of_another_pool();
+    for size in [64, DRAW_FROM - 1] {
+        let workers: Arc<[Arc<dyn Worker>]> = (0..size).map(regular).collect();
+        let summary = PoolRoutingSummary::from_workers(&workers);
+        let list = PublishedList::with_summary(Arc::clone(&workers), summary);
+        let records = engine.members_of(list.lent()).records(spec, clock);
+        let (read, counted) = counted(&workers);
+        for seed in 1..=4 {
+            assert!(another.set_overloaded(seed % 2 == 1));
+            let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+            let mut facts = RequestFacts {
+                model: MODEL,
+                phase: Phase::Single,
+                seed,
+                ..RequestFacts::default()
+            };
+            let cx = Constraints::default();
+            let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+            assert!(decision.trace().drew_first(), "{size} workers, seed {seed}");
+            assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
+            let read = read.load(Ordering::Relaxed);
+            assert_eq!(read, 0, "{size} workers, seed {seed}: workers read");
+        }
+    }
+}
+
+fn cell_values(cell: &ListCell) -> usize {
+    let shown = format!("{cell:?}");
+    let after = shown.split("values: ").nth(1).expect("formatted count");
+    let digits = after.split(',').next().expect("count before comma");
+    digits.parse().expect("numeric value count")
+}
+
+fn picked_place(engine: &InProcess, list: &PublishedList, seed: u64) -> (u32, u64) {
+    let ask = asks(seed, list, None);
+    match engine.decide_at(&ask, Instant::now).expect("a decision") {
+        Decided::Alone(pick) => (pick.place, pick.generation),
+        Decided::Whole(outcome, _) => {
+            let pick = outcome.decision.pick().expect("a pick");
+            let position = pick.targets.first().expect("a target").position;
+            (position, pick.trace.generation)
+        }
+    }
+}
+
+#[test]
+fn picks_after_applies_and_republish_match_a_freshly_published_list() {
+    for preset in ["round_robin", "power_of_two"] {
+        let workers: Arc<[Arc<dyn Worker>]> = (0..8).map(regular).collect();
+        let reused_engine = InProcess::new(stock(preset, 1));
+        let republished_engine = InProcess::new(stock(preset, 1));
+        let fresh_engine = InProcess::new(stock(preset, 1));
+        let reused_list = PublishedList::new(Arc::clone(&workers));
+        let mut republished_list = PublishedList::new(Arc::clone(&workers));
+        let _ = reused_engine.members_of(reused_list.lent());
+        let _ = republished_engine.members_of(republished_list.lent());
+        let _ = fresh_engine.members_of(PublishedList::new(Arc::clone(&workers)).lent());
+
+        for generation in 2..=100 {
+            reused_engine
+                .apply(stock(preset, generation))
+                .expect("applies");
+            republished_engine
+                .apply(stock(preset, generation))
+                .expect("applies");
+            fresh_engine
+                .apply(stock(preset, generation))
+                .expect("applies");
+            republished_list = PublishedList::new(Arc::clone(&workers));
+            let _ = reused_engine.members_of(reused_list.lent());
+            let _ = republished_engine.members_of(republished_list.lent());
+            let _ = fresh_engine.members_of(PublishedList::new(Arc::clone(&workers)).lent());
+        }
+        reused_engine.apply(stock(preset, 101)).expect("applies");
+        republished_engine
+            .apply(stock(preset, 101))
+            .expect("applies");
+        fresh_engine.apply(stock(preset, 101)).expect("applies");
+        republished_list = PublishedList::new(Arc::clone(&workers));
+        let fresh_list = PublishedList::new(Arc::clone(&workers));
+
+        let loads = [500, 500, 500, 2000, 2000, 0, 0, 0];
+        let reports: HashMap<String, WorkerLoadResponse> = loads
+            .iter()
+            .enumerate()
+            .map(|(at, &queued)| {
+                (
+                    format!("http://worker-{at}:8000"),
+                    one_rank_load(queued, 0.1, 1_000.0),
+                )
+            })
+            .collect();
+        publish_reports(&reused_engine, &reports);
+        publish_reports(&republished_engine, &reports);
+        publish_reports(&fresh_engine, &reports);
+
+        for seed in 1..=128 {
+            let reused = picked_place(&reused_engine, &reused_list, seed);
+            let republished = picked_place(&republished_engine, &republished_list, seed);
+            let fresh = picked_place(&fresh_engine, &fresh_list, seed);
+            assert_eq!(reused, fresh, "{preset} reused seed {seed}");
+            assert_eq!(republished, fresh, "{preset} republished seed {seed}");
+        }
+        assert_eq!(
+            reused_engine.values_made(),
+            fresh_engine.values_made(),
+            "{preset}: reused pools-made count"
+        );
+        assert_eq!(
+            republished_engine.values_made(),
+            fresh_engine.values_made(),
+            "{preset}: republished pools-made count"
+        );
+        assert_eq!(
+            reused_engine.conversions(reused_list.lent()),
+            fresh_engine.conversions(fresh_list.lent()),
+            "{preset}: reused conversions count"
+        );
+        assert_eq!(
+            republished_engine.conversions(republished_list.lent()),
+            fresh_engine.conversions(fresh_list.lent()),
+            "{preset}: republished conversions count"
+        );
+        assert_eq!(
+            cell_values(reused_list.lent().cell),
+            101,
+            "{preset}: reused cell walked 100 earlier values before gen 101"
+        );
+        assert_eq!(
+            cell_values(republished_list.lent().cell),
+            1,
+            "{preset}: republished cell holds only the standing document's value"
+        );
+    }
+}
+
+#[test]
+fn a_borrowed_value_survives_republish_and_newer_applies_until_dropped() {
+    let engine = InProcess::new(stock("round_robin", 1));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let old_list = PublishedList::new(Arc::clone(&workers));
+    let _ = engine.members_of(old_list.lent());
+
+    engine.apply(stock("round_robin", 2)).expect("applies");
+    let doc2 = engine.in_force();
+    let loaded2 = engine.under(&doc2);
+    let borrowed = loaded2.members_of(old_list.lent());
+    let borrowed_ptr = ptr::from_ref(borrowed);
+
+    for generation in 3..=102 {
+        engine
+            .apply(stock("round_robin", generation))
+            .expect("applies");
+        let fresh = PublishedList::new(Arc::clone(&workers));
+        let (_, decided_gen) = picked_place(&engine, &fresh, generation);
+        assert_eq!(decided_gen, generation);
+        assert_eq!(cell_values(fresh.lent().cell), 1);
+    }
+
+    assert!(Arc::ptr_eq(borrowed.workers(), old_list.workers()));
+    let made_before_recheck = engine.values_made();
+    let again = loaded2.members_of(old_list.lent());
+    assert!(
+        ptr::eq(again, borrowed_ptr),
+        "in-flight decision keeps its borrowed value"
+    );
+    assert_eq!(
+        engine.values_made(),
+        made_before_recheck,
+        "re-reading a live borrowed value does not remake it"
+    );
+
+    let before_drop = Arc::strong_count(&workers);
+    assert_eq!(
+        before_drop, 4,
+        "local handle, superseded list, and both cached values hold the worker slice"
+    );
+    drop(doc2);
+    drop(old_list);
+    assert_eq!(
+        Arc::strong_count(&workers),
+        1,
+        "dropping the superseded list frees the old cell's cached values"
+    );
+    let fallen = Arc::downgrade(&workers);
+    drop(workers);
+    assert!(
+        fallen.upgrade().is_none(),
+        "no cached pool keeps the worker slice alive"
+    );
+}
+
+fn count_republish_warnings(said: &str) -> usize {
+    said.lines()
+        .filter(|line| line.contains("worker list cell chain holds"))
+        .count()
+}
+
+fn spec_with_overrides(generation: u64, overrides: usize) -> AppliedSpec {
+    let mut profiles =
+        vec![r#""base": { "filter": ["healthy"], "pick": "round-robin" }"#.to_owned()];
+    for i in 0..overrides {
+        profiles.push(format!(
+            r#""p{i}": {{ "filter": ["healthy"], "pick": "round-robin" }}"#
+        ));
+    }
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": {generation},
+            "profiles": {{ {} }},
+            "bindings": [{{ "profile": "base", "override": "allowed" }}]
+        }}"#,
+        profiles.join(", ")
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("spec parses");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    AppliedSpec::validate_in(&document, &catalog, &[]).expect("spec validates")
+}
+
+#[test]
+fn an_unrepublished_cell_warns_once_past_the_chain_bound() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+
+    let republished = logged(|| {
+        let engine = InProcess::new(stock("round_robin", 1));
+        for generation in 2..=22 {
+            engine
+                .apply(stock("round_robin", generation))
+                .expect("applies");
+            let fresh = PublishedList::new(Arc::clone(&workers));
+            let _ = engine.members_of(fresh.lent());
+        }
+    });
+    assert_eq!(
+        count_republish_warnings(&republished),
+        0,
+        "republishing after each apply emits no warning: {republished}"
+    );
+
+    let unrepublished = logged(|| {
+        let engine = InProcess::new(stock("round_robin", 1));
+        let reused = PublishedList::new(Arc::clone(&workers));
+        let _ = engine.members_of(reused.lent());
+        for generation in 2..=22 {
+            engine
+                .apply(stock("round_robin", generation))
+                .expect("applies");
+            let _ = engine.members_of(reused.lent());
+        }
+    });
+    assert_eq!(
+        count_republish_warnings(&unrepublished),
+        1,
+        "reusing one cell across many applies warns once: {unrepublished}"
+    );
+    assert!(
+        unrepublished.contains("if a host reuses lists across InProcess::apply")
+            && !unrepublished.contains("stale"),
+        "chain-growth warning makes republish advice conditional without claiming staleness: {unrepublished}"
+    );
+}
+
+#[test]
+fn named_profiles_under_one_publication_do_not_warn_of_chain_growth() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+
+    let single_publication = logged(|| {
+        let engine = InProcess::new(spec_with_overrides(1, 18));
+        let list = PublishedList::new(Arc::clone(&workers));
+        let doc = engine.in_force();
+        let _ = engine.under(&doc).members_of(list.lent());
+        let mut names: Vec<String> = (0..18).map(|i| format!("p{i}")).collect();
+        names.sort();
+        let mut prev_applied = doc.applied;
+        for (i, name) in names.iter().enumerate() {
+            let named = doc
+                .named(0, name.as_bytes())
+                .expect("allowed")
+                .and_then(|(named, _)| named)
+                .expect("named profile");
+            assert!(
+                named.applied > prev_applied,
+                "sorted override names must visit applied numbers in ascending order"
+            );
+            prev_applied = named.applied;
+            if i % 2 == 0 {
+                let _ = engine.members_under(&named.spec, list.lent());
+            } else {
+                let _ = engine.under(named).members_of(list.lent());
+            }
+        }
+        assert_eq!(cell_values(list.lent().cell), 19);
+    });
+    assert_eq!(
+        count_republish_warnings(&single_publication),
+        0,
+        "named overrides in one publication must not trigger republish warning: {single_publication}"
+    );
+
+    let reused_with_overrides = logged(|| {
+        let engine = InProcess::new(spec_with_overrides(1, 2));
+        let reused = PublishedList::new(Arc::clone(&workers));
+        for generation in 1..=8 {
+            if generation > 1 {
+                engine
+                    .apply(spec_with_overrides(generation, 2))
+                    .expect("applies");
+            }
+            let doc = engine.in_force();
+            let _ = engine.under(&doc).members_of(reused.lent());
+            for name in ["p0", "p1"] {
+                let named = doc
+                    .named(0, name.as_bytes())
+                    .expect("allowed")
+                    .and_then(|(named, _)| named)
+                    .expect("named profile");
+                let _ = engine.under(named).members_of(reused.lent());
+            }
+        }
+    });
+    assert_eq!(
+        count_republish_warnings(&reused_with_overrides),
+        1,
+        "un-republished applies with overrides warn once even when jumping past threshold: {reused_with_overrides}"
+    );
+}
+
+#[test]
+fn a_failed_fill_at_the_chain_bound_stays_silent_and_retry_warns_once() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let engine = InProcess::new(stock("round_robin", 1));
+    let reused = PublishedList::new(Arc::clone(&workers));
+    let _ = engine.members_of(reused.lent());
+    for generation in 2..=16 {
+        engine
+            .apply(stock("round_robin", generation))
+            .expect("applies");
+        let _ = engine.members_of(reused.lent());
+    }
+    assert_eq!(cell_values(reused.lent().cell), 16);
+
+    engine.apply(stock("round_robin", 17)).expect("applies");
+    let bad_facts = [FixedFacts::default(); 3];
+    let bad_lent = LentList {
+        workers: reused.workers(),
+        cell: reused.lent().cell,
+        facts: Some(&bad_facts),
+    };
+    let failed = logged(|| {
+        for _ in 0..2 {
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _ = engine.members_of(bad_lent);
+            }));
+            assert!(panicked.is_err(), "mismatched facts must panic");
+        }
+    });
+    assert_eq!(
+        count_republish_warnings(&failed),
+        0,
+        "failed fills must not emit chain-growth warnings: {failed}"
+    );
+
+    let retried = logged(|| {
+        let _ = engine.members_of(reused.lent());
+        engine.apply(stock("round_robin", 18)).expect("applies");
+        let _ = engine.members_of(reused.lent());
+    });
+    assert_eq!(
+        count_republish_warnings(&retried),
+        1,
+        "successful retry after failed fill warns once: {retried}"
+    );
 }

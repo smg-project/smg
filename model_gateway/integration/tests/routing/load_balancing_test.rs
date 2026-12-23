@@ -1,7 +1,3 @@
-//! Load balancing integration tests
-//!
-//! Tests for various load balancing policies: round_robin, random, cache_aware, etc.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -17,7 +13,6 @@ use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
 mod round_robin_tests {
     use super::*;
 
-    /// Test that round robin distributes requests evenly across workers
     #[tokio::test]
     async fn test_round_robin_distribution() {
         let config = TestRouterConfig::round_robin(3100);
@@ -48,7 +43,6 @@ mod round_robin_tests {
             }
         }
 
-        // All requests should succeed with round robin across 3 healthy workers
         assert_eq!(
             success_count, num_requests,
             "All requests should succeed with round robin"
@@ -57,7 +51,6 @@ mod round_robin_tests {
         ctx.shutdown().await;
     }
 
-    /// Test round robin with one worker failing
     #[tokio::test]
     async fn test_round_robin_with_failing_worker() {
         let config = TestRouterConfig::round_robin_with_retry(
@@ -80,8 +73,6 @@ mod round_robin_tests {
 
         let app = ctx.create_app();
 
-        // With retries enabled, requests should eventually succeed
-        // by being retried on the healthy worker
         let payload = json!({
             "text": "Test with retries",
             "stream": false
@@ -109,7 +100,6 @@ mod round_robin_tests {
 mod random_tests {
     use super::*;
 
-    /// Test that random policy distributes requests across workers
     #[tokio::test]
     async fn test_random_distribution() {
         let config = TestRouterConfig::random(3102);
@@ -140,7 +130,6 @@ mod random_tests {
             }
         }
 
-        // All requests should succeed with random policy
         assert_eq!(
             success_count, num_requests,
             "All requests should succeed with random policy"
@@ -154,7 +143,6 @@ mod random_tests {
 mod cache_aware_tests {
     use super::*;
 
-    /// Test cache-aware routing uses consistent hashing
     #[tokio::test]
     async fn test_cache_aware_consistent_routing() {
         let config = TestRouterConfig::cache_aware(3103);
@@ -164,7 +152,6 @@ mod cache_aware_tests {
 
         let app = ctx.create_app();
 
-        // Same prompt should route to same worker (consistent hashing)
         let same_prompt = "Hello, cache-aware routing test!";
         let mut worker_ids: Vec<Option<String>> = Vec::new();
 
@@ -184,7 +171,6 @@ mod cache_aware_tests {
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
 
-            // Extract worker ID from response header if available
             let worker_id = resp
                 .headers()
                 .get("x-worker-id")
@@ -192,13 +178,11 @@ mod cache_aware_tests {
             worker_ids.push(worker_id);
         }
 
-        // All requests should succeed
         assert_eq!(worker_ids.len(), 5);
 
         ctx.shutdown().await;
     }
 
-    /// Test cache-aware routing with different prompts
     #[tokio::test]
     async fn test_cache_aware_different_prompts() {
         let config = TestRouterConfig::cache_aware(3104);
@@ -234,7 +218,6 @@ mod cache_aware_tests {
             }
         }
 
-        // All requests should succeed
         assert_eq!(success_count, 4);
 
         ctx.shutdown().await;
@@ -245,7 +228,6 @@ mod cache_aware_tests {
 mod worker_health_tests {
     use super::*;
 
-    /// Test that failing workers are avoided via circuit breaker/retry
     #[tokio::test]
     async fn test_skip_failing_workers() {
         let config = TestRouterConfig::round_robin_with_reliability(
@@ -274,8 +256,6 @@ mod worker_health_tests {
 
         let app = ctx.create_app();
 
-        // Requests should succeed by retrying on healthy worker
-        // or by circuit breaker opening on failing worker
         for i in 0..10 {
             let payload = json!({
                 "text": format!("Request {}", i),
@@ -296,7 +276,6 @@ mod worker_health_tests {
         ctx.shutdown().await;
     }
 
-    /// Test behavior when all workers are unhealthy
     #[tokio::test]
     async fn test_all_workers_unhealthy() {
         let ctx = AppTestContext::new(vec![]).await;
@@ -316,7 +295,6 @@ mod worker_health_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should return error when no workers available
         assert!(
             !resp.status().is_success(),
             "Expected error status when no workers available, got {}",
@@ -331,7 +309,6 @@ mod worker_health_tests {
 mod worker_response_delay_tests {
     use super::*;
 
-    /// Test that response delays are handled correctly
     #[tokio::test]
     async fn test_worker_with_delay() {
         let config = TestRouterConfig::random(3106);
@@ -360,7 +337,6 @@ mod worker_response_delay_tests {
         let elapsed = start.elapsed();
 
         assert_eq!(resp.status(), StatusCode::OK);
-        // Response should take at least 100ms due to configured delay
         assert!(
             elapsed.as_millis() >= 100,
             "Response should be delayed by at least 100ms, got {}ms",
@@ -378,11 +354,9 @@ mod inflight_load_tests {
     use super::*;
     use crate::common::mock_worker::{set_scheduler_controls, HoldGate, SchedulerControls};
 
-    /// The in-flight counter is a worker property, not a policy's private
-    /// state: `least_load`, `power_of_two` and `prefix_hash` all rank workers
-    /// by `Worker::load()`, and the mesh and `running_requests` metrics report
-    /// it. So the router has to hold a guard for every request, whichever
-    /// policy picked the worker — here `random`, which never reads it.
+    /// The in-flight counter is a worker property: `least_load`, `power_of_two` and `prefix_hash`
+    /// rank by `Worker::load()` and metrics report it, so a guard is held for every request, even
+    /// under `random`.
     #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_inflight_load_tracked_for_load_agnostic_policy() {

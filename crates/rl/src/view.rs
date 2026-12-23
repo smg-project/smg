@@ -1,6 +1,3 @@
-//! The registry view the gateway hands to the RL crate. This trait is the
-//! entire read-side coupling to `model_gateway` (touchpoint (a) in COUPLING.md).
-
 use std::{collections::HashMap, fmt, sync::Arc};
 
 use openai_protocol::worker::{ConnectionMode, RuntimeType, WorkerStatus, WorkerType};
@@ -8,14 +5,11 @@ use openai_protocol::worker::{ConnectionMode, RuntimeType, WorkerStatus, WorkerT
 use crate::calls::RlControlCalls;
 
 /// A snapshot of one registered worker, read from the gateway registry.
-/// `Debug` reports whether `api_key` is set, never its value.
 #[derive(Clone)]
 pub struct RlWorkerInfo {
-    /// Registry UUID.
     pub id: String,
     /// `Worker::url()`; carries an `@<rank>` suffix for DP-aware workers.
     pub url: String,
-    /// `Worker::base_url()`; see `control_url` for where control calls go.
     pub base_url: String,
     pub api_key: Option<String>,
     pub model_id: String,
@@ -25,28 +19,14 @@ pub struct RlWorkerInfo {
     pub status: WorkerStatus,
     pub is_dp_aware: bool,
     pub dp_size: Option<usize>,
-    /// `WorkerSpec.labels`: discovered metadata merged with caller labels.
     pub labels: HashMap<String, String>,
-    /// Base URL of the worker's RL control routes: the worker itself for an
-    /// HTTP worker, the engine-advertised `rl.control_url` (wildcard host
-    /// resolved) for a gRPC or ZMQ worker, `None` when it has neither.
+    /// The worker itself for an HTTP worker, the engine-advertised `rl.control_url` for a gRPC or
+    /// ZMQ worker, `None` when it has neither.
     pub control_url: Option<String>,
-    /// Optional dial-target override used by the RL proxy when sending HTTP
-    /// control requests over [`Self::control_client`], while [`Self::control_url`]
-    /// keeps the canonical per-worker identity reported by discovery (for
-    /// example, an SNI hostname origin for an IP-addressed backend under
-    /// `BackendTLSPolicy`).
+    /// Dial-target override for HTTP control requests; [`Self::control_url`] keeps the canonical
+    /// per-worker identity reported by discovery.
     pub control_dial_url: Option<String>,
-    /// The client for control calls. For an HTTP worker it is the client the
-    /// gateway negotiated for the worker (HTTP version, TLS identity and
-    /// roots, pool tuning); for other transports it is a client with the same
-    /// TLS settings on HTTP/1.1, shared by the workers with the same pool
-    /// config. `Err` says why the gateway has none; the 422 for the worker
-    /// repeats it.
     pub control_client: Result<Arc<reqwest::Client>, String>,
-    /// The worker's engine connection, when it carries the RL routes as
-    /// control calls itself (a TokenSpeed engine on the direct ZMQ lane):
-    /// used for a worker with no `control_url`.
     pub control_calls: Option<Arc<dyn RlControlCalls>>,
 }
 
@@ -78,9 +58,9 @@ impl fmt::Debug for RlWorkerInfo {
 
 /// Read-only access to the worker registry.
 pub trait RlWorkerView: Send + Sync {
-    /// Every registered worker, in registry order.
+    /// Every registered worker the view can describe.
     fn list(&self) -> Vec<RlWorkerInfo>;
-    /// One worker by registry UUID.
+    /// One worker by registry UUID; `None` when it is not registered or cannot be described.
     fn get(&self, id: &str) -> Option<RlWorkerInfo>;
 }
 

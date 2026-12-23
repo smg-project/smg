@@ -1,18 +1,5 @@
-//! The `epd` plan in one decision. Ids:
-//! `engine/encode_pair/<preset>/<items>/<n>` (the pair over `n`
-//! prefills and decodes, then the encode items over `n / 8` encoders of the
-//! chosen prefill's class; with 0 items the request reads no encoder and no
-//! membership) and `engine/encode_pair/pair_alone/<n>`
-//! (the pair alone over the same pools: the gap is the encode side's cost),
-//! `engine/encode_pair/left_out/1/<n>` (rows left out on both
-//! sides, so the pair is picked over copies of the admitted rows), and
-//! `engine/encode_pair/far/1/<n>` (the same with its encode classes
-//! numbered above the rows handed, so the encode side reads its lists).
-//!
-//! The cells stand in a bench of their own. A bench binary is optimized
-//! whole, so the entries it links shape every cell in it: beside the pair
-//! entries, the per-item cells of the `epd` bench would no longer hold the
-//! profile run inlined in their single decision.
+//! Linking these pair entries into `epd` would prevent whole-binary optimization from inlining the
+//! profile run in its per-item decisions.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -40,9 +27,6 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// One side of the one decision's fleet: `n` ready rows of `role` in pair
-/// class 1, every admission bit set, each with the synthetic load of its
-/// place.
 fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(n);
     build_view(&fleet(n), &mut out);
@@ -59,12 +43,6 @@ fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     out
 }
 
-/// A request of the `epd` plan in one decision: its pair over `n / 4`
-/// prefills and the rest of `n` decodes, each side by its least load, then
-/// its encode items over `n / 8` encoders of one pushing class, each item by
-/// its own content hash. Beside it the pair alone over the same two pools:
-/// what the encode side costs is the gap. The ring's members are learned at
-/// the first decision, before the measurement.
 fn encode_pair(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/encode_pair");
     for preset in ["consistent_hashing", "least_load"] {
@@ -162,12 +140,6 @@ fn encode_pair(c: &mut Criterion) {
     group.finish();
 }
 
-/// The one decision with rows left out on both sides: the prefills name two
-/// encode classes in turn and the second class has no ready encoder; every
-/// other decode takes no image, and the request asks one of its decode. The
-/// pair is picked over copies of the admitted rows, half of each side. The
-/// cell runs again as `far`, its two classes numbered above the rows handed
-/// as a gateway's view of host-local pairs holds them.
 fn left_out(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/encode_pair");
     let engine = PolicySpec::epd_presets("consistent_hashing", "least_load", "least_load")

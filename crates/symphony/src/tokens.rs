@@ -1,24 +1,5 @@
-//! Which tokens wrote which bytes, so that every text event can say how many tokens it carries.
-//!
-//! The engine hands each delta with the spans of its tokens ([`TokenSpan`]). A format emits the
-//! output's bytes in order, each byte in exactly one event (the conservation property), so the
-//! [`Ledger`] needs no map from bytes to events: it keeps the absolute offsets at which tokens
-//! start and, as the format emits each run of text, counts the tokens that start inside it. A token
-//! is counted in the event that carries its first byte; a span continued from an earlier delta is
-//! not a new token. A span with no bytes is one of two things the ledger cannot tell apart when it
-//! arrives: a token whose bytes the decoder still holds (the character completed by a later token,
-//! or a possible stop string), or a hidden special token. Both are queued like any other token and
-//! counted into the run that carries the next byte, which for the held half is the character it
-//! began; whatever tokens remain queued when the output ends had no bytes to follow them, and
-//! [`Ledger::finish`] reports them once as `Dropped` with `ControlToken`, no text and their count.
-//! Most are special tokens; a text token whose held bytes were never released (a stop string the
-//! gateway stripped, or an output cut inside a character) is among them too, since nothing in the
-//! spans tells it apart. The sum over all events is then the number of tokens: token identity, the
-//! design's fifth property.
-//!
-//! Counting is all or nothing per stream: a delta without spans for non-empty text, or with spans
-//! that do not partition its text, turns the rest of the stream uncounted (`tokens: None`), since a
-//! partial count would be a wrong one.
+//! Counts each token into the event that carries its first byte; a span with no bytes is queued and
+//! counted into the run that carries the next byte.
 
 use std::{borrow::Cow, collections::VecDeque};
 
@@ -30,13 +11,9 @@ use crate::{
 /// The tokens of one output, counted into the events that carry their first byte.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    /// Absolute offsets at which tokens not yet counted start, in order.
     starts: VecDeque<usize>,
-    /// Bytes of output received so far.
     received: usize,
-    /// Bytes of output emitted so far.
     emitted: usize,
-    /// Whether the stream is still counted.
     uncounted: bool,
 }
 
@@ -51,8 +28,11 @@ impl Ledger {
         !self.uncounted
     }
 
-    /// Bytes already delivered in events; no parser rescan can revisit them.
-    pub(crate) fn emitted_bytes(&self) -> usize {
+    pub(crate) fn received(&self) -> usize {
+        self.received
+    }
+
+    pub(crate) fn emitted(&self) -> usize {
         self.emitted
     }
 
@@ -75,9 +55,8 @@ impl Ledger {
         }
     }
 
-    /// The output has ended: the tokens still queued had no bytes to follow them, and are reported
-    /// once as control tokens with their count. A text token whose held bytes were never released
-    /// is among them, as the module doc says.
+    /// Tokens still queued had no bytes to follow them and are reported once as control tokens; a
+    /// text token whose held bytes were never released is among them.
     pub fn finish(&mut self, out: &mut Events<'_>) {
         if self.uncounted || self.starts.is_empty() {
             return;
@@ -90,16 +69,15 @@ impl Ledger {
         });
     }
 
-    /// The next run of the output's bytes as text, with the tokens that start in it. The text
-    /// keeps the bytes as given: a slice of the delta stays borrowed, an owned run stays owned.
+    /// The next run of the output's bytes as text, with the count of the tokens that start in it,
+    /// or `None` when the ledger is not counting.
     pub fn text<'d>(&mut self, bytes: impl Into<Cow<'d, str>>) -> Text<'d> {
         let mut text = Text::uncounted(bytes);
         self.count(&mut text);
         text
     }
 
-    /// Counts `text` where it stands as the next run of the output's bytes: the tokens that start
-    /// in it, or none when the parser was not given token ids.
+    /// Sets `tokens` to `None` when the stream is uncounted.
     pub fn count(&mut self, text: &mut Text<'_>) {
         let end = self.emitted + text.text.len();
         self.emitted = end;
@@ -115,7 +93,8 @@ impl Ledger {
         text.tokens = Some(count);
     }
 
-    /// The same event with its text counted, for events another component built uncounted.
+    /// Returns `event` with each text it carries counted by this ledger, for events another
+    /// component built uncounted.
     pub fn relabel<'d>(&mut self, event: Event<'d>) -> Event<'d> {
         match event {
             Event::Content(t) => Event::Content(self.text(t.text)),
@@ -178,7 +157,6 @@ mod tests {
     #[test]
     fn a_token_is_counted_in_the_text_that_carries_its_first_byte() {
         let mut ledger = Ledger::new();
-        // Tokens "ab", "cd", "e" over the text "abcde", emitted as "a" | "bcd" | "e".
         ledger.note(
             "abcde",
             &[span(0, 2, false), span(2, 4, false), span(4, 5, false)],
@@ -190,8 +168,6 @@ mod tests {
 
     #[test]
     fn a_text_counted_in_place_reads_as_the_text_built_new() {
-        // Tokens "ab", "cd", "e" over "abcde", emitted as "a" | "" | "bcd" | "e"; then a delta
-        // without token ids leaves both ledgers uncounted.
         let mut built = Ledger::new();
         let mut in_place = Ledger::new();
         for ledger in [&mut built, &mut in_place] {
@@ -231,7 +207,6 @@ mod tests {
         ledger.note("", &[span(0, 0, false)]);
         ledger.note("🌍", &[span(0, 4, false)]);
         assert_eq!(ledger.text("🌍"), Text::new("🌍", 3));
-        // A hidden special token mid-stream counts into the text that follows it.
         let mut ledger = Ledger::new();
         ledger.note(
             "ab",

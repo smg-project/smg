@@ -2,7 +2,7 @@
 
 `gateway-e2e coverage` counts which parts of the policy spec the cells use.
 It reads the spec's schema, `crates/grand_central/policyspec.schema.json`,
-and the `spec.yaml` of every cell.
+and the `spec.yaml` and accepted replacement specs of every cell.
 
 | Command | What it does |
 |---|---|
@@ -16,7 +16,7 @@ the same for each kind of script step and expected answer of `cell.yaml`.
 The last line holds the totals, where a choice counts as one path:
 
 ```text
-coverage: 102 of 304 spec paths, 202 known gaps
+coverage: 115 of 304 spec paths, 189 known gaps
 ```
 
 ## How a path is written
@@ -59,7 +59,8 @@ when the file is not exactly that list:
   line names none, and a space before or after a path is part of the line;
 - a line stands twice, or out of that order.
 
-It exits 0 when the file is exact, and 2 when a cell or file cannot be read.
+It exits 0 when the file is exact, and 2 when a cell or file cannot be read
+or its report cannot be written.
 A unit test of the crate runs the same check over the real schema and cells,
 so `cargo test -p gateway-e2e` fails as well. A cell that uses a listed path
 removes its line. A new key of the schema adds a line, or comes with a cell.

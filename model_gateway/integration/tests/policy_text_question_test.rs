@@ -1,18 +1,5 @@
-//! Policy paths a request walks without allocating, pinned: the registry's
-//! questions whether some policy wants the request's text and whether a
-//! route keeps the request's body (the answer is kept where a policy is
-//! added or removed); the least-load decision, which
-//! allocates its eligible list and nothing else once it has dispatched to a
-//! worker; a request placed by a ring policy, which pays the ring's own
-//! lookup and nothing besides (prefix hash also its eligible list and its
-//! boundary list); a power-of-two, random or passthrough pick, which
-//! allocates nothing at all over a pool the draw covers; a keyed hit on a
-//! sticky pin, measured with no handle kept, which pays its namespaced key
-//! under the routing-key override and its eligible list in the manual
-//! policy, with the records of their metrics, and nothing besides; and the
-//! branch count of the manual, consistent-hashing and prefix-hash
-//! decisions, on a kept handle. A separate executable, so it can declare
-//! the counting allocator the pins need.
+//! No recorder is installed, so `force_on_this_thread` simulates the gateway retaining metric
+//! handles after installation.
 
 #![expect(
     clippy::print_stderr,
@@ -48,16 +35,12 @@ use smg_worker::{
 struct Counting;
 
 thread_local! {
-    /// The allocation calls of this thread while one of its pins measures,
-    /// `None` outside a measurement. A thread counts its own calls alone, so
-    /// neither the test harness nor a sibling test on another thread reaches
-    /// a pin's count. Const-initialised with no destructor, so reading it
-    /// inside the allocator allocates nothing and never runs a destructor.
+    /// `None` outside measurement. Const initialization and no destructor let the allocator read
+    /// this counter without allocating.
     static COUNTED: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Counts one allocation call on this thread while it measures; a thread
-/// whose local is gone (tearing down) counts nothing.
+/// Skip counting if the thread local is gone during teardown.
 fn count() {
     let _ = COUNTED.try_with(|counted| {
         if let Some(calls) = counted.get() {
@@ -88,19 +71,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The allocation calls `work` makes on this thread: nothing another thread
-/// does in the meantime is counted.
 fn allocations_during(work: impl FnOnce()) -> usize {
     COUNTED.with(|counted| counted.set(Some(0)));
     work();
     COUNTED.with(|counted| counted.replace(None)).unwrap_or(0)
 }
 
-/// A cache-aware default (text wanted, no eviction thread) and 64 models on
-/// hinted cache-aware policies of their own: a request's question allocates
-/// nothing, with and without a routing key and token ids, however many
-/// models are registered. So does the body question, which the HTTP
-/// router's content-blind dispatch asks of every request.
 #[test]
 fn a_request_asks_whether_text_is_wanted_without_allocating() {
     let registry = PolicyRegistry::with_override(
@@ -142,13 +118,6 @@ fn a_request_asks_whether_text_is_wanted_without_allocating() {
     );
 }
 
-/// Eight ready regular workers (no health checker behind them), each with a
-/// published report and requests in flight, under a least-load policy that
-/// has dispatched to every one of them: a decision allocates its eligible
-/// list and nothing else. The winner's credit finds its tally by a borrowed
-/// key; only a worker's first dispatch allocates the key. A report is
-/// published before every decision, so the credit of the one before is
-/// released and the tally holds at most one dispatch per worker.
 #[test]
 fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
     let policy = LeastLoadPolicy::new();
@@ -185,7 +154,6 @@ fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
         tokens: Some(&tokens),
         ..Default::default()
     };
-    // Every worker has been dispatched to: the tally knows each key.
     for _ in 0..64 {
         black_box(policy.select_worker(&workers, &info));
     }
@@ -197,8 +165,6 @@ fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
             black_box(policy.select_worker(&workers, &info));
         });
     }
-    // The eligible list is collected from a filter without a size hint: four
-    // indices, then eight, two blocks for this pool.
     assert_eq!(
         allocations,
         2 * decisions,
@@ -207,17 +173,6 @@ fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
     );
 }
 
-/// Eight ready regular workers (no health checker behind them) on a ring: a
-/// consistent-hashing request keyed by a session pays the ring's own lookup
-/// (the ring marks the workers it asked on the stack: no allocation) and
-/// nothing besides; a prefix-hash request of 1,024 tokens over the boundaries 64 and
-/// 256 pays one ring lookup (the deeper level's owner is under its load
-/// margin), its eligible list (a filter collected without a size hint: four
-/// entries, then eight) and its boundary list, and nothing besides. The
-/// translation of the ring's answer back to a position allocates nothing,
-/// prefix hash spells its ring key without a string, and the record of the
-/// branch metric is on a kept handle (as the gateway's threads keep them
-/// once the recorder is installed; the thread is told to here).
 #[test]
 fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
     force_on_this_thread(Some(true));
@@ -235,8 +190,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
         })
         .collect();
     let ring = Arc::new(HashRing::new(workers.iter().map(|worker| worker.url())));
-    // The ring's own cost per lookup, read on the ring alone: a keyed lookup
-    // marks the workers it asked on the stack and allocates nothing.
     let ring_lookup = allocations_during(|| {
         black_box(ring.find_healthy_url("session-0001", |_| true));
     });
@@ -259,7 +212,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
         hash_ring: Some(ring.clone()),
         ..Default::default()
     };
-    // A first request of each: whatever is set up once is set up now.
     assert!(consistent.select_worker(&workers, &keyed).is_some());
     assert!(prefix.select_worker(&workers, &prompt).is_some());
 
@@ -274,7 +226,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
             black_box(prefix.select_worker(&workers, &prompt));
         });
     }
-    // The branch metric's record is on a kept handle: no block of its own.
     let metric_record = 0;
     assert_eq!(
         consistent_allocations,
@@ -293,19 +244,10 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
     force_on_this_thread(None);
 }
 
-/// A branch recorder under the pin: the policy's name, the recorder, a
-/// branch label of the policy's own.
 type BranchRecord = (&'static str, fn(&'static str), &'static str);
 
-/// A policy's branch is counted on a kept handle: after a label's first
-/// sight on a thread, the record allocates nothing. The manual,
-/// consistent-hashing and prefix-hash recorders each built their counter's
-/// key per call, one block per request of every policy that counts its
-/// branch.
 #[test]
 fn a_policys_branch_is_counted_without_allocating() {
-    // Handles are kept once the process's recorder is installed; this binary
-    // installs none, so the thread is told to keep them, as the gateway's do.
     force_on_this_thread(Some(true));
     let records: [BranchRecord; 3] = [
         (
@@ -327,7 +269,6 @@ fn a_policys_branch_is_counted_without_allocating() {
     let allocations: Vec<(&str, usize)> = records
         .iter()
         .map(|&(policy, record, branch)| {
-            // The label's first record builds the handle and keeps it.
             record(branch);
             let allocations = allocations_during(|| {
                 for _ in 0..1_000 {
@@ -344,11 +285,6 @@ fn a_policys_branch_is_counted_without_allocating() {
     );
 }
 
-/// Eight ready regular workers with reports and in-flight requests, every
-/// one eligible, under a policy that has picked from the pool often enough to
-/// know every worker: a pick allocates nothing. Power-of-two draws its pair
-/// over the pool and credits the winner by a borrowed key; random draws its
-/// pick; passthrough takes the first eligible position.
 #[test]
 fn a_power_of_two_random_or_passthrough_pick_allocates_nothing() {
     let policies: [(&str, Box<dyn LoadBalancingPolicy>); 3] = [
@@ -397,8 +333,6 @@ fn a_power_of_two_random_or_passthrough_pick_allocates_nothing() {
         let picks = 1_000;
         let mut allocations = 0;
         for _ in 0..picks {
-            // A fresh report releases the last pick's credit, so the
-            // power-of-two tally holds at most one dispatch per worker.
             feed.publish(&reports);
             allocations += allocations_during(|| {
                 black_box(policy.select_worker(&workers, &info));
@@ -414,27 +348,10 @@ fn a_power_of_two_random_or_passthrough_pick_allocates_nothing() {
     );
 }
 
-/// What a keyed hit still pays once its key is read borrowed and the
-/// eligible list is built only to assign, per hit: under the routing-key
-/// override the namespaced key it formats (model, role and key in one
-/// string, the map's key) and the records of its metrics (blocks in the
-/// metrics layer, outside this path); in the manual policy its eligible list
-/// (a filter collected without a size hint: four indices, then eight) and
-/// the record of its branch metric. This pin keeps no handle on its thread,
-/// so a record builds its counter's key and counts here; on a kept handle,
-/// as the gateway's threads have it, the branch record is free (the branch
-/// pin above measures that). Recorded on the unchanged code as the hit's
-/// count less the key copy and the list, then held after the change.
 const OVERRIDE_HIT_BUDGET: usize = 5;
 
 const MANUAL_HIT_BUDGET: usize = 3;
 
-/// Eight ready regular workers (no health checker behind them) and sixteen
-/// conversations pinned once. A keyed hit under the routing-key override
-/// (delegating its assignments to a round-robin registry) pays its budget
-/// and nothing besides: the pin is read through the borrowed key, and no
-/// eligible list is built for a hit. A keyed hit in the manual policy pays
-/// its budget and nothing besides: its key is read borrowed too.
 #[test]
 fn a_keyed_hit_pays_its_key_under_the_override_and_its_eligible_list_in_manual() {
     let workers: Vec<Arc<dyn Worker>> = (0..8)

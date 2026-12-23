@@ -1,0 +1,34 @@
+shows: A request the policy's rate limit refuses frees the gateway's one slot, so each next request reaches the policy and not the gateway's 429.
+
+gateway:
+  # One slot and no queue: a slot a refusal kept would turn the next
+  # request into the gateway's 429 admission_queue_full.
+  args: [--max-concurrent-requests, "1", --queue-size, "0"]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: within, count: 2 }
+  - send: { as: over, count: 3 }
+
+expect:
+  - answers:
+      of: within
+      status: 200
+      worker: { a: 2 }
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      worker: { a: 0 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 3
+  # Every request passed the gateway's own limit.
+  - metric:
+      name: smg_http_rate_limit_total
+      labels: { result: allowed }
+      is: 5

@@ -1,5 +1,3 @@
-//! Test gateway parsers and SSE events with exact gRPC frames.
-
 use std::{pin::Pin, sync::atomic::Ordering, task::Poll, time::Duration};
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -40,9 +38,8 @@ use crate::routers::{
     },
 };
 
-/// A current-thread runtime for a test that drives its stream by hand: the
-/// metrics recorder is thread-local, so what the stream records is read on
-/// the thread that ran it.
+/// A current-thread runtime: the metrics recorder is thread-local, so a stream's records are read
+/// on the thread that ran it.
 pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -50,7 +47,6 @@ pub(super) fn runtime() -> tokio::runtime::Runtime {
         .expect("a current-thread runtime")
 }
 
-/// The next pull on `body`, polled once.
 pub(super) async fn pull(body: &mut DrivenBody) -> Poll<Option<Result<Bytes, std::io::Error>>> {
     std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *body).poll_next(cx))).await
 }
@@ -59,8 +55,6 @@ pub(crate) fn chunk(index: u32, text: &str) -> proto::GenerateResponse {
     chunk_of_ids(index, text.chars().map(u32::from).collect())
 }
 
-/// A chunk of raw token ids: an id that is no character (a surrogate) is one
-/// the character tokenizer cannot decode.
 pub(crate) fn chunk_of_ids(index: u32, token_ids: Vec<u32>) -> proto::GenerateResponse {
     proto::GenerateResponse {
         response: Some(GenerationEvent::Chunk(proto::GenerateStreamChunk {
@@ -72,7 +66,6 @@ pub(crate) fn chunk_of_ids(index: u32, token_ids: Vec<u32>) -> proto::GenerateRe
     }
 }
 
-/// A chunk that also reports one logprob per token.
 pub(super) fn chunk_with_logprobs(index: u32, text: &str) -> proto::GenerateResponse {
     let mut response = chunk(index, text);
     if let Some(GenerationEvent::Chunk(chunk)) = &mut response.response {
@@ -105,8 +98,6 @@ pub(super) fn complete_with_prompt(
     }
 }
 
-/// The mock server accepts the client connection. This test supplies the
-/// response frames and controls EOF.
 pub(crate) async fn scripted_stream(
     responses: Vec<proto::GenerateResponse>,
     grpc_status: &'static str,
@@ -121,8 +112,16 @@ pub(crate) async fn scripted_stream(
     (stream, server)
 }
 
-/// [`scripted_stream`] with the frames after `first` held back until `gate`
-/// fires: the processor sees the first engine output on its own.
+pub(crate) async fn status_stream(status: &tonic::Status) -> (ProtoStream, JoinHandle<()>) {
+    let mut trailers = status.metadata().clone().into_headers();
+    trailers.insert("grpc-status", HeaderValue::from(status.code() as i32));
+    let message = HeaderValue::from_str(status.message()).expect("a header-safe message");
+    trailers.insert("grpc-message", message);
+    let (client, server) = mock_client().await;
+    let frames = stream::iter([Ok(Frame::trailers(trailers))]);
+    (response_stream(frames, client), server)
+}
+
 pub(crate) async fn gated_stream(
     first: Vec<proto::GenerateResponse>,
     gate: oneshot::Receiver<()>,
@@ -132,11 +131,8 @@ pub(crate) async fn gated_stream(
     staged_stream(vec![(None, first), (Some(gate), rest)], grpc_status).await
 }
 
-/// The gRPC frames of one stage of a [`staged_stream`].
 type StageFrames = Vec<Result<Frame<Bytes>, tonic::Status>>;
 
-/// A stream whose frames come in stages, each stage's frames once its gate
-/// has opened (`None`: at once), the end with `grpc_status` after the last.
 pub(crate) async fn staged_stream(
     stages: Vec<(Option<oneshot::Receiver<()>>, Vec<proto::GenerateResponse>)>,
     grpc_status: &'static str,
@@ -164,7 +160,6 @@ pub(crate) async fn staged_stream(
     (response_stream(body, client), server)
 }
 
-/// One length-prefixed gRPC data frame carrying `response`.
 pub(super) fn data_frame<M: ProstMessage>(response: &M) -> Frame<Bytes> {
     let encoded = response.encode_to_vec();
     let mut frame = Vec::with_capacity(encoded.len() + 5);
@@ -174,14 +169,12 @@ pub(super) fn data_frame<M: ProstMessage>(response: &M) -> Frame<Bytes> {
     Frame::data(Bytes::from(frame))
 }
 
-/// The trailers frame that ends a gRPC response with `grpc_status`.
 pub(super) fn trailers_frame(grpc_status: &'static str) -> Frame<Bytes> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static(grpc_status));
     Frame::trailers(trailers)
 }
 
-/// A decoded gRPC response stream of `M` frames over `body`.
 pub(super) fn decoded_stream<M, S>(body: S) -> tonic::Streaming<M>
 where
     M: ProstMessage + Default + Send + 'static,
@@ -197,21 +190,15 @@ where
     )
 }
 
-/// A decoded response stream over `body`, owned by `client` as a worker
-/// stream that was never dispatched (nothing to cancel on drop).
 fn response_stream<S>(body: S, client: VllmEngineClient) -> ProtoStream
 where
     S: Stream<Item = Result<Frame<Bytes>, tonic::Status>> + Send + 'static,
 {
     let stream = AbortOnDropStream::new(decoded_stream(body), "eof-test".to_string(), client);
-    // No generation was sent to the mock, so there is nothing to cancel.
     stream.mark_completed();
     ProtoStream::Vllm(stream)
 }
 
-/// The mock worker a test's client connects to, as its URL and its server
-/// task. The test supplies the response frames itself; the server only
-/// accepts the connection.
 pub(super) async fn mock_worker_endpoint() -> (String, JoinHandle<()>) {
     mock_engine("eof-test").await
 }
@@ -266,6 +253,7 @@ pub(super) fn dispatch() -> context::DispatchMetadata {
         model: "eof-test".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
@@ -287,12 +275,6 @@ fn byte_fallback_tokenizer() -> Arc<dyn Tokenizer> {
 #[tokio::test]
 async fn byte_fallback_completion_sse_keeps_tail_and_exact_usage() {
     let tokenizer = byte_fallback_tokenizer();
-    // `t` streams at once. A <0xF2> after it that the end cuts is the start
-    // of a character the model never finished: nothing stands for it. A
-    // <0xA9> after it is a stray byte: the end releases its replacement
-    // character (batch decoding would rewrite `t` too, which the stream never
-    // does), and a stop on that character hides it. A run a later token
-    // closes renders as batch decoding does.
     for (ids, stop, expected) in [
         (vec![1, 2, 3], None, "t\u{FFFD} suffix"),
         (vec![1, 2], None, "t"),
@@ -381,8 +363,6 @@ async fn byte_fallback_completion_sse_keeps_tail_and_exact_usage() {
     }
 }
 
-/// The SSE events of a streamed completion of `request` over `frames`, read
-/// to the end of the body.
 async fn completion_events(
     frames: Vec<proto::GenerateResponse>,
     request: Value,
@@ -425,12 +405,7 @@ async fn completion_events(
     (wire, events)
 }
 
-/// Eight choices whose chunks come in the order 7, 2, 5, 0, 3, 6, 1, 4, each
-/// holding a character the stop `zz` may begin, and an engine that ends
-/// without a Complete: the held text goes out at the end in choice order, not
-/// in the order the chunks came in. Eight choices, so that a map's iteration
-/// order matches the choice order by chance in one run of forty thousand,
-/// not one in six.
+/// Eight choices, so a flush in a map's order matches choice order by chance once in 40,320 runs.
 #[tokio::test]
 async fn completion_open_choices_finish_in_choice_order_at_eof() {
     let (wire, events) = completion_events(
@@ -483,8 +458,6 @@ async fn completion_open_choices_finish_in_choice_order_at_eof() {
     );
 }
 
-/// A chunk for a choice index at or past the request's `n` is a decoding
-/// failure, as it is on the chat stream, not a choice the stream grows.
 #[tokio::test]
 async fn completion_chunk_for_a_choice_past_n_is_a_decoding_failure() {
     let (wire, events) = completion_events(
@@ -504,8 +477,6 @@ async fn completion_chunk_for_a_choice_past_n_is_a_decoding_failure() {
 
 #[tokio::test]
 async fn byte_fallback_generate_mid_run_stop_reports_gateway_stop() {
-    // `t` `t` then <0xF2>: the string stop `tt` closes at the second token,
-    // mid-run, not in the end-of-input tail; the response reports it.
     let tokenizer = byte_fallback_tokenizer();
     let mut terminal = complete(0, "length");
     if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
@@ -527,7 +498,7 @@ async fn byte_fallback_generate_mid_run_stop_reports_gateway_stop() {
             },
             dispatch(),
             &mut decoder,
-            false,
+            None,
             Instant::now(),
             metrics_labels::ENDPOINT_GENERATE,
         )
@@ -542,9 +513,6 @@ async fn byte_fallback_generate_mid_run_stop_reports_gateway_stop() {
 
 #[tokio::test]
 async fn byte_fallback_generate_stop_token_keeps_the_engine_matched_stop() {
-    // The engine finishes on a stop token (EOS or a request stop_token_ids
-    // entry): the local decoder stops on it too, without a string match, and
-    // the response keeps the engine's matched stop, the token id.
     let tokenizer = byte_fallback_tokenizer();
     let mut terminal = complete(0, "stop");
     if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
@@ -567,7 +535,7 @@ async fn byte_fallback_generate_stop_token_keeps_the_engine_matched_stop() {
             },
             dispatch(),
             &mut decoder,
-            false,
+            None,
             Instant::now(),
             metrics_labels::ENDPOINT_GENERATE,
         )
@@ -583,8 +551,6 @@ async fn byte_fallback_generate_stop_token_keeps_the_engine_matched_stop() {
 #[tokio::test]
 async fn byte_fallback_generate_eof_reports_gateway_stop() {
     let tokenizer = byte_fallback_tokenizer();
-    // `t`, then a stray <0xA9> the end releases as a replacement character:
-    // the stop on that character is the gateway's, found in the tail.
     let mut terminal = complete(0, "length");
     if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
         complete.output_ids = vec![1, 4];
@@ -605,7 +571,7 @@ async fn byte_fallback_generate_eof_reports_gateway_stop() {
             },
             dispatch(),
             &mut decoder,
-            false,
+            None,
             Instant::now(),
             metrics_labels::ENDPOINT_GENERATE,
         )
@@ -618,11 +584,68 @@ async fn byte_fallback_generate_eof_reports_gateway_stop() {
     assert_eq!(wire["meta_info"]["matched_stop"], "�");
 }
 
+#[tokio::test]
+async fn generate_choices_each_carry_the_whole_prompt_beside_partial_prompt_logprobs() {
+    let terminal = |index| {
+        let mut terminal = complete_with_prompt(index, "stop", 4);
+        if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
+            complete.input_logprobs = Some(proto::InputLogProbs {
+                token_logprobs: vec![
+                    proto::InputTokenLogProb { value: None },
+                    proto::InputTokenLogProb { value: Some(-0.5) },
+                ],
+                token_ids: vec![12, 13],
+                top_logprobs: Vec::new(),
+            });
+        }
+        terminal
+    };
+    let (stream, server) = scripted_stream(vec![terminal(0), terminal(1)], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+    let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
+    let request: openai_protocol::generate::GenerateRequest = serde_json::from_value(json!({
+        "input_ids": [10, 11, 12, 13],
+        "return_logprob": true,
+        "logprob_start_len": 2,
+        "return_prompt_token_ids": true,
+        "sampling_params": {"n": 2},
+    }))
+    .expect("generate request");
+    let mut spec = GenerateResponseSpec::from(&request);
+    let ids: Arc<[u32]> = Arc::from([10, 11, 12, 13]);
+    spec.input_ids = Some(Arc::clone(&ids));
+    let responses = ResponseProcessor::new()
+        .process_non_streaming_generate_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            dispatch(),
+            &mut decoder,
+            Some(&spec),
+            Instant::now(),
+            metrics_labels::ENDPOINT_GENERATE,
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(responses.len(), 2, "one answer per choice");
+    for response in &responses {
+        let echoed = response.prompt_token_ids.as_ref().expect("the echo");
+        assert!(Arc::ptr_eq(echoed, &ids), "the spec's list, not a copy");
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["prompt_token_ids"], json!([10, 11, 12, 13]));
+        assert_eq!(
+            wire["meta_info"]["input_token_logprobs"],
+            json!([[null, 12.0], [-0.5, 13.0]])
+        );
+    }
+}
+
 pub(super) fn chat_spec(with_tools: bool) -> ChatResponseSpec {
     chat_spec_with(with_tools, None, if with_tools { "json" } else { "qwen3" })
 }
 
-/// [`chat_spec`] with a `tool_choice` (`"required"`, a named function, ...).
 fn chat_spec_with(with_tools: bool, tool_choice: Option<Value>, format: &str) -> ChatResponseSpec {
     let mut request = serde_json::json!({
         "model": "eof-test", "messages": [], "stream": true,
@@ -660,10 +683,8 @@ pub(super) async fn collect_events(mut rx: SseReceiver) -> Vec<Value> {
     events
 }
 
-/// A Messages answer to `frames` over a scripted stream, under `spec` and
-/// its assigned format: the SSE events of the streaming path, or the content blocks
-/// of the unary one, as JSON values. The streaming path's events are
-/// collected beside the processor (the SSE channel is bounded).
+/// The streaming path's events are collected beside the processor because the SSE channel is
+/// bounded.
 async fn messages_answer(
     frames: Vec<proto::GenerateResponse>,
     spec: MessagesResponseSpec,
@@ -715,8 +736,6 @@ async fn messages_answer(
     answer
 }
 
-/// The thinking and the text of a Messages answer, each joined from its
-/// pieces: the deltas of a stream's events, the blocks of a unary answer.
 fn thinking_and_text(answer: &[Value], streaming: bool) -> (String, String) {
     let joined = |field: &str| -> String {
         answer
@@ -789,11 +808,6 @@ fn byte_fallback_eof_frames(ids: &[u32]) -> Vec<proto::GenerateResponse> {
     vec![chunk, terminal]
 }
 
-/// The streams whose end holds a byte after `t` when the limit ends them:
-/// (ids, the text on the wire, whether the end releases a tail delta). A stray
-/// <0xA9> ends as its replacement character, sent before the finish; a <0xF2>
-/// the limit cut is the start of a character the model never finished, and
-/// nothing stands for it.
 const BYTE_FALLBACK_EOF_CASES: [(&[u32], &str, bool); 2] =
     [(&[1, 4], "t\u{FFFD}", true), (&[1, 2], "t", false)];
 
@@ -878,9 +892,6 @@ async fn byte_fallback_messages_eof_emits_exact_text_before_block_stop() {
     }
 }
 
-/// What the stop decoder streams for `ids` on its own (complete characters as
-/// they close, a stray byte at the end as its replacement character, nothing
-/// for a character the end cut): the gateway must put exactly this on the wire.
 fn streamed_text(tokenizer: &Arc<dyn Tokenizer>, ids: &[u32]) -> String {
     let mut decoder = StopSequenceDecoder::new(
         tokenizer.clone(),
@@ -911,7 +922,7 @@ fn byte_fallback_chunks(ids: &[u32]) -> Vec<proto::GenerateResponse> {
         .collect()
 }
 
-fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
+pub(super) fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     for byte in 0u32..=255 {
@@ -934,8 +945,6 @@ pub(crate) fn response_processor() -> ResponseProcessor {
     ResponseProcessor::new()
 }
 
-/// The Messages response spec of a plain text turn: thinking on or off, no
-/// tools, no stops. The streaming tests that want nothing else build theirs here.
 pub(crate) fn messages_spec(thinking: bool) -> MessagesResponseSpec {
     let mut body = serde_json::json!({"model":"eof-test","messages":[],"max_tokens":4096});
     if thinking {
@@ -970,8 +979,6 @@ async fn byte_fallback_chat_transport_eof_preserves_text_without_finish() {
             let events = collect_events(rx).await;
             server.abort();
             assert_eq!(result.is_ok(), status == "0", "{result:?}");
-            // `t` streamed with its chunk either way; the unfinished byte is
-            // released only by a clean end of input, never by a cut.
             assert_eq!(
                 chat_text(&events, 0, "content"),
                 if status == "0" {
@@ -1069,8 +1076,6 @@ async fn byte_fallback_messages_transport_eof_preserves_text_without_input_usage
             .iter()
             .find(|event| event["type"] == "message_delta")
             .unwrap();
-        // Messages already closes its public lifecycle on EOF, but only
-        // Complete supplies an authoritative input count.
         assert!(
             final_delta["usage"]["input_tokens"].is_null(),
             "{final_delta}"
@@ -1113,8 +1118,6 @@ async fn byte_fallback_messages_transport_eof_reports_local_stop_with_the_chunk_
         .unwrap();
     assert_eq!(final_delta["delta"]["stop_reason"], "stop_sequence");
     assert_eq!(final_delta["delta"]["stop_sequence"], "é");
-    // The gateway's own stop closed the message with the counts of the chunk
-    // it matched in (these frames carry none), as settled as a Complete's.
     assert_eq!(final_delta["usage"]["input_tokens"], 0, "{final_delta}");
 }
 
@@ -1203,8 +1206,6 @@ async fn byte_fallback_completion_transport_eof_reports_local_stop_without_compl
                 .iter()
                 .filter_map(|event| event["choices"][0]["text"].as_str())
                 .collect();
-            // The stop fires as soon as its character is complete, before the
-            // stream ends either way: text, suffix and finish are the same.
             assert_eq!(text, format!("{prefix}requested-suffix"));
             let finishes: Vec<_> = events
                 .iter()
@@ -1212,9 +1213,6 @@ async fn byte_fallback_completion_transport_eof_reports_local_stop_without_compl
                 .collect();
             assert_eq!(finishes, ["stop"], "{events:?}");
             if status == "0" {
-                // The gateway's own stop closed the choice with the counts of
-                // the chunk it matched in (these frames carry none), as
-                // settled as a Complete's.
                 let outcome = result.unwrap();
                 assert!(outcome.saw_complete);
                 assert_eq!(outcome.prompt_tokens, 0);
@@ -1370,10 +1368,6 @@ async fn non_byte_fallback_held_stop_keeps_original_reasoning_accounting() {
 
 #[tokio::test]
 async fn byte_fallback_unary_malformed_tail_retains_canonical_reasoning() {
-    // A malformed final byte: batch decoding turns "de" + the byte into three
-    // replacement characters. The response keeps "de" and ends with one for a
-    // stray <0xA9>, with nothing for a <0xF2> the limit cut (the start of a
-    // character the model never finished).
     let tokenizer = byte_fallback_reasoning_tokenizer();
     for (last, expected) in [(0xA9, "de\u{FFFD}"), (0xF2, "de")] {
         let ids = [
@@ -1407,7 +1401,6 @@ async fn byte_fallback_unary_malformed_tail_retains_canonical_reasoning() {
             .await
             .unwrap();
         assert_eq!(choice.message.reasoning_content.as_deref(), Some("ab"));
-        // "de" streams as it decodes; batch decoding would rewrite it as well.
         assert_eq!(
             choice.message.content.as_deref(),
             Some(expected),
@@ -1418,8 +1411,6 @@ async fn byte_fallback_unary_malformed_tail_retains_canonical_reasoning() {
 
 #[tokio::test]
 async fn chat_role_chunk_goes_out_on_the_first_engine_output() {
-    // The engine's first output carries nothing visible (as a special token the
-    // decoder skips does); the first visible text is held back behind the gate.
     let (gate_tx, gate_rx) = oneshot::channel();
     let (stream, server) = gated_stream(
         vec![chunk(0, "")],
@@ -1448,8 +1439,6 @@ async fn chat_role_chunk_goes_out_on_the_first_engine_output() {
         drop(tx);
         result
     });
-    // The role chunk opens the choice on the engine's first output, not on
-    // its first visible text one step later.
     let first = timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("the role chunk arrives before any visible text")
@@ -1459,8 +1448,6 @@ async fn chat_role_chunk_goes_out_on_the_first_engine_output() {
     let data = text.trim().strip_prefix("data: ").expect("SSE data line");
     let event: Value = serde_json::from_str(data).expect("SSE JSON");
     assert_eq!(event["choices"][0]["delta"]["role"], "assistant");
-    // The role chunk carries an empty content, the shape the engines' own
-    // servers send (role once, content ""), not a null.
     assert_eq!(event["choices"][0]["delta"]["content"], "");
     gate_tx.send(()).expect("open the gate");
     let events = collect_events(rx).await;
@@ -1469,8 +1456,6 @@ async fn chat_role_chunk_goes_out_on_the_first_engine_output() {
     server.abort();
 }
 
-/// Per choice, the role and finish reason of each of its deltas, in stream
-/// order.
 pub(crate) fn choice_trail(events: &[Value], index: u32) -> Vec<(Option<&str>, Option<&str>)> {
     events
         .iter()
@@ -1488,9 +1473,6 @@ pub(crate) fn choice_trail(events: &[Value], index: u32) -> Vec<(Option<&str>, O
 
 #[tokio::test]
 async fn chat_lone_complete_opens_the_choice_before_its_finish() {
-    // The engine's only output for the choice is its Complete (a completion
-    // with no tokens): the role chunk still opens the choice and the finish
-    // chunk ends it, as when a first Chunk opens it.
     let (result, events) = chat_events(vec![complete(0, "stop")], false, "0").await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
@@ -1503,8 +1485,6 @@ async fn chat_lone_complete_opens_the_choice_before_its_finish() {
 
 #[tokio::test]
 async fn chat_lone_complete_opens_its_choice_among_others() {
-    // One of two choices produces no tokens: its Complete opens it, the other
-    // choice's stream is as before, and no choice gets its role twice.
     let (result, events) = chat_events(
         vec![chunk(0, "hi"), complete(0, "stop"), complete(1, "stop")],
         false,
@@ -1531,9 +1511,6 @@ async fn chat_lone_complete_opens_its_choice_among_others() {
 
 #[tokio::test]
 async fn the_rendered_prompt_rides_the_first_opening_chunk_alone() {
-    // Two choices open, the second one first: the chunk that opens it is the
-    // stream's first and carries the prompt the request asked back; the chunk
-    // that opens the other choice carries none, and no later chunk does.
     let mut spec = chat_spec(false);
     spec.prompt_text = Some("user: hi\nassistant: ".to_string());
     let (result, events) = chat_events_with_spec(
@@ -1564,8 +1541,6 @@ async fn the_rendered_prompt_rides_the_first_opening_chunk_alone() {
             .all(|event| event.get("prompt_text").is_none()),
         "{events:?}"
     );
-    // The chunk with the prompt opens its choice with the whole opening
-    // delta, as the chunk that opens the other choice does.
     let plain_opener = events[1..]
         .iter()
         .find(|event| event["choices"][0]["index"] == 0)
@@ -1576,16 +1551,8 @@ async fn the_rendered_prompt_rides_the_first_opening_chunk_alone() {
     );
 }
 
-/// The rendered prompt's chunk is a frame of its own, the body's first, and
-/// the first token's frame behind it still reaches the connection before the
-/// reading runs on into a burst: the body yields for its first frame alone,
-/// so the reading yields twice at the first token's hand-off and the
-/// connection's next pull is pending. With one yield that pull would run the
-/// reading on through the engine messages ready behind the first token and
-/// return the burst's frame instead. A first token's frame that reaches the
-/// flush bound leaves from inside its turn, and is handed off as the small
-/// one is. Behind a first output that writes no byte the prompt's frame has
-/// left where it was sent, so it does not pass for the first token's frame.
+/// With one yield at the first token's hand-off, the connection's next pull would run the reading
+/// on through the burst and return its frame; the reading must yield twice.
 #[tokio::test]
 async fn the_first_tokens_frame_behind_the_prompts_is_pending_before_the_burst_is_read() {
     for mut script in [
@@ -1593,8 +1560,6 @@ async fn the_first_tokens_frame_behind_the_prompts_is_pending_before_the_burst_i
         vec![chunk(0, &"a".repeat(CHUNK_FLUSH_BYTES))],
         vec![chunk_of_ids(0, Vec::new()), chunk(0, "a")],
     ] {
-        // The chunks are ready at once: the first token, then a burst
-        // behind it.
         script.extend([
             chunk(0, "b"),
             chunk(0, "c"),
@@ -1622,8 +1587,6 @@ async fn the_first_tokens_frame_behind_the_prompts_is_pending_before_the_burst_i
             ReadingEnd::Complete
         };
         let mut body = DrivenBody::new(Box::pin(reading), rx);
-        // The prompt's chunk (the body's own yield follows it), then the first
-        // token's frame.
         let mut frames = Vec::new();
         loop {
             let frame = body
@@ -1652,9 +1615,8 @@ async fn the_first_tokens_frame_behind_the_prompts_is_pending_before_the_burst_i
             !frames[1].contains("prompt_text"),
             "the first token's frame carries no prompt: {frames:?}"
         );
-        // The pull after it: pending, so the connection writes the first
-        // token's frame before the reading runs on. With one yield at the
-        // hand-off it is the burst's frame.
+        // The pull after the first token's frame must be pending so the connection writes that
+        // frame before the reading runs on; with one yield it is the burst's frame.
         let next = pull(&mut body).await;
         assert!(
             next.is_pending(),
@@ -1678,9 +1640,6 @@ async fn the_first_tokens_frame_behind_the_prompts_is_pending_before_the_burst_i
 
 #[tokio::test]
 async fn chat_lone_complete_role_chunk_reports_the_completes_usage() {
-    // With continuous usage, the role chunk a lone Complete opens the choice
-    // with carries the Complete's counts, as a first Chunk's carries that
-    // chunk's: the prompt is known by the time the choice opens.
     let request = serde_json::json!({
         "model": "eof-test", "messages": [], "stream": true,
         "stream_options": {"include_usage": true, "continuous_usage_stats": true}
@@ -1739,11 +1698,6 @@ async fn chat_eof_preserves_reasoning_and_normal_tails_per_choice() {
     }
 }
 
-/// A stream carries `role` once, in the first delta the OpenAI API opens a
-/// text stream with (`{"role": "assistant", "content": "", "refusal": null}`,
-/// whether the model then answers with text, reasoning or a tool call it
-/// chose itself); later deltas carry neither the role nor a
-/// `reasoning_content: null` placeholder.
 #[tokio::test]
 async fn chat_stream_sends_role_once_in_an_empty_first_content_delta() {
     let text = vec![chunk(0, "Hi"), chunk(0, "!"), complete(0, "stop")];
@@ -1790,10 +1744,6 @@ async fn chat_stream_sends_role_once_in_an_empty_first_content_delta() {
     }
 }
 
-/// A request that forces a tool call (`tool_choice: "required"`, a named
-/// function) opens as the OpenAI API opens a tool-call stream:
-/// `{"role": "assistant", "content": null}`, no `refusal`; the opening chunk
-/// still goes out on the engine's first output.
 #[tokio::test]
 async fn chat_stream_opens_a_forced_tool_call_with_a_null_content() {
     for tool_choice in [
@@ -1881,14 +1831,9 @@ async fn chat_eof_tail_passes_through_buffered_tool_text_in_order() {
         .all(|event| event["choices"][0]["delta"]["tool_calls"].is_null()));
 }
 
-/// The Kimi K3 parsers on an output `max_tokens` cuts inside the turn's closing
-/// structure: no marker reaches the content, streamed or whole.
 #[tokio::test]
 async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_content() {
-    // Thinking off: the prompt opened the response channel; the model answers and
-    // closes the turn, one marker a token. Cut after 8 of the 10 tokens the client
-    // used to receive `Pong.<|close|>message` (smg-lab #115); after 6, and at the
-    // natural end, `Pong.`.
+    // Cut after 6 or 8 of the 9 tokens, or at the natural end, the client gets `Pong.` alone.
     let tokens = [
         "P",
         "ong",
@@ -1915,7 +1860,6 @@ async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_conte
                 false,
             )
         };
-        // Streamed, a chunk per token.
         let mut frames: Vec<_> = tokens[..cut].iter().map(|token| chunk(0, token)).collect();
         frames.push(complete(0, finish));
         let (stream, server) = scripted_stream(frames, "0").await;
@@ -1948,7 +1892,6 @@ async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_conte
                 .any(|event| event["choices"][0]["finish_reason"] == finish),
             "{events:?}"
         );
-        // Whole, the non-streaming path.
         let mut last = complete(0, finish);
         if let Some(GenerationEvent::Complete(complete)) = &mut last.response {
             complete.output_ids = text.chars().map(u32::from).collect();
@@ -1995,8 +1938,6 @@ async fn chat_stream_error_does_not_flush_a_success_tail() {
         .all(|event| event["choices"][0]["finish_reason"].is_null()));
 }
 
-/// Token logprobs reach the client on reasoning deltas as they do on content
-/// deltas: a chunk whose text is all reasoning carries its logprobs there.
 #[tokio::test]
 async fn chat_stream_keeps_logprobs_on_reasoning_deltas() {
     let (result, events) = chat_events(
@@ -2033,9 +1974,6 @@ async fn chat_stream_keeps_logprobs_on_reasoning_deltas() {
     assert!(with_text >= 2, "{events:?}");
 }
 
-/// For each event of choice 0 that carries logprobs: what its delta carries
-/// (`reasoning`, `content`, `tool_calls` or `empty`) and the tokens of the
-/// entries, joined.
 pub(super) fn logprob_carriers(events: &[Value]) -> Vec<(&'static str, String)> {
     events
         .iter()
@@ -2064,10 +2002,6 @@ pub(super) fn logprob_carriers(events: &[Value]) -> Vec<(&'static str, String)> 
         .collect()
 }
 
-/// A chunk whose text makes no delta (the thinking opener alone, which the
-/// reasoning parser consumes) still carries its logprobs, on a chunk with an
-/// empty delta, as the engine's own server sends a step whose text made
-/// none: the stream carries every generated token's entry once, in order.
 #[tokio::test]
 async fn chat_stream_carries_a_held_chunks_logprobs_on_an_empty_delta() {
     let (result, events) = chat_events(
@@ -2093,8 +2027,6 @@ async fn chat_stream_carries_a_held_chunks_logprobs_on_an_empty_delta() {
     );
 }
 
-/// A chunk the tool parser turns into tool-call deltas carries its logprobs
-/// on the first of them, as a content chunk does on its content delta.
 #[tokio::test]
 async fn chat_stream_keeps_logprobs_on_tool_call_deltas() {
     let frames = vec![
@@ -2135,12 +2067,6 @@ async fn chat_stream_keeps_logprobs_on_tool_call_deltas() {
     );
 }
 
-/// A unary response's logprobs are the engine's: one entry per generated
-/// token in order, as the engine's own server returns them. The reasoning
-/// and its delimiters, the content, and the tokens past the stop sequence
-/// the gateway matched (generated and counted by the engine all the same)
-/// are in the list, as the engine counted them; a stream stops sending at the
-/// stop it matched, and each path matches its own `usage.completion_tokens`.
 #[tokio::test]
 async fn chat_unary_logprobs_cover_every_generated_token() {
     let text = "<think>why</think>okSTOPmore";
@@ -2196,9 +2122,6 @@ async fn chat_unary_logprobs_cover_every_generated_token() {
     assert_eq!(logprobs, every_token);
 }
 
-/// A unary response of reasoning and a tool call, with no content, keeps the
-/// engine's whole list too (it kept none while the list was cut to the
-/// content's tokens).
 #[tokio::test]
 async fn chat_unary_logprobs_of_a_tool_call_answer_cover_every_generated_token() {
     let text = r#"<think>why</think><tool_call>{"name":"lookup","arguments":{}}</tool_call>"#;
@@ -2319,15 +2242,10 @@ async fn chat_usage_chunk_excludes_unbilled_prompt_tokens() {
     }
 }
 
-/// The engine on this path does not count reasoning tokens; the gateway's
-/// reasoning parser does, and reports them whenever it ran (zero included),
-/// as an engine with a reasoning parser does.
 #[tokio::test]
 async fn chat_usage_counts_the_tokens_the_reasoning_parser_split_off() {
     for (texts, reasoning, expected) in [
         (vec!["<think>", "ab", "</think>", "de"], "ab", 2),
-        // Both delimiters in the reasoning chunk, alone and with content:
-        // they are not reasoning tokens.
         (vec!["<think>ab</think>", "de"], "ab", 2),
         (vec!["<think>ab</think>de"], "ab", 2),
         (vec!["hi"], "", 0),
@@ -2369,9 +2287,6 @@ async fn chat_usage_counts_the_tokens_the_reasoning_parser_split_off() {
             usage["completion_tokens_details"]["reasoning_tokens"], expected,
             "{usage}"
         );
-        // The continuous usage never counts fewer reasoning tokens than the
-        // chunk before it: the content chunk after a crossed delimiter agrees
-        // with the reasoning chunk of its frame.
         let mut last = 0;
         for event in &events {
             if let Some(count) =
@@ -2418,7 +2333,6 @@ async fn messages_eof_emits_thinking_tail_before_block_stop() {
             .iter()
             .filter_map(|event| event["type"].as_str())
             .collect();
-        // The tail, then the block's signature, then the stop.
         assert_eq!(
             types,
             [
@@ -2434,8 +2348,6 @@ async fn messages_eof_emits_thinking_tail_before_block_stop() {
         );
         assert_eq!(events[1]["content_block"]["type"], "thinking");
         assert_eq!(events[4]["delta"]["type"], "signature_delta");
-        // The engine's `length` after 17 tokens of a 4096-token budget is the
-        // window's; an EOF without a Complete ends the turn.
         assert_eq!(
             events[6]["delta"]["stop_reason"],
             if send_complete {
@@ -2447,9 +2359,6 @@ async fn messages_eof_emits_thinking_tail_before_block_stop() {
     }
 }
 
-/// A Messages stream the engine stops on its own stop token (the matched id
-/// of the EOS) ends the turn, as the whole message does; one a stop sequence
-/// of the request's stops (the matched string) is `stop_sequence`, naming it.
 #[tokio::test]
 async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
     use smg_grpc_client::vllm_engine::proto::generate_complete::MatchedStop;
@@ -2483,6 +2392,7 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
             chat_tools: Vec::new().into(),
             stop_sequences: Some(StringOrArray::Array(vec!["###".to_string()])),
             symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: false,
         };
         let result = processor()
@@ -2512,9 +2422,6 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
     }
 }
 
-/// A Messages response to `text` through the `qwen3_tagged` tool parser, which
-/// reports a call's name before its arguments: the type of each content block
-/// and the stop reason.
 async fn qwen3_tagged_messages(text: &str, finish: &str, stream: bool) -> (Vec<String>, String) {
     let request = serde_json::from_value::<messages::CreateMessageRequest>(serde_json::json!({
         "model": "eof-test", "max_tokens": 16,
@@ -2526,8 +2433,6 @@ async fn qwen3_tagged_messages(text: &str, finish: &str, stream: bool) -> (Vec<S
     let mut last = complete(0, finish);
     if let Some(GenerationEvent::Complete(complete)) = &mut last.response {
         complete.output_ids = text.chars().map(u32::from).collect();
-        // The engine's count is the output's: a `length` finish past the
-        // request's budget of 16 is the budget's, not the window's.
         complete.completion_tokens = complete.output_ids.len() as u32;
     }
     let (grpc_stream, server) = scripted_stream(vec![chunk(0, text), last], "0").await;
@@ -2585,8 +2490,6 @@ async fn qwen3_tagged_messages(text: &str, finish: &str, stream: bool) -> (Vec<S
 
 #[tokio::test]
 async fn messages_truncated_after_a_tool_call_starts_stop_at_max_tokens() {
-    // The output ends inside a call the parser already named, or after a
-    // whole call. Only an output that finished calls a tool.
     let cut = "<tool_call>\n<function=lookup>\n<parameter=city>\nPar";
     let whole = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>\nThen";
     for (text, stream) in [(cut, true), (whole, true), (whole, false)] {
@@ -2661,8 +2564,6 @@ async fn deepseek_usage_rides_on_the_last_finish_chunk() {
                 last["usage"]["prompt_tokens_details"]["cached_tokens"],
                 8.min(10 - unbilled)
             );
-            // The six tokens of `reason` per choice, split out of the one
-            // chunk by the gateway's reasoning parser.
             assert_eq!(
                 last["usage"]["completion_tokens_details"]["reasoning_tokens"],
                 6 * choices
@@ -2721,7 +2622,6 @@ async fn deepseek_does_not_emit_aggregate_usage_without_complete_frames() {
     }
 }
 
-/// The content block starts and stops from `messages_blocks_and_inputs`.
 async fn messages_blocks(
     format: &str,
     tool_choice: Option<messages::ToolChoice>,
@@ -2733,11 +2633,6 @@ async fn messages_blocks(
         .0
 }
 
-/// The content block starts and stops of a Messages stream of `texts`, and
-/// the input of each `tool_use` block joined from its `input_json_delta`s as
-/// a client SDK builds it (the joined text if it is not complete JSON). A
-/// block starts only when none is open, and every delta goes to the open
-/// block and matches its type.
 async fn messages_blocks_and_inputs(
     format: &str,
     tool_choice: Option<messages::ToolChoice>,
@@ -2837,7 +2732,6 @@ fn delta_tool_calls(events: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// A streamed function call has one start and any number of argument deltas.
 fn assert_lookup_argument(events: &[Value], input: Value) {
     let calls = delta_tool_calls(events);
     assert!(!calls.is_empty(), "{events:?}");
@@ -2856,10 +2750,6 @@ fn assert_lookup_argument(events: &[Value], input: Value) {
     assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), input);
 }
 
-/// Streams `output` through the qwen tool and reasoning parsers with the
-/// reasoning already in the prefill, for a chat request that offers the
-/// `lookup` tool under `tool_choice`: the SSE events of the stream, which
-/// must end without an error.
 async fn prefilled_reasoning_tool_events(tool_choice: Value, output: &str) -> Vec<Value> {
     let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "model":"test-model", "messages":[], "separate_reasoning":true,
@@ -3263,8 +3153,6 @@ plan<|tool_call>call:lookup{q:<|"|>Paris<|"|>}<tool_call|>"#;
 
 #[tokio::test]
 async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
-    // `</think>` ends reasoning without text, and the arguments of a specific
-    // tool follow in the next chunk.
     let tool = messages::ToolChoice::Tool {
         name: "lookup".to_string(),
         disable_parallel_tool_use: None,
@@ -3284,7 +3172,6 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
             "stop 1",
         ]
     );
-    // A reasoning parser that enters reasoning again after text.
     assert_eq!(
         messages_blocks(
             "deepseek_v4.1",
@@ -3312,8 +3199,6 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
             "stop 3",
         ]
     );
-    // A brace between two thoughts is literal content. It keeps its place
-    // before the second thinking block, even when the following chunk opens it.
     assert_eq!(
         messages_blocks(
             "deepseek_v4.1",
@@ -3335,8 +3220,6 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
 
 #[tokio::test]
 async fn messages_tool_arguments_precede_text_in_the_same_chunk() {
-    // With multi-token chunks, qwen3_tagged returns the arguments that finish a
-    // call together with the text after the call.
     let (blocks, inputs) = messages_blocks_and_inputs(
         "qwen3_tagged",
         None,
@@ -3417,8 +3300,6 @@ async fn messages_keep_reasoning_and_function_arguments_in_separate_blocks() {
     );
     assert_eq!(inputs, [serde_json::json!({})]);
 
-    // A thinking marker inside a tool parameter belongs to the argument.
-    // Splitting the marker across chunks leaves the open tool block intact.
     for (texts, input) in [
         (
             [
@@ -3443,10 +3324,6 @@ async fn messages_keep_reasoning_and_function_arguments_in_separate_blocks() {
     }
 }
 
-// ── A stream the engine ends before completion ─────────────────────────────
-
-/// A stream the engine ends with `status` after `responses`: what a worker
-/// that goes away mid-stream looks like from the gateway's side.
 async fn cut_stream(
     responses: Vec<proto::GenerateResponse>,
     status: tonic::Status,
@@ -3461,7 +3338,6 @@ async fn cut_stream(
     (stream, server)
 }
 
-/// What a connection to the engine that breaks mid-stream surfaces as.
 fn connection_lost() -> tonic::Status {
     tonic::Status::internal("h2 protocol error: error reading a body from connection")
 }
@@ -3499,7 +3375,6 @@ async fn messages_stream_cut_keeps_upstream_failure_and_does_not_finish_decoding
     assert!(events.iter().all(|event| event["type"] != "message_stop"));
 }
 
-/// A worker whose breaker opens on the first failure.
 fn breaker_worker() -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("http://engine-under-test:8000")
@@ -3548,13 +3423,9 @@ async fn chat_stream_cut_by_the_engine_is_an_upstream_failure_with_the_tokens_so
         }
         other => panic!("an upstream failure, not {other:?}"),
     }
-    // What the engine produced before the failure went out.
     assert_eq!(chat_text(&events, 0, "content"), "Hel");
 }
 
-/// A chat stream of one chunk that the engine ends with `status`, through
-/// `process_streaming_response`: the SSE frames the client read, and the
-/// worker the stream was read from (its breaker opens on the first failure).
 async fn frames_of_a_chat_stream_cut_with(status: tonic::Status) -> (Vec<String>, Arc<dyn Worker>) {
     let (stream, server) = cut_stream(vec![chunk(0, "Hi")], status).await;
     let worker = breaker_worker();
@@ -3597,7 +3468,6 @@ async fn frames_of_a_chat_stream_cut_with(status: tonic::Status) -> (Vec<String>
     (frames, worker)
 }
 
-/// The error event that ends a cut stream, which `[DONE]` follows.
 fn error_event_before_done(frames: &[String]) -> Value {
     let [.., error, done] = frames else {
         panic!("an error event and [DONE]: {frames:?}");
@@ -3611,15 +3481,12 @@ fn error_event_before_done(frames: &[String]) -> Value {
 async fn chat_stream_cut_by_the_engine_ends_with_a_stream_error_event_then_done() {
     let (frames, worker) = frames_of_a_chat_stream_cut_with(connection_lost()).await;
 
-    // The response ends with the error event, typed as the engine's failure,
-    // then [DONE], the shape clients already parse.
     let error = error_event_before_done(&frames);
     assert_eq!(error["error"]["type"], "stream_error");
     assert_eq!(
         error["error"]["message"],
         "Stream error: h2 protocol error: error reading a body from connection"
     );
-    // The worker that ended the stream is charged the failure.
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 }
 
@@ -3630,8 +3497,6 @@ async fn chat_stream_the_engine_rejects_after_its_first_chunk_is_the_requests_fa
     ))
     .await;
 
-    // The event is typed as a failed dispatch of the same status would have
-    // been, and the worker, which did nothing wrong, is not charged.
     let error = error_event_before_done(&frames);
     assert_eq!(error["error"]["type"], "invalid_request_error");
     assert_eq!(
@@ -3641,9 +3506,6 @@ async fn chat_stream_the_engine_rejects_after_its_first_chunk_is_the_requests_fa
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 }
 
-/// The load guards a processor is handed ride on the body it builds: the
-/// worker stays loaded after the processor returns, read to the end or
-/// dropped unread, and is unloaded when the body goes.
 #[tokio::test]
 async fn the_load_guards_of_a_chat_stream_go_with_its_body() {
     for read_to_the_end in [true, false] {
@@ -3697,8 +3559,6 @@ async fn the_load_guards_of_a_chat_stream_go_with_its_body() {
     }
 }
 
-/// A completion stream refused before its first frame (the execution result
-/// is no stream) carries its load guards on the refusal's body all the same.
 #[tokio::test]
 async fn the_load_guards_of_a_completion_stream_refused_before_its_first_frame_go_with_its_body() {
     let worker = breaker_worker();
@@ -3744,13 +3604,11 @@ async fn the_load_guards_of_a_completion_stream_refused_before_its_first_frame_g
     assert_eq!(worker.load(), 0, "the body took the guards with it");
 }
 
-/// Two calls in the `qwen` tool format, one per chunk.
 const TWO_CALLS: [&str; 2] = [
     "<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": 1}}\n</tool_call>",
     "\n<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": 2}}\n</tool_call>",
 ];
 
-/// Two calls as JSON constrained output for a forced choice.
 const TWO_JSON_CALLS: [&str; 2] = [
     "[{\"name\": \"lookup\", \"parameters\": {\"q\": 1}}",
     ", {\"name\": \"lookup\", \"parameters\": {\"q\": 2}}]",
@@ -3813,8 +3671,6 @@ async fn chat_stream_with_parallel_tool_calls_false_has_the_first_call() {
     }
 }
 
-/// The `tool_use` inputs of a Messages response to `texts` with
-/// `tool_choice`, unary or streamed.
 async fn messages_tool_inputs(tool_choice: &Value, texts: &[&str], stream: bool) -> Vec<Value> {
     let request = serde_json::from_value::<messages::CreateMessageRequest>(serde_json::json!({
         "model": "eof-test", "max_tokens": 16, "tool_choice": tool_choice,
@@ -3863,8 +3719,6 @@ async fn messages_tool_inputs(tool_choice: &Value, texts: &[&str], stream: bool)
     }
 }
 
-/// `disable_parallel_tool_use: true` returns the first of the calls a model
-/// writes, unary and streamed; otherwise all of them.
 #[tokio::test]
 async fn messages_with_parallel_tool_use_disabled_have_the_first_call() {
     let both = [serde_json::json!({"q": 1}), serde_json::json!({"q": 2})];
@@ -3940,9 +3794,6 @@ async fn completion_logprobs_go_out_with_a_chunk_whose_text_is_held() {
     assert_eq!(text, "abz", "the held character arrives at the end: {wire}");
 }
 
-/// A `logprobs` completion whose second chunk carries a logprobs message of
-/// zero positions and no token (a wire may send it empty): the chunk that
-/// scored two positions goes out with them, and no event carries empty lists.
 #[tokio::test]
 async fn completion_logprobs_go_out_with_the_chunks_that_scored_a_position() {
     let mut unscored = chunk_of_ids(0, Vec::new());
@@ -3979,9 +3830,6 @@ async fn completion_logprobs_go_out_with_the_chunks_that_scored_a_position() {
     );
 }
 
-/// A structured JSON response keeps the Inkling framing spellings inside its
-/// strings, streamed (split inside a quoted spelling) and complete, while the
-/// framing outside the strings still separates reasoning from content.
 #[tokio::test]
 async fn chat_json_mode_preserves_literals_in_streaming_and_complete_responses() {
     let payload = r#"{"value":"α<|content_thinking|>quoted<|end_message|>"}"#;
@@ -4062,9 +3910,6 @@ async fn chat_json_mode_preserves_literals_in_streaming_and_complete_responses()
     }
 }
 
-/// With tools offered, a structured JSON response keeps a quoted tool-call
-/// spelling as content, streamed (split inside the spelling) and complete:
-/// the tool parser does not read it as a call or drop framing spellings.
 #[tokio::test]
 async fn chat_json_mode_with_tools_keeps_quoted_tool_markers_as_content() {
     let payload = concat!(

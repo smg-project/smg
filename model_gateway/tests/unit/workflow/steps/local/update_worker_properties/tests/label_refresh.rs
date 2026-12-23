@@ -1,7 +1,3 @@
-//! The labels a refresh re-reads: engine-sourced labels follow the engine, an operator's override
-//! keeps its value and its window, and a key the engine no longer reports is dropped unless the
-//! operator set it.
-
 use std::collections::HashMap;
 
 use super::refreshed_labels;
@@ -73,9 +69,6 @@ fn a_new_engine_key_does_not_override_an_operator_label() {
 
 #[test]
 fn a_window_the_operator_set_stays_the_only_window_when_the_engine_names_the_other() {
-    // Registration read nothing (or answered during the load without the
-    // window) and the operator set the window under the name the reader
-    // prefers less; the engine's first report names it under the other.
     let discovered = HashMap::new();
     let current = labels_of(&[("max_running_requests", "64")]);
     let fresh = labels_of(&[("max_num_seqs", "256"), ("page_size", "128")]);
@@ -84,8 +77,6 @@ fn a_window_the_operator_set_stays_the_only_window_when_the_engine_names_the_oth
         labels_of(&[("max_running_requests", "64"), ("page_size", "128")]),
         "the engine's window under the other name is not added beside the operator's"
     );
-    // The same window name the operator overrode: the operator's value, as
-    // registration and a label update keep it.
     let discovered = labels_of(&[("max_num_seqs", "256")]);
     let current = labels_of(&[("max_num_seqs", "64")]);
     let fresh = labels_of(&[("max_num_seqs", "512"), ("max_running_requests", "512")]);
@@ -94,8 +85,6 @@ fn a_window_the_operator_set_stays_the_only_window_when_the_engine_names_the_oth
         labels_of(&[("max_num_seqs", "64")]),
         "a hand-set window drops the engine's figure under either name"
     );
-    // A window discovery recorded and the operator left alone follows the
-    // engine under the same name, as before.
     let discovered = labels_of(&[("max_num_seqs", "256")]);
     let current = labels_of(&[("max_num_seqs", "256")]);
     let fresh = labels_of(&[("max_num_seqs", "8")]);
@@ -105,10 +94,6 @@ fn a_window_the_operator_set_stays_the_only_window_when_the_engine_names_the_oth
     );
 }
 
-/// The context window follows the same rule as the running window: a limit
-/// the operator set under one of its names stays the worker's only context
-/// window when the engine's report (a ZMQ handshake's, a model-info
-/// endpoint's) names a wider one under the name the reader prefers.
 #[test]
 fn a_context_window_the_operator_set_stays_the_only_window_when_the_engine_names_the_other() {
     let discovered = labels_of(&[("constrained_decoding_start", "first_token")]);

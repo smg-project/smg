@@ -1,7 +1,3 @@
-//! The cases of a realtime session's set-up on the regular HTTP router: who
-//! chooses its worker with no engine and under Grand Central, what a set-up
-//! nobody can take is answered, and how long a session keeps its placement.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::header::RETRY_AFTER;
@@ -22,16 +18,12 @@ use crate::{
     },
 };
 
-/// The model the cases' workers serve.
 const MODEL: &str = "m";
 
 const A: &str = "http://a:8000";
 const B: &str = "http://b:8000";
-/// The worker that advertises no `realtime` label.
 const PLAIN: &str = "http://plain:8000";
 
-/// A regular HTTP worker of [`MODEL`] at `url`, which advertises the
-/// `realtime` label where `realtime` says so.
 fn worker(url: &str, realtime: bool) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
@@ -44,30 +36,23 @@ fn worker(url: &str, realtime: bool) -> BasicWorker {
     }
 }
 
-/// A router over `workers`, with no engine.
 fn router(workers: Vec<BasicWorker>) -> Router {
     streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers)
 }
 
-/// Two workers that advertise the label and one that does not.
 fn two_realtime_and_one_plain() -> Router {
     router(vec![worker(A, true), worker(B, true), worker(PLAIN, false)])
 }
 
-/// Hands `router` an engine over `document`.
 fn spec_on(router: &Router, document: &PolicySpec) {
     let spec = AppliedSpec::validate(document).expect("a valid document");
     engine_on(&router.policy_registry, spec);
 }
 
-/// Hands `router` an engine over a stock preset.
 fn preset_on(router: &Router, preset: &str) {
     spec_on(router, &PolicySpec::preset(preset).expect("a stock preset"));
 }
 
-/// Hands `router` an engine over a spec whose one binding names [`MODEL`].
-/// A request stated under another name finds no plan there, where a stock
-/// preset binds every model.
 fn the_models_binding_on(router: &Router) {
     const BINDS_THE_MODEL: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
@@ -76,35 +61,26 @@ fn the_models_binding_on(router: &Router) {
     spec_on(router, &document);
 }
 
-/// The registered worker at `url`.
 fn at(router: &Router, url: &str) -> Arc<dyn Worker> {
     let workers = router.worker_registry.get_all();
     let found = workers.into_iter().find(|worker| worker.url() == url);
     found.expect("a registered worker")
 }
 
-/// One request more counted on `worker`, until the guard is let go.
 fn busy(worker: Arc<dyn Worker>) -> WorkerLoadGuard {
     WorkerLoadGuard::with_key(worker, None)
 }
 
-/// The URL of the worker a set-up of [`MODEL`] lands on. Its handle is let
-/// go here: the session ends at once.
 async fn set_up(router: &Router) -> String {
     let handle = router.select_realtime_worker(MODEL, None, || None).await;
     handle.expect("a realtime worker").url().to_owned()
 }
 
-/// The refusal a set-up of `model` is answered.
 async fn refusal(router: &Router, model: &str) -> Response {
     let handle = router.select_realtime_worker(model, None, || None).await;
     handle.expect_err("a refusal")
 }
 
-/// With no engine a set-up runs the selection it ran before the engine: the
-/// least loaded of the workers that advertise the `realtime` label. Its
-/// handle counts nothing of its own on the worker: the hold a session asks
-/// counts the session.
 #[tokio::test]
 async fn with_no_engine_a_set_up_takes_the_least_loaded_realtime_worker() {
     let router = two_realtime_and_one_plain();
@@ -123,10 +99,6 @@ async fn with_no_engine_a_set_up_takes_the_least_loaded_realtime_worker() {
     assert_eq!(b.load(), 0);
 }
 
-/// Under Grand Central a set-up is a single request of its model: the
-/// model's single binding places it, among the workers that advertise the
-/// `realtime` label alone. Round robin gives those workers turns, whatever
-/// their load, and the idle worker with no label takes none.
 #[tokio::test]
 async fn the_engine_places_a_set_up_by_the_single_binding_among_realtime_workers() {
     let router = two_realtime_and_one_plain();
@@ -141,10 +113,6 @@ async fn the_engine_places_a_set_up_by_the_single_binding_among_realtime_workers
     assert_eq!((of(A), of(B)), (3, 3), "{turns:?}");
 }
 
-/// A first pick the route's rule refuses is decided again among the rule's
-/// workers. Under least load the idle worker with no label is the first
-/// pick, and the set-up lands on the less loaded of the two that advertise
-/// the label.
 #[tokio::test]
 async fn a_first_pick_the_rule_refuses_is_decided_again_among_realtime_workers() {
     let router = two_realtime_and_one_plain();
@@ -157,18 +125,6 @@ async fn a_first_pick_the_rule_refuses_is_decided_again_among_realtime_workers()
     }
 }
 
-/// A labelled binding holds a set-up as it holds any single request of its
-/// model: to the workers that carry its label. The spec is taken over the
-/// gateway's own table of stages, which says that the gateway holds labels.
-///
-/// Both decisions keep the label. Under least load the first pick is the
-/// idle labelled worker, which advertises no `realtime` label. The route's
-/// rule refuses it, and the decision made again among the realtime workers
-/// lands on the labelled one, busy as it is: never on the idle realtime
-/// worker with no such label.
-///
-/// Where no realtime worker carries the label the front sheds the set-up,
-/// as it sheds any single request: it is not placed past its binding.
 #[tokio::test]
 async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
     const GOLD: &str = "http://gold:8000";
@@ -221,13 +177,6 @@ async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
     );
 }
 
-/// What a set-up nobody can take is answered. With no engine the
-/// selection's own answer stands: a model whose workers advertise no label
-/// reads as a model nobody serves. Under Grand Central the front answers,
-/// as it answers any single request: that model's set-up is shed under the
-/// rule's word and reads as a pool that is down, with its retry hint. A
-/// model nobody serves keeps its 404. A model whose spec binds a pair alone
-/// is the 501 of no plan bound, where with no engine it was placed.
 #[tokio::test]
 async fn a_set_up_nobody_can_take_is_answered_by_the_front_under_the_engine() {
     let plain = || router(vec![worker(PLAIN, false)]);
@@ -259,10 +208,6 @@ async fn a_set_up_nobody_can_take_is_answered_by_the_front_under_the_engine() {
     );
 }
 
-/// A worker with no model cards takes a set-up of any model with no engine.
-/// Under Grand Central it stands in the list of its own model alone, as it
-/// does for any single request: a set-up of another model reads as a model
-/// nobody serves.
 #[tokio::test]
 async fn a_worker_with_no_model_cards_takes_its_own_models_set_ups_under_the_engine() {
     let cardless = || {
@@ -284,11 +229,6 @@ async fn a_worker_with_no_model_cards_takes_its_own_models_set_ups_under_the_eng
     assert_eq!(own.expect("a set-up of its own model").url(), A);
 }
 
-/// A set-up that names its model by an alias, as a WebSocket upgrade or a
-/// WebRTC call may, lands on the model's worker with no engine and under
-/// Grand Central: the engine places it over the list of the model's own
-/// name, by the binding of that name. The spec here binds the model by its
-/// own name alone: a set-up asked under the alias itself finds no plan.
 #[tokio::test]
 async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
     const ALIAS: &str = "m-latest";
@@ -310,10 +250,6 @@ async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
     assert_eq!(handle.expect("a realtime worker").url(), A);
 }
 
-/// Where every worker of the model is over the overload thresholds and the
-/// gateway sheds, a set-up is refused with the shed's own 503, with no
-/// engine and under Grand Central. A gateway that sheds says so in its
-/// document too, and its engine decides under that word.
 #[tokio::test]
 async fn a_set_up_of_an_overloaded_pool_is_shed_with_no_engine_and_under_the_engine() {
     let overloaded = || {
@@ -341,9 +277,6 @@ async fn a_set_up_of_an_overloaded_pool_is_shed_with_no_engine_and_under_the_eng
     }
 }
 
-/// A decision the engine refuses is a set-up's 500 under the engine's own
-/// code, as it is any single request's. With no engine there is none to
-/// refuse, and the set-up is placed.
 #[tokio::test]
 async fn a_set_up_the_engine_refuses_to_decide_is_a_500_under_its_own_code() {
     let router = two_realtime_and_one_plain();
@@ -358,8 +291,6 @@ async fn a_set_up_the_engine_refuses_to_decide_is_a_500_under_its_own_code() {
     );
 }
 
-/// A loopback stub that answers every request one model list, and the count
-/// of the requests it saw.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -385,9 +316,6 @@ async fn model_lists() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}"), asked)
 }
 
-/// A set-up nobody can take is answered at once under Grand Central. With
-/// no engine a miss asks each external worker its model list and looks
-/// again. Under the engine nobody is asked.
 #[tokio::test]
 async fn a_set_up_that_misses_asks_no_model_list_under_the_engine() {
     let (external, asked) = model_lists().await;
@@ -412,13 +340,6 @@ async fn a_set_up_that_misses_asks_no_model_list_under_the_engine() {
     assert_eq!(asked(), 1, "under the engine nobody is asked");
 }
 
-/// A session keeps its placement to its end. Under Grand Central the
-/// handle holds the session's load guard: the engine hears the dispatch at
-/// the set-up, the hold a session asks of its worker counts nothing more,
-/// and the handle's end is the session's. The engine hears that end as one
-/// nobody reported: it states no status. A REST relay and a WebRTC bridge
-/// ask the hold. A WebSocket session asks none and keeps the handle to its
-/// proxy's end: its placement ends there too.
 #[tokio::test]
 async fn a_session_keeps_its_placement_to_its_handles_end() {
     let router = router(vec![worker(A, true)]);
@@ -426,7 +347,6 @@ async fn a_session_keeps_its_placement_to_its_handles_end() {
     let heard = || heard.lock().expect("the stage heard").clone();
     let a = at(&router, A);
 
-    // A session that asks its hold.
     let handle = router.select_realtime_worker(MODEL, None, || None).await;
     let handle = handle.expect("a realtime worker");
     assert_eq!(heard(), ["issued", "dispatched Single"]);
@@ -440,7 +360,6 @@ async fn a_session_keeps_its_placement_to_its_handles_end() {
     let whole = ["issued", "dispatched Single", "completed Cancelled"];
     assert_eq!(heard(), whole, "an end nobody reported, and no release");
 
-    // A session that asks none.
     let handle = router.select_realtime_worker(MODEL, None, || None).await;
     let handle = handle.expect("a realtime worker");
     assert_eq!((a.load(), heard().len()), (1, 5));
@@ -448,9 +367,6 @@ async fn a_session_keeps_its_placement_to_its_handles_end() {
     assert_eq!((a.load(), heard().len()), (0, 6));
 }
 
-/// A set-up writes no row of the selection metric, with no engine and
-/// under Grand Central. The one row here is the typed front's, for the
-/// single request placed beside the two set-ups.
 #[test]
 fn a_set_up_writes_no_row_of_the_selection_metric() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -552,25 +468,14 @@ fn a_realtime_refusal_block_with_a_404_counts_as_a_limit_on_each_transport() {
     }
 }
 
-/// Hands `router` an engine whose admission holds a request behind one send
-/// a worker, with the engine's task on the case's runtime
-/// ([`holding_engine`]): a set-up in this file's cases, and a chat in the
-/// route's hold cases. The task runs once here, so it has read the
-/// registry ahead of the case's first request, as a gateway's start lets
-/// it: a send told ahead of its worker's join leaves the count of sends at
-/// that join. A ticket waits `wait_ms` at the longest.
 pub(super) async fn holding_on(router: &Router, wait_ms: u32) {
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
+    // Yield so the engine reads the registry before dispatch; a worker's join clears sends
+    // counted before it.
     tokio::task::yield_now().await;
 }
 
-/// A set-up that an admission of the spec holds waits in its route, ahead
-/// of the upgrade's answer. A typed request of the model stands placed
-/// ahead of it and is not sent: its part is booked on the worker's one
-/// send, and the set-up waits for its turn meanwhile. Room opens where
-/// that request is given up. The turn comes at the engine's upkeep, and
-/// the set-up is placed then.
 #[tokio::test(start_paused = true)]
 async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
     let router = router(vec![worker(A, true)]);
@@ -595,11 +500,6 @@ async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
     assert_eq!(placed.url(), A);
 }
 
-/// A set-up whose wait runs out is answered the hold's 429 under its own
-/// code, with the admission's retry hint. The session ahead of it was
-/// sent at its placement. Its send stands in the count of sends until a
-/// load report, and none comes here: the load limit reads it behind three
-/// upkeeps of the engine.
 #[tokio::test(start_paused = true)]
 async fn a_set_up_whose_wait_runs_out_is_answered_429() {
     let router = router(vec![worker(A, true)]);
@@ -617,4 +517,155 @@ async fn a_set_up_whose_wait_runs_out_is_answered_429() {
     let mut lines = Vec::new();
     engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
     assert_eq!(lines, [(1.0, 1.0)], "the session's send stands");
+}
+
+#[tokio::test]
+async fn a_realtime_miss_does_not_forward_caller_credentials_to_external_workers() {
+    use std::sync::Mutex;
+
+    use axum::{
+        http::{header::AUTHORIZATION, HeaderValue},
+        routing::{get, post},
+        Json,
+    };
+    use openai_protocol::worker::WorkerSpec;
+
+    let credentials_of = |headers: &HeaderMap| -> Vec<String> {
+        ["authorization", "x-api-key", "x-goog-api-key"]
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| format!("{name}={value}"))
+            })
+            .collect()
+    };
+
+    let local_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let anthropic_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let gemini_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let app = axum::Router::new()
+        .route(
+            "/local/v1/realtime/sessions",
+            post({
+                let seen = Arc::clone(&local_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("local lock")
+                            .push(credentials_of(&headers));
+                        Json(serde_json::json!({"id": "sess_1"}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/anthropic/v1/models",
+            get({
+                let seen = Arc::clone(&anthropic_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("anthropic lock")
+                            .push(credentials_of(&headers));
+                        Json(serde_json::json!({"data": []}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/googleapis.com/v1/models",
+            get({
+                let seen = Arc::clone(&gemini_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("gemini lock")
+                            .push(credentials_of(&headers));
+                        Json(serde_json::json!({"data": []}))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owned loopback stub aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let external = |url: String, provider: &str, model: &str, api_key: Option<&str>| {
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "provider": provider,
+            "models": [{"id": model}],
+            "api_key": api_key,
+        }))
+        .expect("external spec");
+        BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build()
+    };
+
+    let router = router(vec![
+        worker(&format!("http://{addr}/local"), true),
+        external(
+            format!("http://{addr}/anthropic"),
+            "anthropic",
+            "claude-x",
+            Some("worker-ant-key"),
+        ),
+        external(
+            format!("http://{addr}/googleapis.com"),
+            "gemini",
+            "gemini-x",
+            None,
+        ),
+    ]);
+
+    let mut caller_headers = HeaderMap::new();
+    caller_headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer realtime-caller-secret"),
+    );
+
+    let miss = router
+        .select_realtime_worker("missing-realtime-model", Some(&caller_headers), || None)
+        .await
+        .expect_err("unknown realtime model must miss");
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        *anthropic_seen.lock().expect("anthropic lock"),
+        vec![vec!["x-api-key=worker-ant-key".to_owned()]]
+    );
+    assert_eq!(
+        *gemini_seen.lock().expect("gemini lock"),
+        vec![Vec::<String>::new()]
+    );
+
+    let session: RealtimeSessionCreateRequest =
+        serde_json::from_value(serde_json::json!({"type": "realtime", "model": MODEL}))
+            .expect("realtime session request");
+    let hit = router
+        .route_realtime_session(Some(&caller_headers), None, &session)
+        .await;
+    server.abort();
+
+    assert_eq!(hit.status(), StatusCode::OK);
+    assert_eq!(
+        *local_seen.lock().expect("local lock"),
+        vec![vec![
+            "authorization=Bearer realtime-caller-secret".to_owned()
+        ]]
+    );
 }

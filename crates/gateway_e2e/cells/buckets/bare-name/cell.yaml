@@ -1,0 +1,24 @@
+shows: The bucket scorer at its defaults orders no single worker's request by its size, so least-load places small and large prompts alike.
+
+workers:
+  - name: a
+  - name: b
+
+# The default split gives each listed worker 2,048 of the first 4,096
+# sizes, so a one-word prompt and a 3,000-token prompt fall to different
+# workers if the scorer ordered them.
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - send: { as: small, count: 6 }
+  - send: { as: large, count: 6, prompt_tokens: 3000 }
+
+expect:
+  - answers: { of: small, status: 200, worker: { b: 6 } }
+  - answers: { of: large, status: 200, worker: { b: 6 } }
+  - received: { a: 0, b: 12 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 12

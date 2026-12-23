@@ -1,11 +1,3 @@
-//! A band that may put a placed request out, in a host's own process, from
-//! the document to the put-back: a queue of an admission's scheduler says
-//! `can_preempt`, an arrival of its bands that takes a ticket puts one
-//! placed request of a lower queue out, as far as that queue's own word
-//! reaches (`preemptible`), and the end of that request's placement hands
-//! its room to the ticket. A request that sent no byte is put back: it
-//! waits again, first among the waiting requests of its queue.
-
 use std::{
     fmt,
     future::Future,
@@ -25,11 +17,15 @@ use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
 use super::*;
 use crate::{
     engine::{
-        framework::admission::{edges::tests::logged, put_out::Carried, Part},
+        framework::{
+            admission::{edges::tests::logged, put_out::Carried, Part},
+            Filter,
+        },
         in_process::{
             task::tests::reports,
             tickets::{until_taken, Back, PutBack, Rooms},
         },
+        view::Constraints,
         Preemptible, Refusal, WorkerId,
     },
     tracking::{lease::DISPATCH_TTL, Placement},
@@ -37,17 +33,10 @@ use crate::{
 
 mod reports;
 
-/// `document`, whose admission `batch` holds its bands in two queues: the
-/// bands from -10 to -1, which may put a placed request of a lower band
-/// out, and every band under them, whose requests may be put out ahead of
-/// their first byte. Each keeps the size of the document's one queue,
-/// which is the cap of both.
 pub(super) fn putting_out(document: PolicySpec) -> PolicySpec {
     reaching(document, "before_first_byte")
 }
 
-/// [`putting_out`], where the lower queue says `reach` of its own requests
-/// (its `preemptible`).
 fn reaching(document: PolicySpec, reach: &str) -> PolicySpec {
     let scheduler = document.admissions["batch"].scheduler.as_ref();
     let size = scheduler.expect("a scheduler").queues[0].size;
@@ -62,18 +51,13 @@ fn one_per_worker() -> Value {
     json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
-/// The engine of an admission whose load limit counts two requests, over
-/// two workers of one send each, under entries that may put a request out
-/// ([`putting_out`]): it holds `queue_size` tickets at the most.
 fn engine_of_two(queue_size: u16) -> &'static InProcess {
     let document = holding(stock("round_robin"), 1, one_per_worker(), queue_size);
     hosted(&putting_out(document))
 }
 
-/// Places one request of the band `priority` over `members` on the worker
-/// at `at`: the route's own rule admits that worker alone. A profile's pick
-/// may land on a worker that has no room while another has, so a case that
-/// reads one worker's load names the worker.
+/// Pin the route when checking one worker's load. A profile may pick a full worker even
+/// when another has room.
 fn single_on(
     engine: &'static InProcess,
     members: &PublishedList,
@@ -90,9 +74,6 @@ fn single_on(
     engine.place(&ask).map(Placement::kept)
 }
 
-/// Two requests of the band -100, through the call that takes a host's
-/// wait: one on each worker of `members`, the first worker's first, each
-/// with its wait.
 fn two_listed(
     engine: &'static InProcess,
     members: &PublishedList,
@@ -103,8 +84,6 @@ fn two_listed(
     })
 }
 
-/// What the wait `wait` ends with, where its request was put out: `None`
-/// while it was not. One poll, with a waker that wakes nobody.
 pub(super) fn put_out(wait: &Preemptible) -> Option<Unplaced> {
     let mut ended = pin!(wait.preempted());
     let mut cx = Context::from_waker(Waker::noop());
@@ -114,15 +93,11 @@ pub(super) fn put_out(wait: &Preemptible) -> Option<Unplaced> {
     }
 }
 
-/// How many tickets wait on the file of `engine`, over every admission.
 fn waiting(engine: &InProcess) -> u32 {
     let waiting = engine.tickets.waiting();
     waiting.iter().map(|(_, tickets)| tickets).sum()
 }
 
-/// How many requests of the band -100 `engine` counted as put out by an
-/// arrival of a band outside the contract's four: `None` while it counted
-/// none, since a pair with such a band is told only where it counted.
 fn counted_out(engine: &InProcess) -> Option<u64> {
     let mut count = None;
     let document = engine.in_force();
@@ -135,11 +110,9 @@ fn counted_out(engine: &InProcess) -> Option<u64> {
     count
 }
 
-/// Whether the room of a request put out stands owed to the order of
-/// `engine`'s admission and model. The list answers by taking the room, so
-/// one that was taken is owed again here. The cases put one request out:
-/// no second room is owed.
-fn room_is_owed(engine: &InProcess) -> bool {
+/// `take_owed` consumes one room. Restore it after checking that at most one is owed
+/// for the single eviction in these cases.
+pub(super) fn room_is_owed(engine: &InProcess) -> bool {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted().expect("an admission");
     let room = admitted
@@ -197,9 +170,6 @@ async fn an_arrival_with_the_right_puts_out_the_request_placed_last_and_takes_it
         "its part stands until its host ends it"
     );
 
-    // The host ends the request it was told to give up: its worker has
-    // room again, and the ticket's turn comes there, ahead of the wait's
-    // drop.
     drop(second);
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     assert_eq!(
@@ -220,13 +190,11 @@ async fn an_arrival_with_the_right_puts_out_the_request_placed_last_and_takes_it
         wait.is_none(),
         "no queue with the right lies over the arrival's band"
     );
-    // One arrival, one request put out: the first stands to its first byte.
     assert!(put_out(&first_wait).is_none());
     assert!(first_wait.first_byte());
     drop((first, placed, first_wait));
 }
 
-/// One request off a worker at 3 brings it to 2, under the mark of 2.16 that its 2.4 leaves.
 #[test]
 fn an_arrival_puts_a_request_out_of_a_worker_over_a_ceiling_of_a_fraction() {
     let load_limits = json!({
@@ -256,7 +224,6 @@ fn an_arrival_puts_a_request_out_of_a_worker_over_a_ceiling_of_a_fraction() {
     drop(placed);
 }
 
-/// No side of the test subtracts: the sum less the freed part reads a step over 0.1.
 #[test]
 fn an_arrival_puts_out_the_one_request_that_holds_the_whole_pool() {
     let load_limits = json!({
@@ -265,6 +232,7 @@ fn an_arrival_puts_out_the_one_request_that_holds_the_whole_pool() {
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     let engine = hosted(&putting_out(document));
     let members = PublishedList::new(pool(1));
+    // At this size the sum less the freed part reads over 0.1, so an engine that subtracts fails.
     let ids = vec![7_u32; 40_960];
     let place = |priority: i32, tokens: usize| {
         let prompt = Prompt {
@@ -292,7 +260,6 @@ fn an_arrival_puts_out_the_one_request_that_holds_the_whole_pool() {
     drop((large, wait));
 }
 
-/// The one-token request's end would leave 0.3, at the ceiling, so that request stands.
 #[test]
 fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
     let load_limits = json!({
@@ -305,13 +272,10 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
             "reopen_at_percent": 100,
         }],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    // A spec whose load limit reads a report states a report's oldest age.
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
-    // The worker's report, sampled now, of `waiting` requests in its queue.
     let report = |waiting: i32| {
         thread::sleep(Duration::from_millis(2));
         let sampled = Instant::now();
@@ -337,7 +301,6 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
         };
         engine.preemptible(|| engine.place(&request))
     };
-    // The first ask enters the worker in the load limits, given up unsent.
     drop(place(0, 1).0.expect("a placement"));
     report(0);
     let (small, wait) = place(-100, 1);
@@ -358,12 +321,7 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
     drop((small, wait));
 }
 
-/// A request that an arrival puts out ahead of its first byte is put back:
-/// its wait ends with a ticket, and with no refusal. Its host takes the
-/// ticket's turn and ends the placement, whose end hands the room to the
-/// arrival. The request then waits first among the requests of its own
-/// priority: the arrival's end gives it its turn, ahead of a request of
-/// its band that took its ticket before it was put back.
+/// To keep the put-back ticket, call `turn` before dropping the old wait.
 #[tokio::test]
 async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queue() {
     let engine = engine_of_two(4);
@@ -373,7 +331,6 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
         engine.preemptible(|| engine.place(&request))
     };
     let [(first, first_wait), (second, second_wait)] = two_listed(engine, &members);
-    // A request of the lower queue that finds no room waits there first.
     let (earlier, _) = place(-100, None);
     let Err(Unplaced::Held(earlier)) = earlier.map(|_| ()) else {
         panic!("the load limit is full: the request takes a ticket");
@@ -389,8 +346,6 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
     assert!(!second_wait.first_byte(), "no byte of its answer may go");
     assert_eq!(put_out(&second_wait), Some(Unplaced::Held(back)), "once");
 
-    // Its host takes the ticket's turn, then ends the request and lets the
-    // old wait go: the room goes to the arrival.
     let turn = engine.turn(back);
     drop(second);
     drop(second_wait);
@@ -398,8 +353,6 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
     let placed = single_on(engine, &members, 1, -5, Some(ticket));
     let placed = placed.expect("its turn came");
 
-    // The arrival ends: the request that was put back goes ahead of the
-    // ticket that its queue held before it.
     drop(placed);
     engine.sweep(Instant::now());
     assert_eq!(turn.await, Turn::Now);
@@ -417,8 +370,210 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
     drop((first, first_wait, again));
 }
 
-/// The engine of [`engine_of_two`], whose lower queue is `under`: the
-/// queue with the right holds four tickets, which is the cap of both.
+#[derive(Debug)]
+struct PanicOnceFilter(Arc<AtomicBool>);
+
+impl Filter for PanicOnceFilter {
+    fn name(&self) -> &'static str {
+        "panic_once"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        assert!(
+            !self.0.swap(false, Ordering::SeqCst),
+            "simulated post-admit filter panic"
+        );
+        true
+    }
+}
+
+fn putting_out_with_panic(
+    queue_size: u16,
+) -> (
+    PolicySpec,
+    Arc<AtomicBool>,
+    StageRegistry,
+    &'static InProcess,
+) {
+    let mut doc = putting_out(holding(
+        stock("round_robin"),
+        1,
+        one_per_worker(),
+        queue_size,
+    ));
+    for profile in doc.profiles.values_mut() {
+        profile
+            .filter
+            .push(FilterSpec::Name("panic_once".to_owned()));
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let flag = Arc::clone(&armed);
+    catalog
+        .filter("panic_once", move || {
+            Box::new(PanicOnceFilter(Arc::clone(&flag)))
+        })
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+    let engine = Box::leak(Box::new(InProcess::new(applied)));
+    (doc, armed, catalog, engine)
+}
+
+#[tokio::test]
+async fn a_put_back_that_unwinds_after_admit_is_not_relisted_on_retry_or_requeue() {
+    let (_, armed, _, engine) = putting_out_with_panic(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+
+    let [(first, first_wait), (second, second_wait)] = two_listed(engine, &members);
+    let (arrival, _) = place(-5, None);
+    let arrival = arrival.map(|_| ());
+    let Err(Unplaced::Held(ticket)) = arrival else {
+        panic!("the load limit is full: {arrival:?}");
+    };
+    let Unplaced::Held(back) = put_out(&second_wait).expect("second is put out") else {
+        panic!("put back must be held");
+    };
+    let turn = engine.turn(back);
+    drop((second, second_wait));
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = single_on(engine, &members, 1, -5, Some(ticket)).expect("turn came");
+    drop(placed);
+    engine.sweep(Instant::now());
+    assert_eq!(turn.await, Turn::Now);
+
+    armed.store(true, Ordering::SeqCst);
+    let (fault, _) = place(-100, Some(back));
+    assert_eq!(
+        fault.err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+    let (again, wait) = place(-100, Some(back));
+    let again = again.expect("put-back retry places after unwind");
+    assert!(
+        wait.is_none(),
+        "put-back retry arriving directly after unwind must not be relisted"
+    );
+    drop(again);
+
+    let (second2, second2_wait) = place(-100, None);
+    let second2 = second2.expect("fills second worker");
+    let second2_wait = second2_wait.expect("listed");
+    let (arrival2, _) = place(-5, None);
+    let arrival2 = arrival2.map(|_| ());
+    let Err(Unplaced::Held(ticket2)) = arrival2 else {
+        panic!("the load limit is full: {arrival2:?}");
+    };
+    let Unplaced::Held(back2) = put_out(&second2_wait).expect("second2 is put out") else {
+        panic!("put back must be held");
+    };
+    let turn2 = engine.turn(back2);
+    drop((second2, second2_wait));
+    assert_eq!(engine.turn(ticket2).await, Turn::Now);
+    let placed2 = single_on(engine, &members, 1, -5, Some(ticket2)).expect("turn came");
+    drop(placed2);
+    engine.sweep(Instant::now());
+    assert_eq!(turn2.await, Turn::Now);
+
+    armed.store(true, Ordering::SeqCst);
+    let (fault2, _) = place(-100, Some(back2));
+    assert_eq!(
+        fault2.err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+    let (blocker, blocker_wait) = place(-100, None);
+    let blocker = blocker.expect("fills slot before put-back retry");
+    let (requeued, _) = place(-100, Some(back2));
+    let Err(Unplaced::Held(back2_again)) = requeued.map(|_| ()) else {
+        panic!("put-back retry while busy must queue");
+    };
+    assert_eq!(back2_again.id, back2.id);
+    let turn2_again = engine.turn(back2_again);
+    drop((blocker, blocker_wait));
+    engine.sweep(Instant::now());
+    assert_eq!(turn2_again.await, Turn::Now);
+
+    let (again2, wait2) = place(-100, Some(back2_again));
+    let again2 = again2.expect("requeued put-back places");
+    assert!(
+        wait2.is_none(),
+        "put-back requeued after unwind must not be relisted"
+    );
+    drop((first, first_wait, again2));
+}
+
+#[tokio::test]
+async fn a_restored_ticket_offered_for_preemption_keeps_its_wait_and_charge_spec() {
+    let (doc1, armed, catalog, engine) = putting_out_with_panic(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+    let gen1 = Rooms::number(&*engine.in_force());
+
+    let [(mut first, first_wait), (second, second_wait)] = two_listed(engine, &members);
+    first.sent(Side::Single);
+    let (third, _) = place(-100, None);
+    let third = third.map(|_| ());
+    let Err(Unplaced::Held(waited)) = third else {
+        panic!("the load limit is full: {third:?}");
+    };
+    let whole = waited.max_wait_micros;
+    assert!(whole > 900_000, "queue timeout: {whole}");
+
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    drop((first, first_wait));
+    assert_eq!(engine.turn(waited).await, Turn::Now);
+    drop((second, second_wait));
+
+    let mut doc2 = doc1;
+    doc2.generation = 2;
+    let applied2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2 validates");
+    engine.apply(applied2).expect("apply gen 2");
+    let gen2 = Rooms::number(&*engine.in_force());
+    assert_ne!(gen1, gen2);
+
+    let (filler, filler_wait) = place(-100, None);
+    let filler = filler.expect("fills one worker on gen 2");
+
+    armed.store(true, Ordering::SeqCst);
+    let (fault, _) = place(-100, Some(waited));
+    assert_eq!(
+        fault.err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+
+    let (retried, retried_wait) = place(-100, Some(waited));
+    let retried = retried.expect("restored ticket places on gen 2");
+    let retried_wait = retried_wait.expect("restored ticket is listed for preemption");
+
+    let (arrival, _) = place(-5, None);
+    assert!(matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))));
+    let Unplaced::Held(back) = put_out(&retried_wait).expect("restored placement is put out")
+    else {
+        panic!("put back must be held");
+    };
+    assert!(
+        back.max_wait_micros <= whole - 40_000,
+        "restored preemption offer must deduct prior wait: {} of {whole}",
+        back.max_wait_micros
+    );
+    assert_eq!(
+        engine
+            .tickets
+            .own_under(back.id, GatewayId::LOCAL, "batch", MODEL, FIRST)
+            .map(|(under, _)| under),
+        Some(gen1),
+        "restored preemption offer must preserve original charging spec"
+    );
+    drop((filler, filler_wait, retried, retried_wait));
+}
+
+/// The upper queue's four-ticket limit also caps both queues together.
 fn engine_over(under: &Value) -> &'static InProcess {
     let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
     let queues = json!([
@@ -428,8 +583,6 @@ fn engine_over(under: &Value) -> &'static InProcess {
     hosted(&queued(document, queues))
 }
 
-/// How many tickets of the admission `batch` the page of `engine` counts
-/// as ended by `end`, over every band.
 fn ended_by(engine: &InProcess, end: &str) -> u64 {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -443,11 +596,7 @@ fn ended_by(engine: &InProcess, end: &str) -> u64 {
     counts.sum()
 }
 
-/// A request that is put back waits what its first ticket left it, and no
-/// longer. A pass forty milliseconds on gives one request's ticket its
-/// turn. The request takes it up and is put out: the put-back's ticket
-/// states its queue's longest wait less that time. The queue's entry
-/// states the whole wait: the put-back's ticket does not read it again.
+/// A put-back must deduct time spent on the first ticket from the queue timeout.
 #[tokio::test]
 async fn a_put_back_waits_what_its_first_ticket_left_it() {
     let engine = engine_of_two(4);
@@ -465,18 +614,14 @@ async fn a_put_back_waits_what_its_first_ticket_left_it() {
     let whole = waited.max_wait_micros;
     assert!(whole > 900_000, "its queue's longest wait: {whole}");
 
-    // The request placed first ends, and the upkeep's pass forty
-    // milliseconds on wakes the order: the ticket takes its room, and its
-    // request is listed where it takes the turn up.
+    tokio::time::sleep(Duration::from_millis(45)).await;
     drop((first, first_wait));
-    engine.sweep(Instant::now() + Duration::from_millis(40));
     assert_eq!(engine.turn(waited).await, Turn::Now);
     let (third, third_wait) =
         engine.preemptible(|| single_on(engine, &members, 0, -100, Some(waited)));
     let third = third.expect("its turn came");
     let third_wait = third_wait.expect("a request that took its turn up is listed");
 
-    // An arrival with the right puts it out: it was placed last.
     let (arrival, _) = place(-5, None);
     assert!(matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))));
     let back = put_out(&third_wait).expect("the request placed last is put out");
@@ -492,12 +637,6 @@ async fn a_put_back_waits_what_its_first_ticket_left_it() {
     drop((second, second_wait, third, third_wait));
 }
 
-/// A request that is put back is filed where its queue holds its `size` of
-/// tickets: the request was placed, and a refusal here would end one that
-/// the document only meant to delay. The lower queue holds one ticket
-/// here. One request of it waits, and the next one is refused. The ticket
-/// of a put-back is filed all the same, and stands ahead of the one that
-/// waited.
 #[test]
 fn a_put_back_is_filed_where_its_queue_is_full() {
     let under = json!({
@@ -540,12 +679,7 @@ fn a_put_back_is_filed_where_its_queue_is_full() {
     drop((first, first_wait, second, second_wait));
 }
 
-/// The ticket of a put-back is its wait's until its host takes the
-/// ticket's turn. A host that lets the wait go ahead of that call gives the
-/// ticket up: the engine counts no end for it, since no client gave a held
-/// request up. The turn of the number that such a host kept comes at once,
-/// as that of any number that names no ticket, and the request then asks
-/// as a new arrival: it waits behind the tickets of its band.
+/// Dropping the wait before calling `turn` cancels the put-back without counting a ticket end.
 #[tokio::test]
 async fn a_wait_let_go_ahead_of_the_taking_gives_the_put_backs_ticket_up() {
     let engine = engine_of_two(4);
@@ -569,8 +703,6 @@ async fn a_wait_let_go_ahead_of_the_taking_gives_the_put_backs_ticket_up() {
     };
     assert_eq!(waiting(engine), 3);
 
-    // Its host ends the request and lets the wait go, and only then asks
-    // for the turn.
     drop(second);
     drop(second_wait);
     assert_eq!(
@@ -590,7 +722,6 @@ async fn a_wait_let_go_ahead_of_the_taking_gives_the_put_backs_ticket_up() {
     };
     assert_ne!(behind.id, back.id, "a ticket of its own");
 
-    // Room opens: the ticket that its band held before it goes first.
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let placed = single_on(engine, &members, 1, -5, Some(ticket));
     drop(placed.expect("its turn came"));
@@ -617,8 +748,6 @@ async fn letting_go_of_an_unread_turn_gives_the_next_ticket_its_turn() {
         panic!("put back, and not refused: {back:?}");
     };
 
-    // Its host ends the request and keeps the wait: the room goes to the
-    // arrival, and the put-back's ticket waits, ahead of a later one.
     drop(second);
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let placed = single_on(engine, &members, 1, -5, Some(ticket));
@@ -654,11 +783,6 @@ async fn letting_go_of_an_unread_turn_gives_the_next_ticket_its_turn() {
     drop((again.expect("its turn came"), placed));
 }
 
-/// A wait let go across a push asks once more. The give-up that is lent an
-/// earlier document than the file last heard put in force takes nothing
-/// off, and says so: the ticket of the put-back would else stand ahead of
-/// every ticket of its queue, with nobody to take its turn. Under the
-/// document in force the same give-up takes the ticket off.
 #[test]
 fn a_give_up_of_an_untaken_ticket_that_is_lent_an_earlier_document_says_so() {
     let engine = engine_of_two(4);
@@ -682,7 +806,6 @@ fn a_give_up_of_an_untaken_ticket_that_is_lent_an_earlier_document_says_so() {
         panic!("filed: {filed:?}");
     };
 
-    // The same document under the next number is put in force.
     let next = putting_out(holding(stock("round_robin"), 2, one_per_worker(), 4));
     engine
         .apply(validated(&next))
@@ -699,10 +822,6 @@ fn a_give_up_of_an_untaken_ticket_that_is_lent_an_earlier_document_says_so() {
     );
 }
 
-/// A give-up that a push meets is asked until an ask is taken. Two pushes
-/// meet two asks here, and the third ask is taken: an ask that stopped at
-/// the second left the ticket of a put-back on file, ahead of every ticket
-/// of its queue.
 #[test]
 fn a_give_up_that_pushes_meet_is_asked_until_it_is_taken() {
     let asks = AtomicUsize::new(0);
@@ -710,10 +829,6 @@ fn a_give_up_that_pushes_meet_is_asked_until_it_is_taken() {
     assert_eq!(asks.load(Ordering::Relaxed), 3, "asked a third time");
 }
 
-/// A put-back's filing that pushes meet asks again under the document in
-/// force until one ask is taken. Two pushes land between the filing's read
-/// of the document and the file's lock: the third ask files the ticket, and
-/// the wait ends with it, not with the refusal.
 #[test]
 fn a_put_back_that_two_pushes_meet_is_filed_at_the_third_ask() {
     use crate::engine::in_process::tickets::tests::at_the_file;
@@ -763,8 +878,6 @@ async fn a_put_back_filed_where_its_own_room_stands_owed_takes_it_in_that_call()
         panic!("the load limit is full: the arrival takes a ticket");
     };
 
-    // The arrival's client leaves, and the host of the request put out
-    // ends the placement first: nobody waits there, and the room is owed.
     engine.give_up(ticket, ReleaseReason::ClientGone);
     drop(second);
     assert_eq!(
@@ -790,16 +903,6 @@ async fn a_put_back_filed_where_its_own_room_stands_owed_takes_it_in_that_call()
     drop((first, first_wait));
 }
 
-/// The ticket of a put-back whose band the document in force holds no more
-/// takes its turn with nothing booked, though a pass on another thread met
-/// it first. The filing and that turn take the file's lock one after the
-/// other, and a pass between the two books the ticket's turn on the room in
-/// force. The pass is played here by a filing under load limits that hold
-/// the band: its own wake books the turn, where room stands open. The
-/// second hold then runs as under a document that holds the band no more.
-/// The booking ends there, and the turn stands with nothing booked. Its
-/// end is counted there as a turn: the upkeep, which ends the turn behind
-/// the dispatch deadline, counts none for it.
 #[test]
 fn a_turn_booked_ahead_of_an_unheld_put_backs_own_ends_its_booking() {
     let engine = engine_of_two(4);
@@ -848,19 +951,10 @@ fn a_turn_booked_ahead_of_an_unheld_put_backs_own_ends_its_booking() {
     );
 }
 
-/// The second hold of a put-back's filing leaves a ticket that a later
-/// document decided. A push between the filing's two holds puts a document
-/// in force that holds the band again, and its apply keeps the ticket
-/// waiting where no room stands open. That state is made here by a filing
-/// under the later document, whose load limit two requests fill. The
-/// second hold is then run as under the earlier document, which lends no
-/// load limits for the band. It gives no turn: a turn with nothing booked
-/// passed the request by the later document's load limit at its take-up.
 #[test]
 fn a_filings_second_hold_under_an_earlier_document_gives_the_ticket_no_turn() {
     let engine = engine_of_two(4);
     let earlier = engine.in_force();
-    // The same document under the next number is put in force.
     let next = putting_out(holding(stock("round_robin"), 2, one_per_worker(), 4));
     engine
         .apply(validated(&next))
@@ -947,8 +1041,6 @@ async fn a_bands_pass_follows_a_put_backs_turn_in_the_same_call() {
         panic!("put back, and not refused: {back:?}");
     };
 
-    // Its host takes the turn, ends the request and lets the wait go: the
-    // arrival takes its room.
     let turn = engine.turn(back);
     drop(victim);
     drop(victim_wait);
@@ -957,7 +1049,6 @@ async fn a_bands_pass_follows_a_put_backs_turn_in_the_same_call() {
     placed.sent(Side::Single);
     assert_eq!(stood(engine), (vec![vec![100.0, 100.0]], 0));
 
-    // The same pass reopens both workers. Each can fit 60 tokens.
     drop((ends, placed));
     engine.sweep(Instant::now());
     assert_eq!(stood(engine), (vec![vec![40.0, 40.0]], 2));
@@ -968,16 +1059,9 @@ async fn a_bands_pass_follows_a_put_backs_turn_in_the_same_call() {
     drop(stays);
 }
 
-/// The ticket of a put-back states the document whose limits charged its
-/// request, as the request's first ticket did: its turn's word gives back
-/// under that document alone. A request that passed with no ticket was
-/// charged by the document that lent the load limits that listed it, so
-/// its put-back states the document in force. One that waited on a ticket
-/// of an earlier document states that one.
 #[test]
 fn a_put_backs_ticket_states_the_document_that_charged_its_request() {
     let engine = engine_of_two(4);
-    // Ask the model's list so that both workers can give a turn.
     let members = PublishedList::new(pool(2));
     let asked = request(-100, 0, None, WorkerLists::Single(members.lent()));
     drop(engine.place(&asked).expect("room"));
@@ -1003,8 +1087,6 @@ fn a_put_backs_ticket_states_the_document_that_charged_its_request() {
         };
         id
     };
-    // Room stands open: the wake behind each filing gives its ticket's
-    // turn, with no report and no pass of the upkeep.
     let (own, earlier) = (file(None), file(Some(in_force.wrapping_sub(1))));
     let under = |id| engine.tickets.turned_under(id, MODEL, FIRST);
     assert_eq!(under(own), Some(in_force), "the document that listed it");
@@ -1015,10 +1097,6 @@ fn a_put_backs_ticket_states_the_document_that_charged_its_request() {
     );
 }
 
-/// A queue that says `never`, or says nothing, has none of its requests
-/// put out: its request is handed no wait, and an arrival with the right
-/// waits on its ticket beside it. The queue under it says
-/// `before_first_byte`, so the document's check takes the right.
 #[test]
 fn a_request_of_a_queue_that_says_never_is_handed_no_wait() {
     for never in [json!({}), json!({ "preemptible": "never" })] {
@@ -1056,12 +1134,6 @@ fn a_request_of_a_queue_that_says_never_is_handed_no_wait() {
     }
 }
 
-/// A queue's `preemptible` is a leave, and no act: a spec may write it
-/// where no queue over it writes `can_preempt`. Such a document loads, and
-/// its start says one warning, which names the word by its path. Nothing
-/// reaches the queue: its request is handed no wait. With the right written
-/// over the queue the start says no such warning, and neither does the
-/// start of a document whose bindings do not name the admission.
 #[test]
 fn a_queues_word_with_no_queue_over_it_that_evicts_loads_with_one_warning() {
     let warned = |said: &str| {
@@ -1098,7 +1170,6 @@ fn a_queues_word_with_no_queue_over_it_that_evicts_loads_with_one_warning() {
     assert_eq!(warned(&said), 0, "no binding names the admission: {said}");
 }
 
-/// The latest stream still watching is evicted even if a newer one committed and kept its wait.
 #[tokio::test]
 async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
     let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
@@ -1138,9 +1209,6 @@ async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
     drop((first, first_wait, placed.expect("its turn came")));
 }
 
-/// Under a queue that says `always` a request that sent nothing goes
-/// ahead of one that sent a byte, whichever was placed last: it is put
-/// back, and the other streams on.
 #[test]
 fn under_always_a_request_that_sent_nothing_is_put_out_first() {
     let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
@@ -1191,8 +1259,6 @@ async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
         assert_eq!(counted_out(engine), Some(1), "one request, for the first");
 
         if wait_first {
-            // The wait goes first: the request's part still stands on its
-            // worker, and no ticket takes a turn.
             drop(second_wait);
             assert_eq!(held(engine), (vec![2.0], 2));
             assert!(
@@ -1208,9 +1274,6 @@ async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
             );
             drop(second_wait);
         }
-        // One part left its worker, and a turn puts none on it: the first
-        // ticket's turn came in that call, and the ticket behind it waits
-        // on.
         assert_eq!(stood(engine), (vec![vec![1.0, 0.0]], 1), "{wait_first}");
         assert_eq!(engine.turn(ticket).await, Turn::Now);
         let (waits, _) = place(-5, Some(behind));
@@ -1218,9 +1281,6 @@ async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
             matches!(waits.map(|_| ()), Err(Unplaced::Held(_))),
             "one room, handed on once: {wait_first}"
         );
-        // The first ticket's request lands on the worker that the request
-        // put out left: both workers are full again. Its host gives it up,
-        // and the ticket behind takes its turn there.
         let placed = single_on(engine, &members, 1, -5, Some(ticket)).expect("its turn came");
         assert_eq!(stood(engine), (vec![vec![1.0, 1.0]], 0), "{wait_first}");
         assert!(
@@ -1237,9 +1297,6 @@ async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
     }
 }
 
-/// A pair of the contract's bands is told at zero where the arrival's queue
-/// may put a request of the other band out, and no other pair is told
-/// while nobody was put out.
 #[test]
 fn a_pair_of_named_bands_is_told_at_zero() {
     let load_limits =
@@ -1258,9 +1315,6 @@ fn a_pair_of_named_bands_is_told_at_zero() {
     assert_eq!(rows, [(Some(-100), Some(0), 0)]);
 }
 
-/// A request whose host placed it by the plain call took no wait: nobody
-/// puts it out. The arrival takes its ticket and waits as any held request
-/// does.
 #[test]
 fn a_request_whose_host_took_no_wait_is_never_put_out() {
     let engine = engine_of_two(4);
@@ -1277,8 +1331,6 @@ fn a_request_whose_host_took_no_wait_is_never_put_out() {
     drop(fitted);
 }
 
-/// A request whose first byte went is put out by nobody, and neither is one
-/// of the arrival's own queue: the arrival waits on its ticket.
 #[test]
 fn a_request_that_sent_its_first_byte_and_a_request_of_the_arrivals_queue_stand() {
     let engine = engine_of_two(4);
@@ -1290,8 +1342,6 @@ fn a_request_that_sent_its_first_byte_and_a_request_of_the_arrivals_queue_stand(
     let (sent, sent_wait) = place(-100);
     let sent_wait = sent_wait.expect("listed");
     assert!(sent_wait.first_byte(), "its first byte goes");
-    // A request of the queue's own bands is listed nowhere: no queue with
-    // the right lies over it.
     let (peer, peer_wait) = place(-5);
     assert!(peer_wait.is_none());
     let (arrival, _) = place(-5);
@@ -1301,9 +1351,6 @@ fn a_request_that_sent_its_first_byte_and_a_request_of_the_arrivals_queue_stand(
     drop((sent, peer, sent_wait));
 }
 
-/// A request that waited on a ticket is listed where it takes its turn up,
-/// through the call that takes the wait: an arrival with the right puts it
-/// out as it puts out a request that passed at once.
 #[tokio::test]
 async fn a_request_that_took_its_tickets_turn_up_may_be_put_out() {
     let engine = engine_of_two(4);
@@ -1318,15 +1365,12 @@ async fn a_request_that_took_its_tickets_turn_up_may_be_put_out() {
         panic!("the load limit is full: the request takes a ticket");
     };
     assert_eq!(counted_out(engine), None, "its band has no right");
-    // Both requests that fit end, and the upkeep's pass gives the turn.
     drop(fitted);
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let (turned, turned_wait) = place(-100, Some(ticket));
     let turned = turned.expect("its turn came");
     let turned_wait = turned_wait.expect("listed where it takes its turn up");
-    // The other place goes to a request whose host took no wait: the one
-    // that took its turn up is the one listed request.
     let plain = request(-100, 0, None, WorkerLists::Single(members.lent()));
     let plain = engine.place(&plain).expect("room");
     let (arrival, _) = place(-5, None);
@@ -1339,9 +1383,6 @@ async fn a_request_that_took_its_tickets_turn_up_may_be_put_out() {
     drop((turned, plain, turned_wait));
 }
 
-/// The room of a request put out is not kept for the arrival: it goes to
-/// the order's first ticket. And an arrival behind a ticket of its own band
-/// puts nobody out: the room would go to that ticket.
 #[tokio::test]
 async fn an_arrival_behind_a_ticket_of_its_band_puts_nobody_out() {
     let engine = engine_of_two(4);
@@ -1356,7 +1397,6 @@ async fn an_arrival_behind_a_ticket_of_its_band_puts_nobody_out() {
         panic!("the load limit is full: the arrival takes a ticket");
     };
     assert_eq!(counted_out(engine), Some(1));
-    // A second arrival of the band stands behind the first one's ticket.
     let (second, _) = place(-5, None);
     assert!(matches!(second.map(|_| ()), Err(Unplaced::Held(_))));
     assert_eq!(
@@ -1364,7 +1404,6 @@ async fn an_arrival_behind_a_ticket_of_its_band_puts_nobody_out() {
         Some(1),
         "one request was put out, for the first"
     );
-    // The request put out ends: the first ticket takes the room.
     let mut out = None;
     let mut stands = Vec::new();
     for (placement, wait) in fitted {
@@ -1382,10 +1421,6 @@ async fn an_arrival_behind_a_ticket_of_its_band_puts_nobody_out() {
     drop(stands);
 }
 
-/// An arrival that the admission's cap refuses takes no ticket, and puts
-/// nobody out, though its ticket would stand first: the look comes behind
-/// a ticket's filing alone. The cap is one ticket here, and a request of a
-/// band with no right holds it.
 #[test]
 fn an_arrival_that_the_cap_refuses_puts_nobody_out() {
     let engine = engine_of_two(1);
@@ -1428,8 +1463,7 @@ async fn under_a_share_a_request_goes_where_its_end_leaves_its_worker_room_for_t
         batch.expect("the admission").share = 0.5;
         let engine = hosted(&document);
         let members = PublishedList::new(pool(2));
-        // The third listed request passes by the first worker's room, and
-        // its route's rule places it on the second.
+        // A third request can pass on the first worker's room but be routed to the second.
         let mut listed: Vec<_> = (0..listed_there)
             .map(|_| {
                 let (placed, wait) =
@@ -1460,8 +1494,6 @@ async fn under_a_share_a_request_goes_where_its_end_leaves_its_worker_room_for_t
         );
         assert_eq!(counted_out(engine), goes.then_some(1));
         if goes {
-            // Its host gives the request up: one part of the host's is left
-            // on the worker, which has room for the host again.
             drop(listed.pop());
             assert_eq!(engine.turn(ticket).await, Turn::Now);
             assert_eq!(
@@ -1474,9 +1506,6 @@ async fn under_a_share_a_request_goes_where_its_end_leaves_its_worker_room_for_t
     }
 }
 
-/// The engine of an admission over a pair's two pools, under entries that
-/// may put a request out ([`putting_out`]): each prefill counts `prefills`
-/// requests and each decode `decodes`, over two workers a side.
 fn engine_of_pairs(prefills: u32, decodes: u32) -> &'static InProcess {
     let load_limits = json!({
         "prefill": [{ "limit": prefills, "metrics": [{ "name": "sent.requests" }] }],
@@ -1486,9 +1515,6 @@ fn engine_of_pairs(prefills: u32, decodes: u32) -> &'static InProcess {
     hosted(&putting_out(holding(presets, 1, load_limits, 8)))
 }
 
-/// Places one pair of the band `priority` over `sides` on the prefill and
-/// the decode at `at`: the route's own rule admits those two alone, as
-/// [`single_on`] names one worker.
 fn pair_on(
     engine: &'static InProcess,
     sides: &Sides,
@@ -1509,13 +1535,8 @@ fn pair_on(
     engine.place(&ask).map(Placement::kept)
 }
 
-/// A pair is listed once, by the part it books on both its pools, and it is
-/// put out whole. An arrival that lacks room on the prefills' load limit
-/// puts the pair placed last out. The pair's wait is one: its host ends the
-/// request whole, and that end hands the room to the arrival's ticket.
 #[tokio::test]
 async fn a_pair_is_listed_once_and_put_out_whole() {
-    // Two prefills of one send each, and two decodes of four.
     let engine = engine_of_pairs(1, 4);
     let sides = Sides::two();
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -1556,12 +1577,8 @@ async fn a_pair_is_listed_once_and_put_out_whole() {
     drop((first, placed, first_wait));
 }
 
-/// The part a pair is listed by answers for either of its pools: an arrival
-/// that lacks room on the decodes' load limit alone puts the pair placed
-/// last out too.
 #[test]
 fn a_listed_pair_answers_for_a_lack_on_its_decodes_pool() {
-    // Two prefills of four sends each, and two decodes of one.
     let engine = engine_of_pairs(4, 1);
     let sides = Sides::two();
     let place = |priority: i32| {
@@ -1580,8 +1597,6 @@ fn a_listed_pair_answers_for_a_lack_on_its_decodes_pool() {
     drop(fitted);
 }
 
-/// The word acts under `enforce` alone. Under `count-only` every request is
-/// placed: none is listed, nobody is put out, and no pair of bands is told.
 #[test]
 fn under_count_only_the_word_lists_no_request() {
     let load_limits =
@@ -1600,19 +1615,13 @@ fn under_count_only_the_word_lists_no_request() {
     assert_eq!(counted_out(engine), None);
 }
 
-/// A host that asks a controller hears no load report: a load limit that
-/// reads one counts no worker there, and holds no request that states no
-/// ticket. So it is under entries that may put a request out: an arrival
-/// that does not fit there goes on with no ticket, and puts nobody out.
 #[cfg(feature = "follower")]
 #[test]
 fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
     let load_limits = json!({
         "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    // A spec whose load limit reads a report states a report's oldest age.
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     engine.asks_a_controller();
     let members = PublishedList::new(pool(2));
@@ -1628,8 +1637,6 @@ fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
     assert_eq!(counted_out(engine), None);
 }
 
-/// The end of the side `side` of a request that the worker `served` took,
-/// as its host says it.
 fn ended_ok(side: Side, served: WorkerId) -> Outcome {
     Outcome {
         side,
@@ -1652,7 +1659,6 @@ fn a_request_whose_placement_ended_is_put_out_by_nobody() {
     let first = plain(0, -100).expect("room");
     let (gone, wait) = engine.preemptible(|| plain(1, -100));
     let wait = wait.expect("a band under the queue is listed");
-    // Its host gives the request up, and keeps the wait.
     drop(gone.expect("room"));
     let third = plain(1, -100).expect("the worker of the request that ended");
     let arrival = plain(1, -5).map(|_| ());
@@ -1686,7 +1692,6 @@ fn a_sent_request_whose_end_was_said_is_put_out_by_nobody() {
 
 #[test]
 fn a_pair_whose_prefill_ended_is_put_out_by_nobody() {
-    // Two prefills of one send each, and two decodes of four.
     let engine = engine_of_pairs(1, 4);
     let sides = Sides::two();
     let plain = |at, priority| pair_on(engine, &sides, at, priority, None);
@@ -1736,7 +1741,6 @@ fn a_sent_request_put_out_hands_its_room_on_at_its_end() {
             };
             ticket = still;
         }
-        // Its host ends its call to the worker, and ends the placement.
         drop(second);
         assert_eq!(
             stood(engine),
@@ -1762,13 +1766,6 @@ fn a_sent_request_put_out_hands_its_room_on_at_its_end() {
     }
 }
 
-/// The end of a request that was put out restates that request's own
-/// worker, and no other: a send that ended on another worker stands in the
-/// sums until a report or the upkeep's pass, as it does where nobody is put
-/// out. Two requests are sent here, and one is put out. The other ends
-/// first, by its own word, and its send stands. The end of the request put
-/// out frees its own room alone, which the ticket takes. The upkeep's pass
-/// then reads the other send no more.
 #[test]
 fn the_end_of_a_request_put_out_restates_its_own_worker_and_no_other() {
     let engine = engine_of_two(4);
@@ -1791,14 +1788,9 @@ fn the_end_of_a_request_put_out_restates_its_own_worker_and_no_other() {
         put_out(&second_wait).is_some(),
         "the request placed last is put out"
     );
-    // The request that stands ends by its own word: nobody put it out, so
-    // its send waits in its worker's sums for a restate.
     let end = ended_ok(Side::Single, first.id());
     first.ended(Side::Single, end);
     assert_eq!(held(engine), (vec![2.0], 0), "an end restates nothing");
-    // The request put out ends: its own worker is restated, and no other.
-    // Its host takes no ticket here: the drop of its wait gives the ticket
-    // of the put-back up, so no turn books the room that the upkeep frees.
     drop((second, second_wait));
     let (placed, _) = place(-5, Some(ticket));
     let placed = placed.expect("the ticket's turn came in that call");
@@ -1816,9 +1808,6 @@ fn the_end_of_a_request_put_out_restates_its_own_worker_and_no_other() {
     drop((first, first_wait, placed));
 }
 
-/// A picker that names every worker the filters keep, in the list's order,
-/// and runs the engine's upkeep from inside each completion it hears: a
-/// refresh of the load limits' sums in the middle of a lease's last word.
 struct SweepsAtAnEnd(Arc<OnceLock<&'static InProcess>>);
 
 impl fmt::Debug for SweepsAtAnEnd {
@@ -1857,10 +1846,6 @@ impl Picker for SweepsAtAnEnd {
     }
 }
 
-/// The engine of an admission whose load limit counts two requests, over
-/// two workers of one send each, under queues that may put a request out
-/// and a picker that runs the upkeep inside each completion
-/// ([`SweepsAtAnEnd`]).
 fn engine_sweeping_at_an_end() -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
@@ -1907,8 +1892,6 @@ async fn a_refresh_inside_a_sent_requests_end_hands_its_room_on_once() {
         put_out(&second_wait).is_some(),
         "the request placed last is put out"
     );
-    // Its host says the end of the request it gave up, and the picker's
-    // upkeep runs inside that word.
     let end = ended_ok(Side::Single, second.id());
     second.ended(Side::Single, end);
     assert_eq!(
@@ -1926,11 +1909,6 @@ async fn a_refresh_inside_a_sent_requests_end_hands_its_room_on_once() {
     drop((first, first_wait, second, second_wait));
 }
 
-/// A picker that names every worker the filters keep, in the list's order,
-/// and tells the engine a load snapshot from inside each completion it
-/// hears, as a host that reads its load monitor's channel itself tells one
-/// ([`InProcess::reported`]): a report that restates a worker's part of
-/// the load limits' sums in the middle of a lease's last word.
 struct ReportsAtAnEnd {
     stands: Arc<OnceLock<&'static InProcess>>,
     loads: Arc<LoadSnapshot>,
@@ -1972,9 +1950,6 @@ impl Picker for ReportsAtAnEnd {
     }
 }
 
-/// The engine of [`engine_sweeping_at_an_end`]'s document under a picker
-/// that tells the engine `loads` inside each completion
-/// ([`ReportsAtAnEnd`]).
 fn engine_reporting_at_an_end(loads: &Arc<LoadSnapshot>) -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
@@ -2001,8 +1976,6 @@ fn engine_reporting_at_an_end(loads: &Arc<LoadSnapshot>) -> &'static InProcess {
 
 #[tokio::test]
 async fn a_report_inside_a_sent_requests_end_hands_its_room_on_once() {
-    // One report a worker of the two: the engine reads each for the first
-    // time inside the end, so the snapshot restates both.
     let loads = LoadSnapshot::from_loads_for_test(reports(2, 0).into_iter().collect());
     let engine = engine_reporting_at_an_end(&loads);
     let members = PublishedList::new(pool(2));
@@ -2026,8 +1999,6 @@ async fn a_report_inside_a_sent_requests_end_hands_its_room_on_once() {
         put_out(&second_wait).is_some(),
         "the request placed last is put out"
     );
-    // Its host says the end of the request it gave up, and the picker
-    // tells the engine the snapshot inside that word.
     let end = ended_ok(Side::Single, second.id());
     second.ended(Side::Single, end);
     assert_eq!(
@@ -2061,8 +2032,6 @@ async fn a_report_ahead_of_a_sent_requests_end_hands_its_room_on_once() {
     first.sent(Side::Single);
     second.sent(Side::Single);
     assert_eq!(held(engine), (vec![2.0], 0), "two sends, and no booking");
-    // Three arrivals with the right take tickets, and the first of them
-    // puts the request placed last out.
     let one = held_back(place(-5, None).0);
     let two = held_back(place(-5, None).0);
     let three = held_back(place(-5, None).0);
@@ -2070,8 +2039,6 @@ async fn a_report_ahead_of_a_sent_requests_end_hands_its_room_on_once() {
         put_out(&second_wait).is_some(),
         "the request placed last is put out"
     );
-    // One report a worker, sampled behind both sends: each worker states
-    // its send itself from here, and the engine's count lets both go.
     let loads = LoadSnapshot::from_loads_for_test(reports(2, 0).into_iter().collect());
     engine.reported(&loads, Instant::now());
     assert_eq!(
@@ -2085,8 +2052,6 @@ async fn a_report_ahead_of_a_sent_requests_end_hands_its_room_on_once() {
         !engine.tickets.turned_for(three.id, MODEL, FIRST),
         "two workers with room, and two turns out"
     );
-    // Its host says the end of the request it gave up. No part of that
-    // request stands on its worker, so its end frees no worker.
     let end = ended_ok(Side::Single, second.id());
     second.ended(Side::Single, end);
     assert_eq!(
@@ -2120,44 +2085,18 @@ async fn a_report_ahead_of_a_sent_requests_end_hands_its_room_on_once() {
     drop((first, first_wait, second, second_wait, one, two));
 }
 
-/// Says its name on a channel where it is dropped. Each thread of
-/// [`a_report_the_upkeep_and_a_victims_end_at_once_all_end`] holds one, so
-/// its end reaches the case by a panic too.
 struct SaysItsEnd(mpsc::Sender<&'static str>, &'static str);
 
 impl Drop for SaysItsEnd {
     fn drop(&mut self) {
-        // The case may have given its wait up: nobody hears the name then.
         let _unheard = self.0.send(self.1);
     }
 }
 
-/// One report a worker of the two, sampled where it is made.
 fn sampled_now() -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(reports(2, 0).into_iter().collect())
 }
 
-/// One round of [`a_report_the_upkeep_and_a_victims_end_at_once_all_end`],
-/// on the thread that runs them. Two requests are placed, one on each
-/// worker by name ([`single_on`]), and sent. An arrival with the right
-/// finds no worker with room, takes a ticket and puts the request placed
-/// last out. That request's host ends it, and the arrival is placed on its
-/// ticket.
-///
-/// A request that finds no room asks on its ticket until it is placed. A
-/// request judged while a worker is restated may read that worker's sends
-/// twice for a moment, and an arrival's one look may then find nobody to
-/// put out. The request placed last then ends as any request does, and a
-/// pass of the upkeep frees its room. A report sampled anew may also let a
-/// send go ahead of the arrival, or read an ended send as one in flight.
-///
-/// Where `exact`, no report lets a send go. The arrival then always takes
-/// a ticket, and the load limit of two reads no more than two behind its
-/// placement. Elsewhere the round reads no sum.
-///
-/// The round says each of its steps to `stood`, and each answer that held
-/// a request of it. Each such word wakes the two loops, each for one turn
-/// at the most.
 fn a_victim_ends(
     engine: &'static InProcess,
     members: &PublishedList,
@@ -2165,8 +2104,6 @@ fn a_victim_ends(
     round: usize,
     stood: &Stood,
 ) {
-    // One request of the band `priority`: on the worker at `at` where it
-    // names one, and where its profile picks else.
     let place = |priority: i32, at: Option<usize>, ticket: Option<Ticket>| {
         let placing = || match at {
             Some(at) => single_on(engine, members, at, priority, ticket),
@@ -2177,8 +2114,6 @@ fn a_victim_ends(
         };
         engine.preemptible(placing)
     };
-    // A request of the band `priority` enters, on `ticket` where it holds
-    // one: where it is held, it asks again until its turn has come.
     let enters = |priority: i32, at: Option<usize>, mut ticket: Option<Ticket>| loop {
         match place(priority, at, ticket.take()) {
             (Ok(placed), wait) => break (placed, wait),
@@ -2192,7 +2127,6 @@ fn a_victim_ends(
             }
         }
     };
-    // The round's own pass: what the round before ended leaves the sums.
     stood.at(round, 0);
     engine.sweep(Instant::now());
     stood.at(round, 1);
@@ -2206,15 +2140,12 @@ fn a_victim_ends(
     let looked = place(-5, None, None).0;
     stood.at(round, 5);
     let arrival = match looked {
-        // A report let a send go ahead of the arrival: nobody is put out.
         Ok(placed) if !exact => {
             drop(second);
             placed
         }
         Ok(_) => panic!("round {round}: both sends stand, and the arrival found room"),
         Err(Unplaced::Held(ticket)) => {
-            // Its host ends the request placed last: the one the arrival
-            // put out, where its look found one.
             drop(second);
             stood.at(round, 6);
             enters(-5, None, Some(ticket)).0
@@ -2223,6 +2154,7 @@ fn a_victim_ends(
     };
     stood.at(round, 7);
     if exact {
+        engine.sweep(Instant::now());
         let used = held(engine).0;
         assert!(
             used.iter().all(|&read| read <= 2.0),
@@ -2232,7 +2164,6 @@ fn a_victim_ends(
     drop((first, first_wait, second_wait, arrival));
 }
 
-/// The steps of one round ([`a_victim_ends`]), as its thread says them.
 const STEPS: [&str; 8] = [
     "the round's own pass of the upkeep",
     "the first request's enter",
@@ -2244,31 +2175,18 @@ const STEPS: [&str; 8] = [
     "the round's last reads and drops",
 ];
 
-/// Where the three threads stand: the round of the rounds' thread and the
-/// step of it, how many answers held a request of its rounds so far, and
-/// how many turns each loop made. Each thread writes its own word, and the
-/// case reads them where its wait runs out.
-///
-/// It is the loops' pace too. Each step of the rounds, and each answer
-/// that held a request of them, adds to one count and wakes the two loops.
-/// A loop takes one turn where that count moved since its last look, and
-/// parks where it stands ([`Self::stepped`]).
+/// Each loop takes at most one turn per step: without that pacing, back-to-back lock acquisitions
+/// could starve the rounds thread because the locks do not favor the longest waiter.
 #[derive(Default)]
 struct Stood {
-    /// The round, over the step's number in the low eight bits.
     at: AtomicUsize,
     held: AtomicUsize,
-    /// The reports' tellings and the upkeep's passes so far.
     told: AtomicUsize,
     swept: AtomicUsize,
-    /// How many steps the rounds made so far, an answer that held a request
-    /// counted as one.
     steps: AtomicUsize,
-    /// The two loops' threads, which a step wakes.
     loops: OnceLock<[thread::Thread; 2]>,
 }
 
-/// One read of [`Stood`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StoodAt {
     round: usize,
@@ -2279,31 +2197,24 @@ struct StoodAt {
 }
 
 impl Stood {
-    /// The rounds' thread enters `step` of `round`, and wakes the two loops.
     fn at(&self, round: usize, step: usize) {
         self.at.store(round << 8 | step, Ordering::Relaxed);
         self.steps.fetch_add(1, Ordering::Relaxed);
         self.wake_loops();
     }
 
-    /// An answer held a request of the rounds, which asks again: the two
-    /// loops are woken for it too, since a held request's turn comes with
-    /// a report or a pass of the upkeep.
     fn asks_again(&self) {
         self.held.fetch_add(1, Ordering::Relaxed);
         self.steps.fetch_add(1, Ordering::Relaxed);
         self.wake_loops();
     }
 
-    /// Wakes the two loops, once they are named.
     fn wake_loops(&self) {
         for woken in self.loops.get().into_iter().flatten() {
             woken.unpark();
         }
     }
 
-    /// Whether the rounds made a step since the loop that asks last looked:
-    /// `seen` is that loop's own read of the count.
     fn stepped(&self, seen: &mut usize) -> bool {
         let steps = self.steps.load(Ordering::Relaxed);
         let came = steps != *seen;
@@ -2340,11 +2251,7 @@ impl fmt::Display for StoodAt {
     }
 }
 
-/// What the engine holds, for the text of a wait that ran out: the load
-/// limit's sums, how many requests book a part, the rooms owed, and the
-/// file of tickets with each ticket's turn. It is read on a thread of its
-/// own: where a lock is held for ever the read never ends, and the text
-/// says that.
+/// Read diagnostics on a separate thread so a stuck engine lock cannot block the timeout.
 fn engine_holds(engine: &'static InProcess) -> String {
     let (tells, hears) = mpsc::channel();
     thread::spawn(move || {
@@ -2352,7 +2259,6 @@ fn engine_holds(engine: &'static InProcess) -> String {
         let document = engine.in_force();
         let admitted = document.spec.engine().admitted();
         let room = admitted.and_then(|admitted| admitted.load_limits(0, MODEL));
-        // The list's own print states its count of rooms owed.
         let list = room.map(|room| format!("{:?}", room.put_out_list()));
         let owed = list.as_deref().and_then(|list| list.split("owed: ").nth(1));
         let owed = owed
@@ -2373,50 +2279,10 @@ fn engine_holds(engine: &'static InProcess) -> String {
     }
 }
 
-/// A report, the upkeep's pass and the end of a request put out may run at
-/// once, each on a thread of its own. A report and the upkeep's pass
-/// restate the workers and then wake the tickets. The end of a request put
-/// out restates that request's worker and then hands its room on. Each
-/// takes the restates' lock and lets it go ahead of the lock of the file
-/// of tickets, so none waits on another forever. Two threads loop here,
-/// one over reports and one over the upkeep's pass, while a third runs
-/// rounds of a request put out and ended ([`a_victim_ends`]). The case
-/// fails by name where a thread does not end within a minute.
-///
-/// Each loop takes one turn at the most for each step of the rounds, and
-/// parks where none came ([`Stood::stepped`]): the steps that come while
-/// it runs share its next turn. A lock of the engine goes to the thread
-/// that takes it first, not to the one that waited longest. Two loops that
-/// ran back to back could so keep the rounds' thread off a lock for as
-/// long as they ran. Loops that follow the rounds leave both locks free
-/// behind each turn. A telling and a pass are still woken at every step,
-/// to run beside that step and the ones behind it.
-///
-/// A wait that runs out tells a slow run from a stuck one. It names the
-/// round and the step where the rounds' thread stood, how many answers
-/// held a request so far, and how many turns each loop made: read twice,
-/// two seconds apart ([`Stood`]). It then tells what the engine holds
-/// behind the loops' flag: the load limit's sums, the requests that book a
-/// part, the rooms owed and the file of tickets ([`engine_holds`]).
-///
-/// It runs twice. The reports' thread first tells one snapshot again and
-/// again, sampled ahead of every send: each telling takes both locks and
-/// wakes the tickets, and lets no send go. The sums are exact there, and
-/// each round reads the load limit of two at two or under.
-///
-/// The thread then samples a snapshot anew at each telling. A report that
-/// is sampled ahead of a send and told behind that send's end reads the
-/// send as one in flight, until a later release lets it go. That is the
-/// rule of the engine's count of sends, where nobody is put out too
-/// (`RankCredit::start_ended`). The sums may so read a request that ended:
-/// a round there asserts that its requests are placed, and no sum.
-///
-/// Behind the threads of either run the sums are read once more. One
-/// snapshot sampled behind every send lets each go, and one pass of the
-/// upkeep follows: the load limit reads zero, and no request books a part.
+/// Reports, upkeep and the victim's end must release the restate lock before locking the
+/// ticket file to wake waiters or hand on room.
 #[test]
 fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
-    /// How many requests are put out and ended in each run.
     const ROUNDS: usize = 256;
     for anew in [false, true] {
         let engine = engine_of_two(4);
@@ -2427,13 +2293,13 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
         let reports_loop = {
             let (stop, its_end) = (Arc::clone(&stop), SaysItsEnd(says.clone(), "the reports"));
             let stood = Arc::clone(&stood);
-            // Sampled here, ahead of every send of the rounds.
+            // A report sampled before a send but delivered after it ends can count it as in flight
+            // until a later release, even without eviction (`RankCredit::start_ended`).
             let standing = sampled_now();
             thread::spawn(move || {
                 let _its_end = its_end;
                 let mut seen = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    // One telling at the most for each step: no step, no turn.
                     if !stood.stepped(&mut seen) {
                         thread::park();
                         continue;
@@ -2454,8 +2320,6 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
                 let _its_end = its_end;
                 let mut seen = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    // One pass at the most for each step, as the reports' loop
-                    // tells.
                     if !stood.stepped(&mut seen) {
                         thread::park();
                         continue;
@@ -2477,8 +2341,6 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
                 }
             })
         };
-        // The rounds end first, and the two loops behind the flag: the
-        // first name that comes raises it, and so does a wait that runs out.
         let mut names = Vec::new();
         while names.len() < 3 {
             match ends.recv_timeout(Duration::from_secs(60)) {
@@ -2488,9 +2350,6 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
                     names.push(name);
                 }
                 Err(_) => {
-                    // Two reads of the three threads, two seconds apart and
-                    // ahead of the flag: a slow run moves between them, and
-                    // a stuck one does not.
                     let first = stood.read();
                     thread::sleep(Duration::from_secs(2));
                     let later = stood.read();
@@ -2540,7 +2399,6 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
         "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 90 }],
     });
     let document = holding(stock("round_robin"), 1, load_limits, 4);
-    // Three queues: -4 to -1, -10 to -5 (which may put out), and the rest.
     let queues = json!([
         { "priority": -1, "size": 4, "timeout_ms": 5000, "order": "first-fit", "starvation_threshold_ms": 4999 },
         { "priority": -5, "size": 4, "timeout_ms": 1000, "can_preempt": true },
@@ -2549,8 +2407,6 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
     let engine = hosted(&queued(document, queues));
     let members = PublishedList::new(pool(1));
     let ids = [7_u32; 60];
-    // A request of `tokens` tokens: through the call that takes a host's
-    // wait under `waits`, and by the plain call else.
     let place = |priority: i32, tokens: usize, ticket: Option<Ticket>, waits: bool| {
         let prompt = Prompt {
             tokens: Some(&ids[..tokens]),
@@ -2588,13 +2444,9 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
         put_out(&wait).is_some(),
         "the one listed request serves the arrival"
     );
-    // A larger request of the queue over that one stands first from here
-    // on. Its queue states no right, so it puts nobody out.
     let large = held_back(place(-1, 60, None, false).0);
     assert_eq!(counted_out(engine), Some(1));
 
-    // The request put out ends. The room it leaves does not hold the first
-    // ticket's part, and no ticket passes that one: the room is owed.
     drop(out);
     assert_eq!(stood(engine), (vec![vec![60.0]], 0));
     assert!(room_is_owed(engine));
@@ -2614,20 +2466,11 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
     drop((stays, wait));
 }
 
-/// A worker may leave its pool between the word that puts its request out
-/// and that request's end: its host's next list names it no more, and the
-/// upkeep's pass takes its part and its limit out of the load limit.
-/// The request's end then frees no room of the pool that stands, and hands
-/// none on. The worker that stays is full of the first request's send: no
-/// booking is judged in the place of a part that left with its worker, and
-/// the ticket takes no turn, at that end or at the upkeep's next pass.
 #[test]
 fn a_request_put_out_whose_worker_left_hands_no_room_on_at_its_end() {
     let engine = engine_of_two(4);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // One request over the list `over`, through the call that takes a
-    // host's wait: its placement is kept past the list it was placed over.
     let place = |over: &PublishedList, priority: i32, ticket: Option<Ticket>| {
         let request = request(priority, 0, ticket, WorkerLists::Single(over.lent()));
         let (placed, wait) = engine.preemptible(|| engine.place(&request));
@@ -2649,10 +2492,6 @@ fn a_request_put_out_whose_worker_left_hands_no_room_on_at_its_end() {
         put_out(&second_wait).is_some(),
         "the request placed last is put out"
     );
-    // The second request's worker leaves. Its host's next list names the
-    // first request's worker alone, and the arrival asks it. The list that
-    // held both falls, and the upkeep's pass takes the worker that left out
-    // of the load limit, with its send and its limit.
     let stays: Arc<[Arc<dyn Worker>]> = [Arc::clone(&first.worker)].into();
     let next = PublishedList::new(stays);
     let (again, _) = place(&next, -5, Some(ticket));
@@ -2666,8 +2505,6 @@ fn a_request_put_out_whose_worker_left_hands_no_room_on_at_its_end() {
         [1.0],
         "one worker stands, full of the first request's send"
     );
-    // Its host ends its call to the worker that left, and ends the
-    // placement. No part of that request stands in the load limit.
     drop(second);
     assert_eq!(
         held(engine).0,
@@ -2684,20 +2521,10 @@ fn a_request_put_out_whose_worker_left_hands_no_room_on_at_its_end() {
     drop((first, first_wait, second_wait));
 }
 
-/// A pair that is given up says its sides' ends one by one. Where the
-/// first of them leaves no room that a ticket takes, the pair's listing
-/// stays with the engine and owes the room to the pair's next word. A pair
-/// whose host says no word more would keep that listing for ever: the
-/// upkeep's pass offers the owed room once more and drops the listing.
-/// The room is the pass's own from there, and the pass behind the pair's
-/// last word hands it to the ticket.
 #[test]
 fn a_pairs_owing_listing_leaves_the_engine_at_the_upkeeps_pass() {
-    // Two prefills of four sends each, and two decodes of one.
     let engine = engine_of_pairs(4, 1);
     let sides = Sides::two();
-    // A pair of the band `priority`: through the call that takes a host's
-    // wait under `waits`, and by the plain call else.
     let place = |priority: i32, ticket: Option<Ticket>, waits: bool| {
         let request = request(priority, 0, ticket, WorkerLists::Pair(sides.lists()));
         if waits {
@@ -2717,9 +2544,6 @@ fn a_pairs_owing_listing_leaves_the_engine_at_the_upkeeps_pass() {
     };
     assert!(put_out(&wait).is_some(), "the listed pair is put out");
 
-    // Its host says the end of the pair's prefill, and no word more. The
-    // pair's decode stands booked still: the room that left holds no pair,
-    // no ticket takes it, and the listing owes it.
     out.sent(Side::Prefill);
     let end = ended_ok(Side::Prefill, out.id());
     out.ended(Side::Prefill, end);
@@ -2729,7 +2553,6 @@ fn a_pairs_owing_listing_leaves_the_engine_at_the_upkeeps_pass() {
         "the listing waits for the pair's next word"
     );
 
-    // The upkeep's pass offers the owed room again, and the listing leaves.
     engine.sweep(Instant::now());
     assert_eq!(
         engine.listings.kept(),
@@ -2741,9 +2564,6 @@ fn a_pairs_owing_listing_leaves_the_engine_at_the_upkeeps_pass() {
         panic!("the decodes' load limit is full still: the ticket waits on");
     };
 
-    // The pair's host gives the pair up at last. Its decode's booking ends
-    // with no listing to read, and the upkeep's next pass hands the owed
-    // room to the ticket.
     drop(out);
     engine.sweep(Instant::now());
     let (placed, _) = place(-5, Some(ticket), false);
@@ -2751,24 +2571,14 @@ fn a_pairs_owing_listing_leaves_the_engine_at_the_upkeeps_pass() {
     drop((stays, placed, wait));
 }
 
-/// What [`PlacesWithin`] places from inside a pick, and what it keeps of it.
 struct Within {
-    /// The engine, once it stands.
     engine: OnceLock<&'static InProcess>,
-    /// The workers of the requests placed from inside: all ready.
     workers: Arc<[Arc<dyn Worker>]>,
-    /// Whether the request placed from inside goes through the call that
-    /// takes a host's wait.
     waits: bool,
-    /// Whether a pick of this picker stands inside another of its thread.
     inside: AtomicBool,
-    /// The requests placed from inside, each with the wait its call took.
     placed: Mutex<Vec<(Placement<'static>, Option<Preemptible>)>>,
 }
 
-/// A picker that names every worker the filters keep, in the list's order.
-/// From inside each pick it is asked for a request it did not place itself,
-/// it places one request of the band -100 over its own workers.
 struct PlacesWithin(Arc<Within>);
 
 impl fmt::Debug for PlacesWithin {
@@ -2812,9 +2622,6 @@ impl Picker for PlacesWithin {
     }
 }
 
-/// The engine of an admission whose queues may put a request out, under a
-/// picker that places one request from inside each pick ([`PlacesWithin`]):
-/// through the call that takes a host's wait, under `waits`.
 fn engine_placing_within(waits: bool) -> (&'static InProcess, Arc<Within>) {
     let load_limits =
         json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
@@ -2844,12 +2651,6 @@ fn engine_placing_within(waits: bool) -> (&'static InProcess, Arc<Within>) {
     (engine, within)
 }
 
-/// A stage may place a request from inside a decision of its thread. That
-/// request is another call's. The call that takes a host's wait lists the
-/// request it placed itself, by that request's own offer, and never by the
-/// offer of one placed within it. The outer request is of the queue's own
-/// band here, which nobody may put out, and the one placed within is of a
-/// band under the queue.
 #[test]
 fn a_request_placed_within_another_call_lends_it_no_listing() {
     let (engine, within) = engine_placing_within(false);
@@ -2865,9 +2666,6 @@ fn a_request_placed_within_another_call_lends_it_no_listing() {
     drop(placed);
 }
 
-/// A call through the entry that takes a host's wait, made from inside
-/// another such call, keeps the outer call's word and its offer: each call
-/// lists the request it placed itself.
 #[test]
 fn a_call_that_takes_the_wait_within_another_keeps_the_outer_calls_word() {
     let (engine, within) = engine_placing_within(true);
@@ -2885,8 +2683,6 @@ fn a_call_that_takes_the_wait_within_another_keeps_the_outer_calls_word() {
     drop((placed, inner, wait));
 }
 
-/// A host reads by one load whether an admission of the document in force
-/// may put a placed request out. The word turns with the document.
 #[test]
 fn a_host_reads_whether_an_admission_may_put_a_request_out() {
     let load_limits =
@@ -2903,9 +2699,6 @@ fn a_host_reads_whether_an_admission_may_put_a_request_out() {
     assert!(!engine.can_preempt(), "the word left with its document");
 }
 
-/// The engine keeps a listing by its lease's number until the placement's
-/// end or the wait's drop, whichever comes first: none stays behind both.
-/// A send ends no listing.
 #[test]
 fn no_listing_outlives_its_wait_and_its_placement() {
     let engine = engine_of_two(4);
@@ -2929,12 +2722,6 @@ fn no_listing_outlives_its_wait_and_its_placement() {
     assert_eq!(engine.listings.kept(), 0);
 }
 
-/// The engine of an admission over a pair's two roles, under entries that
-/// may put a request out ([`putting_out`]), whose pool of the side `short`
-/// runs short: each of its two workers holds two sends, and each of the
-/// other pool's two holds eight. Each load limit lets a worker in again at
-/// half its mark. So a worker of the short pool has no room from its second
-/// pair on, and the end of one of the two gives it room again.
 fn engine_of_pairs_short_on(short: Side) -> &'static InProcess {
     let load_limit = |side: Side| {
         let held = if side == short { 2 } else { 8 };
@@ -2952,14 +2739,6 @@ fn engine_of_pairs_short_on(short: Side) -> &'static InProcess {
     hosted(&putting_out(holding(presets, 1, load_limits, 8)))
 }
 
-/// What the cases of a dispatched pair that is put out share. Four pairs of
-/// the band -100 fill the short pool of `engine`
-/// ([`engine_of_pairs_short_on`]), two on each worker of a side, each with
-/// its prefill sent, and the pair placed last alone took its host's wait:
-/// its end gives the second worker of the short pool room. Two arrivals of
-/// the band -5 take a ticket each, and the first puts that pair out. It
-/// answers the three pairs that run on, the pair put out with its wait, and
-/// the two tickets, the first ahead.
 fn a_dispatched_pair_is_put_out<'s>(
     engine: &'static InProcess,
     sides: &'s Sides,
@@ -2989,10 +2768,6 @@ fn a_dispatched_pair_is_put_out<'s>(
     (plain, out, wait, tickets)
 }
 
-/// The first ticket's turn came at a word of the pair put out. One worker
-/// of the short pool has room and that one turn is out, so the ticket
-/// behind waits on. The first ticket's pair is placed here, on the workers
-/// that the pair put out left, ahead of any pass of the upkeep.
 fn take_first_pair(
     engine: &'static InProcess,
     sides: &Sides,
@@ -3007,15 +2782,6 @@ fn take_first_pair(
     pair_on(engine, sides, 1, -5, Some(first)).expect("the room of the pair put out")
 }
 
-/// What stands behind the words of a dispatched pair that was put out: one
-/// room went on, and no second. The first ticket's pair stands placed, and
-/// the short pool is full again. Nothing is owed, and the ticket behind
-/// waits on across a pass of the upkeep: a second room, handed on at a word
-/// of the pair put out, would stand owed here. Then a pair whose host took
-/// no wait ends. Its end restates no worker, so the ticket waits on until
-/// the upkeep's pass. That pass reads one pair on the worker of the short
-/// pool that the pair left: the worker has room, and the ticket behind
-/// takes its turn by the order's own rule.
 async fn one_room_went_on(
     engine: &'static InProcess,
     sides: &Sides,
@@ -3038,15 +2804,13 @@ async fn one_room_went_on(
     );
     waits_on("the pass found no worker with room, and no room owed");
 
-    // A pair whose host took no wait ends, whole, and the upkeep passes.
     drop(plain.pop());
-    waits_on("an end that nobody put out restates no worker");
-    engine.sweep(Instant::now());
     assert_eq!(
         engine.turn(behind).await,
         Turn::Now,
-        "the pass reads one pair on that pair's worker: it has room"
+        "ending the pair frees its worker and wakes the waiting ticket"
     );
+    engine.sweep(Instant::now());
     assert_eq!(
         held(engine),
         (vec![3.0, 3.0], 1),
@@ -3162,9 +2926,8 @@ async fn a_room_owed_at_a_pairs_prefills_end_is_the_upkeeps_behind_a_pass_or_the
         assert!(room_is_owed(engine), "the room is the upkeep's");
         waits_on("the room is owed still");
         drop(out);
-        waits_on("the release found no listing");
-        engine.sweep(Instant::now());
         let placed = take_first_pair(engine, &sides, tickets);
+        engine.sweep(Instant::now());
         one_room_went_on(engine, &sides, plain, placed, tickets[1]).await;
         drop(wait);
     }
@@ -3193,8 +2956,6 @@ async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_
         "the one listed request is put out"
     );
 
-    // Its worker turns not ready ahead of the word of its host: the
-    // upkeep's pass counts the worker no more, and its send with it.
     let worker = Arc::clone(&out.worker);
     worker.set_status(WorkerStatus::NotReady);
     engine.sweep(Instant::now());
@@ -3204,7 +2965,6 @@ async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_
         "one worker is counted, and its one send fills the load limit"
     );
 
-    // The host ends the request it was told to give up.
     drop((out, wait));
     let waits = single(-5, Some(ticket));
     for pass in 0..2 {
@@ -3222,8 +2982,6 @@ async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_
         engine.sweep(Instant::now());
     }
 
-    // The worker stands ready again: the pool counts two, and the pass
-    // hands the owed room on.
     worker.set_status(WorkerStatus::Ready);
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
@@ -3240,4 +2998,832 @@ async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_
         "the send that stays, and the part of the ticket's request"
     );
     drop((stays, placed));
+}
+
+fn list_standing(engine: &InProcess) -> usize {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("an admission");
+    let room = admitted
+        .load_limits(0, MODEL)
+        .expect("the model's load limits");
+    room.put_out_list().expect("a list").held().1
+}
+
+fn engine_of_pairs_with_limits(load_limits: Value, later: bool) -> &'static InProcess {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = putting_out(holding(presets, 1, load_limits, 8));
+    if later {
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    }
+    hosted(&document)
+}
+
+#[tokio::test]
+async fn a_pair_whose_prefill_ended_stays_preemptible_during_decode_and_hands_its_room_on() {
+    use crate::tracking::{PlacedPair, Stated};
+
+    for decode_only in [true, false] {
+        for via_placed_pair in [false, true] {
+            let load_limits = if decode_only {
+                json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] })
+            } else {
+                json!({
+                    "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                })
+            };
+            let engine = engine_of_pairs_with_limits(load_limits, false);
+            let sides = Sides::two();
+            let case = format!("decode_only={decode_only}, via_placed_pair={via_placed_pair}");
+            let first = pair_on(engine, &sides, 0, -100, None).expect("room on worker 0");
+            let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+            let (mut listed, wait) = (listed.expect("room on worker 1"), wait.expect("listed"));
+
+            let split = if via_placed_pair {
+                let pair = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+                let prefill_guard = pair.prefill.guard(None);
+                let decode_guard = pair.decode.guard(None);
+                drop(prefill_guard);
+                Ok((pair, decode_guard))
+            } else {
+                listed.sent(Side::Prefill);
+                listed.sent(Side::Decode);
+                let end = ended_ok(Side::Prefill, listed.id());
+                listed.ended(Side::Prefill, end);
+                Err(listed)
+            };
+
+            engine.sweep(Instant::now());
+            assert_eq!(engine.listings.kept(), 1, "{case}: decode still running");
+            assert_eq!(list_standing(engine), 1, "{case}: still listed for decode");
+
+            let Err(Unplaced::Held(ticket)) = pair_on(engine, &sides, 1, -5, None) else {
+                panic!("{case}: decode worker 1 is full");
+            };
+            assert_eq!(
+                counted_out(engine),
+                Some(1),
+                "{case}: evicted during decode"
+            );
+            assert!(put_out(&wait).is_some(), "{case}: wait notified");
+            assert!(!wait.first_byte(), "{case}: no first byte may go");
+
+            match split {
+                Ok((pair, decode_guard)) => {
+                    drop(decode_guard);
+                    drop(pair);
+                }
+                Err(mut placement) => {
+                    let cancelled = Outcome {
+                        side: Side::Decode,
+                        served: placement.decode_id().expect("decode worker"),
+                        ..Outcome::reported(499, TransportClass::Cancelled)
+                    };
+                    placement.ended(Side::Decode, cancelled);
+                    drop(placement);
+                }
+            }
+            assert_eq!(engine.listings.kept(), 0, "{case}: listing cleaned up");
+            assert_eq!(list_standing(engine), 0, "{case}: list cleaned up");
+            assert_eq!(
+                engine.turn(ticket).await,
+                Turn::Now,
+                "{case}: decode end hands room on"
+            );
+            let placed = pair_on(engine, &sides, 1, -5, Some(ticket)).expect("its turn came");
+            drop((first, placed, wait));
+            assert_eq!(engine.listings.kept(), 0, "{case}: no listing leaked");
+        }
+    }
+}
+
+#[test]
+fn a_pair_under_a_decode_limit_stops_preemption_at_first_byte_and_cleans_up_at_decode_end() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    // First byte committed before arrival prevents decode-phase eviction and leaves no listing.
+    let engine = engine_of_pairs_with_limits(decode_only(), false);
+    let sides = Sides::two();
+    let first = pair_on(engine, &sides, 0, -100, None).expect("room");
+    let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(
+        engine.listings.kept(),
+        1,
+        "still listed ahead of first byte"
+    );
+    assert!(wait.commit(), "first byte commits before eviction");
+    assert_eq!(list_standing(engine), 0, "committed leaves live list");
+    let arrival = pair_on(engine, &sides, 1, -5, None);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert_eq!(counted_out(engine), None, "committed decode is spared");
+    assert!(put_out(&wait).is_none());
+    let decode_end = ended_ok(Side::Decode, listed.decode_id().expect("decode"));
+    listed.ended(Side::Decode, decode_end);
+    assert_eq!(engine.listings.kept(), 0, "decode end drops listing");
+    drop((first, listed, wait));
+
+    // Normal decode completion without explicit commit removes the listing cleanly.
+    let engine = engine_of_pairs_with_limits(decode_only(), false);
+    let sides = Sides::two();
+    let first = pair_on(engine, &sides, 0, -100, None).expect("room");
+    let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1);
+    let decode_end = ended_ok(Side::Decode, listed.decode_id().expect("decode"));
+    listed.ended(Side::Decode, decode_end);
+    assert_eq!(engine.listings.kept(), 0, "decode completion drops listing");
+    assert_eq!(list_standing(engine), 0);
+    engine.sweep(Instant::now());
+    let third = pair_on(engine, &sides, 1, -100, None).expect("decode worker free");
+    let arrival = pair_on(engine, &sides, 1, -5, None);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert_eq!(counted_out(engine), None);
+    assert!(put_out(&wait).is_none());
+    drop((first, listed, third, wait));
+}
+
+#[tokio::test]
+async fn an_after_prefill_pair_keeps_its_listing_past_prefill_only_once_its_decode_is_issued() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(
+        engine.listings.kept(),
+        0,
+        "after-prefill with no decode call must not leak listing"
+    );
+    assert_eq!(list_standing(engine), 0);
+    drop((listed, wait));
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "issued decode remains listed");
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("the one ready decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
+}
+
+#[test]
+fn a_pair_under_a_prefill_only_limit_releases_its_listing_when_prefill_completes() {
+    let load_limits =
+        json!({ "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = engine_of_pairs_with_limits(load_limits, false);
+    let sides = Sides::two();
+    let first = pair_on(engine, &sides, 0, -100, None).expect("room on worker 0");
+    let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (mut listed, wait) = (listed.expect("room on worker 1"), wait.expect("listed"));
+    assert_eq!(engine.listings.kept(), 1);
+    listed.sent(Side::Prefill);
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(
+        engine.listings.kept(),
+        0,
+        "prefill-only limit releases listing at prefill completion"
+    );
+    assert_eq!(list_standing(engine), 0, "no live listing remains");
+    engine.sweep(Instant::now());
+    let third = pair_on(engine, &sides, 1, -100, None).expect("prefill worker 1 reopened");
+    let arrival = pair_on(engine, &sides, 1, -5, None);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert_eq!(
+        counted_out(engine),
+        None,
+        "completed prefill is not evicted"
+    );
+    assert!(put_out(&wait).is_none());
+    assert!(wait.first_byte());
+    let decode_end = ended_ok(Side::Decode, listed.decode_id().expect("decode"));
+    listed.ended(Side::Decode, decode_end);
+    assert_eq!(engine.listings.kept(), 0);
+    drop((first, listed, third, wait));
+}
+
+#[tokio::test]
+async fn an_epd_request_stays_preemptible_during_decode_after_prefill_completes() {
+    use crate::{
+        engine::{framework::EncodeItems, EncodeLists, EncoderFacts, Identity},
+        store::EncodeHandoff,
+        tracking::{PlacedPair, Stated},
+    };
+
+    let load_limits =
+        json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let presets =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine = hosted(&putting_out(holding(presets, 1, load_limits, 8)));
+    let sides = Sides::two();
+    let encoders = PublishedList::new(pool(1));
+    let keys = [Identity::hashed(1)];
+    let facts = [EncoderFacts {
+        class: 1,
+        handoff: EncodeHandoff::Rendezvous,
+        references: false,
+    }];
+    let place_epd = |at: usize, priority: i32, ticket: Option<Ticket>| {
+        let rule = |candidate: &dyn Worker| {
+            sides
+                .published
+                .iter()
+                .any(|side| candidate.url() == side.workers()[at].url())
+                || candidate.url() == encoders.workers()[0].url()
+        };
+        let lists = EncodeLists {
+            pair: sides.lists(),
+            encoders: encoders.lent(),
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts: &facts,
+            prefill_classes: &[1, 1],
+            prepared_input: false,
+        };
+        let ask = PlaceRequest {
+            admits: Some(&rule),
+            encode: Some(EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            }),
+            ..request(priority, 0, ticket, WorkerLists::Encode(lists))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let first = place_epd(0, -100, None).expect("room on worker 0");
+    let (listed, wait) = engine.preemptible(|| place_epd(1, -100, None));
+    let (listed, wait) = (listed.expect("room on worker 1"), wait.expect("listed"));
+    let pair = PlacedPair::by_engine(listed, Stated::nothing()).expect("epd pair");
+    let prefill_guard = pair.prefill.guard(None);
+    let decode_guard = pair.decode.guard(None);
+    drop(prefill_guard);
+
+    engine.sweep(Instant::now());
+    assert_eq!(engine.listings.kept(), 1, "epd decode still running");
+    let Err(Unplaced::Held(ticket)) = place_epd(1, -5, None) else {
+        panic!("decode worker 1 is full");
+    };
+    assert_eq!(counted_out(engine), Some(1), "epd evicted during decode");
+    assert!(put_out(&wait).is_some());
+    drop(decode_guard);
+    drop(pair);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = place_epd(1, -5, Some(ticket)).expect("its turn came");
+    drop((first, placed, wait));
+}
+
+#[tokio::test]
+async fn a_failed_after_prefill_decode_retry_keeps_the_pair_preemptible_and_leaks_nothing() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    // Failed decode commit restores the listing so a retry stays preemptible during decode.
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    let reject = |_: &dyn Worker| false;
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    assert_eq!(engine.listings.kept(), 1, "listing survives failed retry");
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    drop((listed, wait));
+}
+
+#[test]
+fn dropping_an_unissued_decode_from_a_split_after_prefill_pair_releases_the_listing() {
+    use crate::tracking::{PlacedPair, Stated};
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for decode_first in [true, false] {
+        let engine = engine_of_pairs_with_limits(decode_only(), true);
+        let sides = Sides::two();
+        sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+        let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+        let (listed, wait) = (listed.expect("room"), wait.expect("listed"));
+        let PlacedPair {
+            prefill, decode, ..
+        } = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+        let prefill_guard = prefill.guard(None);
+
+        if decode_first {
+            drop(decode);
+            drop(prefill_guard);
+            drop(prefill);
+        } else {
+            drop(prefill_guard);
+            drop(prefill);
+            drop(decode);
+        }
+
+        engine.sweep(Instant::now());
+        assert_eq!(
+            engine.listings.kept(),
+            0,
+            "decode_first={decode_first}: finished pair must not remain listed"
+        );
+        assert_eq!(
+            list_standing(engine),
+            0,
+            "decode_first={decode_first}: finished pair must leave live list"
+        );
+
+        let next = engine
+            .place(&sides.request(true))
+            .expect("decode worker reopened");
+        let high = PlaceRequest {
+            priority: -5,
+            ..sides.request(true)
+        };
+        assert!(matches!(engine.place(&high), Err(Unplaced::Held(_))));
+        assert_eq!(
+            counted_out(engine),
+            None,
+            "decode_first={decode_first}: finished pair must not be evicted"
+        );
+        assert!(put_out(&wait).is_none());
+        drop((next, wait));
+    }
+}
+
+#[tokio::test]
+async fn an_after_prefill_decode_moving_to_another_worker_updates_and_restores_its_listing() {
+    use crate::engine::records::worker_id;
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_id = listed.decode_id().expect("initial decode");
+    let first_idx = usize::from(first_id != d0);
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    assert_eq!(
+        listed.decode_id(),
+        Some(other_id),
+        "decode_again moves to the other decode worker"
+    );
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "moved decode stays listed");
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("moved decode worker is full");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "arrival blocked on moved decode worker evicts the pair"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("its turn came on the moved decode worker");
+    assert_eq!(placed.decode_id(), Some(other_id));
+    drop((placed, wait));
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let tried = std::cell::Cell::new(None);
+    let reject = |worker: &dyn Worker| {
+        tried.set(Some(worker_id(worker)));
+        false
+    };
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    assert_eq!(
+        tried.get(),
+        Some(other_id),
+        "failed decode_again targeted the moved decode worker"
+    );
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::Ready);
+    sides.published[1].workers()[other_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("original decode worker holds restored booking");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "commit failure restored listing to original decode worker"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
+}
+
+#[tokio::test]
+async fn an_after_prefill_pair_whose_prefill_ends_before_decode_dispatch_stays_preemptible() {
+    use crate::{
+        engine::records::worker_id,
+        tracking::{PlacedPair, Stated},
+    };
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_id = if first_idx == 0 { d1 } else { d0 };
+    let PlacedPair {
+        prefill, decode, ..
+    } = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+    let prefill_guard = prefill.guard(None);
+    let ahead = decode.ahead(None);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    drop(prefill_guard);
+    drop(prefill);
+
+    // `Of::decode_again` delivers the held prefill end immediately after issue, ahead of dispatch.
+    let (moved, ahead) = decode.decode_again(ahead, |side, _, _| {
+        side.decode_again(&sides.request(true)).ok()
+    });
+    let moved = moved.expect("decode issued");
+    assert_eq!(worker_id(moved.worker().as_ref()), other_id);
+    assert_eq!(
+        engine.listings.kept(),
+        1,
+        "issue-time decode_owed keeps listing when prefill ends before decode dispatch"
+    );
+    assert_eq!(list_standing(engine), 1);
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("moved decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+
+    drop((ahead, moved, decode));
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("waiting ticket gets its turn after unsent decode drops");
+    assert_eq!(placed.decode_id(), Some(other_id));
+    drop((placed, wait));
+}
+
+#[tokio::test]
+async fn an_after_prefill_decode_dispatched_at_fallback_index_updates_its_listing() {
+    use crate::engine::records::worker_id;
+
+    let decode_two =
+        json!({ "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_two, true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+
+    let passed = std::cell::Cell::new(None);
+    let skip_first = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        match passed.get() {
+            None => {
+                passed.set(Some(id));
+                false
+            }
+            Some(first) => id != first,
+        }
+    };
+    let fallback = PlaceRequest {
+        admits: Some(&skip_first),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&fallback), Ok(()));
+    let passed_id = passed.get().expect("walk rejected targets[0]");
+    let first_target = listed
+        .lease_mut()
+        .expect("leased")
+        .decision()
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("first target")
+        .pair
+        .expect("pair")
+        .decode_id;
+    assert_eq!(
+        first_target, passed_id,
+        "decode_listed counted targets[0] before walk fell back to index 1"
+    );
+    let taken_id = listed.decode_id().expect("fallback decode");
+    assert_ne!(taken_id, passed_id, "walk took target_index 1");
+
+    listed.sent(Side::Decode);
+    let passed_idx = usize::from(passed_id != d0);
+    sides.published[1].workers()[passed_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let fill = engine
+        .place(&sides.request(true))
+        .expect("second slot fills fallback decode worker");
+    assert_eq!(fill.decode_id(), Some(taken_id));
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "fallback decode stays listed");
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("fallback decode worker is full");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "arrival blocked on index-1 decode worker evicts the pair"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("its turn came on the fallback decode worker");
+    assert_eq!(placed.decode_id(), Some(taken_id));
+    drop((fill, placed, wait));
+}
+
+#[test]
+fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
+    use crate::engine::records::worker_id;
+
+    let load_limits = json!({
+        "decode": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 50,
+        }],
+    });
+    let engine = engine_of_pairs_with_limits(load_limits, true);
+    let sides = Sides::two();
+    let ids = [1_u32; 105];
+    let sized = |tokens: usize| Prompt {
+        tokens: Some(&ids[..tokens]),
+        ..Prompt::NONE
+    };
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+
+    let (listed, wait) = engine.preemptible(|| {
+        let ask = PlaceRequest {
+            prompt: sized(90),
+            ..sides.request(true)
+        };
+        engine.place(&ask)
+    });
+    let (mut listed, wait) = (listed.expect("room on worker A"), wait.expect("listed"));
+    let first_id = listed.decode_id().expect("initial decode");
+    let first_idx = usize::from(first_id != d0);
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let mut fill = engine
+        .place(&PlaceRequest {
+            prompt: sized(10),
+            ..sides.request(true)
+        })
+        .expect("room on worker B for initial booking");
+    assert_eq!(fill.decode_id(), Some(other_id));
+    fill.sent(Side::Prefill);
+    assert_eq!(
+        fill.decode_again(&PlaceRequest {
+            prompt: sized(105),
+            ..sides.request(true)
+        }),
+        Ok(())
+    );
+    fill.sent(Side::Decode);
+    engine.sweep(Instant::now());
+
+    let room = engine
+        .in_force()
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .load_limits(0, MODEL)
+        .expect("load limits");
+    assert_eq!(
+        room.put_out(-5, None),
+        None,
+        "booking on unavailable worker A cannot reopen B"
+    );
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    let evicted = AtomicBool::new(false);
+    let checks = AtomicUsize::new(0);
+    let started = std::sync::Barrier::new(2);
+    let reject = |_: &dyn Worker| false;
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        prompt: sized(20),
+        ..sides.request(true)
+    };
+    thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            started.wait();
+            while !stop.load(Ordering::Acquire) {
+                if room.put_out(-5, None).is_some() {
+                    evicted.store(true, Ordering::Release);
+                    break;
+                }
+                checks.fetch_add(1, Ordering::Release);
+            }
+        });
+        started.wait();
+        for round in 0..20_000 {
+            if evicted.load(Ordering::Acquire) {
+                break;
+            }
+            assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+            if round == 0 || round == 10_000 {
+                let seen = checks.load(Ordering::Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while checks.load(Ordering::Acquire) < seen + 2 && !evicted.load(Ordering::Acquire)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader must complete a check between writer iterations"
+                    );
+                    thread::yield_now();
+                }
+            }
+        }
+    });
+
+    assert!(
+        !evicted.load(Ordering::Acquire),
+        "arrival must not evict moved 20-token decode on B using worker A's 90-token credit"
+    );
+    assert!(put_out(&wait).is_none());
+
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::Ready);
+    sides.published[1].workers()[other_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let fill_a = engine
+        .place(&PlaceRequest {
+            prompt: sized(10),
+            ..sides.request(true)
+        })
+        .expect("remaining 10 tokens fill worker A");
+    assert_eq!(fill_a.decode_id(), Some(first_id));
+    assert_eq!(
+        room.put_out(-5, None),
+        Some(-100),
+        "restored 90-token listing reopens worker A at the 50-token threshold"
+    );
+    assert!(put_out(&wait).is_some());
+    drop((fill, fill_a, listed, wait));
 }

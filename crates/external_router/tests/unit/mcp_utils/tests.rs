@@ -16,14 +16,14 @@ use openai_protocol::{
     },
 };
 use serde_json::json;
-use smg_mcp::{McpConfig, McpToolSession, ResponseFormatConfig, ToolConfig, ToolExecutionInput};
+use smg_mcp::{
+    core::config::McpProxyConfig, McpConfig, McpToolSession, ResponseFormatConfig, ToolConfig,
+    ToolExecutionInput,
+};
 use tokio::sync::{oneshot, Notify};
 
 use super::*;
 
-/// Create a test orchestrator with a built-in server configuration,
-/// plus a `FormatRegistry` mirroring the same per-tool ResponseFormat
-/// values that production code populates at server-registration time.
 async fn create_test_orchestrator_with_builtin() -> (Arc<McpOrchestrator>, FormatRegistry) {
     let mut tools_config = HashMap::new();
     tools_config.insert(
@@ -61,14 +61,12 @@ async fn create_test_orchestrator_with_builtin() -> (Arc<McpOrchestrator>, Forma
     let registry = FormatRegistry::new();
     registry.populate_from_server_config(&server);
 
-    // Note: This will fail to connect but still create the orchestrator with config
     (
         Arc::new(McpOrchestrator::new(config).await.unwrap()),
         registry,
     )
 }
 
-/// Create a test orchestrator without built-in server configuration
 async fn create_test_orchestrator_no_builtin() -> (Arc<McpOrchestrator>, FormatRegistry) {
     let config = McpConfig {
         servers: vec![],
@@ -85,25 +83,9 @@ async fn create_test_orchestrator_no_builtin() -> (Arc<McpOrchestrator>, FormatR
     )
 }
 
-/// What the local MCP server answers to `tools/list`: `tools` (each with
-/// an empty schema), or a JSON-RPC error when `tools` is `None`, when the
-/// request carries the `refused_bearer` token, or while `refusing` is
-/// set. `arrived` is signalled when a `tools/list` arrives, after its
-/// refusal is decided; a listing arriving while `hold` is holding waits
-/// for its release; the answer comes after `list_delay`. With `changed`
-/// the server opens a session, and its notification stream sends
-/// `notifications/tools/list_changed` at each signal. With `numbered`
-/// each tool lists under its name and the number held (`echo-1`), so a
-/// listing shows its moment. The server has no prompts and answers so; a
-/// `prompts/list` arriving while `prompts_gate` holds signals the gate
-/// and waits for its release first. With `drops_calls` a `tools/call`
-/// fails at the transport (an HTTP 500), which its caller takes as a
-/// dropped connection.
 #[derive(Clone, Default)]
 struct LocalServer {
     tools: Option<&'static [&'static str]>,
-    /// While set, a listing leaves out the first of `tools` and
-    /// describes the others anew.
     relisted: Option<Arc<AtomicBool>>,
     refused_bearer: Option<&'static str>,
     refusing: Option<Arc<AtomicBool>>,
@@ -116,24 +98,18 @@ struct LocalServer {
     drops_calls: bool,
 }
 
-/// A gate the local server's `tools/list` waits at while `holding` is
-/// set, until `release` is signalled.
 #[derive(Default)]
 struct Hold {
     holding: AtomicBool,
     release: Notify,
 }
 
-/// A [`Hold`] that tells when a listing reached it: each listing it
-/// stops signals `arrived` first.
 #[derive(Default)]
 struct Gate {
     arrived: Notify,
     hold: Hold,
 }
 
-/// A local MCP server over HTTP that initializes and answers `tools/list`
-/// as `server` says; the URL it serves on.
 async fn serve_local_mcp_server(server: LocalServer) -> String {
     use axum::{
         extract::State,
@@ -232,7 +208,6 @@ async fn serve_local_mcp_server(server: LocalServer) -> String {
             }))
             .into_response(),
         };
-        // A session makes the client open the notification stream.
         if server.changed.is_some() {
             response
                 .headers_mut()
@@ -241,7 +216,6 @@ async fn serve_local_mcp_server(server: LocalServer) -> String {
         response
     }
 
-    /// The notification stream: a `tools/list_changed` at each signal.
     async fn changes(State(server): State<LocalServer>) -> Response {
         use axum::response::{
             sse::{Event, Sse},
@@ -279,8 +253,6 @@ async fn serve_local_mcp_server(server: LocalServer) -> String {
     format!("http://127.0.0.1:{port}/mcp")
 }
 
-/// The `error` of the `mcp_list_tools` item a session over `bindings`
-/// builds for `label`, as a request's response carries it.
 fn list_item_error(
     orchestrator: &McpOrchestrator,
     bindings: Vec<McpServerBinding>,
@@ -298,11 +270,6 @@ fn list_item_error(
         .cloned()
 }
 
-/// A server that connects but cannot list its tools is a binding whose
-/// `mcp_list_tools` item carries the listing's failure as its `error`,
-/// in the typed item and in the JSON form alike, with no tools; the
-/// request is not refused (the server is reachable) and the model is
-/// told nothing of tools that could not be listed.
 #[tokio::test]
 async fn a_failed_tools_list_is_the_list_items_error() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
@@ -338,10 +305,6 @@ async fn a_failed_tools_list_is_the_list_items_error() {
     assert_eq!(json["tools"], json!([]));
 }
 
-/// A binding keeps the outcome of its own connect: with a pool of one, the
-/// second server's connect evicts the first's connection, and the first's
-/// item still carries its listing's error while the second's carries
-/// none. The read goes through the item builder, as a request's does.
 #[tokio::test]
 async fn a_bindings_listing_failure_survives_its_connections_eviction() {
     let mut config = McpConfig::default();
@@ -382,10 +345,6 @@ async fn a_bindings_listing_failure_survives_its_connections_eviction() {
     );
 }
 
-/// One URL under two bearer tokens is two connections (the pool key takes
-/// the auth): the server refuses `tools/list` for one token and lists for
-/// the other, and the request that listed reads no error on its item
-/// while the refused one reads its own; neither reads the other's.
 #[tokio::test]
 async fn a_listing_refused_for_one_caller_is_not_anothers_error() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
@@ -431,10 +390,6 @@ async fn a_listing_refused_for_one_caller_is_not_anothers_error() {
     );
 }
 
-/// A pooled connection whose listing failed lists again for the next
-/// caller with the same key: the server refuses the first request's
-/// `tools/list` and lists for the second, whose item carries no error.
-/// A transient refusal lasts one request, not until eviction.
 #[tokio::test]
 async fn a_hit_on_a_connection_whose_listing_failed_lists_again() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
@@ -468,10 +423,6 @@ async fn a_hit_on_a_connection_whose_listing_failed_lists_again() {
     );
 }
 
-/// A caller that hits the pool while the connection's opener is still
-/// listing takes no pending listing for a success: it lists for itself.
-/// Two requests to one refusing server under one key, the second arriving
-/// during the first's slowed listing: both items carry the refusal.
 #[tokio::test]
 async fn a_hit_during_anothers_listing_lists_for_itself() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
@@ -505,12 +456,6 @@ async fn a_hit_during_anothers_listing_lists_for_itself() {
     }
 }
 
-/// A listing's record is the listing connection's. With a pool of one,
-/// the first connection is evicted while its listing is held at the
-/// server, a second is pooled under the same key and its listing
-/// refused; the first's late success does not stand for the second: the
-/// next caller under the key lists again and carries the refusal instead
-/// of a hit's silence. The server's signals order the steps, no timer.
 #[tokio::test]
 async fn an_evicted_connections_late_listing_is_not_its_successors() {
     let mut config = McpConfig::default();
@@ -551,13 +496,6 @@ async fn an_evicted_connections_late_listing_is_not_its_successors() {
     let (first, second) = tokio::join!(
         connect_mcp_servers(&orchestrator, &format_registry, &first_input),
         async {
-            // The first connection's listing has arrived and is held:
-            // another key's connect evicts the connection, the same
-            // key's connect pools a second whose listing the server
-            // refuses at once; the held listing is released after that
-            // and completes last.
-            // Bounded: a first connection that never lists fails here and
-            // says so, not at the job's timeout.
             tokio::time::timeout(Duration::from_secs(10), arrived.notified())
                 .await
                 .expect("the first connection's tools/list reaches the server");
@@ -575,10 +513,6 @@ async fn an_evicted_connections_late_listing_is_not_its_successors() {
         "the second connection's listing was refused"
     );
 
-    // The server still refuses: the pooled connection's listing failed,
-    // so this caller lists again and reads the refusal. The evicted
-    // connection's late success recorded under the key would make this
-    // a hit that reads nothing.
     let next_input = [input("next", None)];
     let next = connect_mcp_servers(&orchestrator, &format_registry, &next_input).await;
     assert!(
@@ -587,9 +521,6 @@ async fn an_evicted_connections_late_listing_is_not_its_successors() {
     );
 }
 
-/// One server URL named under two labels is two bindings, each with its
-/// own allowlist (the pooled client shared), and two `mcp_list_tools`
-/// items in the response, each listing its label's own tools.
 #[tokio::test]
 async fn a_server_url_bound_under_two_labels_is_two_bindings_and_two_list_items() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
@@ -659,9 +590,6 @@ async fn a_server_url_bound_under_two_labels_is_two_bindings_and_two_list_items(
     );
 }
 
-/// A server registered after start-up, the way the gateway registers every one of its
-/// servers, answers for its builtin type; a second server that claims the type does not
-/// take it; after a shutdown no connected server answers.
 #[tokio::test]
 async fn a_builtin_server_registered_after_start_up_is_found_by_its_type() {
     let builtin = |name: &str, url: String| McpServerConfig {
@@ -695,11 +623,6 @@ async fn a_builtin_server_registered_after_start_up_is_found_by_its_type() {
     assert_eq!(found(), None);
 }
 
-/// A refresh publishes its tools before its success. The server refuses
-/// the first listing, then says its tools changed. A reader on its own
-/// thread takes the tools at the first moment it finds no listing error,
-/// as a request that binds the server does, and finds them all. Two
-/// thousand tools make the write-back long enough to be read half done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refreshed_listing_is_published_before_its_success_is() {
     let names: &'static [&'static str] = (0..2000)
@@ -763,12 +686,6 @@ async fn a_refreshed_listing_is_published_before_its_success_is() {
     );
 }
 
-/// A refresh drops what the server no longer lists and keeps the rest.
-/// The server lists two tools, each with a configured alias, and the
-/// kept one has an alias registered through the orchestrator too. The
-/// second listing leaves the first tool out and describes the other
-/// anew. The dropped tool and its alias are gone; the kept tool and its
-/// aliases stay, each with the new description.
 #[tokio::test]
 async fn a_refresh_drops_the_tool_the_server_no_longer_lists() {
     let relisted = Arc::new(AtomicBool::new(false));
@@ -807,7 +724,6 @@ async fn a_refresh_drops_the_tool_the_server_no_longer_lists() {
         })
         .await
         .expect("the server connects");
-    // The first load's listing.
     arrived.notified().await;
     orchestrator
         .register_alias("kept_too", "conf", "kept", None)
@@ -822,8 +738,7 @@ async fn a_refresh_drops_the_tool_the_server_no_longer_lists() {
     assert_eq!(described("kept_too").as_deref(), Some("the kept tool"));
 
     relisted.store(true, Ordering::SeqCst);
-    // The second refresh's listing reaches the server only after the
-    // first's write-back.
+    // The second refresh's listing reaches the server only after the first's write-back.
     for _ in 0..2 {
         changed.notify_one();
         tokio::time::timeout(Duration::from_secs(10), arrived.notified())
@@ -843,11 +758,6 @@ async fn a_refresh_drops_the_tool_the_server_no_longer_lists() {
     }
 }
 
-/// A refresh never shows a server with fewer tools than both listings
-/// hold: the refreshed listing goes in before what is gone goes out. A
-/// reader on its own thread lists in a loop through one whole refresh of
-/// two thousand tools. The second refresh's listing reaches the server
-/// only after the first's write-back, and ends the read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_keeps_the_tools_both_listings_hold() {
     let names: &'static [&'static str] = (0..2000)
@@ -881,7 +791,6 @@ async fn a_refresh_keeps_the_tools_both_listings_hold() {
         })
         .await
         .expect("the server connects");
-    // The first load's listing.
     arrived.notified().await;
 
     let (spinning, spins) = oneshot::channel();
@@ -916,13 +825,6 @@ async fn a_refresh_keeps_the_tools_both_listings_hold() {
     );
 }
 
-/// A refreshed tool is never in the inventory without the argument
-/// mapping its configuration sets: the listing's tools take their
-/// mappings before they go in. Two thousand tools are configured with a
-/// mapping each, and a reader on its own thread reads the first of them
-/// in a loop through one whole refresh. The second refresh's listing
-/// reaches the server only after the first's write-back, and ends the
-/// read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refreshed_tool_keeps_its_argument_mapping() {
     let names: &'static [&'static str] = (0..2000)
@@ -968,7 +870,6 @@ async fn a_refreshed_tool_keeps_its_argument_mapping() {
         })
         .await
         .expect("the server connects");
-    // The first load's listing.
     arrived.notified().await;
 
     let (spinning, spins) = oneshot::channel();
@@ -984,8 +885,6 @@ async fn a_refreshed_tool_keeps_its_argument_mapping() {
             };
             let mut always = mapped();
             let _ = spinning.send(());
-            // Its own end: were a wait below to time out, a reader still
-            // looping would hold the runtime open and hang the test.
             let end = std::time::Instant::now() + Duration::from_secs(30);
             while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < end {
                 always &= mapped();
@@ -1007,16 +906,12 @@ async fn a_refreshed_tool_keeps_its_argument_mapping() {
     );
 }
 
-/// Waits for one of the local server's signals, ten seconds at most;
-/// `step` names what did not happen.
 async fn reached(signal: &Notify, step: &str) {
     tokio::time::timeout(Duration::from_secs(10), signal.notified())
         .await
         .expect(step);
 }
 
-/// An orchestrator holding one static server, `conf`, registered after
-/// start-up and connected to the local server at `url`.
 async fn orchestrator_connected_to(url: String) -> Arc<McpOrchestrator> {
     let orchestrator = Arc::new(McpOrchestrator::new(McpConfig::default()).await.unwrap());
     orchestrator
@@ -1039,10 +934,6 @@ async fn orchestrator_connected_to(url: String) -> Arc<McpOrchestrator> {
     orchestrator
 }
 
-/// One call of `tool` on the static server `conf`, through a session
-/// that binds it; whether the call failed. A local server that drops its
-/// calls fails the call's transport: the call is answered after the
-/// recovery that follows, as a failure (the tool is not replayed).
 async fn call_on_conf(orchestrator: &McpOrchestrator, tool: &str) -> bool {
     let conf = McpServerBinding {
         label: "conf".to_string(),
@@ -1061,12 +952,6 @@ async fn call_on_conf(orchestrator: &McpOrchestrator, tool: &str) -> bool {
         .is_error
 }
 
-/// A recovery keeps the server's tools until its new listing is in. The
-/// local server drops a tool call, so the call's recovery connects
-/// again, and holds the new connection's listing. A request that binds
-/// the server at that moment reads no listing error, because the dropped
-/// connection's entry stands until the new one replaces it, and finds
-/// the tools.
 #[tokio::test]
 async fn a_recovery_keeps_the_tools_until_its_listing_is_in() {
     let arrived = Arc::new(Notify::new());
@@ -1080,7 +965,6 @@ async fn a_recovery_keeps_the_tools_until_its_listing_is_in() {
     })
     .await;
     let orchestrator = orchestrator_connected_to(url).await;
-    // The first load's listing.
     arrived.notified().await;
     hold.holding.store(true, Ordering::SeqCst);
 
@@ -1108,14 +992,6 @@ async fn a_recovery_keeps_the_tools_until_its_listing_is_in() {
     );
 }
 
-/// A refresh that listed on a dropped connection does not stand over the
-/// recovery's listing. Each listing of the local server carries the
-/// number of its moment. A refresh takes its tools at moment 1 on the
-/// first connection and waits in its prompts listing. A dropped call's
-/// recovery connects again, takes its tools at moment 2 and waits in its
-/// own prompts listing. The refresh is released and writes back, as the
-/// entry still holds its connection; then the recovery. The server keeps
-/// the tools of moment 2.
 #[tokio::test]
 async fn a_dropped_connections_refresh_does_not_stand_over_the_recovery() {
     let moment = Arc::new(AtomicUsize::new(0));
@@ -1149,7 +1025,6 @@ async fn a_dropped_connections_refresh_does_not_stand_over_the_recovery() {
     moment.store(2, Ordering::SeqCst);
     let (dropped, ()) = tokio::join!(call_on_conf(&orchestrator, "echo-0"), async {
         reached(&gate.arrived, "the recovery reaches its prompts listing").await;
-        // The refresh first: its write-back lands while the recovery waits.
         gate.hold.release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), async {
             while names() != ["echo-1"] {
@@ -1168,8 +1043,6 @@ async fn a_dropped_connections_refresh_does_not_stand_over_the_recovery() {
     );
 }
 
-/// An orchestrator holding one configured server, `conf-static`, a
-/// local MCP server with one tool; and a registry.
 async fn orchestrator_holding_conf_static() -> (Arc<McpOrchestrator>, FormatRegistry) {
     let url = serve_local_mcp_server(LocalServer {
         tools: Some(&["echo"]),
@@ -1202,10 +1075,6 @@ async fn orchestrator_holding_conf_static() -> (Arc<McpOrchestrator>, FormatRegi
     (orchestrator, format_registry)
 }
 
-/// A tool with no `server_url` names a configured server by its label
-/// and binds it; a label no configured server has binds nothing (the
-/// request then fails on the missing connection) instead of a server
-/// key that resolves to no tools.
 #[tokio::test]
 async fn a_label_without_a_server_url_binds_only_a_configured_server() {
     let (orchestrator, format_registry) = orchestrator_holding_conf_static().await;
@@ -1240,11 +1109,6 @@ async fn a_label_without_a_server_url_binds_only_a_configured_server() {
     );
 }
 
-/// The Responses routes' rule: a request whose only `mcp` tool names no
-/// held server is refused on the missing connection (424
-/// `connect_mcp_server_failed`) before anything goes upstream; next to a
-/// server that binds, the unknown label is dropped and the request
-/// routes with the one binding.
 #[tokio::test]
 async fn an_mcp_tool_that_binds_nothing_is_refused_before_the_forward() {
     let (orchestrator, format_registry) = orchestrator_holding_conf_static().await;
@@ -1256,6 +1120,7 @@ async fn an_mcp_tool_that_binds_nothing_is_refused_before_the_forward() {
     let refused = ensure_request_mcp_routing(&orchestrator, &format_registry, &[mcp("conf")]).await;
     let response = refused.expect_err("a lone unknown label is refused");
     assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(error::is_client_fault(&response));
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("the refusal's body");
@@ -1279,8 +1144,259 @@ async fn an_mcp_tool_that_binds_nothing_is_refused_before_the_forward() {
     assert_eq!(bindings[0].server_key, "conf-static");
 }
 
-/// A server URL of a scheme the connector does not take is refused with
-/// a line that names it masked: credentials in it stay out of the log.
+#[tokio::test]
+async fn failed_optional_static_server_is_not_client_fault_while_unknown_label_is() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let config = McpConfig {
+        servers: vec![McpServerConfig {
+            name: "optional-down".to_string(),
+            transport: McpTransport::Streamable {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                token: None,
+                headers: HashMap::new(),
+            },
+            proxy: None,
+            required: false,
+            tools: None,
+            builtin_type: None,
+            builtin_tool_name: None,
+            internal: false,
+        }],
+        pool: Default::default(),
+        proxy: None,
+        warmup: Vec::new(),
+        inventory: Default::default(),
+        policy: Default::default(),
+    };
+    let accept = async {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let orchestrator = Arc::new(
+        tokio::select! {
+            res = McpOrchestrator::new(config) => res,
+            res = accept => res,
+        }
+        .expect("optional static server failure still initializes orchestrator"),
+    );
+    assert!(!orchestrator.has_static_server("optional-down"));
+    let format_registry = FormatRegistry::new();
+
+    let optional_tool: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "optional-down"}))
+            .expect("label-only mcp tool");
+    let optional_resp =
+        ensure_request_mcp_routing(&orchestrator, &format_registry, &[optional_tool])
+            .await
+            .expect_err("unconnected optional server returns 424");
+    assert_eq!(optional_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(
+        !error::is_client_fault(&optional_resp),
+        "configured but unconnected static server must stay a dependency failure"
+    );
+
+    orchestrator.note_configured_static_servers(["retrying-static".to_string()]);
+    let retrying_tool: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "retrying-static"}))
+            .expect("label-only retrying mcp tool");
+    let retrying_resp =
+        ensure_request_mcp_routing(&orchestrator, &format_registry, &[retrying_tool])
+            .await
+            .expect_err("retrying static server returns 424");
+    assert_eq!(retrying_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(
+        !error::is_client_fault(&retrying_resp),
+        "retrying configured static server must stay a dependency failure"
+    );
+
+    let unknown_tool: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "typo"}))
+            .expect("unknown label-only mcp tool");
+    let unknown_resp = ensure_request_mcp_routing(&orchestrator, &format_registry, &[unknown_tool])
+        .await
+        .expect_err("unknown label returns 424");
+    assert_eq!(unknown_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(error::is_client_fault(&unknown_resp));
+}
+
+#[tokio::test]
+async fn removed_sse_server_url_is_marked_client_fault() {
+    let (orchestrator, format_registry) = orchestrator_holding_conf_static().await;
+    for label in ["deepwiki", "conf-static"] {
+        let sse_tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": label,
+            "server_url": "https://example.com/sse"
+        }))
+        .expect("sse mcp tool");
+        let sse_resp = ensure_request_mcp_routing(&orchestrator, &format_registry, &[sse_tool])
+            .await
+            .expect_err("removed SSE server_url returns 424");
+        assert_eq!(sse_resp.status(), StatusCode::FAILED_DEPENDENCY);
+        assert!(
+            error::is_client_fault(&sse_resp),
+            "undialed https /sse URL must be marked client fault (label={label})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_classification_checks_url_path_not_hostname_or_query() {
+    for url in [
+        "https://sse.example.com/mcp",
+        "https://example.com/mcp?redirect=/sse",
+        "https://example.com/mcp#/sse",
+        "https://sse:secret@example.com/mcp",
+        "https://example.com/sse-proxy/mcp",
+    ] {
+        assert!(
+            dials_server_url(url),
+            "streamable HTTP URL must be dialed ({url})"
+        );
+    }
+    for url in [
+        "https://example.com/sse",
+        "https://example.com/v1/sse",
+        "https://example.com/sse/",
+        "https://example.com/sse?token=1",
+        "wss://example.com/mcp",
+        "https://example.com:65536/sse",
+        "https://my server/mcp",
+        "https://",
+    ] {
+        assert!(
+            !dials_server_url(url),
+            "undialed URL must not be marked dialable ({url})"
+        );
+    }
+
+    let local_url = serve_local_mcp_server(LocalServer {
+        tools: Some(&["echo"]),
+        ..Default::default()
+    })
+    .await;
+    let (plain_orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let query_sse_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "mcp",
+        "server_label": "query-sse",
+        "server_url": format!("{local_url}?redirect=/sse")
+    }))
+    .expect("mcp tool with /sse in query");
+    let bindings =
+        ensure_request_mcp_routing(&plain_orchestrator, &format_registry, &[query_sse_tool])
+            .await
+            .expect("streamable HTTP endpoint with /sse in query must bind")
+            .expect("one binding");
+    assert_eq!(bindings.len(), 1);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback proxy listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig {
+            servers: vec![],
+            pool: Default::default(),
+            proxy: Some(McpProxyConfig {
+                http: Some(proxy_url.clone()),
+                https: Some(proxy_url),
+                no_proxy: None,
+                username: None,
+                password: None,
+            }),
+            warmup: Vec::new(),
+            inventory: Default::default(),
+            policy: Default::default(),
+        })
+        .await
+        .expect("proxy mcp orchestrator"),
+    );
+
+    let dials = AtomicUsize::new(0);
+    for url in [
+        "https://sse.example.com/mcp",
+        "https://example.com/mcp?redirect=/sse",
+    ] {
+        dials.store(0, Ordering::SeqCst);
+        let tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": "streamable",
+            "server_url": url
+        }))
+        .expect("streamable mcp tool");
+        let tools = [tool];
+        let accept = async {
+            while let Ok((stream, _)) = listener.accept().await {
+                dials.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            std::future::pending().await
+        };
+        let resp = tokio::select! {
+            res = ensure_request_mcp_routing(&proxy_orchestrator, &format_registry, &tools) => res,
+            res = accept => res,
+        }
+        .expect_err("failed streamable dial returns 424");
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert!(
+            !error::is_client_fault(&resp),
+            "streamable HTTP URL must stay a dependency failure ({url})"
+        );
+        assert!(
+            dials.load(Ordering::SeqCst) > 0,
+            "streamable HTTP URL must be dialed ({url})"
+        );
+    }
+
+    for url in [
+        "https://example.com/sse",
+        "https://example.com/v1/sse",
+        "https://example.com/sse/",
+        "https://example.com/sse?token=1",
+        "wss://example.com/mcp",
+        "https://example.com:65536/sse",
+        "https://my server/mcp",
+        "https://",
+    ] {
+        dials.store(0, Ordering::SeqCst);
+        let tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": "undialed",
+            "server_url": url
+        }))
+        .expect("undialed mcp tool");
+        let tools = [tool];
+        let accept = async {
+            while let Ok((stream, _)) = listener.accept().await {
+                dials.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            std::future::pending().await
+        };
+        let resp = tokio::select! {
+            res = ensure_request_mcp_routing(&proxy_orchestrator, &format_registry, &tools) => res,
+            res = accept => res,
+        }
+        .expect_err("undialed server_url returns 424");
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert!(
+            error::is_client_fault(&resp),
+            "undialed URL must be marked client fault ({url})"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "undialed URL must not open a network connection ({url})"
+        );
+    }
+}
+
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_refused_server_url_is_named_masked() {
@@ -1299,6 +1415,40 @@ async fn a_refused_server_url_is_named_masked() {
     assert!(bindings.is_empty());
     assert!(logs_contain(
         "Ignoring MCP server_url with unsupported scheme: wss://***@127.0.0.1:1/sse"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let inputs = [
+        McpServerInput {
+            label: "bad-port".to_string(),
+            url: Some("https://example.com:65536/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "bad-host".to_string(),
+            url: Some("https://user:secret@my server/mcp".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("secret"));
+    assert!(!logs_contain("Failed to connect MCP server"));
+    assert!(logs_contain(
+        "Ignoring malformed MCP server_url: https://example.com:65536/sse"
+    ));
+    assert!(logs_contain(
+        "Ignoring malformed MCP server_url: https://***@my server/mcp"
     ));
 }
 
@@ -1329,7 +1479,6 @@ async fn test_collect_builtin_routing_no_configured_server() {
 
     let routing = collect_builtin_routing(&orchestrator, &format_registry, Some(&tools));
 
-    // No routing because no server configured for this built-in type
     assert!(routing.is_empty());
 }
 
@@ -1353,7 +1502,6 @@ async fn test_collect_builtin_routing_ignores_mcp_tools() {
 
     let routing = collect_builtin_routing(&orchestrator, &format_registry, Some(&tools));
 
-    // MCP tools are not built-in types, should be empty
     assert!(routing.is_empty());
 }
 
@@ -1373,7 +1521,6 @@ async fn test_collect_builtin_routing_ignores_function_tools() {
 
     let routing = collect_builtin_routing(&orchestrator, &format_registry, Some(&tools));
 
-    // Function tools are not built-in types, should be empty
     assert!(routing.is_empty());
 }
 
@@ -1388,7 +1535,6 @@ async fn test_collect_builtin_routing_none_tools() {
 
 #[tokio::test]
 async fn test_collect_builtin_routing_multiple_builtin_tools() {
-    // Create orchestrator with both web search and code interpreter
     let mut web_search_tools = HashMap::new();
     web_search_tools.insert(
         "web_search".to_string(),
@@ -1460,7 +1606,6 @@ async fn test_collect_builtin_routing_multiple_builtin_tools() {
 
     assert_eq!(routing.len(), 2);
 
-    // Find web search routing
     let web_routing = routing
         .iter()
         .find(|r| r.builtin_type == BuiltinToolType::WebSearchPreview)
@@ -1469,7 +1614,6 @@ async fn test_collect_builtin_routing_multiple_builtin_tools() {
     assert_eq!(web_routing.tool_name, "web_search");
     assert_eq!(web_routing.response_format, ResponseFormat::WebSearchCall);
 
-    // Find code interpreter routing
     let code_routing = routing
         .iter()
         .find(|r| r.builtin_type == BuiltinToolType::CodeInterpreter)
@@ -1484,10 +1628,6 @@ async fn test_collect_builtin_routing_multiple_builtin_tools() {
 
 #[tokio::test]
 async fn test_collect_builtin_routing_image_generation() {
-    // Image generation is wired through the same hosted-tool MCP plumbing
-    // as web_search / code_interpreter / file_search. This test proves
-    // BuiltinToolType::ImageGeneration → ResponseFormat::ImageGenerationCall
-    // so per-router wiring can rely on the infrastructure.
     let mut image_gen_tools = HashMap::new();
     image_gen_tools.insert(
         "generate_image".to_string(),
@@ -1539,46 +1679,35 @@ async fn test_collect_builtin_routing_image_generation() {
     );
 }
 
-// =========================================================================
-// ensure_request_mcp_client tests
-// =========================================================================
-
 #[tokio::test]
 async fn test_ensure_request_mcp_client_with_builtin_routing() {
-    // Create orchestrator with a built-in server configured
     let (orchestrator, format_registry) = create_test_orchestrator_with_builtin().await;
 
-    // Request has web_search_preview tool (no server_url, not MCP type)
     let tools = vec![ResponseTool::WebSearchPreview(
         WebSearchPreviewTool::default(),
     )];
 
     let result = ensure_request_mcp_client(&orchestrator, &format_registry, &tools).await;
 
-    // Should return Some because built-in routing is configured
     assert!(result.is_some());
 
     let mcp_servers = result.unwrap();
     assert_eq!(mcp_servers.len(), 1);
 
-    // The server key should be the static server name
     assert_eq!(mcp_servers[0].label, "search-server");
     assert_eq!(mcp_servers[0].server_key, "search-server");
 }
 
 #[tokio::test]
 async fn test_ensure_request_mcp_client_no_builtin_routing() {
-    // Create orchestrator WITHOUT built-in server configured
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
 
-    // Request has web_search_preview tool
     let tools = vec![ResponseTool::WebSearchPreview(
         WebSearchPreviewTool::default(),
     )];
 
     let result = ensure_request_mcp_client(&orchestrator, &format_registry, &tools).await;
 
-    // Should return None because no MCP or built-in routing is available
     assert!(result.is_none());
 }
 
@@ -1586,7 +1715,6 @@ async fn test_ensure_request_mcp_client_no_builtin_routing() {
 async fn test_ensure_request_mcp_client_function_tools_only() {
     let (orchestrator, format_registry) = create_test_orchestrator_with_builtin().await;
 
-    // Request has only function tools (no MCP, no built-in)
     let tools = vec![ResponseTool::Function(FunctionTool {
         function: Function {
             name: "dummy".to_string(),
@@ -1599,16 +1727,13 @@ async fn test_ensure_request_mcp_client_function_tools_only() {
 
     let result = ensure_request_mcp_client(&orchestrator, &format_registry, &tools).await;
 
-    // Should return None - function tools don't need MCP processing
     assert!(result.is_none());
 }
 
 #[tokio::test]
 async fn test_ensure_request_mcp_client_mixed_tools() {
-    // Create orchestrator with built-in server
     let (orchestrator, format_registry) = create_test_orchestrator_with_builtin().await;
 
-    // Request has mixed tools: function + web_search_preview
     let tools = vec![
         ResponseTool::Function(FunctionTool {
             function: Function {
@@ -1624,15 +1749,12 @@ async fn test_ensure_request_mcp_client_mixed_tools() {
 
     let result = ensure_request_mcp_client(&orchestrator, &format_registry, &tools).await;
 
-    // Should return Some because web_search_preview has built-in routing
     assert!(result.is_some());
 
     let mcp_servers = result.unwrap();
     assert_eq!(mcp_servers.len(), 1);
     assert_eq!(mcp_servers[0].label, "search-server");
 }
-
-// ---- T11 projection ---------------------------------------------------
 
 use openai_protocol::responses::McpToolFilter;
 
@@ -1662,10 +1784,6 @@ fn test_project_allowed_tools_filter_with_tool_names() {
     );
 }
 
-/// `Filter { read_only: Some(true) }` with no `tool_names` must project
-/// to `Some(vec![])` (fail-closed) so downstream does not expose the full
-/// tool surface when the caller explicitly asked to restrict. See
-/// [`project_allowed_tools`] rationale.
 #[test]
 fn test_project_allowed_tools_filter_read_only_only_is_fail_closed() {
     let value = McpAllowedTools::Filter(McpToolFilter {
@@ -1675,21 +1793,12 @@ fn test_project_allowed_tools_filter_read_only_only_is_fail_closed() {
     assert_eq!(project_allowed_tools(Some(&value)), Some(Vec::new()));
 }
 
-/// `Filter { read_only: None, tool_names: None }` — both sub-fields
-/// absent — is indistinguishable from an absent allowlist and projects
-/// to `None` so the downstream retain path treats it as unconstrained.
 #[test]
 fn test_project_allowed_tools_filter_empty_is_unconstrained() {
     let value = McpAllowedTools::Filter(McpToolFilter::default());
     assert_eq!(project_allowed_tools(Some(&value)), None);
 }
 
-/// `Filter { read_only: Some(_), tool_names: Some(_) }` — both set — must
-/// still fail-closed. Any `read_only` restriction disables the normal
-/// name-list projection because `readOnlyHint`-based filtering is
-/// unimplemented; honoring only the `tool_names` half would broaden
-/// exposure past caller intent (e.g. `tool_names: ["mutating_tool"]` with
-/// `read_only: true` must not expose `mutating_tool`).
 #[test]
 fn test_project_allowed_tools_filter_read_only_plus_names_is_fail_closed() {
     let value = McpAllowedTools::Filter(McpToolFilter {
@@ -1699,10 +1808,6 @@ fn test_project_allowed_tools_filter_read_only_plus_names_is_fail_closed() {
     assert_eq!(project_allowed_tools(Some(&value)), Some(Vec::new()));
 }
 
-/// When the synthesized function tool exposes `user` as a parameter,
-/// the model emits `{"user": null}` even though no value is supplied.
-/// That null must not block request-level forwarding — the helper
-/// treats absent and null as equivalent for injection purposes.
 #[test]
 fn inject_user_hosted_format_overwrites_model_supplied_null() {
     let mut args = json!({"prompt": "a cat", "user": null});
@@ -1728,8 +1833,6 @@ fn inject_user_hosted_format_inserts_user_into_clean_args() {
 
 #[test]
 fn inject_user_hosted_format_preserves_existing_user_key() {
-    // Model-supplied `user` wins over the request-level identifier; the
-    // helper must not clobber it.
     let mut args = json!({"prompt": "a cat", "user": "model-supplied"});
     inject_user_into_hosted_args(
         &mut args,
@@ -1741,8 +1844,6 @@ fn inject_user_hosted_format_preserves_existing_user_key() {
 
 #[test]
 fn inject_user_passthrough_format_is_noop() {
-    // Plain MCP function tools have caller-defined schemas; injecting
-    // `user` could surprise tools that don't expect that key.
     let mut args = json!({"q": "weather"});
     inject_user_into_hosted_args(&mut args, ResponseFormat::Passthrough, Some("user-123"));
     assert!(
@@ -1771,7 +1872,6 @@ fn inject_user_non_object_args_is_noop() {
 
 #[test]
 fn inject_user_covers_every_hosted_format() {
-    // All four hosted formats should accept the injection identically.
     for format in [
         ResponseFormat::ImageGenerationCall,
         ResponseFormat::WebSearchCall,

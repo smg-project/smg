@@ -1,17 +1,7 @@
-//! The cases of a request's caller stated to Grand Central by the regular
-//! selection: a first selection off the request's input, and a retry off
-//! the meta and the headers the build kept. The spec in force gives one
-//! tenant a profile of its own, and the bands over `default` another.
-//!
-//! The last three cases hold shapes a binding of one profile takes: a hash
-//! ring by the routing key beside a match, two ring profiles of one rule
-//! beside a match, and a limit beside the binding's labels. Each spec is
-//! checked by the gateway's own check over its own table, and requests are
-//! placed under it.
-
 use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::document::PolicySpec;
+use smg_grpc_client::vllm_proto as vllm;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
@@ -28,16 +18,19 @@ use crate::{
                 unmatched_engine_on, Said, OWN_TENANT,
             },
             placement::{hold::limited_spec, tests::engine_on, POLICY_RATE_LIMIT_CODE},
+            rate_limit_cell::RateLimitCell,
         },
-        grpc::backend_client::BasicWorkerBuilder,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            context::{DispatchContext, ExecutionPlanKind, LoadGuards},
+            proto_wrapper::{ProtoEmbedRequest, ProtoGenerateRequest},
+        },
     },
     tenant::TenantKey,
 };
 
 const MODEL: &str = "test-model";
 
-/// A regular stage over two workers of [`MODEL`], with the registry a
-/// request's context is made over.
 fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     for url in ["grpc://127.0.0.1:8841", "grpc://127.0.0.1:8842"] {
@@ -53,9 +46,7 @@ fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (regular_stage(Arc::clone(&registry)), registry)
 }
 
-/// [`workers_stage`] whose requests Grand Central decides under the spec
-/// of [`callers_engine_on`], or of [`leasing_callers_engine_on`] where
-/// `leased`. With it, what the spec's profiles said.
+/// Only the leased spec requires events for each request it decides.
 fn stage(leased: bool) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let (stage, registry) = workers_stage();
     let said = if leased {
@@ -70,16 +61,10 @@ fn caller(tenant: &str) -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new(tenant))
 }
 
-/// What the profiles said since the last read.
 fn said_since(said: &Said) -> Vec<&'static str> {
     std::mem::take(&mut *said.lock().expect("the profiles said"))
 }
 
-/// A first selection states the request's caller off its input: the
-/// tenant's own profile takes the requests of its tenant and no other's,
-/// and the bands' profile another tenant's request in a band over
-/// `default`. A request with no tenant meta still matches by its priority
-/// header.
 #[tokio::test]
 async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = stage(false);
@@ -99,12 +84,6 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// One request of each binding, selected and then retried twice, under a
-/// spec whose stages take a lease's words where `leased`. A retry holds
-/// the request no more. It hands the engine the tenant and the headers
-/// the build kept, so the binding its caller names decides each
-/// retry as it decided the first attempt. The first answer keeps the
-/// engine's side where `leased`, and none where not.
 async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
     let (stage, registry, said) = stage(leased);
     let plan = retained_plan(&[1, 2, 3]);
@@ -130,26 +109,16 @@ async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
     }
 }
 
-/// A retry is decided by the binding its caller names, where the engine
-/// is owed nothing of the request.
 #[tokio::test]
 async fn a_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(false).await;
 }
 
-/// The same where the engine is owed the request's events and the answer
-/// keeps the engine's side of the request.
 #[tokio::test]
 async fn a_leased_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(true).await;
 }
 
-/// A spec pushed between a request's two attempts decides the retry by
-/// the request's caller. The spec before it matched by no caller, so the
-/// first attempt stated none and read none. The retry states the caller
-/// under the spec then in force: the tenant's own profile takes its
-/// request, and the bands' profile another tenant's in a band over
-/// `default`.
 #[tokio::test]
 async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry) = workers_stage();
@@ -182,11 +151,7 @@ async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names
     }
 }
 
-/// [`workers_stage`] under a spec whose long prompts are placed on a hash
-/// ring by the routing key. A prompt of eight token ids or more goes by the
-/// profile `ring`. Every other request takes the workers in turn.
-/// The view reads `x-talk` and then `x-chat`. The gateway checks the spec
-/// over its own table (`RouterConfig::hosted_policy`).
+/// The ring reads `x-talk` before `x-chat`. Below eight tokens, placement ignores the key.
 fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -201,8 +166,6 @@ fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     )
 }
 
-/// [`workers_stage`] under the spec of `text`, checked as a gateway checks
-/// the one it hosts, over the gateway's own table.
 fn hosting(text: &str) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let (stage, registry) = workers_stage();
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
@@ -219,8 +182,6 @@ fn hosting(text: &str) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// The worker one request of `tokens` token ids is placed on, where it
-/// carries `key` under the header `name`.
 async fn placed_on(
     (stage, registry): &(WorkerSelectionStage, Arc<WorkerRegistry>),
     tokens: usize,
@@ -242,10 +203,6 @@ async fn placed_on(
     }
 }
 
-/// A long prompt's routing key keeps one worker on the ring the gateway
-/// lends: each turn of one key is placed on the worker its first turn took,
-/// and eight keys go to both workers. A short prompt takes the workers in
-/// turn, whatever its key says.
 #[tokio::test]
 async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
     let ring = ring_stage();
@@ -267,12 +224,6 @@ async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
     assert_ne!(first, second, "a short prompt takes the workers in turn");
 }
 
-/// [`hosting`] a spec that names two hash ring profiles of one rule for the
-/// model's requests. A prompt of eight token ids or more goes by `long`,
-/// and every other request by `short`. Both read the ring by the routing
-/// key, and the view keys a request by the header `x-talk`. The check
-/// takes a second ring profile beside a match where one model's requests
-/// read the ring alike.
 fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -286,10 +237,6 @@ fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     )
 }
 
-/// Two ring profiles of one rule place one model's requests alike on the
-/// ring the gateway lends. A key's long prompt and its short prompt are
-/// decided by two profiles, and each goes to the worker the key's first
-/// turn took. Eight keys go to both workers.
 #[tokio::test]
 async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles() {
     let rings = two_rings_stage();
@@ -307,14 +254,8 @@ async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles()
     assert_eq!(owners.len(), 2, "eight keys go to both workers");
 }
 
-/// The worker of [`workers_stage`] that carries the label `tier=gold` in
-/// the case below.
 const GOLD: &str = "grpc://127.0.0.1:8842";
 
-/// [`hosting`] a spec whose one binding lists the label `tier=gold` and
-/// stands under a rate limit: its admission passes two requests a minute, in
-/// `enforce`, and states no load limit. The worker at [`GOLD`] carries the
-/// label, and the profile takes its workers in turn.
 fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -332,12 +273,6 @@ fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// A limit stands beside a binding's labels, through the stage. The
-/// binding holds its requests to the worker that carries the label, and
-/// its admission passes two requests a minute. Two requests are each
-/// placed on the labelled worker, though the other is as free. A third is
-/// over the budget: the stage answers it the limit's 429 with a
-/// `Retry-After`, and no worker.
 #[tokio::test]
 async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one() {
     let limited = gold_limited_stage();
@@ -355,4 +290,232 @@ async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one(
     assert_eq!(code, POLICY_RATE_LIMIT_CODE);
     assert!(refused.headers().contains_key(RETRY_AFTER));
     assert!(late.state.workers.is_none());
+}
+
+fn token_limit_document(generation: u64, budget: Option<u32>) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+        "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+        "bindings":[{{"match":{{"model":"*"}},"profile":"turns"}}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    match budget {
+        Some(tokens) => limited_spec(
+            document,
+            serde_json::json!([
+                { "by": "admission", "tokens_per_minute": tokens, "mode": "enforce" }
+            ]),
+        ),
+        None => document,
+    }
+}
+
+fn token_limited_stage(budget: u32) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let text = serde_json::to_string(&token_limit_document(1, Some(budget))).expect("spec json");
+    hosting(&text)
+}
+
+fn assert_rate_limited(refused: &Response) {
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        error::extract_error_code_from_response(refused),
+        POLICY_RATE_LIMIT_CODE
+    );
+}
+
+fn retained_generate(ids: &[u32]) -> ProtoGenerateRequest {
+    ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+        request_id: "retained".to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: ids.to_vec(),
+            },
+        )),
+        ..Default::default()
+    }))
+}
+
+fn retained_embed(ids: &[u32]) -> ProtoEmbedRequest {
+    ProtoEmbedRequest::Vllm(Box::new(vllm::EmbedRequest {
+        request_id: "retained".to_string(),
+        tokenized: Some(vllm::TokenizedInput {
+            original_text: String::new(),
+            input_ids: ids.to_vec(),
+        }),
+    }))
+}
+
+fn note_failed_attempt(retry: &mut DispatchContext) {
+    for engine in retry.workers.iter().flat_map(WorkerSelection::engines) {
+        placement::note_tried(&mut retry.tried, engine);
+    }
+}
+
+fn settle(workers: WorkerSelection, tokens_in: u32, tokens_out: u32) {
+    let guards = LoadGuards::new(&workers, None);
+    let end = workers.end(Some(&guards));
+    end.add_tokens(tokens_in, tokens_out);
+    end.report(200, || true);
+    drop((end, guards, workers));
+}
+
+fn chargeable_ctx(registry: Arc<WorkerRegistry>, ids: &[u32]) -> RequestContext {
+    let mut ctx = prepared_ctx(registry, None);
+    ctx.input.tenant_request_meta = Some(caller(OWN_TENANT));
+    ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: ids.to_vec(),
+    });
+    ctx
+}
+
+#[tokio::test]
+async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
+    let (stage, registry) = token_limited_stage(5);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3]);
+    stage
+        .execute(&mut first)
+        .await
+        .expect("first attempt (3/5)");
+
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
+    let plan = retained_plan(&[1, 2, 3]);
+    stage
+        .reselect(&mut retry, &plan)
+        .await
+        .expect("retry with tried engine is not charged again");
+    settle(retry.workers.take().expect("retry worker"), 6, 0);
+
+    let mut fresh = chargeable_ctx(Arc::clone(&registry), &[1, 2]);
+    let Err(refused) = stage.execute(&mut fresh).await else {
+        panic!("fresh request must be refused after retry excess debit (6/5)");
+    };
+    assert_rate_limited(&refused);
+    assert!(refused.headers().contains_key(RETRY_AFTER));
+
+    let (stage, registry) = token_limited_stage(8);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
+    stage
+        .execute(&mut first)
+        .await
+        .expect("first attempt (5/8)");
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
+    let batch = ExecutionPlan::Batch {
+        kind: ExecutionPlanKind::Single,
+        shared_request_id: "batch".to_string(),
+        requests: vec![retained_generate(&[1, 2]), retained_generate(&[3, 4, 5])],
+    };
+    stage
+        .reselect(&mut retry, &batch)
+        .await
+        .expect("batched retry is not charged again");
+    settle(retry.workers.take().expect("retry worker"), 7, 0);
+
+    let mut fits = chargeable_ctx(Arc::clone(&registry), &[1]);
+    stage
+        .execute(&mut fits)
+        .await
+        .expect("1 token left proves batch stated all 5 tokens, not first prompt alone");
+    let mut over = chargeable_ctx(Arc::clone(&registry), &[1]);
+    let Err(refused) = stage.execute(&mut over).await else {
+        panic!("budget exhausted proves batch stated 5, not 0 or a doubled count");
+    };
+    assert_rate_limited(&refused);
+
+    let (stage, registry) = token_limited_stage(8);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
+    stage
+        .execute(&mut first)
+        .await
+        .expect("first attempt (5/8)");
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
+    let embed_batch = ExecutionPlan::EmbedBatch {
+        shared_request_id: "embed-batch".to_string(),
+        requests: vec![retained_embed(&[1, 2]), retained_embed(&[3, 4, 5])],
+    };
+    stage
+        .reselect(&mut retry, &embed_batch)
+        .await
+        .expect("embed-batch retry is not charged again");
+    settle(retry.workers.take().expect("retry worker"), 7, 0);
+
+    let mut fits = chargeable_ctx(Arc::clone(&registry), &[1]);
+    stage
+        .execute(&mut fits)
+        .await
+        .expect("1 token left proves embed batch stated all 5 tokens");
+    let mut over = chargeable_ctx(Arc::clone(&registry), &[1]);
+    let Err(refused) = stage.execute(&mut over).await else {
+        panic!("budget exhausted proves embed batch stated 5, not 0 or a doubled count");
+    };
+    assert_rate_limited(&refused);
+
+    for (has_cell, has_caller) in [(false, true), (true, false)] {
+        let (stage, registry) = token_limited_stage(5);
+        let mut first = prepared_ctx(Arc::clone(&registry), None);
+        first.input.tenant_request_meta = has_caller.then(|| caller(OWN_TENANT));
+        first.input.rate_limit_cell = has_cell.then(|| Arc::new(RateLimitCell::new()));
+        first.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![1, 2, 3, 4, 5],
+        });
+        stage.execute(&mut first).await.expect("uncharged first");
+        let mut retry = Box::new(first).into_dispatch().expect("the build");
+        note_failed_attempt(&mut retry);
+        stage
+            .reselect(&mut retry, &retained_plan(&[1, 2, 3, 4, 5]))
+            .await
+            .expect("uncharged retry");
+        settle(retry.workers.take().expect("retry worker"), 12, 0);
+
+        let mut fresh = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
+        stage
+            .execute(&mut fresh)
+            .await
+            .expect("uncharged retry stated 0 so prompt excess did not spend the budget");
+    }
+}
+
+#[tokio::test]
+async fn a_retry_behind_a_pushed_token_limit_spec_states_its_bodys_tokens() {
+    let text = serde_json::to_string(&token_limit_document(1, None)).expect("spec json");
+    let (stage, registry) = hosting(&text);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3]);
+    stage.execute(&mut first).await.expect("first attempt");
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
+
+    let document = token_limit_document(2, Some(4));
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        connection_mode: ConnectionMode::Grpc,
+        ..RouterConfig::default()
+    };
+    let table = config.stage_table(None);
+    let spec = config
+        .hosted_policy(&document, &table)
+        .expect("hosted policy");
+    let engine = stage.policy_registry.engine().expect("engine");
+    stage
+        .policy_registry
+        .put_pushed(engine, &registry, document, spec)
+        .expect("push token-limited spec");
+
+    let plan = retained_plan(&[1, 2, 3]);
+    stage
+        .reselect(&mut retry, &plan)
+        .await
+        .expect("retry behind pushed spec is not charged at admission");
+    settle(retry.workers.take().expect("retry worker"), 7, 0);
+
+    let mut fresh = chargeable_ctx(Arc::clone(&registry), &[1, 2]);
+    let Err(refused) = stage.execute(&mut fresh).await else {
+        panic!("fresh request must be refused after pushed-spec retry debited excess (4/4)");
+    };
+    assert_rate_limited(&refused);
 }

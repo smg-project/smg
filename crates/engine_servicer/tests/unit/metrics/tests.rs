@@ -4,6 +4,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use engine_zmq_client::protocol::cache_hits::{CacheHitSource, CacheHits};
+
 use super::*;
 use crate::testing::http_get;
 
@@ -15,6 +17,7 @@ fn identity(ranks: usize) -> Identity {
         max_model_len: 100,
         matches_string_stops: true,
         processes_media: true,
+        reports_cache_hits: true,
     }
 }
 
@@ -45,9 +48,6 @@ fn the_token_count_buckets_follow_the_1_2_5_series_up_to_the_context_length() {
     assert_eq!(one_two_five_buckets(4096).len(), 11);
 }
 
-/// The servicer's own probe is none of the counters': its observation
-/// records nothing, from the chunk to the drop, beside a client's that
-/// does.
 #[test]
 fn an_uncounted_observation_records_nothing() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
@@ -194,8 +194,6 @@ fn a_request_records_its_families_when_the_last_holder_drops() {
     assert!(body.contains("# HELP smg_servicer_requests_total "));
 }
 
-/// Without a listener nothing is recorded or read beyond the token
-/// totals; the per-token path reads no clock.
 #[test]
 fn without_a_listener_only_the_token_totals_count() {
     let metrics = ServicerMetrics::new(&identity(1), false).unwrap();
@@ -210,9 +208,6 @@ fn without_a_listener_only_the_token_totals_count() {
     assert_eq!(metrics.render(snapshot()), "");
 }
 
-/// The prompt goes into the totals at the first output that reports it
-/// (a chunk may precede the engine's prefill figures), once per request,
-/// with or without a listener.
 #[test]
 fn the_prompt_counts_once_at_the_first_non_zero_report() {
     for enabled in [false, true] {
@@ -236,8 +231,6 @@ fn the_prompt_counts_once_at_the_first_non_zero_report() {
     }
 }
 
-/// A fan-out is one request: its reason is the last choice's, an abort
-/// wins, and the first output of any choice is the request's.
 #[test]
 fn a_fan_out_counts_one_request_with_the_last_reason_and_an_abort_winning() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
@@ -282,8 +275,6 @@ fn a_fan_out_counts_one_request_with_the_last_reason_and_an_abort_winning() {
     );
 }
 
-/// A stream dropped with no choice ended, a cut and a failure each
-/// have their reason; a failure also counts under its code.
 #[test]
 fn a_dropped_cut_or_failed_request_counts_under_its_reason() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
@@ -346,8 +337,6 @@ fn a_dropped_cut_or_failed_request_counts_under_its_reason() {
     );
 }
 
-/// Every rank has its own series; an index past the configured width
-/// lands under `other`, which exists only once used.
 #[test]
 fn ranks_have_their_own_series_and_an_unannounced_one_lands_under_other() {
     let metrics = ServicerMetrics::new(&identity(2), true).unwrap();
@@ -371,6 +360,45 @@ fn ranks_have_their_own_series_and_an_unannounced_one_lands_under_other() {
     assert_eq!(stops("1"), Some(2.0));
     assert_eq!(stops("other"), Some(2.0));
     assert_eq!(metrics.generation_tokens_total(), 5);
+}
+
+/// A wire that does not report them (`reports_cache_hits: false`) has no such family, and counts
+/// given to it are dropped.
+#[test]
+fn cached_prompt_tokens_count_by_source_on_a_wire_that_reports_them() {
+    let metrics = ServicerMetrics::new(&identity(2), true).unwrap();
+    let cached = |body: &str, rank: &str, source: &str| {
+        sample(
+            body,
+            names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL,
+            &format!("model=\"served\",rank=\"{rank}\",source=\"{source}\""),
+        )
+    };
+    let step = CacheHits::default()
+        .with(CacheHitSource::Device, 64)
+        .with(CacheHitSource::Disk, 16);
+    metrics.cache_hits(1, &step);
+    metrics.cache_hits(1, &step);
+    metrics.cache_hits(7, &CacheHits::default().with(CacheHitSource::P2p, 8));
+    let body = metrics.render(snapshot());
+    assert_eq!(cached(&body, "1", "device"), Some(128.0));
+    assert_eq!(cached(&body, "1", "disk"), Some(32.0));
+    assert_eq!(cached(&body, "1", "host"), Some(0.0));
+    assert_eq!(cached(&body, "0", "device"), Some(0.0));
+    assert_eq!(cached(&body, "other", "p2p"), Some(8.0));
+
+    let without = ServicerMetrics::new(
+        &Identity {
+            reports_cache_hits: false,
+            ..identity(1)
+        },
+        true,
+    )
+    .unwrap();
+    without.cache_hits(0, &step);
+    assert!(!without
+        .render(snapshot())
+        .contains(names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL));
 }
 
 #[test]
@@ -401,16 +429,11 @@ fn the_inter_token_sampler_drops_and_counts_above_the_bound() {
         ),
         Some(f64::from(ITL_PENDING_BOUND))
     );
-    // The scrape drained the samples: the sampler starts over.
     assert_eq!(metrics.inter_token_pending.load(Ordering::Relaxed), 0);
     metrics.inter_token(0, Duration::from_millis(1));
     assert_eq!(metrics.inter_token_dropped.load(Ordering::Relaxed), 10);
 }
 
-/// The render time of a scrape at one rank and at eight (the handle
-/// sets of a data-parallel group), printed for the Numbers table: a
-/// scrape runs on the listener's thread, never on the request runtime,
-/// so this is a cost in milliseconds per scrape, not per request.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -445,8 +468,6 @@ fn a_scrape_renders_in_milliseconds_at_one_and_eight_ranks() {
     }
 }
 
-/// Two servicers in one process keep two registries: nothing is
-/// process-global.
 #[test]
 fn a_process_hosting_two_servicers_keeps_two_registries() {
     let first = ServicerMetrics::new(&identity(1), true).unwrap();
@@ -491,7 +512,6 @@ fn the_listener_serves_a_scrape_and_an_ipv6_host_binds_with_or_without_brackets(
     assert!(body.contains("smg_servicer_state{"));
     assert_eq!(http_get(listener.address(), "/other").0, 404);
     listener.stop(Duration::from_secs(5)).unwrap();
-    // Nothing to assert on a host without an IPv6 loopback.
     if std::net::TcpListener::bind("[::1]:0").is_err() {
         return;
     }
@@ -523,8 +543,6 @@ fn a_busy_metrics_port_is_a_startup_error() {
     assert!(text.contains("metrics listener: failed to bind"), "{text}");
 }
 
-/// A scraper holding a connection does not hold the stop: the listener
-/// closes at once, inside the budget, and the port refuses after.
 #[test]
 fn stop_closes_the_listener_inside_the_budget_with_a_scraper_connected() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
@@ -548,8 +566,6 @@ fn stop_closes_the_listener_inside_the_budget_with_a_scraper_connected() {
     assert!(TcpStream::connect(address).is_err(), "the port is closed");
 }
 
-/// A probe that panics fails that scrape alone with a 500; the next
-/// scrape renders again and the failure is counted.
 #[test]
 fn a_failed_scrape_answers_500_once_and_the_next_renders_again() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
