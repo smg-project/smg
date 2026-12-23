@@ -789,7 +789,6 @@ fn held(host: &Host) -> Ticket {
 fn issue(host: &Host) {
     match asked(host, None) {
         Err(Unplaced::Held(ticket)) => host.engine.give_up(ticket, ReleaseReason::ClientGone),
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
@@ -815,7 +814,6 @@ fn issue_lending(host: &Host) {
             black_box(block.expect("a held request reads the scheduler's block"));
             host.engine.give_up(ticket, ReleaseReason::ClientGone);
         }
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
@@ -824,7 +822,6 @@ fn issue_lending(host: &Host) {
 fn full(host: &Host) {
     match asked(host, None) {
         Err(Unplaced::Held(_) | Unplaced::Shed { .. }) => {}
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
     }
@@ -838,7 +835,6 @@ fn full_lending(host: &Host) {
         Err(Unplaced::Shed { .. }) => {
             black_box(block.expect("a full queue's refusal reads the scheduler's block"));
         }
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
     }
@@ -869,7 +865,6 @@ fn reach(host: &Host) {
                 host.engine.give_up(ticket, ReleaseReason::ClientGone);
             }
         }
-        Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
