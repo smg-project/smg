@@ -186,10 +186,10 @@ is a later step).
 - A table can say that the template discards the text of a state (`Format::framing`): Hugging
   Face's null sink, the space around a response template's fields. Every byte of text there, a
   terminal with no row from the state and what the scanner held at the end included, is
-  `Dropped { Wrapper }` at every finish—except after the first unquoted stop under
-  `Engine::past_the_end`, where framing text becomes `Content`; on valid tokenized streams with
-  `Engine::with_explicit_stop_ranges`, only ranges passed to `Engine::note_stop_range` mark that
-  stop (otherwise `Format::stop_tokens` text does), and the state's rows still move the engine.
+  `Dropped { Wrapper }` at every finish; the state's rows still move the engine. The exception is
+  an output that runs on past the model's stop (`Engine::past_the_end`, for `ignore_eos`): after
+  the first text of `Format::stop_tokens` outside a quoted JSON string, the text of such a state
+  is `Content`. The stop is matched as text, whichever tokens spell it.
 - A terminal with no row from the state is the state's text, as the model wrote it (dropped where
   the template discards the state's text). Where that text is the table's own content, a
   `Malformed { MarkerOutOfPlace }` event of no bytes stands before it, so a reader counts a frame
