@@ -30,6 +30,7 @@ mod shaped;
 mod spelling;
 mod tagged;
 mod thought;
+mod values;
 mod xml;
 mod xtml;
 
@@ -707,7 +708,18 @@ impl Format {
     /// call's end carries the terminal that ends the turn wherever the model stands, when the
     /// table has one (Kimi K3's message close), since nothing may follow.
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
-        self.calls_from(tools, options, None)
+        self.calls_from(tools, options, None, false)
+    }
+
+    /// [`Self::grammar_for`]'s tag where the thinking switch opened the thought but the prompt
+    /// wrote no opener: from the first token the tag writes the opener, since the reader starts
+    /// outside the thought. Elsewhere it is [`Self::grammar_for`]'s with the thought open.
+    pub fn grammar_opening_the_thought(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
+        let options = Options {
+            reasoning_open: true,
+            ..options
+        };
+        self.calls_from(tools, options, None, true)
     }
 
     /// The structural tag of a call the request owes on a prompt that opened the answer itself
@@ -722,6 +734,7 @@ impl Format {
                 ..Options::default()
             },
             Some(answer),
+            false,
         )
     }
 
@@ -732,6 +745,7 @@ impl Format {
         tools: &[Tool],
         options: Options,
         opened: Option<usize>,
+        model_opens: bool,
     ) -> Option<Grammar> {
         let named: Vec<&Tool> = tools
             .iter()
@@ -886,6 +900,7 @@ impl Format {
             prefixed,
             options.start,
             after,
+            model_opens,
         )?;
         // Where the template opens no turn (Inkling 2's), a call owed at once starts between
         // the messages: the opener the model writes itself leads it, as in the answer's tag.
@@ -914,6 +929,25 @@ impl Format {
         schema: &Arc<Value>,
         reasoning_open: bool,
         start: GrammarStart,
+    ) -> Option<Grammar> {
+        self.answer_grammar_from(schema, reasoning_open, start, false)
+    }
+
+    /// [`Self::grammar_opening_the_thought`] for an answer's tag.
+    pub fn answer_grammar_opening_the_thought(
+        &self,
+        schema: &Arc<Value>,
+        start: GrammarStart,
+    ) -> Option<Grammar> {
+        self.answer_grammar_from(schema, true, start, true)
+    }
+
+    fn answer_grammar_from(
+        &self,
+        schema: &Arc<Value>,
+        reasoning_open: bool,
+        start: GrammarStart,
+        model_opens: bool,
     ) -> Option<Grammar> {
         let answer = Grammar::JsonSchema {
             schema: Arc::clone(schema),
@@ -944,7 +978,16 @@ impl Format {
                 start => start,
             };
             return self
-                .led(answer, reasoning_open, false, false, true, start, "")
+                .led(
+                    answer,
+                    reasoning_open,
+                    false,
+                    false,
+                    true,
+                    start,
+                    "",
+                    model_opens,
+                )
                 .map(|grammar| self.bounded(grammar));
         }
         let from = match self.state_emitting(Emits::Reasoning) {
@@ -1028,6 +1071,7 @@ impl Format {
             false,
             start,
             "",
+            model_opens,
         )
         .map(|grammar| self.bounded(grammar))
     }
@@ -1103,6 +1147,7 @@ impl Format {
         prefixed: bool,
         start: GrammarStart,
         after: &str,
+        model_opens: bool,
     ) -> Option<Grammar> {
         if reasoning_open {
             return match start {
@@ -1110,7 +1155,7 @@ impl Format {
                 // The thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
-                GrammarStart::FirstToken => self.after_the_closed_thought(body, after),
+                GrammarStart::FirstToken => self.after_the_closed_thought(body, after, model_opens),
                 // The engine does not say, or the engines that may take the request are of
                 // either kind: the prefix that fits both where the tag takes one. Before a call
                 // the request owes, nothing stands between a close the model writes and the call.
@@ -1189,12 +1234,27 @@ impl Format {
 
     /// For an engine that starts the grammar at the first token: the thought ends at one of its
     /// closes and `after` and `body` follow at once, so the engine neither forces `body` into the
-    /// thought nor lets free text run on after the close.
-    fn after_the_closed_thought(&self, body: Grammar, after: &str) -> Option<Grammar> {
+    /// thought nor lets free text run on after the close; with `model_opens` it writes the opener.
+    fn after_the_closed_thought(
+        &self,
+        body: Grammar,
+        after: &str,
+        model_opens: bool,
+    ) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
         };
         let (_, closes) = self.thought_markers(reasoning)?;
+        let begin = match model_opens
+            .then(|| self.thought_from_the_turn_start())
+            .flatten()
+        {
+            Some((open, _)) => {
+                let before = self.around(|layout| layout.thought.as_ref()).0;
+                format!("{before}{open}")
+            }
+            None => String::new(),
+        };
         let end = match closes.as_slice() {
             [close] => Bound::Text((*close).to_string()),
             closes => Bound::Texts(closes.iter().map(|close| (*close).to_string()).collect()),
@@ -1202,7 +1262,7 @@ impl Format {
         let text = Grammar::AnyText {
             excludes: self.excluded_but(&[]),
         };
-        let thought = Grammar::Tag(Tag::bounded("", text, end));
+        let thought = Grammar::Tag(Tag::bounded(begin, text, end));
         let mut elements = vec![thought];
         elements.extend(after_the_close_then(after, body));
         Some(Grammar::Sequence(elements))
