@@ -53,6 +53,7 @@ use crate::{
         error::{WorkerError, WorkerResult},
         metadata::WorkerKeyCheck,
     },
+    load::state::LoadKey,
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -1161,6 +1162,7 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
+    pub(crate) load_key: LoadKey,
     /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
     /// and replaced on registration.
     #[cfg(feature = "workflow")]
@@ -1186,6 +1188,7 @@ impl Clone for BasicWorker {
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
+            load_key: self.load_key.clone(),
             runtime: ArcSwap::from(runtime),
             engine_activity: ArcSwap::from(engine_activity),
             circuit_breaker: ArcSwap::from(circuit_breaker),
@@ -1227,6 +1230,12 @@ impl fmt::Debug for BasicWorker {
 }
 
 impl BasicWorker {
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
+    }
+
     /// Keep the live KV state across a metadata update.
     pub fn share_kv_engine_state(&mut self, previous: &BasicWorker) {
         self.kv_engine_id = Arc::clone(&previous.kv_engine_id);
@@ -2072,36 +2081,47 @@ impl BasicWorker {
 
     async fn grpc_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
-        let maybe = self.engine_connection().await?;
-        let Some(backend_client) = maybe else {
-            tracing::error!(
-                "Worker {} is not a gRPC worker but connection mode is gRPC",
-                self.metadata.redacted_url
-            );
-            return Ok(false);
-        };
-
-        match time::timeout(timeout, backend_client.health_check()).await {
-            Ok(Ok(healthy)) => {
-                tracing::debug!(
-                    "gRPC health OK for {}: healthy={}",
-                    self.metadata.redacted_url,
-                    healthy
-                );
-                Ok(healthy)
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    "gRPC health RPC error for {}: {err:?}",
+        let rpc_started = AtomicBool::new(false);
+        let probe = async {
+            let Some(backend_client) = self.engine_connection().await? else {
+                tracing::error!(
+                    "Worker {} is not a gRPC worker but connection mode is gRPC",
                     self.metadata.redacted_url
                 );
-                Ok(false)
+                return Ok(false);
+            };
+            rpc_started.store(true, Ordering::Relaxed);
+            match backend_client.health_check().await {
+                Ok(healthy) => {
+                    tracing::debug!(
+                        "gRPC health OK for {}: healthy={}",
+                        self.metadata.redacted_url,
+                        healthy
+                    );
+                    Ok(healthy)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "gRPC health RPC error for {}: {err:?}",
+                        self.metadata.redacted_url
+                    );
+                    Ok(false)
+                }
             }
-            Err(_) => {
-                tracing::warn!("gRPC health timed out for {}", self.metadata.redacted_url);
-                Ok(false)
-            }
-        }
+        };
+        time::timeout(timeout, probe).await.unwrap_or_else(|_| {
+            let phase = if rpc_started.load(Ordering::Relaxed) {
+                "awaiting the health RPC"
+            } else {
+                "connecting"
+            };
+            tracing::warn!(
+                "gRPC health timed out after {}s {phase} for {}",
+                timeout.as_secs(),
+                self.metadata.redacted_url
+            );
+            Ok(false)
+        })
     }
 
     /// Liveness check for a ZMQ worker.
