@@ -1634,4 +1634,17 @@ fn reading_multiturn_escaped_and_tool_round_chat_requests() {
         tc_r_calls, r_tc_calls,
         "tool_calls before reasoning_content must not parse tool_calls twice (tc_first={tc_r_calls}/{tc_r_bytes}B vs reasoning_first={r_tc_calls}/{r_tc_bytes}B)"
     );
+
+    let img_ext_first = r#"{"model":"m","messages":[{"role":"user","content":[{"extra":1,"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"high"}}]}]}"#;
+    let img_ext_last = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"high"},"extra":1}]}]}"#;
+    let (_, ext_f_calls, ext_f_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-img-ext-first", img_ext_first)
+            .expect("image_url with leading extension accepted");
+    let (_, ext_l_calls, ext_l_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-img-ext-last", img_ext_last)
+            .expect("image_url with trailing extension accepted");
+    assert_eq!(
+        ext_l_calls, ext_f_calls,
+        "trailing extension on image_url must not allocate URL twice (ext_last={ext_l_calls}/{ext_l_bytes}B vs ext_first={ext_f_calls}/{ext_f_bytes}B)"
+    );
 }

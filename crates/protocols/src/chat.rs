@@ -2218,14 +2218,14 @@ mod fast_json {
     use std::{cell::Cell, marker::PhantomData as PD, mem::take, task::Poll};
 
     use super::{ChatCompletionRequest as Req, ChatRequestField as F, *};
-    use crate::{common::deserialize_optional_arc_slice as de_tools, kind_read::*, validated::*};
+    use crate::{kind_read::*, validated::*};
 
     thread_local! { static TAIL: Cell<Vec<ChatMessage>> = const { Cell::new(Vec::new()) }; }
 
     macro_rules! de_wrap {
         ($($n:ident($t:ty, $f:expr);)*) => { $(struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { ($f)(d).map(Self) } })* };
     }
-    de_wrap! { ArcTools(Option<Arc<[Tool]>>, de_tools); ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
+    de_wrap! { ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
 
     fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
         (*seen & field.bit() == 0).then(|| *seen |= field.bit())
@@ -2264,6 +2264,7 @@ mod fast_json {
     }
 
     type Span<'a> = (&'a str, bool);
+    type ImgSpan<'a> = (Span<'a>, Option<Span<'a>>, Option<u32>);
     type Msgs = Vec<ChatMessage>;
     type ContentVal<'a> = Option<Result<Span<'a>, Vec<ContentPart>>>;
     #[inline(always)]
@@ -2453,7 +2454,7 @@ mod fast_json {
             }
         }
 
-        fn read_image_url(&mut self, res: &mut bool) -> Option<crate::common::ImageUrl> {
+        fn read_image_url(&mut self, res: &mut bool) -> Option<ImgSpan<'a>> {
             self.sep(b'{')?;
             let (mut url, mut detail, mut max_px, mut more) = (None, None, None, true);
             while more {
@@ -2476,11 +2477,7 @@ mod fast_json {
                 }
                 more = self.next_or_end(b'}')?;
             }
-            Some(crate::common::ImageUrl {
-                url: Arc::new(dec(url?)?),
-                detail: dec_opt(detail.flatten())?,
-                max_long_side_pixel: max_px.flatten(),
-            })
+            Some((url?, detail.flatten(), max_px.flatten()))
         }
 
         fn arr<T>(&mut self, read: fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
@@ -2537,7 +2534,14 @@ mod fast_json {
                 }
                 match (kind, text, img) {
                     (1, Some(t), None) => Some(ContentPart::Text { text: dec(t)? }),
-                    (2, None, Some(image_url)) => Some(ContentPart::ImageUrl { image_url }),
+                    (2, None, Some((u, d, max_long_side_pixel))) => {
+                        let image_url = crate::common::ImageUrl {
+                            url: Arc::new(dec(u)?),
+                            detail: dec_opt(d)?,
+                            max_long_side_pixel,
+                        };
+                        Some(ContentPart::ImageUrl { image_url })
+                    }
                     _ => None,
                 }
             })();
@@ -2702,7 +2706,18 @@ mod fast_json {
 
         #[expect(deprecated, reason = "deprecated ChatCompletionRequest wire fields")]
         #[inline(never)]
-        fn read_opt(&mut self, key: Cow<'a, str>, req: &mut Req, seen: &mut u64) -> Option<()> {
+        fn read_opt(
+            &mut self,
+            key: Cow<'a, str>,
+            s: &mut ChatPollSlot,
+            seen: &mut u64,
+        ) -> Option<()> {
+            let l = self.0.len();
+            self.2 = key != "tools"
+                && l >= 2048
+                && (self.1 - l) * 4 < l
+                && self.0.starts_with(['[', '{']);
+            let req = (!self.2).then(|| spill_cold(s))??;
             let Some(field) = F::from_str(&key) else {
                 req.other.insert(key.into_owned(), self.resume::<127, _>()?);
                 return Some(());
@@ -2710,7 +2725,7 @@ mod fast_json {
             mark(seen, field)?;
             macro_rules! opt_fields {
                 (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
-                    F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, ArcTools>()?.0),
+                    F::Tools => { let (v, r) = crate::common::parse_arc_tools_str(self.0)?; write_fresh_field(&mut req.tools, (self.0 = r, v).1); }
                     F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
                     F::ToolChoice => write_fresh_field(&mut req.tool_choice, match [("\"auto\"", ToolChoiceValue::Auto), ("\"none\"", ToolChoiceValue::None), ("\"required\"", ToolChoiceValue::Required)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, Some(ToolChoice::Value(v))).1)) { Some(v) => v, None => self.resume::<127, _>()? }),
                     $(F::$b => req.$fb = [("true", true), ("false", false), ("null", $d)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, v).1))?,)*
@@ -2800,11 +2815,7 @@ mod fast_json {
                         more = cur.next_or_end(b']')?;
                     }
                 }
-                _ => {
-                    let l = cur.0.len();
-                    cur.2 = l >= 2048 && (cur.1 - l) * 4 < l && cur.0.starts_with(['[', '{']);
-                    cur.read_opt(key, (!cur.2).then(|| spill_cold(slot))??, &mut seen)?;
-                }
+                _ => cur.read_opt(key, slot, &mut seen)?,
             }
             more_top = cur.next_or_end(b'}')?;
         }
@@ -2830,6 +2841,28 @@ mod fast_json {
         let (mut de, _g) = (serde_json::Deserializer::from_str(t), enter_direct::<Req>());
         let r = de.deserialize_map(ChatPollVisitor(slot)).ok();
         r.filter(|_| de.end().is_ok())
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_inner_direct(t: &str) -> Option<(ChatCompletionRequest, bool)> {
+        let mut cur = Cursor(t, t.len(), false, PD::<()>);
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: Poll::Pending,
+        };
+        let is_hot = parse_inner(&mut cur, &mut slot)?;
+        let req = if is_hot {
+            let mut req = wire_default_chat_request();
+            (req.messages, req.model) = (slot.messages, slot.model);
+            req
+        } else {
+            match slot.cold {
+                Poll::Ready(Ok(ValidatedJson(req))) => req,
+                _ => return None,
+            }
+        };
+        Some((req, cur.2))
     }
 }
 
@@ -6488,7 +6521,7 @@ mod content_tests {
             http::header::CONTENT_TYPE,
         };
 
-        use crate::validated::ValidatedJson;
+        use crate::{common::ContentPart, validated::ValidatedJson};
 
         async fn extract(body: &[u8]) -> Result<ChatCompletionRequest, (u16, Vec<u8>)> {
             let req = Request::builder()
@@ -6562,6 +6595,15 @@ mod content_tests {
             "[".repeat(128),
             "]".repeat(128)
         );
+        // Nests inside a resumed tool call (object `arguments`): depth 127 is read, 128 refused.
+        let tc_depth = |k: usize| {
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"c","type":"function","function":{{"name":"f","arguments":{{"a":{}{}}}}}}}]}}]}}"#,
+                "[".repeat(k),
+                "]".repeat(k)
+            )
+        };
+        let (tc_127, tc_128) = (tc_depth(120), tc_depth(121));
 
         let cases: &[&[u8]] = &[
             // Pretty JSON with whitespace, reversed keys, multi-part text+image, tool_calls, tool.
@@ -6585,10 +6627,12 @@ mod content_tests {
             br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"$serde_json::private::RawValue":"1"}]}]}"#,
             br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}],"ext":{"$serde_json::private::RawValue":"123"}}"#,
             br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}],"ext":{"$serde_json::private::Number":"123"}}"#,
-            // Depth 127, 128, 129.
+            // Depth 127, 128, 129 (top-level `ext` and resumed tool-call object `arguments`).
             depth_127.as_bytes(),
             depth_128.as_bytes(),
             depth_129.as_bytes(),
+            tc_127.as_bytes(),
+            tc_128.as_bytes(),
             // Refusals: duplicates at every nesting level, invalid escapes, lone surrogate in ignored tool_call field, control bytes, missing fields, null system content.
             br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#,
             br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#,
@@ -6642,7 +6686,27 @@ mod content_tests {
             }
         }
 
-        // Exact-fit capacity check for 3 parallel tool calls and spilled 10-call array, plus strict 400 check on ignored lone surrogate.
+        // Exact-fit capacity check for 3 parallel tool calls and spilled 10-call array, typed AudioUrl/Unknown classification, and strict 400 checks.
+        let mixed_parts = extract(cases[5]).await.expect("mixed parts accepted");
+        if let ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } = &mixed_parts.messages[2]
+        {
+            assert!(matches!(
+                parts.as_slice(),
+                [
+                    ContentPart::Text { .. },
+                    ContentPart::AudioUrl { .. },
+                    ContentPart::Unknown(_),
+                    ContentPart::Unknown(_),
+                ]
+            ));
+        } else {
+            panic!("expected user parts with AudioUrl and Unknown variants");
+        }
+        assert!(extract(tc_127.as_bytes()).await.is_ok());
+        assert_eq!(extract(tc_128.as_bytes()).await.unwrap_err().0, 400);
         let strict_surrogate = br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#;
         let (status, _) = extract(strict_surrogate)
             .await
@@ -6729,5 +6793,42 @@ mod content_tests {
             serde_json::to_value(&ld).expect("ser bypass direct"),
             serde_json::to_value(&ls).expect("ser bypass stock"),
         );
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn fast_json_parse_inner_handles_large_tools_and_non_leading_sentinel_directly() {
+        use super::fast_json;
+        use crate::validated::Normalizable;
+        let ten_tools = {
+            let items = (0..10)
+                .map(|i| {
+                    format!(
+                        r#"{{"type":"function","function":{{"name":"t{i}","description":"d{i}","parameters":{{"type":"object","properties":{{"a":{{"type":"integer","minimum":0,"maximum":10}},"b":{{"type":"number","default":-0.5}},"c":{{"type":"boolean"}},"d":{{"type":"string","enum":["x","y","z","w"]}}}},"required":["a","b"]}},"strict":true}}}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{items}]}}"#
+            )
+        };
+        let non_leading_sentinel_over_248 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
+            "x".repeat(260)
+        );
+        for body in [&ten_tools, &non_leading_sentinel_over_248] {
+            let (mut direct, spilled) = fast_json::parse_inner_direct(body)
+                .unwrap_or_else(|| panic!("parse_inner bailed before visitor fallback: {body}"));
+            assert!(!spilled, "parse_inner unexpectedly set spill flag");
+            direct.normalize();
+            let mut stock: ChatCompletionRequest =
+                serde_json::from_str(body).expect("stock deserialize");
+            stock.normalize();
+            assert_eq!(
+                serde_json::to_string(&direct).ok(),
+                serde_json::to_string(&stock).ok()
+            );
+        }
     }
 }
