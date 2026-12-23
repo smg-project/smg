@@ -1052,7 +1052,7 @@ pub(crate) mod fast_json {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn skip_ws_b_slow(b: &[u8]) -> &[u8] {
+    fn skip_ws_b_slow(b: &[u8]) -> &[u8] {
         &b[b.iter()
             .position(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
             .unwrap_or(b.len())..]

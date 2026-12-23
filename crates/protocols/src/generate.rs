@@ -993,9 +993,8 @@ pub(crate) mod fast_json {
             let (mut s, mut out) = (self.0.strip_prefix('"')?, String::with_capacity(64));
             loop {
                 let i = s
-                    .as_bytes()
-                    .iter()
-                    .position(|&c| c == b'"' || c == b'\\' || c < 0x20)?;
+                    .bytes()
+                    .position(|c| c == b'"' || c == b'\\' || c < 0x20)?;
                 out.push_str(&s[..i]);
                 if s.as_bytes()[i] == b'"' {
                     self.0 = &s[i + 1..];
@@ -1319,7 +1318,7 @@ pub(crate) mod fast_json {
     use std::task::Poll;
 
     use crate::{
-        completion::fast_json::{scan_qstr, skip_ws_b, skip_ws_b_slow},
+        completion::fast_json::{scan_qstr, skip_ws_b},
         validated::{check, poll_stock_ready, ValidatedJson},
     };
 
@@ -1333,7 +1332,7 @@ pub(crate) mod fast_json {
     #[inline(always)]
     fn strip_key_b<'a>(s: &'a [u8], kc: &[u8]) -> Option<&'a [u8]> {
         s.strip_prefix(kc)
-            .or_else(|| skip_ws_b_slow(s.strip_prefix(&kc[..kc.len() - 1])?).strip_prefix(b":"))
+            .or_else(|| skip_ws_b(s.strip_prefix(&kc[..kc.len() - 1])?).strip_prefix(b":"))
             .map(skip_ws_b)
     }
 
@@ -1357,17 +1356,16 @@ pub(crate) mod fast_json {
 
     #[inline(always)]
     fn scan_sp_hot<'a>(t: &'a str, s: &mut &'a [u8], o: &mut HotScan) -> Option<bool> {
+        use SamplingField as S;
         let (base, mut sp_seen) = (t.as_ptr() as usize, 0u32);
         loop {
             if let Some(u) = strip_key_b(s, b"\"max_new_tokens\":") {
-                (sp_seen & SamplingField::MaxNewTokens.bit() == 0)
-                    .then(|| sp_seen |= SamplingField::MaxNewTokens.bit())?;
+                (sp_seen & S::MaxNewTokens.bit() == 0).then(|| sp_seen |= S::MaxNewTokens.bit())?;
                 let mut c = Cursor(&t[u.as_ptr() as usize - base..]);
                 let v = c.read_opt_num(false)?.map(|(x, _)| x as u32);
                 (o.nums.1, *s) = (v, c.0.as_bytes());
             } else if let Some(u) = strip_key_b(s, b"\"temperature\":") {
-                (sp_seen & SamplingField::Temperature.bit() == 0)
-                    .then(|| sp_seen |= SamplingField::Temperature.bit())?;
+                (sp_seen & S::Temperature.bit() == 0).then(|| sp_seen |= S::Temperature.bit())?;
                 let mut c = Cursor(&t[u.as_ptr() as usize - base..]);
                 (o.nums.0, *s) = (c.read_opt_f32()?, c.0.as_bytes());
             } else {
@@ -1447,7 +1445,7 @@ pub(crate) mod fast_json {
 
     #[cold]
     #[inline(never)]
-    fn poll_cold_or_stock(text: &str, o: &HotScan) -> GeneratePoll {
+    fn poll_cold_or_stock(bytes: &axum::body::Bytes, text: &str, o: &HotScan) -> GeneratePoll {
         let [ms, ts] = o.spans;
         let m = slice_opt(text, o.seen, M_BIT, ms).unwrap_or_default();
         let p = slice_opt(text, o.seen, T_BIT, ts);
@@ -1482,7 +1480,8 @@ pub(crate) mod fast_json {
                 return slot;
             }
         }
-        poll_stock_ready(axum::body::Bytes::copy_from_slice(text.as_bytes()))
+        drop(slot);
+        poll_stock_ready(bytes.clone())
     }
 
     #[inline(never)]
@@ -1507,27 +1506,20 @@ pub(crate) mod fast_json {
             return poll_stock_ready(bytes);
         };
         if !is_hot {
-            return poll_cold_or_stock(text, &out);
+            return poll_cold_or_stock(&bytes, text, &out);
         }
         let [ms, ts] = out.spans;
         let m = slice_opt(text, out.seen, M_BIT, ms)
             .unwrap_or_else(crate::common::default_unknown_model);
         let p = text[ts.0..ts.1].to_owned();
-        let (sp, nums) = (out.sp.0, out.nums);
+        let (sp, nums, z) = (out.sp.0, out.nums, (None, None));
         drop(bytes);
         let res = if sp == 0 {
-            Poll::Ready(Ok(ValidatedJson(gen_with::<false>(
-                m,
-                Some(p),
-                (None, None),
-            ))))
+            Poll::Ready(Ok(ValidatedJson(gen_with::<false>(m, Some(p), z))))
         } else {
             ready_hot_sp(m, p, nums)
         };
-        #[cfg(debug_assertions)]
-        if let Poll::Ready(Ok(ValidatedJson(ref req))) = res {
-            debug_assert!(req.validate().is_ok());
-        }
+        debug_assert!(!matches!(&res, Poll::Ready(Ok(ValidatedJson(r))) if r.validate().is_err()));
         res
     }
 }
@@ -1608,7 +1600,7 @@ fn value_carries_media(value: &Value) -> bool {
 }
 
 impl Normalizable for GenerateRequest {
-    // Use default no-op implementation - no normalization needed for GenerateRequest
+    // No-op default; typed_poll_generate skips check() when fast_json::scan_hot returns Some(true).
 }
 
 /// Validation function for GenerateRequest: a body with no prompt at all is
@@ -1622,6 +1614,7 @@ impl Normalizable for GenerateRequest {
 /// prompts is refused as that route refuses it, and a negative id in
 /// `input_ids` is refused.
 fn validate_generate_request(req: &GenerateRequest) -> Result<(), ValidationError> {
+    // Keep rules on `model`, `text`, `temperature`, or `max_new_tokens` aligned with `fast_json::scan_hot`.
     // `input_embeds` is a prompt on the paths that forward the body as-is.
     if req.text.is_none() && req.input_ids.is_none() && req.input_embeds.is_none() {
         return Err(invalid(
@@ -2444,143 +2437,5 @@ mod tests {
             ["image_data"]
         );
         assert!(request(serde_json::json!({"audio_data": "a.wav"})).carries_media());
-    }
-
-    #[cfg(feature = "axum")]
-    #[tokio::test]
-    async fn direct_sret_generate_fast_path_matches_stock_across_hot_cold_and_boundary_cases() {
-        use axum::{
-            body::Body,
-            extract::FromRequest,
-            http::{header::CONTENT_TYPE, Request},
-        };
-
-        use crate::validated::{RejectionCode, ValidatedJson};
-
-        async fn extract_with_ct(
-            raw: &[u8],
-            ct: &str,
-        ) -> Result<GenerateRequest, (u16, Option<String>, Vec<u8>)> {
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, ct)
-                .body(Body::from(raw.to_vec()))
-                .expect("request builds");
-            match ValidatedJson::<GenerateRequest>::from_request(req, &()).await {
-                Ok(ValidatedJson(g)) => Ok(g),
-                Err(resp) => {
-                    let status = resp.status().as_u16();
-                    let code = resp
-                        .extensions()
-                        .get::<RejectionCode>()
-                        .map(|c| c.0.clone());
-                    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                        .await
-                        .unwrap_or_default()
-                        .to_vec();
-                    Err((status, code, body))
-                }
-            }
-        }
-
-        let long_ascii = format!(
-            r#"{{"model":"m","text":"{}","sampling_params":{{"max_new_tokens":64,"temperature":0.75}}}}"#,
-            "a".repeat(300)
-        );
-        let late_escape = format!(
-            r#"{{"model":"m","text":"{}\nend","sampling_params":{{"max_new_tokens":16,"temperature":0}}}}"#,
-            "x".repeat(200)
-        );
-        let depth_127 = format!(
-            r#"{{"model":"m","text":"hi","x":{}{}}}"#,
-            "[".repeat(127),
-            "]".repeat(127)
-        );
-        let depth_128 = format!(
-            r#"{{"model":"m","text":"hi","x":{}{}}}"#,
-            "[".repeat(128),
-            "]".repeat(128)
-        );
-        let cases: &[&[u8]] = &[
-            br#"{"model":"m","text":"The capital of France is","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
-            br#"{"text":"Hello world"}"#,
-            br#"{"model":"m","text":"Hello world"}"#,
-            br#"{"model":"m","text":"Hello","sampling_params":{}}"#,
-            br#"{"model":"m","text":"Hello","sampling_params":null}"#,
-            br#"{"sampling_params":{"temperature":0.5,"max_new_tokens":32},"text":"Reversed","model":"m"}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":0,"temperature":0}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":4294967295,"temperature":100.5}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":4294967296}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":-1}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":01}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"temperature":00}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"temperature":-0.0}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"temperature":-0.5}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"temperature":1e-2,"max_new_tokens":null}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"temperature":0.}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":16,"temperature":0.7,"top_p":0.9,"ignore_eos":true},"stream":true}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":16,"stop":["END"]}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":[0.5,16,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"#,
-            br#"{"model":"m","input_ids":[1,2,3],"sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
-            br#"{"model":"m","input_ids":[[1,2],[3,4]]}"#,
-            br#"{"model":"m","input_ids":[1,"bad"]}"#,
-            br#"{"model":"m","input_ids":[-1]}"#,
-            br#"{"model":"m","text":"hi","session_params":{"s":"v","b":true,"n":null,"k":4}}"#,
-            br#"{"model":"m","text":"hi","session_params":{"$serde_json::private::RawValue":"[]"}}"#,
-            br#"{"model":"m","text":"hi","session_params":null}"#,
-            br#"{"model":"m","text":null,"input_ids":[1,2]}"#,
-            br#"{"model":"m","text":null}"#,
-            br#"{"model":"m","text":""}"#,
-            br#"{"model":"m","text":"","image_data":"img.png"}"#,
-            br#"{"model":"m"}"#,
-            b"{}",
-            br#"{"model":"a","model":"b","text":"hi"}"#,
-            br#"{"model":"m","text":"a","text":"b"}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{},"sampling_params":{}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"temperature":0,"temperature":1}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":1,"max_new_tokens":2}}"#,
-            br#"{"\u006dodel":"m","text":"hi"}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"\u0074emperature":0.5}}"#,
-            br#"{"model":"m","text":"line1\n\"q\"\\end\uD83D\uDE00"}"#,
-            br#"{"model":"m","text":"\uD800"}"#,
-            b"{\"model\":\"m\",\"text\":\"a\x01b\"}",
-            b"{\"model\":\"m\",\"text\":\"bad\xff\"}",
-            b"{\"model\":\"m\",\"text\":\"hi\",\"rid\":\"\xff\"}",
-            r#"{"model":"m","text":"こんにちは世界 café"}"#.as_bytes(),
-            br#"{"model":"m","text":"hi","x":{"$serde_json::private::RawValue":"[]"}}"#,
-            br#"{"model":"m","text":"hi","sampling_params":{"custom_params":{"$serde_json::private::RawValue":"[]"}}}"#,
-            br#"{"model":"m","text":"hi"} trailing"#,
-            br#"{"model":"m","text":"hi",}"#,
-            br#"{"model":"m","text":123}"#,
-            long_ascii.as_bytes(),
-            late_escape.as_bytes(),
-            depth_127.as_bytes(),
-            depth_128.as_bytes(),
-        ];
-
-        for &raw in cases {
-            let fast = extract_with_ct(raw, "application/json").await;
-            let stock = extract_with_ct(raw, "application/vnd.api+json").await;
-            match (fast, stock) {
-                (Ok(a), Ok(b)) => assert_eq!(
-                    serde_json::to_string(&a).expect("ser a"),
-                    serde_json::to_string(&b).expect("ser b"),
-                    "wire mismatch raw={:?}",
-                    String::from_utf8_lossy(raw)
-                ),
-                (Err(a), Err(b)) => assert_eq!(
-                    a,
-                    b,
-                    "rejection mismatch raw={:?}",
-                    String::from_utf8_lossy(raw)
-                ),
-                (a, b) => panic!(
-                    "ok/err mismatch ({}, {}) raw={:?}",
-                    a.is_ok(),
-                    b.is_ok(),
-                    String::from_utf8_lossy(raw)
-                ),
-            }
-        }
     }
 }
