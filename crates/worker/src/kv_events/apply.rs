@@ -62,20 +62,43 @@ pub fn apply_event<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let Some(ref data) = event.data else {
-        return;
-    };
+    if let Some(mask) = apply_event_in(event, worker_id, indexer, worker_blocks) {
+        worker_blocks.apply_group(event, mask, worker_id, indexer);
+    }
+}
 
-    match data {
+fn apply_event_in<I: BlockIndex>(
+    event: &KvCacheEvent,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) -> Option<u16> {
+    match event.data.as_ref()? {
         kv_cache_event::Data::Stored(stored) => {
             if worker_blocks.reject_malformed(worker_id, stored) {
-                return;
+                return None;
             }
-            if let Some(group) = hash_only_group(stored).filter(|&g| !worker_blocks.owns_main(g)) {
-                worker_blocks.shown.show_group(group);
-                worker_blocks.rejected_groups.remove(group);
+            let (is_tokenful, kind) = (tokenful(stored), main_kind(stored));
+            let direct = match (kind, stored.group_idx) {
+                (None, Some(g)) => worker_blocks.t.promoted.contains(&g),
+                (Some(false), Some(_)) => !worker_blocks.shown.main_shown && is_tokenful,
+                _ => false,
+            };
+            if !foreign(stored) && direct {
+                apply_stored(stored, worker_id, indexer, worker_blocks);
+                return None;
             }
-            let is_tokenful = tokenful(stored);
+            if let Some(g) = hash_only_group(stored).filter(|&g| !worker_blocks.owns_main(g)) {
+                worker_blocks.shown.show_group(g);
+                if worker_blocks.groups.is_none() {
+                    let indexed = worker_blocks.blocks.len();
+                    if indexed > 0 {
+                        worker_blocks.counters.group_view_late += 1;
+                        warn!(worker_id, indexed, "KV cache group view created late");
+                    }
+                    worker_blocks.view(indexer, worker_id).created_over(indexed);
+                }
+            }
             match worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
@@ -86,18 +109,19 @@ pub fn apply_event<I: BlockIndex>(
                 // A kind-less store of a group that is the main signal
                 // is the index's, as its tokenful stores are.
                 Placement::Main | Placement::MainAndGroup(_) => {
-                    if is_tokenful && is_main_kind(stored.kv_cache_spec_kind.as_deref()) {
-                        if let Some(group) = stored.group_idx {
-                            worker_blocks.confirm_main(group);
-                        }
+                    if let (true, Some(true), Some(g)) = (is_tokenful, kind, stored.group_idx) {
+                        worker_blocks.t.main.insert(g);
+                        worker_blocks.t.live.remove(&g);
+                        worker_blocks.t.bad.remove(&g);
+                        worker_blocks.t.meta.remove(&g);
                     }
                     apply_stored(stored, worker_id, indexer, worker_blocks);
                 }
                 Placement::Group(mask) => {
-                    if let Some(group) = stored.group_idx {
-                        worker_blocks.rejected_groups.remove(group);
+                    if let Some(g) = stored.group_idx {
+                        worker_blocks.t.bad.remove(&g);
                     }
-                    apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
+                    return Some(mask);
                 }
                 Placement::Skip => {}
             }
@@ -111,11 +135,9 @@ pub fn apply_event<I: BlockIndex>(
                 removed.ownership.as_deref(),
             ) {
                 Placement::Main => {
-                    if removed
-                        .group_idx
-                        .is_some_and(|group| worker_blocks.rejected_groups.contains(group))
-                    {
-                        return;
+                    let g = removed.group_idx;
+                    if g.is_some_and(|g| worker_blocks.t.bad.contains(&g)) {
+                        return None;
                     }
                     if removed
                         .group_idx
@@ -128,11 +150,9 @@ pub fn apply_event<I: BlockIndex>(
                 Placement::MainAndGroup(mask) => {
                     worker_blocks.counters.window_only_removals += 1;
                     apply_removed(removed, worker_id, indexer, worker_blocks);
-                    apply_group_removed(removed, mask, worker_blocks);
+                    return Some(mask);
                 }
-                Placement::Group(mask) => {
-                    apply_group_removed(removed, mask, worker_blocks);
-                }
+                Placement::Group(mask) => return Some(mask),
                 Placement::Skip => {}
             }
         }
@@ -144,27 +164,32 @@ pub fn apply_event<I: BlockIndex>(
             }
         }
     }
+    None
 }
 
-/// Stores of cache groups other than main attention come last: the engines publish them ahead of
-/// the main group's store of the same blocks.
+/// Group stores and removals replay in wire order after main placement within each segment so
+/// group memberships see their main blocks. Each accepted clear ends a segment, applying its
+/// deferred group mutations before clearing the index.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    use kv_cache_event::Data::Cleared;
-    let is_clear = |e: &KvCacheEvent| matches!(&e.data, Some(Cleared(c)) if !foreign_owner(c.ownership.as_deref()));
+    let is_clear = |e: &KvCacheEvent| matches!(&e.data, Some(kv_cache_event::Data::Cleared(c)) if !foreign_owner(c.ownership.as_deref()));
+    worker_blocks.reported = worker_blocks.reported.max(worker_blocks.block_of_record);
     worker_blocks.batch_width = 0;
     for (i, seg) in events.split(is_clear).enumerate() {
         if i > 0 {
-            let pre_clear = worker_blocks.batch_width;
+            let pre = worker_blocks.batch_width;
             apply_cleared(worker_id, indexer, worker_blocks);
-            worker_blocks.batch_width = pre_clear;
+            worker_blocks.batch_width = pre;
+            worker_blocks.record_before_clear = worker_blocks.reported.max(pre);
         }
         apply_segment(seg, worker_id, indexer, worker_blocks);
     }
+    let after = worker_blocks.block_of_record.max(worker_blocks.batch_width);
+    worker_blocks.reported = worker_blocks.reported.max(after);
 }
 
 fn apply_segment<I: BlockIndex>(
@@ -173,12 +198,8 @@ fn apply_segment<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch_with(
-        events,
-        &mut worker_blocks.confirmed_main,
-        &mut worker_blocks.live_main,
-        &mut worker_blocks.rejected_groups,
-    );
+    let rec = Some(worker_blocks.block_of_record);
+    let (restarted, hybrid) = worker_blocks.shown.scan(events, &mut worker_blocks.t, rec);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
@@ -194,26 +215,21 @@ fn apply_segment<I: BlockIndex>(
         }
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
+    if worker_blocks.shown.main_shown {
+        for (g, (k, w)) in std::mem::take(&mut worker_blocks.t.meta) {
+            worker_blocks.shown.show_group(g);
+            worker_blocks.view(indexer, worker_id).learn(g, k, w);
+        }
+    }
     let mut deferred = Vec::new();
     for event in events {
-        match &event.data {
-            Some(kv_cache_event::Data::Stored(stored))
-                if worker_blocks.shown.is_group_store(stored) =>
-            {
-                deferred.push(event);
-                continue;
-            }
-            Some(kv_cache_event::Data::Removed(_)) => {
-                for pending in deferred.drain(..) {
-                    apply_event(pending, worker_id, indexer, worker_blocks);
-                }
-            }
-            _ => {}
+        if let Some(mask) = apply_event_in(event, worker_id, indexer, worker_blocks) {
+            deferred.push((event, mask));
         }
-        apply_event(event, worker_id, indexer, worker_blocks);
     }
-    for event in deferred {
-        apply_event(event, worker_id, indexer, worker_blocks);
+    worker_blocks.t.promoted.clear();
+    for (event, mask) in deferred {
+        worker_blocks.apply_group(event, mask, worker_id, indexer);
     }
 }
 /// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
@@ -326,45 +342,64 @@ fn apply_stored<I: BlockIndex>(
         worker_blocks.counters.untracked_tier += 1;
         return;
     };
-    if stored.blocks.is_empty() && stored.block_hashes.is_empty() {
+    if stored_len(stored) == 0 {
         return;
     }
     if !tokenful(stored) {
         worker_blocks.counters.tokenless_stores += 1;
         return;
     }
+    let sig = !worker_blocks.shown.main_shown && main_kind(stored) == Some(false);
+    worker_blocks.note_signal_meta(stored, sig);
     if worker_blocks.sub_block(worker_id, stored) {
         return;
     }
-    if let Some(group) = stored.group_idx {
-        worker_blocks.rejected_groups.remove(group);
-        if worker_blocks.shown.is_main_signal(group) {
-            worker_blocks.note_signal_meta(group, stored);
-        } else {
-            worker_blocks.live_main.insert(group);
+    let mut live_g = None;
+    if let Some(g) = stored.group_idx {
+        worker_blocks.t.bad.remove(&g);
+        if worker_blocks.t.promoted.contains(&g) {
+            worker_blocks.shown.unshow_group(g);
         }
+        if sig {
+            worker_blocks.shown.main_signal(g);
+            worker_blocks.counters.window_only_stores += 1;
+        } else if !worker_blocks.t.main.contains(&g) && !worker_blocks.shown.is_main_signal(g) {
+            live_g = Some(g);
+        }
+    }
+
+    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
+        worker_blocks.counters.parentless_stores += 1;
+        worker_blocks.counters.parentless_blocks += stored_len(stored) as u64;
+        let hashes = stored_hashes(stored);
+        worker_blocks.note_held_copies(hashes, tier);
+        let held = stored_hashes(stored).filter(|&h| worker_blocks.blocks.contains_key(h));
+        worker_blocks.t.record(live_g, tier, held);
+        return;
     }
 
     let mut blocks = std::mem::take(&mut worker_blocks.scratch_stored);
     blocks.clear();
     if stored.content_hashes.is_empty() {
         let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
-        blocks.extend(
-            stored
-                .blocks
-                .iter()
-                .map(|block| convert_kv_block(block, seed)),
-        );
+        blocks.extend(stored.blocks.iter().map(|b| convert_kv_block(b, seed)));
     } else {
-        let flat = stored.block_hashes.iter().zip(&stored.content_hashes);
-        blocks.extend(flat.map(|(&seq_hash, &content_hash)| StoredBlock {
-            seq_hash: seq_hash.into(),
-            content_hash: ContentHash(content_hash),
-        }));
+        for (&s, &c) in stored.block_hashes.iter().zip(&stored.content_hashes) {
+            blocks.push(StoredBlock {
+                seq_hash: s.into(),
+                content_hash: ContentHash(c),
+            });
+        }
     }
-    worker_blocks.note_stored(&blocks, tier);
-
-    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    let had_blocks = worker_blocks.blocks.len() > 0;
+    let mut indexed = std::mem::take(&mut worker_blocks.scratch_indexed);
+    indexed.clear();
+    indexed.extend(
+        blocks
+            .iter()
+            .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
+    );
 
     let placed_after = match indexer.apply_stored(
         worker_id,
@@ -372,32 +407,46 @@ fn apply_stored<I: BlockIndex>(
         parent_seq_hash,
         &mut worker_blocks.blocks,
     ) {
-        Ok(()) => Some((parent_seq_hash, blocks.len())),
+        Ok(()) => {
+            worker_blocks.note_stored(
+                blocks.iter().map(|b| b.seq_hash),
+                &indexed,
+                blocks.len(),
+                tier,
+            );
+            worker_blocks.t.record(live_g, tier, stored_hashes(stored));
+            Some((parent_seq_hash, blocks.len()))
+        }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
-            // Cold start or parent evicted — retry without parent to start a new chain.
             worker_blocks.counters.parentless_stores += 1;
             worker_blocks.counters.parentless_blocks += blocks.len() as u64;
-            match indexer.apply_stored(worker_id, &blocks, None, &mut worker_blocks.blocks) {
-                Ok(()) => Some((None, blocks.len())),
-                Err(ApplyError::ArenaCapReached { placed }) => {
-                    note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-                    worker_blocks.note_declined(&blocks, placed, tier);
-                    Some((None, placed))
-                }
-                Err(e) => {
-                    warn!(
-                        worker_id = worker_id,
-                        error = %e,
-                        "Failed to apply stored event after fallback"
-                    );
-                    None
-                }
-            }
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
+            let held = stored_hashes(stored).filter(|&h| worker_blocks.blocks.contains_key(h));
+            worker_blocks.t.record(live_g, tier, held);
+            None
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-            worker_blocks.note_declined(&blocks, placed, tier);
-            Some((parent_seq_hash, placed))
+            if had_blocks && worker_blocks.blocks.len() == 0 {
+                worker_blocks.copies.clear();
+                worker_blocks.t.live.clear();
+                if let Some(view) = &worker_blocks.groups {
+                    view.restarted();
+                    worker_blocks.counters.group_dropped = view.dropped_blocks();
+                }
+                None
+            } else {
+                worker_blocks.note_stored(
+                    blocks.iter().map(|b| b.seq_hash),
+                    &indexed,
+                    placed,
+                    tier,
+                );
+                let kept = blocks.iter().zip(&indexed).enumerate();
+                let kept = kept.filter_map(|(i, (b, &h))| (i < placed || h).then_some(b.seq_hash));
+                worker_blocks.t.record(live_g, tier, kept);
+                (placed > 0).then_some((parent_seq_hash, placed))
+            }
         }
     };
     if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
@@ -413,7 +462,12 @@ fn apply_stored<I: BlockIndex>(
         blocks.clear();
         blocks.shrink_to(SCRATCH_CAP);
     }
+    if indexed.capacity() > SCRATCH_CAP {
+        indexed.clear();
+        indexed.shrink_to(SCRATCH_CAP);
+    }
     worker_blocks.scratch_stored = blocks;
+    worker_blocks.scratch_indexed = indexed;
 }
 
 fn note_cap_refusal<H: HeldBlocks>(
@@ -447,8 +501,9 @@ fn apply_group_stored<I: BlockIndex>(
         worker_blocks.counters.untracked_tier += 1;
         return;
     }
-    let width = raw_store_width(stored).map_or(0, |w| i32::try_from(w).unwrap_or(0));
+    let width = raw_store_width(stored).unwrap_or(0) as i32;
     if width > 0 && worker_blocks.block_of_record > 0 && width < worker_blocks.block_of_record {
+        worker_blocks.note_signal_meta(stored, !worker_blocks.shown.main_shown);
         worker_blocks.counters.sub_block_stores += 1;
         worker_blocks.counters.sub_block_blocks += stored_len(stored) as u64;
         return;
@@ -463,13 +518,12 @@ fn apply_group_stored<I: BlockIndex>(
         })
         .flatten();
     for group in (0..u16::BITS).filter(|group| mask & (1 << group) != 0) {
+        if let Some((spec_kind, spec_width)) = worker_blocks.t.meta.remove(&group) {
+            view.learn(group, spec_kind, spec_width);
+        }
         view.learn(group, kind, width as u32);
     }
-    let hashes: Vec<SequenceHash> = if stored.blocks.is_empty() {
-        stored.block_hashes.iter().map(|&h| h.into()).collect()
-    } else {
-        stored.blocks.iter().map(|b| b.block_hash.into()).collect()
-    };
+    let hashes: Vec<SequenceHash> = stored_hashes(stored).collect();
     let (placed, unplaced) = view.stored(mask, &hashes);
     worker_blocks.counters.group_stores += 1;
     worker_blocks.counters.group_blocks += placed as u64;
@@ -520,6 +574,7 @@ fn apply_removed<I: BlockIndex>(
     }
 
     indexer.apply_removed(worker_id, &seq_hashes, &mut worker_blocks.blocks);
+    worker_blocks.retire_live_main(removed.group_idx, tier, &removed.block_hashes);
     if let Some(view) = &worker_blocks.groups {
         view.main_removed(&seq_hashes);
     }
@@ -540,17 +595,12 @@ fn main_group_shown<I: BlockIndex>(
     let signal = worker_blocks.blocks.hashes();
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
     worker_blocks.copies.clear();
-    worker_blocks.block_of_record = 0;
-    worker_blocks.batch_width = 0;
-    worker_blocks.record_before_clear = 0;
+    worker_blocks.t.live.clear();
+    (worker_blocks.block_of_record, worker_blocks.batch_width) = (0, 0);
+    worker_blocks.record_before_clear = worker_blocks.reported;
     worker_blocks.counters.main_signal_dropped += signal.len() as u64;
     let view = worker_blocks.view(indexer, worker_id);
     view.restarted();
-    for (signal_group, kind, width) in std::mem::take(&mut worker_blocks.signal_meta) {
-        if worker_blocks.shown.knows_group(signal_group) {
-            view.learn(signal_group, kind, width);
-        }
-    }
     match group_count {
         1 if group_mask(group) != 0 => {
             view.waiting(group_mask(group), &signal);
@@ -617,22 +667,12 @@ pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<Index
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MalformedStore {
-    MixedEncoding,
-    HashLengthMismatch,
-}
-
-fn malformed_store(s: &KvBlocksStored) -> Option<MalformedStore> {
-    if !s.blocks.is_empty()
-        && (!s.block_hashes.is_empty() || !s.content_hashes.is_empty() || s.block_size != 0)
-    {
-        return Some(MalformedStore::MixedEncoding);
-    }
-    if !s.content_hashes.is_empty() && s.content_hashes.len() != s.block_hashes.len() {
-        return Some(MalformedStore::HashLengthMismatch);
-    }
-    None
+fn malformed_store(s: &KvBlocksStored) -> Option<&'static str> {
+    let flat = !s.block_hashes.is_empty() || !s.content_hashes.is_empty() || s.block_size != 0;
+    let bad_len = !s.content_hashes.is_empty() && s.content_hashes.len() != s.block_hashes.len();
+    (!s.blocks.is_empty() && flat)
+        .then_some("MixedEncoding")
+        .or_else(|| bad_len.then_some("HashLengthMismatch"))
 }
 
 /// The tier a store's blocks are on, when the index tracks it: the store's `tier`, else its first
@@ -650,25 +690,20 @@ fn stored_len(s: &KvBlocksStored) -> usize {
     malformed_store(s).map_or_else(|| s.blocks.len().max(s.block_hashes.len()), |_| 0)
 }
 
-fn is_main_kind(kind: Option<&str>) -> bool {
-    kind.is_some_and(|k| MAIN_ATTENTION_KINDS.contains(&k))
+fn stored_hashes(s: &KvBlocksStored) -> impl Iterator<Item = SequenceHash> + '_ {
+    let flat = s.block_hashes.iter().map(|&h| h.into());
+    flat.chain(s.blocks.iter().map(|b| b.block_hash.into()))
 }
 
-fn is_unambiguous_main(s: &KvBlocksStored) -> bool {
-    match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
-        (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
-        (None, None) => true,
-        (None, Some(_)) => false,
-    }
+fn main_kind(s: &KvBlocksStored) -> Option<bool> {
+    let k = s.kv_cache_spec_kind.as_deref()?;
+    Some(MAIN_ATTENTION_KINDS.contains(&k))
 }
 
 fn raw_store_width(stored: &KvBlocksStored) -> Option<u32> {
-    if stored_len(stored) == 0 {
-        return None;
-    }
-    if stored.blocks.is_empty() {
-        let size = stored.block_size;
-        return (1..=i32::MAX as u32).contains(&size).then_some(size);
+    let n = stored_len(stored);
+    if n == 0 || stored.blocks.is_empty() {
+        return (n > 0 && stored.block_size as i32 > 0).then_some(stored.block_size);
     }
     stored
         .blocks
@@ -681,15 +716,9 @@ fn raw_store_width(stored: &KvBlocksStored) -> Option<u32> {
 /// unambiguous main, tokenful, local, tracked-tier stores.
 #[inline]
 pub fn store_width(stored: &KvBlocksStored) -> Option<u32> {
-    if stored.blocks.is_empty()
-        && (foreign(stored)
-            || !tokenful(stored)
-            || stored_tier(stored).is_none()
-            || !is_unambiguous_main(stored))
-    {
-        return None;
-    }
-    raw_store_width(stored)
+    let main = main_kind(stored).unwrap_or_else(|| stored.group_idx.is_none());
+    let flat = !foreign(stored) && tokenful(stored) && stored_tier(stored).is_some() && main;
+    raw_store_width(stored).filter(|_| !stored.blocks.is_empty() || flat)
 }
 
 const MAIN_ATTENTION_KINDS: [&str; 3] = ["full_attention", "mla_attention", "sink_full_attention"];
@@ -729,13 +758,13 @@ pub fn tokenful(stored: &KvBlocksStored) -> bool {
             .all(|block| !block.token_ids.is_empty())
 }
 
+/// A kind-less grouped store with neither tokens nor content hashes is a cache group's store
+/// (`common.proto`), so it files its group as non-main unless the group owns main blocks or
+/// claimed main earlier in the segment.
 fn hash_only_group(s: &KvBlocksStored) -> Option<u32> {
-    let ok = s.kv_cache_spec_kind.is_none()
-        && !foreign(s)
-        && stored_len(s) > 0
-        && s.content_hashes.is_empty()
-        && s.blocks.iter().all(|block| block.token_ids.is_empty());
-    s.group_idx.filter(|_| ok)
+    let ok = s.content_hashes.is_empty() && s.blocks.iter().all(|b| b.token_ids.is_empty());
+    s.group_idx
+        .filter(|_| ok && !foreign(s) && stored_len(s) > 0 && s.kv_cache_spec_kind.is_none())
 }
 
 const WINDOW_KINDS: [&str; 2] = ["sliding_window", "sliding_window_mla"];
@@ -870,50 +899,6 @@ struct OverflowGroups {
 #[inline]
 fn shown_bit(group: u32) -> u64 {
     1u64.checked_shl(group).unwrap_or(0)
-}
-
-#[derive(Clone, Debug, Default)]
-struct GroupBits {
-    inline: u64,
-    overflow: Option<Box<FxHashSet<u32>>>,
-}
-
-impl GroupBits {
-    fn contains(&self, group: u32) -> bool {
-        let bit = shown_bit(group);
-        if bit != 0 {
-            self.inline & bit != 0
-        } else {
-            self.overflow
-                .as_deref()
-                .is_some_and(|set| set.contains(&group))
-        }
-    }
-
-    fn insert(&mut self, group: u32) {
-        let bit = shown_bit(group);
-        if bit != 0 {
-            self.inline |= bit;
-        } else {
-            self.overflow
-                .get_or_insert_with(Default::default)
-                .insert(group);
-        }
-    }
-
-    fn remove(&mut self, group: u32) {
-        let bit = shown_bit(group);
-        if bit != 0 {
-            self.inline &= !bit;
-        } else if let Some(set) = self.overflow.as_deref_mut() {
-            set.remove(&group);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.inline = 0;
-        self.overflow = None;
-    }
 }
 
 /// What a worker's stream has shown about its cache groups.
@@ -1084,40 +1069,31 @@ impl GroupsShown {
     /// whether the worker needs a group view.
     #[inline]
     pub fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
-        let mut confirmed = GroupBits::default();
-        let mut live = GroupBits::default();
-        let mut rejected = GroupBits::default();
-        self.show_batch_with(events, &mut confirmed, &mut live, &mut rejected)
+        self.scan(events, &mut Track::default(), None)
     }
 
-    fn show_batch_with(
-        &mut self,
-        events: &[KvCacheEvent],
-        confirmed_main: &mut GroupBits,
-        live_main: &mut GroupBits,
-        rejected_groups: &mut GroupBits,
-    ) -> (Option<(u32, usize)>, bool) {
+    fn scan(&mut self, events: &[KvCacheEvent], t: &mut Track, r: Option<i32>) -> (Restart, bool) {
         // The main group first, so a window group's store ahead of it in the batch reads as a
         // group's, not as the worker's main signal.
+        let commit = r.is_none();
+        t.promoted.clear();
         let mut restarted = None;
         let mut hybrid = false;
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) || !tokenful(stored) {
+                let main = main_kind(stored).unwrap_or_else(|| stored.group_idx.is_none());
+                if foreign(stored) || !tokenful(stored) || !main {
                     continue;
                 }
-                if is_unambiguous_main(stored) {
-                    if !self.main_shown {
-                        if let Some(signal) = self.main_group_shown() {
-                            live_main.clear();
-                            restarted = Some(signal);
-                            hybrid = true;
-                        }
+                if !self.main_shown {
+                    if let Some(signal) = self.main_group_shown() {
+                        restarted = Some(signal);
+                        hybrid = true;
                     }
-                    if let Some(group) = stored.group_idx {
-                        self.unshow_group(group);
-                        confirmed_main.insert(group);
-                    }
+                }
+                t.promoted.extend(stored.group_idx);
+                if let Some(g) = stored.group_idx.filter(|_| commit) {
+                    self.unshow_group(g);
                 }
             }
         }
@@ -1135,35 +1111,71 @@ impl GroupsShown {
                     if self.main_shown || !tokenful(stored) {
                         self.show_group(group);
                         hybrid = true;
-                    } else {
+                    } else if commit {
                         self.main_signal(group);
                     }
                 }
             }
         }
-        for event in events {
-            if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if let Some(group) = hash_only_group(stored) {
-                    if !self.is_main_signal(group)
-                        && !confirmed_main.contains(group)
-                        && !live_main.contains(group)
-                    {
-                        self.show_group(group);
-                        hybrid = true;
-                    }
-                } else if malformed_store(stored).is_some() && !foreign(stored) {
-                    if let Some(group) = stored.group_idx {
-                        if !self.is_main_signal(group)
-                            && !confirmed_main.contains(group)
-                            && !live_main.contains(group)
-                        {
-                            rejected_groups.insert(group);
-                        }
-                    }
+        let (mut claimed, live) = (FxHashSet::default(), restarted.is_none());
+        let mut sim_w = r.filter(|_| live).unwrap_or(0);
+        for s in events.iter().filter_map(|e| match &e.data {
+            Some(kv_cache_event::Data::Stored(s)) if !foreign(s) => Some(s),
+            _ => None,
+        }) {
+            let owned = |g| self.is_main_signal(g) || claimed.contains(&g) || t.owns(g, live);
+            if let Some(g) = hash_only_group(s).filter(|&g| !owned(g)) {
+                self.show_group(g);
+                hybrid = true;
+            } else if malformed_store(s).is_some() {
+                t.bad.extend(s.group_idx.filter(|&g| !owned(g)));
+            } else if stored_tier(s).is_some() && tokenful(s) {
+                let ok = |g| !self.knows_group(g);
+                let main = match (main_kind(s), s.group_idx) {
+                    (Some(m), g) => m || (g.is_some() && !self.main_shown),
+                    (None, Some(g)) => t.promoted.contains(&g) || self.is_main_signal(g) || ok(g),
+                    (None, None) => true,
+                };
+                let w = raw_store_width(s).unwrap_or(0) as i32;
+                if main && (w == 0 || w >= sim_w) {
+                    sim_w = sim_w.max(w);
+                    claimed.extend(s.group_idx);
                 }
             }
         }
+        if self.main_shown {
+            t.meta
+                .retain(|g, _| !t.promoted.contains(g) && !t.main.contains(g));
+            hybrid |= !t.meta.is_empty();
+        }
         (restarted, hybrid)
+    }
+}
+
+type Restart = Option<(u32, usize)>;
+
+#[derive(Default)]
+struct Track {
+    main: FxHashSet<u32>,
+    promoted: FxHashSet<u32>,
+    live: HashMap<u32, HashMap<SequenceHash, Copies>>,
+    bad: FxHashSet<u32>,
+    meta: HashMap<u32, (Option<GroupKind>, u32)>,
+}
+
+impl Track {
+    fn owns(&self, g: u32, live: bool) -> bool {
+        self.main.contains(&g) || self.promoted.contains(&g) || (live && self.live.contains_key(&g))
+    }
+
+    fn record(&mut self, g: Option<u32>, t: IndexedTier, hs: impl Iterator<Item = SequenceHash>) {
+        if let Some(g) = g {
+            for h in hs {
+                let map = self.live.entry(g).or_default();
+                let n = map.entry(h).or_default().on(t);
+                *n = (*n + 1).min(COPIES_CAP);
+            }
+        }
     }
 }
 
@@ -1176,18 +1188,21 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
-    confirmed_main: GroupBits,
-    live_main: GroupBits,
-    rejected_groups: GroupBits,
-    signal_meta: Vec<(u32, Option<GroupKind>, u32)>,
+    t: Track,
     /// 0 until a store names a width.
     block_of_record: i32,
+    /// Widest confirmed main width seen during the last `apply_events` call, kept across its
+    /// clears because Grand Central reads `block_of_record()` after each call and only raises it.
     batch_width: i32,
+    /// Widest width already exposed by `block_of_record()` before the current `apply_events` call,
+    /// so restarting a provisional signal after an earlier batch still warns on a narrower main.
+    reported: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
     /// keeps the old width.
     record_before_clear: i32,
     pub counters: WorkerIndexCounters,
     scratch_stored: Vec<StoredBlock>,
+    scratch_indexed: Vec<bool>,
     scratch_removed: Vec<SequenceHash>,
 }
 
@@ -1201,7 +1216,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             view.clear();
         }
         self.copies.clear();
-        self.live_main.clear();
+        self.t.live.clear();
         self.batch_width = 0;
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
@@ -1237,53 +1252,52 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         (answer, blocks)
     }
 
-    /// Tokens per block of the widest admitted main store since the last clear, or during the
-    /// last `apply_events` batch when it cleared after storing; none until a store names a width.
+    /// Tokens per block of the widest admitted main store since the last clear, or the widest
+    /// confirmed main store from the last `apply_events` batch if it cleared afterwards; none
+    /// until a store names a width.
     pub fn block_of_record(&self) -> Option<u32> {
         u32::try_from(self.block_of_record.max(self.batch_width))
             .ok()
             .filter(|&width| width > 0)
     }
 
-    fn owns_main(&self, group: u32) -> bool {
-        self.confirmed_main.contains(group)
-            || self.live_main.contains(group)
-            || self.shown.is_main_signal(group)
+    fn owns_main(&self, g: u32) -> bool {
+        self.t.owns(g, true) || self.shown.is_main_signal(g)
     }
 
-    fn confirm_main(&mut self, group: u32) {
-        self.shown.unshow_group(group);
-        self.confirmed_main.insert(group);
-        self.rejected_groups.remove(group);
-    }
-
-    fn note_signal_meta(&mut self, group: u32, stored: &KvBlocksStored) {
-        if group_mask(group) == 0 {
-            return;
+    fn apply_group<I: BlockIndex<Held = H>>(&mut self, ev: &KvCacheEvent, m: u16, id: u32, ix: &I) {
+        match &ev.data {
+            Some(kv_cache_event::Data::Stored(s)) => apply_group_stored(s, m, id, ix, self),
+            Some(kv_cache_event::Data::Removed(r)) => apply_group_removed(r, m, self),
+            _ => {}
         }
-        let kind = group_kind(
-            stored.kv_cache_spec_kind.as_deref(),
-            stored.kv_cache_spec_sliding_window,
-        );
-        let width = raw_store_width(stored).unwrap_or(0);
-        if let Some((_, slot_kind, slot_width)) =
-            self.signal_meta.iter_mut().find(|(g, _, _)| *g == group)
-        {
-            if let Some(k) = kind.filter(|&k| k != GroupKind::Unknown) {
-                *slot_kind = Some(k);
+    }
+
+    fn note_signal_meta(&mut self, s: &KvBlocksStored, force: bool) {
+        let ok = |&g: &u32| group_mask(g) != 0 && (force || self.shown.is_main_signal(g));
+        if let Some(g) = s.group_idx.filter(ok) {
+            let kind = s.kv_cache_spec_kind.as_deref();
+            let k = group_kind(kind, s.kv_cache_spec_sliding_window);
+            let slot = self.t.meta.entry(g).or_insert((k, 0));
+            slot.0 = k.filter(|&k| k != GroupKind::Unknown).or(slot.0);
+            slot.1 = slot.1.max(raw_store_width(s).unwrap_or(0));
+        }
+    }
+
+    fn retire_live_main(&mut self, group: Option<u32>, tier: IndexedTier, hashes: &[i64]) {
+        self.t.live.retain(|&g, map| {
+            let hit = group.is_none_or(|rg| rg == g);
+            let dec = |c: &mut Copies| {
+                *c.on(tier) = c.on(tier).saturating_sub(1);
+                c.none()
+            };
+            for h in hashes.iter().map(|&h| SequenceHash::from(h)) {
+                if !self.blocks.contains_key(h) || (hit && map.get_mut(&h).is_some_and(dec)) {
+                    map.remove(&h);
+                }
             }
-            *slot_width = (*slot_width).max(width);
-        } else {
-            self.signal_meta.push((group, kind, width));
-        }
-    }
-
-    fn note_rejected_group(&mut self, stored: &KvBlocksStored) {
-        if !foreign(stored) {
-            if let Some(group) = stored.group_idx.filter(|&g| !self.owns_main(g)) {
-                self.rejected_groups.insert(group);
-            }
-        }
+            !map.is_empty()
+        });
     }
 
     fn admit(
@@ -1328,29 +1342,23 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         let Some(reason) = malformed_store(s) else {
             return false;
         };
-        self.note_rejected_group(s);
-        let counter = match reason {
-            MalformedStore::MixedEncoding => &mut self.counters.mixed_encoding_stores,
-            MalformedStore::HashLengthMismatch => &mut self.counters.mismatched_hash_stores,
+        let g = s.group_idx.filter(|&g| !foreign(s) && !self.owns_main(g));
+        self.t.bad.extend(g);
+        let c = match reason {
+            "MixedEncoding" => &mut self.counters.mixed_encoding_stores,
+            _ => &mut self.counters.mismatched_hash_stores,
         };
-        *counter += 1;
-        if *counter == 1 {
-            warn!(
-                worker_id,
-                ?reason,
-                blocks = s.blocks.len(),
-                block_hashes = s.block_hashes.len(),
-                content_hashes = s.content_hashes.len(),
-                block_size = s.block_size,
-                "KV index rejected a malformed store; further stores with this reason for this worker are counted, not logged"
-            );
+        *c += 1;
+        if *c == 1 {
+            warn!(worker_id, reason, blocks = s.blocks.len(), block_hashes = s.block_hashes.len(),
+                content_hashes = s.content_hashes.len(), block_size = s.block_size,
+                "KV index rejected a malformed store; further stores with this reason for this worker are counted, not logged");
         }
         true
     }
 
     fn sub_block(&mut self, worker_id: u32, stored: &KvBlocksStored) -> bool {
-        let Some(width) = raw_store_width(stored).and_then(|width| i32::try_from(width).ok())
-        else {
+        let Some(width) = raw_store_width(stored).map(|w| w as i32) else {
             return false;
         };
         if self.record_before_clear > 0 {
@@ -1373,17 +1381,38 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             self.counters.sub_block_blocks += stored_len(stored) as u64;
             return true;
         }
-        self.batch_width = self.batch_width.max(width);
+        if self.shown.main_shown {
+            self.batch_width = self.batch_width.max(width);
+        }
         false
     }
 
-    fn note_stored(&mut self, blocks: &[StoredBlock], tier: IndexedTier) {
-        for block in blocks {
-            let indexed = self.blocks.contains_key(block.seq_hash);
-            if tier == IndexedTier::Device && !indexed && self.copies.is_empty() {
+    fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
+        if self.blocks.len() == 0 {
+            return;
+        }
+        for seq_hash in hashes {
+            if self.blocks.contains_key(seq_hash) {
+                self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+            }
+        }
+    }
+
+    fn note_stored(
+        &mut self,
+        hashes: impl Iterator<Item = SequenceHash>,
+        was_indexed: &[bool],
+        placed: usize,
+        tier: IndexedTier,
+    ) {
+        if tier == IndexedTier::Device && self.copies.is_empty() && !was_indexed.contains(&true) {
+            return;
+        }
+        for (idx, (seq_hash, &indexed)) in hashes.zip(was_indexed).enumerate() {
+            if idx >= placed && !indexed {
                 continue;
             }
-            let entry = match self.copies.entry(block.seq_hash) {
+            let entry = match self.copies.entry(seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
                     IndexedTier::Device if !indexed => continue,
@@ -1401,21 +1430,6 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 *count += 1;
             } else {
                 self.counters.capped_copies += 1;
-            }
-        }
-    }
-
-    fn note_declined(&mut self, blocks: &[StoredBlock], placed: usize, tier: IndexedTier) {
-        for block in blocks.iter().skip(placed) {
-            if self.blocks.contains_key(block.seq_hash) {
-                continue;
-            }
-            if let Entry::Occupied(mut entry) = self.copies.entry(block.seq_hash) {
-                let count = entry.get_mut().on(tier);
-                *count = count.saturating_sub(1);
-                if entry.get().none() {
-                    entry.remove();
-                }
             }
         }
     }

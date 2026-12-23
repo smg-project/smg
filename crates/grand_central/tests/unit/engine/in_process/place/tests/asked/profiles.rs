@@ -412,7 +412,7 @@ fn named_three(own: &str) -> InProcess {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides() {
+async fn an_encode_request_that_names_its_profile_and_worker_states_both_on_its_frame() {
     let headers = [(target::TARGET, "1")];
     let keys = [Identity::NONE];
     let items = EncodeItems {
@@ -437,43 +437,28 @@ async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides
                 ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
             };
             let ask = naming_ask(&pair.host, &request, name.as_bytes());
-            let frame = match poll(pin!(ask)) {
-                Poll::Ready(asked) => {
-                    let unsent = poll(pin!(peer.requests.next())).is_pending();
-                    assert!(unsent, "{own}, {name}: no frame went out");
-                    assert!(asked.unavailable().is_none(), "the call's own rule");
-                    let placed = |placed: Placement<'_>| {
-                        (placed.profile.to_owned(), placed.worker.url().to_owned())
-                    };
-                    let engine = pair.host.engine;
-                    let by_name = engine.place_overriding(&request, name.as_bytes());
-                    let by_name = by_name.map(placed);
-                    assert_eq!(asked.place(&request).map(placed), by_name);
-                    None
-                }
-                Poll::Pending => {
-                    let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
-                        panic!("an ask went out");
-                    };
-                    assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
-                    Some((sent.named_worker, sent.encode.is_some()))
-                }
+            assert!(
+                poll(pin!(ask)).is_pending(),
+                "{own}, {name}: the ask goes out"
+            );
+            let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
+                panic!("{own}, {name}: an ask went out");
             };
-            said.push((own, name, frame));
+            assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
+            said.push((own, name, sent.named_worker, sent.encode.is_some()));
         }
     }
-    let asked = Some((Some(1), true));
     let stated = [
-        ("turns", "ring", None),
-        ("turns", "", asked),
-        ("turns", "turns", asked),
-        ("ring", "turns", asked),
-        ("ring", "", None),
-        ("ring", "ring", None),
+        ("turns", "ring", Some(1), true),
+        ("turns", "", Some(1), true),
+        ("turns", "turns", Some(1), true),
+        ("ring", "turns", Some(1), true),
+        ("ring", "", Some(1), true),
+        ("ring", "ring", Some(1), true),
     ];
     assert_eq!(
         said, stated,
-        "own, named, and the frame of one that is asked"
+        "every own and named profile crosses with items and target worker"
     );
 }
 

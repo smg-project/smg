@@ -1025,7 +1025,7 @@ fn looked_up<A: overlap::Again>(
         cx.places,
         |page| maker.token_key(page),
         || maker.text_key(),
-        |target| maker.sends_to(target),
+        |target, _| maker.sends_to(target),
         || late?.hashed_whole(spec),
         &hand,
         || now,
