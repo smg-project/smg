@@ -187,18 +187,31 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+/// `blocks` is this worker's own count; `distinct` and `runs_died` track acting-lane deltas and
+/// carry across id reuse, so only sums across workers are meaningful.
+#[derive(Default)]
+struct WorkerCounters {
+    blocks: AtomicUsize,
+    distinct: AtomicIsize,
+    runs_died: AtomicUsize,
+}
+
 /// Index of the KV cache blocks each worker holds, which scores a request by the leading blocks
 /// each worker has.
+#[repr(C)]
 pub struct ChainIndex {
-    slab: RunSlab,
     arena: WordArena,
+    slab: RunSlab,
+    /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
+    child_key_xor: u64,
     words: usize,
+    worker_counters: Box<[CachePadded<WorkerCounters>]>,
     max_workers: usize,
     worker_to_id: DashMap<Arc<str>, u32, FxBuildHasher>,
-    registry: Mutex<WorkerRegistry>,
     ids_reused: AtomicU64,
-    worker_blocks: Box<[CachePadded<AtomicUsize>]>,
-    distinct_blocks: Box<[CachePadded<AtomicIsize>]>,
+    /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
+    root_nonempty: CachePadded<AtomicU64>,
+    registry: Mutex<WorkerRegistry>,
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
     landing_mismatches: AtomicUsize,
@@ -207,11 +220,6 @@ pub struct ChainIndex {
     splits_hole: AtomicUsize,
     splits_mid_run: AtomicUsize,
     splits_prefix_holders: AtomicUsize,
-    runs_died: AtomicUsize,
-    /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
-    child_key_xor: u64,
-    /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
-    root_nonempty: AtomicU64,
 }
 
 impl Default for ChainIndex {
@@ -417,19 +425,18 @@ impl ChainIndex {
         }
         let child_keys = RandomState::new();
         Self {
-            slab,
             arena: WordArena::new(),
+            slab,
+            child_key_xor: child_keys.hash_one(0u64),
             words,
+            worker_counters: (0..max_workers)
+                .map(|_| CachePadded::new(WorkerCounters::default()))
+                .collect(),
             max_workers,
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
-            registry: Mutex::new(WorkerRegistry::default()),
             ids_reused: AtomicU64::new(0),
-            worker_blocks: (0..max_workers)
-                .map(|_| CachePadded::new(AtomicUsize::new(0)))
-                .collect(),
-            distinct_blocks: (0..max_workers)
-                .map(|_| CachePadded::new(AtomicIsize::new(0)))
-                .collect(),
+            root_nonempty: CachePadded::new(AtomicU64::new(0)),
+            registry: Mutex::new(WorkerRegistry::default()),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
             landing_mismatches: AtomicUsize::new(0),
@@ -438,9 +445,6 @@ impl ChainIndex {
             splits_hole: AtomicUsize::new(0),
             splits_mid_run: AtomicUsize::new(0),
             splits_prefix_holders: AtomicUsize::new(0),
-            runs_died: AtomicUsize::new(0),
-            child_key_xor: child_keys.hash_one(0u64),
-            root_nonempty: AtomicU64::new(0),
         }
     }
 
@@ -535,18 +539,18 @@ impl ChainIndex {
 
     /// Blocks held across all workers (a block two workers hold counts twice).
     pub fn current_size(&self) -> usize {
-        self.worker_blocks
+        self.worker_counters
             .iter()
-            .map(|count| count.load(Ordering::Relaxed))
+            .map(|counters| counters.blocks.load(Ordering::Relaxed))
             .sum()
     }
 
     /// Distinct blocks held by at least one worker.
     pub fn entry_count(&self) -> usize {
         let total: isize = self
-            .distinct_blocks
+            .worker_counters
             .iter()
-            .map(|count| count.load(Ordering::Relaxed))
+            .map(|counters| counters.distinct.load(Ordering::Relaxed))
             .sum();
         total.max(0) as usize
     }
@@ -554,16 +558,18 @@ impl ChainIndex {
     /// Acquire, paired with `credit`'s release: a reader that sees what an id's next worker stored
     /// also sees [`Self::ids_reused`] moved.
     pub fn worker_block_count(&self, worker: u32) -> usize {
-        self.worker_blocks
+        self.worker_counters
             .get(worker as usize)
-            .map_or(0, |count| count.load(Ordering::Acquire))
+            .map_or(0, |counters| counters.blocks.load(Ordering::Acquire))
     }
 
     fn credit(&self, worker: u32, blocks: usize) {
         if blocks == 0 {
             return;
         }
-        self.worker_blocks[worker as usize].fetch_add(blocks, Ordering::Release);
+        self.worker_counters[worker as usize]
+            .blocks
+            .fetch_add(blocks, Ordering::Release);
     }
 
     /// `Relaxed` is enough: every write of the count is an add or a take, so a load that reads
@@ -572,18 +578,24 @@ impl ChainIndex {
         if blocks == 0 {
             return;
         }
-        self.worker_blocks[worker as usize].fetch_sub(blocks, Ordering::Relaxed);
+        self.worker_counters[worker as usize]
+            .blocks
+            .fetch_sub(blocks, Ordering::Relaxed);
     }
 
     fn distinct_add(&self, worker: u32, blocks: usize) {
         if blocks != 0 {
-            self.distinct_blocks[worker as usize].fetch_add(blocks as isize, Ordering::Relaxed);
+            self.worker_counters[worker as usize]
+                .distinct
+                .fetch_add(blocks as isize, Ordering::Relaxed);
         }
     }
 
     fn distinct_sub(&self, worker: u32, blocks: usize) {
         if blocks != 0 {
-            self.distinct_blocks[worker as usize].fetch_sub(blocks as isize, Ordering::Relaxed);
+            self.worker_counters[worker as usize]
+                .distinct
+                .fetch_sub(blocks as isize, Ordering::Relaxed);
         }
     }
 
@@ -666,26 +678,18 @@ impl ChainIndex {
         }
     }
 
-    #[inline]
-    fn resolve_inner(&self, mut at: BlockRef) -> Option<(BlockRef, u32, u32)> {
+    fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
         let mut expected: Option<u32> = None;
-        let mut hops = 0u32;
         loop {
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
                     at = next;
                     expected = Some(generation);
-                    hops += 1;
                 }
-                Hop::Here(generation) => return Some((at, generation, hops)),
+                Hop::Here(generation) => return Some((at, generation)),
                 Hop::Gone => return None,
             }
         }
-    }
-
-    fn resolve(&self, at: BlockRef) -> Option<(BlockRef, u32)> {
-        self.resolve_inner(at)
-            .map(|(at, generation, _)| (at, generation))
     }
 
     fn resolve_place(&self, mut at: BlockRef) -> Option<(BlockRef, TwinKey)> {
@@ -898,12 +902,12 @@ impl ChainIndex {
         let (_, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let mut meta = writer.meta.lock();
         clear(coverage, worker);
-        self.kill(run_id, &mut meta);
+        self.kill(worker, run_id, &mut meta);
         drop(meta);
         self.slab.free.push(run_id);
     }
 
-    fn kill(&self, run_id: u32, meta: &mut RunMeta) {
+    fn kill(&self, worker: u32, run_id: u32, meta: &mut RunMeta) {
         let (run, writer) = self.slab.run_and_writer(run_id);
         let block = run.block.load(Ordering::Relaxed);
         let engine = writer.engine.load(Ordering::Relaxed);
@@ -923,7 +927,9 @@ impl ChainIndex {
             self.arena.free_table(forwards);
         }
         meta.dead = true;
-        self.runs_died.fetch_add(1, Ordering::Relaxed);
+        self.worker_counters[worker as usize]
+            .runs_died
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Dead ids go back to the slab only after their locks are released, so a thread holding a live
@@ -1242,7 +1248,7 @@ impl ChainIndex {
     }
 
     /// The caller holds the run's lock, and the run must be an uncovered leaf.
-    fn unlink_locked(&self, run_id: u32, meta: &mut RunMeta, freed: &mut FreedRuns) {
+    fn unlink_locked(&self, worker: u32, run_id: u32, meta: &mut RunMeta, freed: &mut FreedRuns) {
         if is_root(run_id) || meta.dead {
             return;
         }
@@ -1258,13 +1264,13 @@ impl ChainIndex {
                 continue;
             }
             self.unlink_child(parent_id, parent, parent_writer, run_id);
-            self.kill(run_id, meta);
+            self.kill(worker, run_id, meta);
             freed.push(run_id);
             if !is_root(parent_id)
                 && parent.children.load(Ordering::Relaxed) == NONE
                 && !self.has_holders(parent, parent_coverage)
             {
-                self.unlink_locked(parent_id, &mut parent_meta, freed);
+                self.unlink_locked(worker, parent_id, &mut parent_meta, freed);
             }
             return;
         }
@@ -1912,10 +1918,13 @@ impl ChainIndex {
         }
     }
 
+    /// A place is removed through the ref of its last name released. Stale refs sort first, so
+    /// that is its canonical ref where the batch has one, which shares a visit with the other
+    /// refs of its run, and else its stale ref of the highest run, whatever the batch order.
     #[cold]
     #[inline(never)]
     fn retain_last_names(&self, map: &mut ChainBlockMap, refs: &mut Vec<BlockRef>) {
-        refs.sort_unstable_by_key(|at| at.run);
+        refs.sort_by_cached_key(|&at| (!self.is_stale_ref(at), at.run));
         let p = |r| self.resolve_place(r);
         let f = |r| Some(self.resolve(r)?.0);
         refs.retain(|&at| map.release_name(at, p, f));
@@ -1938,35 +1947,6 @@ impl ChainIndex {
         at.run != GONE && !is_root(at.run) && at.offset as usize >= self.slab.run(at.run).len()
     }
 
-    fn needs_removal_resolve(&self, refs: &[BlockRef]) -> bool {
-        refs.first().map(|at| at.run) != refs.last().map(|at| at.run)
-            && refs.iter().any(|&at| self.is_stale_ref(at))
-    }
-
-    /// Coalesce contiguous resolved refs by `(max_raw_run, Reverse(hops), raw_offset)`.
-    #[cold]
-    #[inline(never)]
-    fn resolve_removal_refs(&self, refs: &mut Vec<BlockRef>) {
-        let mut pairs: Vec<(BlockRef, BlockRef, u32)> =
-            refs.iter().map(|&at| (at, at, 0)).collect();
-        resolve_refs_with(
-            &mut pairs,
-            |at| self.is_stale_ref(at),
-            |at| self.resolve_inner(at).map(|(c, _, hops)| (c, hops)),
-        );
-        pairs.sort_unstable_by_key(|&(_, res, _)| (res.run, res.offset));
-        let mut groups: Vec<&[(BlockRef, BlockRef, u32)]> = pairs
-            .chunk_by(|a, b| a.1.run == b.1.run && b.1.offset <= a.1.offset.saturating_add(1))
-            .collect();
-        groups.sort_unstable_by_key(|g| {
-            g.iter()
-                .map(|&(raw, _, hops)| (raw.run, std::cmp::Reverse(hops), raw.offset))
-                .max()
-        });
-        refs.clear();
-        refs.extend(groups.into_iter().flatten().map(|&(_, res, _)| res));
-    }
-
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
     /// block of the worker.
     fn apply_removals(&self, worker: u32, mut refs: Vec<BlockRef>) -> bool {
@@ -1974,10 +1954,6 @@ impl ChainIndex {
             return false;
         }
         refs.sort_unstable_by_key(|at| at.run);
-        let resolved = self.needs_removal_resolve(&refs);
-        if resolved {
-            self.resolve_removal_refs(&mut refs);
-        }
         let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
         while let Some((first, tail)) = rest.split_first() {
@@ -1985,7 +1961,7 @@ impl ChainIndex {
             if run != GONE {
                 prefetch_read(std::ptr::from_ref(self.slab.run(run)));
             }
-            let (same, next) = if !resolved && tail.last().is_none_or(|at| at.run == run) {
+            let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
                 (tail, &[][..])
             } else {
                 let count = tail.iter().take_while(|at| at.run == run).count();
@@ -2062,7 +2038,7 @@ impl ChainIndex {
         let (forgot, has_holders) =
             self.remove_ranges(worker, run_id, state, current, &mut meta, offsets);
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
-            self.unlink_locked(run_id, &mut meta, freed);
+            self.unlink_locked(worker, run_id, &mut meta, freed);
         }
         forgot
     }
@@ -2193,7 +2169,7 @@ impl ChainIndex {
                 );
                 self.distinct_sub(worker, before - after);
                 if after == 0 && run.children.load(Ordering::Relaxed) == NONE {
-                    self.unlink_locked(run_id, &mut meta, &mut freed);
+                    self.unlink_locked(worker, run_id, &mut meta, &mut freed);
                 }
             }
             drop(meta);
@@ -2320,7 +2296,11 @@ impl ChainIndex {
             splits_by_hole: self.splits_hole.load(Ordering::Relaxed),
             splits_by_mid_run_store: self.splits_mid_run.load(Ordering::Relaxed),
             splits_by_prefix_holders: self.splits_prefix_holders.load(Ordering::Relaxed),
-            runs_died: self.runs_died.load(Ordering::Relaxed),
+            runs_died: self
+                .worker_counters
+                .iter()
+                .map(|counters| counters.runs_died.load(Ordering::Relaxed))
+                .sum(),
             ..ChainIndexStats::default()
         };
         for id in ROOT_SHARDS..allocated as u32 {
@@ -2341,26 +2321,6 @@ impl ChainIndex {
             }
         }
         stats
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn resolve_refs_with(
-    pairs: &mut Vec<(BlockRef, BlockRef, u32)>,
-    is_stale: impl Fn(BlockRef) -> bool,
-    mut resolve_one: impl FnMut(BlockRef) -> Option<(BlockRef, u32)>,
-) {
-    while pairs.iter().any(|&(_, res, _)| is_stale(res)) {
-        pairs.retain_mut(|(_, res, hops)| {
-            !is_stale(*res)
-                || resolve_one(*res)
-                    .inspect(|&(c, step)| {
-                        *res = c;
-                        *hops += step;
-                    })
-                    .is_some()
-        });
     }
 }
 

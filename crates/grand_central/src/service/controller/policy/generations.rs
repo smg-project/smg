@@ -15,7 +15,6 @@ use tracing::{debug, warn};
 
 use super::super::{
     replication::standby::Lag,
-    spec_store::{SpecStore, StoreRefused},
     warm_lists, wire,
     workers::worker_wire::{self, Refused as Unfollowed},
 };
@@ -87,11 +86,6 @@ pub(crate) enum Unanswered {
     Manager(EnforceRefused),
     Full,
     Unended(JoinError),
-    Unread {
-        generation: u64,
-        /// What the read failed by.
-        why: String,
-    },
 }
 
 impl From<EnforceRefused> for Unanswered {
@@ -305,10 +299,6 @@ impl Generations {
         lead.is_some() && self.lead() == lead
     }
 
-    pub(crate) fn bind_store(&self, dir: SpecStore) -> Result<(), StoreRefused> {
-        self.door.bind_store(dir, || self.deferred.lock().is_some())
-    }
-
     pub(crate) async fn dry_run_in_turn(
         self: &Arc<Self>,
         expected: String,
@@ -334,28 +324,13 @@ impl Generations {
     }
 
     pub(crate) fn bound(&self) -> bool {
-        self.writable() || self.file_sourced.load(Ordering::Relaxed) || self.holds()
+        self.file_sourced.load(Ordering::Relaxed) || self.holds()
     }
 
-    pub(crate) async fn read(&self, wanted: u64) -> Result<proto::PolicySpecDocument, Unanswered> {
-        let not_held = match self.document(wanted) {
-            Ok(document) => return Ok(wire::spec_document(document)),
-            Err(not_held) => not_held,
-        };
-        let generation = not_held.asked;
-        let Some(read) = self.retained(generation) else {
-            return Err(EnforceRefused::NotHeld(not_held).into());
-        };
-        let read = tokio::task::spawn_blocking(read);
-        let unread = |why: String| Unanswered::Unread { generation, why };
-        match read.await {
-            Ok(Ok(stored)) => Ok(wire::stored_document(stored)),
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(EnforceRefused::NotHeld(self.not_held(generation)).into())
-            }
-            Ok(Err(error)) => Err(unread(error.to_string())),
-            Err(join) => Err(unread(join.to_string())),
-        }
+    pub(crate) fn read(&self, wanted: u64) -> Result<proto::PolicySpecDocument, Unanswered> {
+        self.document(wanted)
+            .map(wire::spec_document)
+            .map_err(|not_held| EnforceRefused::NotHeld(not_held).into())
     }
 }
 
@@ -657,12 +632,6 @@ impl Generations {
                 why: "a form this build does not know",
             });
         };
-        if turn.beside_spec_store() {
-            return Err(Unfollowed {
-                path: "generation.document",
-                why: "a spec store is bound here, and no standby follows beside one",
-            });
-        }
         let (standing, digest) = self.standing();
         let kept = self.unfollowed.lock();
         if let Some(again) = kept.as_ref().filter(|kept| {
