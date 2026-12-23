@@ -2527,6 +2527,20 @@ fn unix_now() -> f64 {
         .as_secs_f64()
 }
 
+fn wide_store_payload(ts: f64, hashes: &[i64], block_size: usize) -> Vec<u8> {
+    let tokens: Vec<u32> = (0..(hashes.len() * block_size) as u32).collect();
+    let batch = serde_json::json!([ts, [{
+        "type": "BlockStored",
+        "block_hashes": hashes,
+        "parent_block_hash": null,
+        "token_ids": tokens,
+        "block_size": block_size,
+        "lora_id": null,
+        "medium": "GPU",
+    }], 0]);
+    rmp_serde::to_vec_named(&batch).expect("encodes")
+}
+
 async fn publish_timed(
     lab: &mut Lab,
     sequences: std::ops::Range<u64>,
@@ -2534,7 +2548,7 @@ async fn publish_timed(
 ) -> Vec<f64> {
     let mut latencies = Vec::with_capacity((sequences.end - sequences.start) as usize);
     for seq in sequences {
-        lab.publish(seq, &store_payload(unix_now(), &[-(seq as i64)], None))
+        lab.publish(seq, &wide_store_payload(unix_now(), &[-(seq as i64)], 16))
             .await;
         let batch = read(live).await;
         assert_eq!(batch.sequence_number, seq);
@@ -2559,7 +2573,7 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
     let mut live = lab.subscribe(last).expect("at the newest sequence");
     let next = last + 1;
     for _ in 0..250 {
-        lab.publish(next, &store_payload(unix_now(), &[-1], None))
+        lab.publish(next, &wide_store_payload(unix_now(), &[-1], 16))
             .await;
         if lab.relay.counts().relayed > BATCHES {
             break;
@@ -7464,7 +7478,7 @@ fn all_ranks_unknown_before_sums_across_ranks_and_inverted_lose_range_is_noop() 
     {
         let mut global = core.global();
         let mut record = core.rank(2);
-        assert!(!global.lose_range(&mut record, Some(2), 5, 3));
+        assert!(!global.lose_range(&mut record, Some(2), 5, 3).0);
         assert_eq!(record.cursor, None);
         assert_eq!(record.unknown_before, 0);
         assert_eq!(record.counts.gap_batches_lost, 0);
@@ -7630,4 +7644,921 @@ async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age(
     assert_eq!(measured.dp_rank, Some(2));
     assert_eq!(record_of(&measured).dp_rank_count, Some(3));
     assert_eq!(record_of(&measured).age_ms, 50);
+}
+
+fn apply_batch_to_chain(
+    batch: &common::KvEventBatch,
+    worker: u32,
+    index: &kv_index::ChainIndex,
+    held: &mut kv_index::ChainBlockMap,
+    expected_missing_parent: Option<i64>,
+) {
+    use kv_index::{
+        salt::{content_hash_with_seed, namespace_seed},
+        ApplyError, ContentHash, SequenceHash, StoredBlock,
+    };
+
+    for event in &batch.events {
+        match &event.data {
+            Some(kv_cache_event::Data::Cleared(_)) => index.apply_cleared(worker, held),
+            Some(kv_cache_event::Data::Removed(removed)) => {
+                let hashes: Vec<SequenceHash> = removed
+                    .block_hashes
+                    .iter()
+                    .map(|&h| SequenceHash::from(h))
+                    .collect();
+                index.apply_removed(worker, &hashes, held);
+            }
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                let blocks: Vec<StoredBlock> = if stored.content_hashes.is_empty() {
+                    let seed =
+                        namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+                    stored
+                        .blocks
+                        .iter()
+                        .map(|block| StoredBlock {
+                            seq_hash: SequenceHash::from(block.block_hash),
+                            content_hash: content_hash_with_seed(&block.token_ids, seed),
+                        })
+                        .collect()
+                } else {
+                    stored
+                        .block_hashes
+                        .iter()
+                        .zip(&stored.content_hashes)
+                        .map(|(&seq, &content)| StoredBlock {
+                            seq_hash: SequenceHash::from(seq),
+                            content_hash: ContentHash(content),
+                        })
+                        .collect()
+                };
+                let parent = stored.parent_block_hash.map(SequenceHash::from);
+                match index.apply_stored(worker, &blocks, parent, held) {
+                    Ok(()) => {}
+                    Err(ApplyError::ParentBlockNotFound | ApplyError::WorkerNotTracked)
+                        if expected_missing_parent.is_some()
+                            && stored.parent_block_hash == expected_missing_parent =>
+                    {
+                        index
+                            .apply_stored(worker, &blocks, None, held)
+                            .expect("fallback apply at root succeeds");
+                    }
+                    Err(err) => panic!("apply_stored failed for parent {parent:?}: {err}"),
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn namespaced_store_payload(
+    ts: f64,
+    hashes: &[i64],
+    parent: Option<i64>,
+    tokens: &[u32],
+    lora_name: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Vec<u8> {
+    let batch = serde_json::json!([ts, [{
+        "type": "BlockStored",
+        "block_hashes": hashes,
+        "parent_block_hash": parent,
+        "token_ids": tokens,
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "lora_name": lora_name,
+        "cache_salt": cache_salt,
+    }], 0]);
+    rmp_serde::to_vec_named(&batch).expect("encodes")
+}
+
+#[tokio::test]
+async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index() {
+    use prost::Message;
+
+    let mut lab = start_lab(3, false).await;
+    lab.prime().await;
+
+    let fast_req = |cursor| common::SubscribeKvEventsRequest {
+        start_sequence_number: cursor,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+
+    let mut fast = lab.relay.subscribe(fast_req(0)).expect("fast sub");
+    let _ = read(&mut fast).await;
+
+    let p1 = namespaced_store_payload(
+        1.0,
+        &[10, 11],
+        None,
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    let p2 = namespaced_store_payload(
+        2.0,
+        &[12],
+        Some(11),
+        &[9, 10, 11, 12],
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    let p3 = namespaced_store_payload(
+        3.0,
+        &[20, 21],
+        None,
+        &[101, 102, 103, 104, 105, 106, 107, 108],
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+
+    lab.publish(1, &p1).await;
+    lab.publish(2, &p2).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let f1 = read(&mut fast).await;
+    let f2 = read(&mut fast).await;
+    for batch in [&f1, &f2] {
+        let wire = batch.encode_to_vec();
+        let decoded = common::KvEventBatch::decode(wire.as_slice()).expect("decodes");
+        let Some(kv_cache_event::Data::Stored(s)) = &decoded.events[0].data else {
+            panic!("expected stored event");
+        };
+        assert!(s.blocks.is_empty());
+        assert!(!s.content_hashes.is_empty());
+        assert_eq!(s.block_hashes.len(), s.content_hashes.len());
+        assert_eq!(s.block_size, 4);
+    }
+
+    let mut fast_replay = lab.relay.subscribe(fast_req(1)).expect("fast replay");
+    let r2 = read(&mut fast_replay).await;
+    assert_eq!(r2.events, f2.events);
+
+    let legacy_resume_err = refused(lab.subscribe(1));
+    assert_eq!(legacy_resume_err.code(), tonic::Code::OutOfRange);
+    assert!(
+        legacy_resume_err.message().contains("without token IDs")
+            && legacy_resume_err
+                .message()
+                .contains("resubscribe from zero")
+    );
+
+    let mut legacy_mixed = lab.subscribe(0).expect("legacy joins via snapshot");
+    let legacy_snap = read(&mut legacy_mixed).await;
+    assert!(legacy_snap.snapshot.is_some());
+    assert!(legacy_snap.events.iter().any(|e| matches!(
+        &e.data,
+        Some(kv_cache_event::Data::Stored(s)) if !s.blocks.is_empty() && s.content_hashes.is_empty()
+    )));
+
+    lab.publish(3, &p3).await;
+    wait_relayed(&lab.relay, 4).await;
+    let f3 = read(&mut fast).await;
+    let l3 = read(&mut legacy_mixed).await;
+    let Some(kv_cache_event::Data::Stored(fs3)) = &f3.events[0].data else {
+        panic!("fast stored");
+    };
+    let Some(kv_cache_event::Data::Stored(ls3)) = &l3.events[0].data else {
+        panic!("legacy stored");
+    };
+    assert!(fs3.blocks.is_empty() && fs3.content_hashes.len() == 2);
+    assert!(ls3.content_hashes.is_empty() && ls3.blocks.len() == 2);
+    assert!(!ls3.blocks[0].token_ids.is_empty());
+
+    drop(legacy_mixed);
+    drop(fast_replay);
+    lab.publish(4, &remove_payload(&[10])).await;
+    wait_relayed(&lab.relay, 5).await;
+    let f4 = read(&mut fast).await;
+
+    let mut legacy_replay = lab
+        .subscribe(3)
+        .expect("legacy resumes over shared removal");
+    let l4 = read(&mut legacy_replay).await;
+    assert_eq!(l4.sequence_number, 4);
+    assert_eq!(l4.events, f4.events);
+    drop(legacy_replay);
+
+    let mut fast_snap_stream = lab.relay.subscribe(fast_req(0)).expect("fast snapshot");
+    let fast_snap = read(&mut fast_snap_stream).await;
+    assert!(fast_snap.snapshot.is_some());
+    assert!(fast_snap.events.iter().any(|e| matches!(
+        &e.data,
+        Some(kv_cache_event::Data::Stored(s)) if s.blocks.is_empty() && !s.content_hashes.is_empty()
+    )));
+
+    let fast_idx = kv_index::ChainIndex::with_max_workers(16);
+    let replay_idx = kv_index::ChainIndex::with_max_workers(16);
+    let legacy_idx = kv_index::ChainIndex::with_max_workers(16);
+    let snap_idx = kv_index::ChainIndex::with_max_workers(16);
+    let (fw, rw, lw, sw) = (
+        fast_idx.intern_worker("w").unwrap(),
+        replay_idx.intern_worker("w").unwrap(),
+        legacy_idx.intern_worker("w").unwrap(),
+        snap_idx.intern_worker("w").unwrap(),
+    );
+    let (mut fheld, mut rheld, mut lheld, mut sheld) = (
+        kv_index::ChainBlockMap::default(),
+        kv_index::ChainBlockMap::default(),
+        kv_index::ChainBlockMap::default(),
+        kv_index::ChainBlockMap::default(),
+    );
+    for b in [&f1, &f2] {
+        apply_batch_to_chain(b, fw, &fast_idx, &mut fheld, None);
+    }
+    for b in [&f1, &r2] {
+        apply_batch_to_chain(b, rw, &replay_idx, &mut rheld, None);
+    }
+    apply_batch_to_chain(&legacy_snap, lw, &legacy_idx, &mut lheld, None);
+
+    let q_chain = kv_index::salt::namespaced_request_content_hashes(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        4,
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_chain, false).scores.get(&fw),
+        Some(&3)
+    );
+    assert_eq!(
+        replay_idx.find_matches(&q_chain, false).scores.get(&rw),
+        Some(&3)
+    );
+    assert_eq!(
+        legacy_idx.find_matches(&q_chain, false).scores.get(&lw),
+        Some(&3)
+    );
+
+    for b in [&f3, &f4] {
+        apply_batch_to_chain(b, fw, &fast_idx, &mut fheld, None);
+    }
+    for b in [&l3, &l4] {
+        apply_batch_to_chain(b, lw, &legacy_idx, &mut lheld, None);
+    }
+    apply_batch_to_chain(&fast_snap, sw, &snap_idx, &mut sheld, Some(10));
+
+    assert_eq!(fast_idx.find_matches(&q_chain, false).scores.get(&fw), None);
+    assert_eq!(
+        legacy_idx.find_matches(&q_chain, false).scores.get(&lw),
+        None
+    );
+    assert_eq!(snap_idx.find_matches(&q_chain, false).scores.get(&sw), None);
+
+    let q_ns = kv_index::salt::namespaced_request_content_hashes(
+        &[101, 102, 103, 104, 105, 106, 107, 108],
+        4,
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_ns, false).scores.get(&fw),
+        Some(&2)
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_ns, false).scores.get(&fw),
+        legacy_idx.find_matches(&q_ns, false).scores.get(&lw),
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_ns, false).scores.get(&fw),
+        snap_idx.find_matches(&q_ns, false).scores.get(&sw),
+    );
+
+    drop(fast_snap_stream);
+    drop(fast);
+    assert!(!lab.relay.shared.fast_only());
+    assert_eq!(lab.relay.shared.subscriber_count(true), 0);
+    assert_eq!(lab.relay.shared.subscriber_count(false), 0);
+    assert_eq!(lab.relay.live.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn flat_snapshot_splits_runs_when_width_or_token_presence_changes() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let stored_summary = |batch: &common::KvEventBatch| -> Vec<(u32, Vec<i64>, Vec<u64>)> {
+        batch
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => {
+                    assert!(s.blocks.is_empty());
+                    Some((
+                        s.block_size,
+                        s.block_hashes.clone(),
+                        s.content_hashes.clone(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut lab = start_lab(2, false).await;
+    lab.prime().await;
+    let mut live = lab.relay.subscribe(fast_req).expect("live");
+    let _ = read(&mut live).await;
+
+    let p_parent = rmp_serde::to_vec_named(&serde_json::json!([1.0, [{
+        "type": "BlockStored",
+        "block_hashes": [100],
+        "parent_block_hash": null,
+        "token_ids": [101, 102, 103, 104],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+    }], 0]))
+    .expect("encodes");
+    let child_tokens: Vec<u32> = (1..=32).collect();
+    let p_child = rmp_serde::to_vec_named(&serde_json::json!([2.0, [{
+        "type": "BlockStored",
+        "block_hashes": [101],
+        "parent_block_hash": 100,
+        "token_ids": child_tokens,
+        "block_size": 32,
+        "lora_id": null,
+        "medium": "GPU",
+    }], 0]))
+    .expect("encodes");
+    lab.publish(1, &p_parent).await;
+    lab.publish(2, &p_child).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let live_parent = stored_summary(&read(&mut live).await);
+    let live_child = stored_summary(&read(&mut live).await);
+    assert_eq!(live_parent[0].0, 4);
+    assert_eq!(live_child[0].0, 32);
+
+    let mut snap_stream = lab.relay.subscribe(fast_req).expect("snapshot");
+    let snap = read(&mut snap_stream).await;
+    assert!(snap.snapshot.is_some());
+    let snap_stores = stored_summary(&snap);
+    assert!(snap_stores.contains(&live_parent[0]));
+    assert!(snap_stores.contains(&live_child[0]));
+
+    let mut state = LiveState::new();
+    let make_store =
+        |seq: u64, hash: i64, parent: Option<i64>, tokens: Vec<u32>| common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(0),
+            events: vec![common::KvCacheEvent {
+                event_id: seq,
+                data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                    blocks: vec![common::KvBlock {
+                        block_hash: hash,
+                        token_ids: tokens,
+                        block_size: 4,
+                        ..Default::default()
+                    }],
+                    parent_block_hash: parent,
+                    tier: Some(KvCacheTier::Device as i32),
+                    medium: Some("GPU".to_string()),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+    state.apply(&make_store(1, 400, None, vec![1, 2, 3, 4]));
+    state.apply(&make_store(2, 401, Some(400), Vec::new()));
+    let mut direct_chunk = SnapshotChunks::at(state.snapshot(), 2, 1.0, 0)
+        .next_chunk()
+        .expect("snapshot chunk");
+    crate::kv_history::project_batch_prehashed(&mut direct_chunk);
+    let expected_parent_hash = kv_index::salt::content_hash_with_seed(
+        &[1, 2, 3, 4],
+        kv_index::salt::namespace_seed(None, None),
+    )
+    .0;
+    assert_eq!(
+        stored_summary(&direct_chunk),
+        vec![
+            (4, vec![400], vec![expected_parent_hash]),
+            (4, vec![401], Vec::new()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fresh_legacy_subscriber_does_not_index_residual_sliding_window_as_main_signal() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let p_window = rmp_serde::to_vec_named(&serde_json::json!([1.0, [{
+        "type": "BlockStored",
+        "block_hashes": [10],
+        "parent_block_hash": null,
+        "token_ids": [1, 2, 3, 4],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "group_idx": 1,
+        "kv_cache_spec_kind": "sliding_window",
+        "kv_cache_spec_sliding_window": 128,
+    }], 0]))
+    .expect("encodes");
+    let p_main = rmp_serde::to_vec_named(&serde_json::json!([2.0, [{
+        "type": "BlockStored",
+        "block_hashes": [20],
+        "parent_block_hash": null,
+        "token_ids": [5, 6, 7, 8],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "group_idx": 0,
+        "kv_cache_spec_kind": "full_attention",
+    }], 0]))
+    .expect("encodes");
+    let p_remove_main = rmp_serde::to_vec_named(&serde_json::json!([3.0, [{
+        "type": "BlockRemoved",
+        "block_hashes": [20],
+        "medium": "GPU",
+        "group_idx": 0,
+    }], 0]))
+    .expect("encodes");
+
+    let mut lab = start_lab(16, false).await;
+    prime_empty(&mut lab).await;
+    let mut fast = lab.relay.subscribe(fast_req).expect("fast sub");
+    let _ = read(&mut fast).await;
+    lab.publish(1, &p_window).await;
+    wait_relayed(&lab.relay, 2).await;
+    let _ = read(&mut fast).await;
+
+    let mut window_only_legacy = lab.subscribe(0).expect("window-only legacy snapshot");
+    let win_snap = read(&mut window_only_legacy).await;
+    assert!(win_snap.snapshot.is_some());
+    assert!(win_snap.events.iter().any(|e| matches!(
+        &e.data,
+        Some(kv_cache_event::Data::Stored(s))
+            if s.group_idx == Some(1) && s.blocks.len() == 1 && !s.blocks[0].token_ids.is_empty()
+    )));
+    drop(window_only_legacy);
+
+    lab.publish(2, &p_main).await;
+    lab.publish(3, &p_remove_main).await;
+    wait_relayed(&lab.relay, 4).await;
+    let _ = read(&mut fast).await;
+    let _ = read(&mut fast).await;
+
+    let mut fresh_legacy = lab.subscribe(0).expect("fresh legacy after main removed");
+    let snap = read(&mut fresh_legacy).await;
+    assert!(snap.snapshot.is_some());
+    let stores: Vec<&common::KvBlocksStored> = snap
+        .events
+        .iter()
+        .filter_map(|e| match &e.data {
+            Some(kv_cache_event::Data::Stored(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].group_idx, Some(1));
+    assert_eq!(
+        stores[0].kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(stores[0].blocks.len(), 1);
+    assert_eq!(stores[0].blocks[0].block_hash, 10);
+    assert!(
+        stores[0].blocks[0].token_ids.is_empty(),
+        "residual sliding-window block must be emitted hash-only once main attention was shown"
+    );
+}
+
+#[tokio::test]
+async fn legacy_resume_retry_after_flat_sub_block_matches_continuous_indexing() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let apply_with_width_filter = |batch: &common::KvEventBatch,
+                                   worker: u32,
+                                   index: &kv_index::ChainIndex,
+                                   held: &mut kv_index::ChainBlockMap,
+                                   record: &mut u32| {
+        use kv_index::{
+            salt::{content_hash_with_seed, namespace_seed},
+            ContentHash, SequenceHash, StoredBlock,
+        };
+        for ev in &batch.events {
+            match &ev.data {
+                Some(kv_cache_event::Data::Cleared(_)) => {
+                    index.apply_cleared(worker, held);
+                    *record = 0;
+                }
+                Some(kv_cache_event::Data::Removed(r)) => {
+                    let hs: Vec<SequenceHash> = r.block_hashes.iter().map(|&h| h.into()).collect();
+                    index.apply_removed(worker, &hs, held);
+                }
+                Some(kv_cache_event::Data::Stored(s)) => {
+                    let width = if s.blocks.is_empty() {
+                        s.block_size
+                    } else {
+                        u32::try_from(s.blocks[0].block_size).unwrap_or(0)
+                    };
+                    if width > *record {
+                        *record = width;
+                    } else if width > 0 && width < *record {
+                        continue;
+                    }
+                    let blocks: Vec<StoredBlock> = if s.content_hashes.is_empty() {
+                        let seed = namespace_seed(s.lora_name.as_deref(), s.cache_salt.as_deref());
+                        s.blocks
+                            .iter()
+                            .map(|b| StoredBlock {
+                                seq_hash: b.block_hash.into(),
+                                content_hash: content_hash_with_seed(&b.token_ids, seed),
+                            })
+                            .collect()
+                    } else {
+                        s.block_hashes
+                            .iter()
+                            .zip(&s.content_hashes)
+                            .map(|(&seq, &ch)| StoredBlock {
+                                seq_hash: seq.into(),
+                                content_hash: ContentHash(ch),
+                            })
+                            .collect()
+                    };
+                    let parent = s.parent_block_hash.map(SequenceHash::from);
+                    index
+                        .apply_stored(worker, &blocks, parent, held)
+                        .expect("stored");
+                }
+                None => {}
+            }
+        }
+    };
+
+    let mut lab = start_lab(16, false).await;
+    lab.prime().await;
+    let mut continuous = lab.relay.subscribe(fast_req).expect("continuous fast sub");
+    let mut legacy = lab.subscribe(0).expect("initial legacy sub");
+    let _ = read(&mut continuous).await;
+    let _ = read(&mut legacy).await;
+
+    let p32 = wide_store_payload(1.0, &[100], 32);
+    let p4 = wide_store_payload(2.0, &[200], 4);
+    lab.publish(1, &p32).await;
+    wait_relayed(&lab.relay, 2).await;
+    let c1 = read(&mut continuous).await;
+    let l1 = read(&mut legacy).await;
+    assert_eq!(l1.sequence_number, 1);
+
+    drop(legacy);
+    lab.publish(2, &p4).await;
+    lab.publish(3, &remove_payload(&[100])).await;
+    wait_relayed(&lab.relay, 4).await;
+    let c2 = read(&mut continuous).await;
+    let c3 = read(&mut continuous).await;
+
+    let resume_err = refused(lab.subscribe(1));
+    assert_eq!(resume_err.code(), tonic::Code::OutOfRange);
+    assert!(resume_err.message().contains("without token IDs"));
+
+    let mut retried = lab.subscribe(0).expect("legacy retry snapshot");
+    let snap = read(&mut retried).await;
+    assert!(snap.snapshot.is_some());
+    assert_eq!(snap.sequence_number, 3);
+
+    let cont_idx = kv_index::ChainIndex::with_max_workers(16);
+    let retry_idx = kv_index::ChainIndex::with_max_workers(16);
+    let cw = cont_idx.intern_worker("w").unwrap();
+    let rw = retry_idx.intern_worker("w").unwrap();
+    let (mut cheld, mut rheld) = (
+        kv_index::ChainBlockMap::default(),
+        kv_index::ChainBlockMap::default(),
+    );
+    let (mut crec, mut rrec) = (0u32, 0u32);
+    for b in [&c1, &c2, &c3] {
+        apply_with_width_filter(b, cw, &cont_idx, &mut cheld, &mut crec);
+    }
+    apply_with_width_filter(&l1, rw, &retry_idx, &mut rheld, &mut rrec);
+    apply_with_width_filter(&snap, rw, &retry_idx, &mut rheld, &mut rrec);
+
+    assert_eq!(cheld.len(), 0);
+    assert_eq!(rheld.len(), 0);
+    assert!(stored_hashes(&snap).is_empty());
+}
+
+#[tokio::test]
+async fn short_history_snapshot_rebalances_large_salt_for_legacy_and_flat_subscribers() {
+    use prost::Message;
+    use smg_grpc_client::KV_EVENT_MAX_DECODING_MESSAGE_SIZE;
+
+    let salt = "a".repeat(8_064);
+    let blocks: Vec<common::KvBlock> = (0..8_192i64)
+        .map(|i| common::KvBlock {
+            block_hash: i,
+            token_ids: vec![1, 2, 3, 4],
+            block_size: 4,
+            ..Default::default()
+        })
+        .collect();
+    let make = |seq: u64| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: seq + 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: blocks.clone(),
+                tier: Some(KvCacheTier::Device as i32),
+                medium: Some("GPU".to_string()),
+                cache_salt: Some(salt.clone()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let lab = start_lab(1, false).await;
+    lab.relay.preload([make(0), make(1)]);
+
+    for flat in [false, true] {
+        let mut sub = lab
+            .relay
+            .subscribe(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: flat,
+            })
+            .expect("snapshot sub");
+        let c0 = read(&mut sub).await;
+        let c1 = read(&mut sub).await;
+        assert_eq!((c0.sequence_number, c1.sequence_number), (0, 1));
+        assert_eq!(
+            c0.snapshot.as_ref().map(|s| (s.index, s.count)),
+            Some((0, 2))
+        );
+        assert_eq!(
+            c1.snapshot.as_ref().map(|s| (s.index, s.count)),
+            Some((1, 2))
+        );
+        let mut total_blocks = 0usize;
+        for chunk in [&c0, &c1] {
+            let wire = chunk.encode_to_vec();
+            assert!(
+                wire.len() <= KV_EVENT_MAX_DECODING_MESSAGE_SIZE,
+                "flat={flat} chunk {} exceeded 64 MiB: {} B",
+                chunk.sequence_number,
+                wire.len()
+            );
+            let dec = common::KvEventBatch::decode(wire.as_slice()).expect("decodes");
+            for ev in &dec.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    total_blocks += if flat {
+                        assert!(s.blocks.is_empty());
+                        s.block_hashes.len()
+                    } else {
+                        assert!(s.content_hashes.is_empty());
+                        s.blocks.len()
+                    };
+                }
+            }
+        }
+        assert_eq!(total_blocks, 16_384);
+    }
+}
+
+#[tokio::test]
+async fn subscriber_guard_decrements_counts_on_unwind() {
+    let lab = start_lab(2, false).await;
+    let shared_arc = Arc::clone(&lab.relay.shared);
+    for content_hashes_only in [true, false] {
+        for hold_lock_on_panic in [false, true] {
+            let arc = Arc::clone(&shared_arc);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                if hold_lock_on_panic {
+                    let _shared = arc.lock_all();
+                    let _guard = arc.register(content_hashes_only);
+                    panic!("simulated panic while holding relay lock");
+                } else {
+                    let _guard = {
+                        let _shared = arc.lock_all();
+                        arc.register(content_hashes_only)
+                    };
+                    panic!("simulated panic before subscriber construction");
+                }
+            }));
+            assert!(result.is_err());
+            assert_eq!(shared_arc.subscriber_count(true), 0);
+            assert_eq!(shared_arc.subscriber_count(false), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_resume_after_gap_and_flat_batch_matches_gateway_gap_policy() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let p_a = namespaced_store_payload(1.0, &[10], None, &[1, 2, 3, 4], None, None);
+    let p_b = namespaced_store_payload(2.0, &[20], None, &[5, 6, 7, 8], None, None);
+
+    let mut lab = start_lab(2_048, false).await;
+    lab.prime().await;
+    lab.publish(1, &p_a).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let mut fast = lab.relay.subscribe(fast_req).expect("fast sub");
+    let _ = read(&mut fast).await;
+    let _ = read(&mut fast).await;
+
+    let after_large_gap = 1 + GAP_CLEAR_THRESHOLD + 2;
+    lab.publish(after_large_gap, &p_b).await;
+    wait_relayed(&lab.relay, 3).await;
+    let flat_b = read(&mut fast).await;
+    assert_eq!(flat_b.sequence_number, after_large_gap);
+
+    let err = refused(lab.subscribe(1));
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    assert!(err.message().contains("without token IDs"));
+
+    let mut retry = lab.subscribe(0).expect("legacy fallback snapshot");
+    let snap = read(&mut retry).await;
+    assert_eq!(snap.sequence_number, after_large_gap);
+    assert!(is_cleared(&snap.events[0]));
+    assert_eq!(
+        snap.snapshot.as_ref().map(|c| c.unknown_before),
+        Some(GAP_CLEAR_THRESHOLD + 1)
+    );
+    assert_eq!(stored_hashes(&snap), vec![(None, vec![20])]);
+}
+
+#[tokio::test]
+async fn snapshot_join_rejects_legacy_over_flat_only_suffix_but_allows_flat_join() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let mut lab = start_lab(16, false).await;
+    lab.prime().await;
+    let mut fast = lab.relay.subscribe(fast_req).expect("fast sub");
+    let _ = read(&mut fast).await;
+
+    let p1 = namespaced_store_payload(1.0, &[10], None, &[1, 2, 3, 4], None, None);
+    let p2 = namespaced_store_payload(2.0, &[20], None, &[5, 6, 7, 8], None, None);
+    lab.publish(1, &p1).await;
+    wait_relayed(&lab.relay, 2).await;
+    let _ = read(&mut fast).await;
+
+    let mut held_legacy = lab.subscribe(0).expect("legacy snapshot at cut 1");
+    let _ = read(&mut held_legacy).await;
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+
+    let build_still_held = lab.relay.shared.global().snapshot_build.upgrade();
+    assert!(build_still_held.is_some());
+    drop(held_legacy);
+
+    lab.publish(2, &p2).await;
+    wait_relayed(&lab.relay, 3).await;
+    let _ = read(&mut fast).await;
+
+    let _join_fast = lab.relay.subscribe(fast_req).expect("fast joins");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+
+    let _fresh_legacy = lab.subscribe(0).expect("legacy rebuilds over flat suffix");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    drop(build_still_held);
+}
+
+#[tokio::test]
+async fn since_cut_joins_quiet_and_fresh_second_rank_only_when_complete_for_mode() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let make = |rank: i32, seq: u64, hash: i64| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: seq + 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: hash,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                medium: Some("GPU".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let lab = start_rank_lab(2, 2).await;
+    lab.relay
+        .preload([make(0, 0, 10), make(0, 1, 11), make(0, 2, 12)]);
+
+    let mut held_legacy = lab.subscribe(0).expect("snapshot cut on rank 0 only");
+    let _ = read(&mut held_legacy).await;
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let keep = lab.relay.shared.global().snapshot_build.upgrade();
+    assert!(keep.is_some());
+    drop(held_legacy);
+
+    let mut join_quiet = lab.subscribe(0).expect("joins while rank 1 is empty");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let _ = read(&mut join_quiet).await;
+    drop(join_quiet);
+
+    let r1_b0 = make(1, 0, 99);
+    let mut prep = FlatBatch::prepare(&r1_b0);
+    {
+        let mut global = lab.relay.shared.global();
+        let mut rec = lab.relay.shared.rank(1);
+        global.state.apply(&r1_b0);
+        rec.started_at = Some(0);
+        rec.cursor = Some(0);
+        let _ = rec.history.push_flat(0, &mut prep, r1_b0);
+    }
+
+    let mut join_fast = lab.relay.subscribe(fast_req).expect("fast joins with r1");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let _ = read(&mut join_fast).await;
+    let replayed_r1 = read(&mut join_fast).await;
+    assert_eq!(
+        (replayed_r1.dp_rank, replayed_r1.sequence_number),
+        (Some(1), 0)
+    );
+
+    let _rebuild_legacy = lab
+        .subscribe(0)
+        .expect("legacy rebuilds when fresh rank 1 is flat-only");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    drop(keep);
+}
+
+#[tokio::test]
+async fn lag_refill_succeeds_when_second_rank_history_is_still_empty() {
+    let lab = {
+        let prev = LIVE_CHANNEL_FOR_TEST.with(|cell| cell.replace(2));
+        let lab = start_rank_lab(2, 32).await;
+        LIVE_CHANNEL_FOR_TEST.with(|cell| cell.set(prev));
+        lab
+    };
+    let make = |seq: u64| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: seq + 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: 100 + seq as i64,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                medium: Some("GPU".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    lab.relay.preload([make(0)]);
+
+    let mut sub = lab.subscribe(0).expect("sub");
+    assert_eq!(read(&mut sub).await.sequence_number, 0);
+
+    for seq in 1..=6u64 {
+        let b = make(seq);
+        lab.relay.preload([b.clone()]);
+        let _ = lab
+            .relay
+            .live
+            .send(Live::Batch(Arc::new(LiveBatch::new(b, 1))));
+    }
+
+    let mut got = Vec::new();
+    for _ in 1..=6 {
+        let b = read(&mut sub).await;
+        assert_eq!(b.dp_rank, Some(0));
+        got.push(b.sequence_number);
+    }
+    assert_eq!(got, vec![1, 2, 3, 4, 5, 6]);
 }

@@ -977,7 +977,7 @@ fn token_slab_handles_empty_multi_stride_chunk_rollover_and_cow_snapshots() {
         data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
             blocks: vec![KvBlock {
                 block_hash: hash,
-                block_size: token_ids.len() as i32,
+                block_size: 0,
                 token_ids,
                 lora_id,
                 ..Default::default()
@@ -1114,7 +1114,7 @@ fn token_slab_caps_chunk_bytes_routes_oversized_to_overflow_and_reclaims_empty_p
         data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
             blocks: vec![KvBlock {
                 block_hash: hash,
-                block_size: len as i32,
+                block_size: 0,
                 token_ids: expected(len, seed),
                 ..Default::default()
             }],
@@ -1405,7 +1405,7 @@ fn drained_stride_pool_releases_chunks_and_free_list_on_zero_live() {
         data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
             blocks: vec![KvBlock {
                 block_hash: hash,
-                block_size: stride as i32,
+                block_size: 0,
                 token_ids: (0..stride as u32).map(|i| seed + i).collect(),
                 ..Default::default()
             }],
@@ -2055,4 +2055,550 @@ fn multi_rank_snapshot_keeps_hybrid_stripping_and_window_signal_stamping_per_ran
         assert!(non_main_groups.is_empty());
         assert_eq!(main_hits, FxHashSet::from_iter([1, 2]));
     }
+}
+
+#[test]
+fn stored_tail_encoded_len_matches_protobuf_for_every_field() {
+    let tails = [
+        StoredTail::default(),
+        StoredTail {
+            tier: Some(KvCacheTier::Host as i32),
+            medium: Some("GPU".to_string()),
+            group_idx: Some(3),
+            kv_cache_spec_kind: Some("sliding_window".to_string()),
+            kv_cache_spec_sliding_window: Some(128),
+            locality: Some(1),
+            ownership: Some("engine".to_string()),
+            session_id: Some("session-123".to_string()),
+            lora_name: Some("adapter-a".to_string()),
+            cache_salt: Some("s".repeat(300)),
+            group_mask: Some(0x1_0001),
+        },
+        StoredTail {
+            tier: Some(-1),
+            medium: Some(String::new()),
+            group_idx: Some(0),
+            kv_cache_spec_kind: Some(String::new()),
+            kv_cache_spec_sliding_window: Some(0),
+            locality: Some(-2),
+            ownership: Some(String::new()),
+            session_id: Some(String::new()),
+            lora_name: Some(String::new()),
+            cache_salt: Some(String::new()),
+            group_mask: Some(0),
+        },
+    ];
+    for tail in &tails {
+        let proto = KvBlocksStored {
+            tier: tail.tier,
+            medium: tail.medium.clone(),
+            group_idx: tail.group_idx,
+            kv_cache_spec_kind: tail.kv_cache_spec_kind.clone(),
+            kv_cache_spec_sliding_window: tail.kv_cache_spec_sliding_window,
+            locality: tail.locality,
+            ownership: tail.ownership.clone(),
+            session_id: tail.session_id.clone(),
+            lora_name: tail.lora_name.clone(),
+            cache_salt: tail.cache_salt.clone(),
+            group_mask: tail.group_mask,
+            ..Default::default()
+        };
+        assert_eq!(tail.encoded_len(), proto.encoded_len());
+    }
+}
+
+#[test]
+fn residual_window_block_is_emitted_hash_only_after_main_group_was_shown() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let window_store = KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: vec![KvBlock {
+                block_hash: 10,
+                token_ids: vec![1, 2, 3, 4],
+                block_size: 4,
+                ..Default::default()
+            }],
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            group_idx: Some(1),
+            kv_cache_spec_kind: Some("sliding_window".to_string()),
+            kv_cache_spec_sliding_window: Some(128),
+            ..Default::default()
+        })),
+    };
+    let tokenless_main = KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: vec![KvBlock {
+                block_hash: 19,
+                token_ids: Vec::new(),
+                block_size: 4,
+                ..Default::default()
+            }],
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            group_idx: Some(0),
+            kv_cache_spec_kind: Some("full_attention".to_string()),
+            ..Default::default()
+        })),
+    };
+    let main_store = stored(None, &[20], device);
+
+    state.apply(&batch(0, Some(0), vec![window_store]));
+    state.apply(&batch(1, Some(0), vec![tokenless_main]));
+    let before_main = chunks_of(&state, 1);
+    let before_tokens: Vec<&[u32]> = before_main
+        .iter()
+        .flat_map(|c| &c.events)
+        .filter_map(|e| match &e.data {
+            Some(kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => {
+                Some(s.blocks[0].token_ids.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(before_tokens, vec![&[1u32, 2, 3, 4][..]]);
+
+    state.apply(&batch(2, Some(0), vec![removed(&[19], device)]));
+    state.apply(&batch(3, Some(0), vec![main_store]));
+    state.apply(&batch(4, Some(0), vec![removed(&[20], device)]));
+
+    let mut copy = state.begin_snapshot();
+    while !state.copy_snapshot(&mut copy, 1).0 {}
+    for snap in [state.snapshot(), copy.finish()] {
+        let chunks: Vec<_> = SnapshotChunks::at(snap, 3, 2.0, 0).collect();
+        let stored_events: Vec<&KvBlocksStored> = chunks
+            .iter()
+            .flat_map(|c| &c.events)
+            .filter_map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored_events.len(), 1);
+        assert_eq!(stored_events[0].group_idx, Some(1));
+        assert_eq!(
+            stored_events[0].kv_cache_spec_kind.as_deref(),
+            Some("sliding_window")
+        );
+        assert_eq!(stored_events[0].blocks.len(), 1);
+        assert_eq!(stored_events[0].blocks[0].block_hash, 10);
+        assert!(stored_events[0].blocks[0].token_ids.is_empty());
+
+        let mut flat = chunks[0].clone();
+        crate::kv_history::project_batch_prehashed(&mut flat);
+        let Some(kv_cache_event::Data::Stored(fs)) = &flat.events[1].data else {
+            panic!("expected flat stored");
+        };
+        assert_eq!(fs.block_hashes, vec![10]);
+        assert!(fs.content_hashes.is_empty());
+    }
+}
+
+#[test]
+fn live_state_preserves_width_filter_decisions_until_clear_or_main_restart() {
+    let make = |hash: i64, width: i32, tier: KvCacheTier, group: Option<(u32, &str)>, tok: bool| {
+        KvCacheEvent {
+            event_id: hash as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: hash,
+                    token_ids: if tok {
+                        (0..width.max(1) as u32).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    block_size: width,
+                    ..Default::default()
+                }],
+                tier: Some(tier as i32),
+                medium: Some("GPU".to_string()),
+                group_idx: group.map(|(g, _)| g),
+                kv_cache_spec_kind: group.map(|(_, k)| k.to_string()),
+                ..Default::default()
+            })),
+        }
+    };
+
+    let mut state = LiveState::new();
+    state.apply(&batch(
+        1,
+        Some(0),
+        vec![make(10, 32, KvCacheTier::Device, None, true)],
+    ));
+    state.apply(&batch(
+        2,
+        Some(0),
+        vec![
+            make(11, 4, KvCacheTier::Device, None, true),
+            make(12, 4, KvCacheTier::Host, None, true),
+            make(13, 4, KvCacheTier::Disk, None, true),
+            make(
+                14,
+                4,
+                KvCacheTier::Device,
+                Some((1, "sliding_window")),
+                false,
+            ),
+            make(15, 4, KvCacheTier::Device, None, false),
+            make(19, 32, KvCacheTier::Device, None, true),
+            make(20, 0, KvCacheTier::Device, None, true),
+        ],
+    ));
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 10), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 11), 0);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Host, 12), 0);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Disk, 13), 1);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 1, 14), 0);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 15), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 19), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 20), 1);
+
+    state.apply(&batch(
+        3,
+        Some(0),
+        vec![removed(&[10, 15, 19, 20], KvCacheTier::Device)],
+    ));
+    state.apply(&batch(
+        4,
+        Some(0),
+        vec![make(16, 4, KvCacheTier::Device, None, true)],
+    ));
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 16), 0);
+
+    state.apply(&batch(5, Some(0), vec![cleared()]));
+    state.apply(&batch(
+        6,
+        Some(0),
+        vec![make(17, 4, KvCacheTier::Device, None, true)],
+    ));
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 17), 1);
+    state.apply(&batch(
+        7,
+        Some(0),
+        vec![make(18, 32, KvCacheTier::Device, None, true)],
+    ));
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 18), 1);
+
+    let mut win = LiveState::new();
+    win.apply(&batch(
+        1,
+        Some(0),
+        vec![make(
+            1,
+            32,
+            KvCacheTier::Device,
+            Some((1, "sliding_window")),
+            true,
+        )],
+    ));
+    win.apply(&batch(
+        2,
+        Some(0),
+        vec![make(
+            2,
+            4,
+            KvCacheTier::Device,
+            Some((1, "sliding_window")),
+            true,
+        )],
+    ));
+    assert_eq!(win.group_copies(Some(0), KvCacheTier::Device, 1, 1), 1);
+    assert_eq!(win.group_copies(Some(0), KvCacheTier::Device, 1, 2), 0);
+    win.apply(&batch(
+        3,
+        Some(0),
+        vec![make(
+            3,
+            16,
+            KvCacheTier::Device,
+            Some((0, "full_attention")),
+            true,
+        )],
+    ));
+    assert_eq!(win.copies(Some(0), KvCacheTier::Device, 3), 1);
+    win.apply(&batch(
+        4,
+        Some(0),
+        vec![make(
+            4,
+            8,
+            KvCacheTier::Device,
+            Some((0, "full_attention")),
+            true,
+        )],
+    ));
+    assert_eq!(win.copies(Some(0), KvCacheTier::Device, 4), 0);
+
+    let mut tokless_first = LiveState::new();
+    tokless_first.apply(&batch(
+        1,
+        Some(2),
+        vec![make(100, 32, KvCacheTier::Device, None, false)],
+    ));
+    tokless_first.apply(&batch(
+        2,
+        Some(2),
+        vec![make(101, 4, KvCacheTier::Device, None, true)],
+    ));
+    assert_eq!(tokless_first.copies(Some(2), KvCacheTier::Device, 101), 1);
+}
+
+#[test]
+fn short_history_large_salt_rebalances_within_64mib_for_both_wire_formats() {
+    use smg_grpc_client::KV_EVENT_MAX_DECODING_MESSAGE_SIZE;
+
+    let salt = "a".repeat(8_064);
+    let mut state = LiveState::new();
+    let blocks: Vec<KvBlock> = (0..8_192i64)
+        .map(|i| KvBlock {
+            block_hash: i,
+            token_ids: vec![1, 2, 3, 4],
+            block_size: 4,
+            ..Default::default()
+        })
+        .collect();
+    let event = KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks,
+            tier: Some(KvCacheTier::Device as i32),
+            medium: Some("GPU".to_string()),
+            cache_salt: Some(salt.clone()),
+            ..Default::default()
+        })),
+    };
+    state.apply(&batch(0, Some(0), vec![event.clone()]));
+    state.apply(&batch(1, Some(0), vec![event]));
+    state.apply(&batch(
+        0,
+        Some(1),
+        vec![stored(None, &[1, 2, 3], KvCacheTier::Device)],
+    ));
+
+    let cuts = BTreeMap::from([
+        (
+            Some(0),
+            RankCut {
+                through: 1,
+                unknown_before: 0,
+            },
+        ),
+        (
+            Some(1),
+            RankCut {
+                through: 10,
+                unknown_before: 0,
+            },
+        ),
+    ]);
+    let chunks: Vec<_> = SnapshotChunks::new(state.snapshot(), &cuts, 2.0).collect();
+    let r0: Vec<_> = chunks.iter().filter(|c| c.dp_rank == Some(0)).collect();
+    let r1: Vec<_> = chunks.iter().filter(|c| c.dp_rank == Some(1)).collect();
+    assert_eq!(r0.len(), 2);
+    assert_eq!(r1.len(), 1);
+    assert_eq!(
+        r0.iter().map(|c| c.sequence_number).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+
+    let mut legacy_blocks = 0usize;
+    let mut flat_blocks = 0usize;
+    for (idx, chunk) in r0.iter().enumerate() {
+        let leg = chunk.encode_to_vec();
+        assert!(
+            leg.len() <= KV_EVENT_MAX_DECODING_MESSAGE_SIZE,
+            "legacy chunk {idx} is {} B (limit {})",
+            leg.len(),
+            KV_EVENT_MAX_DECODING_MESSAGE_SIZE
+        );
+        let decoded_leg = common::KvEventBatch::decode(leg.as_slice()).expect("legacy decodes");
+        legacy_blocks += decoded_leg
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => Some(s.blocks.len()),
+                _ => None,
+            })
+            .sum::<usize>();
+
+        let mut flat = (*chunk).clone();
+        crate::kv_history::project_batch_prehashed(&mut flat);
+        let flat_wire = flat.encode_to_vec();
+        assert!(
+            flat_wire.len() <= KV_EVENT_MAX_DECODING_MESSAGE_SIZE,
+            "flat chunk {idx} is {} B (limit {})",
+            flat_wire.len(),
+            KV_EVENT_MAX_DECODING_MESSAGE_SIZE
+        );
+        let decoded_flat =
+            common::KvEventBatch::decode(flat_wire.as_slice()).expect("flat decodes");
+        flat_blocks += decoded_flat
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => Some(s.block_hashes.len()),
+                _ => None,
+            })
+            .sum::<usize>();
+    }
+    assert_eq!(legacy_blocks, 16_384);
+    assert_eq!(flat_blocks, 16_384);
+}
+
+#[test]
+fn mixed_width_runs_with_large_metadata_stay_within_chunk_budget_for_both_wire_formats() {
+    use smg_grpc_client::KV_EVENT_MAX_DECODING_MESSAGE_SIZE;
+
+    let session_id = "s".repeat(32 * 1024);
+    let mut state = LiveState::new();
+    let mut parent = None;
+    for i in 1..=128i64 {
+        let width = (i * 2) as i32;
+        let token_ids: Vec<u32> = (0..width as u32)
+            .map(|t| (i as u32).wrapping_mul(64).wrapping_add(t))
+            .collect();
+        let event = KvCacheEvent {
+            event_id: i as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: i,
+                    token_ids,
+                    block_size: width,
+                    ..Default::default()
+                }],
+                parent_block_hash: parent,
+                tier: Some(KvCacheTier::Device as i32),
+                session_id: Some(session_id.clone()),
+                ..Default::default()
+            })),
+        };
+        state.apply(&batch(i as u64, Some(0), vec![event]));
+        parent = Some(i);
+    }
+
+    let chunks = chunks_of(&state, 10_000);
+    assert!(chunks.len() > 2);
+    let mut flat_emitted = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let legacy_wire = chunk.encode_to_vec();
+        assert!(
+            legacy_wire.len() <= CHUNK_BYTES + 64 * 1024,
+            "legacy chunk {index} encoded to {} bytes",
+            legacy_wire.len()
+        );
+        assert!(legacy_wire.len() < KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
+
+        let mut flat = chunk.clone();
+        crate::kv_history::project_batch_prehashed(&mut flat);
+        let flat_wire = flat.encode_to_vec();
+        assert!(
+            flat_wire.len() <= CHUNK_BYTES + 64 * 1024,
+            "flat chunk {index} encoded to {} bytes",
+            flat_wire.len()
+        );
+        assert!(flat_wire.len() < KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
+
+        let decoded = common::KvEventBatch::decode(flat_wire.as_slice()).expect("flat decodes");
+        for ev in &decoded.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                assert!(s.blocks.is_empty());
+                assert_eq!(s.block_hashes.len(), 1);
+                assert_eq!(s.content_hashes.len(), 1);
+                assert_eq!(s.session_id.as_deref(), Some(session_id.as_str()));
+                flat_emitted.push((s.block_hashes[0], s.parent_block_hash, s.block_size));
+            }
+        }
+    }
+    assert_eq!(emitted(&chunks).len(), 128);
+    assert_eq!(flat_emitted.len(), 128);
+    for (idx, &(hash, par, width)) in flat_emitted.iter().enumerate() {
+        let expected = idx as i64 + 1;
+        assert_eq!(hash, expected);
+        assert_eq!(par, (expected > 1).then_some(expected - 1));
+        assert_eq!(width, (expected * 2) as u32);
+    }
+
+    let mut tiny = LiveState::new();
+    let mut par = None;
+    let pad = "p".repeat(16 * 1024);
+    for i in 1..=256i64 {
+        let tokens = if i % 2 == 1 { vec![1u32] } else { Vec::new() };
+        let event = KvCacheEvent {
+            event_id: i as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: i,
+                    token_ids: tokens,
+                    block_size: 1,
+                    ..Default::default()
+                }],
+                parent_block_hash: par,
+                tier: Some(KvCacheTier::Device as i32),
+                session_id: Some(pad.clone()),
+                ..Default::default()
+            })),
+        };
+        tiny.apply(&batch(i as u64, Some(0), vec![event]));
+        par = Some(i);
+    }
+    let tiny_chunks = chunks_of(&tiny, 10_000);
+    assert!(tiny_chunks.len() > 2);
+    let mut tiny_tokenful_flat = 0usize;
+    for chunk in &tiny_chunks {
+        assert!(chunk.encoded_len() <= CHUNK_BYTES + 64 * 1024);
+        let mut flat = chunk.clone();
+        crate::kv_history::project_batch_prehashed(&mut flat);
+        assert!(flat.encoded_len() <= CHUNK_BYTES + 64 * 1024);
+        for ev in &flat.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                tiny_tokenful_flat += s.content_hashes.len();
+            }
+        }
+    }
+    assert_eq!(tiny_tokenful_flat, 128);
+
+    let mut chained = LiveState::new();
+    let big_salt = "z".repeat(400 * 1024);
+    let chain_ev = KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: (1..=4i64)
+                .map(|i| KvBlock {
+                    block_hash: i,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                })
+                .collect(),
+            tier: Some(KvCacheTier::Device as i32),
+            cache_salt: Some(big_salt.clone()),
+            ..Default::default()
+        })),
+    };
+    chained.apply(&batch(1, Some(0), vec![chain_ev]));
+    assert_eq!(chunks_of(&chained, 10).len(), 1);
+
+    let mut cut_run = LiveState::new();
+    for i in 1..=4i64 {
+        let ev = KvCacheEvent {
+            event_id: i as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: i,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                cache_salt: Some(big_salt.clone()),
+                ..Default::default()
+            })),
+        };
+        cut_run.apply(&batch(i as u64, Some(0), vec![ev]));
+    }
+    let cut_chunks = chunks_of(&cut_run, 10);
+    assert_eq!(cut_chunks.len(), 2);
 }

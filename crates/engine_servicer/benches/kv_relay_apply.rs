@@ -10,6 +10,7 @@
 
 use std::{
     fs,
+    hint::black_box,
     time::{Duration, Instant},
 };
 
@@ -23,14 +24,16 @@ use engine_servicer::{
     kv_wire::{Normalizer, WireBatch},
 };
 use engine_zmq_client::codec::TrailingTolerant;
+use futures::StreamExt;
+use prost::Message;
 use serde_json::json;
+use smg_grpc_client::common_proto;
 use zeromq::{prelude::*, PubSocket, ZmqMessage};
 
 const RANKS: i32 = 8;
 const CHAINS_PER_RANK: u64 = 676_144 / BLOCKS_PER_BATCH as u64;
 const BLOCKS_PER_BATCH: usize = 64;
 const BLOCK_SIZE: usize = 16;
-const TOKENS_PER_BATCH: usize = BLOCKS_PER_BATCH * BLOCK_SIZE;
 const ZMQ_BATCHES: u64 = 20_000;
 
 fn hashes(rank: i32, chain: u64) -> Vec<i64> {
@@ -48,9 +51,9 @@ fn token(seed: u64) -> u32 {
     (x & 0x7FFF) as u32
 }
 
-fn payload(rank: i32, chain: u64, evict: Option<u64>) -> Vec<u8> {
+fn payload_with_bs(rank: i32, chain: u64, evict: Option<u64>, block_size: usize) -> Vec<u8> {
     let stored = hashes(rank, chain);
-    let token_ids: Vec<u32> = (0..TOKENS_PER_BATCH as u64)
+    let token_ids: Vec<u32> = (0..(BLOCKS_PER_BATCH * block_size) as u64)
         .map(|i| token(chain * 4_096 + i))
         .collect();
     let mut events = vec![json!({
@@ -58,7 +61,7 @@ fn payload(rank: i32, chain: u64, evict: Option<u64>) -> Vec<u8> {
         "block_hashes": stored,
         "parent_block_hash": null,
         "token_ids": token_ids,
-        "block_size": BLOCK_SIZE,
+        "block_size": block_size,
         "lora_id": null,
         "medium": "GPU",
         "lora_name": null,
@@ -74,6 +77,10 @@ fn payload(rank: i32, chain: u64, evict: Option<u64>) -> Vec<u8> {
         }));
     }
     rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, rank])).expect("encodes")
+}
+
+fn payload(rank: i32, chain: u64, evict: Option<u64>) -> Vec<u8> {
+    payload_with_bs(rank, chain, evict, BLOCK_SIZE)
 }
 
 struct Path {
@@ -176,7 +183,7 @@ fn footprint() -> (Path, Path) {
     (without, with)
 }
 
-fn relay_over_zmq() {
+fn relay_over_zmq_mode(content_hashes_only: Option<bool>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -222,6 +229,34 @@ fn relay_over_zmq() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(relay.counts().relayed, 1, "the relay joined the publisher");
+        let drain_task = content_hashes_only.map(|flat| {
+            let mut sub = Box::pin(
+                relay
+                    .subscribe(common_proto::SubscribeKvEventsRequest {
+                        content_hashes_only: flat,
+                        ..Default::default()
+                    })
+                    .expect("sub"),
+            );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "benchmark subscriber drain task; awaited below"
+            )]
+            tokio::spawn(async move {
+                let mut last_seq = 0u64;
+                while let Some(item) = sub.next().await {
+                    let batch = item.expect("subscriber stream returned an error");
+                    last_seq = batch.sequence_number;
+                    if last_seq >= ZMQ_BATCHES {
+                        break;
+                    }
+                }
+                assert!(
+                    last_seq >= ZMQ_BATCHES,
+                    "subscriber stream ended early at sequence {last_seq} (expected {ZMQ_BATCHES})"
+                );
+            })
+        });
         let started = Instant::now();
         for seq in 1..=ZMQ_BATCHES {
             publisher
@@ -230,6 +265,16 @@ fn relay_over_zmq() {
                 .expect("publish");
         }
         let published = started.elapsed();
+        if let Some(mut handle) = drain_task {
+            let remaining = Duration::from_secs(120).saturating_sub(started.elapsed());
+            let drained = tokio::time::timeout(remaining, &mut handle).await;
+            if drained.is_err() {
+                handle.abort();
+            }
+            drained
+                .expect("relay over zmq drain task timed out")
+                .expect("drain");
+        }
         let counts = loop {
             let counts = relay.counts();
             if counts.relayed + counts.gap_batches_lost > ZMQ_BATCHES
@@ -241,9 +286,14 @@ fn relay_over_zmq() {
         };
         let elapsed = started.elapsed();
         let blocks = (counts.relayed - 1) * BLOCKS_PER_BATCH as u64;
+        let mode = match content_hashes_only {
+            None => "0-sub",
+            Some(false) => "1-legacy-sub",
+            Some(true) => "1-flat-sub",
+        };
         eprintln!(
-            "relay over zmq: {} batches of {} blocks published in {:.2?}, relayed {} in {:.2?} \
-             ({:.0} batches/s, {:.0} blocks/s); publisher gaps {}, batches lost {}",
+            "relay over zmq ({mode}): {} batches of {} blocks published in {:.2?}, relayed {} in \
+             {:.2?} ({:.0} batches/s, {:.0} blocks/s); publisher gaps {}, batches lost {}",
             ZMQ_BATCHES,
             BLOCKS_PER_BATCH,
             published,
@@ -255,6 +305,12 @@ fn relay_over_zmq() {
             counts.gap_batches_lost,
         );
     });
+}
+
+fn relay_over_zmq() {
+    relay_over_zmq_mode(None);
+    relay_over_zmq_mode(Some(false));
+    relay_over_zmq_mode(Some(true));
 }
 
 fn bench_apply(c: &mut Criterion, name: &str, mut path: Path) {
@@ -286,7 +342,132 @@ fn bench_apply(c: &mut Criterion, name: &str, mut path: Path) {
     }
 }
 
+fn sample_batches(block_size: usize) -> (common_proto::KvEventBatch, common_proto::KvEventBatch) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let mut publisher = PubSocket::new();
+        let endpoint = publisher
+            .bind("tcp://127.0.0.1:0")
+            .await
+            .expect("publisher binds")
+            .to_string();
+        let relay = KvEventRelay::new(RelayConfig {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint,
+                replay_endpoint: None,
+                topic: None,
+            }],
+            topic: "kv".to_string(),
+            history_batches: DEFAULT_HISTORY_BATCHES,
+            history_bytes: DEFAULT_HISTORY_BYTES,
+            replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
+            load_tick: Duration::from_millis(100),
+            heartbeat_interval: Duration::from_secs(1),
+            heartbeat_backoff: Duration::from_secs(5),
+        });
+        relay.start();
+        let frame = |seq: u64, body: &[u8]| {
+            let mut message = ZmqMessage::from(b"kv".to_vec());
+            message.push_back(seq.to_be_bytes().to_vec().into());
+            message.push_back(body.to_vec().into());
+            message
+        };
+        let prime = payload_with_bs(0, 0, None, block_size);
+        for _ in 0..500 {
+            publisher.send(frame(0, &prime)).await.expect("publish");
+            if relay.counts().relayed >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(relay.counts().relayed, 1, "the relay joined the publisher");
+        let mut legacy = Box::pin(
+            relay
+                .subscribe(common_proto::SubscribeKvEventsRequest {
+                    content_hashes_only: false,
+                    ..Default::default()
+                })
+                .expect("legacy"),
+        );
+        let mut fast = Box::pin(
+            relay
+                .subscribe(common_proto::SubscribeKvEventsRequest {
+                    content_hashes_only: true,
+                    ..Default::default()
+                })
+                .expect("fast"),
+        );
+        let read_timeout = Duration::from_secs(10);
+        let _ = tokio::time::timeout(read_timeout, legacy.next())
+            .await
+            .expect("primed legacy batch timed out")
+            .expect("open")
+            .expect("batch");
+        let _ = tokio::time::timeout(read_timeout, fast.next())
+            .await
+            .expect("primed fast batch timed out")
+            .expect("open")
+            .expect("batch");
+        let sample = payload_with_bs(0, 2, Some(1), block_size);
+        publisher.send(frame(1, &sample)).await.expect("publish");
+        let legacy_batch = tokio::time::timeout(read_timeout, legacy.next())
+            .await
+            .expect("sample legacy batch timed out")
+            .expect("open")
+            .expect("batch");
+        let fast_batch = tokio::time::timeout(read_timeout, fast.next())
+            .await
+            .expect("sample fast batch timed out")
+            .expect("open")
+            .expect("batch");
+        (legacy_batch, fast_batch)
+    })
+}
+
+fn bench_flat_wire(c: &mut Criterion) {
+    let mut group = c.benchmark_group("flat_wire");
+    group.throughput(Throughput::Elements(BLOCKS_PER_BATCH as u64));
+    group.sample_size(50);
+    for block_size in [16usize, 64] {
+        let (legacy, flat) = sample_batches(block_size);
+        let legacy_wire = legacy.encode_to_vec();
+        let flat_wire = flat.encode_to_vec();
+        eprintln!(
+            "flat_wire bs={block_size}: legacy={} B, flat={} B ({:.2}x smaller)",
+            legacy_wire.len(),
+            flat_wire.len(),
+            legacy_wire.len() as f64 / flat_wire.len() as f64,
+        );
+        group.bench_function(format!("prost_encode_legacy_bs{block_size}"), |b| {
+            b.iter(|| black_box(&legacy).encode_to_vec());
+        });
+        group.bench_function(format!("prost_encode_flat_bs{block_size}"), |b| {
+            b.iter(|| black_box(&flat).encode_to_vec());
+        });
+        group.bench_function(format!("prost_decode_legacy_bs{block_size}"), |b| {
+            b.iter(|| {
+                common_proto::KvEventBatch::decode(black_box(legacy_wire.as_slice()))
+                    .expect("decodes")
+            });
+        });
+        group.bench_function(format!("prost_decode_flat_bs{block_size}"), |b| {
+            b.iter(|| {
+                common_proto::KvEventBatch::decode(black_box(flat_wire.as_slice()))
+                    .expect("decodes")
+            });
+        });
+    }
+    group.finish();
+}
+
 fn benches(c: &mut Criterion) {
+    bench_flat_wire(c);
     relay_over_zmq();
     let (without, with) = footprint();
     bench_apply(c, "decode_normalize_push", without);

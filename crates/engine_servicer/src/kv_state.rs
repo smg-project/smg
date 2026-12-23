@@ -26,6 +26,7 @@ pub const CHUNK_BLOCKS: usize = 2_048;
 /// Keeps a chunk under the 4 MiB a tonic client decodes by default, with room for framing at any
 /// block size.
 pub const CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_CHUNK_BYTES: usize = smg_grpc_client::KV_EVENT_MAX_DECODING_MESSAGE_SIZE;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoredTail {
@@ -71,6 +72,17 @@ impl StoredTail {
             && self.lora_name == stored.lora_name
             && self.cache_salt == stored.cache_salt
             && self.group_mask == stored.group_mask
+    }
+
+    fn encoded_len(&self) -> usize {
+        let l = |n: usize| 1 + varint_len(n as u64) + n;
+        let s = |v: &Option<String>| v.as_deref().map_or(0, |x| l(x.len()));
+        let u = |v: Option<u32>| v.map_or(0, |x| 1 + varint_len(u64::from(x)));
+        let i = |v: Option<i32>| v.map_or(0, |x| 1 + varint_len(i64::from(x).cast_unsigned()));
+        let m = s(&self.medium) + s(&self.kv_cache_spec_kind) + s(&self.ownership);
+        let n = s(&self.session_id) + s(&self.lora_name) + s(&self.cache_salt);
+        let g = u(self.group_idx) + u(self.kv_cache_spec_sliding_window) + i(self.tier);
+        m + n + g + i(self.locality) + self.group_mask.map_or(0, |v| 1 + varint_len(v))
     }
 }
 
@@ -304,6 +316,7 @@ struct RankBlocks {
     free: Vec<u32>,
     tokens: TokenSlab,
     live: usize,
+    block_of_record: i32,
     copying: Vec<CopyLog>,
 }
 
@@ -450,6 +463,18 @@ impl RankBlocks {
     fn iter(&self) -> impl Iterator<Item = &SlotBlock> {
         self.slots.iter().flatten()
     }
+
+    fn reset_width(&mut self) {
+        self.block_of_record = 0;
+    }
+
+    fn admit_width(&mut self, w: i32, filter: bool, raises: bool) -> bool {
+        if w < self.block_of_record && filter {
+            return false;
+        }
+        self.block_of_record = self.block_of_record.max(if raises { w } else { 0 });
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -507,6 +532,7 @@ impl LiveState {
                 return false;
             };
             !stored.blocks.is_empty()
+                && stored.blocks.iter().all(|b| !b.token_ids.is_empty())
                 && names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
         });
         if has_main {
@@ -538,6 +564,7 @@ impl LiveState {
         let Some(blocks) = self.ranks.get_mut(&rank) else {
             return;
         };
+        blocks.reset_width();
         let target = (signals.len() == 1).then_some(&signals[0]);
         let main_keys: Vec<BlockKey> = blocks
             .index
@@ -628,6 +655,16 @@ impl LiveState {
             stored.blocks.first().and_then(|block| block.cache_level),
         );
         let lane = self.lane_of(rank, stored.group_idx, stored.kv_cache_spec_kind.as_deref());
+        let w = stored.blocks.first().map_or(0, |b| b.block_size.max(0));
+        if (tier == KvCacheTier::Device as i32 || tier == KvCacheTier::Host as i32) && w != 0 {
+            let tok = stored.blocks.iter().all(|b| !b.token_ids.is_empty());
+            let main = self.rank_signals.get(&rank).is_some_and(|(m, _)| *m);
+            let flt = lane != MAIN_LANE || tok;
+            let up = tok && (lane == MAIN_LANE || !main);
+            if !self.ranks.entry(rank).or_default().admit_width(w, flt, up) {
+                return;
+            }
+        }
         if let Some(kind) = (lane != MAIN_LANE)
             .then_some(stored.kv_cache_spec_kind.as_deref())
             .flatten()
@@ -1081,20 +1118,29 @@ impl SnapshotChunks {
             .unwrap_or(0);
         let mut lens = Vec::with_capacity(ranks.len());
         for (_, units) in &ranks {
-            let (mut row, mut last) = (Vec::with_capacity(units.len()), 0u32);
+            let (mut row, mut last, mut tail) = (Vec::with_capacity(units.len()), 0u32, 0u32);
             for (i, u) in units.iter().enumerate() {
                 if i == 0 || !Arc::ptr_eq(&units[i - 1], u) {
-                    last = u32::try_from(u.entry_len()).unwrap_or(u32::MAX);
+                    let min_flat = if u.tokens.is_empty() { 8 } else { 16 };
+                    last = u32::try_from(u.entry_len().max(min_flat)).unwrap_or(u32::MAX);
                 }
-                row.push(last);
+                if i == 0 || !Arc::ptr_eq(&units[i - 1].tail, &u.tail) {
+                    tail = u32::try_from(u.tail.encoded_len()).unwrap_or(u32::MAX);
+                }
+                let par = u.parent().map_or(0, |p| 1 + varint_len(p.cast_unsigned()));
+                let cont = i > 0 && !is_copy(units, i - 1) && !is_copy(units, i) && {
+                    let a = &units[i - 1];
+                    (u.parent(), u.tier, u.lane, u.block_size)
+                        == (Some(a.hash), a.tier, a.lane, a.block_size)
+                        && u.tokens.is_empty() == a.tokens.is_empty()
+                        && Arc::ptr_eq(&u.tail, &a.tail)
+                };
+                row.push((last, tail.saturating_add(par as u32 + 29), cont));
             }
             lens.push(row);
         }
-        let largest_bytes = lens
-            .iter()
-            .map(|units| units.iter().map(|&n| n as usize).sum::<usize>())
-            .max()
-            .unwrap_or(0);
+        let sum = |u: &[(u32, u32, bool)]| u.iter().map(|&(b, t, _)| b as usize + t as usize).sum();
+        let largest_bytes = lens.iter().map(|u| sum(u)).max().unwrap_or(0);
         // Every rank came from at least one relayed batch, so one chunk per rank always fits under
         // its `through + 1`.
         let (mut chunk_blocks, mut chunk_bytes) = (CHUNK_BLOCKS, CHUNK_BYTES);
@@ -1107,10 +1153,31 @@ impl SnapshotChunks {
                     count as u64 > cut_of(&ranks[index].0).through.saturating_add(1)
                 })
         };
-        while too_many(&chunks) && (chunk_blocks < largest_units || chunk_bytes < largest_bytes) {
+        while too_many(&chunks)
+            && chunk_bytes < MAX_CHUNK_BYTES / 2
+            && (chunk_blocks < largest_units || chunk_bytes < largest_bytes)
+        {
             chunk_blocks = chunk_blocks.saturating_mul(2);
             chunk_bytes = chunk_bytes.saturating_mul(2);
             chunks = cut_chunks(&lens, chunk_blocks, chunk_bytes);
+        }
+        if too_many(&chunks) {
+            chunks = (0..ranks.len())
+                .flat_map(|i| {
+                    let max = cut_of(&ranks[i].0).through.saturating_add(1);
+                    let (row, mut lo, mut hi) = (&lens[i..=i], 1usize, sum(&lens[i]));
+                    let mut rc = cut_chunks(row, chunk_blocks, chunk_bytes);
+                    if rc.len() as u64 > max {
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let ok = cut_chunks(row, usize::MAX, mid).len() as u64 <= max;
+                            (lo, hi) = if ok { (lo, mid) } else { (mid + 1, hi) };
+                        }
+                        rc = cut_chunks(row, usize::MAX, hi);
+                    }
+                    rc.into_iter().map(move |(_, s, e)| (i, s, e))
+                })
+                .collect();
         }
         let per_rank = chunks_per_rank(ranks.len(), &chunks);
         let mut seen = vec![0u64; ranks.len()];
@@ -1253,19 +1320,21 @@ impl Iterator for SnapshotChunks {
 }
 
 fn cut_chunks(
-    ranks: &[Vec<u32>],
+    ranks: &[Vec<(u32, u32, bool)>],
     chunk_blocks: usize,
     chunk_bytes: usize,
 ) -> Vec<(usize, usize, usize)> {
     let mut cuts = Vec::new();
     for (rank_index, units) in ranks.iter().enumerate() {
         let (mut start, mut bytes) = (0, 0usize);
-        for (at, unit) in units.iter().enumerate() {
-            let entry = *unit as usize;
+        for (at, &(blk, run, cont)) in units.iter().enumerate() {
+            let (blk, run) = (blk as usize, run as usize);
+            let mut entry = if cont { blk } else { blk + run };
             if at > start && (at - start >= chunk_blocks || bytes + entry > chunk_bytes) {
                 cuts.push((rank_index, start, at));
                 start = at;
                 bytes = 0;
+                entry = blk + run;
             }
             bytes += entry;
         }
@@ -1390,6 +1459,8 @@ fn stored_events(
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
                 && units[end].lane == units[end - 1].lane
+                && units[end].block_size == units[end - 1].block_size
+                && units[end].tokens.is_empty() == units[end - 1].tokens.is_empty()
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
                 end += 1;
@@ -1410,6 +1481,7 @@ fn stored_event(
     window_signals: &[SignalGroup],
 ) -> common::KvCacheEvent {
     let tail = &run[0].tail;
+    let strip_tokens = run[0].lane != MAIN_LANE && hybrid_non_main.contains(&(run[0].lane - 1));
     let strip_group = run[0].lane == MAIN_LANE
         && tail.kv_cache_spec_kind.is_none()
         && tail
@@ -1449,7 +1521,9 @@ fn stored_event(
                 .iter()
                 .map(|block| common::KvBlock {
                     block_hash: block.hash,
-                    token_ids: block.tokens.to_vec(),
+                    token_ids: strip_tokens
+                        .then(Vec::new)
+                        .unwrap_or_else(|| block.tokens.to_vec()),
                     block_size: block.block_size,
                     lora_id: block.extras.as_ref().and_then(|e| e.lora_id),
                     cache_level: block.cache_level(),
