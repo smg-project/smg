@@ -4756,17 +4756,10 @@ fn resolve_drop_thinking(
     messages: &[serde_json::Value],
     request_tools: Option<&[serde_json::Value]>,
 ) -> bool {
-    let max_linear = crate::encoders::SMALL_OBJECT_MAX;
     request_tools.is_none_or(<[_]>::is_empty)
         && !messages.iter().any(|m| {
-            let Some(obj) = m.as_object() else {
-                return false;
-            };
-            crate::small_map::get(obj, "role", max_linear).and_then(|r| r.as_str())
-                == Some("system")
-                && crate::small_map::get(obj, "tools", max_linear)
-                    .and_then(|t| t.as_array())
-                    .is_some_and(|arr| !arr.is_empty())
+            crate::encoders::field(m, "role").and_then(serde_json::Value::as_str) == Some("system")
+                && crate::encoders::has_tools(m)
         })
 }
 /// The request's `response_format` (the gateway's `template_kwargs` entry) as

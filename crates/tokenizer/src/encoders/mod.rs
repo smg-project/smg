@@ -15,7 +15,9 @@ use crate::{
 };
 
 mod deepseek_common;
-pub(crate) use deepseek_common::{InvalidToolMessagesDisplay, PromptScratchHold, SMALL_OBJECT_MAX};
+#[cfg(test)]
+pub(crate) use deepseek_common::SMALL_OBJECT_MAX;
+pub(crate) use deepseek_common::{field, has_tools, InvalidToolMessagesDisplay, PromptScratchHold};
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;

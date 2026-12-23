@@ -181,7 +181,7 @@ thread_local! {
 /// an `IndexMap`, whose `get` SipHashes the key; a scan is cheaper on the few-key
 /// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
 #[inline]
-pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
+pub(crate) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
     crate::small_map::get(msg.as_object()?, key, SMALL_OBJECT_MAX)
 }
 
@@ -826,7 +826,8 @@ pub(super) fn tool_schemas(tools: &[&Value]) -> String {
 }
 
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
-pub(super) fn has_tools(msg: &Value) -> bool {
+#[inline]
+pub(crate) fn has_tools(msg: &Value) -> bool {
     field(msg, "tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty())
