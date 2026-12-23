@@ -588,6 +588,84 @@ async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tonic_encode_body_flushes_one_load_batch_per_frame_under_backpressure() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::{Buf as _, Bytes};
+    use prost::Message as _;
+    use tonic::{
+        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codegen::Body as _,
+    };
+
+    struct BatchEncoder;
+    impl Encoder for BatchEncoder {
+        type Item = common::KvEventBatch;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|err| Status::internal(err.to_string()))
+        }
+    }
+
+    fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
+        let mut batches = Vec::new();
+        while frame.has_remaining() {
+            assert_eq!(frame.get_u8(), 0);
+            let len = usize::try_from(frame.get_u32()).expect("len fits usize");
+            batches.push(common::KvEventBatch::decode(frame.split_to(len)).expect("valid batch"));
+        }
+        batches
+    }
+
+    let mut r0 = record(1, 0);
+    r0.age_ms = 10;
+    let mut r1 = record(2, 0);
+    r1.age_ms = 25;
+    let ranks = Ranks::new(vec![Some(r0), Some(r1)]);
+    let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            ranks.stream(cadence()),
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+
+    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("first frame")
+        .into_data()
+        .expect("data frame");
+    let first = decode_frame(first_frame);
+    assert_eq!(
+        first.len(),
+        1,
+        "tonic must flush rank 0 without pre-encoding queued rank 1 into the same buffer"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+    assert_eq!(first[0].load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("second frame")
+        .into_data()
+        .expect("data frame");
+    let second = decode_frame(second_frame);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert_eq!(
+        second[0].load.as_ref().expect("rank 1 load").age_ms,
+        225,
+        "rank 1 must be stamped lazily after the 200ms transport backpressure wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbeats() {
     use std::sync::atomic::AtomicBool;
 
@@ -671,6 +749,10 @@ async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbe
         tokio::pin!(min_gap_next);
         assert!(
             futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must yield once before entering min_gap wait"
+        );
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
             "stream must enter its min_gap wait before disconnect"
         );
         let dead_at = Instant::now();
@@ -691,6 +773,10 @@ async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbe
     {
         let parked_next = parked.next();
         tokio::pin!(parked_next);
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must yield once before entering its wait"
+        );
         assert!(
             futures::poll!(parked_next.as_mut()).is_pending(),
             "parked stream must enter its wait before disconnect"

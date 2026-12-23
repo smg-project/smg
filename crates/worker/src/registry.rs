@@ -940,7 +940,12 @@ impl<G: Generation> WorkerRegistry<G> {
         worker.set_status(new_status);
     }
 
-    pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+    /// Whether `worker` is still the live registered instance at its URL (`Arc::ptr_eq`).
+    ///
+    /// Identity is pointer-based: in-place status updates (such as draining) preserve the handle,
+    /// whereas any registry rebuild (`PATCH /workers`, relabel, or mesh re-import) installs a new
+    /// `Arc` and counts as a replacement.
+    pub fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
         let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
             return false;
         };

@@ -27,6 +27,7 @@ mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
+mod warm_lists;
 mod warm_up;
 pub(crate) mod wire;
 pub(crate) mod workers;
@@ -804,6 +805,12 @@ impl Controller {
             frame_loads::tell_engine(Arc::clone(&store), workers.holder(), published, told_stop);
         tasks.spawn(async move {
             told.await;
+            Ok(())
+        });
+        let warmer = warm_lists::ListWarmer::new(Arc::clone(&store), workers.holder());
+        let warm_stop = stop.subscribe();
+        tasks.spawn(async move {
+            warmer.run(warm_stop).await;
             Ok(())
         });
         let restores = shared.replication.clone();

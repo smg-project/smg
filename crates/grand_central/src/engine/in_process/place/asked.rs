@@ -1053,6 +1053,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             };
         };
         let objects = self.objects;
+        let encode_overload = placement.encoders.overload_lifted();
         let (worker, decode, held) = placement.decode_parts();
         // Dropping an answer without a matching lease releases its pick.
         let named = self.over.as_ref().map(|(_, lease)| *lease);
@@ -1082,7 +1083,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
         });
         match (placed.map_err(refused)?, taken) {
             (true, Some(taken)) => {
-                request.note_decode(first, held.decision().trace().lifted);
+                request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((Arc::clone(decode.insert(taken)), None))
             }
             _ => {

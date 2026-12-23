@@ -390,6 +390,12 @@ pub(crate) fn placed(
     if told.one && (items.one.is_none() || items.keys.is_empty()) {
         return Err(unread("encode.one", "the request stated no items as one"));
     }
+    if told.overload_lifted && items.keys.is_empty() {
+        return Err(unread(
+            "encode.overload_lifted",
+            "the request stated no items",
+        ));
+    }
     let (named, keys) = (told.encoders.len(), items.keys.len());
     let fits = if told.one {
         named == 1
@@ -399,7 +405,7 @@ pub(crate) fn placed(
     if !fits {
         return Err(unread("encode.encoders", "encoder count out of range"));
     }
-    let room = placed.room(told.one);
+    let room = placed.room(told.one, told.overload_lifted);
     let read = told
         .encoders
         .iter()

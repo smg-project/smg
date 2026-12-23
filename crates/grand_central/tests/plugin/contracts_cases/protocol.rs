@@ -1396,6 +1396,21 @@ fn the_published_session_example_is_what_the_crate_makes() {
 }
 
 #[test]
+fn the_encode_placed_fields_are_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let placed = message(controller, "EncodePlaced").expect("EncodePlaced is a message");
+    let found = fields(placed);
+    let expected = vec![
+        ("encoders".to_owned(), 1, Type::Message, true, false),
+        ("one".to_owned(), 2, Type::Bool, false, false),
+        ("overload_lifted".to_owned(), 3, Type::Bool, false, false),
+    ];
+    assert_eq!(found, expected, "an EncodePlaced field moved");
+}
+
+#[test]
 fn the_decision_refusal_block_fields_are_pinned() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
     let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");

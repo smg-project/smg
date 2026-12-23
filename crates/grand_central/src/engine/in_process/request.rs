@@ -391,8 +391,8 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
-    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
-        if decode != first {
+    pub(super) fn note_decode(&self, first: LiftedVeto, encode_overload: bool, decode: LiftedVeto) {
+        if decode != first && !(encode_overload && decode == LiftedVeto::Overload) {
             self.note_lifted(decode);
         }
     }
