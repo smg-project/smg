@@ -5355,7 +5355,12 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
                 ),
                 Arc::clone(&panic_mask),
             );
-            let worker_c = ready_worker("http://partial-rebind-c:8000", "model-a");
+            let worker_c = panicking_readiness(
+                ready_worker("http://partial-rebind-c:8000", "model-a"),
+                Some(Arc::clone(&panic_rs)),
+                Some(Arc::clone(&panic_st)),
+            );
+            let worker_peer = ready_worker("http://partial-rebind-peer:8000", "model-a");
             let worker_p = ready_worker("http://partial-rebind-p:8000", "model-b");
 
             let stamp = |queued: i32, at: Instant| {
@@ -5367,26 +5372,27 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
             let snap_full = LoadSnapshot::from_loads_for_test(vec![
                 (worker_a.url().to_owned(), stamp(1, now)),
                 (worker_b.url().to_owned(), stamp(1, now)),
-                (worker_c.url().to_owned(), stamp(0, now)),
+                (worker_c.url().to_owned(), stamp(1, now)),
+                (worker_peer.url().to_owned(), stamp(0, now)),
             ]);
             admitted.reported(&snap_full, &clock, now);
 
-            let list_bc: Arc<[Arc<dyn Worker>]> =
-                Arc::from([Arc::clone(&worker_b), Arc::clone(&worker_c)]);
+            let list_b_peer: Arc<[Arc<dyn Worker>]> =
+                Arc::from([Arc::clone(&worker_b), Arc::clone(&worker_peer)]);
             admitted.staffed(
                 &limits_a,
                 1,
-                (&list_bc, &[id11, id_peer], None),
+                (&list_b_peer, &[id11, id_peer], None),
                 Some(&snap_full),
                 &clock,
                 now,
             );
-            let list_ac: Arc<[Arc<dyn Worker>]> =
-                Arc::from([Arc::clone(&worker_a), Arc::clone(&worker_c)]);
+            let list_a_peer: Arc<[Arc<dyn Worker>]> =
+                Arc::from([Arc::clone(&worker_a), Arc::clone(&worker_peer)]);
             admitted.staffed(
                 &limits_a,
                 1,
-                (&list_ac, &[id11, id_peer], None),
+                (&list_a_peer, &[id11, id_peer], None),
                 Some(&snap_full),
                 &clock,
                 now,
@@ -5405,7 +5411,7 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
             );
             assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 1);
 
-            drop(list_ac);
+            drop(list_a_peer);
             panic_mask.store(rebind_panic, SeqCst);
             let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
             assert_eq!(faults, 1);
@@ -5453,11 +5459,17 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
                 Some(false)
             );
             assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 1);
+            assert_eq!(
+                admitted.valid_through.load(Relaxed),
+                u64::MAX,
+                "parked replacement B must not leak a zero deadline onto Admitted::valid_through"
+            );
             {
                 let kept = admitted.kept.lock();
                 let held11 = kept.workers.get(&(id11, 0)).expect("id11 stays tracked");
                 assert!(held11.holds(&worker_b));
                 assert!(!held11.rebind_failed);
+                assert_eq!(held11.valid_through, u64::MAX);
                 assert_ne!(
                     held11.of[0].since.load.over.load(SeqCst) & SHARE_ISOLATED,
                     0,
@@ -5476,17 +5488,88 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
                 Some(true),
                 "refresh while parked must not expose unstated B"
             );
+            {
+                let kept = admitted.kept.lock();
+                let held11 = kept.workers.get(&(id11, 0)).expect("id11 stays tracked");
+                assert_ne!(
+                    held11.of[0].since.load.over.load(SeqCst) & SHARE_ISOLATED,
+                    0,
+                    "refresh while parked must keep SHARE_ISOLATED set before sweep"
+                );
+            }
 
-            // A successful sweep reconciles full B, clearing SHARE_ISOLATED while keeping the real veto.
-            let (_deferred, sweep_faults) = admitted.swept(&clock, now + Duration::from_secs(3));
+            // Rebind ID 11 a second time from isolated B (rebind_failed == false) onto failing C.
+            ready_flag.store(true, SeqCst);
+            let list_c_peer: Arc<[Arc<dyn Worker>]> =
+                Arc::from([Arc::clone(&worker_c), Arc::clone(&worker_peer)]);
+            let mut deferred_c = DeferredDrops::default();
+            let (_woke_c, rebind_c_faults) = admitted.staffed_into_pools(
+                &limits_a,
+                &[Some((1, (&list_c_peer, None, &[id11, id_peer], None, 0)))],
+                Some(&snap_full),
+                (&clock, now + Duration::from_secs(3)),
+                &mut deferred_c,
+                (|_| true, |_| {}),
+            );
+            assert_eq!(rebind_c_faults, 1);
+            ready_flag.store(false, SeqCst);
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_a, None)
+                    .overloaded(Role::Decode, (id11, 0)),
+                Some(true),
+                "second rebind onto unstated C from SHARE_ISOLATED B must stay vetoed until restate"
+            );
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_a, None)
+                    .overloaded(Role::Decode, (id_peer, 0)),
+                Some(false)
+            );
+            assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 1);
+            assert_eq!(
+                admitted.valid_through.load(Relaxed),
+                u64::MAX,
+                "parked second replacement C must not leak a zero deadline"
+            );
+            {
+                let kept = admitted.kept.lock();
+                let held11 = kept.workers.get(&(id11, 0)).expect("id11 stays tracked");
+                assert!(held11.holds(&worker_c));
+                assert!(!held11.rebind_failed);
+                assert_eq!(held11.valid_through, u64::MAX);
+                assert_ne!(
+                    held11.of[0].since.load.over.load(SeqCst) & SHARE_ISOLATED,
+                    0,
+                    "second rebind onto C must carry SHARE_ISOLATED from isolated B"
+                );
+            }
+
+            admitted.refresh(
+                &clock,
+                now + Duration::from_secs(3) + Duration::from_millis(1),
+            );
+            {
+                let kept = admitted.kept.lock();
+                let held11 = kept.workers.get(&(id11, 0)).expect("id11 stays tracked");
+                assert_ne!(
+                    held11.of[0].since.load.over.load(SeqCst) & SHARE_ISOLATED,
+                    0,
+                    "refresh while parked must keep SHARE_ISOLATED set on C before sweep"
+                );
+            }
+
+            // A successful sweep reconciles full C, clearing SHARE_ISOLATED while keeping the real veto.
+            let (_deferred, sweep_faults) = admitted.swept(&clock, now + Duration::from_secs(4));
             assert_eq!(sweep_faults, 0);
             {
                 let kept = admitted.kept.lock();
                 let held11 = kept.workers.get(&(id11, 0)).expect("id11");
+                assert!(held11.holds(&worker_c));
                 assert_eq!(
                     held11.of[0].since.load.over.load(SeqCst) & SHARE_ISOLATED,
                     0,
-                    "successful restate must clear SHARE_ISOLATED on replacement B"
+                    "successful restate must clear SHARE_ISOLATED on replacement C"
                 );
             }
             assert_eq!(
@@ -5497,13 +5580,13 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
             );
             assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 1);
 
-            // Once B's load drops below its limit, B admits normally.
-            let t4 = now + Duration::from_secs(4);
+            // Once C's load drops below its limit, C admits normally.
+            let t5 = now + Duration::from_secs(5);
             let snap_idle = LoadSnapshot::from_loads_for_test(vec![
-                (worker_b.url().to_owned(), stamp(0, t4)),
-                (worker_c.url().to_owned(), stamp(0, t4)),
+                (worker_c.url().to_owned(), stamp(0, t5)),
+                (worker_peer.url().to_owned(), stamp(0, t5)),
             ]);
-            admitted.reported(&snap_idle, &clock, t4);
+            admitted.reported(&snap_idle, &clock, t5);
             assert_eq!(
                 admitted
                     .verdicts(&limits_a, None)
@@ -5511,7 +5594,7 @@ fn partially_recovered_rebind_preserves_share_isolation_until_restate() {
                 Some(false)
             );
             assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 2);
-            drop((list_pair_p, list_pair_d, list_bc));
+            drop((list_pair_p, list_pair_d, list_b_peer, list_c_peer));
         }
     }
 }

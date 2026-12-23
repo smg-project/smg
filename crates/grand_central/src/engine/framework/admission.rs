@@ -2948,9 +2948,12 @@ fn commit_rebind(
     }
     update_expiry(expiries, key, old_valid, 0);
     let old = std::mem::replace(held, incoming);
+    // `build_rebind` joins one fresh `UNCOUNTED` member per old member, in order: members pair
+    // by position, and marking `next` moves no pool count.
     debug_assert_eq!(old.of.len(), held.of.len());
     let mut reopened = false;
     for (member, next) in old.of.into_iter().zip(&held.of) {
+        debug_assert!(member.since.stands_in(&next.load_limits, next.pool));
         let over = member.since.load.over.load(SeqCst);
         if old.rebind_failed || over & SHARE_ISOLATED != 0 {
             next.since.load.over.fetch_or(SHARE_ISOLATED, SeqCst);
