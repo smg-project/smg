@@ -1,13 +1,16 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
-//! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's. A strict DSML tool's arguments are its
-//! schema in xgrammar's DeepSeek style.
+//! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
 
 use std::sync::Arc;
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use super::{calls, CallMarkers, Count, Grammar, Tag};
+use super::{
+    calls,
+    schema::{self, keyword, shape, Definitions},
+    CallMarkers, Count, Grammar, Tag,
+};
 use crate::{
     format::Whitespace,
     tagged::attributed::{Tags, Typing},
@@ -74,42 +77,49 @@ fn string_attribute_calls(
     count: Count<'_>,
 ) -> Option<Grammar> {
     let block = markers.block.as_ref()?;
-    let parameter = Grammar::Tag(Tag::new(
-        tags.parameter_open,
-        Grammar::Sequence(vec![
-            Grammar::Regex("[^\"]+".to_string()),
-            Grammar::ConstString("\" string=\"".to_string()),
-            Grammar::Or(vec![
-                Grammar::Sequence(vec![
-                    Grammar::ConstString("true\">".to_string()),
-                    Grammar::AnyText {
-                        excludes: vec![
-                            tags.parameter_close.to_string(),
-                            markers.call_close.to_string(),
-                            block.close.to_string(),
-                        ],
-                    },
-                ]),
-                Grammar::Sequence(vec![
-                    Grammar::ConstString("false\">".to_string()),
-                    Grammar::JsonSchema {
-                        schema: Arc::new(Value::Bool(true)),
-                        style: None,
-                        excludes: Vec::new(),
-                        whitespace: Whitespace::Free,
-                    },
-                ]),
+    let text = || Grammar::AnyText {
+        excludes: vec![
+            tags.parameter_close.to_string(),
+            markers.call_close.to_string(),
+            block.close.to_string(),
+        ],
+    };
+    let parameter = |begin: String, content: Grammar| {
+        Grammar::Tag(Tag::new(
+            begin,
+            content,
+            format!("{}\n", tags.parameter_close),
+        ))
+    };
+    let any = || {
+        Grammar::Star(Box::new(parameter(
+            tags.parameter_open.to_string(),
+            Grammar::Sequence(vec![
+                Grammar::Regex("[^\"]+".to_string()),
+                Grammar::ConstString("\" string=\"".to_string()),
+                any_value(text()),
             ]),
-        ]),
-        format!("{}\n", tags.parameter_close),
-    ));
+        )))
+    };
+    let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
+        parameter(
+            format!("{}{key}\" string=\"", tags.parameter_open),
+            held_value(property, definitions, text),
+        )
+    };
     let invokes = tools
         .iter()
         .map(|tool| {
+            let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
-                markers.arguments_in_style(tool, schema_style(tags))
+                schema::arguments(parameters, held, || {
+                    match parameters.get("additionalProperties") {
+                        Some(Value::Bool(false)) => Grammar::ConstString(String::new()),
+                        _ => any(),
+                    }
+                })
             } else {
-                Grammar::Star(Box::new(parameter.clone()))
+                any()
             };
             Tag::new(
                 format!("{}{}\">\n", markers.call_open, tool.function.name),
@@ -125,14 +135,64 @@ fn string_attribute_calls(
     ]))
 }
 
-/// The xgrammar style that writes a schema's properties in `tags`: DeepSeek V4.1 puts a space after
-/// the DSML token, V4 and V3.2 do not.
-fn schema_style(tags: &Tags) -> &'static str {
-    if tags.parameter_open == Tags::DSML.parameter_open {
-        "deepseek_v4_1_xml"
-    } else {
-        "deepseek_xml"
+fn typed(string: bool, value: Grammar) -> Grammar {
+    Grammar::Sequence(vec![Grammar::ConstString(format!("{string}\">")), value])
+}
+
+fn any_value(text: Grammar) -> Grammar {
+    Grammar::Or(vec![
+        typed(true, text),
+        typed(false, json(Value::Bool(true))),
+    ])
+}
+
+fn json(schema: Value) -> Grammar {
+    Grammar::JsonSchema {
+        schema: Arc::new(schema),
+        style: None,
+        excludes: Vec::new(),
+        whitespace: Whitespace::Free,
     }
+}
+
+/// A strict tool's value, from what its `string` attribute says on. A property of one type has one
+/// spelling; one of several has JSON, and text too where one of them is a string.
+fn held_value(
+    property: &Value,
+    definitions: Definitions<'_>,
+    text: impl Fn() -> Grammar,
+) -> Grammar {
+    if let Some((kind, value)) = shape(property, definitions, &text) {
+        return typed(kind == "string", value);
+    }
+    if !definitions.pointers_resolve(property) {
+        return any_value(text());
+    }
+    let target = definitions.target_of(property);
+    let list = |name| keyword(property, target, name).and_then(Value::as_array);
+    let strings: Vec<Grammar> = if let Some(values) = list("enum") {
+        let words = values.iter().filter_map(Value::as_str);
+        words
+            .map(|word| Grammar::ConstString(word.to_string()))
+            .collect()
+    } else if let Some(names) = list("type") {
+        let string = names.iter().find(|name| *name == "string");
+        string.map(|_| text()).into_iter().collect()
+    } else if let Some(branches) = list("anyOf").or_else(|| list("oneOf")) {
+        let string = |branch| match shape(branch, definitions, &text) {
+            Some(("string", value)) => Some(value),
+            Some(_) => None,
+            None => Some(text()),
+        };
+        branches.iter().filter_map(string).collect()
+    } else {
+        vec![text()]
+    };
+    let value = typed(false, json(definitions.attached_to(property)));
+    if strings.is_empty() {
+        return value;
+    }
+    Grammar::Or(vec![typed(true, Grammar::Or(strings)), value])
 }
 
 /// What ends a value: its own closing tag, and the terminals the table has a row for out of the
@@ -184,9 +244,120 @@ fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json as value;
+    use openai_protocol::common::Tool;
+    use serde_json::{json as value, Value};
 
-    use crate::{formats, testing::tool};
+    use crate::{format::Format, formats, testing::tool};
+
+    fn strict_tool(name: &str, parameters: Value) -> Tool {
+        let mut tool = tool(name, parameters);
+        tool.function.strict = Some(true);
+        tool
+    }
+
+    fn invokes(format: &Format, tools: &[Tool]) -> Value {
+        let grammar = format.grammar(tools, true, false).expect("a grammar");
+        grammar.payload()["format"]["elements"][1]["tags"].take()
+    }
+
+    #[test]
+    fn dsml_holds_only_a_strict_tool_to_its_schema() {
+        let schema = value!({"type": "object", "properties": {
+            "city": {"type": "string"},
+            "days": {"type": "integer"},
+        }, "required": ["city"], "additionalProperties": false});
+        for (format, dsml, block) in [
+            (formats::deepseek_v3_2(), "｜DSML｜", "function_calls"),
+            (formats::deepseek_v4(), "｜DSML｜", "tool_calls"),
+            (formats::deepseek_v4_1(), "｜DSML｜ ", "calls"),
+        ] {
+            let close = format!("</{dsml}parameter>");
+            let parameter = |key: &str, string: &str, content: Value| {
+                value!({
+                    "type": "tag",
+                    "begin": format!("<{dsml}parameter name=\"{key}\" string=\""),
+                    "content": {"type": "sequence", "elements": [
+                        {"type": "const_string", "value": format!("{string}\">")},
+                        content,
+                    ]},
+                    "end": format!("{close}\n"),
+                })
+            };
+            let text = value!({
+                "type": "any_text",
+                "excludes": [close, format!("</{dsml}invoke>"), format!("</{dsml}{block}>")],
+            });
+            let days = value!({"type": "json_schema", "json_schema": {"type": "integer"}});
+            let mut expected = invokes(
+                &format,
+                &[tool("a", schema.clone()), tool("b", schema.clone())],
+            );
+            expected[0]["content"] = value!({"type": "sequence", "elements": [
+                parameter("city", "true", text),
+                {"type": "optional", "content": parameter("days", "false", days)},
+            ]});
+            let tools = [strict_tool("a", schema.clone()), tool("b", schema.clone())];
+            assert_eq!(invokes(&format, &tools), expected, "{}", format.name());
+        }
+    }
+
+    #[test]
+    fn a_strict_dsml_value_of_several_types_takes_the_spelling_of_each() {
+        let spellings = |property: Value| {
+            let parameters = value!({"type": "object", "properties": {"x": property}});
+            let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("a", parameters)]);
+            tags[0]["content"]["elements"][0]["content"]["content"]["elements"].clone()
+        };
+        let json = |schema: Value| {
+            value!([
+                {"type": "const_string", "value": "false\">"},
+                {"type": "json_schema", "json_schema": schema},
+            ])
+        };
+        for schema in [
+            value!({"type": ["integer", "null"]}),
+            value!({"anyOf": [{"type": "integer"}, {"type": "null"}]}),
+            value!({"oneOf": [{"type": "integer"}, {"type": "null"}]}),
+        ] {
+            assert_eq!(spellings(schema.clone()), json(schema));
+        }
+        for schema in [
+            value!({"type": ["string", "null"], "enum": ["c", "f", null]}),
+            value!({"anyOf": [{"type": "string", "enum": ["c", "f"]}, {"type": "null"}]}),
+        ] {
+            let either = spellings(schema.clone());
+            let words = either[0].to_string();
+            assert!(
+                words.contains(r#""c""#) && !words.contains("any_text"),
+                "{words}"
+            );
+            assert_eq!(either[1]["elements"], json(schema));
+        }
+        for (property, held) in [
+            (
+                value!({"type": ["string", "null"]}),
+                value!({"type": ["string", "null"]}),
+            ),
+            (
+                value!({"anyOf": [{"$ref": "#"}, {"type": "null"}]}),
+                value!(true),
+            ),
+        ] {
+            let either = spellings(property);
+            assert!(either[0].to_string().contains("any_text"));
+            assert_eq!(either[1]["elements"], json(held));
+        }
+    }
+
+    #[test]
+    fn a_strict_dsml_tool_that_takes_nothing_is_called_with_nothing() {
+        let closed = value!({"type": "object", "properties": {}, "additionalProperties": false});
+        let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("ping", closed)]);
+        assert_eq!(
+            tags[0]["content"],
+            value!({"type": "const_string", "value": ""})
+        );
+    }
 
     #[test]
     fn minimax_m2_writes_its_block_each_invoke_and_each_pair_on_its_own_line() {

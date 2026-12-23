@@ -464,20 +464,6 @@ struct CallMarkers<'a> {
     call_exits: Vec<&'a str>,
 }
 
-impl CallMarkers<'_> {
-    /// `tool`'s arguments as its schema in an xgrammar `style`. A style ends a value at its own
-    /// closing tag alone, so the schema excludes the call exits, which the engine takes wherever
-    /// they stand inside a call.
-    fn arguments_in_style(&self, tool: &Tool, style: &str) -> Grammar {
-        Grammar::JsonSchema {
-            schema: Arc::new(tool.function.parameters_schema().clone()),
-            style: Some(style.to_string()),
-            excludes: self.call_exits.iter().map(ToString::to_string).collect(),
-            whitespace: Whitespace::Free,
-        }
-    }
-}
-
 struct Block<'a> {
     state: usize,
     open: &'a str,
@@ -2415,62 +2401,6 @@ mod tests {
             open["format"]["elements"][2]["elements"],
             grammar.payload()["format"]["elements"]
         );
-    }
-
-    #[test]
-    fn dsml_holds_only_a_strict_tool_to_its_schema() {
-        let schema = value!({
-            "type": "object",
-            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
-            "required": ["city", "days"],
-            "additionalProperties": false,
-        });
-        for (format, style, dsml, block) in [
-            (
-                formats::deepseek_v3_2(),
-                "deepseek_xml",
-                "｜DSML｜",
-                "function_calls",
-            ),
-            (
-                formats::deepseek_v4(),
-                "deepseek_xml",
-                "｜DSML｜",
-                "tool_calls",
-            ),
-            (
-                formats::deepseek_v4_1(),
-                "deepseek_v4_1_xml",
-                "｜DSML｜ ",
-                "calls",
-            ),
-        ] {
-            let tags = |strict: [Option<bool>; 2]| {
-                let tools = [
-                    tool("forecast", strict[0], schema.clone()),
-                    tool("lookup", strict[1], schema.clone()),
-                ];
-                let grammar = format.grammar(&tools, true, false).expect("a grammar");
-                grammar.payload()["format"]["elements"][1]["tags"].take()
-            };
-            let mut expected = tags([None, None]);
-            expected[0]["content"] = value!({
-                "type": "json_schema",
-                "json_schema": schema,
-                "style": style,
-                "excludes": [
-                    format!("</{dsml}invoke>"),
-                    format!("<{dsml}invoke name=\""),
-                    format!("</{dsml}{block}>"),
-                ],
-            });
-            assert_eq!(
-                tags([Some(true), Some(false)]),
-                expected,
-                "{}",
-                format.name()
-            );
-        }
     }
 
     #[test]
