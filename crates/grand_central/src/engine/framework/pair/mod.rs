@@ -5,7 +5,8 @@ use super::{
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, AscendingMask, Count,
-    Engine, Filter, Half, PairPools, PairTable, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    Engine, Entry, Filter, Half, PairPools, PairTable, Planned, Scratch, Set, ShedOver,
+    UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -1227,34 +1228,22 @@ impl Engine {
         );
         let class = prefill.pair_class;
         let first = pools.first.of(class);
-        let firsts = !first.is_empty() && {
-            let decode_healthy = self.session_needs_healthy(binding, index, true, &decode_facts);
-            let hard = || profile.hard_filters();
-            let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-                let mut healthy = healthy_cursor(cx);
-                let mut kept = |d: &Candidate| {
-                    (!decode_healthy || healthy(d)) && hard().all(|f| f.keep(facts, d, cx))
-                };
-                places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
-            };
-            let all = RequestFacts {
-                tried: &[],
-                ..decode_facts
-            };
-            let pass = Constraints {
-                overload_lifted: true,
-                ..*decode_cx
-            };
-            open(first, &decode_facts, decode_cx)
-                || (entry.vetoed == AllVetoed::Steer
-                    && !open(pools.table.of(&class), &decode_facts, decode_cx)
-                    && open(first, &all, &pass))
-        };
+        let firsts = !first.is_empty()
+            && self.open_first_partner(
+                entry,
+                index,
+                profile,
+                &pools,
+                class,
+                first,
+                &decode_facts,
+                decode_cx,
+            );
         scratch.among_first = firsts;
         let partners = pools.partners(&class, firsts);
-        let partners = Set::side(decodes, Some(partners), None).ruled(entry.vetoed);
         let placed = self.places_side(entry, index, PairSide::Decode, &decode_facts);
         let mut decision = if placed {
+            let partners = Set::side(decodes, Some(partners), None).ruled(entry.vetoed);
             // The rule's run reads no `first_decode`: a session's first decision claimed its decode
             // in the session table, and the key's pin answers this call.
             self.placed_side::<true, false>(
@@ -1275,12 +1264,15 @@ impl Engine {
         };
         if !placed {
             let fold = self.row_tests[usize::from(index)];
+            let partners = Set::side(decodes, Some(partners), None)
+                .ruled(entry.vetoed)
+                .folded(fold);
             run_side::<false, true>(
                 profile,
                 index,
                 &decode_facts,
                 pool,
-                partners.folded(fold),
+                partners,
                 decode_cx,
                 &mut scratch.decode,
                 first_decode.filter(|_| keeps_its_first(profile)),
@@ -1302,5 +1294,50 @@ impl Engine {
             decision = target_missed(decision);
         }
         decision.of_side(PairSide::Decode)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode side's first-partner check split off decode_again's hot path"
+    )]
+    fn open_first_partner(
+        &self,
+        entry: &Entry,
+        index: u16,
+        profile: Planned<'_>,
+        pools: &PairPools<'_>,
+        class: u32,
+        first: &[u32],
+        decode_facts: &RequestFacts<'_>,
+        decode_cx: &Constraints<'_>,
+    ) -> bool {
+        let decode_healthy = self.session_needs_healthy(&entry.binding, index, true, decode_facts);
+        let decodes = pools.decodes;
+        let hard = || profile.hard_filters();
+        let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
+            let mut healthy = healthy_cursor(cx);
+            let mut kept = |d: &Candidate| {
+                (!decode_healthy || healthy(d)) && hard().all(|f| f.keep(facts, d, cx))
+            };
+            places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
+        };
+        if open(first, decode_facts, decode_cx) {
+            return true;
+        }
+        if entry.vetoed != AllVetoed::Steer || open(pools.table.of(&class), decode_facts, decode_cx)
+        {
+            return false;
+        }
+        let all = RequestFacts {
+            tried: &[],
+            ..*decode_facts
+        };
+        let pass = Constraints {
+            overload_lifted: true,
+            ..*decode_cx
+        };
+        open(first, &all, &pass)
     }
 }
