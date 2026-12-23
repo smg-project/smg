@@ -74,7 +74,6 @@ fn path_from_root_status_retries_past_self_similar_first_char_split() {
             children: new_children_map(),
             text: RwLock::new(NodeText::new("a_")),
             tenant_last_access_time: new_tenant_map(),
-            oversized_epochs: RwLock::new(None),
             parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
             parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
             last_tenant: RwLock::new(None),

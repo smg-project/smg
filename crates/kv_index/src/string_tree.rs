@@ -156,10 +156,8 @@ impl NodeText {
     #[inline]
     fn new(text: &str) -> Self {
         let char_count = text.chars().count();
-        Self {
-            text: text.to_string(),
-            char_count,
-        }
+        let text = text.to_string();
+        Self { text, char_count }
     }
 
     #[inline]
@@ -261,56 +259,12 @@ thread_local! {
     static LOOKUP_SAMPLE_COUNTER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// Exclusive cap for raw snapshot epochs synced into `EPOCH_COUNTER`; epochs at or above it rebase.
-const MAX_SYNCED_EPOCH: u64 = u64::MAX / 2;
-
-fn snapshot_epoch_plan(
-    nodes: &[SnapshotNode],
-    current_counter: u64,
-) -> (Option<(u64, Vec<u64>)>, Option<u64>) {
-    let ceiling = MAX_SYNCED_EPOCH.max(current_counter);
-    let mut max_epoch: Option<u64> = None;
-    let mut max_ordinary: Option<u64> = None;
-    for node in nodes {
-        for &(_, epoch) in &node.tenants {
-            max_epoch = Some(max_epoch.map_or(epoch, |cur| cur.max(epoch)));
-            if epoch < ceiling {
-                max_ordinary = Some(max_ordinary.map_or(epoch, |cur| cur.max(epoch)));
-            }
-        }
-    }
-    let Some(max_epoch) = max_epoch else {
-        return (None, None);
-    };
-    if max_epoch < current_counter {
-        return (None, None);
-    }
-    if max_epoch < ceiling {
-        return (None, Some(max_epoch + 1));
-    }
-    let mut oversized: Vec<u64> = nodes
-        .iter()
-        .flat_map(|node| {
-            node.tenants
-                .iter()
-                .filter_map(|&(_, epoch)| (epoch >= ceiling).then_some(epoch))
-        })
-        .collect();
-    oversized.sort_unstable();
-    oversized.dedup();
-    let base = current_counter.max(max_ordinary.map_or(0, |m| m + 1));
-    let next_epoch = base.saturating_add(oversized.len() as u64);
-    (Some((base, oversized)), Some(next_epoch))
-}
-
 struct Node {
     /// Children nodes indexed by first character.
     /// Using custom hasher optimized for char keys.
     children: DashMap<char, NodeRef, CharHasherBuilder>,
     text: RwLock<NodeText>,
     tenant_last_access_time: TenantMap<u64>,
-    /// Raw source epochs (`>= MAX_SYNCED_EPOCH`) preserved for merge freshness checks.
-    oversized_epochs: RwLock<Option<Box<TenantHashMap<u64>>>>,
     parent: RwLock<Option<Weak<Node>>>,
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
     parent_ptr: AtomicUsize,
@@ -350,47 +304,8 @@ impl Node {
         if self.parent_ptr.load(Ordering::Acquire) != Arc::as_ptr(parent) as usize {
             return None;
         }
-        Some((
-            shared_prefix_len(remaining, guard.as_str().as_bytes()),
-            guard.char_count(),
-        ))
-    }
-
-    fn source_epoch(&self, tenant: &TenantKey, lru_epoch: u64) -> u64 {
-        self.oversized_epochs
-            .read()
-            .as_deref()
-            .and_then(|map| map.get(tenant).copied())
-            .map_or(lru_epoch, |raw| raw.max(lru_epoch))
-    }
-
-    fn set_source_epoch(&self, tenant: &TenantKey, epoch: Option<u64>) {
-        match epoch {
-            Some(raw) => {
-                self.oversized_epochs
-                    .write()
-                    .get_or_insert_with(|| Box::new(TenantHashMap::default()))
-                    .insert(TenantKey::clone(tenant), raw);
-            }
-            None => self.remove_source_epoch(tenant.as_ref()),
-        }
-    }
-
-    fn remove_source_epoch(&self, tenant: &str) {
-        if self.oversized_epochs.read().is_none() {
-            return;
-        }
-        let mut guard = self.oversized_epochs.write();
-        if let Some(map) = guard.as_mut() {
-            map.remove(tenant);
-            if map.is_empty() {
-                *guard = None;
-            }
-        }
-    }
-
-    fn clone_oversized_epochs(&self) -> Option<Box<TenantHashMap<u64>>> {
-        self.oversized_epochs.read().clone()
+        let shared = shared_prefix_len(remaining, guard.as_str().as_bytes());
+        Some((shared, guard.char_count()))
     }
 
     fn matched_tenants(&self) -> Vec<TenantId> {
@@ -622,7 +537,6 @@ impl Tree {
                     TenantHashBuilder::default(),
                     ROOT_SHARD_COUNT,
                 ),
-                oversized_epochs: RwLock::new(None),
                 parent: RwLock::new(None),
                 parent_ptr: AtomicUsize::new(0),
                 last_tenant: RwLock::new(None),
@@ -852,7 +766,6 @@ impl Tree {
                         children: new_children_map(),
                         text: RwLock::new(node_text),
                         tenant_last_access_time: new_tenant_map(),
-                        oversized_epochs: RwLock::new(None),
                         parent: RwLock::new(Some(Arc::downgrade(&prev))),
                         parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
                         last_tenant: RwLock::new(Some(TenantKey::clone(&tenant_id))),
@@ -902,7 +815,6 @@ impl Tree {
                             parent: RwLock::new(Some(Arc::downgrade(&prev))),
                             parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
                             tenant_last_access_time: tenant_map,
-                            oversized_epochs: RwLock::new(matched_node.clone_oversized_epochs()),
                             last_tenant: RwLock::new(last_tenant),
                             path_hash: AtomicU64::new(0),
                         });
@@ -1238,27 +1150,14 @@ impl Tree {
     }
 
     /// `enter` runs only on sampled non-empty lookups and must return a `MutationGuard` on this tree.
-    #[inline]
-    fn touch_sampled<'a>(
-        node: &NodeRef,
-        tenant: &TenantKey,
-        enter: impl FnOnce() -> MutationGuard<'a>,
-    ) {
-        if tenant.as_ref() == "empty" {
+    fn touch_sampled<'a>(node: &Node, t: &TenantKey, enter: impl FnOnce() -> MutationGuard<'a>) {
+        let tick = |c: &std::cell::Cell<u8>| c.replace((c.get() + 1) % TOUCH_SAMPLE_PERIOD);
+        if t.as_ref() == "empty" || LOOKUP_SAMPLE_COUNTER.with(tick) != 0 {
             return;
         }
-        let sample = LOOKUP_SAMPLE_COUNTER.with(|c| {
-            let n = c.get();
-            let next = n + 1;
-            c.set(if next == TOUCH_SAMPLE_PERIOD { 0 } else { next });
-            n
-        });
-        if sample == 0 {
-            let epoch = get_epoch();
-            let _mutation = enter();
-            if let Some(mut entry) = node.tenant_last_access_time.get_mut(tenant) {
-                *entry = (*entry).max(epoch);
-            }
+        let _mutation = enter();
+        if let Some(mut e) = node.tenant_last_access_time.get_mut(t) {
+            *e = get_epoch();
         }
     }
 
@@ -1274,18 +1173,19 @@ impl Tree {
             *match_node.last_tenant.write() = Some(TenantKey::clone(&tenant));
         }
 
-        let matched_tenants = if matched_chars > 0 {
+        if matched_chars > 0 {
             Self::touch_sampled(match_node, &tenant, || self.enter_mutation());
-            match_node.matched_tenants()
-        } else {
-            Vec::new()
-        };
+        }
 
         PrefixMatchResult {
             tenant: tenant.into(),
             matched_char_count: matched_chars,
             input_char_count,
-            matched_tenants,
+            matched_tenants: if matched_chars > 0 {
+                match_node.matched_tenants()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1683,7 +1583,6 @@ impl Tree {
         if !removed {
             return 0;
         }
-        node.remove_source_epoch(tenant_id.as_ref());
         text.char_count() + self.weight_of(node)
     }
 
@@ -1753,7 +1652,6 @@ impl Tree {
         between_children_and_tenants();
         self.root_tenants.clear();
         self.root.tenant_last_access_time.clear();
-        *self.root.oversized_epochs.write() = None;
         self.tenant_char_count.clear();
         self.root_tenants.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
@@ -1852,10 +1750,10 @@ impl Tree {
 
         while let Some(idx) = stack.pop() {
             let node = &mut remote_nodes[idx];
-            let tenants: Vec<(String, u64)> = node
+            let tenants = node
                 .tenants
                 .iter()
-                .map(|(k, &epoch)| (k.to_string(), epoch))
+                .map(|(k, &e)| (k.to_string(), e))
                 .collect();
 
             nodes.push(SnapshotNode {
@@ -2278,7 +2176,6 @@ type TenantHashMap<V> = HashMap<TenantKey, V, TenantHashBuilder>;
 struct RemoteNode {
     text: NodeText,
     tenants: TenantHashMap<u64>,
-    oversized_epochs: Option<Box<TenantHashMap<u64>>>,
     last_tenant: Option<TenantKey>,
     children: Vec<(char, usize)>,
 }
@@ -2314,26 +2211,17 @@ impl Tree {
     /// The snapshot must be in pre-order (parent before children) with `child_count` giving the
     /// structure.
     pub fn from_snapshot(snapshot: &TreeSnapshot) -> Self {
-        Self::from_snapshot_with_counter(snapshot, &EPOCH_COUNTER)
-    }
-
-    fn from_snapshot_with_counter(snapshot: &TreeSnapshot, epoch_counter: &AtomicU64) -> Self {
         let mut tree = Tree::new();
         if snapshot.nodes.is_empty() {
             return tree;
         }
 
         let nodes = &snapshot.nodes;
-        let (epoch_remap, next_epoch) =
-            snapshot_epoch_plan(nodes, epoch_counter.load(Ordering::Relaxed));
-        let epoch_remap_ref = epoch_remap
-            .as_ref()
-            .map(|(base, oversized)| (*base, oversized.as_slice()));
         let mut idx = 0usize;
         #[expect(clippy::expect_used, reason = "a fresh tree's root is unshared")]
         let root = Arc::get_mut(&mut tree.root).expect("a fresh tree's root is unshared");
         root.text = RwLock::new(NodeText::new(&nodes[0].edge));
-        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx], epoch_remap_ref);
+        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
         idx += 1;
 
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
@@ -2358,7 +2246,6 @@ impl Tree {
                 children: new_children_map(),
                 text: RwLock::new(NodeText::new(&child_snap.edge)),
                 tenant_last_access_time: new_tenant_map(),
-                oversized_epochs: RwLock::new(None),
                 parent: RwLock::new(Some(Arc::downgrade(target))),
                 parent_ptr: AtomicUsize::new(Arc::as_ptr(target) as usize),
                 last_tenant: RwLock::new(None),
@@ -2370,7 +2257,7 @@ impl Tree {
                 tree.release_tenant_counts(&replaced);
             }
 
-            let child_count = tree.populate_restored_node(&child_node, child_snap, epoch_remap_ref);
+            let child_count = tree.populate_restored_node(&child_node, child_snap);
             idx += 1;
 
             if child_count > 0 {
@@ -2378,34 +2265,17 @@ impl Tree {
             }
         }
 
-        if let Some(next) = next_epoch {
-            epoch_counter.fetch_max(next, Ordering::Relaxed);
-        }
-
         tree
     }
 
-    fn populate_restored_node(
-        &self,
-        target: &NodeRef,
-        snap_node: &SnapshotNode,
-        epoch_remap: Option<(u64, &[u64])>,
-    ) -> u32 {
+    fn populate_restored_node(&self, target: &NodeRef, snap_node: &SnapshotNode) -> u32 {
         let edge_chars = target.text.read().char_count();
         for (tenant_str, epoch) in &snap_node.tenants {
-            let (stored_epoch, source_epoch) = match epoch_remap {
-                Some((base, oversized)) => match oversized.binary_search(epoch) {
-                    Ok(rank) => (base.saturating_add(rank as u64), Some(*epoch)),
-                    Err(_) => (*epoch, None),
-                },
-                None => (*epoch, None),
-            };
             let tenant_id = intern_tenant(tenant_str);
             let listed_before = target
                 .tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), stored_epoch)
+                .insert(TenantKey::clone(&tenant_id), *epoch)
                 .is_some();
-            target.set_source_epoch(&tenant_id, source_epoch);
 
             if !listed_before {
                 self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
@@ -2471,27 +2341,24 @@ impl Tree {
             source: NodeRef,
             text: NodeText,
             tenants: TenantHashMap<u64>,
-            oversized_epochs: Option<Box<TenantHashMap<u64>>>,
             last_tenant: Option<TenantKey>,
         }
 
-        let (root_text, root_tenants, root_oversized, root_last_tenant) = {
+        let (root_text, root_tenants, root_last_tenant) = {
             let text_guard = remote_root.text.read();
             let text = text_guard.clone_text();
             let tenants = snapshot_tenant_map(remote_root);
-            let oversized = remote_root.clone_oversized_epochs();
             let last_tenant = remote_root
                 .last_tenant
                 .read()
                 .clone()
                 .filter(|t| tenants.contains_key(t));
-            (text, tenants, oversized, last_tenant)
+            (text, tenants, last_tenant)
         };
 
         let mut nodes = vec![RemoteNode {
             text: root_text,
             tenants: root_tenants,
-            oversized_epochs: root_oversized,
             last_tenant: root_last_tenant,
             children: Vec::new(),
         }];
@@ -2507,24 +2374,20 @@ impl Tree {
                 let text_guard = source.text.read();
                 let text = text_guard.clone_text();
                 let tenants = snapshot_tenant_map(&source);
-                let oversized_epochs = source.clone_oversized_epochs();
                 let last_tenant = source
                     .last_tenant
                     .read()
                     .clone()
                     .filter(|t| tenants.contains_key(t));
                 drop(text_guard);
-                if let Some((started, expected)) = abort_if_moved {
-                    if started.load(Ordering::Relaxed) != expected {
-                        return None;
-                    }
+                if abort_if_moved.is_some_and(|(s, exp)| s.load(Ordering::Relaxed) != exp) {
+                    return None;
                 }
                 captured.push(CapturedChild {
                     key,
                     source,
                     text,
                     tenants,
-                    oversized_epochs,
                     last_tenant,
                 });
             }
@@ -2535,7 +2398,6 @@ impl Tree {
                 nodes.push(RemoteNode {
                     text: child.text,
                     tenants: child.tenants,
-                    oversized_epochs: child.oversized_epochs,
                     last_tenant: child.last_tenant,
                     children: Vec::new(),
                 });
@@ -2572,10 +2434,9 @@ impl Tree {
                 continue;
             }
 
-            let abort_if_moved = quiesce_guard
-                .is_none()
-                .then_some((&*q.mutations_started, s0));
-            let Some(arena) = Self::capture_remote_tree(&remote.root, abort_if_moved) else {
+            let started = &*q.mutations_started;
+            let abort = quiesce_guard.is_none().then_some((started, s0));
+            let Some(arena) = Self::capture_remote_tree(&remote.root, abort) else {
                 debug_assert!(quiesce_guard.is_none(), "quiesced capture cannot abort");
                 attempts = attempts.saturating_add(1);
                 continue;
@@ -2607,12 +2468,9 @@ impl Tree {
             pending: PendingRemote,
         }
 
-        self.merge_remote_tenants(
-            local_root,
-            &remote_nodes[0].tenants,
-            remote_nodes[0].oversized_epochs.as_deref(),
-            || local_root.text.read().char_count(),
-        );
+        self.merge_remote_tenants(local_root, &remote_nodes[0].tenants, || {
+            local_root.text.read().char_count()
+        });
         if remote_nodes[0].children.is_empty() {
             return;
         }
@@ -2683,12 +2541,9 @@ impl Tree {
                         let shared = shared_prefix_count(local_text.as_str(), remote_text.as_str());
 
                         if shared == local_chars && shared == remote_chars {
-                            self.merge_remote_tenants(
-                                &local_child,
-                                &remote_node.tenants,
-                                remote_node.oversized_epochs.as_deref(),
-                                || local_chars,
-                            );
+                            self.merge_remote_tenants(&local_child, &remote_node.tenants, || {
+                                local_chars
+                            });
                             drop(local_text);
                             drop(entry);
 
@@ -2702,12 +2557,9 @@ impl Tree {
                                 });
                             }
                         } else if shared == local_chars {
-                            self.merge_remote_tenants(
-                                &local_child,
-                                &remote_node.tenants,
-                                remote_node.oversized_epochs.as_deref(),
-                                || local_chars,
-                            );
+                            self.merge_remote_tenants(&local_child, &remote_node.tenants, || {
+                                local_chars
+                            });
                             drop(local_text);
                             drop(entry);
 
@@ -2746,7 +2598,6 @@ impl Tree {
                                 tenant_last_access_time: local_child
                                     .tenant_last_access_time
                                     .clone(),
-                                oversized_epochs: RwLock::new(local_child.clone_oversized_epochs()),
                                 parent: RwLock::new(Some(Arc::downgrade(&local))),
                                 parent_ptr: AtomicUsize::new(Arc::as_ptr(&local) as usize),
                                 last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
@@ -2755,12 +2606,7 @@ impl Tree {
                             for t in &split_node.tenant_last_access_time {
                                 self.add_tenant_chars(t.key(), NODE_WEIGHT);
                             }
-                            self.merge_remote_tenants(
-                                &split_node,
-                                &remote_node.tenants,
-                                remote_node.oversized_epochs.as_deref(),
-                                || shared,
-                            );
+                            self.merge_remote_tenants(&split_node, &remote_node.tenants, || shared);
 
                             split_node
                                 .children
@@ -2806,27 +2652,20 @@ impl Tree {
         &self,
         node: &NodeRef,
         remote_tenants: &TenantHashMap<u64>,
-        remote_oversized: Option<&TenantHashMap<u64>>,
         edge_chars: impl Fn() -> usize,
     ) {
         for (tenant_id, &remote_epoch) in remote_tenants {
-            let remote_raw = remote_oversized.and_then(|m| m.get(tenant_id).copied());
-            let remote_source = remote_raw.unwrap_or(remote_epoch);
-            let local_epoch = node.tenant_last_access_time.get(tenant_id).map(|e| *e);
-            let is_new = local_epoch.is_none();
+            let is_new = !node.tenant_last_access_time.contains_key(tenant_id);
 
-            let should_update = local_epoch
-                .map(|local_lru| remote_source > node.source_epoch(tenant_id, local_lru))
+            let should_update = node
+                .tenant_last_access_time
+                .get(tenant_id)
+                .map(|local_epoch| remote_epoch > *local_epoch)
                 .unwrap_or(true);
 
             if should_update {
-                let next_lru = match local_epoch {
-                    Some(local_lru) if remote_epoch <= local_lru => get_epoch().max(local_lru),
-                    _ => remote_epoch,
-                };
                 node.tenant_last_access_time
-                    .insert(TenantKey::clone(tenant_id), next_lru);
-                node.set_source_epoch(tenant_id, remote_raw);
+                    .insert(TenantKey::clone(tenant_id), remote_epoch);
 
                 if is_new {
                     self.add_tenant_chars(tenant_id, edge_chars() + self.weight_of(node));
@@ -2879,7 +2718,6 @@ impl Tree {
                 children: new_children_map(),
                 text: RwLock::new(text),
                 tenant_last_access_time: tenant_map,
-                oversized_epochs: RwLock::new(node.oversized_epochs.clone()),
                 parent: RwLock::new(parent_ref.map(Arc::downgrade)),
                 parent_ptr: AtomicUsize::new(parent_ref.map_or(0, |p| Arc::as_ptr(p) as usize)),
                 last_tenant: RwLock::new(node.last_tenant.clone()),
