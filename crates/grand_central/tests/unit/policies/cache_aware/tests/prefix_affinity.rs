@@ -13,22 +13,34 @@ fn the_deepest_holders_rank_first_and_a_miss_leaves_every_row_alike() {
 
 #[test]
 fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
-    let pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        active_kv_permille: 1_000,
+        kv_usage_permille: 1_000,
+        queue_complete: true,
+        queued: 1,
+        waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow {
+        active_kv_permille: 0,
+        kv_usage_permille: 0,
+        queue_complete: true,
+        ..LoadRow::default()
+    });
     let (rows, column) = (rows(&pool), column(&pool));
-    let mut out = [0.0; 2];
+    let facts = RequestFacts {
+        affinity: &column,
+        ..facts(16)
+    };
     let stage = affinity(None);
     assert!(!stage.needs().loads);
-    stage.score_with(
-        &RequestFacts {
-            affinity: &column,
-            ..facts(16)
-        },
-        &rows,
-        &kept(2),
-        &mut out,
-        |_| panic!("a standalone prefix-affinity stage declared no load reads"),
-    );
+    let mut out = [0.0; 2];
+    stage.score(&facts, &rows, &kept(2), &mut out);
     assert_eq!(out, [1.0, 0.5]);
+    let (_, front) = stage.score_front(&facts, &rows, &kept(2), &kept(2), &mut out);
+    assert_eq!(out, [1.0, 0.5]);
+    assert_eq!(front, ScoreFront::At(1));
 }
 
 #[test]
@@ -42,20 +54,12 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
     let reads = std::cell::Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
-    affinity(None).rank(
-        &facts,
-        &rows,
-        &kept(2),
-        &mut out,
-        feed,
-        |_| None,
-        || {
-            |i: u32| {
-                reads.set(reads.get() + 1);
-                column[i as usize]
-            }
-        },
-    );
+    affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {
+        |i: u32| {
+            reads.set(reads.get() + 1);
+            column[i as usize]
+        }
+    });
     assert_eq!(out, [0.5, 1.0], "the deeper holder leads");
     assert_eq!(reads.get(), 2, "one read a kept row");
 }
