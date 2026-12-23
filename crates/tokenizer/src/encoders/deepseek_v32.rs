@@ -17,8 +17,8 @@ use serde_json::Value;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
-        drop_thinking_would_change, find_last_user_index, push_response_format, text, to_json,
-        tool_schemas, tools_from_openai_format, PromptScratchHold, Turn, ASSISTANT,
+        drop_thinking_would_change, field, find_last_user_index, push_response_format, text,
+        to_json, tool_schemas, tools_from_openai_format, PromptScratchHold, Turn, ASSISTANT,
         ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
     },
     marks::{self, PromptSink, SpanPrompt},
@@ -157,7 +157,7 @@ fn push_user_msg<S: PromptSink>(prompt: &mut S, content: &str) {
 /// args, which erased every historical tool call's parameters in multi-turn
 /// prompts.
 fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError> {
-    let arguments: Value = match tool_call.get("arguments") {
+    let arguments: Value = match field(tool_call, "arguments") {
         Some(Value::String(s)) => {
             serde_json::from_str(s).map_err(DsEncodingError::InvalidToolArgumentsJson)?
         }
@@ -318,8 +318,7 @@ fn tool_run_call_count(run_start: usize, messages: &[Value]) -> Result<usize, Ds
             ),
         });
     }
-    let count = prev
-        .get("tool_calls")
+    let count = field(prev, "tool_calls")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     if count == 0 {
@@ -329,10 +328,10 @@ fn tool_run_call_count(run_start: usize, messages: &[Value]) -> Result<usize, Ds
 }
 
 fn tool_call_id(tc: &Value) -> &str {
-    tc.get("id")
+    field(tc, "id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| tc.get("function")?.get("id")?.as_str())
+        .or_else(|| field(field(tc, "function")?, "id")?.as_str())
         .unwrap_or("")
 }
 
@@ -394,7 +393,7 @@ fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Too
         .checked_sub(1)
         .and_then(|prev| messages.get(prev))
         .filter(|m| text(m, "role") == "assistant")
-        .and_then(|m| m.get("tool_calls"))
+        .and_then(|m| field(m, "tool_calls"))
         .and_then(Value::as_array)
     else {
         return ToolRunOrder::Unchanged;
@@ -531,7 +530,7 @@ fn render_assistant<S: PromptSink>(
     if let Some(tcs) = turn.tool_calls.as_deref() {
         let mut rendered = Vec::with_capacity(tcs.len());
         for tc in tcs {
-            let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = field(tc, "name").and_then(|v| v.as_str()).unwrap_or("");
             let args = encode_arguments_to_dsml(tc)?;
             rendered.push(format!(
                 "<{DSML}invoke name=\"{name}\">\n{args}\n</{DSML}invoke>",
@@ -639,7 +638,7 @@ fn render_into<S: PromptSink>(
     if let Some(request_tools) = request_tools {
         let first_is_system = messages
             .first()
-            .and_then(|m| m.get("role"))
+            .and_then(|m| field(m, "role"))
             .and_then(Value::as_str)
             == Some("system");
         let clean_tools = marks::without_marks(request_tools);

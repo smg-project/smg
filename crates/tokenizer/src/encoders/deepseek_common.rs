@@ -170,7 +170,7 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
 }
 
 /// Maximum field count scanned linearly before falling back to hashed lookup.
-pub(super) const SMALL_OBJECT_MAX: usize = 6;
+pub(crate) const SMALL_OBJECT_MAX: usize = 6;
 
 #[cfg(test)]
 thread_local! {
