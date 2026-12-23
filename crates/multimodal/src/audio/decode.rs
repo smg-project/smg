@@ -1362,6 +1362,240 @@ mod tests {
         assert_eq!(decoded.samples.capacity(), 3_000);
     }
 
+    fn reference_symphonia_mono(
+        buf: &GenericAudioBufferRef<'_>,
+        channels: usize,
+        frames: usize,
+    ) -> Vec<f32> {
+        let total = frames * channels;
+        let mut out = Vec::new();
+        if channels == 1 {
+            out.resize(frames, 0.0);
+            buf.copy_to_slice_interleaved(&mut out[..]);
+        } else {
+            let mut inter = vec![0.0_f32; total];
+            buf.copy_to_slice_interleaved(&mut inter[..]);
+            mix_to_mono(&mut out, &inter, channels);
+        }
+        out
+    }
+
+    fn assert_planar_matches_reference(
+        label: &str,
+        buf: &GenericAudioBufferRef<'_>,
+        channels: usize,
+        frames: usize,
+        expect_direct: bool,
+    ) {
+        let _ = symphonia_planar_test::take();
+        let want = reference_symphonia_mono(buf, channels, frames);
+        let mut got = Vec::new();
+        let mut interleaved = Vec::new();
+        append_symphonia_mono(
+            buf,
+            channels,
+            frames,
+            frames * channels,
+            &mut got,
+            &mut interleaved,
+        );
+        let counts = symphonia_planar_test::take();
+        let expected_counts = if expect_direct { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            counts, expected_counts,
+            "{label} ch={channels} n={frames} road"
+        );
+        if expect_direct {
+            assert_eq!(
+                interleaved.capacity(),
+                0,
+                "{label} ch={channels} n={frames} allocated interleaved scratch"
+            );
+        }
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label} ch={channels} n={frames} bits"
+        );
+    }
+
+    fn make_planar_buf<S: Sample>(planes: &[Vec<S>]) -> AudioBuffer<S> {
+        use symphonia::core::audio::{AudioMut, AudioSpec, Channels};
+        let ch = planes.len();
+        let frames = planes[0].len();
+        let mut buf = AudioBuffer::new(
+            AudioSpec::new(16_000, Channels::Discrete(ch as u16)),
+            frames,
+        );
+        if frames > 0 {
+            buf.render_silence(Some(frames));
+            for (c, data) in planes.iter().enumerate() {
+                buf.plane_mut(c).unwrap().copy_from_slice(data);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn symphonia_planar_s16_matches_interleaved_reference_on_edges_and_channels() {
+        let edges = [
+            i16::MIN,
+            i16::MAX,
+            -32_767,
+            32_766,
+            -16_384,
+            16_384,
+            -1,
+            0,
+            1,
+            12_345,
+            -23_456,
+        ];
+        for ch in [1_usize, 2, 3, 6] {
+            let empty = make_planar_buf::<i16>(&vec![Vec::new(); ch]);
+            assert_planar_matches_reference(
+                "s16-empty",
+                &GenericAudioBufferRef::S16(&empty),
+                ch,
+                0,
+                true,
+            );
+            let planes: Vec<Vec<i16>> = (0..ch)
+                .map(|c| {
+                    edges
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            v.wrapping_add(((c * 1_021 + i * 37) as i16).wrapping_mul(3))
+                        })
+                        .collect()
+                })
+                .collect();
+            let buf = make_planar_buf(&planes);
+            assert_planar_matches_reference(
+                "s16",
+                &GenericAudioBufferRef::S16(&buf),
+                ch,
+                edges.len(),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn symphonia_planar_s32_matches_interleaved_reference_on_edges_and_channels() {
+        let edges = [
+            i32::MIN,
+            i32::MAX,
+            -1,
+            0,
+            1,
+            0x7fff_ff00,
+            0x7fff_ff80,
+            0x7fff_ff81,
+            -0x7fff_ff81,
+            0x4000_0001,
+            -0x3fff_ffff,
+        ];
+        for ch in [1_usize, 2, 6] {
+            let empty = make_planar_buf::<i32>(&vec![Vec::new(); ch]);
+            assert_planar_matches_reference(
+                "s32-empty",
+                &GenericAudioBufferRef::S32(&empty),
+                ch,
+                0,
+                true,
+            );
+            let planes: Vec<Vec<i32>> = (0..ch)
+                .map(|c| {
+                    edges
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| v.wrapping_add(((c as i32) * 19_997) ^ ((i as i32) * 4_093)))
+                        .collect()
+                })
+                .collect();
+            let buf = make_planar_buf(&planes);
+            assert_planar_matches_reference(
+                "s32",
+                &GenericAudioBufferRef::S32(&buf),
+                ch,
+                edges.len(),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn symphonia_planar_f32_and_fallback_variants_match_interleaved_reference() {
+        use symphonia::core::audio::sample::i24;
+        let edges = [
+            -1.0_f32,
+            1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE * 0.5,
+            -0.25,
+            0.75,
+            0.123_456_7,
+            -0.987_654_3,
+        ];
+        for ch in [1_usize, 2, 6, 8] {
+            let empty = make_planar_buf::<f32>(&vec![Vec::new(); ch]);
+            assert_planar_matches_reference(
+                "f32-empty",
+                &GenericAudioBufferRef::F32(&empty),
+                ch,
+                0,
+                true,
+            );
+            let planes: Vec<Vec<f32>> = (0..ch)
+                .map(|c| {
+                    edges
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            if i == 2 {
+                                -0.0_f32
+                            } else {
+                                v + (c as f32) * 0.03125
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let buf = make_planar_buf(&planes);
+            assert_planar_matches_reference(
+                "f32",
+                &GenericAudioBufferRef::F32(&buf),
+                ch,
+                edges.len(),
+                true,
+            );
+        }
+        // Fallback road: channels > PLANAR_MIX_MAX_CHANNELS and non-direct sample variants.
+        let ch9: Vec<Vec<f32>> = (0..9)
+            .map(|c| vec![(c as f32) * 0.1 - 0.4, -0.0_f32, 0.5 - (c as f32) * 0.05])
+            .collect();
+        let b9 = make_planar_buf(&ch9);
+        assert_planar_matches_reference("f32-9ch", &GenericAudioBufferRef::F32(&b9), 9, 3, false);
+
+        let bu8 = make_planar_buf(&[vec![0_u8, 128, 255, 1, 254], vec![255, 128, 0, 64, 192]]);
+        assert_planar_matches_reference("u8", &GenericAudioBufferRef::U8(&bu8), 2, 5, false);
+
+        let bs24 = make_planar_buf(&[
+            vec![i24::MIN, i24::MAX, i24(-1), i24(0), i24(1)],
+            vec![i24(123_456), i24(-654_321), i24(1), i24(0), i24::MAX],
+        ]);
+        assert_planar_matches_reference("s24", &GenericAudioBufferRef::S24(&bs24), 2, 5, false);
+
+        let bf64 = make_planar_buf(&[
+            vec![-1.0_f64, 0.0, 1.0, 1.0 / 3.0],
+            vec![0.5_f64, -0.0, -0.25, -2.0 / 7.0],
+        ]);
+        assert_planar_matches_reference("f64", &GenericAudioBufferRef::F64(&bf64), 2, 4, false);
+    }
+
     #[test]
     fn a_stated_frame_count_is_held_to_the_clip_bytes_and_the_decoded_bound() {
         use symphonia::core::audio::Channels;
