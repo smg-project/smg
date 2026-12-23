@@ -3235,6 +3235,13 @@ impl Admitted {
         load || self.trues_at(at)
     }
 
+    pub(crate) fn sizes_prefill_sends_at(&self, at: u32) -> bool {
+        let ok = |r: &LoadLimitRule| r.pool == 0 && (r.terms.sizes_sends() || r.left.is_some());
+        let list = &self.admissions;
+        self.of_binding(at)
+            .is_some_and(|i| list.get(i).is_some_and(|a| a.rules.iter().any(ok)))
+    }
+
     #[cfg(feature = "follower")]
     pub(crate) fn held_wait(&self, admission: usize, priority: i32) -> Option<Duration> {
         let of = self.admissions.get(admission)?;

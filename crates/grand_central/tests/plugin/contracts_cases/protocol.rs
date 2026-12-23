@@ -1247,6 +1247,8 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("last_applied_term", 5, Type::Uint64),
             ("settings_digest", 6, Type::Bytes),
             ("rate_limit_copies", 7, Type::Bool),
+            ("last_applied_acquired_at_micros", 8, Type::Uint64),
+            ("last_applied_acquired_by", 9, Type::String),
         ],
     ),
     (

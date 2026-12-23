@@ -26,20 +26,24 @@ use tokio::{
     time::{self, Instant},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{service::Routes, transport::Server};
+use tonic::{
+    service::Routes,
+    transport::{server::TcpIncoming, Identity, Server, ServerTlsConfig},
+};
 
 use super::{
     ending, framed, grpc, held, leads, not_leader, owner, quiet, settings, snapshot, welcome,
-    Frames, Served,
+    Authority, Frames, Served,
 };
 use crate::{
     service::{
-        client::Link,
+        client::{Link, ANSWER_WAIT},
+        controller::tls::install_crypto_provider,
         proto,
         protocol::{PRINCIPAL_ENTRY, WATCH_LEAD_LOST},
         worker_follower::{
-            part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings, FIRST_RETRY,
-            MAX_RETRY, QUICK_FOR, QUICK_RETRY,
+            part_of, run, spawned, Cells, LinkKeeper, PemFile, Tls, Waits, WorkerFollowerSettings,
+            FAILED_COOLDOWN, FIRST_RETRY, MAX_RETRY, MULTI_DIAL_WAIT, QUICK_FOR, QUICK_RETRY,
         },
     },
     store::MemoryStore,
@@ -49,13 +53,29 @@ const LONG: Duration = Duration::from_secs(600);
 
 const LET_GO: Duration = Duration::from_secs(60);
 
+#[derive(Debug)]
+struct RetryEvent {
+    at: Instant,
+    address: String,
+    error: String,
+    skipped: Option<String>,
+}
+
 #[derive(Clone, Default)]
-struct Said(Arc<AtomicU64>);
+struct Said {
+    delay: Arc<AtomicU64>,
+    skipped: Arc<Mutex<Vec<String>>>,
+    retries: Option<mpsc::UnboundedSender<RetryEvent>>,
+}
 
 impl Said {
     fn take(&self) -> Option<Duration> {
-        let nanos = self.0.swap(0, Relaxed).checked_sub(1)?;
+        let nanos = self.delay.swap(0, Relaxed).checked_sub(1)?;
         Some(Duration::from_nanos(nanos))
+    }
+
+    fn skipped(&self) -> Vec<String> {
+        self.skipped.lock().clone()
     }
 }
 
@@ -69,17 +89,48 @@ impl tracing::Subscriber for Said {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        struct Delay<'a>(&'a AtomicU64);
+        #[derive(Default)]
+        struct Fields {
+            address: String,
+            error: String,
+            delay: Option<String>,
+            skipped: Option<String>,
+        }
 
-        impl tracing::field::Visit for Delay<'_> {
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "address" => self.address = value.to_owned(),
+                    "skipped" => self.skipped = Some(value.to_owned()),
+                    _ => {}
+                }
+            }
+
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-                if field.name() == "delay" {
-                    self.0.store(spoken(&format!("{value:?}")) + 1, Relaxed);
+                match field.name() {
+                    "error" => self.error = format!("{value:?}"),
+                    "delay" => self.delay = Some(format!("{value:?}")),
+                    _ => {}
                 }
             }
         }
 
-        event.record(&mut Delay(&self.0));
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if let Some(skipped) = &fields.skipped {
+            self.skipped.lock().push(skipped.clone());
+        }
+        if let Some(delay) = fields.delay {
+            self.delay.store(spoken(&delay) + 1, Relaxed);
+            if let Some(retries) = &self.retries {
+                let _ = retries.send(RetryEvent {
+                    at: Instant::now(),
+                    address: fields.address,
+                    error: fields.error,
+                    skipped: fields.skipped,
+                });
+            }
+        }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -155,7 +206,19 @@ struct Hearing {
 
 impl Hearing {
     fn start() -> Self {
-        let said = Said::default();
+        Self::with_said(Said::default())
+    }
+
+    fn recording_retries() -> (Self, mpsc::UnboundedReceiver<RetryEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let said = Said {
+            retries: Some(tx),
+            ..Said::default()
+        };
+        (Self::with_said(said), rx)
+    }
+
+    fn with_said(said: Said) -> Self {
         let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let heard = tracing::subscriber::set_default(said.clone());
         Self {
@@ -188,6 +251,10 @@ impl Hearing {
             cells: Cells::default(),
         }
     }
+
+    fn skipped(&self) -> Vec<String> {
+        self.said.skipped()
+    }
 }
 
 async fn settled(keeper: &LinkKeeper) {
@@ -201,6 +268,7 @@ async fn settled(keeper: &LinkKeeper) {
 enum Dial {
     Welcomes,
     Refuses,
+    Names(SocketAddr),
     /// Drop each accepted connection to simulate an unreachable replica without risking
     /// another process taking the port on rebind.
     Dead,
@@ -260,15 +328,15 @@ struct Replica {
 }
 
 impl Replica {
-    async fn start(dial: fn(usize) -> Dial) -> Self {
+    async fn start(dial: impl FnMut(usize) -> Dial + Send + 'static) -> Self {
         Self::taking(dial, first_places, None).await
     }
 
-    async fn watched(dial: fn(usize) -> Dial, watch: Watch) -> Self {
+    async fn watched(dial: impl FnMut(usize) -> Dial + Send + 'static, watch: Watch) -> Self {
         Self::taking(dial, watch, None).await
     }
 
-    async fn late(dial: fn(usize) -> Dial) -> Self {
+    async fn late(dial: impl FnMut(usize) -> Dial + Send + 'static) -> Self {
         let (say, word) = mpsc::channel(1);
         std::thread::spawn(move || {
             while !matches!(say.try_send(()), Err(TrySendError::Closed(()))) {
@@ -279,7 +347,7 @@ impl Replica {
     }
 
     async fn taking(
-        dial: fn(usize) -> Dial,
+        mut dial: impl FnMut(usize) -> Dial + Send + 'static,
         watch: Watch,
         mut word: Option<mpsc::Receiver<()>>,
     ) -> Self {
@@ -350,6 +418,7 @@ impl Replica {
                             opened.send(frames).unwrap();
                             response
                         }
+                        Dial::Names(leader) => grpc([not_leader(leader)], "9"),
                         Dial::Refuses | Dial::Dead => grpc([names_nobody()], "9"),
                     };
                 }
@@ -745,4 +814,375 @@ async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
     let _welcomed = replica.session().await;
     assert!(replica.sessions.try_recv().is_err(), "one session alone");
     keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_skips_the_dead_address_when_rotating_to_peers() {
+    let hearing = Hearing::start();
+    let mut dead = Replica::start(|_| Dial::Dead).await;
+    let dead_addr = dead.address;
+    let mut standby = Replica::start(move |turn| match turn {
+        0 => Dial::Names(dead_addr),
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let addresses = format!("{},{}", standby.address, dead.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let start = standby.dial().await;
+    assert_eq!(
+        dead.dial().await,
+        start,
+        "initial redirect dials named leader"
+    );
+    assert_eq!(
+        standby.watch().await - start,
+        FIRST_RETRY,
+        "next dial skips dead and goes straight to standby"
+    );
+    settled(&keeper).await;
+    assert!(
+        dead.dials.try_recv().is_err(),
+        "dead address is not redialed after redirect failure"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_redirect_to_a_recently_failed_leader_is_skipped_until_standby_leads() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Welcomes,
+        _ => Dial::Dead,
+    })
+    .await;
+    let leader_addr = leader.address;
+    let mut standby = Replica::start(move |turn| {
+        if turn < 3 {
+            Dial::Names(leader_addr)
+        } else {
+            Dial::Welcomes
+        }
+    })
+    .await;
+    let addresses = format!("{},{}", leader.address, standby.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = leader.session().await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
+    let lost = Instant::now();
+    session.send(Ok(ending("14"))).unwrap();
+
+    let welcomed = standby.watch().await;
+    let expected = Duration::from_millis(1_750) + QUICK_RETRY + part_of("test-gateway");
+    assert_eq!(
+        welcomed.duration_since(lost),
+        expected,
+        "retries stay on standby without burning dials on the failed leader"
+    );
+    assert_eq!(
+        leader.dial().await.duration_since(lost),
+        FIRST_RETRY,
+        "at most one redirect probe dial to the dead leader starts the cooldown"
+    );
+    assert!(
+        leader.dials.try_recv().is_err(),
+        "failed leader is not redialed while in cooldown"
+    );
+    assert!(
+        hearing
+            .skipped()
+            .iter()
+            .any(|addr| addr == &leader_addr.to_string()),
+        "cooldown-filtered redirect logs skipped target: {:?}",
+        hearing.skipped()
+    );
+    let _standby_session = standby.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_leader_reconnects_through_redirect_after_a_session_drop() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|_| Dial::Welcomes).await;
+    let leader_addr = leader.address;
+    let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
+    let addresses = format!("{},{}", leader.address, standby.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = leader.session().await;
+    leader.watch().await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
+    let lost = Instant::now();
+    session.send(Ok(ending("14"))).unwrap();
+
+    let resumed = leader.watch().await;
+    assert_eq!(
+        resumed.duration_since(lost),
+        FIRST_RETRY,
+        "healthy leader reconnects via standby redirect instead of waiting out cooldown"
+    );
+    let _next = leader.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_ending_before_watch_progress_keeps_unrelated_failed_peers_in_cooldown() {
+    let hearing = Hearing::start();
+    let mut dead = Replica::start(|_| Dial::Dead).await;
+    let mut leader = Replica::watched(
+        |_| Dial::Welcomes,
+        |turn| {
+            if turn == 0 {
+                quiet()
+            } else {
+                grpc([snapshot(7, true)], "")
+            }
+        },
+    )
+    .await;
+    let addresses = format!("{},{}", dead.address, leader.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let t0 = dead.dial().await;
+    let first = leader.session().await;
+    leader.watch().await;
+    first.send(Ok(ending("14"))).unwrap();
+
+    assert_eq!(
+        leader.watch().await - t0,
+        FIRST_RETRY * 3,
+        "retry stays on leader and skips dead peer until watch makes progress"
+    );
+    settled(&keeper).await;
+    assert!(
+        dead.dials.try_recv().is_err(),
+        "dead peer is not redialed after a session ends before watch progress"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_welcomed_session_not_leader_follows_a_recently_failed_peer_that_took_over() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let mut handed_over = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let addresses = format!("{},{}", leader.address, handed_over.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = handed_over.session().await;
+    let opened = handed_over.watch().await;
+    let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
+    session.send(Ok(frame)).unwrap();
+
+    assert_eq!(
+        leader.watch().await,
+        opened,
+        "a welcomed session's NotLeader names a newer-term leader and is followed at once"
+    );
+    settled(&keeper).await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_failed_and_single_endpoint_lists_recover_with_backoff() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|turn| if turn < 2 { Dial::Dead } else { Dial::Welcomes }).await;
+    let mut second = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let addresses = format!("{},{}", first.address, second.address);
+    let multi = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(multi);
+
+    let t0 = first.dial().await;
+    assert_eq!(second.dial().await - t0, FIRST_RETRY);
+    assert_eq!(first.dial().await - t0, FIRST_RETRY * 3);
+    assert_eq!(second.watch().await - t0, FIRST_RETRY * 7);
+    settled(&keeper).await;
+    keeper.stop().await;
+
+    let mut only = Replica::start(|turn| if turn < 2 { Dial::Dead } else { Dial::Welcomes }).await;
+    let single = hearing.keeping(settings(only.address));
+    let s0 = only.dial().await;
+    assert_eq!(only.dial().await - s0, FIRST_RETRY);
+    assert_eq!(only.watch().await - s0, FIRST_RETRY * 3);
+    settled(&single).await;
+    single.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_is_followed_again_after_the_cooldown_expires() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let leader_addr = leader.address;
+    let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
+    let keeper = hearing.keeping(settings(standby.address));
+
+    let first_dead = leader.dial().await;
+    let recovered = leader.watch().await.duration_since(first_dead);
+    assert!(
+        (FAILED_COOLDOWN..FAILED_COOLDOWN + QUICK_RETRY).contains(&recovered),
+        "the redirect is followed again within one quick retry of the cooldown's end: {recovered:?}"
+    );
+    settled(&keeper).await;
+    keeper.stop().await;
+}
+
+async fn advance_to_retry(retries: &mut mpsc::UnboundedReceiver<RetryEvent>) -> RetryEvent {
+    for _ in 0..20 {
+        if let Ok(event) = retries.try_recv() {
+            return event;
+        }
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("dial did not time out within 10s of virtual time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let (server, server_key) = authority.issue("controller");
+    let server_tls = ServerTlsConfig::new().identity(Identity::from_pem(server, server_key));
+
+    let hung = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung_addr = hung.local_addr().unwrap();
+    let standby_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let standby_addr = standby_socket.local_addr().unwrap();
+    let standby_hits = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new().fallback({
+        let standby_hits = Arc::clone(&standby_hits);
+        move |request: HttpRequest| {
+            let standby_hits = Arc::clone(&standby_hits);
+            async move {
+                if request.uri().path().ends_with("/Leader") {
+                    return grpc([leads()], "0");
+                }
+                assert!(request.uri().path().ends_with("/Session"));
+                standby_hits.fetch_add(1, Relaxed);
+                grpc([not_leader(hung_addr)], "9")
+            }
+        }
+    });
+    let mut served = Served::new();
+    served.spawn(
+        Server::builder()
+            .tls_config(server_tls)
+            .unwrap()
+            .add_routes(Routes::from(routes))
+            .serve_with_incoming(TcpIncoming::from(standby_socket).with_nodelay(Some(true))),
+    );
+
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let (hearing, mut retries) = Hearing::recording_retries();
+    let dial = WorkerFollowerSettings::of(
+        format!("{hung_addr},{standby_addr}"),
+        Some(tls),
+        "gw".to_owned(),
+    );
+    let started = Instant::now();
+    let keeper = hearing.keeping(dial);
+
+    let _first = time::timeout(LONG, hung.accept()).await.unwrap().unwrap();
+    let first_retry = advance_to_retry(&mut retries).await;
+    assert_eq!(first_retry.address, hung_addr.to_string());
+    assert!(
+        first_retry
+            .error
+            .contains(&format!("no answer within {MULTI_DIAL_WAIT:?}: the dial")),
+        "first rotation pick with healthy standby uses MULTI_DIAL_WAIT: {first_retry:?}"
+    );
+    assert_eq!(
+        first_retry.at.duration_since(started),
+        MULTI_DIAL_WAIT,
+        "first dial times out at MULTI_DIAL_WAIT without real-time drift"
+    );
+
+    let deadline = first_retry.at + FAILED_COOLDOWN + QUICK_RETRY * 2;
+    let mut skips = 0usize;
+    let (second_at, _second) = loop {
+        tokio::select! {
+            biased;
+            event = retries.recv() => {
+                let event = event.expect("subscriber lives");
+                assert_eq!(event.address, standby_addr.to_string());
+                assert_eq!(
+                    event.skipped.as_deref(),
+                    Some(hung_addr.to_string().as_str()),
+                    "standby redirect to cooling hung leader must be skipped: {event:?}"
+                );
+                skips += 1;
+                assert!(
+                    skips <= 5,
+                    "the keeper never dials the hung leader again: {skips} skipped redirects"
+                );
+            }
+            accepted = hung.accept() => {
+                let (stream, _) = accepted.unwrap();
+                break (Instant::now(), stream);
+            }
+            () = time::sleep_until(deadline) => {
+                panic!(
+                    "rotation did not dial hung leader within {:?} of first retry ({skips} skipped redirects)",
+                    deadline.duration_since(first_retry.at)
+                );
+            }
+        }
+    };
+    assert_eq!(
+        skips, 5,
+        "standby skips every redirect throughout the 5s cooldown with deterministic virtual time"
+    );
+    assert_eq!(standby_hits.load(Relaxed), 5);
+    assert_eq!(
+        second_at.duration_since(first_retry.at),
+        FIRST_RETRY * 3 + QUICK_RETRY * 4 + part_of("gw"),
+        "rotation returns to hung leader on the first wake after cooldown expires"
+    );
+
+    let second_retry = advance_to_retry(&mut retries).await;
+    keeper.stop().await;
+
+    assert_eq!(second_retry.address, hung_addr.to_string());
+    assert!(
+        second_retry
+            .error
+            .contains(&format!("no answer within {ANSWER_WAIT:?}: the dial")),
+        "next rotation pick after short-dial timeout uses ANSWER_WAIT even with healthy standby: {second_retry:?}"
+    );
+    assert_eq!(
+        second_retry.at.duration_since(second_at),
+        ANSWER_WAIT,
+        "upgraded rotation dial waits full ANSWER_WAIT"
+    );
 }
