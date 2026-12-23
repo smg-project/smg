@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::{cell::RefCell, cmp::Ordering, iter, mem, time::Instant};
+use std::{cell::RefCell, cmp::Ordering, iter, mem, sync::Arc, time::Instant};
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -91,51 +91,89 @@ enum WalkMode {
 }
 
 #[derive(Debug)]
-struct PoolRing {
-    ring: Ring,
-    /// Candidate row for each member of `ring` (in `ring.members` rising `WorkerId` order).
-    rows: Box<[u32]>,
+struct SubRing {
+    members: Box<[WorkerId]>,
+    entries: Box<[(u64, u32)]>,
+    buckets: Box<[u32]>,
+    bucket_shift: u8,
 }
 
-impl PoolRing {
-    fn of(ring: &Ring, rows: impl Iterator<Item = (WorkerId, u32)>) -> Option<Box<Self>> {
-        let mut pairs: Vec<(WorkerId, u32, u32)> = rows
-            .enumerate()
-            .filter_map(|(row, (id, _))| {
-                let at = ring.member_index(id)?;
-                Some((id, row as u32, ring.keys[at as usize]))
-            })
-            .collect();
-        let mut sub = Ring::new();
-        sub.add_many(pairs.iter().map(|&(id, _, key)| (id, key)));
-        if sub.len() != pairs.len() {
-            return None;
+#[derive(Clone, Copy)]
+struct RingView<'a> {
+    members: &'a [WorkerId],
+    entries: &'a [(u64, u32)],
+    buckets: &'a [u32],
+    bucket_shift: u8,
+}
+
+impl SubRing {
+    fn of_subset(
+        ring: &Ring,
+        with_rows: bool,
+        rows_iter: impl Iterator<Item = (WorkerId, u32)>,
+        len: usize,
+    ) -> Option<(Arc<Self>, Box<[u32]>)> {
+        let mut remap = vec![FREE; ring.members.len()];
+        for (row, (id, _)) in rows_iter.enumerate() {
+            let at = ring.member_index(id)? as usize;
+            let row = u32::try_from(row).ok().filter(|&r| r != FREE)?;
+            if mem::replace(&mut remap[at], row) != FREE {
+                return None;
+            }
         }
-        pairs.sort_unstable_by_key(|&(id, _, _)| id);
-        let rows: Box<[u32]> = pairs.into_iter().map(|(_, row, _)| row).collect();
-        sub.index = FxHashMap::default();
-        sub.keys = Vec::new();
-        Some(Box::new(Self { ring: sub, rows }))
+        let mut members = Vec::with_capacity(len);
+        let mut rows = Vec::with_capacity(if with_rows { len } else { 0 });
+        for (at, slot) in remap.iter_mut().enumerate() {
+            if *slot != FREE {
+                if with_rows {
+                    rows.push(*slot);
+                }
+                *slot = members.len() as u32;
+                members.push(ring.members[at]);
+            }
+        }
+        let rows = rows.into_boxed_slice();
+        if let Some(sub) = ring
+            .shown
+            .iter()
+            .find_map(|e| e.ring.as_ref().filter(|s| *s.members == *members))
+        {
+            return Some((Arc::clone(sub), rows));
+        }
+        let mut entries = Vec::with_capacity(len.saturating_mul(VIRTUAL_NODES as usize));
+        for &(p, m) in &ring.entries {
+            if remap[m as usize] != FREE {
+                entries.push((p, remap[m as usize]));
+            }
+        }
+        let mut buckets = Vec::new();
+        let bucket_shift = Ring::build_buckets(&entries, &mut buckets);
+        let sub = Self {
+            members: members.into(),
+            entries: entries.into(),
+            buckets: buckets.into(),
+            bucket_shift,
+        };
+        Some((Arc::new(sub), rows))
+    }
+
+    fn view(&self) -> RingView<'_> {
+        RingView {
+            members: &self.members,
+            entries: &self.entries,
+            buckets: &self.buckets,
+            bucket_shift: self.bucket_shift,
+        }
     }
 }
 
 #[derive(Debug)]
 struct ShownPool {
-    number: u32,
+    key: (u32, u64),
     mode: WalkMode,
     len: usize,
-    ring: Option<Box<PoolRing>>,
-}
-
-impl ShownPool {
-    fn walkable(&self, candidates_len: usize, places: Option<&FxHashMap<WorkerId, u32>>) -> bool {
-        self.len == candidates_len
-            && match self.mode {
-                WalkMode::None => false,
-                WalkMode::Ordered => true,
-                WalkMode::ByPlaces => places.is_some(),
-            }
-    }
+    ring: Option<Arc<SubRing>>,
+    rows: Box<[u32]>,
 }
 
 /// Members stand at positions hashed from the stable key, so every replica places a key alike;
@@ -143,7 +181,6 @@ impl ShownPool {
 #[derive(Debug, Default)]
 pub struct Ring {
     members: Vec<WorkerId>,
-    keys: Vec<u32>,
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
     entries: Vec<(u64, u32)>,
@@ -155,10 +192,6 @@ pub struct Ring {
     fence: RetiredWorkers,
     shown: Vec<ShownPool>,
     shown_epoch: u64,
-    #[cfg(test)]
-    shown_by: Vec<u32>,
-    #[cfg(test)]
-    shown_many: bool,
 }
 
 /// Cap bucket directory at 1 Mi slots (4 MiB) for very large fleets.
@@ -166,12 +199,6 @@ const MAX_BUCKETS: usize = 1 << 20;
 
 /// The most entries a lookup scans in order; a larger bucket is binary searched.
 const MAX_SCAN: usize = 8;
-
-#[cfg(test)]
-const NO_POOL: u32 = u32::MAX;
-
-#[cfg(test)]
-const MANY_POOLS: u32 = u32::MAX - 1;
 
 impl Ring {
     pub fn new() -> Self {
@@ -226,22 +253,20 @@ impl Ring {
         if joiners.is_empty() {
             return 0;
         }
+        self.promote_full_shown();
         joiners.sort_by_key(|&(id, _)| id);
         joiners.dedup_by_key(|&mut (id, _)| id);
         let stood = mem::take(&mut self.members);
-        let stood_keys = mem::take(&mut self.keys);
         self.members.reserve(stood.len() + joiners.len());
-        self.keys.reserve(stood_keys.len() + joiners.len());
         let mut to = Vec::with_capacity(stood.len());
         let mut fresh: Vec<(u64, u32)> = Vec::with_capacity(joiners.len() * VIRTUAL_NODES as usize);
         let mut waiting = joiners.iter().peekable();
-        for (id, old_key) in stood.into_iter().zip(stood_keys) {
+        for id in stood {
             while let Some(&(joiner, key)) = waiting.next_if(|&&(joiner, _)| joiner < id) {
                 self.join(joiner, key, &mut fresh);
             }
             to.push(self.members.len() as u32);
             self.members.push(id);
-            self.keys.push(old_key);
         }
         for &(joiner, key) in waiting {
             self.join(joiner, key, &mut fresh);
@@ -253,14 +278,6 @@ impl Ring {
             .count();
         for (at, &id) in self.members.iter().enumerate().skip(ahead) {
             self.index.insert(id, at as u32);
-        }
-        #[cfg(test)]
-        if !self.shown_by.is_empty() {
-            let mut marks = vec![NO_POOL; self.members.len()];
-            for (&mark, &at) in self.shown_by.iter().zip(&to) {
-                marks[at as usize] = mark;
-            }
-            self.shown_by = marks;
         }
         fresh.sort_unstable();
         // A member's new index rises with its old one, so renaming keeps the entries' order.
@@ -284,30 +301,52 @@ impl Ring {
         joiners.len()
     }
 
+    fn promote_full_shown(&mut self) {
+        let full = self.members.len();
+        let need = |e: &ShownPool| e.mode != WalkMode::None && e.ring.is_none() && e.len == full;
+        if full == 0 || !self.shown.iter().any(need) {
+            return;
+        }
+        let shared = Arc::new(SubRing {
+            members: self.members.clone().into(),
+            entries: self.entries.clone().into(),
+            buckets: self.buckets.clone().into(),
+            bucket_shift: self.bucket_shift,
+        });
+        self.shown
+            .iter_mut()
+            .filter(|e| need(e))
+            .for_each(|e| e.ring = Some(Arc::clone(&shared)));
+    }
+
     fn rebuild_buckets(&mut self) {
-        let len = self.entries.len();
+        self.bucket_shift = Self::build_buckets(&self.entries, &mut self.buckets);
+    }
+
+    fn build_buckets(entries: &[(u64, u32)], buckets: &mut Vec<u32>) -> u8 {
+        let len = entries.len();
         if len == 0 || len > u32::MAX as usize {
-            return self.buckets.clear();
+            buckets.clear();
+            return 0;
         }
         let count = (len / 2).max(2).next_power_of_two().clamp(2, MAX_BUCKETS);
         let shift = 64 - count.trailing_zeros() as u8;
-        self.bucket_shift = shift;
-        self.buckets.resize(count + 1, len as u32);
+        buckets.resize(count + 1, len as u32);
         let mut b = 0;
-        for (i, &(p, _)) in self.entries.iter().enumerate() {
+        for (i, &(p, _)) in entries.iter().enumerate() {
             let end = (p >> shift) as usize + 1;
             if end > b {
-                self.buckets[b..end].fill(i as u32);
+                buckets[b..end].fill(i as u32);
                 b = end;
             }
         }
-        self.buckets[b..].fill(len as u32);
+        buckets[b..].fill(len as u32);
+        shift
     }
 
     fn join(&mut self, id: WorkerId, key: u32, fresh: &mut Vec<(u64, u32)>) {
         let member = self.members.len() as u32;
         self.members.push(id);
-        self.keys.push(key);
         fresh.extend((0..VIRTUAL_NODES).map(|vnode| (position(key, vnode), member)));
     }
 
@@ -342,107 +381,66 @@ impl Ring {
         } else {
             WalkMode::None
         };
-        self.show_mode(epoch, pool, mode, members, now);
+        self.show_mode(epoch, (pool, 0), mode, members, now);
     }
 
     fn show_mode(
         &mut self,
         epoch: u64,
-        pool: u32,
-        mode: WalkMode,
+        key: (u32, u64),
+        mut mode: WalkMode,
         members: impl Iterator<Item = (WorkerId, u32)> + Clone,
         now: Instant,
     ) {
-        self.learn(members.clone(), now);
-        #[cfg(test)]
-        let rows = members.clone();
-        let for_sub = members.clone();
-        let mut len = 0usize;
-        let mut every = true;
-        for (id, _) in members {
-            len += 1;
-            every &= self.contains(id);
-        }
-        let mode = if every { mode } else { WalkMode::None };
-        if epoch < self.shown_epoch {
-            return;
-        }
         if epoch > self.shown_epoch {
             self.forget_shown();
             self.shown_epoch = epoch;
         }
-        let existing = self.shown.binary_search_by_key(&pool, |entry| entry.number);
-        if let Ok(at) = existing {
-            let entry = &self.shown[at];
-            if entry.mode == mode
-                && entry.len == len
-                && entry.ring.is_some()
-                && mode != WalkMode::None
-                && len < self.members.len()
+        self.learn(members.clone(), now);
+        if epoch < self.shown_epoch {
+            return;
+        }
+        let (mut len, mut every, mut prev) = (0usize, true, None);
+        for (id, _) in members.clone() {
+            len += 1;
+            every &=
+                self.contains(id) && (mode != WalkMode::Ordered || prev.is_none_or(|p| p < id));
+            prev = Some(id);
+        }
+        if !every || len > self.members.len() {
+            mode = WalkMode::None;
+        }
+        let (mut ring, mut rows) = (None, Box::default());
+        if mode != WalkMode::None && len > 0 && len < self.members.len() {
+            if let Some((sub, sub_rows)) =
+                SubRing::of_subset(self, mode == WalkMode::ByPlaces, members, len)
             {
-                return;
+                (ring, rows) = (Some(sub), sub_rows);
+            } else {
+                mode = WalkMode::None;
             }
         }
-        let ring = (mode != WalkMode::None && len > 0 && len < self.members.len())
-            .then(|| PoolRing::of(self, for_sub))
-            .flatten()
-            .filter(|sub| sub.ring.len() == len);
         let shown = ShownPool {
-            number: pool,
+            key,
             mode,
             len,
             ring,
+            rows,
         };
-        match existing {
+        match self.shown.binary_search_by_key(&key, |e| e.key) {
             Ok(at) => self.shown[at] = shown,
             Err(at) => self.shown.insert(at, shown),
-        }
-        #[cfg(test)]
-        let skip_marks = mode == WalkMode::None;
-        #[cfg(test)]
-        if skip_marks {
-            return;
-        }
-        #[cfg(test)]
-        self.shown_by.resize(self.members.len(), NO_POOL);
-        #[cfg(test)]
-        let mark = pool.min(MANY_POOLS);
-        #[cfg(test)]
-        for (id, _) in rows {
-            if let Some(member) = self.member_index(id) {
-                let by = &mut self.shown_by[member as usize];
-                *by = if *by == NO_POOL || *by == mark {
-                    mark
-                } else {
-                    MANY_POOLS
-                };
-                self.shown_many |= *by == MANY_POOLS;
-            }
         }
     }
 
     fn forget_shown(&mut self) {
         self.shown.clear();
-        #[cfg(test)]
-        self.shown_by.clear();
-        #[cfg(test)]
-        {
-            self.shown_many = false;
-        }
     }
 
-    #[cfg(test)]
-    fn marks(&self) -> (&[u32], bool) {
-        (&self.shown_by, self.shown_many)
-    }
-
-    fn shown_slot(&self, epoch: u64, pool: u32) -> Option<usize> {
-        if epoch != self.shown_epoch {
-            return None;
-        }
-        self.shown
-            .binary_search_by_key(&pool, |entry| entry.number)
-            .ok()
+    fn shown_slot(&self, epoch: u64, key: (u32, u64)) -> Option<usize> {
+        (epoch == self.shown_epoch)
+            .then(|| self.shown.binary_search_by_key(&key, |e| e.key).ok())
+            .flatten()
     }
 
     /// Whether a walk may find the rows of pool `pool` under `epoch`, as [`Ring::show`] noted it;
@@ -452,7 +450,7 @@ impl Ring {
             Ordering::Less => Some(false),
             Ordering::Greater => None,
             Ordering::Equal => self
-                .shown_slot(epoch, pool)
+                .shown_slot(epoch, (pool, 0))
                 .map(|at| self.shown[at].mode != WalkMode::None),
         }
     }
@@ -478,7 +476,6 @@ impl Ring {
             return false;
         };
         self.members.remove(gone as usize);
-        self.keys.remove(gone as usize);
         let mut kept = 0;
         for at in 0..self.entries.len() {
             let (position, member) = self.entries[at];
@@ -556,11 +553,6 @@ impl Ring {
                     at += 1;
                     to[at - 1] != LEFT
                 });
-                let mut at = 0;
-                self.keys.retain(|_| {
-                    at += 1;
-                    to[at - 1] != LEFT
-                });
                 for &id in &gone {
                     self.fence.retire(id, now);
                 }
@@ -569,6 +561,21 @@ impl Ring {
         }
     }
 
+    fn view(&self) -> RingView<'_> {
+        RingView {
+            members: &self.members,
+            entries: &self.entries,
+            buckets: &self.buckets,
+            bucket_shift: self.bucket_shift,
+        }
+    }
+
+    fn around(&self, key: u64) -> impl Iterator<Item = u32> + '_ {
+        self.view().around(key)
+    }
+}
+
+impl<'a> RingView<'a> {
     #[inline(always)]
     fn start_of(&self, at: u64) -> usize {
         if self.buckets.last().copied() != Some(self.entries.len() as u32) {
@@ -587,13 +594,15 @@ impl Ring {
         }
     }
 
-    fn around(&self, key: u64) -> impl Iterator<Item = u32> + '_ {
+    fn around(self, key: u64) -> impl Iterator<Item = u32> + 'a {
         let at = key_position(key);
         let start = self.start_of(at);
         let (before, from) = self.entries.split_at(start);
         from.iter().chain(before).map(|&(_, member)| member)
     }
+}
 
+impl Ring {
     /// Walk clockwise from the key's position once around, showing `visit` each entry's member
     /// until it takes one or stops.
     pub fn walk<T>(&self, key: u64, visit: impl FnMut(u32) -> WalkStep<T>) -> Option<T> {
@@ -677,57 +686,17 @@ impl ConsistentHash {
 
     #[cold]
     #[inline(never)]
-    fn learn(
-        &self,
-        epoch: u64,
-        pool: u32,
-        candidates: &[Candidate],
-        places: Option<&FxHashMap<WorkerId, u32>>,
-    ) {
+    fn learn(&self, epoch: u64, key: (u32, u64), candidates: &[Candidate], has_places: bool) {
         let ordered = candidates.windows(2).all(|pair| pair[0].id < pair[1].id);
-        let by_places = !ordered
-            && places.is_some_and(|places| {
-                places.len() == candidates.len()
-                    && candidates
-                        .iter()
-                        .enumerate()
-                        .all(|(row, c)| places.get(&c.id).copied() == Some(row as u32))
-            });
-        let mode = if ordered {
-            WalkMode::Ordered
-        } else if by_places {
-            WalkMode::ByPlaces
-        } else {
-            WalkMode::None
-        };
         let rows = candidates.iter().map(|row| (row.id, row.key));
-        let now = Instant::now();
-        self.ring.write().show_mode(epoch, pool, mode, rows, now);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn ensure_pool_ring(&self, epoch: u64, pool: u32, candidates: &[Candidate]) {
-        let mut ring = self.ring.write();
-        let Some(at) = ring.shown_slot(epoch, pool) else {
-            return;
+        let mode = match (ordered, has_places) {
+            (true, _) => WalkMode::Ordered,
+            (false, true) => WalkMode::ByPlaces,
+            (false, false) => WalkMode::None,
         };
-        let entry = &ring.shown[at];
-        if entry.mode == WalkMode::None
-            || entry.len != candidates.len()
-            || entry.ring.is_some()
-            || candidates.len() >= ring.members.len()
-        {
-            return;
-        }
-        if !candidates.iter().all(|row| ring.contains(row.id)) {
-            return;
-        }
-        if let Some(sub) = PoolRing::of(&ring, candidates.iter().map(|row| (row.id, row.key))) {
-            if sub.ring.len() == candidates.len() {
-                ring.shown[at].ring = Some(sub);
-            }
-        }
+        self.ring
+            .write()
+            .show_mode(epoch, key, mode, rows, Instant::now());
     }
 
     /// Key a request with no routing key by its block hashes through the deepest of `boundaries` it
@@ -953,10 +922,10 @@ thread_local! {
 }
 
 fn walk_pool(
-    ring: &Ring,
-    rows: Option<&[u32]>,
+    ring: RingView<'_>,
+    entry: &ShownPool,
     key: u64,
-    (candidates, mode, places): (&[Candidate], WalkMode, Option<&FxHashMap<WorkerId, u32>>),
+    (candidates, places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> bool {
@@ -968,21 +937,20 @@ fn walk_pool(
         if met[..asked].contains(&member) {
             continue;
         }
-        let id = ring.member_id(member);
-        // A ring of one pool names a member by its row's position: members and rows both stand
-        // in id order. The row there is read first, its id compared.
+        let id = ring.members.get(member as usize).copied();
+        // The row is first guessed from the pool ring's hint, else from the member's index (a
+        // pool that is the whole ring stands in id order, as ordered rows do); the guess's id is
+        // compared before `places` or a search is asked.
         let row = id.and_then(|id| {
-            let hint = rows
-                .and_then(|rows| rows.get(member as usize).copied())
-                .unwrap_or(member) as usize;
+            let hint = entry.rows.get(member as usize).copied().unwrap_or(member) as usize;
             match candidates.get(hint) {
                 Some(row) if row.id == id => Some(hint),
                 _ => match places {
-                    Some(places) => {
-                        let row = *places.get(&id)? as usize;
-                        candidates.get(row).filter(|c| c.id == id).map(|_| row)
-                    }
-                    None if mode == WalkMode::Ordered => {
+                    Some(p) => p
+                        .get(&id)
+                        .map(|&r| r as usize)
+                        .filter(|&r| candidates.get(r).is_some_and(|c| c.id == id)),
+                    None if entry.mode == WalkMode::Ordered => {
                         candidates.binary_search_by_key(&id, |row| row.id).ok()
                     }
                     None => None,
@@ -1082,56 +1050,33 @@ impl Scorer for ConsistentHash {
         if pool.membership_epoch == 0 || pool.engines.is_empty() {
             return false;
         }
-        let (epoch, number) = (pool.membership_epoch, pool.engines.pool());
+        let (epoch, pool_key) = (pool.membership_epoch, (pool.engines.pool(), pool.reach));
         let places = pool.places.filter(|p| p.len() == candidates.len());
         let mut ring = self.ring.read();
         if epoch < ring.shown_epoch {
             return false;
         }
-        let mut at = match ring.shown_slot(epoch, number) {
-            Some(at) => at,
-            None => {
-                // No lock is held across the two.
-                RwLockReadGuard::unlocked(&mut ring, || {
-                    self.learn(epoch, number, candidates, places);
-                });
-                let Some(at) = ring.shown_slot(epoch, number) else {
-                    return false;
-                };
-                at
-            }
-        };
-        if !ring.shown[at].walkable(candidates.len(), places) {
-            return false;
-        }
-        if candidates.len() != ring.len() && ring.shown[at].ring.is_none() {
+        let at = ring.shown_slot(epoch, pool_key).or_else(|| {
+            // No lock is held across the two.
             RwLockReadGuard::unlocked(&mut ring, || {
-                self.ensure_pool_ring(epoch, number, candidates);
+                self.learn(epoch, pool_key, candidates, places.is_some());
             });
-            let Some(refreshed) = ring.shown_slot(epoch, number) else {
-                return false;
-            };
-            at = refreshed;
-            if !ring.shown[at].walkable(candidates.len(), places) {
-                return false;
-            }
-        }
-        let entry = &ring.shown[at];
-        let (walk_ring, rows) = if candidates.len() == ring.len() {
-            (&*ring, None)
-        } else if let Some(sub) = entry.ring.as_deref() {
-            (&sub.ring, Some(&*sub.rows))
-        } else {
+            ring.shown_slot(epoch, pool_key)
+        });
+        let Some(entry) = at.map(|at| &ring.shown[at]).filter(|e| {
+            e.len == candidates.len()
+                && (e.mode == WalkMode::Ordered
+                    || (e.mode == WalkMode::ByPlaces && places.is_some()))
+        }) else {
             return false;
         };
-        walk_pool(
-            walk_ring,
-            rows,
-            key,
-            (candidates, entry.mode, places),
-            keep,
-            kept,
-        )
+        let Some(view) = (candidates.len() == ring.len())
+            .then(|| ring.view())
+            .or_else(|| entry.ring.as_deref().map(SubRing::view))
+        else {
+            return false;
+        };
+        walk_pool(view, entry, key, (candidates, places), keep, kept)
     }
 
     fn own_by_place(

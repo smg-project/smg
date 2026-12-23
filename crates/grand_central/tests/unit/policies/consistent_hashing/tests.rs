@@ -176,7 +176,7 @@ fn an_id_named_twice_joins_under_the_key_named_first() {
 }
 
 #[test]
-fn a_mark_follows_its_member_when_a_joiner_takes_a_place_ahead_of_it() {
+fn a_shown_pool_ring_keeps_its_members_when_a_joiner_takes_an_earlier_index() {
     let now = Instant::now();
     let mut ring = Ring::new();
     let rows = |ids: &[u64]| -> Vec<(WorkerId, u32)> {
@@ -185,15 +185,38 @@ fn a_mark_follows_its_member_when_a_joiner_takes_a_place_ahead_of_it() {
             .collect()
     };
     let pools = [rows(&[1_002, 1_004]), rows(&[1_001, 1_003])];
+    ring.show(1, 0, true, pools[0].iter().copied(), now);
+    let slot0 = ring.shown_slot(1, (0, 0)).expect("pool 0 shown");
+    assert_eq!(ring.shown[slot0].mode, WalkMode::Ordered);
+    assert_eq!(ring.shown[slot0].len, 2);
+    assert!(
+        ring.shown[slot0].ring.is_none(),
+        "full ring needs no sub-ring"
+    );
+
+    ring.show(1, 1, true, pools[1].iter().copied(), now);
     for (number, pool) in pools.iter().enumerate() {
-        ring.show(1, number as u32, true, pool.iter().copied(), now);
-    }
-    let (marks, many) = ring.marks();
-    assert!(!many, "no member is a row of both pools");
-    for (number, pool) in pools.iter().enumerate() {
-        for &(id, _) in pool {
-            let member = ring.member_index(id).expect("a member");
-            assert_eq!(marks[member as usize], number as u32, "{id:?}");
+        let slot = ring.shown_slot(1, (number as u32, 0)).expect("pool shown");
+        let entry = &ring.shown[slot];
+        assert_eq!(entry.mode, WalkMode::Ordered);
+        assert_eq!(entry.len, pool.len());
+        let sub = entry.ring.as_deref().expect("subset pool has a sub-ring");
+        let expected_ids: Vec<WorkerId> = pool.iter().map(|&(id, _)| id).collect();
+        assert_eq!(&*sub.members, expected_ids.as_slice());
+
+        let mut standalone = Ring::new();
+        standalone.add_many(pool.iter().copied());
+        for key in 1..=64u64 {
+            let sub_owner = sub
+                .view()
+                .around(key)
+                .next()
+                .map(|m| sub.members[m as usize]);
+            assert_eq!(
+                sub_owner,
+                owner_of(&standalone, key),
+                "pool {number} key {key}"
+            );
         }
     }
 }
@@ -1113,25 +1136,52 @@ fn a_ring_keeps_the_pools_it_was_shown_by_number_while_their_epoch_stands() {
 }
 
 #[test]
-fn a_ring_marks_each_member_with_the_pool_that_showed_it_while_its_notes_stand() {
+fn a_ring_keeps_and_shares_shown_pool_rings_until_invalidated() {
     let now = Instant::now();
     let rows = |ids: std::ops::Range<u64>| ids.map(|n| (WorkerId(n), n as u32));
-    let by = |ring: &Ring, n: u64| {
-        let member = ring.member_index(WorkerId(n)).expect("a member");
-        let mark = ring.marks().0.get(member as usize);
-        mark.copied().unwrap_or(NO_POOL)
-    };
     let mut ring = Ring::new();
     ring.show(1, 0, true, rows(0..4), now);
-    assert!(!ring.marks().1, "no member of two pools yet");
+    ring.show(1, 1, true, rows(0..4), now);
+    for pool in [0u32, 1] {
+        let entry = &ring.shown[ring.shown_slot(1, (pool, 0)).expect("shown")];
+        assert_eq!((entry.mode, entry.len), (WalkMode::Ordered, 4));
+        assert!(entry.ring.is_none(), "full ring keeps no sub-ring");
+    }
+
     ring.show(1, 3, true, rows(2..6), now);
-    assert!(ring.marks().1, "two members of two pools");
-    assert_eq!([by(&ring, 0), by(&ring, 1)], [0, 0]);
-    assert_eq!([by(&ring, 2), by(&ring, 3)], [MANY_POOLS; 2], "of both");
-    assert_eq!([by(&ring, 4), by(&ring, 5)], [3, 3]);
+    let sub0 = ring.shown[ring.shown_slot(1, (0, 0)).expect("pool 0")]
+        .ring
+        .as_ref()
+        .expect("pool 0 promoted on add_many");
+    let sub1 = ring.shown[ring.shown_slot(1, (1, 0)).expect("pool 1")]
+        .ring
+        .as_ref()
+        .expect("pool 1 promoted on add_many");
+    assert!(
+        Arc::ptr_eq(sub0, sub1),
+        "identical full pools share one sub-ring"
+    );
+    assert_eq!(sub0.members.len(), 4);
+
+    ring.show(1, 4, true, rows(2..6), now);
+    let sub3 = ring.shown[ring.shown_slot(1, (3, 0)).expect("pool 3")]
+        .ring
+        .as_ref()
+        .expect("pool 3 sub-ring");
+    let sub4 = ring.shown[ring.shown_slot(1, (4, 0)).expect("pool 4")]
+        .ring
+        .as_ref()
+        .expect("pool 4 sub-ring");
+    assert!(
+        Arc::ptr_eq(sub3, sub4),
+        "identical subset pools share one sub-ring"
+    );
+
     ring.show(1, 7, false, rows(6..8), now);
-    ring.show(1, 0, true, rows(0..4), now);
-    assert_eq!([by(&ring, 6), by(&ring, 0)], [NO_POOL, 0]);
+    let entry7 = &ring.shown[ring.shown_slot(1, (7, 0)).expect("pool 7")];
+    assert_eq!((entry7.mode, entry7.len), (WalkMode::None, 2));
+    assert!(entry7.ring.is_none());
+
     let drops: [fn(&mut Ring, Instant); 4] = [
         |ring, now| ring.show(2, 9, true, [(WorkerId(8), 8)].into_iter(), now),
         |ring, _| ring.admit(WorkerId(100)),
@@ -1142,12 +1192,11 @@ fn a_ring_marks_each_member_with_the_pool_that_showed_it_while_its_notes_stand()
     ];
     for (epoch, dropped) in (1..).zip(drops) {
         ring.show(epoch, 0, true, rows(0..1), now);
-        assert_eq!(by(&ring, 0), 0);
+        assert!(ring.shown_slot(epoch, (0, 0)).is_some());
         dropped(&mut ring, now);
-        assert_eq!(by(&ring, 0), NO_POOL, "drop {epoch}");
-        assert!(!ring.marks().1, "drop {epoch}");
+        assert!(ring.shown_slot(epoch, (0, 0)).is_none(), "drop {epoch}");
     }
-    assert_eq!(by(&ring, 8), NO_POOL, "a member the snapshot kept");
+    assert!(ring.shown.is_empty(), "snapshot leaves no shown pool rings");
 }
 
 fn reaches(places: &[u32]) -> InOrder {
@@ -1469,8 +1518,8 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
                 ring.buckets.is_empty(),
                 "{label}: empty ring keeps no buckets"
             );
-            assert_eq!(ring.start_of(0), 0);
-            assert_eq!(ring.start_of(u64::MAX), 0);
+            assert_eq!(ring.view().start_of(0), 0);
+            assert_eq!(ring.view().start_of(u64::MAX), 0);
             return;
         }
         assert_eq!(
@@ -1485,17 +1534,17 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
         ] {
             for at in [p.saturating_sub(1), p, p.saturating_add(1)] {
                 let expected = ring.entries.partition_point(|&(e, _)| e < at);
-                assert_eq!(ring.start_of(at), expected, "{label}: at={at}");
+                assert_eq!(ring.view().start_of(at), expected, "{label}: at={at}");
             }
         }
         for at in [0u64, 1, u64::MAX - 1, u64::MAX] {
             let expected = ring.entries.partition_point(|&(e, _)| e < at);
-            assert_eq!(ring.start_of(at), expected, "{label}: edge at={at}");
+            assert_eq!(ring.view().start_of(at), expected, "{label}: edge at={at}");
         }
         for key in 1..=256u64 {
             let at = key_position(key);
             let expected = ring.entries.partition_point(|&(e, _)| e < at);
-            assert_eq!(ring.start_of(at), expected, "{label}: key={key}");
+            assert_eq!(ring.view().start_of(at), expected, "{label}: key={key}");
         }
     };
 
@@ -1519,13 +1568,17 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
     ring.rebuild_buckets();
     for at in 0..=17u64 {
         let expected = ring.entries.partition_point(|&(e, _)| e < at);
-        assert_eq!(ring.start_of(at), expected, "oversized bucket at={at}");
+        assert_eq!(
+            ring.view().start_of(at),
+            expected,
+            "oversized bucket at={at}"
+        );
     }
     ring.entries = vec![(10, 0), (u64::MAX, 0)];
     for at in [0u64, 10, 11, u64::MAX] {
         let expected = ring.entries.partition_point(|&(e, _)| e < at);
         assert_eq!(
-            ring.start_of(at),
+            ring.view().start_of(at),
             expected,
             "direct entries override at={at}"
         );
@@ -1548,70 +1601,6 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
     );
     assert_eq!(owner(&tied, 7), WorkerId(1_000));
     assert_exact(&tied, "tied-oversized-bucket");
-}
-
-#[test]
-fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
-    let make = |range: std::ops::RangeInclusive<u32>| -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
-        let rows: Vec<Candidate> = range
-            .enumerate()
-            .map(|(position, id)| Candidate {
-                position: position as u32,
-                id: WorkerId(u64::from(id)),
-                key: id,
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                ..Candidate::default()
-            })
-            .collect();
-        let n = rows.len() as u32;
-        (rows, (0..n).collect(), (1..=n).collect())
-    };
-    let scorer = ConsistentHash::new(None);
-    let (shared, rs, es) = make(1..=1024);
-    for number in [1u32, 2] {
-        let pool = PoolFacts {
-            pool_size: shared.len() as u32,
-            membership_epoch: 1,
-            engines: view::Engines::new(number, &rs, &es),
-            ..PoolFacts::default()
-        };
-        assert!(scorer.own(&keyed(1), &pool, &shared, &mut |_| true, &mut Vec::new()));
-    }
-    let (third, r3, e3) = make(1025..=2048);
-    let pool3 = PoolFacts {
-        pool_size: third.len() as u32,
-        membership_epoch: 1,
-        engines: view::Engines::new(3, &r3, &e3),
-        ..PoolFacts::default()
-    };
-    let mut kept = Vec::new();
-    assert!(
-        scorer.own(&keyed(3292), &pool3, &third, &mut |_| true, &mut kept),
-        "key 3292: healthy ordered pool must walk past DRAW_BOUND foreign MANY_POOLS misses"
-    );
-    {
-        let ring = scorer.ring();
-        let (marks, _) = ring.marks();
-        assert!(
-            ring.around(3292)
-                .take(DRAW_BOUND as usize)
-                .all(|member| marks[member as usize] == MANY_POOLS),
-            "key 3292 must meet DRAW_BOUND foreign members before pool 3's first"
-        );
-    }
-    let plain = ConsistentHash::new(None);
-    let mut expected: Vec<(f32, u32)> = scored(&plain, &keyed(3292), &third)
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, s)| s > 0.0)
-        .map(|(i, s)| (s, i as u32))
-        .collect();
-    expected.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
-    assert_eq!(kept, expected);
 }
 
 fn ranked_rows(scorer: &ConsistentHash, key: u64, rows: &[Candidate], kept: &[u32]) -> Vec<u32> {
@@ -1662,7 +1651,13 @@ fn small_pool_beside_large_many_pools_walks_zero_foreign_members() {
         };
         assert!(scorer.own(&keyed(1), &pool, &shared, &mut |_| true, &mut Vec::new()));
     }
-    assert!(scorer.ring().marks().1, "shared workers must be MANY_POOLS");
+    {
+        let ring = scorer.ring();
+        for number in [1u32, 2] {
+            let entry = &ring.shown[ring.shown_slot(1, (number, 0)).expect("shown")];
+            assert_eq!((entry.mode, entry.len), (WalkMode::Ordered, 512));
+        }
+    }
 
     let (small, r3, e3) = make_range(1001..=1004);
     let pool3 = PoolFacts {
@@ -1684,7 +1679,7 @@ fn small_pool_beside_large_many_pools_walks_zero_foreign_members() {
         let (probes, foreign) = take_walk_probes();
         assert_eq!(
             foreign, 0,
-            "key {key}: walk_pool probed {foreign} foreign MANY_POOLS members"
+            "key {key}: walk_pool probed {foreign} foreign members"
         );
         total_probes += probes;
         assert_eq!(
@@ -1754,6 +1749,27 @@ fn overlapping_pools_walk_without_foreign_scans_or_fallback() {
             "key {key}: pool 3 probed {probes} entries"
         );
         assert_eq!(kept, ranked_rows(&plain_third, key, &third, &all));
+    }
+    {
+        let ring = scorer.ring();
+        assert!(
+            ring.around(3292)
+                .take(DRAW_BOUND as usize)
+                .all(|member| ring.member_id(member).is_some_and(|id| id.0 <= 1024)),
+            "key 3292 must meet DRAW_BOUND foreign members on the shared ring before pool 3's first"
+        );
+        let sub1 = ring.shown[ring.shown_slot(1, (1, 0)).expect("pool 1")]
+            .ring
+            .as_ref()
+            .expect("pool 1 pre-promoted when pool 3 joined");
+        let sub2 = ring.shown[ring.shown_slot(1, (2, 0)).expect("pool 2")]
+            .ring
+            .as_ref()
+            .expect("pool 2 pre-promoted when pool 3 joined");
+        assert!(
+            Arc::ptr_eq(sub1, sub2),
+            "identical pools 1 and 2 share one sub-ring"
+        );
     }
 
     let pool1 = PoolFacts {
@@ -1991,11 +2007,17 @@ fn pool_rings_respect_membership_changes_key_stability_and_high_numbers() {
         ..PoolFacts::default()
     };
     kept.clear();
-    assert!(scorer.own(&keyed(11), &pool_mixed, &mixed, &mut |_| true, &mut kept));
-    let expected = ranked_rows(&scorer, 11, &mixed, &all_other);
+    assert!(scorer.own(&keyed(1), &pool_mixed, &mixed, &mut |_| true, &mut kept));
+    let expected = ranked_rows(&scorer, 1, &mixed, &all_other);
+    assert_eq!(kept[0], 0, "request 1 must select row 0 by its joined key");
     assert_eq!(
         kept, expected,
         "pool ring must use each worker's joined ring key"
+    );
+    assert_eq!(
+        ranked_rows(&ConsistentHash::new(None), 1, &mixed, &all_other)[0],
+        7,
+        "replacement key would select row 7 instead of row 0"
     );
     other[0].id = other[1].id;
     assert!(
@@ -2010,5 +2032,152 @@ fn pool_rings_respect_membership_changes_key_stability_and_high_numbers() {
             &mut Vec::new()
         ),
         "duplicate ids must not walk"
+    );
+}
+
+#[test]
+fn pool_reach_distinguishes_candidate_lists_within_one_epoch() {
+    let make_ids = |ids: &[u32]| -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
+        let rows: Vec<Candidate> = ids
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| Candidate {
+                position: position as u32,
+                id: WorkerId(u64::from(id)),
+                key: id,
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            })
+            .collect();
+        let n = rows.len() as u32;
+        (rows, (0..n).collect(), (1..=n).collect())
+    };
+    let scorer = ConsistentHash::new(None);
+    let (six, r6, e6) = make_range(1..=6);
+    for number in [1u32, 2] {
+        let pool = PoolFacts {
+            pool_size: six.len() as u32,
+            membership_epoch: 1,
+            engines: view::Engines::new(number, &r6, &e6),
+            ..PoolFacts::default()
+        };
+        assert!(scorer.own(&keyed(1), &pool, &six, &mut |_| true, &mut Vec::new()));
+    }
+    let (list_a, ra, ea) = make_ids(&[1, 2, 3, 4, 5]);
+    let (list_b, rb, eb) = make_ids(&[1, 2, 3, 4, 6]);
+    let pool_a = PoolFacts {
+        pool_size: list_a.len() as u32,
+        membership_epoch: 1,
+        reach: 1,
+        engines: view::Engines::new(3, &ra, &ea),
+        ..PoolFacts::default()
+    };
+    let pool_b = PoolFacts {
+        pool_size: list_b.len() as u32,
+        membership_epoch: 1,
+        reach: 2,
+        engines: view::Engines::new(3, &rb, &eb),
+        ..PoolFacts::default()
+    };
+    let all: Vec<u32> = (0..5).collect();
+    let plain_a = ConsistentHash::new(None);
+    let plain_b = ConsistentHash::new(None);
+
+    let mut kept_a = Vec::new();
+    take_walk_probes();
+    assert!(scorer.own(&keyed(6), &pool_a, &list_a, &mut |_| true, &mut kept_a));
+    assert_eq!(take_walk_probes().1, 0);
+    assert_eq!(kept_a, ranked_rows(&plain_a, 6, &list_a, &all));
+
+    let mut kept_b = Vec::new();
+    take_walk_probes();
+    assert!(scorer.own(&keyed(6), &pool_b, &list_b, &mut |_| true, &mut kept_b));
+    assert_eq!(take_walk_probes().1, 0);
+    assert_eq!(
+        list_b[kept_b[0] as usize].id,
+        WorkerId(6),
+        "reach 2 list [1,2,3,4,6] must select worker 6 for key 6"
+    );
+    assert_eq!(kept_b, ranked_rows(&plain_b, 6, &list_b, &all));
+
+    let mut kept_a2 = Vec::new();
+    take_walk_probes();
+    assert!(scorer.own(&keyed(6), &pool_a, &list_a, &mut |_| true, &mut kept_a2));
+    assert_eq!(take_walk_probes().1, 0);
+    assert_eq!(kept_a2, kept_a);
+}
+
+#[test]
+fn unordered_pool_trusts_places_length_invariant_and_checks_probed_ids() {
+    let rows: Vec<Candidate> = (0..64u32)
+        .map(|position| {
+            let id = WorkerId::from_address(&format!("worker-{position}"));
+            Candidate {
+                position,
+                id,
+                key: id.0 as u32,
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            }
+        })
+        .collect();
+    assert!(
+        !rows.windows(2).all(|pair| pair[0].id < pair[1].id),
+        "fingerprint ids must be unordered"
+    );
+    let mut sorted_ids: Vec<WorkerId> = rows.iter().map(|r| r.id).collect();
+    sorted_ids.sort_unstable();
+
+    let plain = ConsistentHash::new(None);
+    let all: Vec<u32> = (0..64).collect();
+    let expected = ranked_rows(&plain, 1, &rows, &all);
+
+    let unprobed = rows
+        .iter()
+        .find(|row| {
+            !expected.contains(&row.position)
+                && sorted_ids.binary_search(&row.id).ok() != Some(row.position as usize)
+        })
+        .expect("an unprobed worker whose row differs from its sorted ring index");
+
+    let mut places: FxHashMap<WorkerId, u32> =
+        rows.iter().map(|row| (row.id, row.position)).collect();
+    places.insert(unprobed.id, (unprobed.position + 1) % 64);
+
+    let (listed, ends): (Vec<u32>, Vec<u32>) = ((0..64).collect(), (1..=64).collect());
+    let pool = PoolFacts {
+        pool_size: 64,
+        membership_epoch: 1,
+        engines: view::Engines::new(1, &listed, &ends),
+        places: Some(&places),
+        ..PoolFacts::default()
+    };
+
+    let scorer = ConsistentHash::new(None);
+    let mut kept = Vec::new();
+    assert!(
+        scorer.own(&keyed(1), &pool, &rows, &mut |_| true, &mut kept),
+        "learn must trust PoolFacts::places length match without scanning all candidates"
+    );
+    assert_eq!(kept, expected);
+
+    let bad_key = (1..=10_000u64)
+        .find(|&key| ranked_rows(&plain, key, &rows, &all).first() == Some(&unprobed.position))
+        .expect("a key whose owner is the corrupted worker");
+    assert!(
+        !scorer.own(
+            &keyed(bad_key),
+            &pool,
+            &rows,
+            &mut |_| true,
+            &mut Vec::new()
+        ),
+        "walk_pool must still catch a corrupted probed row id and fall back"
     );
 }
