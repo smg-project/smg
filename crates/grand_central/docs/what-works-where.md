@@ -129,9 +129,6 @@ This list adds the limits that no table row holds.
   They still wait two renew periods from their first sight of the release if unsynced.
 - A gateway's liveness veto of a worker, sent to the controller.
   Under a controller the gateway runs no liveness check, and sends its circuit breaker's veto alone.
-- A load report told to a stage that keeps reports.
-  A controller tells none yet, so a spec that holds such a stage reads no load report under it.
-  No stock stage keeps reports: such a stage is one of your own.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
 
