@@ -1195,7 +1195,7 @@ impl Router {
                 let inputs = PlacementInputs {
                     text: view.text,
                     tokens: view.tokens,
-                    media_spans: &[],
+                    media_spans: None,
                     headers: attempt.headers,
                     rid_key: view.rid_key,
                     rid: view.request.rid(),
@@ -1879,7 +1879,7 @@ impl Router {
             place(PlacementInputs {
                 text: routing.text.as_deref(),
                 tokens: routing.tokens.as_deref(),
-                media_spans: &[],
+                media_spans: None,
                 headers: attempt.headers,
                 rid_key: routing.rid_key.as_deref(),
                 rid: attempt.body.rid(),
@@ -2944,7 +2944,7 @@ fn relay_transcription_stream(
         clippy::disallowed_methods,
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
-    tokio::spawn(async move {
+    tokio::spawn(placement::scope_relay_outcome(async move {
         let mut stream = stream;
         let mut stream_failed = false;
         let mut client_disconnected = false;
@@ -2994,7 +2994,7 @@ fn relay_transcription_stream(
             return;
         }
         outcome.answered(effective_status, start);
-    });
+    }));
     // The load guard rides in the body's own stream: released when
     // the body is dropped, at its end or when the client leaves.
     let body = Body::from_stream(GuardedStream::new(ReceiverStream::new(rx), load_guard));
@@ -3594,7 +3594,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
         return work.await;
     };
     let mut work = std::pin::pin!(work);
-    std::future::poll_fn(|cx| {
+    let (response, wait) = std::future::poll_fn(|cx| {
         let polled = work.as_mut().poll(cx);
         let wait = state.lock().preemptible.take();
         let put_out = wait
@@ -3612,22 +3612,22 @@ async fn watch_handed_back<W: Future<Output = Response>>(
                     let outcome = guard.outcome.take();
                     drop(guard);
                     drop((outcome, wait));
-                    Poll::Ready(answer)
+                    Poll::Ready((answer, None))
                 }
             }
             (Some(answer), Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
                 let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
                 drop((outcome, wait));
-                Poll::Ready(if provisional { response } else { answer })
+                Poll::Ready((if provisional { response } else { answer }, None))
             }
-            (None, Poll::Ready(mut response)) => {
+            (None, Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
-                match (outcome, wait) {
-                    (None, Some(wait)) => placement::attach_preemptible(&mut response, wait),
-                    other => drop(other),
-                }
-                Poll::Ready(response)
+                let wait = match (outcome, wait) {
+                    (None, Some(wait)) => Some(wait),
+                    _ => None,
+                };
+                Poll::Ready((response, wait))
             }
             (None, Poll::Pending) => {
                 if let Some(wait) = wait {
@@ -3637,7 +3637,11 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             }
         }
     })
-    .await
+    .await;
+    match wait {
+        Some(wait) => placement::await_first_frame(response, wait).await,
+        None => response,
+    }
 }
 
 async fn route_request<S>(mut route: S, req: Request<Body>) -> Response

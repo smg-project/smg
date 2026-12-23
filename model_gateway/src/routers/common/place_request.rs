@@ -368,7 +368,7 @@ mod tests {
         let inputs = PlacementInputs {
             text: Some("a prompt"),
             tokens: Some(&tokens),
-            media_spans: &[],
+            media_spans: None,
             headers: Some(&headers),
             rid_key: Some("session-7"),
             rid: Some("session-7_t2"),

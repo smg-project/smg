@@ -1,15 +1,152 @@
 #[cfg(feature = "in-process")]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[cfg(feature = "in-process")]
+use kv_index::salt::{content_hash_with_seed, request_content_hashes_with_media, MediaSpan};
 use kv_index::{
-    salt::{request_content_hashes_with_media, request_text_hashes_with_seed, MediaSpan},
+    salt::{request_content_hashes_with_seed, request_text_hashes_with_seed},
     XXH3_SEED,
 };
+#[cfg(feature = "in-process")]
+use smg_worker::identity::basic::RuntimeType;
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::MediaBlocks;
 use crate::{
     document::spec::AppliedSpec,
     engine::view::{HashKind, RequestFacts, TEXT_BYTES_PER_TOKEN},
 };
+
+/// One patch span whose token IDs a runtime replaces with `pad_value` in its KV-event blocks.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "three plain fields form one pad span"
+)]
+pub struct TokenPadSpan {
+    pub offset: usize,
+    pub length: usize,
+    pub pad_value: u32,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvMediaDialect {
+    Plain,
+    VllmExtraKeys,
+    TokenSpeedPadded,
+}
+
+#[cfg(feature = "in-process")]
+impl KvMediaDialect {
+    pub(crate) const PLAIN_BIT: u8 = 1 << 0;
+    pub(crate) const VLLM_BIT: u8 = 1 << 1;
+    pub(crate) const TOKENSPEED_BIT: u8 = 1 << 2;
+
+    pub(crate) const fn of(runtime: RuntimeType) -> Self {
+        match runtime {
+            RuntimeType::Vllm => Self::VllmExtraKeys,
+            RuntimeType::TokenSpeed => Self::TokenSpeedPadded,
+            RuntimeType::Sglang
+            | RuntimeType::Trtllm
+            | RuntimeType::Mlx
+            | RuntimeType::Generic
+            | RuntimeType::External
+            | RuntimeType::Unspecified => Self::Plain,
+        }
+    }
+
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::Plain => Self::PLAIN_BIT,
+            Self::VllmExtraKeys => Self::VLLM_BIT,
+            Self::TokenSpeedPadded => Self::TOKENSPEED_BIT,
+        }
+    }
+
+    pub(crate) const fn slot(self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::VllmExtraKeys => 1,
+            Self::TokenSpeedPadded => 2,
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) enum MediaHashing<'a> {
+    Plain,
+    Vllm(&'a [MediaSpan<'a>]),
+    TokenSpeed(&'a [TokenPadSpan]),
+    Mixed {
+        dialects: u8,
+        vllm: &'a [MediaSpan<'a>],
+        tokenspeed: &'a [TokenPadSpan],
+    },
+}
+
+#[cfg(feature = "in-process")]
+impl MediaBlocks {
+    pub(crate) fn for_dialect<'a>(
+        &'a self,
+        dialect: KvMediaDialect,
+        plain: &'a [u64],
+    ) -> &'a [u64] {
+        match dialect {
+            KvMediaDialect::VllmExtraKeys if !self.vllm.is_empty() => &self.vllm,
+            KvMediaDialect::TokenSpeedPadded if !self.tokenspeed.is_empty() => &self.tokenspeed,
+            _ => plain,
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn hash_tokens_with_pads(
+    tokens: &[u32],
+    block_size: usize,
+    seed: u64,
+    pads: &[TokenPadSpan],
+) -> Vec<u64> {
+    if block_size == 0 || tokens.len() < block_size {
+        return Vec::new();
+    }
+    if pads.is_empty() {
+        return request_content_hashes_with_seed(tokens, block_size, seed)
+            .into_iter()
+            .map(|hash| hash.0)
+            .collect();
+    }
+    let mut scratch = Vec::new();
+    tokens
+        .chunks_exact(block_size)
+        .enumerate()
+        .map(|(block_idx, block)| {
+            let block_start = block_idx * block_size;
+            let block_end = block_start + block_size;
+            let mut touched = false;
+            for pad in pads {
+                if pad.length == 0 {
+                    continue;
+                }
+                let pad_end = pad.offset.saturating_add(pad.length);
+                if pad.offset < block_end && pad_end > block_start {
+                    if !touched {
+                        scratch.clear();
+                        scratch.extend_from_slice(block);
+                        touched = true;
+                    }
+                    let lo = pad.offset.max(block_start) - block_start;
+                    let hi = pad_end.min(block_end) - block_start;
+                    scratch[lo..hi].fill(pad.pad_value);
+                }
+            }
+            let slice = if touched { &scratch[..] } else { block };
+            content_hash_with_seed(slice, seed).0
+        })
+        .collect()
+}
 
 /// The two seeds of a prompt's hashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,25 +185,96 @@ pub struct PromptHashes {
     held: AtomicU32,
     #[cfg(feature = "in-process")]
     held_set: AtomicBool,
+    #[cfg(feature = "in-process")]
+    media_blocks: Option<Box<MediaBlocks>>,
 }
 
 impl PromptHashes {
     /// A prompt with no whole block is one block, as the classic's prefix policy keys a short
     /// prompt too.
-    fn of_tokens(
+    fn of_tokens(tokens: &[u32], block_size: u32, depth: usize, seeds: HashSeeds) -> Self {
+        let size = block_size as usize;
+        let end = tokens.len().min(depth.saturating_mul(size));
+        let blocks = request_content_hashes_with_seed(&tokens[..end], size.min(end), seeds.event)
+            .into_iter()
+            .map(|hash| hash.0)
+            .collect();
+        Self::from_token_blocks(tokens, block_size, seeds, blocks, None)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn of_tokens_for_media(
         tokens: &[u32],
         block_size: u32,
         depth: usize,
-        media: &[MediaSpan<'_>],
+        media: MediaHashing<'_>,
         seeds: HashSeeds,
     ) -> Self {
         let size = block_size as usize;
         let end = tokens.len().min(depth.saturating_mul(size));
-        let blocks =
-            request_content_hashes_with_media(&tokens[..end], size.min(end), seeds.event, media)
-                .into_iter()
-                .map(|hash| hash.0)
-                .collect();
+        let width = size.min(end);
+        let prefix = &tokens[..end];
+        let (blocks, media_blocks) = match media {
+            MediaHashing::Plain => (
+                request_content_hashes_with_seed(prefix, width, seeds.event)
+                    .into_iter()
+                    .map(|hash| hash.0)
+                    .collect(),
+                None,
+            ),
+            MediaHashing::Vllm(spans) => (
+                request_content_hashes_with_media(prefix, width, seeds.event, spans)
+                    .into_iter()
+                    .map(|hash| hash.0)
+                    .collect(),
+                None,
+            ),
+            MediaHashing::TokenSpeed(pads) => (
+                hash_tokens_with_pads(prefix, width, seeds.event, pads),
+                None,
+            ),
+            MediaHashing::Mixed {
+                dialects,
+                vllm,
+                tokenspeed,
+            } => {
+                let plain = request_content_hashes_with_seed(prefix, width, seeds.event)
+                    .into_iter()
+                    .map(|hash| hash.0)
+                    .collect();
+                let vllm_blocks = if dialects & KvMediaDialect::VLLM_BIT != 0 {
+                    request_content_hashes_with_media(prefix, width, seeds.event, vllm)
+                        .into_iter()
+                        .map(|hash| hash.0)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let ts_blocks = if dialects & KvMediaDialect::TOKENSPEED_BIT != 0 {
+                    hash_tokens_with_pads(prefix, width, seeds.event, tokenspeed)
+                } else {
+                    Vec::new()
+                };
+                (
+                    plain,
+                    Some(Box::new(MediaBlocks {
+                        vllm: vllm_blocks,
+                        tokenspeed: ts_blocks,
+                    })),
+                )
+            }
+        };
+        Self::from_token_blocks(tokens, block_size, seeds, blocks, media_blocks)
+    }
+
+    fn from_token_blocks(
+        tokens: &[u32],
+        block_size: u32,
+        seeds: HashSeeds,
+        blocks: Vec<u64>,
+        #[cfg(feature = "in-process")] media_blocks: Option<Box<MediaBlocks>>,
+        #[cfg(not(feature = "in-process"))] _media_blocks: Option<()>,
+    ) -> Self {
         Self {
             blocks,
             kind: HashKind::Token,
@@ -79,6 +287,8 @@ impl PromptHashes {
             held: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             held_set: AtomicBool::new(false),
+            #[cfg(feature = "in-process")]
+            media_blocks,
         }
     }
 
@@ -103,6 +313,8 @@ impl PromptHashes {
             held: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             held_set: AtomicBool::new(false),
+            #[cfg(feature = "in-process")]
+            media_blocks: None,
         }
     }
 
@@ -115,7 +327,7 @@ impl PromptHashes {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> Self {
-        Self::of_prompt(tokens, text, &[], seeds, |kind| {
+        Self::of_prompt(tokens, text, seeds, |kind| {
             block_size_and_depth(spec, block_size_of_record, kind)
         })
     }
@@ -126,10 +338,10 @@ impl PromptHashes {
         block_size_of_record: Option<u32>,
         tokens: Option<&[u32]>,
         text: Option<&str>,
-        media: &[MediaSpan<'_>],
+        media: MediaHashing<'_>,
         seeds: HashSeeds,
     ) -> Self {
-        Self::of_prompt(tokens, text, media, seeds, |kind| {
+        Self::of_prompt_with_media(tokens, text, media, seeds, |kind| {
             block_size_and_depth(spec, block_size_of_record, kind)
         })
     }
@@ -142,7 +354,7 @@ impl PromptHashes {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> Self {
-        Self::of_prompt(tokens, text, &[], seeds, |kind| {
+        Self::of_prompt(tokens, text, seeds, |kind| {
             let (size, _, sized) = block_size_and_depth(spec, block_size_of_record, kind);
             (size, 0, sized)
         })
@@ -157,7 +369,7 @@ impl PromptHashes {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> Option<Self> {
-        self.whole_with_media(spec, tokens, text, &[], seeds)
+        self.whole_with_media(spec, tokens, text, MediaHashing::Plain, seeds)
     }
 
     #[cfg(feature = "in-process")]
@@ -166,12 +378,12 @@ impl PromptHashes {
         spec: &AppliedSpec,
         tokens: Option<&[u32]>,
         text: Option<&str>,
-        media: &[MediaSpan<'_>],
+        media: MediaHashing<'_>,
         seeds: HashSeeds,
     ) -> Option<Self> {
         let depth = spec.block_hashes_read(self.kind, self.block_size);
         (depth > 0).then(|| {
-            Self::of_prompt(tokens, text, media, seeds, |_| {
+            Self::of_prompt_with_media(tokens, text, media, seeds, |_| {
                 (self.block_size, depth, false)
             })
         })
@@ -180,14 +392,37 @@ impl PromptHashes {
     fn of_prompt(
         tokens: Option<&[u32]>,
         text: Option<&str>,
-        media: &[MediaSpan<'_>],
         seeds: HashSeeds,
         read: impl FnOnce(HashKind) -> (u32, usize, bool),
     ) -> Self {
         match (tokens, text) {
             (Some(tokens), _) => {
                 let (block_size, depth, _) = read(HashKind::Token);
-                Self::of_tokens(tokens, block_size, depth, media, seeds)
+                Self::of_tokens(tokens, block_size, depth, seeds)
+            }
+            (None, Some(text)) => {
+                let (window, depth, sized) = read(HashKind::Text);
+                Self::of_text(text, window, depth, sized, seeds)
+            }
+            (None, None) => Self {
+                namespace_seed: seeds.partition,
+                ..Self::default()
+            },
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    fn of_prompt_with_media(
+        tokens: Option<&[u32]>,
+        text: Option<&str>,
+        media: MediaHashing<'_>,
+        seeds: HashSeeds,
+        read: impl FnOnce(HashKind) -> (u32, usize, bool),
+    ) -> Self {
+        match (tokens, text) {
+            (Some(tokens), _) => {
+                let (block_size, depth, _) = read(HashKind::Token);
+                Self::of_tokens_for_media(tokens, block_size, depth, media, seeds)
             }
             (None, Some(text)) => {
                 let (window, depth, sized) = read(HashKind::Text);
@@ -205,6 +440,10 @@ impl PromptHashes {
     #[inline]
     pub fn write_to<'a>(&'a self, facts: &mut RequestFacts<'a>) {
         facts.block_hashes = &self.blocks;
+        #[cfg(feature = "in-process")]
+        {
+            facts.media_blocks = self.media_blocks.as_deref();
+        }
         facts.hash_kind = self.kind;
         facts.block_size = self.block_size;
         facts.namespace_seed = self.namespace_seed;

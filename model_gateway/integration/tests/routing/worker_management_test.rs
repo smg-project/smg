@@ -1079,6 +1079,16 @@ mod under_a_controller_tests {
         for (method, uri, body) in [
             ("POST", "/workers", Some(worker.clone())),
             (
+                "POST",
+                "/workers",
+                Some(json!({"url": "ipc:///tmp/smg-zmq/new.ipc"})),
+            ),
+            (
+                "POST",
+                "/workers",
+                Some(json!({"url": "tcp://127.0.0.1:5555"})),
+            ),
+            (
                 "PUT",
                 one.as_str(),
                 Some(json!({"url": FOLLOWED, "priority": 7})),

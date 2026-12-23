@@ -124,9 +124,10 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl Fn() -> PoolMembers,
+        make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
+        let mut live: Option<&OnceLock<Arc<()>>> = None;
         let mut older = 0usize;
         let mut warned = false;
         loop {
@@ -137,7 +138,7 @@ impl ListCell {
                 Box::new(Made {
                     under: number,
                     warned: warn,
-                    members: make(),
+                    members: make(live),
                     next: Self::default(),
                 })
             });
@@ -151,6 +152,7 @@ impl ListCell {
                 Arc::ptr_eq(made.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
+            live.get_or_insert(&made.members.live);
             warned |= made.warned;
             if made.under < base {
                 older += 1;
@@ -309,6 +311,19 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
     // The transport stands in the low byte: one added later takes the next
     // number, and no two pairs share one.
     (runtime << 8) | connection
+}
+
+pub(super) const fn runtime_from_wire(wire: u32) -> RuntimeType {
+    match wire >> 8 {
+        1 => RuntimeType::Sglang,
+        2 => RuntimeType::Vllm,
+        3 => RuntimeType::Trtllm,
+        4 => RuntimeType::Mlx,
+        5 => RuntimeType::TokenSpeed,
+        6 => RuntimeType::Generic,
+        7 => RuntimeType::External,
+        _ => RuntimeType::Unspecified,
+    }
 }
 
 /// [`Self::new`] reads no worker and takes no lock, so it fits under a registry's guard; a list

@@ -204,6 +204,7 @@ pub fn request_facts() -> &'static [&'static str] {
             decode_ring_positions,
             held_tokens,
             decode_kv,
+            media_blocks,
         }
     )
 }

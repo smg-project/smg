@@ -1158,4 +1158,6 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
 }
 
 #[cfg(test)]
+mod multimodal_tests;
+#[cfg(test)]
 mod tests;

@@ -95,6 +95,8 @@ pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
 };
+#[cfg(feature = "in-process")]
+pub use prompt_hashes::TokenPadSpan;
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};

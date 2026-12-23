@@ -17,7 +17,7 @@ use crate::{
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
         framework::{EncodeItems, MatchedTaker, SingleTakers},
-        prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
+        prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds, TokenPadSpan},
         view::{
             tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
         },
@@ -230,6 +230,7 @@ pub struct Prompt<'a> {
     pub seeds: HashSeeds,
     pub entry: Option<&'a dyn PromptEntry>,
     pub media_spans: &'a [MediaSpan<'a>],
+    pub tokenspeed_pads: &'a [TokenPadSpan],
 }
 
 impl Prompt<'_> {
@@ -241,6 +242,7 @@ impl Prompt<'_> {
         seeds: HashSeeds::PLAIN,
         entry: None,
         media_spans: &[],
+        tokenspeed_pads: &[],
     };
 }
 
@@ -252,6 +254,7 @@ impl fmt::Debug for Prompt<'_> {
             .field("seeds", &self.seeds)
             .field("entry", &self.entry.is_some())
             .field("media_spans", &self.media_spans.len())
+            .field("tokenspeed_pads", &self.tokenspeed_pads.len())
             .finish()
     }
 }

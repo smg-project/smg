@@ -1,8 +1,6 @@
-use kv_index::{
-    compute_request_content_hashes,
-    salt::{content_hash_with_seed, fold_multimodal_key, namespace_seed, MediaSpan},
-    XXH3_SEED,
-};
+#[cfg(feature = "in-process")]
+use kv_index::salt::{content_hash_with_seed, fold_multimodal_key, MediaSpan};
+use kv_index::{compute_request_content_hashes, salt::namespace_seed, XXH3_SEED};
 
 use super::{prompt_token_count, HashSeeds, PromptHashes};
 use crate::{
@@ -332,11 +330,11 @@ fn a_text_is_hashed_under_the_partition_seed_alone() {
 #[test]
 fn the_hashing_alone_reads_the_block_size_and_the_depth_it_is_handed() {
     let tokens: Vec<u32> = (1..=40).collect();
-    let whole = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, usize::MAX, &[], HashSeeds::PLAIN);
+    let whole = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, usize::MAX, HashSeeds::PLAIN);
     assert_eq!(written(&whole).block_hashes, RECORDED_TOKENS);
-    let first = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 1, &[], HashSeeds::PLAIN);
+    let first = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 1, HashSeeds::PLAIN);
     assert_eq!(written(&first).block_hashes, &RECORDED_TOKENS[..1]);
-    let none = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 0, &[], HashSeeds::PLAIN);
+    let none = PromptHashes::of_tokens(&tokens, BLOCK_SIZE, 0, HashSeeds::PLAIN);
     assert_eq!(
         five(&none),
         (Vec::new(), HashKind::Token, BLOCK_SIZE, XXH3_SEED, 40)
@@ -367,7 +365,7 @@ fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
         ..PromptHashes::default()
     };
     assert_eq!(five(&under(None, None)), five(&plain));
-    let neither = PromptHashes::of_prompt(None, None, &[], HashSeeds::PLAIN, |kind| {
+    let neither = PromptHashes::of_prompt(None, None, HashSeeds::PLAIN, |kind| {
         panic!("a prompt with neither asked for the size of a {kind:?} block")
     });
     assert_eq!(five(&neither), five(&plain));
@@ -375,7 +373,7 @@ fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
         event: 3,
         partition: 7,
     };
-    let neither = PromptHashes::of_prompt(None, None, &[], parted, |kind| {
+    let neither = PromptHashes::of_prompt(None, None, parted, |kind| {
         panic!("a prompt with neither asked for the size of a {kind:?} block")
     });
     assert_eq!(written(&neither).namespace_seed, 7);
@@ -426,12 +424,16 @@ fn keep_held_tokens_round_trips_zero_and_u32_max() {
     }
 }
 
+#[cfg(feature = "in-process")]
 #[test]
 fn of_tokens_with_media_matches_folded_blocks_and_preserves_text_prefix() {
+    use super::MediaHashing;
+    use crate::engine::TokenPadSpan;
+
     let tokens: Vec<u32> = (1..=12).collect();
     let mut seeds = HashSeeds::PLAIN;
     seeds.event = namespace_seed(Some("adapter"), Some("tenant"));
-    let plain = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &[], seeds);
+    let plain = PromptHashes::of_tokens(&tokens, 4, usize::MAX, seeds);
     let media_a = [MediaSpan {
         identifier: "img-a",
         offset: 4,
@@ -442,8 +444,20 @@ fn of_tokens_with_media_matches_folded_blocks_and_preserves_text_prefix() {
         offset: 4,
         length: 8,
     }];
-    let hashed_a = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &media_a, seeds);
-    let hashed_b = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &media_b, seeds);
+    let hashed_a = PromptHashes::of_tokens_for_media(
+        &tokens,
+        4,
+        usize::MAX,
+        MediaHashing::Vllm(&media_a),
+        seeds,
+    );
+    let hashed_b = PromptHashes::of_tokens_for_media(
+        &tokens,
+        4,
+        usize::MAX,
+        MediaHashing::Vllm(&media_b),
+        seeds,
+    );
     let blocks_plain = written(&plain).block_hashes;
     let blocks_a = written(&hashed_a).block_hashes;
     let blocks_b = written(&hashed_b).block_hashes;
@@ -465,6 +479,30 @@ fn of_tokens_with_media_matches_folded_blocks_and_preserves_text_prefix() {
     );
     assert_ne!(blocks_a[1], blocks_b[1]);
     assert_ne!(blocks_a[2], blocks_b[2]);
+
+    let inkling_tokens: Vec<u32> = (1..=32).collect();
+    let inkling_plain = PromptHashes::of_tokens(&inkling_tokens, 16, usize::MAX, seeds);
+    let pads = [TokenPadSpan {
+        offset: 16,
+        length: 8,
+        pad_value: 1_000_042,
+    }];
+    let ts_hashed = PromptHashes::of_tokens_for_media(
+        &inkling_tokens,
+        16,
+        usize::MAX,
+        MediaHashing::TokenSpeed(&pads),
+        seeds,
+    );
+    let ts_blocks = written(&ts_hashed).block_hashes;
+    assert_eq!(ts_blocks.len(), 2);
+    assert_eq!(ts_blocks[0], written(&inkling_plain).block_hashes[0]);
+    let mut expected_block1 = inkling_tokens[16..32].to_vec();
+    expected_block1[..8].fill(1_000_042);
+    assert_eq!(
+        ts_blocks[1],
+        content_hash_with_seed(&expected_block1, seeds.event).0
+    );
 }
 
 #[cfg(feature = "in-process")]
@@ -475,11 +513,15 @@ fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
     use kv_index::{ChainBlockMap, ChainIndex};
     use smg_worker::{
         common_proto::{kv_block_extra_key::Key, KvBlock, KvBlockExtraKey, KvMultimodalKey},
-        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        identity::{
+            basic::{RuntimeType, Worker},
+            builder::BasicWorkerBuilder,
+        },
         kv_events::apply::convert_kv_block,
         test_support::no_health_check,
     };
 
+    use super::MediaHashing;
     use crate::engine::{
         worker_id, CacheIndex, CacheIndexes, InProcess, LentList, ListCell, PlaceRequest, Prompt,
         PromptEntry, TokenKey, WorkerLists,
@@ -504,16 +546,19 @@ fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
     }
 
     assert!(Prompt::NONE.media_spans.is_empty());
+    assert!(Prompt::NONE.tokenspeed_pads.is_empty());
 
     let tokens: Vec<u32> = (1..=12).collect();
     let index = Arc::new(ChainIndex::new());
     let w0: Arc<dyn Worker> = Arc::new(
         <BasicWorkerBuilder>::new("http://w0:8000")
+            .runtime_type(RuntimeType::Vllm)
             .health_config(no_health_check())
             .build(),
     );
     let w1: Arc<dyn Worker> = Arc::new(
         <BasicWorkerBuilder>::new("http://w1:8000")
+            .runtime_type(RuntimeType::Vllm)
             .health_config(no_health_check())
             .build(),
     );
@@ -577,7 +622,13 @@ fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
         offset: 4,
         length: 8,
     }];
-    let gc_hashes = PromptHashes::of_tokens(&tokens, 4, usize::MAX, &media_a, HashSeeds::PLAIN);
+    let gc_hashes = PromptHashes::of_tokens_for_media(
+        &tokens,
+        4,
+        usize::MAX,
+        MediaHashing::Vllm(&media_a),
+        HashSeeds::PLAIN,
+    );
     let expected_block1 = convert_kv_block(
         &KvBlock {
             block_hash: 101,
@@ -618,4 +669,200 @@ fn in_process_placement_matches_multimodal_kv_events_with_and_without_entry() {
             assert_eq!(picked.id(), worker_id(expected));
         }
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn in_process_placement_derives_hashes_per_runtime_including_mixed_pools() {
+    use std::sync::Arc;
+
+    use kv_index::{ChainBlockMap, ChainIndex};
+    use smg_worker::{
+        common_proto::{kv_block_extra_key::Key, KvBlock, KvBlockExtraKey, KvMultimodalKey},
+        identity::{
+            basic::{RuntimeType, Worker},
+            builder::BasicWorkerBuilder,
+        },
+        kv_events::apply::convert_kv_block,
+        test_support::no_health_check,
+    };
+
+    use crate::engine::{
+        worker_id, CacheIndex, CacheIndexes, InProcess, LentList, ListCell, PlaceRequest,
+        TokenPadSpan, WorkerLists,
+    };
+
+    struct Host(Arc<ChainIndex>);
+    impl CacheIndexes for Host {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(16)
+        }
+    }
+
+    // Inkling block-boundary: tokens 0..15 text, token 15 marker, tokens 16..24 patches, 24..32 text.
+    let tokens: Vec<u32> = (1..=32).collect();
+    let pad_a = 1_000_111_u32;
+    let pad_b = 1_000_222_u32;
+    let pad_c = 1_000_333_u32;
+    let sglang_pad = 1_999_001_u32;
+
+    let build_worker = |url: &str, runtime: RuntimeType| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .runtime_type(runtime)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let index = Arc::new(ChainIndex::new());
+    let w_vllm = build_worker("http://vllm:8000", RuntimeType::Vllm);
+    let w_ts = build_worker("http://ts:8000", RuntimeType::TokenSpeed);
+    let w_sgl = build_worker("http://sgl:8000", RuntimeType::Sglang);
+    let w_cold_sgl = build_worker("http://sgl-cold:8000", RuntimeType::Sglang);
+    let w_unspec = build_worker("http://unspec:8000", RuntimeType::Unspecified);
+    let w_cold_unspec = build_worker("http://unspec-cold:8000", RuntimeType::Unspecified);
+
+    let store_plain_plus_padded = |worker: &dyn Worker, block0: &[u32], pad: u32, base: i64| {
+        let num = index.intern_worker(worker.url()).expect("interned");
+        let mut block1 = tokens[16..32].to_vec();
+        block1[..8].fill(pad);
+        let blocks = vec![
+            convert_kv_block(
+                &KvBlock {
+                    block_hash: base,
+                    token_ids: block0.to_vec(),
+                    block_size: 16,
+                    ..Default::default()
+                },
+                XXH3_SEED,
+            ),
+            convert_kv_block(
+                &KvBlock {
+                    block_hash: base + 1,
+                    token_ids: block1,
+                    block_size: 16,
+                    ..Default::default()
+                },
+                XXH3_SEED,
+            ),
+        ];
+        index
+            .apply_stored(num, &blocks, None, &mut ChainBlockMap::new())
+            .expect("stored");
+    };
+
+    // vLLM stores img-b with structural extra_keys on both block 0 (offset 15) and block 1 (offset -1).
+    let vllm_num = index.intern_worker(w_vllm.url()).expect("interned");
+    let vllm_blocks = vec![
+        convert_kv_block(
+            &KvBlock {
+                block_hash: 100,
+                token_ids: tokens[0..16].to_vec(),
+                block_size: 16,
+                extra_keys: vec![KvBlockExtraKey {
+                    key: Some(Key::Multimodal(KvMultimodalKey {
+                        identifier: "img-b".to_string(),
+                        offset: 15,
+                    })),
+                }],
+                ..Default::default()
+            },
+            XXH3_SEED,
+        ),
+        convert_kv_block(
+            &KvBlock {
+                block_hash: 101,
+                token_ids: tokens[16..32].to_vec(),
+                block_size: 16,
+                extra_keys: vec![KvBlockExtraKey {
+                    key: Some(Key::Multimodal(KvMultimodalKey {
+                        identifier: "img-b".to_string(),
+                        offset: -1,
+                    })),
+                }],
+                ..Default::default()
+            },
+            XXH3_SEED,
+        ),
+    ];
+    index
+        .apply_stored(vllm_num, &vllm_blocks, None, &mut ChainBlockMap::new())
+        .expect("stored");
+
+    // TokenSpeed stores img-a: plain block 0 (including marker at 15), pad_a on block 1 patches.
+    store_plain_plus_padded(w_ts.as_ref(), &tokens[0..16], pad_a, 200);
+    // SGLang and Unspecified store plain block 0 + engine-padded block 1 (no extra_keys).
+    store_plain_plus_padded(w_sgl.as_ref(), &tokens[0..16], sglang_pad, 300);
+    let other_prefix: Vec<u32> = (101..=116).collect();
+    store_plain_plus_padded(w_cold_sgl.as_ref(), &other_prefix, sglang_pad, 400);
+    store_plain_plus_padded(w_unspec.as_ref(), &tokens[0..16], sglang_pad, 500);
+    store_plain_plus_padded(w_cold_unspec.as_ref(), &other_prefix, sglang_pad, 600);
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(document())));
+    engine.affinity().set_indexes(Arc::new(Host(index)));
+
+    let vllm_span = |id: &'static str| {
+        [MediaSpan {
+            identifier: id,
+            offset: 15,
+            length: 9,
+        }]
+    };
+    let ts_pad = |pad: u32| {
+        [TokenPadSpan {
+            offset: 16,
+            length: 8,
+            pad_value: pad,
+        }]
+    };
+
+    // Homogeneous SGLang and Unspecified pools must preserve plain block-0 match (no vLLM extra_keys).
+    for (warm, cold) in [(&w_sgl, &w_cold_sgl), (&w_unspec, &w_cold_unspec)] {
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(cold), Arc::clone(warm)]);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let spans = vllm_span("img-c");
+        let pads = ts_pad(pad_c);
+        let mut request = PlaceRequest::of("m", WorkerLists::Single(lent));
+        request.prompt.tokens = Some(&tokens);
+        request.prompt.media_spans = &spans;
+        request.prompt.tokenspeed_pads = &pads;
+        let picked = engine.place(&request).expect("placed");
+        assert_eq!(picked.id(), worker_id(warm.as_ref()));
+    }
+
+    // Mixed pool [vllm(img-b, depth 2), ts(img-a, depth 2), sgl(plain block 0, depth 1)].
+    let mixed: Arc<[Arc<dyn Worker>]> =
+        Arc::from([Arc::clone(&w_vllm), Arc::clone(&w_ts), Arc::clone(&w_sgl)]);
+    let mixed_cell = ListCell::default();
+    let mixed_lent = LentList::of(&mixed, &mixed_cell);
+
+    for (img, pad, expected) in [
+        ("img-a", pad_a, w_ts.as_ref()),
+        ("img-b", pad_b, w_vllm.as_ref()),
+    ] {
+        let spans = vllm_span(img);
+        let pads = ts_pad(pad);
+        let mut request = PlaceRequest::of("m", WorkerLists::Single(mixed_lent));
+        request.prompt.tokens = Some(&tokens);
+        request.prompt.media_spans = &spans;
+        request.prompt.tokenspeed_pads = &pads;
+        let picked = engine.place(&request).expect("placed");
+        assert_eq!(picked.id(), worker_id(expected), "mixed pool for {img}");
+    }
+
+    // Unseen img-c matches block 0 on ts/sgl (depth 1), never vllm (depth 0 due to img-b extra_key).
+    let spans = vllm_span("img-c");
+    let pads = ts_pad(pad_c);
+    let mut request = PlaceRequest::of("m", WorkerLists::Single(mixed_lent));
+    request.prompt.tokens = Some(&tokens);
+    request.prompt.media_spans = &spans;
+    request.prompt.tokenspeed_pads = &pads;
+    let picked = engine.place(&request).expect("placed");
+    assert_ne!(picked.id(), worker_id(w_vllm.as_ref()));
 }

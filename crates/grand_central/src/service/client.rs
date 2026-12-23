@@ -37,7 +37,8 @@ pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
 
-pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE};
+use crate::service::proto::{FlushWorkerCacheRequest, FlushWorkerCacheResponse};
+pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE, MAX_FLUSH_WORKERS};
 
 const SESSION_QUEUE: usize = 16;
 
@@ -612,6 +613,17 @@ impl Watch {
     }
 }
 
+async fn flush_worker_cache(
+    stub: &mut Stub,
+    request: FlushWorkerCacheRequest,
+    wait: Duration,
+) -> Result<FlushWorkerCacheResponse, Error> {
+    let mut rpc = Request::new(request);
+    rpc.set_timeout(wait);
+    let r = answered("the cache flush", wait, stub.flush_worker_cache(rpc)).await??;
+    Ok(r.into_inner())
+}
+
 /// One gateway's side of the protocol over one channel.
 #[derive(Debug)]
 pub struct Client {
@@ -732,6 +744,14 @@ impl Client {
     /// floor.
     pub async fn watch_workers(&mut self, request: WatchWorkersRequest) -> Result<Watch, Error> {
         Watch::open(&mut self.stub, request, self.wait).await
+    }
+
+    /// Purges controller sent-prefix trees and predictors for `request`'s workers.
+    pub async fn flush_worker_cache(
+        &mut self,
+        request: FlushWorkerCacheRequest,
+    ) -> Result<FlushWorkerCacheResponse, Error> {
+        flush_worker_cache(&mut self.stub, request, self.wait).await
     }
 
     /// Waits, within the client's bound, for the status the controller ended the session with; once

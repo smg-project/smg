@@ -923,7 +923,7 @@ impl PDRouter {
                 PlacementInputs {
                     text: text.as_deref(),
                     tokens: tokens.as_deref(),
-                    media_spans: &[],
+                    media_spans: None,
                     headers: context.headers.as_ref(),
                     rid_key: rid_key.as_deref(),
                     // These inputs state the key the route derived of the body's id, not the id;
@@ -1169,7 +1169,7 @@ impl PDRouter {
                 let inputs = PlacementInputs {
                     text: text.as_deref(),
                     tokens: tokens.as_deref(),
-                    media_spans: &[],
+                    media_spans: None,
                     headers,
                     rid_key: rid_key.as_deref(),
                     rid: own_id,
@@ -3599,7 +3599,7 @@ impl RouterTrait for PDRouter {
                 PlacementInputs {
                     text: request_text.as_deref(),
                     tokens: None,
-                    media_spans: &[],
+                    media_spans: None,
                     headers,
                     rid_key: None,
                     rid: None,

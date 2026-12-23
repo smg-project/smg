@@ -35,14 +35,14 @@ use crate::{
         decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
-        prompt_hashes::{HashSeeds, PromptHashes},
+        prompt_hashes::{HashSeeds, KvMediaDialect, PromptHashes},
         records::PoolRecords,
         selection::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
         view::{
             blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
-            HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
+            HashKind, MediaBlocks, Phase, RequestFacts, Session, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -271,6 +271,11 @@ pub trait CacheIndexes: Send + Sync {
         None
     }
 
+    /// Generation of the host's lent token trees; advances when fresh trees replace earlier ones.
+    fn tree_generation(&self) -> u64 {
+        0
+    }
+
     /// The host's string tree of the prompts sent as text to `model`'s workers at `phase`, or
     /// `None` (the default) where it keeps none.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
@@ -333,30 +338,38 @@ struct RecordEpochs {
     flush: u64,
 }
 
+type WorkerEpochs = FxHashMap<WorkerId, u64>;
+type FlushedEpochs = (WorkerEpochs, FxHashMap<Box<str>, WorkerEpochs>);
+
 #[derive(Default)]
 struct FlushEpochs {
     epoch: AtomicU64,
-    by_worker: ArcSwapOption<FxHashMap<WorkerId, u64>>,
+    by_worker: ArcSwapOption<FlushedEpochs>,
     updating: Mutex<()>,
 }
 
 impl FlushEpochs {
     #[cold]
     #[inline(never)]
-    fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
+    fn flushed_after(&self, model: &str, worker: WorkerId, since: u64) -> bool {
         let map = self.by_worker.load();
+        let after = |e: &WorkerEpochs| e.get(&worker).is_some_and(|&at| at > since);
         map.as_deref()
-            .is_some_and(|m| m.get(&worker).is_some_and(|&at| at > since))
+            .is_some_and(|(all, by)| after(all) || by.get(model).is_some_and(after))
     }
 
     /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
     /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
     /// stored ahead of the epoch, which a reader checks first.
-    fn advance(&self, workers: &[WorkerId]) -> u64 {
+    fn advance(&self, model: Option<&str>, workers: &[WorkerId]) -> u64 {
         let next = self.epoch.load(Ordering::Relaxed) + 1;
         let prev = self.by_worker.load();
         let mut map = prev.as_deref().cloned().unwrap_or_default();
-        map.extend(workers.iter().map(|&w| (w, next)));
+        let target = match model {
+            Some(name) => map.1.entry(name.into()).or_default(),
+            None => &mut map.0,
+        };
+        target.extend(workers.iter().map(|&w| (w, next)));
         self.by_worker.store(Some(Arc::new(map)));
         self.epoch.store(next, Ordering::Release);
         next
@@ -477,10 +490,10 @@ impl Affinity {
 
     /// `leaves` is read again after the flush map; see [`PrefixRecord::stands`].
     #[inline(always)]
-    fn stands(&self, worker: WorkerId, epochs: AffinityEpochs) -> bool {
+    fn stands(&self, model: &str, worker: WorkerId, epochs: AffinityEpochs) -> bool {
         self.leaves.load(Ordering::Acquire) == epochs.leaves
             && (self.flushes.epoch.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(worker, epochs.flush)
+                || (!self.flushes.flushed_after(model, worker, epochs.flush)
                     && self.leaves.load(Ordering::Acquire) == epochs.leaves))
     }
 
@@ -498,19 +511,38 @@ impl Affinity {
     /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
     /// queued writes of other workers.
     pub fn forget_prefixes(&self, workers: &[WorkerId]) {
+        self.forget_prefixes_for_model(None, workers);
+    }
+
+    /// Like [`Self::forget_prefixes`], scoped to `model` when `Some`.
+    pub(crate) fn forget_prefixes_for_model(&self, model: Option<&str>, workers: &[WorkerId]) {
         if workers.is_empty() {
             return;
         }
         let _updating = self.flushes.updating.lock();
-        let epoch = self.flushes.advance(workers);
-        for record in self.records.lock().values() {
-            record.forget_many(workers, Some(epoch));
+        let epoch = self.flushes.advance(model, workers);
+        for (recorded, record) in self.records.lock().iter() {
+            if model.is_none_or(|name| recorded.as_ref() == name) {
+                record.forget_many(workers, Some(epoch));
+            }
         }
     }
 
     pub(super) fn keep(&self, standing: &[WorkerId]) {
         let _updating = self.flushes.updating.lock();
         self.leaves.fetch_add(1, Ordering::Release);
+        if standing.is_empty() {
+            let mut records = self.records.lock();
+            let gone: Vec<_> = records.drain().map(|(_, r)| r).collect();
+            for r in &gone {
+                r.retired.store(true, Ordering::Release);
+                r.left.fetch_add(1, Ordering::Release);
+            }
+            self.count_gone(gone.iter());
+            drop(records);
+            self.flushes.by_worker.store(None);
+            return;
+        }
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
@@ -621,6 +653,7 @@ impl Affinity {
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
                 let record = Arc::new(PrefixRecord::new(
+                    model.into(),
                     bound(size),
                     left,
                     generation,
@@ -643,6 +676,7 @@ impl Affinity {
 }
 
 struct PrefixRecord {
+    model: Box<str>,
     predictor: RwLock<PrefixPredictor>,
     boundaries: Option<Box<[u32]>>,
     bound: AtomicUsize,
@@ -779,6 +813,7 @@ impl PrefixRecord {
     const SWEEP: usize = 64;
 
     fn new(
+        model: Box<str>,
         bound: usize,
         left: u64,
         generation: u64,
@@ -787,6 +822,7 @@ impl PrefixRecord {
     ) -> Self {
         let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
+            model,
             predictor: RwLock::new(PrefixPredictor::new(bound)),
             boundaries: boundaries.map(Into::into),
             bound: AtomicUsize::new(bound),
@@ -824,7 +860,9 @@ impl PrefixRecord {
         !self.retired()
             && self.left.load(Ordering::Relaxed) == epochs.left
             && (self.flushed_at.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(target, epochs.flush)
+                || (!self
+                    .flushes
+                    .flushed_after(&self.model, target, epochs.flush)
                     && self.left.load(Ordering::Acquire) == epochs.left))
     }
 
@@ -977,6 +1015,7 @@ struct Placed {
 
 struct Table {
     model: Box<str>,
+    canonical: Option<Box<str>>,
     phase: Phase,
     read_at: u64,
     cap: usize,
@@ -997,6 +1036,8 @@ struct Table {
     heard: Box<[u64]>,
     heard_any: bool,
     unheard_any: bool,
+    media_dialects: u8,
+    dialect_masks: Option<Box<[Box<[u64]>; 3]>>,
     record: Option<Arc<PrefixRecord>>,
     reader: Reader,
     side_reader: Reader,
@@ -1008,6 +1049,7 @@ struct Table {
     boundaries: Option<Box<[u32]>>,
     names: bool,
     sent: [Option<Arc<TokenTree>>; 2],
+    tree_generation: u64,
     sent_text: Option<Arc<StringTree>>,
     placed: Option<Placed>,
     /// The spec's block size, in tokens: what a tree's match is counted by
@@ -1115,6 +1157,7 @@ impl Table {
         let draw_asks = !LATER && engine.affinity_rows_join(model, phase, workers.len());
         let mut table = Self {
             model: model.into(),
+            canonical: None,
             phase,
             read_at: now,
             cap,
@@ -1135,6 +1178,8 @@ impl Table {
             heard: Box::default(),
             heard_any: false,
             unheard_any: false,
+            media_dialects: 0,
+            dialect_masks: None,
             record: None,
             names: false,
             reader: Reader::EVENTS,
@@ -1146,6 +1191,7 @@ impl Table {
             hashes: false,
             boundaries: None,
             sent: [None, None],
+            tree_generation: 0,
             sent_text: None,
             placed: None,
             block: spec.block_size(),
@@ -1173,6 +1219,7 @@ impl Table {
             id
         });
         let named = named.as_deref().unwrap_or(registered);
+        table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
         let hash = settings.kind == IndexKind::Hash;
         let record = by.map_or_else(
@@ -1225,6 +1272,7 @@ impl Table {
         let mut row_of = vec![NONE; numbered];
         let mut within = vec![0u64; numbered.div_ceil(64)];
         let mut heard = vec![0u64; rows.div_ceil(64)];
+        let mut media_dialects = 0u8;
         for (row, (&number, &size)) in numbers.iter().zip(&sizes).enumerate() {
             if number == NONE {
                 continue;
@@ -1234,8 +1282,26 @@ impl Table {
                 set(&mut within, number as usize);
                 set(&mut heard, row);
                 table.heard_any = true;
+                media_dialects |=
+                    KvMediaDialect::of(workers[row].metadata().spec.runtime_type).bit();
             }
         }
+        table.media_dialects = media_dialects;
+        table.dialect_masks = (media_dialects.count_ones() > 1).then(|| {
+            let mut masks = [
+                vec![0u64; within.len()].into_boxed_slice(),
+                vec![0u64; within.len()].into_boxed_slice(),
+                vec![0u64; within.len()].into_boxed_slice(),
+            ];
+            for (row, (&number, &size)) in numbers.iter().zip(&sizes).enumerate() {
+                if number == NONE || size == 0 {
+                    continue;
+                }
+                let slot = KvMediaDialect::of(workers[row].metadata().spec.runtime_type).slot();
+                set(&mut masks[slot], number as usize);
+            }
+            Box::new(masks)
+        });
         table.unheard_any = (0..rows).any(|row| !is_set(&heard, row));
         table.index = index;
         table.row_of = row_of.into();
@@ -1286,6 +1352,7 @@ impl Table {
                     |by| by.tree_alone,
                 );
             }
+            table.tree_generation = lent.map_or(0, |indexes| indexes.tree_generation());
             let lends = single || table.side_lent || table.column_lent;
             if lends && (!table.holds || table.tree_alone) {
                 let tree = lent.and_then(|indexes| indexes.token_tree(named, phase));
@@ -1371,14 +1438,131 @@ impl Table {
             .is_none_or(|record| !record.retired())
     }
 
+    fn stands_by_trees(&self, affinity: &Affinity) -> bool {
+        (self.sent[0].is_none() && self.sent[1].is_none())
+            || affinity
+                .indexes
+                .get()
+                .is_none_or(|indexes| indexes.tree_generation() == self.tree_generation)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards CacheIndex::deepest_into parameters with per-dialect dispatch"
+    )]
+    fn deepest_for_facts(
+        &self,
+        index: &dyn CacheIndex,
+        facts: &RequestFacts<'_>,
+        block_size: u32,
+        mask: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        let Some(media_blocks) = facts.media_blocks else {
+            index.deepest_into(facts.block_hashes, block_size, mask, cap, below, kept);
+            return;
+        };
+        let Some(dialect_masks) = self.dialect_masks.as_deref() else {
+            let dialect = match self.media_dialects {
+                KvMediaDialect::VLLM_BIT => KvMediaDialect::VllmExtraKeys,
+                KvMediaDialect::TOKENSPEED_BIT => KvMediaDialect::TokenSpeedPadded,
+                _ => KvMediaDialect::Plain,
+            };
+            let hashes = media_blocks.for_dialect(dialect, facts.block_hashes);
+            index.deepest_into(hashes, block_size, mask, cap, below, kept);
+            return;
+        };
+        self.deepest_into_mixed(
+            index,
+            dialect_masks,
+            mask,
+            media_blocks,
+            facts.block_hashes,
+            block_size,
+            cap,
+            below,
+            kept,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mixed-runtime multimodal lookup merges per-dialect index scans"
+    )]
+    fn deepest_into_mixed(
+        &self,
+        index: &dyn CacheIndex,
+        dialect_masks: &[Box<[u64]>; 3],
+        mask: &[u64],
+        media_blocks: &MediaBlocks,
+        plain_hashes: &[u64],
+        block_size: u32,
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        kept.clear();
+        if cap == 0 {
+            return;
+        }
+        let mut combined = Vec::with_capacity(mask.len());
+        let mut part = Vec::new();
+        for dialect in [
+            KvMediaDialect::Plain,
+            KvMediaDialect::VllmExtraKeys,
+            KvMediaDialect::TokenSpeedPadded,
+        ] {
+            if self.media_dialects & dialect.bit() == 0 {
+                continue;
+            }
+            let dialect_mask = &dialect_masks[dialect.slot()];
+            combined.clear();
+            let mut any = false;
+            for (&m, &d) in mask.iter().zip(dialect_mask.iter()) {
+                let word = m & d;
+                any |= word != 0;
+                combined.push(word);
+            }
+            if !any {
+                continue;
+            }
+            let hashes = media_blocks.for_dialect(dialect, plain_hashes);
+            if hashes.is_empty() {
+                continue;
+            }
+            part.clear();
+            index.deepest_into(hashes, block_size, &combined, cap, below, &mut part);
+            kept.extend_from_slice(&part);
+        }
+        if kept.len() > cap {
+            kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let cut = kept[cap - 1].1;
+            let first_eq = kept.partition_point(|&(_, blocks)| blocks > cut);
+            let after_eq = kept.partition_point(|&(_, blocks)| blocks >= cut);
+            let need = cap - first_eq;
+            let tied = &mut kept[first_eq..after_eq];
+            for i in 0..need {
+                let rem = u32::try_from(tied.len() - i).unwrap_or(u32::MAX);
+                let pick = i + below(rem) as usize;
+                tied.swap(i, pick);
+            }
+            kept.truncate(cap);
+        }
+    }
+
     fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
         let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         let Some(index) = index.filter(|_| tokens && self.heard_any) else {
             return 0;
         };
-        index.deepest_into(
-            facts.block_hashes,
+        self.deepest_for_facts(
+            index,
+            facts,
             facts.block_size,
             &self.within,
             1,
@@ -1650,8 +1834,9 @@ impl Table {
         let index = self.index.as_deref();
         let mut index_complete = false;
         if let Some(index) = index.filter(|_| tokens && room > 0 && self.lookup) {
-            index.deepest_into(
-                facts.block_hashes,
+            self.deepest_for_facts(
+                index,
+                facts,
                 facts.block_size,
                 self.mask(places, within),
                 room,
@@ -1753,8 +1938,9 @@ impl Table {
         }
         let seed = facts.seed ^ SECOND_READ_STREAM;
         let mut draw = Draw::new(seed);
-        index.deepest_into(
-            facts.block_hashes,
+        self.deepest_for_facts(
+            index,
+            facts,
             facts.block_size,
             passing,
             self.cap.saturating_mul(MORE_CAPS),
@@ -2169,8 +2355,9 @@ impl Table {
         let tokens = facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         if let Some(index) = index.filter(|_| tokens && self.heard_any) {
-            index.deepest_into(
-                facts.block_hashes,
+            self.deepest_for_facts(
+                index,
+                facts,
                 facts.block_size_or(self.block),
                 &self.within,
                 self.column.len(),
@@ -2854,8 +3041,9 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
     now: impl FnOnce() -> Instant,
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
+    let sends = |t: &Target, _: &str| sends_to(t);
     decide_hashed_lent::<A>(
-        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends_to, hashed,
+        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends, hashed,
         kept, now, decide,
     )
 }
@@ -2871,7 +3059,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     places: Option<&[u32]>,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
-    sends_to: impl Fn(&Target) -> bool,
+    sends_to: impl Fn(&Target, &str) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     kept: &impl Keeps<'r>,
     now: impl FnOnce() -> Instant,
@@ -2907,9 +3095,11 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
+            let model = table.canonical.as_deref().unwrap_or(&table.model);
+            let sends = |t: &Target| sends_to(t, model);
             let keys = (token_key, text_key);
             table.decide::<A>(
-                workers, facts, places, buffers, keys, sends_to, hashed, kept, now, decide,
+                workers, facts, places, buffers, keys, sends, hashed, kept, now, decide,
             )
         })
     })
@@ -2935,7 +3125,7 @@ pub(super) fn decide_behind<'p, 'h>(
     made: Decision,
 ) -> Decision {
     let refused = Cell::new(false);
-    decide_hashed::<Never>(
+    decide_hashed_lent::<Never>(
         affinity,
         pool,
         spec,
@@ -2945,19 +3135,19 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| {
+        |target, model| {
             if refused.get()
                 || affinity.leaves.load(Ordering::Acquire) != epochs.leaves
                 || !sends_to(target)
             {
                 return false;
             }
-            let stands = affinity.stands(target.id, epochs);
+            let stands = affinity.stands(model, target.id, epochs);
             refused.set(!stands);
             stands
         },
         hashed,
-        &|_, _, _| None,
+        &|_: &RequestFacts<'_>, _: &[AffinityHolder], _: bool| None,
         now,
         |_, _| made,
     )
@@ -3514,10 +3704,13 @@ impl PoolAffinity {
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {
         let standing = self.table.load();
         let table = standing.as_deref();
-        if let Some(table) = table.filter(|table| table.is_of(asked.model, asked.phase)) {
+        if let Some(table) = table.filter(|t| {
+            t.is_of(asked.model, asked.phase)
+                && t.stands_by_record()
+                && t.stands_by_trees(asked.affinity)
+        }) {
             let stands = asked.now.saturating_sub(table.read_at) < TABLE_STANDS_MICROS
-                && table.stands_by_index()
-                && table.stands_by_record();
+                && table.stands_by_index();
             // One decision reads a new table; meanwhile the others use the current one.
             if stands || self.reading.swap(true, Ordering::AcqRel) {
                 return with(table);

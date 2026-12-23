@@ -3,6 +3,7 @@ use std::{any::TypeId, cell::Cell, fmt::Debug, sync::Arc};
 use ::kv_index::salt::MediaSpan;
 use openai_protocol::UNKNOWN_MODEL_ID;
 use rand::RngExt as _;
+pub use smg_grand_central::engine::TokenPadSpan;
 use smg_worker::{identity::basic::Worker, load::state::LoadReceiver, runtime::RoutingState};
 
 use crate::{config::CacheIndexKind, policies::hash_ring::HashRing};
@@ -395,6 +396,7 @@ pub struct SelectWorkerInfo<'a> {
     pub overload_lifted: bool,
     pub named: Option<NamedList<'a>>,
     pub media_spans: &'a [MediaSpan<'a>],
+    pub tokenspeed_pads: &'a [TokenPadSpan],
 }
 
 /// The list never changes while it lives (a membership change makes a new one), so its address

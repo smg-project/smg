@@ -2381,6 +2381,132 @@ async fn turn_counted(
     (executed, by_controller)
 }
 
+#[tokio::test]
+async fn a_controllers_cache_aware_pick_is_not_counted_on_the_gateways_page() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    for url in ["grpc://127.0.0.1:8467", "grpc://127.0.0.1:8468"] {
+        tell_over(
+            &served.store,
+            &served.holder,
+            url,
+            Role::Single,
+            MODEL,
+            WireModes::GRPC,
+        );
+    }
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(served.address.to_string()),
+        grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts"),
+    );
+    joined(&app, 2).await;
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    until("the controller's spec in force", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&app.worker_registry),
+        Arc::clone(&app.policy_registry),
+        WorkerSelectionMode::Regular,
+        None,
+    );
+    let tokens: Vec<u32> = (0..256).collect();
+    let recorder = PrometheusBuilder::new().build_recorder();
+    placement::controller_answers_within(
+        WITHIN,
+        Box::pin(async {
+            for _ in 0..2 {
+                let mut ctx = accepted_now(&app);
+                ctx.state.preparation = Some(PreparationOutput::Generate {
+                    original_text: None,
+                    token_ids: tokens.clone(),
+                });
+                let executed = {
+                    let executed = stage.execute(&mut ctx);
+                    let mut executed = std::pin::pin!(executed);
+                    std::future::poll_fn(|context| {
+                        metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+                    })
+                    .await
+                };
+                assert!(executed.is_ok(), "placement succeeded: {executed:?}");
+                let Some(WorkerSelection::Single { worker }) = ctx.state.workers.take() else {
+                    panic!("a single worker");
+                };
+                worker.take_count().count();
+            }
+        }),
+    )
+    .await;
+    let rendered = recorder.handle().render();
+    let controller_picks = rendered
+        .lines()
+        .find(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains("policy=\"controller\"")
+        })
+        .expect("controller picks recorded");
+    assert!(
+        controller_picks.ends_with(" 2"),
+        "both turns answered by controller:\n{rendered}"
+    );
+    let gateway_selection: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_cache_aware_policy_branch_total")
+                || line.starts_with("smg_selection_decisions_total")
+        })
+        .collect();
+    assert_eq!(
+        gateway_selection,
+        Vec::<&str>::new(),
+        "gateway must not count controller's picks:\n{rendered}"
+    );
+    let controller_page = served.page().await;
+    let mut controller_branches: Vec<&str> = controller_page
+        .lines()
+        .filter(|line| line.starts_with("smg_cache_aware_policy_branch_total"))
+        .collect();
+    controller_branches.sort_unstable();
+    assert_eq!(
+        controller_branches,
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+        ],
+        "controller page:\n{controller_page}"
+    );
+    let mut controller_decisions: Vec<&str> = controller_page
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_decisions_total"))
+        .collect();
+    controller_decisions.sort_unstable();
+    assert_eq!(
+        controller_decisions,
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "controller page:\n{controller_page}"
+    );
+    assert!(stands(&app), "the session stood throughout");
+    served.stopped().await;
+}
+
 async fn single_turn(
     stage: &WorkerSelectionStage,
     app: &AppContext,
