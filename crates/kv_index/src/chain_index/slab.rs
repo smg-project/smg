@@ -65,7 +65,7 @@ impl RunWriter {
             engine: AtomicU32::new(NONE),
             forwards: AtomicU32::new(NONE),
             inflight: AtomicU16::new(0),
-            meta: Mutex::new(RunMeta::default()),
+            meta: Mutex::new(RunMeta { dead: true }),
         }
     }
 
@@ -286,6 +286,7 @@ pub(super) struct RunSlab {
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
+    pub(super) shards: RunFreeCache,
 }
 
 impl RunSlab {
@@ -297,6 +298,7 @@ impl RunSlab {
             free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
+            shards: RunFreeCache::new(),
         }
     }
 
@@ -389,8 +391,17 @@ impl RunSlab {
         (&arrays.runs[slot], &arrays.writers[slot], coverage)
     }
 
+    pub(super) fn alloc_root(&self, parent: u32) -> u32 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let writer = self.writer(id);
+        writer.parent.store(parent, Ordering::Relaxed);
+        writer.meta.lock().dead = false;
+        id
+    }
+
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
-        if let Some(id) = self.free.pop() {
+        if let Some(id) = self.shards.pop_free(&self.free) {
+            debug_assert!(!is_root(id));
             let (run, writer) = self.run_and_writer(id);
             let mut meta = writer.meta.lock();
             debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
@@ -398,13 +409,10 @@ impl RunSlab {
             run.reincarnate(writer, start, parent, window);
             return Some(id);
         }
-        let id = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
-            })
-            .ok()?;
+        let id = self.shards.take_fresh(&self.next)?;
+        debug_assert!(!is_root(id));
         let (run, writer) = self.run_and_writer(id);
+        let mut meta = writer.meta.lock();
         run.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
         run.block.store(window.block, Ordering::Relaxed);
@@ -414,11 +422,30 @@ impl RunSlab {
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
         writer.forwards.store(window.forwards, Ordering::Relaxed);
+        meta.dead = false;
         Some(id)
     }
 
+    pub(super) fn free_run(&self, id: u32) {
+        self.shards.push_free(id, &self.free);
+    }
+
+    pub(super) fn free_count(&self) -> usize {
+        self.free.len() + self.shards.free_count()
+    }
+
+    pub(super) fn high_water(&self) -> u32 {
+        self.next.load(Ordering::Relaxed)
+    }
+
     pub(super) fn allocated(&self) -> usize {
-        self.next.load(Ordering::Relaxed) as usize
+        (self.next.load(Ordering::Relaxed) as usize).saturating_sub(self.shards.fresh_remaining())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_next_for_test(&self, next: u32) {
+        self.shards.clear_fresh();
+        self.next.store(next, Ordering::Relaxed);
     }
 
     pub(super) fn chunk_bytes(&self) -> usize {

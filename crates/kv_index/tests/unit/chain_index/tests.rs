@@ -3439,10 +3439,7 @@ fn a_hole_with_no_run_id_left_forgets_the_worker() {
     index
         .apply_stored(w, &blocks, None, &mut map)
         .expect("store");
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     index.apply_removed(w, &[blocks[3].seq_hash], &mut map);
     assert_eq!(scores(&index, &held), vec![]);
     assert_eq!(index.current_size(), 0);
@@ -3459,10 +3456,7 @@ fn a_forgotten_parent_is_not_found_in_a_run_id_handed_out_again() {
     index
         .apply_stored(w, &first_blocks[..8], None, &mut map)
         .expect("store");
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     index.apply_removed(w, &[first_blocks[3].seq_hash], &mut map);
     let front: Vec<SequenceHash> = first_blocks[..3].iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w, &front, &mut map);
@@ -3544,10 +3538,7 @@ fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
     index
         .apply_stored(b, &blocks[3..5], None, &mut map_b)
         .expect("store");
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     assert!(matches!(
         index.apply_stored(a, &blocks[3..5], None, &mut map_a),
         Err(ApplyError::ArenaCapReached { placed: 0 })
@@ -3568,6 +3559,7 @@ fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
     for list in &index.arena.free_tables {
         while list.pop().is_some() {}
     }
+    index.arena.shards.drain_tables();
 }
 
 fn child_of_the_first_run(stream: u64) -> Vec<StoredBlock> {
@@ -3683,8 +3675,7 @@ fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_mod
         .store((WORD_DIR * WORD_CHUNK - 4096) as u64, Ordering::Relaxed);
     index
         .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK - 48) as u32, Ordering::Relaxed);
+        .set_next_for_test((RUN_DIR * RUN_CHUNK - 48) as u32);
     let mut state = 0x5eed_u64;
     let mut draw = |under: u64| {
         state = state
@@ -3742,10 +3733,7 @@ fn a_store_declined_at_the_end_of_the_slab_keeps_no_id_and_no_words() {
     index
         .apply_stored(w, &blocks_of(&first), None, &mut map)
         .expect("store");
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     let words = words_in_use(&index);
     let second: Vec<ContentHash> = (0..4).map(|p| content(2, p)).collect();
     assert!(matches!(
@@ -3771,10 +3759,7 @@ fn a_split_declined_at_the_end_of_the_slab_gives_back_its_tables() {
     index
         .apply_stored(b, &blocks, None, &mut map_b)
         .expect("store");
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     let words = words_in_use(&index);
     index.apply_removed(a, &[blocks[3].seq_hash], &mut map_a);
     assert_eq!(index.worker_block_count(a), 0);
@@ -3798,10 +3783,7 @@ fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
             for chain in &chains {
                 index.apply_stored(w, chain, None, &mut map).expect("store");
             }
-            index
-                .slab
-                .next
-                .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+            index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
             let mut gone = vec![chains[hole][3].seq_hash, chains[tail][7].seq_hash];
             if !hole_listed_first {
                 gone.reverse();
@@ -3981,10 +3963,7 @@ fn store_and_remove_cover_inline_and_spill_run_counts() {
     let (mut contents, _) = build_segmented_chain(&index, helper, &mut helper_map, 99, &[3, 4, 5]);
     contents.extend([content(100, 0), content(100, 1)]);
     let extended = blocks_of(&contents);
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     let err = index
         .apply_stored(w, &extended, None, &mut map)
         .expect_err("slab cap on 4th run");
@@ -4057,10 +4036,7 @@ fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
     assert_eq!(index.worker_block_count(a), 12);
 
     index.apply_removed(b, &[blocks[3].seq_hash], &mut map_b);
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     index.apply_removed(a, &[blocks[7].seq_hash], &mut map_a);
     assert_eq!(index.worker_block_count(a), 0);
     assert!(map_a.is_empty());
@@ -4181,10 +4157,7 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     reference.apply_removed(w, &[blocks_b[1].seq_hash]);
     assert_eq!(index.stats().runs_free, 0);
 
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     let batch = [
         blocks_a[1].seq_hash,
         blocks_b[2].seq_hash,
@@ -4198,4 +4171,363 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(index.debug_blocks(), reference.blocks());
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
+}
+
+#[test]
+fn shard_cache_holds_small_classes_locally_and_spills_half_on_overflow() {
+    let arena = WordArena::new();
+    set_shard(1);
+    let pairs: Vec<(u32, u32)> = (0..9)
+        .map(|i| {
+            arena
+                .alloc_pair([i as u64].into_iter(), [i as u64 + 100].into_iter(), 8)
+                .expect("pair")
+        })
+        .collect();
+    for &(block, engine) in &pairs[..SHARD_CLASS_CAP] {
+        arena.pair_release(block, engine);
+    }
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 0);
+    assert_eq!(arena.shards.shard_pair_len(1, 0), SHARD_CLASS_CAP);
+    assert_eq!(arena.shards.shard_pair_len(0, 0), 0);
+    assert_eq!(arena.free_words(), SHARD_CLASS_CAP * pair_words(0));
+
+    set_shard(65);
+    arena.pair_release(pairs[8].0, pairs[8].1);
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 4);
+    assert_eq!(arena.shards.shard_pair_len(1, 0), 5);
+    assert_eq!(arena.free_words(), 9 * pair_words(0));
+
+    let used_before = arena.used();
+    let (p_local, _) = arena
+        .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
+        .expect("local pair popped before global");
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 4);
+    assert_eq!(arena.shards.shard_pair_len(1, 0), 4);
+    let mut reused = BTreeSet::from([p_local]);
+    for i in 1..9 {
+        let (block, _) = arena
+            .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+            .expect("reused pair");
+        assert!(reused.insert(block));
+    }
+    assert_eq!(arena.used(), used_before);
+    assert_eq!(arena.free_words(), 0);
+
+    set_shard(1);
+    let tables: Vec<u32> = (0..9)
+        .map(|_| arena.alloc_table(16).expect("table"))
+        .collect();
+    for &t in &tables[..SHARD_CLASS_CAP] {
+        arena.free_table(t);
+    }
+    assert_eq!(arena.free_tables[3].len(), 0);
+    assert_eq!(arena.shards.shard_table_len(1, 3), SHARD_CLASS_CAP);
+    assert_eq!(arena.free_words(), SHARD_CLASS_CAP * table_words(3));
+    set_shard(65);
+    arena.free_table(tables[8]);
+    assert_eq!(arena.free_tables[3].len(), 4);
+    assert_eq!(arena.shards.shard_table_len(1, 3), 5);
+    assert_eq!(arena.free_words(), 9 * table_words(3));
+    let t_local = arena
+        .alloc_table(16)
+        .expect("local table popped before global");
+    assert_eq!(arena.free_tables[3].len(), 4);
+    assert_eq!(arena.shards.shard_table_len(1, 3), 4);
+    let mut reused_tables = BTreeSet::from([t_local]);
+    for _ in 1..9 {
+        let t = arena.alloc_table(16).expect("reused table");
+        assert!(reused_tables.insert(t));
+    }
+    assert_eq!(arena.free_words(), 0);
+
+    let big_table = arena.alloc_table(32).expect("32-slot table");
+    arena.free_table(big_table);
+    assert_eq!(arena.free_tables[SMALL_TABLE_CLASSES].len(), 1);
+    assert_eq!(arena.shards.shard_cached_words(1), 0);
+    assert_eq!(arena.alloc_table(32), Some(big_table));
+
+    let guard_table = arena.alloc_table(2).expect("2-slot table in bin 19");
+    arena.free_table(guard_table);
+    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
+
+    let large_cap = class_capacity(SMALL_ARRAY_CLASSES);
+    let (lb, le) = arena
+        .alloc_pair(
+            (0..8).map(|i| i as u64),
+            (0..8).map(|i| i as u64),
+            large_cap,
+        )
+        .expect("large pair");
+    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
+    arena.pair_release(lb, le);
+    assert_eq!(
+        arena.free_arrays[ARRAY_CLASSES + SMALL_ARRAY_CLASSES].len(),
+        1
+    );
+    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
+    assert_eq!(arena.shards.shard_cached_words(1), table_words(0));
+    let (lb2, _) = arena
+        .alloc_pair(
+            (0..8).map(|i| i as u64),
+            (0..8).map(|i| i as u64),
+            large_cap,
+        )
+        .expect("reused large pair");
+    assert_eq!(lb2, lb);
+    assert_eq!(arena.alloc_table(2), Some(guard_table));
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    set_shard(1);
+    let runs: Vec<u32> = (0..9)
+        .map(|_| slab.alloc(0, ROOT, blank).expect("run"))
+        .collect();
+    for &id in &runs {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    for &id in &runs[..SHARD_CLASS_CAP] {
+        slab.free_run(id);
+    }
+    assert_eq!(slab.free.len(), 0);
+    assert_eq!(slab.shards.shard_free_len(1), SHARD_CLASS_CAP);
+    assert_eq!(slab.free_count(), SHARD_CLASS_CAP);
+    set_shard(65);
+    slab.free_run(runs[8]);
+    assert_eq!(slab.free.len(), 4);
+    assert_eq!(slab.shards.shard_free_len(1), 5);
+    assert_eq!(slab.free_count(), 9);
+    let r_local = slab.alloc(0, ROOT, blank).expect("local run before global");
+    assert_eq!(slab.free.len(), 4);
+    assert_eq!(slab.shards.shard_free_len(1), 4);
+    let mut reused_runs = BTreeSet::from([r_local]);
+    for _ in 1..9 {
+        let id = slab.alloc(0, ROOT, blank).expect("reused run");
+        assert!(reused_runs.insert(id));
+    }
+    assert_eq!(slab.free_count(), 0);
+}
+
+#[test]
+fn shard_cache_enforces_word_cap_and_steals_exact_class_before_widening() {
+    let arena = WordArena::new();
+    set_shard(2);
+    let alloc_n = |class: usize, count: usize| {
+        let cap = class_capacity(class);
+        (0..count)
+            .map(|_| {
+                arena
+                    .alloc_pair([1u64].into_iter(), [2u64].into_iter(), cap)
+                    .expect("pair")
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut held = Vec::new();
+    for &(class, count) in &[
+        (18usize, 8usize),
+        (17, 8),
+        (16, 8),
+        (15, 8),
+        (14, 3),
+        (6, 2),
+        (0, 1),
+    ] {
+        held.extend(alloc_n(class, count));
+    }
+    let exact_table = arena.alloc_table(4).expect("4-slot table");
+    let overflow_table = arena.alloc_table(2).expect("2-slot table");
+    let extra_c18 = arena
+        .alloc_pair([1u64].into_iter(), [2u64].into_iter(), class_capacity(18))
+        .expect("9th c18");
+
+    for (block, engine) in held {
+        arena.pair_release(block, engine);
+    }
+    arena.free_table(exact_table);
+    assert_eq!(arena.shards.shard_cached_words(2), SHARD_WORD_CAP);
+    assert_eq!(arena.free_words(), SHARD_WORD_CAP);
+    assert_eq!(arena.free_tables[1].len(), 0);
+
+    arena.free_table(overflow_table);
+    assert_eq!(arena.shards.shard_cached_words(2), SHARD_WORD_CAP);
+    assert_eq!(arena.free_tables[0].len(), 1);
+    assert_eq!(arena.free_words(), SHARD_WORD_CAP + table_words(0));
+
+    arena.pair_release(extra_c18.0, extra_c18.1);
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES + 18].len(), 4);
+    assert_eq!(arena.shards.shard_pair_len(2, 18), 5);
+    assert_eq!(
+        arena.shards.shard_cached_words(2),
+        SHARD_WORD_CAP - 3 * pair_words(18)
+    );
+    assert_eq!(
+        arena.free_words(),
+        SHARD_WORD_CAP + table_words(0) + pair_words(18)
+    );
+
+    let steal_arena = WordArena::new();
+    set_shard(3);
+    let (p3, e3) = steal_arena
+        .alloc_pair([1u64].into_iter(), [2u64].into_iter(), 8)
+        .expect("p3");
+    let t3 = steal_arena.alloc_table(2).expect("t3");
+    steal_arena.pair_release(p3, e3);
+    steal_arena.free_table(t3);
+
+    set_shard(4);
+    let (p4_wide, e4_wide) = steal_arena
+        .alloc_pair([3u64].into_iter(), [4u64].into_iter(), 16)
+        .expect("p4_wide");
+    steal_arena.pair_release(p4_wide, e4_wide);
+
+    let used_before = steal_arena.used();
+    let (got_p, _) = steal_arena
+        .alloc_pair([5u64].into_iter(), [6u64].into_iter(), 8)
+        .expect("exact steal");
+    assert_eq!(got_p, p3);
+    assert_eq!(steal_arena.alloc_table(2), Some(t3));
+    assert_eq!(steal_arena.used(), used_before);
+    assert_eq!(steal_arena.free_words(), pair_words(2));
+
+    set_shard(5);
+    let (got_wide, _) = steal_arena
+        .alloc_pair([7u64].into_iter(), [8u64].into_iter(), 8)
+        .expect("fit-span peer steal");
+    assert_eq!(got_wide, p4_wide);
+    assert_eq!(steal_arena.free_words(), 0);
+
+    let large_cap = class_capacity(SMALL_ARRAY_CLASSES);
+    let (big_p, big_e) = steal_arena
+        .alloc_pair([9u64].into_iter(), [10u64].into_iter(), large_cap)
+        .expect("class 19");
+    steal_arena.pair_release(big_p, big_e);
+    let small_edge_cap = class_capacity(SMALL_ARRAY_CLASSES - 1);
+    let (got_big, _) = steal_arena
+        .alloc_pair([11u64].into_iter(), [12u64].into_iter(), small_edge_cap)
+        .expect("span into global class 19");
+    assert_eq!(got_big, big_p);
+    assert_eq!(steal_arena.free_words(), 0);
+}
+
+#[test]
+fn run_batches_isolate_workers_to_eight_slot_lines_and_steal_fresh_at_cap() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    set_shard(0);
+    let r0 = slab.alloc(0, ROOT, blank).expect("r0");
+    set_shard(1);
+    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
+    set_shard(2);
+    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
+    assert_eq!((r0, r1, r2), (64, 72, 80));
+    assert_eq!(slab.allocated(), ROOT_SHARDS as usize + 3);
+    assert_eq!(slab.high_water(), ROOT_SHARDS + 3 * RUN_BATCH);
+
+    set_shard(0);
+    slab.writer(r0).meta.lock().dead = true;
+    slab.free_run(r0);
+    set_shard(3);
+    let r3 = slab.alloc(0, ROOT, blank).expect("steal r0 > peer");
+    assert_eq!(r3, r0);
+    assert_eq!(slab.free_count(), 0);
+    let r3b = slab.alloc(0, ROOT, blank).expect("transferred fresh");
+    assert_eq!(r3b, r0 + 1);
+    set_shard(0);
+    let r0b = slab.alloc(0, ROOT, blank).expect("fresh new line for w0");
+    assert_ne!(r0b / RUN_BATCH, r3 / RUN_BATCH);
+    assert_eq!(r0b, 88);
+
+    set_shard(3);
+    slab.writer(r3).meta.lock().dead = true;
+    slab.free_run(r3);
+    let alloc_before = slab.allocated();
+    set_shard(0);
+    let r0_steal = slab.alloc(0, ROOT, blank).expect("steal r3 < peer");
+    assert_eq!(r0_steal, r3);
+    assert_eq!(slab.allocated(), alloc_before);
+    let r0_own_fresh = slab.alloc(0, ROOT, blank).expect("w0 kept own fresh");
+    assert_eq!(r0_own_fresh, r0b + 1);
+
+    slab.writer(r0_steal).meta.lock().dead = true;
+    slab.free_run(r0_steal);
+    set_shard(6);
+    let r6 = slab.alloc(0, ROOT, blank).expect("different-line steal");
+    assert_eq!(r6, r0_steal);
+    let r6_next = slab.alloc(0, ROOT, blank).expect("w6 bumps own line");
+    assert_ne!(r6_next / RUN_BATCH, r0b / RUN_BATCH);
+    set_shard(0);
+    let r0_still_fresh = slab.alloc(0, ROOT, blank).expect("w0 still holds fresh");
+    assert_eq!(r0_still_fresh, r0b + 2);
+
+    let cap_slab = RunSlab::new(1);
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(cap_slab.alloc_root(id), id);
+    }
+    let cap = (RUN_DIR * RUN_CHUNK) as u32;
+    cap_slab.set_next_for_test(cap - 4);
+    set_shard(0);
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 4));
+    assert_eq!(cap_slab.high_water(), cap);
+    set_shard(1);
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 3));
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 2));
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 1));
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), None);
+    assert_eq!(cap_slab.allocated(), cap as usize);
+}
+
+#[test]
+fn chain_index_entry_points_route_each_worker_to_its_own_shard() {
+    let index = ChainIndex::with_max_workers(16);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let b0 = blocks_of(&[content(901, 0), content(901, 1)]);
+    let b1 = blocks_of(&[content(902, 0), content(902, 1)]);
+    let b2 = blocks_of(&[content(903, 0), content(903, 1)]);
+
+    index.apply_stored(w0, &b0, None, &mut m0).expect("s0");
+    index.apply_stored(w1, &b1, None, &mut m1).expect("s1");
+    index.apply_stored(w2, &b2, None, &mut m2).expect("s2");
+    let r0 = m0.get(b0[0].seq_hash).expect("r0").run;
+    let r1 = m1.get(b1[0].seq_hash).expect("r1").run;
+    let r2 = m2.get(b2[0].seq_hash).expect("r2").run;
+    assert_ne!(r0 / RUN_BATCH, r1 / RUN_BATCH);
+    assert_ne!(r1 / RUN_BATCH, r2 / RUN_BATCH);
+
+    let seq1: Vec<SequenceHash> = b1.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &seq1, &mut m1);
+    assert_eq!(index.slab.shards.shard_free_len(w1 as usize), 1);
+    assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 0);
+
+    index.apply_cleared(w2, &mut m2);
+    assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 1);
+    assert_eq!(index.arena.shards.shard_pair_len(w2 as usize, 0), 1);
 }

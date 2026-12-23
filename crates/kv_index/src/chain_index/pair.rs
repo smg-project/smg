@@ -26,15 +26,11 @@ impl WordArena {
             };
             return Some((block, engine));
         }
-        let (class, recycled) = (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-            .find_map(|class| Self::freed(&self.free_pairs()[class]).map(|start| (class, start)))
-            .unwrap_or((wanted, 0));
-        let capacity = class_capacity(class);
-        let start = if recycled == 0 {
-            self.bump(2 * capacity + 1)?
-        } else {
-            recycled
+        let (class, start) = match self.shards.take_pair(wanted, self.free_pairs()) {
+            Some(recycled) => recycled,
+            None => (wanted, self.bump(pair_words(wanted))?),
         };
+        let capacity = class_capacity(class);
         let block = start + 1;
         let engine = block + capacity as u32;
         for (slot, hash) in self.words(block, len).iter().zip(contents) {
@@ -60,7 +56,8 @@ impl WordArena {
             let capacity = class_capacity(class) as u64;
             // Sum in u64: a two-array block can end the arena (block + capacity == 2^32).
             if u64::from(engine) == u64::from(block) + capacity {
-                self.free_pairs()[class].push(block - 1);
+                self.shards
+                    .put_pair(class, block - 1, &self.free_pairs()[class]);
             } else {
                 self.free_arrays[class].push(block - 1);
                 self.array_release(engine);

@@ -40,6 +40,7 @@ pub(super) struct WordArena {
     pub(super) free_arrays: Vec<SegQueue<u32>>,
     pub(super) free_tables: Vec<SegQueue<u32>>,
     pub(super) free_partials: Vec<SegQueue<u32>>,
+    pub(super) shards: ArenaFreeCache,
     #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
     #[cfg(test)]
@@ -55,6 +56,7 @@ impl WordArena {
             free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
             free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
+            shards: ArenaFreeCache::new(),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -162,7 +164,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (2 + (MIN_TABLE_SLOTS << class)))
             .sum();
-        arrays + self.free_pair_words() + tables + partials
+        arrays + self.free_pair_words() + tables + partials + self.shards.free_words()
     }
 
     pub(super) fn alloc_array(
@@ -220,7 +222,7 @@ impl WordArena {
 
     pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let table = match Self::freed(&self.free_tables[class]) {
+        let table = match self.shards.take_table(class, &self.free_tables[class]) {
             Some(table) => table,
             None => self.bump(2 + 2 * slots)?,
         };
@@ -236,8 +238,9 @@ impl WordArena {
         if table == NONE {
             return;
         }
-        let slots = self.table_slots(table);
-        self.free_tables[table_class(slots)].push(table);
+        let class = table_class(self.table_slots(table));
+        self.shards
+            .put_table(class, table, &self.free_tables[class]);
     }
 
     #[inline]
@@ -575,7 +578,7 @@ impl WordArena {
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let table = match Self::freed(&self.free_tables[class]) {
+        let table = match self.shards.take_table(class, &self.free_tables[class]) {
             Some(table) => table,
             None => self.bump(2 + 2 * slots)?,
         };

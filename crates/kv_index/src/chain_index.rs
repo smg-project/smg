@@ -94,6 +94,7 @@ use crate::{
 };
 
 mod arena;
+mod free_cache;
 mod pair;
 mod slab;
 #[cfg(test)]
@@ -102,6 +103,7 @@ pub(crate) mod tests;
 mod walk;
 
 use arena::*;
+use free_cache::*;
 use pair::*;
 use slab::*;
 
@@ -365,22 +367,7 @@ impl ChainIndex {
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
         for id in 0..ROOT_SHARDS {
-            #[expect(clippy::expect_used, reason = "a fresh slab has room for its roots")]
-            let root = slab
-                .alloc(
-                    0,
-                    id,
-                    Window {
-                        block: NONE,
-                        base: 0,
-                        engine: NONE,
-                        len: 0,
-                        children: NONE,
-                        partials: NONE,
-                        forwards: NONE,
-                    },
-                )
-                .expect("a fresh slab has room for its roots");
+            let root = slab.alloc_root(id);
             debug_assert_eq!(root, id);
         }
         let child_keys = RandomState::new();
@@ -826,7 +813,7 @@ impl ChainIndex {
         clear(coverage, worker);
         self.kill(run_id, &mut meta);
         drop(meta);
-        self.slab.free.push(run_id);
+        self.slab.free_run(run_id);
     }
 
     fn kill(&self, run_id: u32, meta: &mut RunMeta) {
@@ -854,7 +841,7 @@ impl ChainIndex {
     /// Dead ids go back to the slab only after their locks are released, so a thread holding a live
     /// run's lock and reviving a dead id never waits on the dead id's lock.
     fn recycle(&self, freed: &mut FreedRuns) {
-        freed.drain_into(|id| self.slab.free.push(id));
+        freed.drain_into(|id| self.slab.free_run(id));
     }
 
     fn holding(&self, run_id: u32, worker: u32) -> Holding {
@@ -1244,6 +1231,7 @@ impl ChainIndex {
         origin: Option<(SequenceHash, BlockRef)>,
         map: &mut ChainBlockMap,
     ) -> Walk {
+        set_shard(worker);
         let mut pending = PendingRuns::Empty;
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
         if self.write_placements(worker, blocks, pending.as_slice(), map) {
@@ -1799,6 +1787,7 @@ impl ChainIndex {
         if refs.is_empty() {
             return false;
         }
+        set_shard(worker);
         refs.sort_unstable_by_key(|at| at.run);
         let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
@@ -1948,6 +1937,7 @@ impl ChainIndex {
     }
 
     fn drop_worker(&self, worker: u32, map: ChainBlockMap) {
+        set_shard(worker);
         // Keyed by (run, generation): a forwarding record to a dead generation of an id must not
         // shadow the live run that reused the id.
         let mut seen: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
@@ -2093,9 +2083,10 @@ impl ChainIndex {
 
     pub fn stats(&self) -> ChainIndexStats {
         let allocated = self.slab.allocated();
+        let high_water = self.slab.high_water();
         let mut stats = ChainIndexStats {
             runs_allocated: allocated,
-            runs_free: self.slab.free.len(),
+            runs_free: self.slab.free_count(),
             arena_bytes: self.arena.used() as usize * size_of::<AtomicU64>(),
             arena_free_bytes: self.arena.free_words() * size_of::<AtomicU64>(),
             arena_chunk_bytes: self.arena.chunk_bytes(),
@@ -2113,7 +2104,7 @@ impl ChainIndex {
             runs_died: self.runs_died.load(Ordering::Relaxed),
             ..ChainIndexStats::default()
         };
-        for id in ROOT_SHARDS..allocated as u32 {
+        for id in ROOT_SHARDS..high_water {
             let (run, writer) = self.slab.run_and_writer(id);
             if writer.meta.lock().dead {
                 continue;
