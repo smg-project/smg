@@ -153,6 +153,15 @@ impl LoadOutcome {
             }
             sample.window_transient = true;
             sample.retained_window = None;
+            sample.retained_window_pushed = false;
+        }
+        self
+    }
+
+    pub(super) fn with_pushed(mut self) -> Self {
+        if let Self::Report(sample, _) = &mut self {
+            sample.has_pushed = true;
+            sample.retained_window_pushed = sample.retained_window.is_some();
         }
         self
     }
@@ -281,8 +290,16 @@ pub(super) struct Reading {
     running_window: Option<NonZeroU32>,
     /// The window later reports inherit; a remap union keeps the one from before it.
     retained_window: Option<NonZeroU32>,
+    /// True when `retained_window` came from a pushed report or pushed-affected poll; only this
+    /// flag propagates through `inherit_window` (`false` when `retained_window` is `None`).
+    retained_window_pushed: bool,
     window_incomplete: bool,
     window_transient: bool,
+    /// True when this sample carries pushed stream data: an `Events` report, a poll affected by
+    /// its pushed file's rows or metadata (including poll-history width recorded in
+    /// `file.coverage`), or a report that inherited a pushed `retained_window`.
+    /// `retire_pushed_loads_if` withdraws such a sample even after eviction removes the file.
+    has_pushed: bool,
     state: SampleState,
     /// Effective retention timestamp: the older of the report's and newest busy rank's freshness
     /// instants (`None` when all current ranks are idle or the reading was not built `Live`).
@@ -309,6 +326,7 @@ impl Reading {
         placeholder_observe: &[(i32, Instant)],
     ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
+        let has_pushed = load.source == LoadReportSource::Events;
         let mut window = WindowAccumulator::default();
         let (busy_at, n, lo, has_ph, has_wait) = load.current_ranks().fold(
             (None, 0, None, false, false),
@@ -387,8 +405,10 @@ impl Reading {
             baseline_slot: None,
             running_window,
             retained_window: running_window,
+            retained_window_pushed: running_window.is_some() && has_pushed,
             window_incomplete,
             window_transient: false,
+            has_pushed,
             state,
             retention_at,
             placeholder_waiting,
@@ -508,12 +528,22 @@ impl Reading {
         self.measure_decode_with_models(worker, counts, Arc::from(models), local_at_sample);
     }
 
-    fn inherit_window(&mut self, earlier: Option<NonZeroU32>) {
+    fn retained_window_origin(&self) -> Option<(NonZeroU32, bool)> {
+        self.retained_window
+            .map(|window| (window, self.retained_window_pushed))
+    }
+
+    fn inherit_window(&mut self, earlier: Option<(NonZeroU32, bool)>) {
+        let (window, pushed) = earlier.map_or((None, false), |(w, p)| (Some(w), p));
         if self.window_incomplete {
-            self.running_window = earlier;
-            self.retained_window = earlier;
+            self.running_window = window;
+            self.retained_window = window;
+            self.retained_window_pushed = pushed;
+            self.has_pushed |= pushed;
         } else if self.window_transient {
-            self.retained_window = earlier;
+            self.retained_window = window;
+            self.retained_window_pushed = pushed;
+            self.has_pushed |= pushed;
         }
     }
 
@@ -1480,6 +1510,14 @@ impl LoadSnapshot {
         self.update_for(worker)?.sample()
     }
 
+    pub(super) fn sample_has_pushed(&self, worker: &Arc<dyn Worker>) -> Option<bool> {
+        self.entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker.as_ref()))
+            .and_then(|entry| entry.sample.as_ref())
+            .map(|sample| sample.has_pushed)
+    }
+
     /// The latest publication for `worker`'s registration, a withdrawal by an answer that omitted
     /// its rank included; `None` when the snapshot holds nothing from that registration.
     pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
@@ -1584,11 +1622,11 @@ impl LoadSnapshot {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    fn prior_window(&self, url: &str) -> Option<NonZeroU32> {
+    fn prior_window(&self, url: &str) -> Option<(NonZeroU32, bool)> {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
-            .and_then(|sample| sample.retained_window)
+            .and_then(Reading::retained_window_origin)
     }
 
     /// A test snapshot of `loads` with no worker behind any report, so `sample_for` matches by URL.
@@ -1936,9 +1974,10 @@ impl<G: Generation> LoadState<G> {
         self.tx.borrow().clone()
     }
 
-    /// Only the current Ready registration may change a URL's load, checked under the writer lock;
-    /// mirror scored changes to the engine gauges once the watch lock is released. Returns the
-    /// rank rows of exact push replays it left unpublished.
+    /// Only the current registration may change a URL's load, and only while Ready unless it
+    /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
+    /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
+    /// it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -1991,7 +2030,13 @@ impl<G: Generation> LoadState<G> {
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
-            if !self.is_current_incarnation(&worker) {
+            // The current registration withdraws its own sample even while not Ready: its queued
+            // eviction skips it once it is Ready again (`apply_pending_evictions`).
+            if !self.is_current_incarnation(&worker)
+                && !(matches!(outcome, LoadOutcome::Empty)
+                    && self.registry.is_current_handle(&worker)
+                    && snapshot.sample_for(&worker).is_some())
+            {
                 continue;
             }
             let url = worker.url();
@@ -2033,7 +2078,7 @@ impl<G: Generation> LoadState<G> {
                         worker.record_running_window(&report.load);
                     }
                     if let Some(old) = earlier {
-                        report.inherit_window(old.retained_window);
+                        report.inherit_window(old.retained_window_origin());
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(read.baseline, |old| {
@@ -4758,6 +4803,27 @@ mod tests {
             big_snap.decode_active_kv_mean_for_slots(slots),
             1,
             "slot fold must preserve full 64-bit denominators and match exact bucket total"
+        );
+    }
+
+    #[test]
+    fn empty_outcome_withdraws_temporarily_not_ready_current_handle() {
+        let (registry, state) = setup();
+        let worker = ready_worker("grpc://not-ready-state.invalid:50051", "m");
+        registry.register(Arc::clone(&worker)).expect("register");
+        state.publish(vec![(Arc::clone(&worker), load(5))]);
+        assert_eq!(waiting_of(&state.snapshot(), worker.url()), Some(5));
+
+        worker.set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&worker));
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+
+        worker.set_status(WorkerStatus::Ready);
+        state.apply_pending_evictions();
+        assert_eq!(
+            waiting_of(&state.snapshot(), worker.url()),
+            None,
+            "current handle must withdraw its own sample while NotReady"
         );
     }
 

@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use anyhow::{ensure, Context, Result};
+use kv_index::{ChainIndexStats, ShardedChainIndex};
 
 #[derive(Clone, Copy)]
 pub(super) struct LatencyPct {
@@ -36,6 +37,19 @@ pub(super) struct ReportView<'a> {
     pub(super) hwm_mib: Option<f64>,
     pub(super) index_mib: f64,
     pub(super) exact: &'a str,
+}
+
+pub(super) fn index_memory_bytes<T>(
+    indexes: &[T],
+    mut stats_of: impl FnMut(&T) -> ChainIndexStats,
+) -> usize {
+    indexes
+        .iter()
+        .map(|idx| {
+            let stats = stats_of(idx);
+            stats.arena_chunk_bytes + stats.slab_bytes
+        })
+        .sum()
 }
 
 pub(super) fn pct_us(samples: &[u64], num: usize, den: usize) -> Option<f64> {
@@ -381,6 +395,55 @@ pub(super) fn self_test_report() -> Result<()> {
             && format_exactness_verdict(true, 2, 1025, 1025)
                 == "exactness ok (live=2,shard_local_lookups=1025)",
         "unexpected exactness verdict formatting"
+    );
+    let mut empty_scans = 0usize;
+    let empty_bytes = index_memory_bytes(&[] as &[ChainIndexStats], |s| {
+        empty_scans += 1;
+        *s
+    });
+    ensure!(
+        empty_scans == 0 && empty_bytes == 0,
+        "empty index slice must perform 0 scans and sum to 0"
+    );
+    let mock_stats = [
+        ChainIndexStats {
+            arena_chunk_bytes: 100,
+            slab_bytes: 23,
+            ..ChainIndexStats::default()
+        },
+        ChainIndexStats {
+            arena_chunk_bytes: 400,
+            slab_bytes: 56,
+            ..ChainIndexStats::default()
+        },
+    ];
+    let mut mock_scans = 0usize;
+    let mock_bytes = index_memory_bytes(&mock_stats, |s| {
+        mock_scans += 1;
+        *s
+    });
+    ensure!(
+        mock_scans == mock_stats.len() && mock_bytes == 579,
+        "index_memory_bytes must scan each index once and sum arena+slab \
+         (scans={mock_scans}, bytes={mock_bytes})"
+    );
+    let real_idxs = [ShardedChainIndex::new(1, 8), ShardedChainIndex::new(2, 8)];
+    let mut real_scans = 0usize;
+    let real_bytes = index_memory_bytes(&real_idxs, |idx| {
+        real_scans += 1;
+        idx.stats()
+    });
+    let expected_bytes: usize = real_idxs
+        .iter()
+        .map(|idx| {
+            let s = idx.stats();
+            s.arena_chunk_bytes + s.slab_bytes
+        })
+        .sum();
+    ensure!(
+        real_scans == real_idxs.len() && real_bytes == expected_bytes && real_bytes > 0,
+        "index_memory_bytes must scan each ShardedChainIndex once \
+         (scans={real_scans}, bytes={real_bytes}, expected={expected_bytes})"
     );
     Ok(())
 }

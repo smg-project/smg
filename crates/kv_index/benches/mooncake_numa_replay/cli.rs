@@ -7,6 +7,9 @@ use clap::{builder::RangedU64ValueParser, Parser, ValueEnum};
 
 use super::numa::Placement;
 
+pub(super) const MAX_SHARDS: usize = 64;
+pub(super) const MAX_LANES: usize = 1024;
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(super) enum QueryMode {
     /// Score every shard on each lookup.
@@ -40,10 +43,10 @@ pub(super) struct Args {
     #[arg(long, value_enum, default_value = "all-shards")]
     pub(super) query_mode: QueryMode,
     /// Number of index shards (1..=64).
-    #[arg(long, default_value_t = 1, value_parser = RangedU64ValueParser::<usize>::new().range(1..=64))]
+    #[arg(long, default_value_t = 1, value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_SHARDS as u64))]
     pub(super) shards: usize,
     /// Total worker lanes (1..=1024; rounded down to a multiple of --shards; min --shards).
-    #[arg(long, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1024))]
+    #[arg(long, value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_LANES as u64))]
     pub(super) lanes: Option<usize>,
     /// Offered rate in block ops/s (<= 0 runs uncapped; default paces --bench to corpus window).
     #[arg(long, allow_hyphen_values = true)]

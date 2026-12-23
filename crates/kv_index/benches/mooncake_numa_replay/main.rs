@@ -35,12 +35,12 @@ use kv_index::{
     ReferenceIndexer, SequenceHash, ShardedChainIndex,
 };
 use numa::{
-    apply_pin, build_index, discover_numa_nodes, max_local_lps, plan_numa_cpus, read_vm_hwm_mib,
+    apply_pin, build_index, discover_numa_nodes, plan_numa_cpus, read_vm_hwm_mib,
     self_test_numa_plan, CpuPlan, Placement,
 };
 use report::{
     compute_paced_metrics, format_exactness_verdict, format_result, format_summary,
-    self_test_report, summarize_latencies, ReportView,
+    index_memory_bytes, self_test_report, summarize_latencies, ReportView,
 };
 
 const MAX_W: usize = 1024;
@@ -1758,59 +1758,12 @@ fn run_bench() -> Result<()> {
     validate_timed_corpus(&corpus)?;
 
     let topo = discover_numa_nodes();
-    let node_caps: Vec<(usize, usize, bool)> = topo
-        .nodes
-        .iter()
-        .map(|n| (n.id, n.cpus.len(), n.mem_allowed))
-        .collect();
-    let phys: usize = topo.nodes.iter().map(|n| n.cpus.len()).sum();
-    let usable = phys.min(topo.quota.unwrap_or(usize::MAX));
     let is_local = args.placement != Placement::Unpinned;
     let require_local_mem = args.placement == Placement::NumaLocalAlloc;
     if args.bench {
         topo.check_timed(args.placement)?;
     }
-    let def_l = if args.bench {
-        if is_local {
-            max_local_lps(&topo.nodes, shards, usable, require_local_mem).saturating_mul(shards)
-        } else {
-            let cap = if topo.ok {
-                usable
-            } else {
-                topo.quota.unwrap_or(shards + 1)
-            };
-            (cap.saturating_sub(1) / shards) * shards
-        }
-    } else if is_local && topo.ok && (!require_local_mem || topo.mems_ok) {
-        let cap = usable.min(4.max(shards).saturating_add(1));
-        let lps = max_local_lps(&topo.nodes, shards, cap, require_local_mem);
-        if lps > 0 {
-            lps * shards
-        } else {
-            shards
-        }
-    } else {
-        let cap = topo.quota.unwrap_or(4).min(4);
-        (cap.max(shards) / shards) * shards
-    };
-    if args.bench && is_local && args.lanes.is_none() {
-        ensure!(
-            def_l >= shards,
-            "cannot place {shards} shard(s) + 1 issuer NUMA-locally under --bench \
-             (placement={}, nodes(id,cores,mem)={node_caps:?}, quota={:?})",
-            args.placement.as_str(),
-            topo.quota
-        );
-    }
-    let lanes = (args.lanes.unwrap_or(def_l).max(shards) / shards) * shards;
-    if args.bench {
-        if let Some(q) = topo.quota {
-            ensure!(
-                lanes < q,
-                "requested {lanes} lane(s) + 1 issuer exceeds available CPU parallelism {q}"
-            );
-        }
-    }
+    let lanes = topo.resolve_lanes(args.placement, shards, args.lanes, args.bench)?;
     let (plan, pin_req, pin_fallback_reason) = if !is_local {
         (CpuPlan::unpinned(shards, lanes), false, None)
     } else if args.bench {
@@ -1883,8 +1836,7 @@ fn run_bench() -> Result<()> {
 
     // Sample VmHWM before check_exact so ReferenceIndexer allocations do not inflate RSS.
     let hwm_mib = read_vm_hwm_mib();
-    let st = |i: &ShardedChainIndex| i.stats().arena_chunk_bytes + i.stats().slab_bytes;
-    let idx_b: usize = idxs.iter().map(st).sum();
+    let idx_b = index_memory_bytes(&idxs, ShardedChainIndex::stats);
     let exact = if args.exactness || corpus.ops.len() <= AUTO_EXACTNESS_MAX_OPS {
         let ex = check_exact(&ExactCtx {
             indexes: &idxs,

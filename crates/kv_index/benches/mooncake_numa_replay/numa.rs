@@ -2,15 +2,21 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fmt, fs,
+    fmt, fs, io,
     path::Path,
     process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use clap::ValueEnum;
+use clap::{Parser, ValueEnum};
 use kv_index::{ChainBlockMap, ContentHash, SequenceHash, ShardedChainIndex, StoredBlock};
+
+use super::cli::{Args, MAX_LANES, MAX_SHARDS};
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(super) enum Placement {
@@ -88,6 +94,76 @@ impl NumaTopology {
                 placement.as_str()
             )
         })
+    }
+
+    pub(super) fn resolve_lanes(
+        &self,
+        placement: Placement,
+        shards: usize,
+        explicit_lanes: Option<usize>,
+        bench: bool,
+    ) -> Result<usize> {
+        ensure!(
+            (1..=MAX_SHARDS).contains(&shards),
+            "shard count {shards} outside 1..={MAX_SHARDS}"
+        );
+        if let Some(requested) = explicit_lanes {
+            ensure!(
+                (1..=MAX_LANES).contains(&requested),
+                "requested lanes {requested} outside 1..={MAX_LANES}"
+            );
+        }
+        let phys: usize = self.nodes.iter().map(|n| n.cpus.len()).sum();
+        let usable = phys.min(self.quota.unwrap_or(usize::MAX));
+        let is_local = placement != Placement::Unpinned;
+        let require_local_mem = placement == Placement::NumaLocalAlloc;
+        let def_l = if bench {
+            if is_local {
+                max_local_lps(&self.nodes, shards, usable, require_local_mem).saturating_mul(shards)
+            } else {
+                let cap = if self.ok {
+                    usable
+                } else {
+                    self.quota.unwrap_or(shards + 1)
+                };
+                (cap.saturating_sub(1).min(MAX_LANES) / shards) * shards
+            }
+        } else if is_local && self.ok && (!require_local_mem || self.mems_ok) {
+            let cap = usable.min(4.max(shards).saturating_add(1));
+            let lps = max_local_lps(&self.nodes, shards, cap, require_local_mem);
+            if lps > 0 {
+                lps * shards
+            } else {
+                shards
+            }
+        } else {
+            let cap = self.quota.unwrap_or(4).min(4);
+            (cap.max(shards) / shards) * shards
+        };
+        if bench && is_local && explicit_lanes.is_none() {
+            let node_caps: Vec<(usize, usize, bool)> = self
+                .nodes
+                .iter()
+                .map(|n| (n.id, n.cpus.len(), n.mem_allowed))
+                .collect();
+            ensure!(
+                def_l >= shards,
+                "cannot place {shards} shard(s) + 1 issuer NUMA-locally under --bench \
+                 (placement={}, nodes(id,cores,mem)={node_caps:?}, quota={:?})",
+                placement.as_str(),
+                self.quota
+            );
+        }
+        let lanes = (explicit_lanes.unwrap_or(def_l).max(shards) / shards) * shards;
+        if bench {
+            if let Some(q) = self.quota {
+                ensure!(
+                    lanes < q,
+                    "requested {lanes} lane(s) + 1 issuer exceeds available CPU parallelism {q}"
+                );
+            }
+        }
+        Ok(lanes)
     }
 }
 
@@ -382,13 +458,16 @@ pub(super) fn apply_pin(
     apply_pin_with(role, cpu, strict_pin, pin)
 }
 
-pub(super) fn max_local_lps(
+fn max_local_lps(
     nodes: &[NumaNode],
     shards: usize,
     usable: usize,
     require_local_mem: bool,
 ) -> usize {
-    let lane_budget = usable.saturating_sub(1);
+    if shards == 0 {
+        return 0;
+    }
+    let lane_budget = usable.saturating_sub(1).min(MAX_LANES);
     let upper = lane_budget / shards;
     (1..=upper)
         .rev()
@@ -472,28 +551,36 @@ pub(super) fn plan_numa_cpus(
     })
 }
 
-pub(super) fn build_index(
+type BuildJobOut = Result<(ShardedChainIndex, bool, Option<String>)>;
+
+fn build_shard_group(n: usize, max_w: usize, cpu: Option<usize>, strict_pin: bool) -> BuildJobOut {
+    let (pinned, pin_err) = apply_pin("index builder", cpu, strict_pin)?;
+    let idx = ShardedChainIndex::new(n, max_w);
+    let b = [StoredBlock {
+        seq_hash: SequenceHash(1),
+        content_hash: ContentHash(1),
+    }];
+    for s in 0..n {
+        let w = idx.intern_worker_in(s, &format!("warm-{s}"))?;
+        let mut m = ChainBlockMap::default();
+        idx.apply_stored(w, &b, None, &mut m)?;
+        idx.remove_worker(w, m);
+    }
+    Ok((idx, pinned, pin_err))
+}
+
+fn build_index_with(
     shards: usize,
     max_w: usize,
     pm: Placement,
     shard_cpus: &[Option<usize>],
     strict_pin: bool,
+    mut spawn: impl for<'s, 'e> FnMut(
+        &'s thread::Scope<'s, 'e>,
+        usize,
+        Box<dyn FnOnce() -> BuildJobOut + Send>,
+    ) -> io::Result<thread::ScopedJoinHandle<'s, BuildJobOut>>,
 ) -> Result<(Vec<ShardedChainIndex>, bool, Option<String>)> {
-    let mk = |n: usize, cpu: Option<usize>| -> Result<(ShardedChainIndex, bool, Option<String>)> {
-        let (pinned, pin_err) = apply_pin("index builder", cpu, strict_pin)?;
-        let idx = ShardedChainIndex::new(n, max_w);
-        let b = [StoredBlock {
-            seq_hash: SequenceHash(1),
-            content_hash: ContentHash(1),
-        }];
-        for s in 0..n {
-            let w = idx.intern_worker_in(s, &format!("warm-{s}"))?;
-            let mut m = ChainBlockMap::default();
-            idx.apply_stored(w, &b, None, &mut m)?;
-            idx.remove_worker(w, m);
-        }
-        Ok((idx, pinned, pin_err))
-    };
     let jobs: Vec<_> = match pm {
         Placement::Unpinned => vec![(shards, None)],
         Placement::NumaLocal => vec![(shards, shard_cpus.first().copied().flatten())],
@@ -505,20 +592,56 @@ pub(super) fn build_index(
     // first CPU, so other shards' initial slabs fault on that node; numa-local-alloc builds each
     // shard on its own NUMA node's CPU.
     thread::scope(|sc| {
-        let hs: Vec<_> = jobs
-            .into_iter()
-            .map(|(n, x)| sc.spawn(move || mk(n, x)))
-            .collect();
-        hs.into_iter().try_fold(
-            (Vec::with_capacity(shards), true, None::<String>),
-            |(mut out, ok, first_err), h| {
-                let (idx, p, perr) = h
-                    .join()
-                    .map_err(|_| anyhow!("index builder thread panicked"))??;
-                out.push(idx);
-                Ok((out, ok && p, first_err.or(perr)))
-            },
-        )
+        let mut hs = Vec::with_capacity(jobs.len());
+        for (i, (n, x)) in jobs.into_iter().enumerate() {
+            let task: Box<dyn FnOnce() -> BuildJobOut + Send> =
+                Box::new(move || build_shard_group(n, max_w, x, strict_pin));
+            match spawn(sc, i, task) {
+                Ok(h) => hs.push(h),
+                Err(e) => {
+                    for h in hs {
+                        let _ = h.join();
+                    }
+                    return Err(e)
+                        .with_context(|| format!("failed to spawn index builder thread {i}"));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(hs.len());
+        let mut ok = true;
+        let mut first_pin_err = None::<String>;
+        let mut first_err = None;
+        for h in hs {
+            match h.join() {
+                Ok(Ok((idx, p, perr))) => {
+                    out.push(idx);
+                    ok &= p;
+                    if first_pin_err.is_none() {
+                        first_pin_err = perr;
+                    }
+                }
+                Ok(Err(e)) => _ = first_err.get_or_insert(e),
+                Err(_) => {
+                    _ = first_err.get_or_insert_with(|| anyhow!("index builder thread panicked"));
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok((out, ok, first_pin_err))
+    })
+}
+
+pub(super) fn build_index(
+    shards: usize,
+    max_w: usize,
+    pm: Placement,
+    shard_cpus: &[Option<usize>],
+    strict_pin: bool,
+) -> Result<(Vec<ShardedChainIndex>, bool, Option<String>)> {
+    build_index_with(shards, max_w, pm, shard_cpus, strict_pin, |sc, _, task| {
+        thread::Builder::new().spawn_scoped(sc, task)
     })
 }
 
@@ -607,6 +730,149 @@ fn self_test_pin_diagnostics() -> Result<()> {
                 .err()
                 .is_some_and(|e| format!("{e:#}").contains("missing CPU assignment for lane 0")),
         "unexpected apply_pin_with boundary behavior"
+    );
+    Ok(())
+}
+
+fn self_test_auto_lane_cap() -> Result<()> {
+    let mk = |id, cpus: Vec<usize>, mem_allowed| NumaNode {
+        id,
+        cpus,
+        mem_allowed,
+    };
+    let big_2node = NumaTopology {
+        nodes: vec![
+            mk(0, (0..1024).collect(), true),
+            mk(1, (1024..2048).collect(), true),
+        ],
+        ok: true,
+        mems_ok: true,
+        quota: Some(2048),
+    };
+    let big_1node = NumaTopology {
+        nodes: vec![mk(0, (0..2048).collect(), true)],
+        ok: true,
+        mems_ok: true,
+        quota: Some(2048),
+    };
+    let no_topo_big = NumaTopology {
+        nodes: Vec::new(),
+        ok: false,
+        mems_ok: false,
+        quota: Some(2048),
+    };
+
+    let unpinned_1 = big_2node.resolve_lanes(Placement::Unpinned, 1, None, true)?;
+    let unpinned_3 = big_2node.resolve_lanes(Placement::Unpinned, 3, None, true)?;
+    let no_topo_1 = no_topo_big.resolve_lanes(Placement::Unpinned, 1, None, true)?;
+    let local_1 = big_1node.resolve_lanes(Placement::NumaLocal, 1, None, true)?;
+    let local_3 = big_2node.resolve_lanes(Placement::NumaLocalAlloc, 3, None, true)?;
+    ensure!(
+        unpinned_1 == MAX_LANES
+            && unpinned_3 == (MAX_LANES / 3) * 3
+            && no_topo_1 == MAX_LANES
+            && local_1 == MAX_LANES
+            && local_3 == (MAX_LANES / 3) * 3,
+        "automatic lane sizing must cap at {MAX_LANES} before shard rounding \
+         (got unpinned_1={unpinned_1}, unpinned_3={unpinned_3}, no_topo_1={no_topo_1}, \
+         local_1={local_1}, local_3={local_3})"
+    );
+    ensure!(
+        max_local_lps(&big_1node.nodes, 1, 2048, false) == MAX_LANES
+            && max_local_lps(&big_2node.nodes, 3, 2048, true) == MAX_LANES / 3,
+        "max_local_lps must respect MAX_LANES"
+    );
+    for lanes in [unpinned_1, unpinned_3, local_1, local_3] {
+        let s = lanes.to_string();
+        ensure!(
+            Args::try_parse_from(["mooncake_numa_replay", "--lanes", &s])
+                .is_ok_and(|a| a.lanes == Some(lanes)),
+            "auto-selected lanes={lanes} must be accepted by --lanes"
+        );
+    }
+    plan_numa_cpus(&big_1node.nodes, 1, local_1, false)?;
+    plan_numa_cpus(&big_2node.nodes, 3, local_3, true)?;
+
+    let normal = NumaTopology {
+        nodes: vec![
+            mk(0, (0..32).collect(), true),
+            mk(1, (32..64).collect(), true),
+        ],
+        ok: true,
+        mems_ok: true,
+        quota: Some(64),
+    };
+    ensure!(
+        normal.resolve_lanes(Placement::Unpinned, 1, None, true)? == 63
+            && normal.resolve_lanes(Placement::NumaLocal, 2, None, true)? == 62
+            && big_2node
+                .resolve_lanes(Placement::Unpinned, 0, None, true)
+                .is_err()
+            && big_2node
+                .resolve_lanes(Placement::Unpinned, MAX_SHARDS + 1, None, true)
+                .is_err()
+            && big_2node
+                .resolve_lanes(Placement::Unpinned, 1, Some(MAX_LANES + 1), true)
+                .is_err(),
+        "normal core counts must remain uncapped below MAX_LANES and out-of-range inputs must fail"
+    );
+    Ok(())
+}
+
+fn self_test_build_index_spawn_error() -> Result<()> {
+    let err0 = build_index_with(1, 8, Placement::Unpinned, &[None], false, |_, _, _| {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "pids.max reached",
+        ))
+    })
+    .err()
+    .ok_or_else(|| anyhow!("refused builder thread 0 must return Err"))?;
+    let msg0 = format!("{err0:#}");
+    ensure!(
+        msg0.contains("failed to spawn index builder thread 0")
+            && msg0.contains("pids.max reached"),
+        "builder spawn error dropped context: {msg0}"
+    );
+
+    let first_done = Arc::new(AtomicBool::new(false));
+    let mut attempts = 0usize;
+    let err1 = build_index_with(
+        3,
+        8,
+        Placement::NumaLocalAlloc,
+        &[None, None, None],
+        false,
+        |sc, idx, task| {
+            attempts += 1;
+            if idx == 1 {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"));
+            }
+            let done = Arc::clone(&first_done);
+            thread::Builder::new().spawn_scoped(sc, move || {
+                let out = task();
+                done.store(true, Ordering::SeqCst);
+                out
+            })
+        },
+    )
+    .err()
+    .ok_or_else(|| anyhow!("refused builder thread 1 must return Err"))?;
+    let msg1 = format!("{err1:#}");
+    ensure!(
+        msg1.contains("failed to spawn index builder thread 1")
+            && msg1.contains("EAGAIN")
+            && attempts == 2
+            && first_done.load(Ordering::SeqCst),
+        "partial builder spawn failure mishandled (attempts={attempts}, first_done={}, msg={msg1})",
+        first_done.load(Ordering::SeqCst)
+    );
+
+    let (idxs, _, _) = build_index(2, 8, Placement::NumaLocalAlloc, &[None, None], false)?;
+    ensure!(
+        idxs.len() == 2,
+        "expected 2 built shards, got {}",
+        idxs.len()
     );
     Ok(())
 }
@@ -828,5 +1094,7 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
         "timed numa-local-alloc must reject unreadable/unrecognized memory policy"
     );
     self_test_pin_diagnostics()?;
+    self_test_auto_lane_cap()?;
+    self_test_build_index_spawn_error()?;
     Ok(())
 }
