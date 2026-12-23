@@ -3458,3 +3458,191 @@ fn displaced_turns_out_head_retries_once_after_intervening_release_only() {
     assert_eq!(calls.get(), 3, "eligible victim evicted after restore");
     assert!(tickets.give_up(head, &rooms, now));
 }
+
+#[test]
+fn delayed_wake_all_does_not_reclaim_head_parked_in_turns_out_by_inline_seek() {
+    use std::cell::Cell;
+
+    struct DelayedRoom<'a> {
+        pool: &'a Pool,
+        turns_out: &'a Cell<bool>,
+        evict: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for DelayedRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn has_turns_out(&self) -> bool {
+            self.turns_out.get()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if self.evict.get() {
+                PutOut::Evicted(-50)
+            } else {
+                PutOut::TurnsOut
+            }
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct DelayedRooms<'a> {
+        spec: &'a Spec,
+        turns_out: &'a Cell<bool>,
+        evict: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Rooms for DelayedRooms<'_> {
+        type Room<'a>
+            = DelayedRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(DelayedRoom {
+                pool,
+                turns_out: self.turns_out,
+                evict: self.evict,
+                calls: self.calls,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-3, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-10, -4),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (false, QueuePreemptible::Never),
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let (turns_out, evict, calls) = (Cell::new(true), Cell::new(false), Cell::new(0));
+    let room = DelayedRoom {
+        pool: spec.pool(),
+        turns_out: &turns_out,
+        evict: &evict,
+        calls: &calls,
+    };
+    let rooms = DelayedRooms {
+        spec: &spec,
+        turns_out: &turns_out,
+        evict: &evict,
+        calls: &calls,
+    };
+
+    let hp = held(tickets.admit(&asked(-2, 1), &room, &rooms, now));
+    let head = held(tickets.admit(&asked(-5, 2), &room, &rooms, now));
+    // Promote head without running its seek yet, then let wake_all collect a DeferredSeek.
+    let _ = tickets.file.lock().leave(hp);
+    let delayed = {
+        let mut f = tickets.file.lock();
+        File::wake_all(&mut f, &rooms, now, (false, false), false)
+    };
+    assert_eq!(delayed.len(), 1, "wake_all collected promoted head");
+
+    // Inline promotion check parks head in TurnsOut before the delayed wake reaches seek_all.
+    tickets.seek_id(Some(head), &room, (rooms.number(), now, false));
+    assert_eq!(calls.get(), 1, "inline seek parked head in TurnsOut");
+
+    // A new booking closes the pool without any release; the delayed wake must not reclaim head.
+    evict.set(true);
+    tickets.seek_all(delayed, now);
+    assert_eq!(
+        calls.get(),
+        1,
+        "delayed seek_all must recheck seek_ready for TurnsOut and must not evict without a release"
+    );
+
+    // Control: a genuine release promotes head and evicts.
+    tickets.woken(&rooms, now);
+    assert_eq!(calls.get(), 2, "genuine release must rearm head and evict");
+    assert!(tickets.give_up(head, &rooms, now));
+}

@@ -763,7 +763,7 @@ impl LoadLimits {
         level: usize,
         listed: &Listed,
         off: (i64, i64, i64),
-        (pool, asked, lacks): (usize, Option<Part>, bool),
+        (pool, asked, lacks, aged): (usize, Option<Part>, bool, bool),
     ) -> bool {
         let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
@@ -806,8 +806,10 @@ impl LoadLimits {
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
             let sized = asked.filter(|_| rule.pool == pool);
+            let counts_request = rule.reads_request() && !self.counts_nothing(rule);
             if !rule.reads_sends() {
-                return sized.is_none_or(|p| rule.room_for(level, stated, (p.tokens, p.output)));
+                return !counts_request
+                    || sized.is_none_or(|p| rule.room_for(level, stated, (p.tokens, p.output)));
             }
             if !over && sized.is_none() {
                 return true;
@@ -870,13 +872,20 @@ impl LoadLimits {
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {
-                let req = rule.request_terms.load_of(part.tokens, part.output);
+                let req = if counts_request {
+                    rule.request_terms.load_of(part.tokens, part.output)
+                } else {
+                    0.0
+                };
                 if req > 0.0 {
                     let (load, bound, _) = self.own_sides(marks.0, held, added);
                     let scaled = load + req * self.report_weight(held, added);
                     if super::reaches(scaled, bound, back_credit) {
                         return false;
                     }
+                }
+                if aged {
+                    return true;
                 }
                 let part = rule.added(self.counted(pool, part));
                 if fits(part, cap, 0.0) {
@@ -964,7 +973,7 @@ impl LoadLimits {
         &self,
         listed: &Listed,
         (lacking, untaken): (u8, u8),
-        level: usize,
+        (level, aged): (usize, bool),
         arrival: Option<(Part, u8)>,
     ) -> bool {
         (0..2).all(|pool| {
@@ -974,7 +983,12 @@ impl LoadLimits {
             }
             let ([requests, tokens, left], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
-            let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
+            let asked = (
+                pool,
+                arrival.filter(books).map(|(part, _)| part),
+                lacks,
+                aged,
+            );
             let off = (requests, tokens, left);
             requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
         })
@@ -1017,12 +1031,13 @@ impl LoadLimits {
             arrival.map_or(0, |(part, pools)| {
                 let open = pools & self.enforced_queue_pools() & !lacking;
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
-                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), false));
+                let untaken =
+                    pools.filter(|&pool| !self.taken_on(pool, (level, part), false, aged));
                 untaken.fold(0, |untaken, pool| untaken | 1 << pool)
             })
         };
         let first = untaken();
-        let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, arrival);
+        let serves = |listed: &Listed| self.gives(listed, (lacking, first), (level, aged), arrival);
         let deferred = Cell::new(false);
         let (turns, tried) = (Cell::new(saw_turns), Cell::new(false));
         let holds = |listed: &Listed| {
@@ -1038,7 +1053,7 @@ impl LoadLimits {
                 return false;
             }
             let ok = now_lacking == lacking;
-            tried.set(ok && self.gives(listed, (lacking, untaken()), level, arrival));
+            tried.set(ok && self.gives(listed, (lacking, untaken()), (level, aged), arrival));
             tried.get()
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {

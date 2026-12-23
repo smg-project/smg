@@ -347,21 +347,22 @@ impl LoadLimits {
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
-        rejudge: bool,
+        (rejudge, request_only): (bool, bool),
     ) -> bool {
         let turn = load.restating.load(SeqCst);
         if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
         if turn & 1 != 0 {
-            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
+            return rejudge
+                && self.takes_after_restate(load, pool, (level, part), turn, request_only);
         }
-        let takes = self.takes_rules(load, pool, (level, part), turn);
+        let takes = self.takes_rules(load, pool, (level, part), turn, request_only);
         let next = load.restating.load(SeqCst);
         if next == turn {
             return takes;
         }
-        rejudge && self.takes_after_restate(load, pool, (level, part), next)
+        rejudge && self.takes_after_restate(load, pool, (level, part), next, request_only)
     }
 
     #[inline(always)]
@@ -371,6 +372,7 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         turn: u32,
+        request_only: bool,
     ) -> bool {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
@@ -394,6 +396,9 @@ impl LoadLimits {
             {
                 return false;
             }
+            if request_only {
+                return true;
+            }
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
@@ -411,6 +416,7 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         mut turn: u32,
+        request_only: bool,
     ) -> bool {
         loop {
             if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
@@ -423,7 +429,7 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let takes = self.takes_rules(load, pool, (level, part), turn);
+            let takes = self.takes_rules(load, pool, (level, part), turn, request_only);
             let next = load.restating.load(SeqCst);
             if next == turn {
                 return takes;
@@ -522,17 +528,23 @@ impl LoadLimits {
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true, false))
     }
 
-    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
+    pub(super) fn taken_on(
+        &self,
+        pool: usize,
+        asked: (usize, Part),
+        rejudge: bool,
+        request_only: bool,
+    ) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+            .any(|member| self.takes(member, pool, asked, (rejudge, request_only)))
     }
 }
 

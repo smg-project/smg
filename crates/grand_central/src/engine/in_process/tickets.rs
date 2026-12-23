@@ -1687,6 +1687,7 @@ impl File {
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
                 || matches!(ticket.seek, Seek::Idle | Seek::WokenAged)
+                || (ticket.seek == Seek::TurnsOut && !self.seek_ready(id, room))
                 || now >= ticket.waiter.deadline
             {
                 return None;
@@ -3814,7 +3815,7 @@ impl Tickets {
     }
 
     pub(crate) fn wake_deferred_orders(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders_with(rooms, now, (true, false), true);
+        self.wake_orders_with(rooms, now, (true, true), true);
     }
 
     pub(super) fn wake_orders(&self, rooms: &impl Rooms, now: Instant, flags: (bool, bool)) {

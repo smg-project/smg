@@ -112,7 +112,12 @@ impl Room for LoadLimits {
     }
 
     fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
-        let arrival = (!aged && self.entries().sizes(band)).then_some((part, pools));
+        let sized = if aged {
+            self.reads_request()
+        } else {
+            self.entries().sizes(band)
+        };
+        let arrival = sized.then_some((part, pools));
         Self::put_out_at(self, band, aged, arrival)
     }
 

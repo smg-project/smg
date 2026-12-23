@@ -571,7 +571,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         .expect("listed");
     let level = limits.hold.entries.level_of(0);
     assert!(
-        !limits.gives(&listed, (DECODES, 0), level, None),
+        !limits.gives(&listed, (DECODES, 0), (level, false), None),
         "initial (A, 90) listing cannot reopen B"
     );
 
@@ -592,11 +592,11 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         tokens: Some(90),
     };
     assert!(
-        limits.gives(&listed, (DECODES, 0), level, None),
+        limits.gives(&listed, (DECODES, 0), (level, false), None),
         "mismatched (B, 90) state must reopen B at the 50-token mark"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
-    assert!(!limits.gives(&listed, (DECODES, 0), level, None));
+    assert!(!limits.gives(&listed, (DECODES, 0), (level, false), None));
     assert_decode(&listed, &worker_a, 90, "set_decode returns to (A, 90)");
 
     listed.set_decode(Some(&admitted), &limits, &target_b, 20);
@@ -607,7 +607,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         "set_decode moves listing to worker B with 20-token credit",
     );
     assert!(
-        !limits.gives(&listed, (DECODES, 0), level, None),
+        !limits.gives(&listed, (DECODES, 0), (level, false), None),
         "consistent (B, 20) leaves 85 > 50 tokens on B"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
@@ -630,7 +630,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         )
         .expect("mirror listed");
     assert!(
-        !limits.gives(&mirror, (DECODES, 0), level, None),
+        !limits.gives(&mirror, (DECODES, 0), (level, false), None),
         "initial (B, 20) listing leaves 85 > 50 tokens on B"
     );
     mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
@@ -641,7 +641,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         "mirror set_decode moves listing to worker A with 90-token credit",
     );
     assert!(
-        !limits.gives(&mirror, (DECODES, 0), level, None),
+        !limits.gives(&mirror, (DECODES, 0), (level, false), None),
         "moved (A, 90) listing cannot reopen B"
     );
     mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
@@ -656,8 +656,8 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         scope.spawn(|| {
             started.wait();
             while !stop.load(Acquire) {
-                if limits.gives(&listed, (DECODES, 0), level, None)
-                    || limits.gives(&mirror, (DECODES, 0), level, None)
+                if limits.gives(&listed, (DECODES, 0), (level, false), None)
+                    || limits.gives(&mirror, (DECODES, 0), (level, false), None)
                 {
                     saw_bad.store(true, Ordering::Release);
                     break;

@@ -643,9 +643,9 @@ impl Since {
     #[inline(never)]
     fn refreshed_room(&self) {
         if self.load.over.load(SeqCst) & OVER_MASK != 0 {
-            self.rejudged();
+            let _ = self.stabilize(false);
         } else {
-            let _ = self.publish_request_room();
+            let _ = self.publish_request_room(false);
         }
     }
 
@@ -732,13 +732,17 @@ impl Since {
             }
         }
         if publish && self.load.room_lock.is_some() {
-            return self.publish_request_room();
+            return self.publish_request_room(false);
         }
         self.mark_sizing_dirty();
         false
     }
 
-    pub(super) fn store_rooms(&self, rooms: &Rooms) -> bool {
+    /// Stores newly computed request rooms under `room_lock`. Returns `(raised, recovered)`:
+    /// `raised` for a genuine rise from non-invalidated slots, `recovered` for restoring finite
+    /// rooms after [`Self::invalidate_rooms`].
+    pub(super) fn store_rooms(&self, rooms: &Rooms, invalid: &mut bool) -> (bool, bool) {
+        let was_invalid = std::mem::replace(invalid, false);
         let mut up = false;
         for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
             if let (true, Some(dst)) = (rule.pool == self.pool, st.room.as_deref()) {
@@ -748,27 +752,36 @@ impl Since {
                 });
             }
         }
-        up
+        (!was_invalid && up, was_invalid && up)
     }
 
-    pub(super) fn invalidate_rooms(&self) {
-        self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
+    pub(super) fn invalidate_rooms(&self, invalid: &mut bool) {
+        self.store_rooms(
+            &[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES],
+            invalid,
+        );
+        *invalid = true;
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn publish_request_room(&self) -> bool {
+    pub(super) fn publish_request_room(&self, release: bool) -> bool {
         let Some(lock) = self.load.room_lock.as_deref() else {
             return false;
         };
         let mut deferred = DeferredPanics::default();
-        let guard = lock.lock();
+        let mut invalid = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
-                if self.load.leave_to_restate(turn) {
-                    self.invalidate_rooms();
+                let left = if release {
+                    self.load.leave_to_restate(turn)
+                } else {
+                    self.load.leave_fit_to_restate(turn)
+                };
+                if left {
+                    self.invalidate_rooms(&mut invalid);
                     self.mark_sizing_dirty();
                     return false;
                 }
@@ -805,15 +818,19 @@ impl Since {
                 continue;
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
-                drop(guard);
+                drop(invalid);
                 return self.stabilize(false);
             }
-            let raised = self.store_rooms(&rooms);
+            let (raised, recovered) = self.store_rooms(&rooms, &mut invalid);
             self.mark_sizing_dirty();
-            return raised
-                && !reads_full
-                && over & (NOT_READY | RETIRED) == 0
-                && limits.resized(self.pool);
+            if !(raised || recovered) || reads_full || !limits.counts_for_release(over) {
+                return false;
+            }
+            return if raised || (recovered && release) {
+                limits.resized(self.pool)
+            } else {
+                limits.wake_sized(self.pool)
+            };
         }
     }
 
@@ -994,7 +1011,7 @@ impl Since {
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+            let mut room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
@@ -1004,8 +1021,8 @@ impl Since {
                     self.load.leave_fit_to_restate(turn)
                 };
                 if left {
-                    if room_guard.is_some() {
-                        self.invalidate_rooms();
+                    if let Some(invalid) = room_guard.as_deref_mut() {
+                        self.invalidate_rooms(invalid);
                     }
                     self.mark_sizing_dirty();
                     return RecheckStep {
@@ -1078,11 +1095,16 @@ impl Since {
                 drop(room_guard);
                 continue;
             }
-            if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+            if let Some(mut invalid) = room_guard {
+                let (raised, recovered) = self.store_rooms(&rooms, &mut invalid);
+                if (raised || recovered) && load_limits.counts_for_release(was) {
                     self.mark_sizing_dirty();
                     if !reads_full {
-                        let _ = load_limits.resized(self.pool);
+                        if raised || (recovered && defer_as_release) {
+                            let _ = load_limits.resized(self.pool);
+                        } else {
+                            let _ = load_limits.wake_sized(self.pool);
+                        }
                     }
                 }
             }
@@ -1174,7 +1196,7 @@ impl Since {
     }
 
     pub(super) fn reactivate(&self) {
-        let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        let mut room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1186,6 +1208,9 @@ impl Since {
                     slot.store(f64::INFINITY.to_bits(), Release);
                 }
             }
+        }
+        if let Some(invalid) = room_guard.as_deref_mut() {
+            *invalid = false;
         }
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);

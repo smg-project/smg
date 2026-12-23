@@ -1035,6 +1035,14 @@ impl LoadLimits {
         false
     }
 
+    fn wake_sized(&self, pool: usize) -> bool {
+        if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
+            self.owes.0.store(true, SeqCst);
+            return true;
+        }
+        false
+    }
+
     fn unstated(&self) -> Box<[Stated]> {
         let levels = self.hold.entries.levels();
         let inf = || AtomicU64::new(f64::INFINITY.to_bits());
@@ -1169,7 +1177,7 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    room_lock: Option<Box<Mutex<()>>>,
+    room_lock: Option<Box<Mutex<bool>>>,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -2122,6 +2130,8 @@ impl Held {
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
             let mut freed_sized_room = false;
+            let mut decreased_counted = false;
+            let en = load_limits.enforced_queue_pools() & (1 << pool) != 0;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
@@ -2159,8 +2169,8 @@ impl Held {
                 let sized_rule = rule.reads_sends() || rule.reads_request();
                 if ready && sized_pool && sized_rule && at < prev_parts.len() {
                     let new_total = used + added;
-                    let more_room = match prev_parts[at] {
-                        None => new_total.is_finite(),
+                    let (more_room, genuine_drop) = match prev_parts[at] {
+                        None => (new_total.is_finite(), false),
                         Some((prev_used, prev_cap)) => {
                             let prev_live = if rule.terms.in_flight == 0.0 {
                                 0.0
@@ -2174,11 +2184,25 @@ impl Held {
                                     prev_on.2 as f64,
                                     prev_live,
                                 ]);
-                            cap - new_total > prev_cap - prev_total || new_total < prev_total
+                            let more =
+                                cap - new_total > prev_cap - prev_total || new_total < prev_total;
+                            let queue_rule = en
+                                && load_limits.queue_rules
+                                    & (entries.every_level() * over_bit(at, 0))
+                                    != 0;
+                            let genuine = more
+                                && queue_rule
+                                && prev_total.is_finite()
+                                && new_total.is_finite()
+                                && load_limits.counts_for_release(was);
+                            (more, genuine)
                         }
                     };
                     if more_room {
                         freed_sized_room = true;
+                    }
+                    if genuine_drop {
+                        decreased_counted = true;
                     }
                 }
                 for level in 0..entries.levels() {
@@ -2225,12 +2249,17 @@ impl Held {
                     }
                 }
             }
+            let mut recovered_rooms = false;
             if let Some(lock) = load.room_lock.as_deref() {
-                let _guard = lock.lock();
+                let mut invalid = lock.lock();
                 if load.rejudge.load(SeqCst) {
-                    since.invalidate_rooms();
-                } else if since.store_rooms(&rooms) && ready && !reads_full {
-                    freed_sized_room = true;
+                    since.invalidate_rooms(&mut invalid);
+                } else {
+                    let (raised, recovered) = since.store_rooms(&rooms, &mut invalid);
+                    if ready && !reads_full {
+                        freed_sized_room |= raised;
+                        recovered_rooms = recovered;
+                    }
                 }
             }
             if !ready {
@@ -2278,19 +2307,27 @@ impl Held {
                 sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
             }
             let now_over = load.over.load(SeqCst);
+            let counts = load_limits.counts_for_release(now_over);
             let freed_sized_room = sized_pool
                 && !reads_full
                 && freed_sized_room
-                && load_limits.counts_for_release(now_over)
+                && counts
                 && (0..entries.levels())
                     .any(|level| has_room(now_over & load_limits.queue_rules, level));
+            let released_for_preempt = sized_pool
+                && !reads_full
+                && decreased_counted
+                && load_limits.outs.is_some()
+                && counts;
+            let wake_recovered = recovered_rooms && counts;
             if (cleared
                 || gained
                 || freed_sized_room
-                || (sized_pool && !reads_full && (wake_sized || wake_recheck)))
+                || released_for_preempt
+                || (sized_pool && !reads_full && (wake_sized || wake_recheck || wake_recovered)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
-                if cleared || freed_sized_room {
+                if cleared || freed_sized_room || released_for_preempt {
                     load_limits.owe();
                 }
                 reopened_for_waiters = true;
@@ -3803,7 +3840,7 @@ impl Admitted {
             }
             for m in kept.workers.values().flat_map(|w| &w.of) {
                 if m.load_limits.reads_request() && m.load_limits.hold.follows() {
-                    m.since.publish_request_room();
+                    m.since.publish_request_room(true);
                 }
             }
         }
@@ -4356,13 +4393,13 @@ impl Admitted {
                     continue;
                 }
                 if since.load_limits.reads_request() {
-                    since.publish_request_room();
+                    since.publish_request_room(true);
                     if since.load.load_panicked.load(SeqCst) {
                         since.rejudged();
                         continue;
                     }
                 }
-                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                if since.load_limits.counts_for_release(over) {
                     since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }
