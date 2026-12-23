@@ -452,7 +452,7 @@ impl WordArena {
     pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
         let table = match entries.len() {
             0 => return Some(NONE),
-            1 => self.alloc_table(1)?,
+            1 => self.alloc_table(1).or_else(|| self.table_for(1))?,
             len => self.table_for(len)?,
         };
         for &(key, run, generation) in entries {

@@ -379,6 +379,7 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
         outcome: Some(outcome),
         trace: Some(t.wire()),
         would_refuse: proto::LimitAmount::Unspecified as i32,
+        refusal: None,
     }
 }
 

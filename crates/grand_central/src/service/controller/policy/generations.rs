@@ -279,7 +279,7 @@ impl Generations {
                 unread(standing)
                     .or_else(|| (!self.leads(lead)).then_some(ApplyOutcome::Waits(standing)))
             },
-            |store, spec| store.apply_admitted(spec, || self.leads(lead)),
+            |store, spec| store.apply_admitted_deferred(spec, || self.leads(lead)),
             |checked| {
                 if news {
                     match checked {

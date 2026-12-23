@@ -4203,149 +4203,172 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
 
 #[test]
 fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
-    let index = ChainIndex::with_max_workers(8);
-    let mut reference = ReferenceIndexer::new();
-    let a = index.intern_worker("a").expect("a");
-    let b = index.intern_worker("b").expect("b");
-    let c = index.intern_worker("c").expect("c");
-    let d = index.intern_worker("d").expect("d");
-    let (mut ma, mut mb, mut mc) = (
-        ChainBlockMap::default(),
-        ChainBlockMap::default(),
-        ChainBlockMap::default(),
-    );
-    let chain: Vec<ContentHash> = (0..4).map(|p| content(73, p)).collect();
-    let blocks = blocks_of(&chain);
-    let mut branch = chain[..3].to_vec();
-    branch.push(content(74, 3));
-    let branch_blocks = blocks_of(&branch);
+    for (extra_siblings, expected_slots, expected_delta) in [(2usize, 4usize, 0usize), (0, 1, 1)] {
+        let index = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let c = index.intern_worker("c").expect("c");
+        let d = index.intern_worker("d").expect("d");
+        let (mut ma, mut mb, mut mc) = (
+            ChainBlockMap::default(),
+            ChainBlockMap::default(),
+            ChainBlockMap::default(),
+        );
+        let chain: Vec<ContentHash> = (0..4).map(|p| content(73, p)).collect();
+        let blocks = blocks_of(&chain);
+        let mut branch = chain[..3].to_vec();
+        branch.push(content(74, 3));
+        let branch_blocks = blocks_of(&branch);
 
-    index.apply_stored(a, &blocks, None, &mut ma).expect("a");
-    reference.apply_stored(a, &blocks, None).expect("ref a");
-    index
-        .apply_stored(c, &branch_blocks, None, &mut mc)
-        .expect("c");
-    reference
-        .apply_stored(c, &branch_blocks, None)
-        .expect("ref c");
-    for extra in 4..6 {
-        let mut sibling = chain[..3].to_vec();
-        sibling.push(content(74, extra));
-        let sibling_blocks = blocks_of(&sibling);
+        index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+        reference.apply_stored(a, &blocks, None).expect("ref a");
         index
-            .apply_stored(c, &sibling_blocks[3..], Some(blocks[2].seq_hash), &mut mc)
-            .expect("c sibling");
+            .apply_stored(c, &branch_blocks, None, &mut mc)
+            .expect("c");
         reference
-            .apply_stored(c, &sibling_blocks[3..], Some(blocks[2].seq_hash))
-            .expect("ref c sibling");
-    }
-    index
-        .apply_stored(b, &blocks[..2], None, &mut mb)
-        .expect("b");
-    reference
-        .apply_stored(b, &blocks[..2], None)
-        .expect("ref b");
-
-    let run_id = ma.get(blocks[0].seq_hash).expect("run").run;
-    let (run, writer, coverage) = index.slab.run_writer_and_coverage(run_id);
-    let (window, _) = run.snapshot_full(writer);
-    assert_eq!(index.held_in(coverage, &window, a), 4);
-    assert_eq!(index.held_in(coverage, &window, b), 2);
-    assert_eq!(index.held_in(coverage, &window, d), 0);
-    {
-        let mut meta = writer.meta.lock();
-        let mut pending = PendingRuns::Empty;
-        assert!(matches!(
-            index.store_in_run(
-                a,
-                run_id,
-                run,
-                writer,
-                coverage,
-                &mut meta,
-                0,
-                &blocks,
-                0,
-                &mut pending,
-            ),
-            InRun::Done
-        ));
-    }
-
-    let child_id = mc.get(branch_blocks[3].seq_hash).expect("child").run;
-    let (child_run, child_writer, child_cov) = index.slab.run_writer_and_coverage(child_id);
-    let (child_win, _) = child_run.snapshot_full(child_writer);
-    assert_eq!(index.held_in(child_cov, &child_win, d), 0);
-
-    let diverge_at_held = [StoredBlock {
-        seq_hash: blocks[2].seq_hash,
-        content_hash: content(75, 2),
-    }];
-    index
-        .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash), &mut mb)
-        .expect("b diverge at held");
-    reference
-        .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash))
-        .expect("ref b diverge at held");
-    assert_eq!(index.stats().landing_mismatches, 0);
-    assert_eq!(scores(&index, &chain), vec![(a, 4), (b, 2), (c, 3)]);
-    assert_eq!(
-        scores(&index, &[chain[0], chain[1], content(75, 2)]),
-        vec![(a, 2), (b, 3), (c, 2)]
-    );
-    assert_eq!(index.debug_blocks(), reference.blocks());
-
-    let chain2: Vec<ContentHash> = (0..4).map(|p| content(77, p)).collect();
-    let blocks2 = blocks_of(&chain2);
-    let mut branch2 = chain2[..3].to_vec();
-    branch2.push(content(78, 3));
-    let branch2_blocks = blocks_of(&branch2);
-    index.apply_stored(a, &blocks2, None, &mut ma).expect("a2");
-    reference.apply_stored(a, &blocks2, None).expect("ref a2");
-    index
-        .apply_stored(c, &branch2_blocks, None, &mut mc)
-        .expect("c2");
-    reference
-        .apply_stored(c, &branch2_blocks, None)
-        .expect("ref c2");
-    for extra in 4..6 {
-        let mut sibling = chain2[..3].to_vec();
-        sibling.push(content(78, extra));
-        let sibling_blocks = blocks_of(&sibling);
+            .apply_stored(c, &branch_blocks, None)
+            .expect("ref c");
+        for extra in 4..(4 + extra_siblings) {
+            let mut sibling = chain[..3].to_vec();
+            sibling.push(content(74, extra));
+            let sibling_blocks = blocks_of(&sibling);
+            index
+                .apply_stored(c, &sibling_blocks[3..], Some(blocks[2].seq_hash), &mut mc)
+                .expect("c sibling");
+            reference
+                .apply_stored(c, &sibling_blocks[3..], Some(blocks[2].seq_hash))
+                .expect("ref c sibling");
+        }
         index
-            .apply_stored(c, &sibling_blocks[3..], Some(blocks2[2].seq_hash), &mut mc)
-            .expect("c2 sibling");
+            .apply_stored(b, &blocks[..2], None, &mut mb)
+            .expect("b");
         reference
-            .apply_stored(c, &sibling_blocks[3..], Some(blocks2[2].seq_hash))
-            .expect("ref c2 sibling");
-    }
-    index
-        .apply_stored(b, &blocks2[..2], None, &mut mb)
-        .expect("b2");
-    reference
-        .apply_stored(b, &blocks2[..2], None)
-        .expect("ref b2");
+            .apply_stored(b, &blocks[..2], None)
+            .expect("ref b");
 
-    let skip_impostor = [
-        blocks2[0],
-        StoredBlock {
-            seq_hash: blocks2[1].seq_hash,
-            content_hash: content(79, 1),
-        },
-    ];
-    index
-        .apply_stored(b, &skip_impostor, None, &mut mb)
-        .expect("b skip impostor");
-    reference
-        .apply_stored(b, &skip_impostor, None)
-        .expect("ref b skip impostor");
-    assert_eq!(index.stats().landing_mismatches, 0);
-    assert_eq!(scores(&index, &chain2), vec![(a, 4), (b, 1), (c, 3)]);
-    assert_eq!(
-        scores(&index, &[chain2[0], content(79, 1)]),
-        vec![(a, 1), (b, 2), (c, 1)]
-    );
-    assert_eq!(index.debug_blocks(), reference.blocks());
+        let run_id = ma.get(blocks[0].seq_hash).expect("run").run;
+        let (run, writer, coverage) = index.slab.run_writer_and_coverage(run_id);
+        let (window, _) = run.snapshot_full(writer);
+        assert_eq!(index.arena.table_slots(window.children), expected_slots);
+        assert_eq!(index.held_in(coverage, &window, a), 4);
+        assert_eq!(index.held_in(coverage, &window, b), 2);
+        assert_eq!(index.held_in(coverage, &window, d), 0);
+        {
+            let mut meta = writer.meta.lock();
+            let mut pending = PendingRuns::Empty;
+            assert!(matches!(
+                index.store_in_run(
+                    a,
+                    run_id,
+                    run,
+                    writer,
+                    coverage,
+                    &mut meta,
+                    0,
+                    &blocks,
+                    0,
+                    &mut pending,
+                ),
+                InRun::Done
+            ));
+        }
+
+        let child_id = mc.get(branch_blocks[3].seq_hash).expect("child").run;
+        let (child_run, child_writer, child_cov) = index.slab.run_writer_and_coverage(child_id);
+        let (child_win, _) = child_run.snapshot_full(child_writer);
+        assert_eq!(index.held_in(child_cov, &child_win, d), 0);
+
+        let diverge_at_held = [StoredBlock {
+            seq_hash: blocks[2].seq_hash,
+            content_hash: content(75, 2),
+        }];
+        let before_diverge = index.stats();
+        index
+            .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash), &mut mb)
+            .expect("b diverge at held");
+        reference
+            .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash))
+            .expect("ref b diverge at held");
+        let after_diverge = index.stats();
+        assert_eq!(
+            after_diverge.landing_mismatches - before_diverge.landing_mismatches,
+            expected_delta
+        );
+        assert_eq!(after_diverge.runs_died, before_diverge.runs_died);
+        assert_eq!(scores(&index, &chain), vec![(a, 4), (b, 2), (c, 3)]);
+        assert_eq!(
+            scores(&index, &[chain[0], chain[1], content(75, 2)]),
+            vec![(a, 2), (b, 3), (c, 2)]
+        );
+        assert_eq!(index.debug_blocks(), reference.blocks());
+
+        let chain2: Vec<ContentHash> = (0..4).map(|p| content(77, p)).collect();
+        let blocks2 = blocks_of(&chain2);
+        let mut branch2 = chain2[..3].to_vec();
+        branch2.push(content(78, 3));
+        let branch2_blocks = blocks_of(&branch2);
+        index.apply_stored(a, &blocks2, None, &mut ma).expect("a2");
+        reference.apply_stored(a, &blocks2, None).expect("ref a2");
+        index
+            .apply_stored(c, &branch2_blocks, None, &mut mc)
+            .expect("c2");
+        reference
+            .apply_stored(c, &branch2_blocks, None)
+            .expect("ref c2");
+        for extra in 4..(4 + extra_siblings) {
+            let mut sibling = chain2[..3].to_vec();
+            sibling.push(content(78, extra));
+            let sibling_blocks = blocks_of(&sibling);
+            index
+                .apply_stored(c, &sibling_blocks[3..], Some(blocks2[2].seq_hash), &mut mc)
+                .expect("c2 sibling");
+            reference
+                .apply_stored(c, &sibling_blocks[3..], Some(blocks2[2].seq_hash))
+                .expect("ref c2 sibling");
+        }
+        index
+            .apply_stored(b, &blocks2[..2], None, &mut mb)
+            .expect("b2");
+        reference
+            .apply_stored(b, &blocks2[..2], None)
+            .expect("ref b2");
+        let run2_id = ma.get(blocks2[0].seq_hash).expect("run2").run;
+        assert_eq!(
+            index
+                .arena
+                .table_slots(index.slab.run(run2_id).children.load(Ordering::Acquire)),
+            expected_slots
+        );
+
+        let skip_impostor = [
+            blocks2[0],
+            StoredBlock {
+                seq_hash: blocks2[1].seq_hash,
+                content_hash: content(79, 1),
+            },
+        ];
+        let before_skip = index.stats();
+        index
+            .apply_stored(b, &skip_impostor, None, &mut mb)
+            .expect("b skip impostor");
+        reference
+            .apply_stored(b, &skip_impostor, None)
+            .expect("ref b skip impostor");
+        let after_skip = index.stats();
+        assert_eq!(
+            after_skip.landing_mismatches - before_skip.landing_mismatches,
+            expected_delta
+        );
+        assert_eq!(after_skip.landing_mismatches, 2 * expected_delta);
+        assert_eq!(after_skip.runs_died, before_skip.runs_died);
+        assert_eq!(scores(&index, &chain2), vec![(a, 4), (b, 1), (c, 3)]);
+        assert_eq!(
+            scores(&index, &[chain2[0], content(79, 1)]),
+            vec![(a, 1), (b, 2), (c, 1)]
+        );
+        assert_eq!(index.debug_blocks(), reference.blocks());
+    }
 }
 
 #[test]
@@ -5205,3 +5228,82 @@ fn compacting_and_splitting_down_to_one_child_uses_a_one_slot_table() {
         1
     );
 }
+
+#[test]
+fn one_child_split_at_arena_end_falls_back_to_free_four_slot_tables() {
+    let index = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m1, mut m2) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let parent: Vec<ContentHash> = (0..6).map(|p| content(88, p)).collect();
+    let parent_blocks = blocks_of(&parent);
+    let child = StoredBlock {
+        seq_hash: SequenceHash(chain_prefix_hash(parent_blocks[5].seq_hash, content(89, 0)).0),
+        content_hash: content(89, 0),
+    };
+    let unrelated = blocks_of(&[content(90, 0), content(90, 1)]);
+    for (w, m) in [(w1, &mut m1), (w2, &mut m2)] {
+        index
+            .apply_stored(w, &parent_blocks, None, m)
+            .expect("parent");
+        reference
+            .apply_stored(w, &parent_blocks, None)
+            .expect("ref parent");
+    }
+    index
+        .apply_stored(w1, &[child], Some(parent_blocks[5].seq_hash), &mut m1)
+        .expect("child");
+    reference
+        .apply_stored(w1, &[child], Some(parent_blocks[5].seq_hash))
+        .expect("ref child");
+    index
+        .apply_stored(w1, &unrelated, None, &mut m1)
+        .expect("unrelated");
+    reference
+        .apply_stored(w1, &unrelated, None)
+        .expect("ref unrelated");
+
+    let (parent_id, _) = index.head_entry(parent[0].0).expect("parent");
+    assert_eq!(
+        index
+            .arena
+            .table_slots(index.slab.run(parent_id).children.load(Ordering::Acquire)),
+        1
+    );
+
+    let fwd = index.arena.alloc_forwards(2).expect("fwd");
+    let t1 = index.arena.alloc_table(4).expect("4-slot 1");
+    let t2 = index.arena.alloc_table(4).expect("4-slot 2");
+    end_the_arena_keeping_free_arrays(&index);
+    index.arena.free_table(fwd);
+    index.arena.free_table(t1);
+    index.arena.free_table(t2);
+    assert_eq!(index.arena.free_tables[table_class(1)].len(), 0);
+    assert_eq!(index.arena.free_tables[table_class(2)].len(), 1);
+    assert_eq!(index.arena.free_tables[table_class(4)].len(), 2);
+
+    index.apply_removed(w1, &[parent_blocks[0].seq_hash], &mut m1);
+    reference.apply_removed(w1, &[parent_blocks[0].seq_hash]);
+
+    let prefix_children = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    let (suffix_id, _) = index
+        .arena
+        .table_find(prefix_children, index.child_key(1, parent[1].0))
+        .expect("suffix");
+    let suffix_children = index.slab.run(suffix_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(suffix_children), 4);
+    assert_eq!(index.arena.table_live(suffix_children), 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(
+        scores(&index, &[content(90, 0), content(90, 1)]),
+        vec![(w1, 2)]
+    );
+    let mut query = parent.clone();
+    query.push(child.content_hash);
+    assert_eq!(scores(&index, &query), vec![(w2, 6)]);
+}
+
+mod arena_and_slab_invariants;
+mod internal_invariants;
