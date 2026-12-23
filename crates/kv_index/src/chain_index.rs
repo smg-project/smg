@@ -284,6 +284,11 @@ enum Claim {
     Changed,
 }
 
+enum ChildTable {
+    Found(u32, u32),
+    Reserved(u32),
+}
+
 enum InRun<'b> {
     Done,
     Continue(&'b [StoredBlock]),
@@ -700,51 +705,77 @@ impl ChainIndex {
         map.contains_key(key)
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn publish_first_child(
+    fn prepare_child_table(
+        &self,
+        run: &Run,
+        writer: &RunWriter,
+        key: u64,
+    ) -> Result<ChildTable, AtCap> {
+        let table = run.children.load(Ordering::Relaxed);
+        if table == NONE {
+            return self
+                .arena
+                .alloc_table(MIN_TABLE_SLOTS)
+                .map(ChildTable::Reserved)
+                .ok_or(AtCap);
+        }
+        run.begin_update();
+        writer.wait_inflight();
+        let existing = self.arena.table_find(table, key);
+        run.end_update();
+        if let Some((child, generation)) = existing {
+            return Ok(ChildTable::Found(child, generation));
+        }
+        match self.arena.table_grown(table) {
+            Some(grown) => Ok(ChildTable::Reserved(grown)),
+            None => {
+                let compacted = (self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
+                    .then(|| self.arena.table_compacted(table))
+                    .flatten()
+                    .ok_or(AtCap)?;
+                if !self.arena.table_can_grow(table) || self.arena.table_at_load(compacted) {
+                    run.begin_update();
+                    writer.wait_inflight();
+                    run.children.store(compacted, Ordering::Relaxed);
+                    run.end_update();
+                    self.arena.free_table(table);
+                    return Err(AtCap);
+                }
+                Ok(ChildTable::Reserved(compacted))
+            }
+        }
+    }
+
+    fn publish_reserved_child(
         &self,
         run_id: u32,
         run: &Run,
         writer: &RunWriter,
-        offset: usize,
-        head: u64,
+        key: u64,
         child: u32,
-        fresh: u32,
+        replacement: u32,
     ) {
         let generation = self.slab.run(child).generation();
-        let key = self.child_key(offset, head);
-        // Populate the fresh table with its first child before publishing `run.children`
-        // and `root_nonempty`, so `is_empty()` never reports non-empty before the child is
-        // searchable.
+        // Populate `replacement` before publishing `run.children` and `root_nonempty`, so
+        // `is_empty()` never reports non-empty before the child is searchable.
+        self.arena.table_put(replacement, key, child, generation);
         run.begin_update();
         writer.wait_inflight();
-        self.arena.table_put(fresh, key, child, generation);
-        run.children.store(fresh, Ordering::Relaxed);
+        let old = run.children.load(Ordering::Relaxed);
+        run.children.store(replacement, Ordering::Relaxed);
         if is_root(run_id) {
             self.root_nonempty
                 .fetch_or(1u64 << run_id, Ordering::Release);
         }
         run.end_update();
-    }
-
-    fn grow_children(&self, run: &Run, writer: &RunWriter) -> Result<(), AtCap> {
-        run.begin_update();
-        writer.wait_inflight();
-        let table = run.children.load(Ordering::Relaxed);
-        let Some(grown) = self.arena.table_grown(table) else {
-            run.end_update();
-            return Err(AtCap);
-        };
-        run.children.store(grown, Ordering::Relaxed);
-        run.end_update();
-        self.arena.free_table(table);
-        Ok(())
+        self.arena.free_table(old);
     }
 
     /// `Ok(Some)` when another writer linked a child with this head meanwhile: the caller descends
     /// into that one instead.
     fn link_child(
         &self,
+        run_id: u32,
         run: &Run,
         writer: &RunWriter,
         offset: usize,
@@ -753,39 +784,20 @@ impl ChainIndex {
     ) -> Result<Option<(u32, u32)>, AtCap> {
         let generation = self.slab.run(child).generation();
         let key = self.child_key(offset, head);
-        loop {
-            let table = run.children.load(Ordering::Acquire);
-            match self.arena.table_claim(table, key, child, generation) {
-                Claim::Inserted => return Ok(None),
-                Claim::Exists(other, other_generation) => {
-                    return Ok(Some((other, other_generation)));
-                }
-                Claim::Full | Claim::Changed => {}
+        let table = run.children.load(Ordering::Acquire);
+        match self.arena.table_claim(table, key, child, generation) {
+            Claim::Inserted => return Ok(None),
+            Claim::Exists(other, other_generation) => {
+                return Ok(Some((other, other_generation)));
             }
-            if !self.arena.table_can_grow(table)
-                && self.arena.table_dead(table) * 8 < self.arena.table_slots(table)
-            {
-                return Err(AtCap);
+            Claim::Full | Claim::Changed => {}
+        }
+        match self.prepare_child_table(run, writer, key)? {
+            ChildTable::Found(other, other_generation) => Ok(Some((other, other_generation))),
+            ChildTable::Reserved(replacement) => {
+                self.publish_reserved_child(run_id, run, writer, key, child, replacement);
+                Ok(None)
             }
-            run.begin_update();
-            writer.wait_inflight();
-            let table = run.children.load(Ordering::Relaxed);
-            let Some(grown) = self.arena.table_grown(table) else {
-                let compacted = (self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
-                    .then(|| self.arena.table_compacted(table))
-                    .flatten();
-                if let Some(compacted) = compacted {
-                    run.children.store(compacted, Ordering::Relaxed);
-                    run.end_update();
-                    self.arena.free_table(table);
-                } else {
-                    run.end_update();
-                }
-                return Err(AtCap);
-            };
-            run.children.store(grown, Ordering::Relaxed);
-            run.end_update();
-            self.arena.free_table(table);
         }
     }
 
@@ -1739,11 +1751,9 @@ impl ChainIndex {
     ) -> Result<Option<(u32, u32)>, AtCap> {
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let head = remaining[0].content_hash.0;
+        let key = self.child_key(offset, head);
         let children = run.children.load(Ordering::Relaxed);
-        if let Some(found) = self
-            .arena
-            .table_find(children, self.child_key(offset, head))
-        {
+        if let Some(found) = self.arena.table_find(children, key) {
             return Ok(Some(found));
         }
         let len = run.len();
@@ -1760,23 +1770,27 @@ impl ChainIndex {
             self.append(run, writer, remaining)?;
             (run_id, len)
         } else {
-            if !self.arena.array_fits(capacity_for(remaining.len())) {
+            let capacity = capacity_for(remaining.len());
+            if !self.arena.array_fits(capacity) {
                 return Err(AtCap);
             }
-            // Reserve or grow the child table before `alloc_pair` so a class-0 bump cannot
-            // exhaust the words needed to link the new child.
-            let reserved = if children == NONE {
-                self.arena.alloc_table(MIN_TABLE_SLOTS).ok_or(AtCap)?
-            } else {
-                if self.arena.table_at_load(children) && self.arena.table_can_grow(children) {
-                    self.grow_children(run, writer)?;
-                }
-                NONE
-            };
+            // Reserve any needed child table before `alloc_pair` for class-0 runs so a class-0
+            // bump cannot exhaust the words needed to link the child.
+            let reserved =
+                if array_class(capacity.max(8)) == 0 && self.arena.table_at_load(children) {
+                    match self.prepare_child_table(run, writer, key)? {
+                        ChildTable::Found(other, other_generation) => {
+                            return Ok(Some((other, other_generation)));
+                        }
+                        ChildTable::Reserved(table) => table,
+                    }
+                } else {
+                    NONE
+                };
             let Some((block, engine)) = self.arena.alloc_pair(
                 remaining.iter().map(|stored| stored.content_hash.0),
                 remaining.iter().map(|stored| stored.seq_hash.0),
-                capacity_for(remaining.len()),
+                capacity,
             ) else {
                 self.arena.free_table(reserved);
                 return Err(AtCap);
@@ -1800,7 +1814,7 @@ impl ChainIndex {
             };
             set(self.slab.coverage(new_id), worker);
             if reserved == NONE {
-                match self.link_child(run, writer, offset, head, new_id) {
+                match self.link_child(run_id, run, writer, offset, head, new_id) {
                     Ok(None) => {}
                     Ok(Some(existing)) => {
                         self.discard_run(new_id, worker);
@@ -1812,7 +1826,7 @@ impl ChainIndex {
                     }
                 }
             } else {
-                self.publish_first_child(run_id, run, writer, offset, head, new_id, reserved);
+                self.publish_reserved_child(run_id, run, writer, key, new_id, reserved);
             }
             (new_id, 0)
         };

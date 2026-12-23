@@ -497,19 +497,45 @@ fn media_item_infos_carry_video_sampling_per_clip() {
         VideoSource::InlineBytes,
         "unsampled".to_string(),
     );
+    let rgb_frames = (0..5)
+        .map(|index| llm_multimodal::types::DecodedRgbFrame {
+            width: 1,
+            height: 1,
+            offset: index * 3,
+            len: 3,
+        })
+        .collect();
+    let rgb_clip = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from(vec![0u8; 15]), rgb_frames),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "rgb".to_string(),
+    );
 
     let infos = media_item_infos(&MediaBatch::Videos(vec![
         Arc::new(sampled),
         Arc::new(unsampled),
+        Arc::new(rgb_clip),
     ]));
 
     assert_eq!(
         infos,
         vec![
             MediaItemInfo {
-                video_sampling: Some(sampling)
+                video_sampling: Some(sampling),
+                video_sample_fps: Some(2.0),
+                video_frame_count: None,
             },
-            MediaItemInfo::default()
+            MediaItemInfo {
+                video_sampling: None,
+                video_sample_fps: Some(2.0),
+                video_frame_count: None,
+            },
+            MediaItemInfo {
+                video_sampling: None,
+                video_sample_fps: Some(2.0),
+                video_frame_count: Some(5),
+            },
         ]
     );
 }
@@ -920,6 +946,7 @@ fn the_intermediate_carries_the_specs_answer_on_the_grids() {
             field_layouts: spec.encoder_field_layouts_for(Modality::Image),
             keep_on_cpu_keys: Vec::new(),
             encoder_input_key: None,
+            video_timestamps: None,
         };
         intermediate_of(vec![part], vec![Vec::new()], spec).expect("one image batch")
     };
@@ -964,6 +991,7 @@ fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
         field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
         keep_on_cpu_keys: Vec::new(),
         encoder_input_key: None,
+        video_timestamps: None,
     };
 
     let intermediate =
@@ -1600,4 +1628,264 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
         }
     }
     assert!(budgeted > 0, "no family's placement reads a frame budget");
+}
+
+#[test]
+fn prepared_video_part_propagates_timestamps_to_compact_sglang_batches() {
+    use llm_multimodal::VideoClip;
+    use llm_tokenizer::MockTokenizer;
+
+    use crate::routers::grpc::multimodal::{
+        assemble::assemble_sglang_compact_batches, MultimodalConfigRegistry, MultimodalSettings,
+        RegistryTokenizer,
+    };
+
+    let frames: Vec<image::DynamicImage> = (0..4u8)
+        .map(|t| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, y| {
+                image::Rgb([x as u8 * 4, y as u8 * 4, t * 60])
+            }))
+        })
+        .collect();
+    let sampling = VideoSamplingInfo {
+        source_fps: 8.0,
+        frame_indices: vec![0, 2, 4, 6],
+    };
+    let clip = Arc::new(
+        VideoClip::new(
+            frames.clone(),
+            Bytes::from_static(b"clip"),
+            VideoSource::InlineBytes,
+            "video-hash-0".to_string(),
+        )
+        .with_sampling(Some(sampling)),
+    );
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+
+    struct Case<'a> {
+        label: &'a str,
+        raw_config: serde_json::Value,
+        tokens: &'a [(&'a str, u32)],
+        clips: Vec<Arc<VideoClip>>,
+        expected_timestamps: Option<Vec<Option<Vec<f64>>>>,
+        expected_placeholder_lengths: &'a [u32],
+        expected_embedding_tokens: u64,
+    }
+
+    let rate_fallback_clip = Arc::new(VideoClip::new_with_sample_fps(
+        frames.clone(),
+        Bytes::from_static(b"clip-fallback"),
+        VideoSource::InlineBytes,
+        "video-hash-fallback".to_string(),
+        4.0,
+    ));
+    let mut odd_frames = frames.clone();
+    odd_frames.push(frames[0].clone());
+    let odd_rate_fallback_clip = Arc::new(VideoClip::new_with_sample_fps(
+        odd_frames,
+        Bytes::from_static(b"clip-odd-fallback"),
+        VideoSource::InlineBytes,
+        "video-hash-odd-fallback".to_string(),
+        5.0 / 2.7,
+    ));
+
+    let qwen3_tokens: &[(&str, u32)] = &[
+        ("<|image_pad|>", 32000),
+        ("<|vision_start|>", 32001),
+        ("<|vision_end|>", 32002),
+        ("<|video_pad|>", 32003),
+        ("seconds>", 32005),
+    ];
+    let qwen3_cfg = |model_type: &str| {
+        serde_json::json!({
+            "model_type": model_type,
+            "image_token_id": 32000,
+            "video_token_id": 32003,
+            "vision_start_token_id": 32001,
+            "vision_end_token_id": 32002,
+            "vision_config": {"patch_size": 16, "temporal_patch_size": 2, "spatial_merge_size": 2}
+        })
+    };
+    let qwen3_sampled = vec![(0.0 + 2.0 / 8.0) / 2.0, (4.0 / 8.0 + 6.0 / 8.0) / 2.0];
+    let qwen3_odd_fallback = vec![0.5 / (5.0 / 2.7), 2.5 / (5.0 / 2.7), 4.0 / (5.0 / 2.7)];
+
+    let cases = [
+        Case {
+            label: "qwen3_vl",
+            raw_config: qwen3_cfg("qwen3_vl"),
+            tokens: qwen3_tokens,
+            clips: vec![Arc::clone(&clip), Arc::clone(&rate_fallback_clip)],
+            expected_timestamps: Some(vec![Some(qwen3_sampled.clone()), Some(vec![0.125, 0.625])]),
+            expected_placeholder_lengths: &[4, 4, 4, 4],
+            expected_embedding_tokens: 16,
+        },
+        Case {
+            label: "qwen3_vl_moe",
+            raw_config: qwen3_cfg("qwen3_vl_moe"),
+            tokens: qwen3_tokens,
+            clips: vec![Arc::clone(&clip)],
+            expected_timestamps: Some(vec![Some(qwen3_sampled.clone())]),
+            expected_placeholder_lengths: &[4, 4],
+            expected_embedding_tokens: 8,
+        },
+        Case {
+            label: "qwen3_5",
+            raw_config: qwen3_cfg("qwen3_5"),
+            tokens: qwen3_tokens,
+            clips: vec![Arc::clone(&clip), Arc::clone(&odd_rate_fallback_clip)],
+            expected_timestamps: Some(vec![Some(qwen3_sampled), Some(qwen3_odd_fallback)]),
+            expected_placeholder_lengths: &[4, 4, 4, 4, 4],
+            expected_embedding_tokens: 20,
+        },
+        Case {
+            label: "minimax_m3_vl",
+            raw_config: serde_json::json!({
+                "model_type": "minimax_m3_vl",
+                "image_token_index": 32000,
+                "video_token_index": 32003
+            }),
+            tokens: &[
+                ("]<]image[>[", 32000),
+                ("]<]start of image[>[", 32001),
+                ("]<]end of image[>[", 32002),
+                ("]<]video[>[", 32003),
+                ("seconds[>[", 32005),
+            ],
+            clips: vec![Arc::clone(&clip), Arc::clone(&rate_fallback_clip)],
+            expected_timestamps: Some(vec![Some(vec![0.0, 4.0 / 8.0]), None]),
+            expected_placeholder_lengths: &[36, 36, 36, 36],
+            expected_embedding_tokens: 144,
+        },
+        Case {
+            label: "qwen2_5_vl",
+            raw_config: serde_json::json!({
+                "model_type": "qwen2_5_vl",
+                "image_token_id": 32000,
+                "video_token_id": 32003,
+                "vision_config": {"patch_size": 14, "temporal_patch_size": 2, "spatial_merge_size": 2}
+            }),
+            tokens: &[("<|image_pad|>", 32000), ("<|video_pad|>", 32003)],
+            clips: vec![Arc::clone(&clip)],
+            expected_timestamps: None,
+            expected_placeholder_lengths: &[288],
+            expected_embedding_tokens: 288,
+        },
+    ];
+
+    for Case {
+        label,
+        raw_config,
+        tokens,
+        clips,
+        expected_timestamps,
+        expected_placeholder_lengths,
+        expected_embedding_tokens,
+    } in cases
+    {
+        let tokenizer = MockTokenizer::new().with_tokens(tokens);
+        let adapter = RegistryTokenizer(&tokenizer);
+        let preprocessor_config = PreProcessorConfig::default();
+        let model_config =
+            MultimodalModelConfig::new(raw_config, preprocessor_config.clone(), None);
+        let metadata = ModelMetadata {
+            model_id: label,
+            tokenizer: &adapter,
+            config: &model_config.config,
+        };
+        let spec = components
+            .model_registry
+            .lookup(&metadata)
+            .unwrap_or_else(|| panic!("missing spec for {label}"));
+        let ctx = PlanContext {
+            components: &components,
+            model_id: label,
+            model_type: Some(label),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &model_config,
+            vision_processors: model_config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        let processor = ctx.vision_processors.video().unwrap();
+        let parts = clips
+            .iter()
+            .map(|video| preprocess_clip(processor.as_ref(), video).unwrap())
+            .collect();
+        let preprocessed = PreprocessedEncoderInputs::concat(
+            parts,
+            &spec
+                .encoder_field_layouts_for(Modality::Video)
+                .model_specific,
+        )
+        .unwrap();
+        let clip_count = clips.len();
+        let part = prepared_part(
+            MediaBatch::Videos(clips),
+            preprocessed,
+            &ctx,
+            &metadata,
+            &tokenizer,
+        )
+        .unwrap_or_else(|err| panic!("{label}: prepared_part failed: {err:#}"));
+        let mut prompt_tokens = Vec::with_capacity(clip_count * 2 + 1);
+        let anchor = part
+            .search_token_id
+            .or(part.placeholder_token_id)
+            .expect("video prompt anchor token");
+        for _ in 0..clip_count {
+            prompt_tokens.push(1);
+            prompt_tokens.push(anchor);
+        }
+        prompt_tokens.push(2);
+        let prepared_parts = vec![part];
+        let expanded = expand_prompt(&prompt_tokens, &prepared_parts)
+            .unwrap_or_else(|err| panic!("{label}: expand_prompt failed: {err:#}"));
+        let intermediate = intermediate_of(prepared_parts, expanded.bindings, spec)
+            .unwrap_or_else(|err| panic!("{label}: intermediate_of failed: {err:#}"));
+        let compact = assemble_sglang_compact_batches(
+            intermediate,
+            "bfloat16",
+            spec.name(),
+            &[],
+            32 * 1024 * 1024,
+            |_| Ok(()),
+        )
+        .unwrap_or_else(|err| panic!("{label}: compact assembly failed: {err:#}"));
+        assert_eq!(compact.batches.len(), 1, "{label}");
+        assert_eq!(
+            compact.embedding_tokens, expected_embedding_tokens,
+            "{label}"
+        );
+        let batch = &compact.batches[0];
+        assert_eq!(batch.modality, "video", "{label}");
+        assert_eq!(
+            batch.placeholder_lengths, expected_placeholder_lengths,
+            "{label}"
+        );
+        match expected_timestamps {
+            Some(expected) => {
+                assert_eq!(batch.video_timestamps.as_ref(), Some(&expected), "{label}");
+                assert!(
+                    batch.second_per_grid_ts.is_none(),
+                    "{label}: second_per_grid_ts must be suppressed alongside video_timestamps"
+                );
+            }
+            None => {
+                assert_eq!(batch.video_timestamps, None, "{label}");
+                assert!(
+                    batch.second_per_grid_ts.is_some(),
+                    "{label}: expected second_per_grid_ts"
+                );
+            }
+        }
+    }
 }

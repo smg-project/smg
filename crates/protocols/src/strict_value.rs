@@ -13,7 +13,7 @@ fn duplicate_field_error<E: Error>(key: &str) -> E {
 }
 
 #[inline(never)]
-fn build_small_map(
+pub(crate) fn build_small_map(
     e0: (String, Value),
     e1: Option<(String, Value)>,
     e2: Option<(String, Value)>,

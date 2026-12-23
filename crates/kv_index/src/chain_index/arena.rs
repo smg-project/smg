@@ -294,15 +294,11 @@ impl WordArena {
         if table == NONE {
             return Claim::Full;
         }
-        let header = self.word(table).load(Ordering::Relaxed);
-        let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
+        let slots = self.table_slots(table);
         if slots == 0 || !slots.is_power_of_two() {
             return Claim::Full;
         }
-        // From 8 slots up, claims stop at three-quarters live or seven-eighths claimed (tombstones
-        // count); past that the locked path rebuilds. Counts are read once, before the probe.
-        let at_load = slots >= 8
-            && ((self.table_live(table) + 1) * 4 > slots * 3 || (claimed + 1) * 8 > slots * 7);
+        let at_load = self.table_at_load(table);
         let words = self.words(table + 2, 2 * slots);
         let mask = slots - 1;
         let mut index = key as usize & mask;
@@ -427,9 +423,13 @@ impl WordArena {
         self.word(table + 1).fetch_sub(1, Ordering::Relaxed) - 1
     }
 
-    /// `true` when `table_claim` cannot claim a fresh slot without rebuilding `table`.
+    /// `true` when `table_claim` cannot claim a fresh slot without rebuilding `table`
+    /// (`NONE`, full table, or from 8 slots up past three-quarters live or seven-eighths claimed).
     #[inline]
     pub(super) fn table_at_load(&self, table: u32) -> bool {
+        if table == NONE {
+            return true;
+        }
         let header = self.word(table).load(Ordering::Relaxed);
         let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
         claimed >= slots

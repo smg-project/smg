@@ -805,7 +805,7 @@ pub(crate) mod fast_json {
     use super::*;
     use crate::{
         common::TaggedValue,
-        rerank::fast_json::{read_key_slow, read_str},
+        rerank::fast_json::{read_key_slow, unescape_json_str},
     };
 
     pub(crate) trait FastJson: Sized {
@@ -944,8 +944,8 @@ pub(crate) mod fast_json {
             if let Some(s) = self.str_slice() {
                 return Some(s.to_owned());
             }
-            let mut out = String::new();
-            self.0 = read_str(self.0, &mut out)?;
+            let (out, rest) = unescape_json_str(self.0)?;
+            self.0 = rest;
             Some(out)
         }
 
@@ -997,24 +997,53 @@ pub(crate) mod fast_json {
             match *self.0.as_bytes().first()? {
                 b'"' => self.str_owned().map(Value::String),
                 b'{' => {
-                    let (r, mut m) = (rem.checked_sub(1)?, Map::new());
-                    let mut more = self.open(b'{', b'}')?;
+                    let r = rem.checked_sub(1)?;
+                    let (mut more, mut n, mut s) = (self.open(b'{', b'}')?, 0, [const { None }; 4]);
+                    while more && n < 4 {
+                        let k = self.key()?;
+                        (n > 0 || !k.starts_with("$serde_json::private::")).then_some(())?;
+                        s[n] = Some((k.into_owned(), self.value(r)?));
+                        n += 1;
+                        more = self.more(b'}')?;
+                    }
+                    let Some(e0) = s[0].take() else {
+                        return Some(Value::Object(Map::new()));
+                    };
+                    let mut m = if let Some(e3) = s[3].take() {
+                        let mut m = Map::with_capacity(if more { 8 } else { 4 });
+                        m.extend([e0, s[1].take()?, s[2].take()?, e3]);
+                        m
+                    } else {
+                        crate::strict_value::build_small_map(e0, s[1].take(), s[2].take())
+                    };
                     while more {
                         let k = self.key()?;
-                        (!m.is_empty() || !k.starts_with("$serde_json::private::")).then_some(())?;
                         m.insert(k.into_owned(), self.value(r)?);
                         more = self.more(b'}')?;
                     }
                     Some(Value::Object(m))
                 }
                 b'[' => {
-                    let (r, mut v) = (rem.checked_sub(1)?, Vec::new());
-                    let mut more = self.open(b'[', b']')?;
-                    while more {
-                        v.push(self.value(r)?);
-                        more = self.more(b']')?;
+                    let r = rem.checked_sub(1)?;
+                    if !self.open(b'[', b']')? {
+                        return Some(Value::Array(Vec::new()));
                     }
-                    Some(Value::Array(v))
+                    let v0 = self.value(r)?;
+                    if !self.more(b']')? {
+                        return Some(Value::Array(vec![v0]));
+                    }
+                    let v1 = self.value(r)?;
+                    if !self.more(b']')? {
+                        return Some(Value::Array(vec![v0, v1]));
+                    }
+                    let mut v = Vec::with_capacity(4);
+                    v.extend([v0, v1]);
+                    loop {
+                        v.push(self.value(r)?);
+                        if !self.more(b']')? {
+                            return Some(Value::Array(v));
+                        }
+                    }
                 }
                 b't' => self.lit("true", Value::Bool(true)),
                 b'f' => self.lit("false", Value::Bool(false)),
@@ -1023,12 +1052,12 @@ pub(crate) mod fast_json {
                     let n = self.0.bytes().take_while(u8::is_ascii_digit).count();
                     let (h, t) = self.0.split_at_checked(n)?;
                     if n > 19 || (n > 1 && h.starts_with('0')) || t.starts_with(['.', 'e', 'E']) {
-                        return self.resume(0);
+                        return self.resume::<serde_json::Number>(0).map(Value::Number);
                     }
                     self.0 = t;
                     Some(Value::Number(h.parse::<u64>().ok()?.into()))
                 }
-                b'-' => self.resume(0),
+                b'-' => self.resume::<serde_json::Number>(0).map(Value::Number),
                 _ => None,
             }
         }
