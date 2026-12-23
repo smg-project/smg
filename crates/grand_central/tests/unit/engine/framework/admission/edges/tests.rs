@@ -8,7 +8,8 @@ use parking_lot::Mutex;
 
 use super::{
     super::{
-        over_bit, Admitted, BandEntries, Hold, LoadLimitRule, LoadLimits, UNCOUNTED, UNLISTED,
+        over_bit, Admitted, BandEntries, DeferredPayloads, Hold, LoadLimitRule, LoadLimits,
+        UNCOUNTED, UNLISTED,
     },
     Edge, Said,
 };
@@ -176,10 +177,12 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
     });
     assert_eq!(text.matches("counts no worker").count(), 1, "{text}");
     assert_eq!(text.lines().count(), 1, "{text}");
+    let room = format!("room={}", lines.number());
     for word in [
         "WARN",
         "admission=batch",
         "model=model-a",
+        room.as_str(),
         "role=single",
         "load_limit=0",
     ] {
@@ -193,10 +196,11 @@ fn each_turn_is_written_at_its_level_in_its_own_words() {
     let mut said = [Said::default()];
     lines.members[0].store(2, Relaxed);
     let text = logged(|| {
+        let mut payloads = DeferredPayloads::default();
         lines.latched();
-        lines.say(&mut said, "batch", MODEL);
+        lines.say(&mut said, "batch", MODEL, &mut payloads);
         counted(&lines, 0, true);
-        lines.say(&mut said, "batch", MODEL);
+        lines.say(&mut said, "batch", MODEL, &mut payloads);
     });
     let wants = [
         (
@@ -206,8 +210,14 @@ fn each_turn_is_written_at_its_level_in_its_own_words() {
         ("INFO", "an admission's load limit counts a worker again"),
     ];
     assert_eq!(text.lines().count(), wants.len(), "{text}");
+    let room = format!("room={}", lines.number());
     for (line, (level, words)) in text.lines().zip(wants) {
-        let names = ["admission=batch", "model=model-a", "load_limit=0"];
+        let names = [
+            "admission=batch",
+            "model=model-a",
+            room.as_str(),
+            "load_limit=0",
+        ];
         for word in [level, words].into_iter().chain(names) {
             assert!(line.contains(word), "{word}: {line}");
         }
@@ -219,19 +229,22 @@ fn an_encoders_line_that_closes_nothing_is_written_in_its_own_words() {
     let (_, lines) = admitted_over(LoadLimits::ENCODERS);
     let mut said = [Said::default()];
     let text = logged(|| {
+        let mut payloads = DeferredPayloads::default();
         for _ in 0..2 {
             lines.latched();
-            lines.say(&mut said, "batch", MODEL);
+            lines.say(&mut said, "batch", MODEL, &mut payloads);
         }
     });
     assert_eq!(text.lines().count(), 1, "{text}");
     let words =
         "an admission's load limit of the encoders has no list with a worker: it closes nothing";
+    let room = format!("room={}", lines.number());
     for word in [
         "WARN",
         words,
         "admission=batch",
         "model=model-a",
+        room.as_str(),
         "role=encode",
         "load_limit=0",
     ] {

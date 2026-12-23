@@ -4126,7 +4126,7 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
-        self.latched(known);
+        self.latched(known, payloads);
         if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
         }
@@ -4286,12 +4286,14 @@ impl Admitted {
     }
 
     /// Keep the restate lock through logging to preserve transition order.
-    fn latched(&self, known: &mut [Known]) {
-        for known in known {
+    fn latched(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
+        for known in &*known {
             known.load_limits.latched();
+        }
+        for known in known {
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
-                load_limits.say(said, &admission.name, &known.model);
+                load_limits.say(said, &admission.name, &known.model, payloads);
             }
         }
     }
@@ -4356,7 +4358,7 @@ impl Admitted {
                 }
             }
         }
-        self.latched(known);
+        self.latched(known, defer.sink());
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);

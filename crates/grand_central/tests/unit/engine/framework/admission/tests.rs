@@ -5133,6 +5133,7 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
     let id = worker_id(&*worker);
     let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
     let lim = admitted.load_limits(0, MODEL).expect("room created");
+    let room1 = format!("room={}", lim.number());
 
     let warn_text = super::edges::tests::logged(|| {
         admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
@@ -5143,6 +5144,7 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
         "counts no worker",
         "admission=batch",
         "model=model-a",
+        room1.as_str(),
         "role=single",
         "load_limit=0",
     ] {
@@ -5160,6 +5162,7 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
         "an admission's load limit is retired: no list names the model",
         "admission=batch",
         "model=model-a",
+        room1.as_str(),
         "role=single",
         "load_limit=0",
     ] {
@@ -5171,6 +5174,8 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
     let id2 = worker_id(&*worker2);
     let list2: Arc<[Arc<dyn Worker>]> = Arc::from([worker2]);
     let lim2 = admitted.load_limits(0, MODEL).expect("fresh room created");
+    let room2 = format!("room={}", lim2.number());
+    assert_ne!(room1, room2);
     let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
     let at = now + Duration::from_secs(2);
     report.sampled_at = Some(at);
@@ -5193,6 +5198,7 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
         "an admission's load limit counts no worker: no worker has capacity under it",
         "admission=batch",
         "model=model-a",
+        room2.as_str(),
         "role=single",
         "load_limit=0",
     ] {
@@ -5203,6 +5209,7 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
         "an admission's load limit is retired: no list names the model",
         "admission=batch",
         "model=model-a",
+        room2.as_str(),
         "role=single",
         "load_limit=0",
     ] {
@@ -5778,6 +5785,11 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
         unwound.is_err(),
         "join_panic must propagate out of staffed_into_pools"
     );
+    assert_eq!(
+        reentered.load(SeqCst),
+        0,
+        "join_panic payload must survive inside unwound rather than being replaced by say_retired"
+    );
     drop(unwound);
     assert!(
         !armed.load(SeqCst),
@@ -5871,4 +5883,228 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
         "pending ticket wake must run before deferred say_retired unwinds"
     );
     drop((list1, list1b, list1c, lim1));
+}
+
+#[test]
+fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_pool_tickets() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+
+    use super::BandTerms;
+
+    struct SubPanicPayload {
+        admitted: Arc<Admitted>,
+        clock: Arc<DecisionClock>,
+        at: Instant,
+        saw_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+
+    impl Drop for SubPanicPayload {
+        fn drop(&mut self) {
+            if self.admitted.kept.is_locked() {
+                self.saw_locked.store(true, SeqCst);
+                return;
+            }
+            let _ = self.admitted.swept(&self.clock, self.at);
+            self.reentered.fetch_add(1, SeqCst);
+        }
+    }
+
+    struct PanicOnEmptyWarn {
+        armed: Arc<AtomicBool>,
+        buf: String,
+        admitted: Arc<Admitted>,
+        clock: Arc<DecisionClock>,
+        at: Instant,
+        saw_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+
+    impl io::Write for PanicOnEmptyWarn {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("counts no worker") {
+                    self.armed.store(false, SeqCst);
+                    panic_any(SubPanicPayload {
+                        admitted: Arc::clone(&self.admitted),
+                        clock: Arc::clone(&self.clock),
+                        at: self.at,
+                        saw_locked: Arc::clone(&self.saw_locked),
+                        reentered: Arc::clone(&self.reentered),
+                    });
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WakeGuard {
+        deferred: super::DeferredDrops,
+        woke: Arc<AtomicBool>,
+    }
+
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            let drops = std::mem::take(&mut self.deferred);
+            let woke = Arc::clone(&self.woke);
+            drops.finish(|| {
+                woke.store(true, SeqCst);
+            });
+        }
+    }
+
+    let entries = BandEntries::of([BandTerms {
+        bands: (i32::MIN, -1),
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        ..BandTerms::default()
+    }]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let rule = queued_and_sent(4.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let admitted = Arc::new(admitted);
+    let clock = Arc::new(DecisionClock::new());
+    let now = Instant::now();
+
+    // Room 0 (known[0]): healthy pool that will transition directly to an empty list and emit WARN.
+    let url0 = "http://edge-panic-empty-0:8000";
+    let w0 = ready_worker(url0, "edge-empty-0");
+    let id0 = worker_id(&*w0);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([w0]);
+    let lim0 = admitted.load_limits(0, "edge-empty-0").expect("room 0");
+    let mut rep0 = one_rank_load_reqs_only(1, 0.0, 0.0);
+    rep0.sampled_at = Some(now);
+    let loads0 = LoadSnapshot::from_loads_for_test(vec![(url0.to_owned(), rep0)]);
+    admitted.staffed(&lim0, 0, (&list0, &[id0], None), Some(&loads0), &clock, now);
+
+    // Room 1 (known[1]): overloaded pool with a waiting ticket that will reopen on the same pass.
+    let url1 = "http://edge-panic-reopen-1:8000";
+    let w1 = ready_worker(url1, "edge-reopen-1");
+    let id1 = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([w1]);
+    let lim1 = admitted.load_limits(0, "edge-reopen-1").expect("room 1");
+    let mut over1 = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over1.sampled_at = Some(now);
+    let loads_over1 = LoadSnapshot::from_loads_for_test(vec![(url1.to_owned(), over1)]);
+    admitted.staffed(
+        &lim1,
+        0,
+        (&list1, &[id1], None),
+        Some(&loads_over1),
+        &clock,
+        now,
+    );
+    assert!(
+        !lim1.open_at(0),
+        "room 1 must start closed before the reopening pass"
+    );
+    lim1.waits(true);
+
+    // Replace room 0's healthy list with an empty list while room 1 reopens in the same pass.
+    drop(list0);
+    let empty0: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let at1 = now + Duration::from_secs(1);
+    let mut open1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open1.sampled_at = Some(at1);
+    let loads_open1 = Arc::new(LoadSnapshot::from_loads_for_test(vec![(
+        url1.to_owned(),
+        open1,
+    )]));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let writer_armed = Arc::clone(&armed);
+    let writer_admitted = Arc::clone(&admitted);
+    let writer_clock = Arc::clone(&clock);
+    let writer_locked = Arc::clone(&saw_locked);
+    let writer_reentered = Arc::clone(&reentered);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnEmptyWarn {
+            armed: Arc::clone(&writer_armed),
+            buf: String::new(),
+            admitted: Arc::clone(&writer_admitted),
+            clock: Arc::clone(&writer_clock),
+            at: at1,
+            saw_locked: Arc::clone(&writer_locked),
+            reentered: Arc::clone(&writer_reentered),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let woke_tickets = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(AtomicBool::new(false));
+    let commit_flag = Arc::clone(&committed);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let mut guard = WakeGuard {
+                deferred: super::DeferredDrops::default(),
+                woke: Arc::clone(&woke_tickets),
+            };
+            let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
+            let _ = admitted.staffed_into_pools(
+                &lim0,
+                &pools,
+                Some(&loads_open1),
+                (&clock, at1),
+                &mut guard.deferred,
+                (
+                    |_| true,
+                    |_| {
+                        commit_flag.store(true, SeqCst);
+                    },
+                ),
+            );
+        });
+    }));
+
+    assert!(
+        !armed.load(SeqCst),
+        "panicking subscriber must fire on room 0's healthy-to-empty WARN"
+    );
+    assert!(
+        woke_tickets.load(SeqCst),
+        "other pool's pending ticket wake handoff must run despite edge-log subscriber panic"
+    );
+    lim1.waits(false);
+    assert!(
+        lim1.open_at(0),
+        "other room's latch must still be published open despite edge-log subscriber panic"
+    );
+    assert!(
+        committed.load(SeqCst),
+        "join commit must complete despite edge-log subscriber panic"
+    );
+    assert!(
+        unwound.is_ok(),
+        "caught edge-log subscriber panic must not abort staffed_into_pools"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "edge-log subscriber panic payload must never drop while kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "deferred subscriber panic payload destructor must re-enter admitted cleanly after kept unlocks"
+    );
+    drop((empty0, lim0, list1, lim1));
 }

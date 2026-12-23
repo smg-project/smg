@@ -1,11 +1,14 @@
 //! Logs the loss and return of the last counted worker once per load limit; an empty encoder pool
 //! closes nothing and has a separate warning.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::atomic::Ordering::Relaxed,
+};
 
 use tracing::{info, warn};
 
-use super::{LoadLimitRule, LoadLimits, UNLISTED};
+use super::{DeferredPayloads, LoadLimitRule, LoadLimits, UNLISTED};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Said {
@@ -54,13 +57,21 @@ impl LoadLimits {
         }
     }
 
-    pub(super) fn say(&self, said: &mut [Said], admission: &str, model: &str) {
+    pub(super) fn say(
+        &self,
+        said: &mut [Said],
+        admission: &str,
+        model: &str,
+        payloads: &mut DeferredPayloads,
+    ) {
+        let room = self.number();
         self.edges(said, |rule, edge| {
             let (role, load_limit) = (rule.role, rule.index);
-            match edge {
+            let emit = || match edge {
             Edge::Stale => warn!(
                 %admission,
                 %model,
+                room,
                 %role,
                 load_limit,
                 "an admission's load limit counts no worker: no worker has capacity under it"
@@ -68,6 +79,7 @@ impl LoadLimits {
             Edge::Idle => warn!(
                 %admission,
                 %model,
+                room,
                 %role,
                 load_limit,
                 "an admission's load limit of the encoders has no list with a worker: it closes nothing"
@@ -75,15 +87,20 @@ impl LoadLimits {
             Edge::Fresh => info!(
                 %admission,
                 %model,
+                room,
                 %role,
                 load_limit,
                 "an admission's load limit counts a worker again"
             ),
+            };
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(emit)) {
+                payloads.payloads.push(panic);
             }
         });
     }
 
     pub(super) fn say_retired(&self, said: &mut [Said], admission: &str, model: &str) {
+        let room = self.number();
         for ((rule, _), said) in self.limits().zip(said) {
             if said.stale {
                 said.stale = false;
@@ -92,6 +109,7 @@ impl LoadLimits {
                 info!(
                     %admission,
                     %model,
+                    room,
                     %role,
                     load_limit,
                     "an admission's load limit is retired: no list names the model"
