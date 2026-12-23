@@ -99,7 +99,8 @@ It adds a penalty that grows as active KV usage nears full.
 Where no worker reports at all, it compares the counts of requests in flight.
 A request whose prompt size is not known when it is sent counts as `mean_prefill_tokens` tokens.
 
-When a `single` or `prefill` worker reports running prefill tokens, `least-load` uses that count in place of the running-request estimate.
+When a `prefill` worker reports running prefill tokens, `least-load` uses that count in place of the running-request estimate.
+On a `single` worker, it adds the reported prefill tokens on top of the quarter-prefill running-request share so decoding requests keep their cost.
 
 | Parameter | Default |
 |---|---|

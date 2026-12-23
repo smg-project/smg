@@ -2954,3 +2954,84 @@ fn least_load_prefers_more_short_running_requests_over_one_running_elephant() {
         "Decode must keep pricing running requests even when running_prefill_tokens is 0"
     );
 }
+
+#[test]
+fn single_decode_requests_keep_cost_alongside_reported_running_prefill() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let make = |position: u32, role: Role, running: u32, prefill: u32, kv_permille: u16| {
+        let mut c = candidate(position, running);
+        c.role = role;
+        c.load = Some(LoadRow {
+            running,
+            running_prefill_tokens: prefill,
+            running_prefill_reported: true,
+            kv_usage_permille: kv_permille,
+            active_kv_permille: kv_permille,
+            ..LoadRow::default()
+        });
+        c
+    };
+
+    let decoding = make(0, Role::Single, 4, 0, 0);
+    let idle = make(1, Role::Single, 0, 0, 0);
+    let mut pair_scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts::default(),
+        &[decoding, idle],
+        &kept(2),
+        &mut pair_scores,
+    );
+    assert_eq!(
+        pair_scores,
+        [0.0, 1.0],
+        "Single worker running 4 decodes with running_prefill_tokens=0 must cost more than idle"
+    );
+
+    let heavier = make(2, Role::Single, 8, 0, 0);
+    let mut walk_scores = [0.0f32; 3];
+    ll.score(
+        &RequestFacts::default(),
+        &[decoding, idle, heavier],
+        &kept(3),
+        &mut walk_scores,
+    );
+    assert!(
+        walk_scores[1] > walk_scores[0] && walk_scores[0] > walk_scores[2],
+        "Single walk must order idle < 4 decodes < 8 decodes: {walk_scores:?}"
+    );
+
+    let mut front_scores = [0.0f32; 2];
+    ll.score_front(
+        &RequestFacts::default(),
+        &[decoding, idle, heavier],
+        &kept(3),
+        &[0, 1],
+        &mut front_scores,
+    );
+    assert_eq!(front_scores, [0.0, 1.0], "Single score_front");
+
+    let heavy_decode = make(0, Role::Single, 64, 0, 200);
+    let light_prefill = make(1, Role::Single, 0, 300, 0);
+    ll.score(
+        &RequestFacts::default(),
+        &[heavy_decode, light_prefill],
+        &kept(2),
+        &mut pair_scores,
+    );
+    assert_eq!(
+        pair_scores,
+        [0.0, 1.0],
+        "64 Single decodes must cost more than 300 prefill tokens"
+    );
+
+    // Disaggregated Prefill keeps plain replacement since every running request is prefilling.
+    let pf_many = make(0, Role::Prefill, 4, 100, 0);
+    let pf_one = make(1, Role::Prefill, 1, 200, 0);
+    ll.score(
+        &RequestFacts::default(),
+        &[pf_many, pf_one],
+        &kept(2),
+        &mut pair_scores,
+    );
+    assert_eq!(pair_scores, [1.0, 0.0], "Prefill keeps plain replacement");
+}

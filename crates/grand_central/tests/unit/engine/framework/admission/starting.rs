@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use axum::{routing::get, Json, Router};
 use smg_worker::{
     common_proto::EngineLoad,
     identity::basic::ConnectionMode,
+    load::state::TestFeed,
     model_card::ModelCard,
     test_support::{LoadReaders, RefusedAddress, WorkerMonitor, WorkerRegistry},
 };
@@ -142,13 +145,14 @@ async fn an_answer_omitting_a_pinned_rank_withdraws_its_start_from_every_pool() 
 async fn a_ready_worker_starts_idle_and_counts() {
     let fields = [
         LoadField::Running,
+        LoadField::RunningPrefillTokens,
         LoadField::Queued,
         LoadField::WaitingUncachedTokens,
         LoadField::KvUsage,
         LoadField::ActiveKv,
         LoadField::ResidentTokens,
     ];
-    let mut terms = vec![(CostTerm::SentRequests, 1.0)];
+    let mut terms = vec![(CostTerm::SentRequests, 1.0), (CostTerm::SentTokens, 1.0)];
     terms.extend(fields.map(|field| (CostTerm::Load(field), 1.0)));
     for ready_before_the_start in [true, false] {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -179,6 +183,27 @@ async fn a_ready_worker_starts_idle_and_counts() {
         assert_eq!(judged(), Some(Judged::Passed), "{case}");
         monitor.stop().await;
     }
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let feed_terms = [
+        (CostTerm::Load(LoadField::RunningPrefillTokens), 1.0),
+        (CostTerm::SentTokens, 1.0),
+    ];
+    let mut room = room(vec![load_limit(&feed_terms, 4.0, Some(&tally))], 0);
+    let worker = ready_worker("http://test-feed-start:8000", MODEL);
+    room.workers = [Arc::clone(&worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|recv| rx = recv);
+    feed.publish_with_starting(&HashMap::new(), &[worker.url()]);
+    let loads = rx.expect("receiver").borrow().clone();
+    let (_, start) = loads.report_for(&worker).expect("test feed start");
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (0.0, 4.0, 1), "TestFeed starting record");
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
 }
 
 #[tokio::test]

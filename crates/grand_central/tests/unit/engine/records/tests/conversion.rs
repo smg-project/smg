@@ -538,3 +538,122 @@ async fn pool_cells_date_buffered_burst_signals_by_receipt_freshness() {
         row[1].sampled_at_micros
     );
 }
+
+#[tokio::test]
+async fn aged_pushed_running_prefill_decays_to_match_rebased_poll_across_cached_reads() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    use crate::{engine::framework::Scorer, policies::least_load::LeastLoad};
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("registered");
+    }
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+
+    // Worker 0: aged pushed TokenSpeed sample (10,000 tokens draining at 10,000 tokens/s).
+    let pushed = EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(10_000.0),
+        estimated_prefill_token_rate: Some(10_000.0),
+        dp_rank_count: Some(1),
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&workers[0], 0, &pushed, t0);
+    // Worker 1: steady 5,000-token prefill with no decay rate.
+    let steady = EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(5_000.0),
+        dp_rank_count: Some(1),
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&workers[1], 0, &steady, t0);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut rows = Vec::new();
+    let mut scores = [0.0f32; 2];
+
+    // At t0 (snapshot miss -> convert): worker 0's pushed sample carries the 20ms one-way margin
+    // (10,000 - 200 = 9,800 remaining), still heavier than worker 1's 5,000.
+    let live0 = Live::at(spec.engine(), &clock, t0, Some(&loads), None);
+    let (written0, _) = pool.write(&workers, &live0, &mut rows);
+    assert_eq!(written0[0].load.expect("w0").running_prefill_tokens, 9_800);
+    ll.score(&RequestFacts::default(), written0, &[0, 1], &mut scores);
+    assert_eq!(scores, [0.0, 1.0], "at t0 worker 1 is lighter");
+    assert_eq!(pool.conversions(), 1);
+
+    // At t1 (SAME snapshot -> cached Reported hit!): worker 0 drained to 0, beating worker 1.
+    let live1 = Live::at(spec.engine(), &clock, t1, Some(&loads), None);
+    let (written1, _) = pool.write(&workers, &live1, &mut rows);
+    assert_eq!(pool.conversions(), 1, "must reuse cached Reported");
+    assert_eq!(written1[0].load.expect("w0").running_prefill_tokens, 0);
+    ll.score(&RequestFacts::default(), written1, &[0, 1], &mut scores);
+    assert_eq!(scores, [1.0, 0.0], "at t1 drained push must beat steady 5k");
+
+    // Drawn/single-row read on the cached snapshot must also observe decayed tokens.
+    let read0 = pool.read(&workers, &live1, 0).expect("row 0");
+    assert_eq!(read0.load.expect("w0").running_prefill_tokens, 0);
+
+    // Compare aged push directly against a GetLoads-rebased poll at t1: equal score (tie).
+    let mut polled_rank = SchedulerLoadSnapshot {
+        dp_rank: 0,
+        num_running_reqs: 1,
+        estimated_running_prefill_tokens: Some(10_000.0),
+        estimated_prefill_token_rate: Some(10_000.0),
+        sampled_at: Some(t0),
+        ..Default::default()
+    };
+    polled_rank.rebase_prefill_work(t0, t1);
+    polled_rank.sampled_at = Some(t1);
+    let poll_resp = WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(t1),
+        loads: vec![polled_rank],
+        ..Default::default()
+    };
+    let mut push_resp = WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Events,
+        sampled_at: Some(t0),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            estimated_running_prefill_tokens: Some(10_000.0),
+            estimated_prefill_token_rate: Some(10_000.0),
+            sampled_at: Some(t0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    push_resp.loads[0].sampled_at = Some(t0);
+    let pair_loads = LoadSnapshot::from_loads_for_test(vec![
+        (workers[0].url().to_owned(), push_resp),
+        (workers[1].url().to_owned(), poll_resp),
+    ]);
+    let live_pair = Live::at(spec.engine(), &clock, t1, Some(&pair_loads), None);
+    let (pair_rows, _) = pool.write(&workers, &live_pair, &mut rows);
+    ll.score(&RequestFacts::default(), pair_rows, &[0, 1], &mut scores);
+    assert_eq!(scores, [1.0, 1.0], "aged push and rebased poll must tie");
+}

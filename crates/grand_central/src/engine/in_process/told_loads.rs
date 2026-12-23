@@ -3,7 +3,7 @@
 
 use std::{mem, sync::Arc};
 
-use smg_worker::load::state::LoadSnapshot;
+use smg_worker::load::state::{LoadSnapshot, RunningPrefill};
 
 use super::{
     document::InForce,
@@ -102,7 +102,8 @@ impl InProcess {
         }
         self.held(move || {
             let clock = &self.clock;
-            let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock);
+            let p = RunningPrefill::tokens_of(report, sampled_at, sampled_at);
+            let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock, p);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
                 stated_signals(

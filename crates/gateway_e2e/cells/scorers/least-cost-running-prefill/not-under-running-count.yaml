@@ -1,4 +1,4 @@
-# Negative control: pricing by load.running alone picks b (1 < 2).
+# Negative control: pricing by load.running alone picks b (2 < 3).
 apiVersion: smg.policy/v1
 view:
   headers: [x-setup]

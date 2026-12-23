@@ -278,10 +278,11 @@ async fn a_canned_grpc_worker_pushes_only_the_kv_fields_its_wire_reports() -> an
     let (http, admin) = admin(Config::default()).await?;
     let stated = json!({
         "num_waiting_reqs": 8, "num_resident_tokens": 23,
-        "token_usage": 0.9, "active_token_usage": 0.1
+        "token_usage": 0.9, "active_token_usage": 0.1,
+        "estimated_running_prefill_tokens": 12000.5
     });
     macro_rules! check_wire {
-        ($wire:ident, $client:ty, $active:expr, $resident:expr) => {{
+        ($wire:ident, $client:ty, $active:expr, $resident:expr, $prefill:expr) => {{
             let wire = SchedulerWire::$wire;
             let port = common::grpc_port(Config {
                 grpc_wire: wire,
@@ -299,12 +300,26 @@ async fn a_canned_grpc_worker_pushes_only_the_kv_fields_its_wire_reports() -> an
             assert_eq!(load.token_usage, 0.9, "{wire:?}");
             assert_eq!(load.active_token_usage, $active, "{wire:?}");
             assert_eq!(load.num_resident_tokens, $resident, "{wire:?}");
+            assert_eq!(load.estimated_running_prefill_tokens, $prefill, "{wire:?}");
+            client
         }};
     }
-    check_wire!(Vllm, VllmEngineClient, Some(0.1), None);
-    check_wire!(Sglang, SglangSchedulerClient, Some(0.1), None);
-    check_wire!(Trtllm, TrtllmServiceClient, None, None);
-    check_wire!(TokenSpeed, TokenSpeedSchedulerClient, Some(0.1), Some(23));
+    let _ = check_wire!(Vllm, VllmEngineClient, Some(0.1), None, None);
+    let _ = check_wire!(Sglang, SglangSchedulerClient, Some(0.1), None, None);
+    let _ = check_wire!(Trtllm, TrtllmServiceClient, None, None, None);
+    let ts = check_wire!(
+        TokenSpeed,
+        TokenSpeedSchedulerClient,
+        Some(0.1),
+        Some(23),
+        Some(12000.5)
+    );
+    let polled = ts.get_loads(vec![]).await?;
+    assert_eq!(
+        polled.loads[0].estimated_running_prefill_tokens,
+        Some(12000.5),
+        "TokenSpeed GetLoads must match pushed estimated_running_prefill_tokens"
+    );
     Ok(())
 }
 

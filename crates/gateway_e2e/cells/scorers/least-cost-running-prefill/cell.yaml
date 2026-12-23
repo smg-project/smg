@@ -2,7 +2,7 @@ shows: Under least-cost with load.running_prefill_tokens alone, the gateway send
 
 not_under:
   - file: not-under-running-count.yaml
-    why: Pricing by load.running alone picks b (1 running) instead of a (2 running).
+    why: Pricing by load.running alone picks b (2 running) instead of a (3 running).
 
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating
@@ -18,15 +18,15 @@ script:
   - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
-  - state_load: { worker: a, load: { num_running_reqs: 2, estimated_running_prefill_tokens: 200 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, estimated_running_prefill_tokens: 100000 } }
-  # The load limit's workers less its use, 2 - 3/128, holds once both reports
+  - state_load: { worker: a, load: { num_running_reqs: 3, estimated_running_prefill_tokens: 200 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, estimated_running_prefill_tokens: 100000 } }
+  # The load limit's workers less its use, 2 - 5/128, holds once both reports
   # are read.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.9765625
+        is: 1.9609375
   - send: { as: probe, count: 6 }
 
 expect:

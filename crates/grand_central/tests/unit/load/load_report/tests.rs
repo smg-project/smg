@@ -888,6 +888,82 @@ fn running_prefill_tokens_sum_over_complete_ranks_and_saturate() {
     assert_eq!(row_of(vec![excluded, stating(Some(200.0))], 2), (0, false));
 }
 
+#[test]
+fn running_prefill_tokens_decay_per_rank_from_sample_time_matching_rebased_poll() {
+    let sampled_at = Instant::now();
+    let now = sampled_at + Duration::from_secs(1);
+
+    let mut pushed_rank = rank(1, 0, 0.1, 40.0, None);
+    pushed_rank.sampled_at = Some(sampled_at);
+    pushed_rank.estimated_running_prefill_tokens = Some(10_000.0);
+    pushed_rank.estimated_prefill_token_rate = Some(10_000.0);
+    let pushed = report(vec![pushed_rank.clone()]);
+
+    let mut polled_rank = pushed_rank;
+    polled_rank.rebase_prefill_work(sampled_at, now);
+    polled_rank.sampled_at = Some(now);
+    let polled = report(vec![polled_rank]);
+
+    let pushed_row = load_row(&pushed, Role::Single, now, sampled_at, SignalSource::Events);
+    let polled_row = load_row(&polled, Role::Single, now, now, SignalSource::Poll);
+    assert_eq!(pushed_row.running_prefill_tokens, 0);
+    assert_eq!(
+        (
+            pushed_row.running_prefill_tokens,
+            pushed_row.running_prefill_reported,
+        ),
+        (
+            polled_row.running_prefill_tokens,
+            polled_row.running_prefill_reported,
+        )
+    );
+
+    // Partial decay and independent per-rank drain: rank 0 drains to 0 before rank 1 finishes,
+    // so rank 0's excess rate must not subtract from rank 1.
+    let mut r0 = rank(1, 0, 0.1, 40.0, None);
+    r0.dp_rank = 0;
+    r0.sampled_at = Some(sampled_at);
+    r0.estimated_running_prefill_tokens = Some(10_000.0);
+    r0.estimated_prefill_token_rate = Some(10_000.0);
+    let mut r1 = rank(1, 0, 0.1, 40.0, None);
+    r1.dp_rank = 1;
+    r1.sampled_at = Some(sampled_at + Duration::from_millis(500));
+    r1.estimated_running_prefill_tokens = Some(5_000.0);
+    r1.estimated_prefill_token_rate = Some(2_000.0);
+    let mut two = report(vec![r0, r1]);
+    two.dp_rank_count = 2;
+    let two_row = load_row(&two, Role::Single, now, sampled_at, SignalSource::Events);
+    assert_eq!(
+        (
+            two_row.running_prefill_tokens,
+            two_row.running_prefill_reported
+        ),
+        (4_000, true)
+    );
+
+    // Invalid or absent rate leaves the sampled estimate undecayed.
+    for bad_rate in [
+        None,
+        Some(0.0),
+        Some(-100.0),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+    ] {
+        let mut r = rank(1, 0, 0.1, 40.0, None);
+        r.sampled_at = Some(sampled_at);
+        r.estimated_running_prefill_tokens = Some(8_000.0);
+        r.estimated_prefill_token_rate = bad_rate;
+        let row = load_row(
+            &report(vec![r]),
+            Role::Single,
+            now,
+            sampled_at,
+            SignalSource::Events,
+        );
+        assert_eq!(row.running_prefill_tokens, 8_000, "rate={bad_rate:?}");
+    }
+}
+
 #[tokio::test]
 async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
     use smg_worker::{

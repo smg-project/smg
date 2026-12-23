@@ -114,6 +114,15 @@ impl LoadOutcome {
         if let Self::Report(sample, _) = &mut self {
             sample.revision = revision;
             sample.rank_fresh_at = rank_fresh_at;
+            if let (Some(fresh), Some(extra)) =
+                (sample.rank_fresh_at.as_deref(), sample.extra.as_mut())
+            {
+                if extra.1.is_some() {
+                    let (t, d) = prefill_parts(&sample.load, sample.sampled_at, Some(fresh))
+                        .unwrap_or((0, None));
+                    (sample.running_prefill_tokens, Arc::make_mut(extra).1) = (t, d);
+                }
+            }
             sample.update_retention(report_fresh_at);
         }
         self
@@ -267,6 +276,83 @@ struct DecodeMeanSample {
     member_tag: u64,
 }
 
+type DecayRank = (f64, f64, Instant);
+
+/// Precomputed running-prefill decay projection for a worker report with active prefill rates.
+#[derive(Clone, Debug)]
+pub struct RunningPrefillDecay(Arc<(f64, Box<[DecayRank]>)>);
+
+impl RunningPrefillDecay {
+    #[inline]
+    pub fn tokens_at(&self, now: Instant) -> u32 {
+        let left = |&(w, r, t): &DecayRank| {
+            (w - r * now.saturating_duration_since(t).as_secs_f64()).max(0.0)
+        };
+        let sum = self.0 .0 + self.0 .1.iter().map(left).sum::<f64>();
+        sum.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+/// Precomputed running-prefill sum and optional per-rank decay state for one worker report.
+#[derive(Clone, Copy, Debug)]
+pub struct RunningPrefill<'a> {
+    tokens: u32,
+    decay: Option<&'a RunningPrefillDecay>,
+}
+
+impl<'a> RunningPrefill<'a> {
+    pub fn tokens_of(load: &WorkerLoadResponse, at: Instant, now: Instant) -> Option<u32> {
+        let (t, d) = prefill_parts(load, at, None)?;
+        Some(d.map_or(t, |d| d.tokens_at(now)))
+    }
+
+    #[inline]
+    pub fn decay(self) -> Option<&'a RunningPrefillDecay> {
+        self.decay
+    }
+
+    #[inline]
+    pub fn tokens_at(self, now: Instant) -> u32 {
+        self.decay.map_or(self.tokens, |d| d.tokens_at(now))
+    }
+}
+
+fn prefill_parts(
+    load: &WorkerLoadResponse,
+    at: Instant,
+    fresh: Option<&[Option<Instant>]>,
+) -> Option<(u32, Option<RunningPrefillDecay>)> {
+    if !load.lists_every_rank() {
+        return None;
+    }
+    let (mut fixed, mut ranks) = (0.0, Vec::new());
+    for (i, r) in load.loads.iter().enumerate() {
+        let w = (!r.verdict_excluded)
+            .then_some(r.estimated_running_prefill_tokens?)
+            .filter(|t| t.is_finite() && *t >= 0.0)?;
+        if let Some(rate) = r
+            .estimated_prefill_token_rate
+            .filter(|v| v.is_finite() && *v > 0.0 && w > 0.0)
+        {
+            let t = fresh
+                .and_then(|f| f.get(i).copied().flatten())
+                .or(r.sampled_at)
+                .unwrap_or(at);
+            ranks.push((w, rate, t));
+        } else {
+            fixed += w;
+        }
+    }
+    let decay = (!ranks.is_empty()).then(|| RunningPrefillDecay(Arc::new((fixed, ranks.into()))));
+    let tokens = decay.as_ref().map_or_else(
+        || fixed.round().clamp(0.0, f64::from(u32::MAX)) as u32,
+        |d| d.tokens_at(at),
+    );
+    Some((tokens, decay))
+}
+
+type ReadingExtra = (Option<Box<[OverlapRank]>>, Option<RunningPrefillDecay>);
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 pub(super) struct Reading {
@@ -289,7 +375,9 @@ pub(super) struct Reading {
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
-    overlap: Option<Box<[OverlapRank]>>,
+    extra: Option<Arc<ReadingExtra>>,
+    running_prefill_tokens: u32,
+    running_prefill_reported: bool,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -376,6 +464,9 @@ impl Reading {
                 .collect::<Vec<_>>()
                 .into_boxed_slice()
         });
+        let (running_prefill_tokens, running_prefill_reported, decay) =
+            prefill_parts(&load, sampled_at, None).map_or((0, false, None), |(t, d)| (t, true, d));
+        let extra = (overlap.is_some() || decay.is_some()).then(|| Arc::new((overlap, decay)));
         Self {
             load,
             sampled_at,
@@ -393,10 +484,25 @@ impl Reading {
             decode_slot: None,
             decode_mean: None,
             unmeasured_decode: false,
-            overlap,
+            extra,
+            running_prefill_tokens,
+            running_prefill_reported,
             complete_at,
             complete_ranks,
         }
+    }
+
+    #[inline]
+    fn overlap(&self) -> Option<&[OverlapRank]> {
+        self.extra.as_deref()?.0.as_deref()
+    }
+
+    #[inline]
+    fn running_prefill(&self) -> Option<RunningPrefill<'_>> {
+        self.running_prefill_reported.then(|| RunningPrefill {
+            tokens: self.running_prefill_tokens,
+            decay: self.extra.as_deref().and_then(|e| e.1.as_ref()),
+        })
     }
 
     fn complete(&self) -> Option<(usize, Instant)> {
@@ -599,7 +705,7 @@ impl LoadEntry {
             publication: self.publication,
             starting: sample.state == SampleState::Starting,
             running_window: sample.running_window.map(NonZeroU32::get),
-            overlap: sample.overlap.as_deref(),
+            overlap: sample.overlap(),
         })
     }
 
@@ -909,6 +1015,8 @@ pub struct ScoredLoad<'a> {
     /// [`LoadSnapshot::local_baseline`]; valid in later snapshots only while
     /// [`LoadSnapshot::changed_since`] does not report this worker.
     pub baseline_slot: Option<NonZeroU32>,
+    /// Precomputed running-prefill aggregate and per-rank decay projection when every rank reported it.
+    pub running_prefill: Option<RunningPrefill<'a>>,
 }
 
 /// Vacant positions link to the next vacant position in `local_pages` (zero ends the list)
@@ -1391,7 +1499,15 @@ impl LoadSnapshot {
             sample: entry.update().sample()?,
             decode_slot: scored.decode_slot,
             baseline_slot: scored.baseline_slot,
+            running_prefill: scored.running_prefill(),
         })
+    }
+
+    #[inline]
+    pub fn running_prefill_for(&self, worker: &dyn Worker) -> Option<RunningPrefill<'_>> {
+        let e = self.entries.get(worker.url())?;
+        e.matches_worker(worker)
+            .then_some(e.sample.as_ref()?.running_prefill()?)
     }
 
     /// `worker`'s scored `(publication, published_at, complete_ranks)` for O(1) credit checks.
@@ -1644,6 +1760,7 @@ impl TestFeed {
             dp_rank_count_unverified: true,
             loads: vec![SchedulerLoadSnapshot {
                 num_resident_tokens: Some(0),
+                estimated_running_prefill_tokens: Some(0.0),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1787,6 +1904,7 @@ fn idle_load(worker: &dyn Worker) -> WorkerLoadResponse {
         .map(|rank| SchedulerLoadSnapshot {
             dp_rank: i32::try_from(rank).unwrap_or(i32::MAX),
             num_resident_tokens: Some(0),
+            estimated_running_prefill_tokens: Some(0.0),
             ..Default::default()
         })
         .collect();
@@ -2308,7 +2426,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
         && new.state == SampleState::Live
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
-        && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())
+        && same_overlap(old.overlap(), new.overlap())
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
         && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified
@@ -2758,7 +2876,9 @@ mod tests {
             && load.total_waiting_reqs() == 0
             && load.total_waiting_uncached_tokens() == 0
             && load.total_resident_tokens() == Some(0)
-            && load.loads.iter().all(|rank| rank.token_usage == 0.0)
+            && load.loads.iter().all(|rank| {
+                rank.token_usage == 0.0 && rank.estimated_running_prefill_tokens == Some(0.0)
+            })
     }
 
     #[test]
@@ -6139,5 +6259,105 @@ mod tests {
             Some([Some(t_burst_fresh)].as_slice()),
             "same-burst follow-up must publish the second report's freshness"
         );
+    }
+
+    #[test]
+    fn running_prefill_precomputes_coverage_decay_and_burst_freshness() {
+        use std::time::Duration;
+
+        assert!(size_of::<LoadOutcome>() <= 200);
+        let (registry, state) = setup();
+        let worker = ready_worker("grpc://prefill-precomp:50051", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+
+        // Starting record exposes precomputed 0-token, non-decaying running prefill.
+        start_idle(&state, &worker);
+        let start_snap = state.snapshot();
+        let start_prefill = start_snap
+            .running_prefill_for(worker.as_ref())
+            .expect("starting record must precompute running prefill");
+        assert!(start_prefill.decay().is_none());
+        assert_eq!(start_prefill.tokens_at(Instant::now()), 0);
+
+        // Single decaying rank decays accurately at later instants without scanning ranks again.
+        let t0 = Instant::now();
+        let mut one = one_rank_load(0, 0.2, 100.0);
+        one.sampled_at = Some(t0);
+        one.loads[0].sampled_at = Some(t0);
+        one.loads[0].estimated_running_prefill_tokens = Some(10_000.0);
+        one.loads[0].estimated_prefill_token_rate = Some(10_000.0);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(one)),
+        )]);
+        let one_snap = state.snapshot();
+        let scored = one_snap
+            .scored_with_baseline_for(worker.as_ref())
+            .expect("scored");
+        let prefill = scored.running_prefill.expect("reported");
+        assert!(prefill.decay().is_some());
+        assert_eq!(prefill.tokens_at(t0), 10_000);
+        assert_eq!(prefill.tokens_at(t0 + Duration::from_millis(400)), 6_000);
+        assert_eq!(prefill.tokens_at(t0 + Duration::from_secs(1)), 0);
+
+        // Multi-rank independent drain + buffered burst freshness (`rank_fresh_at`).
+        let burst_anchor = t0 - Duration::from_secs(7);
+        let two = WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(burst_anchor),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    sampled_at: Some(burst_anchor),
+                    estimated_running_prefill_tokens: Some(10_000.0),
+                    estimated_prefill_token_rate: Some(10_000.0),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 1,
+                    sampled_at: Some(t0),
+                    estimated_running_prefill_tokens: Some(5_000.0),
+                    estimated_prefill_token_rate: Some(2_000.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let fresh_r0 = t0 + Duration::from_millis(500);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(two)).with_push_report(
+                2,
+                Some(Arc::from([Some(fresh_r0), None])),
+                Some(fresh_r0),
+            ),
+        )]);
+        let snap = state.snapshot();
+        let multi = snap
+            .scored_with_baseline_for(worker.as_ref())
+            .expect("multi scored")
+            .running_prefill
+            .expect("multi prefill");
+        // At t0 + 1s: rank 0 decayed 500ms from fresh_r0 -> 5,000; rank 1 decayed 1s from t0 -> 3,000.
+        assert_eq!(multi.tokens_at(t0 + Duration::from_secs(1)), 8_000);
+        // At t0 + 2s: rank 0 drained to 0 (no negative bleed); rank 1 decayed 2s -> 1,000.
+        assert_eq!(multi.tokens_at(t0 + Duration::from_secs(2)), 1_000);
+
+        // Partial report leaves running_prefill absent.
+        let mut partial = one_rank_load(0, 0.1, 100.0);
+        partial.dp_rank_count = 2;
+        partial.loads[0].estimated_running_prefill_tokens = Some(100.0);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(partial)),
+        )]);
+        assert!(state
+            .snapshot()
+            .scored_with_baseline_for(worker.as_ref())
+            .expect("partial scored")
+            .running_prefill
+            .is_none());
     }
 }

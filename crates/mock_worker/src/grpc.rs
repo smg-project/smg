@@ -2245,13 +2245,15 @@ impl RankLoadSource {
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
         }
+        if matches!(self.wire, SchedulerWire::TokenSpeed) {
+            record.estimated_running_prefill_tokens =
+                fields.estimated_running_prefill_tokens.flatten();
+        }
         if matches!(
             self.wire,
             SchedulerWire::TokenSpeed | SchedulerWire::Vllm | SchedulerWire::Sglang
         ) {
             record.active_token_usage = fields.active_token_usage.flatten();
-            record.estimated_running_prefill_tokens =
-                fields.estimated_running_prefill_tokens.flatten();
         }
         record.engine_reports_steps = Some(self.step_reports);
         if let RankState::Realistic(rank) = &self.state {

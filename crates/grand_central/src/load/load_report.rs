@@ -6,6 +6,7 @@ use std::{
 
 use smg_worker::{
     identity::running_window::{StatedWindow, WindowAccumulator},
+    load::state::RunningPrefill,
     worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
@@ -36,7 +37,8 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let prefill = RunningPrefill::tokens_of(report, sampled_at, now);
+    let (mut row, oldest) = sampled_row(report, role, sampled_at, source, prefill);
     let age = now.saturating_duration_since(oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
     row
@@ -48,6 +50,7 @@ pub(crate) fn sampled_row(
     role: Role,
     sampled_at: Instant,
     source: SignalSource,
+    running_prefill: Option<u32>,
 ) -> (LoadRow, Instant) {
     let mut oldest = None;
     let mut running: i64 = 0;
@@ -60,7 +63,6 @@ pub(crate) fn sampled_row(
     let counted = report.current_ranks().count();
     let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
-    let mut running_prefill: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
     let mut window = WindowAccumulator::default();
     let mut queue_complete = complete
@@ -113,12 +115,6 @@ pub(crate) fn sampled_row(
             _ if rank.num_running_reqs > 0 => live_rate += rank.gen_throughput,
             _ => {}
         }
-        running_prefill = running_prefill
-            .zip(
-                rank.estimated_running_prefill_tokens
-                    .filter(|tokens| tokens.is_finite() && *tokens >= 0.0),
-            )
-            .map(|(sum, tokens)| sum + tokens);
         resident = resident
             .zip(rank.num_resident_tokens)
             .map(|(sum, count)| sum + i128::from(count));
@@ -140,9 +136,7 @@ pub(crate) fn sampled_row(
         queued: narrow(queued),
         queue_complete: queue_complete && (queue_ordered || queue_distinct),
         waiting_uncached_tokens: narrow(uncached),
-        running_prefill_tokens: running_prefill.map_or(0, |tokens| {
-            tokens.round().clamp(0.0, f64::from(u32::MAX)) as u32
-        }),
+        running_prefill_tokens: running_prefill.unwrap_or(0),
         running_prefill_reported: running_prefill.is_some(),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
