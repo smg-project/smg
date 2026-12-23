@@ -5,7 +5,8 @@
 //! for the rest of the render — `v` has one top-level slice binding, every
 //! other binding of `v` is a top-level `set v = messages` either before it or
 //! in the false arm of an `if` whose true arm holds it, every read of `v` is a
-//! whitelisted slice use, and `v` is loop-indexed somewhere in the template.
+//! whitelisted slice use, and `v` is loop-indexed after its slice binding or
+//! inside a macro body (macros defined and called before the binding still count).
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,16 +62,16 @@ impl<'a> TemplateFacts<'a> {
         }
     }
 
-    fn bind_target(&mut self, expr: &'a Expr<'a>, in_loop: bool) {
+    fn bind_target(&mut self, expr: &'a Expr<'a>, ctx: (bool, bool)) {
         match expr {
             Expr::Var(n) => self.record_binding(n.id, false),
-            Expr::List(n) => n.items.iter().for_each(|i| self.bind_target(i, in_loop)),
-            Expr::GetAttr(n) => self.visit_expr(&n.expr, in_loop, false),
+            Expr::List(n) => n.items.iter().for_each(|i| self.bind_target(i, ctx)),
+            Expr::GetAttr(n) => self.visit_expr(&n.expr, ctx, false),
             _ => self.abort = true,
         }
     }
 
-    fn visit_stmts(&mut self, stmts: &'a [Stmt<'a>], top_level: bool, in_loop: bool) {
+    fn visit_stmts(&mut self, stmts: &'a [Stmt<'a>], top_level: bool, ctx: (bool, bool)) {
         for stmt in stmts {
             if self.abort {
                 return;
@@ -78,20 +79,20 @@ impl<'a> TemplateFacts<'a> {
             match stmt {
                 Stmt::Template(n) => {
                     let Template { children } = &**n;
-                    self.visit_stmts(children, top_level, in_loop);
+                    self.visit_stmts(children, top_level, ctx);
                 }
                 Stmt::EmitExpr(n) => {
                     let EmitExpr { expr } = &**n;
-                    self.visit_expr(expr, in_loop, false);
+                    self.visit_expr(expr, ctx, false);
                 }
                 Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
                 Stmt::Set(n) => {
                     let Set { target, expr } = &**n;
-                    self.visit_expr(expr, in_loop, false);
+                    self.visit_expr(expr, ctx, false);
                     if let Expr::Var(v) = target {
                         self.record_set(v.id, expr, top_level);
                     } else {
-                        self.bind_target(target, in_loop);
+                        self.bind_target(target, ctx);
                     }
                 }
                 Stmt::SetBlock(n) => {
@@ -100,11 +101,11 @@ impl<'a> TemplateFacts<'a> {
                         filter,
                         body,
                     } = &**n;
-                    self.bind_target(target, in_loop);
+                    self.bind_target(target, ctx);
                     if let Some(filter) = filter {
-                        self.visit_expr(filter, in_loop, false);
+                        self.visit_expr(filter, ctx, false);
                     }
-                    self.visit_stmts(body, false, in_loop);
+                    self.visit_stmts(body, false, ctx);
                 }
                 Stmt::ForLoop(n) => {
                     let ForLoop {
@@ -119,13 +120,13 @@ impl<'a> TemplateFacts<'a> {
                         self.abort = true;
                         return;
                     }
-                    self.bind_target(target, in_loop);
-                    self.visit_expr(iter, in_loop, true);
+                    self.bind_target(target, ctx);
+                    self.visit_expr(iter, ctx, true);
                     if let Some(filter) = filter_expr {
-                        self.visit_expr(filter, true, false);
+                        self.visit_expr(filter, (true, ctx.1), false);
                     }
-                    self.visit_stmts(body, false, true);
-                    self.visit_stmts(else_body, false, in_loop);
+                    self.visit_stmts(body, false, (true, ctx.1));
+                    self.visit_stmts(else_body, false, ctx);
                 }
                 Stmt::IfCond(n) => {
                     let IfCond {
@@ -133,16 +134,16 @@ impl<'a> TemplateFacts<'a> {
                         true_body,
                         false_body,
                     } = &**n;
-                    self.visit_expr(expr, in_loop, false);
+                    self.visit_expr(expr, ctx, false);
                     let start = self.slice_candidates.len();
-                    self.visit_stmts(true_body, top_level, in_loop);
+                    self.visit_stmts(true_body, top_level, ctx);
                     let end = self.slice_candidates.len();
                     let saved = self.false_arm_slices;
                     if top_level && start < end {
                         self.false_arm_slices =
                             (if start == saved.1 { saved.0 } else { start }, end);
                     }
-                    self.visit_stmts(false_body, top_level, in_loop);
+                    self.visit_stmts(false_body, top_level, ctx);
                     self.false_arm_slices = saved;
                 }
                 Stmt::Macro(n) => {
@@ -153,11 +154,12 @@ impl<'a> TemplateFacts<'a> {
                         body,
                     } = &**n;
                     self.record_binding(name, false);
-                    args.iter().for_each(|a| self.bind_target(a, false));
+                    args.iter()
+                        .for_each(|a| self.bind_target(a, (false, false)));
                     defaults
                         .iter()
-                        .for_each(|d| self.visit_expr(d, false, false));
-                    self.visit_stmts(body, false, false);
+                        .for_each(|d| self.visit_expr(d, (false, false), false));
+                    self.visit_stmts(body, false, (false, true));
                 }
                 // Fail closed on every other statement kind (no wildcard: any new AST
                 // variant added by a dependency bump fails to compile).
@@ -178,18 +180,18 @@ impl<'a> TemplateFacts<'a> {
         }
     }
 
-    fn visit_call_args(&mut self, args: &'a [CallArg<'a>], in_loop: bool) {
+    fn visit_call_args(&mut self, args: &'a [CallArg<'a>], ctx: (bool, bool)) {
         for arg in args {
             match arg {
                 CallArg::Pos(expr)
                 | CallArg::PosSplat(expr)
                 | CallArg::Kwarg(_, expr)
-                | CallArg::KwargSplat(expr) => self.visit_expr(expr, in_loop, false),
+                | CallArg::KwargSplat(expr) => self.visit_expr(expr, ctx, false),
             }
         }
     }
 
-    fn visit_expr(&mut self, expr: &'a Expr<'a>, in_loop: bool, allowed_slice_use: bool) {
+    fn visit_expr(&mut self, expr: &'a Expr<'a>, ctx: (bool, bool), allowed_slice_use: bool) {
         match expr {
             Expr::Var(var) => {
                 // `debug()` dumps all frame locals without naming them (`<iterator>` vs `[...]`).
@@ -202,27 +204,29 @@ impl<'a> TemplateFacts<'a> {
                 }
             }
             Expr::Const(_) => {}
-            Expr::GetAttr(g) => self.visit_expr(&g.expr, in_loop, false),
+            Expr::GetAttr(g) => self.visit_expr(&g.expr, ctx, false),
             Expr::GetItem(n) => {
                 let GetItem {
                     expr,
                     subscript_expr,
                 } = &**n;
-                if in_loop && !matches!(subscript_expr, Expr::Const(_)) {
+                if ctx.0 && !matches!(subscript_expr, Expr::Const(_)) {
                     if let Expr::Var(var) = expr {
-                        self.loop_indexed_vars.insert(var.id);
+                        if ctx.1 || self.slice_index.contains_key(var.id) {
+                            self.loop_indexed_vars.insert(var.id);
+                        }
                     }
                 }
-                self.visit_expr(expr, in_loop, true);
-                self.visit_expr(subscript_expr, in_loop, false);
+                self.visit_expr(expr, ctx, true);
+                self.visit_expr(subscript_expr, ctx, false);
             }
             Expr::Filter(n) => {
                 let Filter { name, expr, args } = &**n;
                 let is_length = *name == "length" && args.is_empty();
                 if let Some(target) = expr {
-                    self.visit_expr(target, in_loop, is_length);
+                    self.visit_expr(target, ctx, is_length);
                 }
-                self.visit_call_args(args, in_loop);
+                self.visit_call_args(args, ctx);
             }
             Expr::Slice(n) => {
                 let Slice {
@@ -231,27 +235,27 @@ impl<'a> TemplateFacts<'a> {
                     stop,
                     step,
                 } = &**n;
-                self.visit_expr(expr, in_loop, false);
+                self.visit_expr(expr, ctx, false);
                 for bound in [start, stop, step].into_iter().flatten() {
-                    self.visit_expr(bound, in_loop, false);
+                    self.visit_expr(bound, ctx, false);
                 }
             }
-            Expr::UnaryOp(u) => self.visit_expr(&u.expr, in_loop, false),
+            Expr::UnaryOp(u) => self.visit_expr(&u.expr, ctx, false),
             Expr::BinOp(n) => {
                 let mut cur = n;
                 loop {
-                    self.visit_expr(&cur.right, in_loop, false);
+                    self.visit_expr(&cur.right, ctx, false);
                     match &cur.left {
                         Expr::BinOp(l) => cur = l,
-                        other => break self.visit_expr(other, in_loop, false),
+                        other => break self.visit_expr(other, ctx, false),
                     }
                 }
             }
             Expr::Compare(n) => {
                 let Compare { expr, ops } = &**n;
-                self.visit_expr(expr, in_loop, false);
+                self.visit_expr(expr, ctx, false);
                 for CompareOp { op: _, expr } in ops {
-                    self.visit_expr(expr, in_loop, false);
+                    self.visit_expr(expr, ctx, false);
                 }
             }
             Expr::IfExpr(n) => {
@@ -260,10 +264,10 @@ impl<'a> TemplateFacts<'a> {
                     true_expr,
                     false_expr,
                 } = &**n;
-                self.visit_expr(test_expr, in_loop, false);
-                self.visit_expr(true_expr, in_loop, false);
+                self.visit_expr(test_expr, ctx, false);
+                self.visit_expr(true_expr, ctx, false);
                 if let Some(false_expr) = false_expr {
-                    self.visit_expr(false_expr, in_loop, false);
+                    self.visit_expr(false_expr, ctx, false);
                 }
             }
             Expr::Test(n) => {
@@ -272,25 +276,23 @@ impl<'a> TemplateFacts<'a> {
                     expr,
                     args,
                 } = &**n;
-                self.visit_expr(expr, in_loop, false);
-                self.visit_call_args(args, in_loop);
+                self.visit_expr(expr, ctx, false);
+                self.visit_call_args(args, ctx);
             }
             Expr::Call(n) => {
                 let Call { expr, args } = &**n;
-                self.visit_expr(expr, in_loop, false);
-                self.visit_call_args(args, in_loop);
+                self.visit_expr(expr, ctx, false);
+                self.visit_call_args(args, ctx);
             }
             Expr::List(n) => {
                 let List { items } = &**n;
-                items
-                    .iter()
-                    .for_each(|e| self.visit_expr(e, in_loop, false));
+                items.iter().for_each(|e| self.visit_expr(e, ctx, false));
             }
             Expr::Map(n) => {
                 let Map { keys, values } = &**n;
                 keys.iter()
                     .chain(values)
-                    .for_each(|e| self.visit_expr(e, in_loop, false));
+                    .for_each(|e| self.visit_expr(e, ctx, false));
             }
         }
     }
@@ -386,7 +388,7 @@ pub(super) fn materialize_indexed_slices_from_ast(
     #[cfg(test)]
     tests::count_ast_walk();
     let mut facts = TemplateFacts::default();
-    facts.visit_stmts(&root.children, true, false);
+    facts.visit_stmts(&root.children, true, (false, false));
     if facts.abort || facts.messages_rebound {
         return None;
     }
