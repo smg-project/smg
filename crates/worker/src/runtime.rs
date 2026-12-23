@@ -920,6 +920,7 @@ impl LoadTimeline {
 #[derive(Debug)]
 pub struct WorkerRuntime {
     status: AtomicU8,
+    status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
     consecutive_failures: AtomicUsize,
     consecutive_successes: AtomicUsize,
@@ -1403,6 +1404,7 @@ impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
             status: AtomicU8::new(initial_status as u8),
+            status_epoch: AtomicU64::new(0),
             cache_trace_epochs_valid: AtomicBool::new(!matches!(
                 initial_status,
                 WorkerStatus::NotReady | WorkerStatus::Failed
@@ -2222,6 +2224,14 @@ impl WorkerRuntime {
         WorkerStatus::from_u8(self.status.load(Ordering::Acquire))
     }
 
+    pub(crate) fn status_epoch(&self) -> u64 {
+        self.status_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_status_epoch(&self) {
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn cache_trace_epochs_valid(&self) -> bool {
         self.cache_trace_epochs_valid.load(Ordering::Acquire)
     }
@@ -2235,6 +2245,7 @@ impl WorkerRuntime {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
         self.status.store(status as u8, Ordering::Release);
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(feature = "workflow")]

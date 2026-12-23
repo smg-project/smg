@@ -2872,7 +2872,7 @@ impl Admission {
 
 #[derive(Debug)]
 struct Limited {
-    name: Box<str>,
+    name: Arc<str>,
     limits: Box<[Limit]>,
     enforces: bool,
     trues: bool,
@@ -3061,6 +3061,12 @@ impl Admitted {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
         Some((&limited.limits, limited.enforces, &limited.name))
+    }
+
+    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&Arc<str>> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some(&limited.name)
     }
 
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
