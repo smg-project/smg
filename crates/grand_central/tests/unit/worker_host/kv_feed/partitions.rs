@@ -73,6 +73,7 @@ enum EngineResponse {
 
 pub(super) struct PendingSubscribe {
     pub(super) start_seq: u64,
+    publisher_incarnation: u64,
     reply: oneshot::Sender<EngineResponse>,
 }
 
@@ -147,12 +148,13 @@ impl ServerStreamingService<SubscribeKvEventsRequest> for Answer {
     fn call(&mut self, request: Request<SubscribeKvEventsRequest>) -> Self::Future {
         let engine = self.0.clone();
         Box::pin(async move {
-            let start_seq = request.into_inner().start_sequence_number;
+            let req = request.into_inner();
             let (reply_tx, reply_rx) = oneshot::channel();
             if engine
                 .subscribes
                 .send(PendingSubscribe {
-                    start_seq,
+                    start_seq: req.start_sequence_number,
+                    publisher_incarnation: req.publisher_incarnation,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -207,8 +209,17 @@ impl EngineConnection for FakeEngine {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe(SubscribeKvEventsRequest {
             start_sequence_number: start_seq,
+            publisher_incarnation,
             ..Default::default()
         })
         .await
@@ -847,6 +858,116 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
 
         stop.send_replace(true);
         drop(tx3);
+    };
+
+    tokio::join!(biased; feed.run(stopped), driver);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publisher_incarnation_resumes_on_match_and_clears_old_life_on_restart() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    let (stop, stopped) = watch::channel(false);
+
+    let driver = async {
+        // Life 1 (incarnation 101): store blocks 1..=3 across seq 1..=3.
+        let sub1 = bed.next_subscribe().await.expect("initial subscribe");
+        assert_eq!((sub1.start_seq, sub1.publisher_incarnation), (0, 0));
+        let tx1 = sub1.open_stream();
+        for seq in 1..=3_u64 {
+            tx1.send(Ok(KvEventBatch {
+                publisher_incarnation: 101,
+                ..live_batch(
+                    seq,
+                    vec![stored_event(None, vec![kv_block(seq as i64, seq as u32)])],
+                )
+            }))
+            .expect("send life 1 batch");
+        }
+        bed.wait_applied(3).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 3);
+
+        // Drop stream without restart: reconnect echoes (3, 101) and resumes incrementally at 4.
+        tx1.send(Err(Status::unavailable("blip"))).expect("drop");
+        drop(tx1);
+        tokio::time::advance(RECONNECT_CAP).await;
+
+        let sub2 = bed.next_subscribe().await.expect("same-life reconnect");
+        assert_eq!((sub2.start_seq, sub2.publisher_incarnation), (3, 101));
+        let tx2 = sub2.open_stream();
+        tx2.send(Ok(KvEventBatch {
+            publisher_incarnation: 101,
+            ..live_batch(4, vec![stored_event(None, vec![kv_block(4, 4)])])
+        }))
+        .expect("send resumed batch 4");
+        bed.wait_applied(4).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 4);
+        assert_eq!(bed.tables.resyncs(ResyncReason::OutOfRange), 0);
+        assert_eq!(bed.tables.resyncs(ResyncReason::PublisherRestart), 0);
+
+        // In-place restart (incarnation 202, already past cursor 4): server rejects (4, 101)
+        // with OUT_OF_RANGE, collector clears all old-life blocks and resubscribes from (0, 0).
+        tx2.send(Err(Status::unavailable("restarted in place")))
+            .expect("drop for restart");
+        drop(tx2);
+        tokio::time::advance(RECONNECT_CAP).await;
+
+        let sub3 = bed.next_subscribe().await.expect("post-restart reconnect");
+        assert_eq!((sub3.start_seq, sub3.publisher_incarnation), (4, 101));
+        sub3.refuse(Status::out_of_range("publisher incarnation mismatch"));
+
+        let sub4 = bed.next_subscribe().await.expect("resubscribe from zero");
+        assert_eq!((sub4.start_seq, sub4.publisher_incarnation), (0, 0));
+        assert_eq!(
+            bed.tables.indexed_blocks(bed.row, 0),
+            0,
+            "old-life blocks cleared before new-life snapshot arrives"
+        );
+        let tx4 = sub4.open_stream();
+        tx4.send(Ok(KvEventBatch {
+            publisher_incarnation: 202,
+            ..snapshot_batch(
+                10,
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 1,
+                    blocks: 1,
+                    unknown_before: 0,
+                },
+                vec![stored_event(None, vec![kv_block(200, 200)])],
+            )
+        }))
+        .expect("send life 2 snapshot");
+        bed.wait_applied(10).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1);
+        for old in 1..=4_u32 {
+            assert_eq!(bed.routing_depth(&[content_hash(old).0]), 0);
+        }
+        assert_eq!(bed.routing_depth(&[content_hash(200).0]), 1);
+
+        // Even if a server sends a contiguous batch of a third incarnation (303) without rejecting
+        // first, RankCursor clears old blocks on incarnation mismatch.
+        tx4.send(Ok(KvEventBatch {
+            publisher_incarnation: 303,
+            ..live_batch(11, vec![stored_event(None, vec![kv_block(300, 300)])])
+        }))
+        .expect("send life 3 batch");
+        bed.wait_applied(11).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1);
+        assert_eq!(bed.routing_depth(&[content_hash(200).0]), 0);
+        assert_eq!(bed.routing_depth(&[content_hash(300).0]), 1);
+        assert_eq!(bed.tables.resyncs(ResyncReason::PublisherRestart), 1);
+        assert_eq!(
+            bed.tables.cursor(bed.row, 0),
+            Some(KvCursor {
+                applied: 11,
+                publisher_incarnation: 303,
+                replay_pending: false,
+                degraded: false,
+            })
+        );
+
+        stop.send_replace(true);
+        drop(tx4);
     };
 
     tokio::join!(biased; feed.run(stopped), driver);

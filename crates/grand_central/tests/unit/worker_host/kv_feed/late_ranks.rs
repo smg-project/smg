@@ -199,6 +199,7 @@ async fn late_upper_rank_registration_requests_fresh_snapshot_and_restores_preex
                 applied: 12,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
         let rank0_worker = bed
@@ -405,6 +406,7 @@ async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degr
                 applied: 2,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
         assert_eq!(
@@ -413,6 +415,7 @@ async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degr
                 applied: 2,
                 replay_pending: false,
                 degraded: true,
+                publisher_incarnation: 0,
             })
         );
         assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(1, true)));

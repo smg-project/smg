@@ -146,11 +146,15 @@ fn admitted<B: Blocks>(
     facts: BatchFacts,
 ) -> Result<AdmitNote, BatchOutcome> {
     if let Some(chunk) = facts.snapshot {
-        cursor.resync_to(facts.sequence, chunk.unknown_before);
+        cursor.resync_to(
+            facts.sequence,
+            chunk.unknown_before,
+            facts.publisher_incarnation,
+        );
         return Ok(AdmitNote::default());
     }
     let pending = cursor.pending_gap();
-    match cursor.admit(facts.sequence, facts.clears) {
+    match cursor.admit(facts.sequence, facts.clears, facts.publisher_incarnation) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
         BatchAdmission::Replay { expected } => Err(BatchOutcome::Gap {
             expected,
@@ -733,7 +737,11 @@ impl KvTables {
         };
         let mut lane = lane.lock();
         let pending = lane.cursor.pending_gap();
-        lane.cursor.reset();
+        if clear_blocks {
+            lane.cursor.reset();
+        } else {
+            lane.cursor.reset_sequence();
+        }
         lane.degraded.store(false, Ordering::Relaxed);
         lane.late_join = false;
         if let Some(held) = lane.held.as_mut().filter(|_| clear_blocks) {
