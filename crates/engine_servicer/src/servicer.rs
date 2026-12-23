@@ -71,10 +71,6 @@ pub(crate) fn proto_token_ids(ids: &[u32]) -> Vec<i32> {
 
 pub(crate) trait WireState: Send + Sync + 'static {
     fn shared(&self) -> &Shared;
-
-    fn drain_background(&self) -> impl Future<Output = ()> + Send {
-        async {}
-    }
 }
 
 /// The servicer's own health probe goes into neither the request metrics nor the load tracker.
@@ -421,7 +417,7 @@ pub(crate) struct Server {
 
 /// Half the stop margin at most, so a file that stays cannot turn a stop that drained in time into
 /// a timeout.
-pub(crate) const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
+const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
 const _: () = assert!(HANDSHAKE_RELEASE_BOUND.as_millis() * 2 <= STOP_MARGIN.as_millis());
 
 /// `None` when the address names no file, or when another process's file already sits at the path.
@@ -431,7 +427,7 @@ async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
         .then(|| path.to_owned())
 }
 
-pub(crate) async fn await_handshake_release(path: &str, bound: Duration) -> bool {
+async fn await_handshake_release(path: &str, bound: Duration) -> bool {
     let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
     while std::fs::metadata(path).is_ok() {
@@ -487,7 +483,6 @@ impl Server {
             })
             .transpose()?;
         let health_state = Arc::clone(state);
-        let shutdown_state = Arc::downgrade(state);
         let health = HealthReporter::new(
             &["", service_name],
             Arc::new(move || health_state.shared().is_serving()),
@@ -571,17 +566,9 @@ impl Server {
                 // is awaited before the thread ends and `stop` returns.
                 connect_task.abort();
                 let _ = connect_task.await;
-                let drain = async {
-                    if let Some(state) = shutdown_state.upgrade() {
-                        state.drain_background().await;
-                    }
-                };
-                let release = async {
-                    if let Some(path) = handshake_endpoint {
-                        await_handshake_release(&path, HANDSHAKE_RELEASE_BOUND).await;
-                    }
-                };
-                tokio::join!(drain, release);
+                if let Some(path) = handshake_endpoint {
+                    await_handshake_release(&path, HANDSHAKE_RELEASE_BOUND).await;
+                }
                 result
             },
         )?;

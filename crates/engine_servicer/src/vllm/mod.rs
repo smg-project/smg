@@ -212,15 +212,6 @@ impl WireState for State {
     fn shared(&self) -> &Shared {
         &self.shared
     }
-
-    async fn drain_background(&self) {
-        if let Some(media) = &self.media {
-            let mut watch = media.tasks_watch();
-            media.cancel();
-            let _ =
-                tokio::time::timeout(servicer::HANDSHAKE_RELEASE_BOUND, watch.wait_idle()).await;
-        }
-    }
 }
 
 impl State {
@@ -385,9 +376,6 @@ impl VllmServicerServer {
     /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
     /// cancelled with it (which aborts their engine requests).
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
-        if let Some(media) = &self.state.media {
-            media.cancel();
-        }
         self.server.stop(&self.state.shared, timeout)
     }
 }
