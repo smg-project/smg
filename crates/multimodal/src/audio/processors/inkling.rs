@@ -93,6 +93,7 @@ impl InklingAudioEncoderParams {
 
 const FRAMES_PER_CHUNK: usize = 32;
 const FFT_BATCH_FRAMES: usize = 1;
+const _: () = assert!(FFT_BATCH_FRAMES > 0 && FFT_BATCH_FRAMES <= FRAMES_PER_CHUNK);
 
 /// Thirty-two frame lanes for one FFT bin, aligned to a cache line for AVX2.
 #[derive(Clone, Copy)]
@@ -540,8 +541,18 @@ fn fill_mag_cols_sub(
     n_fft: usize,
     fft_bins: usize,
 ) -> bool {
-    let Some(mag_cols) = mag_cols.get_mut(..fft_bins) else {
-        return true;
+    debug_assert!(
+        n_fft > 0
+            && fft_bins <= n_fft
+            && frames.len().is_multiple_of(n_fft)
+            && mag_cols.len() >= fft_bins
+            && k_start + frames.len() / n_fft <= FRAMES_PER_CHUNK
+    );
+    let Some(mag_cols) = mag_cols
+        .get_mut(..fft_bins)
+        .filter(|_| n_fft > 0 && fft_bins <= n_fft)
+    else {
+        return false;
     };
     let mut sub_finite = true;
     for (j, frame_bins) in frames.chunks_exact(n_fft).enumerate() {
@@ -549,7 +560,9 @@ fn fill_mag_cols_sub(
         if k >= FRAMES_PER_CHUNK {
             break;
         }
-        let bins = &frame_bins[..fft_bins];
+        let Some(bins) = frame_bins.get(..fft_bins) else {
+            return false;
+        };
         for b in 0..fft_bins {
             let bin = bins[b];
             let m = bin.re.mul_add(bin.re, bin.im * bin.im).max(1e-10).sqrt();
