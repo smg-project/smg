@@ -2655,3 +2655,159 @@ fn a_pick_waits_while_a_restate_publishes_stated_load_and_ceiling() {
         "the pick waited for the restate to publish load and ceiling"
     );
 }
+
+#[test]
+fn rebind_without_panic_wakes_or_admits_arrival_filed_beside_rebind() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use tokio::runtime::Builder;
+
+    use crate::engine::{
+        in_process::{lists::PublishedList, InProcess, WorkerLists},
+        PlaceRequest, Turn, Unplaced,
+    };
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(super::enforcing_spec(1))));
+    let url = "http://127.0.0.1:19992";
+    let members_old: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([ready_worker(
+            url, MODEL,
+        )]))));
+    let req_old = || PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_old.lent()))
+    };
+    drop(engine.place(&req_old()).expect("prime old list"));
+
+    let limits = engine
+        .spec()
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .load_limits(0, MODEL)
+        .expect("model limits");
+    assert!(limits.open(), "pool starts open with one idle worker");
+
+    let members_new = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+    let arrival = Rc::new(RefCell::new(None));
+    let arrival_hook = Rc::clone(&arrival);
+    look::at_the_look(move || {
+        *arrival_hook.borrow_mut() = Some(engine.place(&req_old()));
+    });
+
+    let req_new = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_new.lent()))
+    };
+    let replacement = engine.place(&req_new);
+    let placed = arrival
+        .borrow_mut()
+        .take()
+        .expect("look hook fired beside the non-panicking rebind");
+    match placed {
+        Ok(decision) => drop(decision),
+        Err(Unplaced::Held(ticket)) => {
+            let runtime = Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("tokio runtime");
+            let _enter = runtime.enter();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(
+                pin!(engine.turn(ticket)).poll(&mut cx),
+                Poll::Ready(Turn::Now),
+                "arrival filed beside a non-panicking rebind must be woken, not wait behind a closed latch"
+            );
+        }
+        Err(other) => panic!("unexpected refusal beside non-panicking rebind: {other:?}"),
+    }
+    drop(replacement);
+}
+
+#[test]
+fn leave_and_join_in_one_pass_wakes_or_admits_arrival_filed_between_them() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use tokio::runtime::Builder;
+
+    use crate::engine::{
+        in_process::{lists::PublishedList, InProcess, WorkerLists},
+        PlaceRequest, Turn, Unplaced,
+    };
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(super::enforcing_spec(1))));
+    let members_old =
+        PublishedList::new(Arc::from([ready_worker("http://127.0.0.1:19993", MODEL)]));
+    let req_old = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_old.lent()))
+    };
+    drop(engine.place(&req_old).expect("prime leaving worker"));
+
+    let members_busy: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from(
+        [ready_worker("http://127.0.0.1:19994", MODEL)],
+    ))));
+    let req_busy = || PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_busy.lent()))
+    };
+    let busy = engine.place(&req_busy()).expect("fill busy worker");
+
+    let limits = engine
+        .spec()
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .load_limits(0, MODEL)
+        .expect("model limits");
+    assert!(
+        limits.open(),
+        "pool stays open from the leaving idle worker"
+    );
+    drop(members_old);
+
+    let members_new =
+        PublishedList::new(Arc::from([ready_worker("http://127.0.0.1:19995", MODEL)]));
+    let arrival = Rc::new(RefCell::new(None));
+    let arrival_hook = Rc::clone(&arrival);
+    look::at_the_look(move || {
+        *arrival_hook.borrow_mut() = Some(engine.place(&req_busy()));
+    });
+
+    let req_new = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_new.lent()))
+    };
+    let joined = engine.place(&req_new);
+    let placed = arrival
+        .borrow_mut()
+        .take()
+        .expect("look hook fired between the leave and the join");
+    match placed {
+        Ok(decision) => drop(decision),
+        Err(Unplaced::Held(ticket)) => {
+            let runtime = Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("tokio runtime");
+            let _enter = runtime.enter();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(
+                pin!(engine.turn(ticket)).poll(&mut cx),
+                Poll::Ready(Turn::Now),
+                "arrival filed between a leave and a join in one pass must be woken, not wait behind a closed latch"
+            );
+        }
+        Err(other) => panic!("unexpected refusal between leave and join: {other:?}"),
+    }
+    drop(joined);
+    drop(busy);
+}
