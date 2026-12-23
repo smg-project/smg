@@ -22,7 +22,7 @@ use smg_worker::{
         basic::{RequestCompletionSink, Worker},
         builder::BasicWorkerBuilder,
     },
-    load::state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
+    load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot, LoadUpdate},
     test_support::{
         counting_url_reads, panicking_reads, ready_worker, without_runtime_state, LoadReaders,
         WorkerMonitor, WorkerRegistry, PANIC_ROUTING_STATE,
@@ -2811,13 +2811,51 @@ async fn unwind_inside_reconcile_keys_resets_cursor_for_restored_survivor() {
         admitted.staffed(&lim, 0, (&l_other2, &[id_other], None), None, &clock, t1);
     }));
     assert!(step3.is_err());
+    {
+        let kept = admitted.kept.lock();
+        assert_eq!(
+            kept.last_cursor,
+            LoadCursor::default(),
+            "unwind inside reconcile_keys must keep last_cursor reset"
+        );
+        assert!(
+            kept.workers[&(id_s, 0)].all_retired(),
+            "survivor S must not be partially committed before reconcile_keys succeeds"
+        );
+    }
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_s, 0)),
+        Some(true),
+        "retired S must stay vetoed after reconcile_keys unwinds"
+    );
 
     let t2 = t1 + Duration::from_millis(5);
     monitor.apply_pushed_load(&other, 0, &QueuedSample(3), t2);
     monitor.flush_pushed_for_test();
     let s1_pub = monitor.load_snapshot();
     admitted.reported(&s1_pub, &clock, t2);
-    let _ = admitted.swept(&clock, t2 + Duration::from_secs(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_s, 0)),
+        Some(true),
+        "retired S must stay vetoed across publication before sweep"
+    );
+    let t_sweep = t2 + Duration::from_secs(1);
+    let _ = admitted.swept(&clock, t_sweep);
+    {
+        let kept = admitted.kept.lock();
+        assert!(kept.workers[&(id_s, 0)].holds(&s1));
+        assert_eq!(kept.last_cursor, LoadCursor::default());
+    }
+
+    let t3 = t_sweep + Duration::from_millis(5);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(4), t3);
+    monitor.flush_pushed_for_test();
+    let s2_pub = monitor.load_snapshot();
+    admitted.reported(&s2_pub, &clock, t3);
 
     assert_eq!(
         admitted
@@ -2826,6 +2864,7 @@ async fn unwind_inside_reconcile_keys_resets_cursor_for_restored_survivor() {
         Some(true),
         "restored survivor S must receive its overload report after reconcile_keys unwinds"
     );
+    assert!(admitted.kept.lock().workers[&(id_s, 0)].report.is_some());
     assert_kept_invariants(&admitted);
     drop((l_a1, l_s1, l_other, l_other2));
 }
@@ -5650,12 +5689,12 @@ fn panic_in_later_prune_round_uncounts_deferred_named_departures_and_closes_latc
         }));
         assert!(failed.is_err(), "expected panic at {panic_url}");
         assert!(
-            !lims[0].book(Part::default(), FIRST | DECODES),
-            "departed shared D must not remain bookable for model 0 after unwind (between={panic_between_rounds})"
-        );
-        assert!(
             !lims[0].open(),
             "model 0 latch must close after unwind (between={panic_between_rounds})"
+        );
+        assert!(
+            !lims[0].book(Part::default(), FIRST | DECODES),
+            "departed shared D must not remain bookable for model 0 after unwind (between={panic_between_rounds})"
         );
         {
             let kept = admitted.kept.lock();
@@ -6115,5 +6154,624 @@ async fn batched_rebind_revalidates_survivor_list_before_restoring_worker() {
         );
         assert_kept_invariants(&admitted);
         drop((list_first, list_new, list_rep, fallback_keep));
+    }
+}
+
+#[test]
+fn dropping_survivor_list_during_prune_retires_other_workers_on_that_list() {
+    for has_fallback in [false, true] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "drop-surv-list",
+            (i32::MIN, -1),
+            vec![load_limit(
+                &[(CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )],
+            enforce,
+            [0],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("drop-surv-list");
+        let clock = DecisionClock::new();
+        let now = Instant::now();
+
+        let (x_url, y_url) = ("http://surv-list-x:8000", "http://surv-list-y:8000");
+        let x = ready_worker(x_url, MODEL);
+        let y = ready_worker(y_url, MODEL);
+        let idle_d = ready_worker("http://surv-list-d:8000", MODEL);
+        let (id_x, id_y, id_d) = (worker_id(&*x), worker_id(&*y), worker_id(&*idle_d));
+
+        let mut l_old_keep = None;
+        if has_fallback {
+            let x0 = ready_worker(x_url, MODEL);
+            let y0 = ready_worker(y_url, MODEL);
+            x0.set_status(WorkerStatus::NotReady);
+            y0.set_status(WorkerStatus::NotReady);
+            let l_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x0), Arc::clone(&y0)]);
+            admitted.staffed(&lim, 0, (&l_old, &[id_x, id_y], None), None, &clock, now);
+            l_old_keep = Some((x0, y0, l_old));
+        }
+
+        let l_orig: Arc<[Arc<dyn Worker>]> =
+            Arc::from([Arc::clone(&x), Arc::clone(&y), Arc::clone(&idle_d)]);
+        admitted.staffed(
+            &lim,
+            0,
+            (&l_orig, &[id_x, id_y, id_d], None),
+            None,
+            &clock,
+            now,
+        );
+
+        let x_rep = ready_worker(x_url, MODEL);
+        let y_rep = ready_worker(y_url, MODEL);
+        let l_rep: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_rep), Arc::clone(&y_rep)]);
+        admitted.staffed(&lim, 0, (&l_rep, &[id_x, id_y], None), None, &clock, now);
+        drop(l_rep);
+
+        let unready_u = ready_worker("http://surv-list-u:8000", MODEL);
+        unready_u.set_status(WorkerStatus::NotReady);
+        let id_u = worker_id(&*unready_u);
+        let l_u: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&unready_u)]);
+
+        let drop_orig = RefCell::new(Some(l_orig));
+        {
+            let _hook = on_held_of(move |w| {
+                if w.url() == x_url || w.url() == y_url {
+                    drop(drop_orig.borrow_mut().take());
+                }
+            });
+            admitted.staffed(
+                &lim,
+                0,
+                (&l_u, &[id_u], None),
+                None,
+                &clock,
+                now + Duration::from_secs(1),
+            );
+        }
+
+        assert!(
+            !lim.open(),
+            "latch must close after original survivor list drops (fallback={has_fallback})"
+        );
+        assert!(
+            !lim.book(Part::default(), FIRST),
+            "idle D on dropped survivor list must not remain bookable (fallback={has_fallback})"
+        );
+        {
+            let kept = admitted.kept.lock();
+            assert!(
+                !kept.workers.contains_key(&(id_d, 0)),
+                "idle D on dropped survivor list must be retired (fallback={has_fallback})"
+            );
+            if let Some((ref x0, ref y0, _)) = l_old_keep {
+                assert!(kept.workers[&(id_x, 0)].holds(x0));
+                assert!(kept.workers[&(id_y, 0)].holds(y0));
+            } else {
+                assert!(!kept.workers.contains_key(&(id_x, 0)));
+                assert!(!kept.workers.contains_key(&(id_y, 0)));
+            }
+        }
+        assert_kept_invariants(&admitted);
+        drop((l_u, l_old_keep));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn deferred_fallback_panic_does_not_partially_commit_earlier_survivor() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (x_url, y_url) = ("http://part-commit-x:8000", "http://part-commit-y:8000");
+    let x0 = ready_worker(x_url, "model-b");
+    let x = ready_worker(x_url, "model-b");
+    let y0 = ready_worker(y_url, "model-b");
+    let y = ready_worker(y_url, "model-b");
+    let x_rep = ready_worker(x_url, "model-a");
+    let y_rep = ready_worker(y_url, "model-a");
+    let w_new = ready_worker("http://part-commit-w:8000", "model-a");
+    let (id_x, id_y, id_w) = (worker_id(&*x), worker_id(&*y), worker_id(&*w_new));
+    for w in [&x, &y, &w_new] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for w in [&x, &y, &w_new] {
+        monitor.apply_pushed_load(w, 0, &QueuedSample(6), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s_full = monitor.load_snapshot();
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(2);
+    for (idx, name) in [(0, "part-a"), (1, "part-b")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )],
+            enforce,
+            [idx],
+        );
+    }
+    let lim_a = admitted.load_limits(0, "model-a").expect("part-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("part-b");
+
+    let l_bx0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x0)]);
+    let l_bx: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x)]);
+    let l_by0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&y0)]);
+    let l_by: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&y)]);
+    admitted.staffed(
+        &lim_b,
+        0,
+        (&l_bx0, &[id_x], None),
+        Some(&s_full),
+        &clock,
+        t0,
+    );
+    admitted.staffed(&lim_b, 0, (&l_bx, &[id_x], None), Some(&s_full), &clock, t0);
+    admitted.staffed(
+        &lim_b,
+        0,
+        (&l_by0, &[id_y], None),
+        Some(&s_full),
+        &clock,
+        t0,
+    );
+    admitted.staffed(&lim_b, 0, (&l_by, &[id_y], None), Some(&s_full), &clock, t0);
+
+    let l_a_drop: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_rep), Arc::clone(&y_rep)]);
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&l_a_drop, &[id_x, id_y], None),
+        Some(&s_full),
+        &clock,
+        t0,
+    );
+    drop(l_a_drop);
+
+    let first_seen = Rc::new(Cell::new(0u8)); // 1 = x first, 2 = y first
+    let first_seen_hook = Rc::clone(&first_seen);
+    let drop_bx = Rc::new(RefCell::new(Some(l_bx)));
+    let drop_by = Rc::new(RefCell::new(Some(l_by)));
+    let drop_bx_hook = Rc::clone(&drop_bx);
+    let drop_by_hook = Rc::clone(&drop_by);
+    let x_ptr = Arc::as_ptr(&x).cast::<()>() as usize;
+    let y_ptr = Arc::as_ptr(&y).cast::<()>() as usize;
+    let x0_ptr = Arc::as_ptr(&x0).cast::<()>() as usize;
+    let y0_ptr = Arc::as_ptr(&y0).cast::<()>() as usize;
+    let l_w: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _hook = on_held_of(move |w| {
+            let p = std::ptr::from_ref(w).cast::<()>() as usize;
+            if p == x_ptr && first_seen_hook.get() == 0 {
+                first_seen_hook.set(1);
+                drop(drop_by_hook.borrow_mut().take());
+            } else if p == y_ptr && first_seen_hook.get() == 0 {
+                first_seen_hook.set(2);
+                drop(drop_bx_hook.borrow_mut().take());
+            } else if (first_seen_hook.get() == 1 && p == y0_ptr)
+                || (first_seen_hook.get() == 2 && p == x0_ptr)
+            {
+                panic_any("fallback Held::of panic");
+            }
+        });
+        admitted.staffed(&lim_a, 0, (&l_w, &[id_w], None), Some(&s_full), &clock, t1);
+    }));
+    assert!(unwound.is_err(), "fallback read must unwind");
+    let first_is_x = first_seen.get() == 1;
+    assert!(first_seen.get() == 1 || first_seen.get() == 2);
+    let first_id = if first_is_x { id_x } else { id_y };
+    let first_rep = if first_is_x { &x_rep } else { &y_rep };
+    {
+        let kept = admitted.kept.lock();
+        assert!(
+            kept.workers[&(first_id, 0)].holds(first_rep)
+                && kept.workers[&(first_id, 0)].all_retired(),
+            "earlier survivor must not be partially committed before fallback read succeeds"
+        );
+    }
+
+    let t2 = t1 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&x, 0, &QueuedSample(0), t2);
+    monitor.apply_pushed_load(&y, 0, &QueuedSample(0), t2);
+    monitor.flush_pushed_for_test();
+    let s_idle = monitor.load_snapshot();
+    assert_eq!(admitted.reported(&s_idle, &clock, t2), 0);
+    assert!(
+        !lim_b.open(),
+        "publication must not open B on partially committed survivor while senders still holds retired binding"
+    );
+    assert!(
+        !lim_b.book(Part::default(), FIRST),
+        "publication must not count earlier survivor while senders still charges retired binding"
+    );
+    assert_kept_invariants(&admitted);
+
+    let t3 = t2 + Duration::from_secs(1);
+    admitted.staffed(&lim_a, 0, (&l_w, &[id_w], None), Some(&s_idle), &clock, t3);
+    {
+        let kept = admitted.kept.lock();
+        let (exp_x, exp_y) = if first_is_x { (&x, &y0) } else { (&x0, &y) };
+        assert!(kept.workers[&(id_x, 0)].holds(exp_x));
+        assert!(kept.workers[&(id_y, 0)].holds(exp_y));
+    }
+    let b_since_x = admitted
+        .member_of(&lim_b, 0, (id_x, 0))
+        .expect("B stands on X after recovery");
+    assert!(
+        admitted
+            .senders
+            .load()
+            .get(&(id_x, 0))
+            .is_some_and(|s| s.iter().any(|cur| Arc::ptr_eq(cur, &b_since_x))),
+        "senders must publish B's live Since for X after retry"
+    );
+    assert!(lim_b.open());
+    assert_kept_invariants(&admitted);
+    drop((drop_bx, drop_by, l_bx0, l_by0, l_w));
+}
+
+#[test]
+fn dropped_intermediate_survivors_preserve_placement_veto_on_fallback_panic() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "veto-chain",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("veto-chain");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let url = "http://veto-4:8000";
+    let a1 = ready_worker(url, MODEL);
+    a1.increment_load();
+    let a2 = ready_worker(url, MODEL);
+    let a3 = ready_worker(url, MODEL);
+    let a4 = ready_worker(url, MODEL);
+    let other = ready_worker("http://veto-4-other:8000", MODEL);
+    let (id_a, id_other) = (worker_id(&*a1), worker_id(&*other));
+
+    let l_a1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+    let l_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2)]);
+    let l_a3: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a3)]);
+    let l_a4: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a4)]);
+    let l_other: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+    for l in [&l_a1, &l_a2, &l_a3, &l_a4] {
+        admitted.staffed(&lim, 0, (l, &[id_a], None), None, &clock, t0);
+    }
+    admitted.staffed(&lim, 0, (&l_other, &[id_other], None), None, &clock, t0);
+    drop(l_a4);
+
+    let a1_ptr = Arc::as_ptr(&a1).cast::<()>() as usize;
+    let a2_ptr = Arc::as_ptr(&a2).cast::<()>() as usize;
+    let a3_ptr = Arc::as_ptr(&a3).cast::<()>() as usize;
+    let drop_a3 = RefCell::new(Some(l_a3));
+    let drop_a2 = RefCell::new(Some(l_a2));
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let order_hook = Rc::clone(&order);
+    let l_other2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _hook = on_held_of(move |w| {
+            let p = std::ptr::from_ref(w).cast::<()>() as usize;
+            if p == a3_ptr {
+                order_hook.borrow_mut().push(3u8);
+                drop(drop_a3.borrow_mut().take());
+            } else if p == a2_ptr {
+                order_hook.borrow_mut().push(2u8);
+                drop(drop_a2.borrow_mut().take());
+            } else if p == a1_ptr {
+                order_hook.borrow_mut().push(1u8);
+                panic_any("panic restoring A1");
+            }
+        });
+        admitted.staffed(&lim, 0, (&l_other2, &[id_other], None), None, &clock, t1);
+    }));
+    assert!(unwound.is_err(), "expected panic restoring A1");
+    assert_eq!(order.borrow().as_slice(), &[3, 2, 1]);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(true),
+        "dropping intermediate survivors before fallback panic must preserve placement veto for full A1"
+    );
+    assert_kept_invariants(&admitted);
+
+    let t2 = t1 + Duration::from_secs(1);
+    assert_eq!(admitted.swept(&clock, t2).1, 0);
+    assert!(admitted.kept.lock().workers[&(id_a, 0)].holds(&a1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(true)
+    );
+    a1.decrement_load();
+    let t3 = t2 + Duration::from_secs(1);
+    assert_eq!(admitted.swept(&clock, t3).1, 0);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(false)
+    );
+    assert_kept_invariants(&admitted);
+    drop((l_a1, l_other, l_other2));
+}
+
+#[test]
+fn successive_survivor_drops_during_reconcile_stay_linear_in_probes() {
+    const REGS: usize = 64;
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "linear-reconcile-drops",
+        (i32::MIN, -1),
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0), (CostTerm::InFlight, 1.0)],
+            5.0,
+            Some(&tally),
+        )],
+        enforce,
+        [0],
+    );
+    let lim = admitted
+        .load_limits(0, MODEL)
+        .expect("linear-reconcile-drops");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let url = "http://reconcile-drop-chain:8000";
+    let regs: Vec<Arc<dyn Worker>> = (0..REGS).map(|_| ready_worker(url, MODEL)).collect();
+    let id_k = worker_id(&*regs[0]);
+    let mut lists = Vec::with_capacity(REGS);
+    for w in &regs {
+        let l: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(w)]);
+        admitted.staffed(&lim, 0, (&l, &[id_k], None), None, &clock, t0);
+        lists.push(Some(l));
+    }
+
+    let rep = ready_worker(url, MODEL);
+    let z = ready_worker("http://reconcile-drop-z:8000", MODEL);
+    let id_z = worker_id(&*z);
+    let l_rep: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&rep), Arc::clone(&z)]);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|w| {
+            if w.url() == "http://reconcile-drop-z:8000" {
+                panic_any("seed unrecorded replacement over 64 registrations");
+            }
+        });
+        admitted.staffed(&lim, 0, (&l_rep, &[id_k, id_z], None), None, &clock, t0);
+    }));
+    assert!(unwound.is_err());
+
+    let ptrs: Vec<usize> = regs
+        .iter()
+        .map(|w| Arc::as_ptr(w).cast::<()>() as usize)
+        .collect();
+    let drop_lists = RefCell::new(lists);
+    let dropped = Rc::new(Cell::new(0usize));
+    let dropped_hook = Rc::clone(&dropped);
+    let fresh = ready_worker("http://reconcile-drop-fresh:8000", MODEL);
+    let id_fresh = worker_id(&*fresh);
+    let l_fresh: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh)]);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let probes = provenance_probes(|| {
+        let _hook = on_held_of(move |w| {
+            let p = std::ptr::from_ref(w).cast::<()>() as usize;
+            if let Some(idx) = ptrs.iter().position(|&q| q == p) {
+                if idx > 0 && drop_lists.borrow_mut()[idx].take().is_some() {
+                    dropped_hook.set(dropped_hook.get() + 1);
+                }
+            }
+        });
+        admitted.staffed(&lim, 0, (&l_fresh, &[id_fresh], None), None, &clock, t1);
+    });
+
+    assert_eq!(
+        dropped.get(),
+        REGS - 1,
+        "all 63 newer survivor lists must drop during Held::of"
+    );
+    assert!(
+        admitted.kept.lock().workers[&(id_k, 0)].holds(&regs[0]),
+        "oldest surviving registration must be restored"
+    );
+    assert!(
+        (REGS..=6 * REGS).contains(&probes),
+        "successive survivor drops across {REGS} registrations must stay linear ({REGS}..={}), got {probes} probes",
+        6 * REGS
+    );
+    assert_kept_invariants(&admitted);
+    drop((l_rep, l_fresh));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dropping_admission_list_during_other_survivor_rebind_does_not_regain_shared_worker() {
+    for with_idle_d in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let w_a = ready_worker("http://xy-shared-a:8000", "model-a");
+        let w_b = ready_worker("http://xy-shared-b:8000", "model-a");
+        let w_new = ready_worker("http://xy-shared-w:8000", "model-a");
+        let idle_d = ready_worker("http://xy-shared-d:8000", "model-a");
+        let (first, second) = if worker_id(&*w_a) < worker_id(&*w_b) {
+            (w_a, w_b)
+        } else {
+            (w_b, w_a)
+        };
+        let (id_x, id_y, id_w, id_d) = (
+            worker_id(&*first),
+            worker_id(&*second),
+            worker_id(&*w_new),
+            worker_id(&*idle_d),
+        );
+        let (x_url, y_url) = (first.url().to_string(), second.url().to_string());
+        for w in [&first, &second, &w_new, &idle_d] {
+            assert!(registry.register(Arc::clone(w)).is_some());
+        }
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        for w in [&first, &second, &w_new] {
+            monitor.apply_pushed_load(w, 0, &QueuedSample(6), t0);
+        }
+        monitor.apply_pushed_load(&idle_d, 0, &QueuedSample(0), t0);
+        monitor.flush_pushed_for_test();
+        let s_full = monitor.load_snapshot();
+
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let mut admitted = Admitted::new(2);
+        for (idx, name) in [(0, "xy-a"), (1, "xy-b")] {
+            admitted.admit(
+                name,
+                (i32::MIN, -1),
+                vec![load_limit(
+                    &[
+                        (QUEUED, 1.0),
+                        (CostTerm::SentRequests, 1.0),
+                        (CostTerm::InFlight, 1.0),
+                    ],
+                    5.0,
+                    Some(&tally),
+                )],
+                enforce,
+                [idx],
+            );
+        }
+        let lim_a = admitted.load_limits(0, "model-a").expect("xy-a");
+        let lim_b = admitted.load_limits(1, "model-b").expect("xy-b");
+
+        let l_ax: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&first)]);
+        let (l_ay, ay_ids): (Arc<[Arc<dyn Worker>]>, Vec<WorkerId>) = if with_idle_d {
+            (
+                Arc::from([Arc::clone(&second), Arc::clone(&idle_d)]),
+                vec![id_y, id_d],
+            )
+        } else {
+            (Arc::from([Arc::clone(&second)]), vec![id_y])
+        };
+        let l_by: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&second)]);
+
+        admitted.staffed(&lim_a, 0, (&l_ax, &[id_x], None), Some(&s_full), &clock, t0);
+        admitted.staffed(&lim_a, 0, (&l_ay, &ay_ids, None), Some(&s_full), &clock, t0);
+        // B lists Y AFTER A so B's list is Y's witness when A's only Y list drops.
+        admitted.staffed(&lim_b, 0, (&l_by, &[id_y], None), Some(&s_full), &clock, t0);
+
+        let x_rep = ready_worker(&x_url, "model-a");
+        let y_rep = ready_worker(&y_url, "model-a");
+        let z = ready_worker("http://xy-shared-z:8000", "model-a");
+        let id_z = worker_id(&*z);
+        let l_rep: Arc<[Arc<dyn Worker>]> =
+            Arc::from([Arc::clone(&x_rep), Arc::clone(&y_rep), Arc::clone(&z)]);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _hook = on_join_runtime_state(|w| {
+                if w.url() == "http://xy-shared-z:8000" {
+                    panic_any("interrupt replacement join at Z runtime_state");
+                }
+            });
+            admitted.staffed(
+                &lim_a,
+                0,
+                (&l_rep, &[id_x, id_y, id_z], None),
+                Some(&s_full),
+                &clock,
+                t0,
+            );
+        }));
+        assert!(unwound.is_err());
+
+        let t1 = t0 + Duration::from_secs(1);
+        monitor.apply_pushed_load(&second, 0, &QueuedSample(0), t1);
+        monitor.flush_pushed_for_test();
+        let s_idle = monitor.load_snapshot();
+
+        let drop_ay = RefCell::new(Some(l_ay));
+        let hook_x_url = x_url.clone();
+        let l_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+        {
+            let _hook = on_held_of(move |w| {
+                if w.url() == hook_x_url {
+                    drop(drop_ay.borrow_mut().take());
+                }
+            });
+            admitted.staffed(
+                &lim_a,
+                0,
+                (&l_new, &[id_w], None),
+                Some(&s_idle),
+                &clock,
+                t1,
+            );
+        }
+
+        assert!(
+            admitted.member_of(&lim_a, 0, (id_y, 0)).is_none(),
+            "A must not regain shared Y after A's only Y list drops during X's restoration (with_idle_d={with_idle_d})"
+        );
+        assert!(
+            admitted.member_of(&lim_b, 0, (id_y, 0)).is_some(),
+            "B must keep shared Y through its live witness (with_idle_d={with_idle_d})"
+        );
+        assert!(
+            !lim_a.open(),
+            "A's latch must stay closed after losing its only Y list (with_idle_d={with_idle_d})"
+        );
+        assert!(
+            !lim_a.book(Part::default(), FIRST),
+            "A must not book idle Y after losing its only Y list (with_idle_d={with_idle_d})"
+        );
+        assert!(lim_b.open());
+        assert!(lim_b.book(Part::default(), FIRST));
+        if with_idle_d {
+            assert!(
+                !admitted.kept.lock().workers.contains_key(&(id_d, 0)),
+                "idle D on A's dropped Y list must also be retired"
+            );
+        }
+        assert_kept_invariants(&admitted);
+        drop((l_ax, l_by, l_new, l_rep));
     }
 }
