@@ -28,6 +28,9 @@ use crate::{
 
 thread_local! {
     static AT_THE_LOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static AT_BEFORE_CLAIM: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static AT_THE_CLAIM: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static AT_BEFORE_CLEAR_STALE: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn run_the_look_step() {
@@ -39,6 +42,57 @@ pub(crate) fn run_the_look_step() {
 pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
     let mut step = Some(step);
     AT_THE_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if let Some(step) = step.take() {
+                step();
+            }
+        }));
+    });
+}
+
+pub(crate) fn run_before_claim_step() {
+    if let Some(mut step) = AT_BEFORE_CLAIM.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_before_claim(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    AT_BEFORE_CLAIM.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if let Some(step) = step.take() {
+                step();
+            }
+        }));
+    });
+}
+
+pub(crate) fn run_the_claim_step() {
+    if let Some(mut step) = AT_THE_CLAIM.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_claim(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    AT_THE_CLAIM.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if let Some(step) = step.take() {
+                step();
+            }
+        }));
+    });
+}
+
+pub(crate) fn run_before_clear_stale_step() {
+    if let Some(mut step) = AT_BEFORE_CLEAR_STALE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_before_clear_stale(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    AT_BEFORE_CLEAR_STALE.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
             if let Some(step) = step.take() {
                 step();

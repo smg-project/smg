@@ -40,7 +40,7 @@ impl DirtyPage {
     fn clear(&self, offset: usize) {
         self.words[offset >> 6].fetch_and(!(1_u64 << (offset & 63)), SeqCst);
     }
-    fn drain(&self, base: usize, visit: &mut impl FnMut(usize)) {
+    fn drain_while(&self, base: usize, visit: &mut impl FnMut(usize) -> bool) -> bool {
         if self.summary.load(SeqCst) != 0 {
             let mut summary = self.summary.swap(0, SeqCst);
             while summary != 0 {
@@ -48,11 +48,16 @@ impl DirtyPage {
                 summary &= summary - 1;
                 let mut bits = self.words[word].swap(0, SeqCst);
                 while bits != 0 {
-                    visit(base + (word << 6) + bits.trailing_zeros() as usize);
+                    if !visit(base + (word << 6) + bits.trailing_zeros() as usize) {
+                        self.words[word].fetch_or(bits, SeqCst);
+                        self.summary.fetch_or((1_u64 << word) | summary, SeqCst);
+                        return true;
+                    }
                     bits &= bits - 1;
                 }
             }
         }
+        false
     }
 }
 
@@ -64,21 +69,21 @@ struct Overflow {
 }
 
 #[derive(Debug)]
-struct Dirty {
+pub(super) struct Dirty {
     inline: DirtyPage,
     overflowed: AtomicBool,
     overflow: ArcSwapOption<Overflow>,
 }
 
 impl Dirty {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inline: DirtyPage::new(),
             overflowed: AtomicBool::new(false),
             overflow: ArcSwapOption::empty(),
         }
     }
-    fn ensure_slot(&self, slot: u32) {
+    pub(super) fn ensure_slot(&self, slot: u32) {
         let idx = slot as usize;
         if idx < PAGE_SLOTS || slot == NO_SLOT {
             return;
@@ -107,7 +112,7 @@ impl Dirty {
         })));
     }
     #[inline(always)]
-    fn mark(&self, slot: u32) {
+    pub(super) fn mark(&self, slot: u32) {
         let idx = slot as usize;
         if idx < PAGE_SLOTS {
             self.inline.mark(idx);
@@ -141,7 +146,7 @@ impl Dirty {
             }
         }
     }
-    fn clear(&self, slot: u32) {
+    pub(super) fn clear(&self, slot: u32) {
         let idx = slot as usize;
         if idx < PAGE_SLOTS {
             self.inline.clear(idx);
@@ -153,22 +158,29 @@ impl Dirty {
             }
         }
     }
-    fn drain(&self, mut visit: impl FnMut(usize)) {
-        self.inline.drain(0, &mut visit);
+    pub(super) fn drain_while(&self, mut visit: impl FnMut(usize) -> bool) -> bool {
+        if self.inline.drain_while(0, &mut visit) {
+            return true;
+        }
         if self.overflowed.load(SeqCst) && self.overflowed.swap(false, SeqCst) {
             let overflow = self.overflow.load();
-            if let Some(o) = overflow.as_deref() {
-                o.root.drain(0, &mut |group_idx| {
-                    if let Some(group) = o.groups.get(group_idx) {
-                        group.drain(group_idx * PAGE_SLOTS, &mut |page_idx| {
-                            if let Some(page) = o.pages.get(page_idx) {
-                                page.drain((page_idx + 1) * PAGE_SLOTS, &mut visit);
-                            }
-                        });
-                    }
-                });
+            let more = overflow.as_deref().is_some_and(|o| {
+                o.root.drain_while(0, &mut |g| {
+                    o.groups.get(g).is_none_or(|grp| {
+                        !grp.drain_while(g * PAGE_SLOTS, &mut |p| {
+                            o.pages
+                                .get(p)
+                                .is_none_or(|pg| !pg.drain_while((p + 1) * PAGE_SLOTS, &mut visit))
+                        })
+                    })
+                })
+            });
+            if more {
+                self.overflowed.store(true, SeqCst);
+                return true;
             }
         }
+        false
     }
 }
 
@@ -243,10 +255,11 @@ impl Sizing {
         }
     }
     fn drain_dirty(&self, g: &Inner) {
-        self.dirty.drain(|slot| {
+        let _ = self.dirty.drain_while(|slot| {
             if let Some((load, _)) = g.members.get(slot).and_then(Option::as_ref) {
                 self.refresh_load(u32::try_from(slot).unwrap_or(NO_SLOT), load);
             }
+            true
         });
     }
     pub(super) fn members(&self) -> Members<'_> {

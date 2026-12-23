@@ -27,11 +27,11 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::LimitAmount,
+        decision::{LimitAmount, Target},
         framework::admission::{
             at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
             at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
-            on_worker_load,
+            on_worker_load, Part,
         },
         in_process::{
             single::tests::lending,
@@ -8468,9 +8468,10 @@ async fn recheck_unobservable_in_flight_skips_unrelated_models_and_duplicate_ran
         2,
         "4-rank unobservable worker must still be rechecked once on stale recovery"
     );
-    assert!(
-        a_obs_reads.load(Ordering::SeqCst) >= 1,
-        "observable worker on model-a must be rejudged when stale_gen != 0"
+    assert_eq!(
+        a_obs_reads.load(Ordering::SeqCst),
+        0,
+        "untouched observable worker on model-a must not be scanned on room-level stale mark"
     );
     assert_eq!(
         b_reads.load(Ordering::SeqCst),
@@ -8481,6 +8482,27 @@ async fn recheck_unobservable_in_flight_skips_unrelated_models_and_duplicate_ran
         !room_a.unbooking_closed(),
         "stale recovery must clear stale flag"
     );
+
+    // Rolling back an observable booking marks that exact member stale and rejudges only it.
+    let obs_target = Target {
+        position: 1,
+        id: worker_id(&*obs_a),
+        dp_rank: 0,
+        pair: None,
+    };
+    assert!(admitted.record(Key::Seed(99), &room_a, Part::default(), FIRST, &obs_target));
+    admitted.rollback_unbook(Key::Seed(99), FIRST);
+    a_unobs_reads.store(0, Ordering::SeqCst);
+    a_obs_reads.store(0, Ordering::SeqCst);
+    b_reads.store(0, Ordering::SeqCst);
+    let _ = admitted.recheck_unobservable_in_flight(&room_a);
+    assert_eq!(a_unobs_reads.load(Ordering::SeqCst), 2);
+    assert!(
+        a_obs_reads.load(Ordering::SeqCst) >= 1,
+        "rolled-back observable worker on model-a must be rejudged"
+    );
+    assert_eq!(b_reads.load(Ordering::SeqCst), 0);
+    assert!(!room_a.unbooking_closed());
 }
 
 #[tokio::test]

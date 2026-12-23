@@ -66,6 +66,7 @@ mod refusal_block;
 mod signals;
 mod sized;
 mod smallest_first;
+mod stale_rollback;
 
 /// The first binding enforces `batch` for all negative priorities.
 fn holding(

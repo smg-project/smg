@@ -227,18 +227,19 @@ impl Booking<'_> {
             held: false,
         };
         if let Some(admitted) = admitted {
-            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+            let _ = admitted.recheck_stale_bounded(load_limits, false);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
         let Some(model) = self.turn.take() else {
             return;
         };
         let released = load_limits.unbook_quiet(self.pools);
-        if let Some(admitted) = admitted {
-            let _ = admitted.recheck_unobservable_in_flight(load_limits);
-        }
+        let more = admitted.is_some_and(|a| a.recheck_stale_bounded(load_limits, false).1);
         let lifted = hold.finish();
-        if (released || lifted || load_limits.reads_in_flight()) && load_limits.has_waiters() {
+        if let Some(a) = admitted.filter(|_| more && load_limits.has_pending_stale()) {
+            a.schedule_stale_room(load_limits);
+        } else if (released || lifted || load_limits.reads_in_flight()) && load_limits.has_waiters()
+        {
             own.wake_one(own.document, load_limits, &model);
         }
         self.finish_paid(false);

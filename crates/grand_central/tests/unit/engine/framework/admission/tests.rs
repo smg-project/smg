@@ -54,6 +54,7 @@ mod ranks;
 mod restate_panics;
 mod shared;
 mod signals;
+mod stale_rollback;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
@@ -64,7 +65,21 @@ const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
+impl LoadLimits {
+    pub(crate) fn stale_reconcile_is_locked(&self) -> bool {
+        self.stale.reconcile.is_locked()
+    }
+}
+
 impl Admitted {
+    pub(crate) fn kept_is_locked(&self) -> bool {
+        self.kept.is_locked()
+    }
+
+    pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
+        self.recheck_stale(load_limits, usize::MAX, false).0
+    }
+
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,

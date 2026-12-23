@@ -656,6 +656,7 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    pub(super) stale: StaleMembers,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
 }
@@ -669,7 +670,7 @@ impl LoadLimits {
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
-        of: (&str, &Weak<Self>),
+        of: (&str, &Weak<Self>, &Arc<StaleQueue>),
     ) -> Self {
         let every = hold.entries.every_level();
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -737,6 +738,7 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            stale: StaleMembers::new(Arc::clone(of.2)),
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
         }
@@ -770,8 +772,7 @@ impl LoadLimits {
     pub(crate) fn mark_unobservable_stale(&self) {
         let mut cur = self.unobservable_stale.load(SeqCst);
         loop {
-            let next = cur.wrapping_add(1);
-            let next = if next == 0 { 1 } else { next };
+            let next = (cur & !STALE_PENDING).wrapping_add(STALE_EPOCH_STEP) | STALE_PENDING;
             match self
                 .unobservable_stale
                 .compare_exchange_weak(cur, next, SeqCst, SeqCst)
@@ -783,20 +784,31 @@ impl LoadLimits {
         self.latched();
     }
 
+    pub(crate) fn has_pending_stale(&self) -> bool {
+        self.unobservable_stale.load(SeqCst) & STALE_PENDING != 0
+            || self.stale.claims.load(SeqCst) != 0
+    }
     #[inline(always)]
     pub(crate) fn unbooking_closed(&self) -> bool {
-        self.unbooking.load(SeqCst) != 0 || self.unobservable_stale.load(SeqCst) != 0
+        self.unbooking.load(SeqCst) != 0 || self.has_pending_stale()
     }
 
     #[inline(always)]
     fn unobservable_stale_gen(&self) -> u64 {
-        self.unobservable_stale.load(SeqCst)
+        let cur = self.unobservable_stale.load(SeqCst);
+        if cur & STALE_PENDING == 0 {
+            return 0;
+        }
+        cur
     }
 
     fn clear_unobservable_stale(&self, expected: u64) -> bool {
+        if expected & STALE_PENDING == 0 {
+            return false;
+        }
         if self
             .unobservable_stale
-            .compare_exchange(expected, 0, SeqCst, SeqCst)
+            .compare_exchange(expected, expected & !STALE_PENDING, SeqCst, SeqCst)
             .is_ok()
         {
             self.latched();
@@ -808,7 +820,101 @@ impl LoadLimits {
 
     #[inline]
     pub(crate) fn needs_unobservable_recheck(&self) -> bool {
-        self.unobservable_in_flight.load(Acquire) != 0 || self.unobservable_stale.load(Acquire) != 0
+        self.unobservable_in_flight.load(Acquire) != 0
+            || self.unobservable_stale.load(Acquire) & STALE_PENDING != 0
+    }
+
+    pub(super) fn mark_stale_member(&self, slot: u32) {
+        self.stale.dirty.mark(slot);
+        self.mark_unobservable_stale();
+    }
+
+    fn claim_stale<'a>(&self, since: &'a Since, p: &'a mut DeferredPayloads) -> RestoreStale<'a> {
+        let mut notify = false;
+        let mut released_last = false;
+        let claimed = since.stale_pending.load(SeqCst) && {
+            #[cfg(test)]
+            tests::look::run_before_claim_step();
+            self.stale.claims.fetch_add(1, SeqCst);
+            #[cfg(test)]
+            tests::look::run_the_claim_step();
+            let took = since.stale_pending.swap(false, SeqCst);
+            if took {
+                let slot = since.stale_slot.load(Acquire);
+                if slot != sizing::NO_SLOT {
+                    self.stale.dirty.clear(slot);
+                }
+                notify = true;
+            } else {
+                released_last = self.stale.claims.fetch_sub(1, SeqCst) == 1;
+                notify = released_last;
+            }
+            took
+        };
+        RestoreStale {
+            since,
+            claimed,
+            released_last,
+            notify,
+            payloads: p,
+        }
+    }
+
+    fn reconcile_stale(
+        &self,
+        (known, budget, notify): (Option<u64>, usize, bool),
+        p: &mut DeferredPayloads,
+    ) -> (bool, bool, bool) {
+        let stale = || known.unwrap_or_else(|| self.unobservable_stale_gen());
+        if stale() == 0 {
+            return (false, false, false);
+        }
+        let _guard = if budget == usize::MAX {
+            self.stale.reconcile.lock()
+        } else if let Some(guard) = self.stale.reconcile.try_lock() {
+            guard
+        } else {
+            self.stale.queue.queue(self);
+            notify.then(|| p.wake_stale(&self.stale.queue));
+            return (false, true, true);
+        };
+        let stale_gen = stale();
+        if stale_gen == 0 {
+            return (false, false, false);
+        }
+        let (drained, has_more) = self.stale.drain_up_to(budget, known.is_some());
+        let mut restore = RestoreDirty {
+            drained: &drained,
+            done: 0,
+        };
+        let (mut reopened, mut deferred) = (false, false);
+        for (idx, since) in drained.iter().enumerate() {
+            let (woke, was_deferred) = since.stabilize_checked(true);
+            reopened |= woke;
+            if was_deferred {
+                let slot = since.stale_slot.load(Acquire);
+                if slot != sizing::NO_SLOT {
+                    since.stale_pending.store(true, SeqCst);
+                    self.stale.dirty.mark(slot);
+                    deferred = true;
+                }
+            }
+            restore.done = idx + 1;
+        }
+        let more = has_more || deferred || self.stale.claims.load(SeqCst) != 0;
+        #[cfg(test)]
+        tests::look::run_before_clear_stale_step();
+        reopened |= !more && self.clear_unobservable_stale(stale_gen);
+        if !more && self.unobservable_stale_gen() == 0 {
+            return (reopened, false, false);
+        }
+        self.stale.queue.queue(self);
+        let odd = |s: &Arc<Since>| s.load.restating.load(SeqCst) & 1 != 0;
+        let wake = self.stale.claims.load(SeqCst) == 0 && !(deferred && drained.iter().any(odd));
+        if notify && wake {
+            p.wake_stale(&self.stale.queue);
+        }
+        (reopened, true, wake)
     }
 
     fn unobservable_joined(&self) {
@@ -1097,6 +1203,143 @@ impl Drop for LoadLimits {
     }
 }
 
+const STALE_PENDING: u64 = 1;
+const STALE_EPOCH_STEP: u64 = 2;
+const STALE_PLACEMENT_BUDGET: usize = 1;
+#[derive(Debug, Default)]
+struct StaleSlots {
+    members: Vec<Option<Weak<Since>>>,
+    free: Vec<u32>,
+}
+#[derive(Debug, Default)]
+pub(super) struct StaleQueue {
+    pub(super) rooms: Mutex<Vec<Weak<LoadLimits>>>,
+    has: AtomicBool,
+    wake: OnceLock<InFlightWake>,
+}
+impl StaleQueue {
+    fn queue(&self, limits: &LoadLimits) {
+        let mut rooms = self.rooms.lock();
+        if !limits.stale.queued.swap(true, SeqCst) {
+            rooms.push(Weak::clone(&limits.listing));
+            self.has.store(true, SeqCst);
+        }
+    }
+    fn wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            (wake.wake)();
+        }
+    }
+}
+/// Exact per-room rollback-stale membership index; marking is lock-free and allocation-free.
+#[derive(Debug)]
+pub(super) struct StaleMembers {
+    dirty: sizing::Dirty,
+    slots: Mutex<StaleSlots>,
+    reconcile: Mutex<()>,
+    claims: AtomicU32,
+    queued: AtomicBool,
+    queue: Arc<StaleQueue>,
+}
+impl StaleMembers {
+    fn new(queue: Arc<StaleQueue>) -> Self {
+        Self {
+            dirty: sizing::Dirty::new(),
+            slots: Mutex::default(),
+            reconcile: Mutex::new(()),
+            claims: AtomicU32::new(0),
+            queued: AtomicBool::new(false),
+            queue,
+        }
+    }
+    fn register(&self, since: Weak<Since>) -> u32 {
+        let mut g = self.slots.lock();
+        if let Some(slot) = g.free.pop() {
+            self.dirty.clear(slot);
+            g.members[slot as usize] = Some(since);
+            return slot;
+        }
+        let slot = u32::try_from(g.members.len()).unwrap_or(sizing::NO_SLOT);
+        if slot != sizing::NO_SLOT {
+            self.dirty.ensure_slot(slot);
+            g.members.push(Some(since));
+        }
+        slot
+    }
+    pub(super) fn unregister(&self, slot: u32, since: &Since) {
+        if slot != sizing::NO_SLOT {
+            let (mut g, idx) = (self.slots.lock(), slot as usize);
+            let cur = g.members.get(idx).and_then(Option::as_ref);
+            if cur.is_some_and(|w| std::ptr::eq(w.as_ptr(), since)) {
+                g.members[idx] = None;
+                self.dirty.clear(slot);
+                g.free.push(slot);
+            }
+        }
+    }
+    fn drain_up_to(&self, budget: usize, skip_unobs: bool) -> (Vec<Arc<Since>>, bool) {
+        let (g, mut out, mut scanned) = (self.slots.lock(), Vec::new(), 0usize);
+        let cap = budget.saturating_mul(8).max(budget);
+        let more = self.dirty.drain_while(|slot| {
+            if out.len() >= budget || scanned >= cap {
+                return false;
+            }
+            scanned += 1;
+            if let Some(since) = g.members.get(slot).and_then(|m| m.as_ref()?.upgrade()) {
+                if since.stale_pending.swap(false, SeqCst) && !(skip_unobs && since.unobservable) {
+                    out.push(since);
+                }
+            }
+            true
+        });
+        (out, more)
+    }
+}
+struct RestoreDirty<'a> {
+    drained: &'a [Arc<Since>],
+    done: usize,
+}
+impl Drop for RestoreDirty<'_> {
+    fn drop(&mut self) {
+        self.drained[self.done..]
+            .iter()
+            .for_each(|s| s.mark_stale());
+    }
+}
+struct RestoreStale<'a> {
+    since: &'a Since,
+    claimed: bool,
+    released_last: bool,
+    notify: bool,
+    payloads: &'a mut DeferredPayloads,
+}
+impl RestoreStale<'_> {
+    fn disarm(&mut self) {
+        if self.claimed {
+            self.claimed = false;
+            self.released_last |= self.since.load_limits.stale.claims.fetch_sub(1, SeqCst) == 1;
+        }
+    }
+}
+impl Drop for RestoreStale<'_> {
+    fn drop(&mut self) {
+        let limits = &self.since.load_limits;
+        if self.claimed {
+            self.since.mark_stale();
+            self.disarm();
+        }
+        if (self.notify || self.since.load.rejudge.load(SeqCst))
+            && limits.unobservable_stale_gen() != 0
+        {
+            limits.stale.queue.queue(limits);
+            self.payloads.wake_stale(&limits.stale.queue);
+        } else if self.released_last {
+            limits.latched();
+            limits.owe();
+        }
+    }
+}
+
 /// A member, its sender tables and its bookings can all keep writing the same state.
 /// Departure waits for none of them.
 #[derive(Debug)]
@@ -1110,6 +1353,8 @@ pub(super) struct Since {
     load: Arc<WorkerLoad>,
     unobservable: bool,
     sizing_slot: AtomicU32,
+    stale_slot: AtomicU32,
+    stale_pending: AtomicBool,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
@@ -1669,6 +1914,10 @@ impl Drop for Member {
                 sizing.unregister(slot, &self.since.load);
             }
         }
+        let stale_slot = self.since.stale_slot.swap(sizing::NO_SLOT, SeqCst);
+        if stale_slot != sizing::NO_SLOT {
+            self.load_limits.stale.unregister(stale_slot, &self.since);
+        }
         if self.unobservable {
             self.load_limits.unobservable_left();
         }
@@ -1677,18 +1926,30 @@ impl Drop for Member {
 
 type Key = (WorkerId, u16);
 
-/// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
+/// Panic payloads and deferred stale wakes; declare before locks so drops and wakes run unlocked.
 #[derive(Default)]
 pub(super) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
+    stale_wake: Option<Arc<StaleQueue>>,
 }
-
+impl DeferredPayloads {
+    fn wake_stale(&mut self, queue: &Arc<StaleQueue>) {
+        self.stale_wake.get_or_insert_with(|| Arc::clone(queue));
+    }
+}
 impl Drop for DeferredPayloads {
     #[inline]
     fn drop(&mut self) {
         if !self.payloads.is_empty() {
             release_all(self.payloads.drain(..));
+        }
+        if let Some(queue) = self.stale_wake.take() {
+            if thread::panicking() {
+                contained(|| queue.wake());
+            } else {
+                queue.wake();
+            }
         }
     }
 }
@@ -2017,6 +2278,7 @@ impl Held {
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
+            let mut restore_stale = load_limits.claim_stale(since, payloads);
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.row.source != SignalSource::None)
@@ -2215,8 +2477,10 @@ impl Held {
             }
             let (mut cleared, mut gained) = since.restated(was, is);
             drop(judging);
+            restore_stale.disarm();
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
+            restore_stale.notify |= recheck;
             let wake_recheck = recheck && sized_pool;
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
@@ -2246,6 +2510,7 @@ impl Held {
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
             }
+            drop(restore_stale);
             if (cleared
                 || gained
                 || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
@@ -2390,6 +2655,8 @@ impl Held {
                         load,
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
+                        stale_slot: AtomicU32::new(sizing::NO_SLOT),
+                        stale_pending: AtomicBool::new(false),
                         last_unobservable_in_flight: AtomicI64::new(0),
                     });
                     (since, None)
@@ -2402,6 +2669,11 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            if resumed_key.is_some() {
+                since.stale_pending.store(false, SeqCst);
+            }
+            let stale_slot = load_limits.stale.register(Arc::downgrade(&since));
+            since.stale_slot.store(stale_slot, SeqCst);
             if resumed_key.is_some() {
                 since.reactivate();
             }
@@ -3055,6 +3327,7 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
+    stale: OnceLock<Arc<StaleQueue>>,
 }
 
 impl Drop for Admitted {
@@ -3098,6 +3371,7 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            stale: OnceLock::new(),
         }
     }
 
@@ -3119,6 +3393,16 @@ impl Admitted {
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
+    }
+    pub(crate) fn share_stale_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.stale_queue().wake.set(InFlightWake { id: 0, wake });
+    }
+    fn stale_queue(&self) -> &Arc<StaleQueue> {
+        self.stale.get_or_init(Arc::default)
+    }
+    #[cfg(test)]
+    pub(crate) fn has_stale_rooms(&self) -> bool {
+        self.stale.get().is_some_and(|s| s.has.load(SeqCst))
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -3469,7 +3753,7 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
-                (model, own),
+                (model, own, self.stale_queue()),
             )
         };
         let load_limits = Arc::new_cyclic(made);
@@ -3681,13 +3965,47 @@ impl Admitted {
         self.kept.is_locked()
     }
 
-    /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
-    /// latch publication to serialize with restates.
-    pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
+    /// Reconciles rollback-stale members in O(1); locks `kept` only for unobservable rooms.
+    pub(crate) fn recheck_stale_bounded(&self, limits: &LoadLimits, notify: bool) -> (bool, bool) {
+        let (reopened, more, _) = self.recheck_stale(limits, STALE_PLACEMENT_BUDGET, notify);
+        (reopened, more)
+    }
+    pub(crate) fn recheck_stale_deferred(&self, limits: &LoadLimits) -> bool {
+        self.recheck_stale(limits, STALE_PLACEMENT_BUDGET, false).2
+    }
+    pub(crate) fn schedule_stale_room(&self, limits: &LoadLimits) {
+        let queue = self.stale_queue();
+        queue.queue(limits);
+        queue.wake();
+    }
+    pub(crate) fn reconcile_pending_stale(&self) -> bool {
+        let Some(stale) = self.stale.get().filter(|s| s.has.load(SeqCst)) else {
+            return false;
+        };
+        let mut rooms = stale.rooms.lock();
+        stale.has.store(false, SeqCst);
+        let queued = std::mem::take(&mut *rooms);
+        drop(rooms);
+        let mut reopened = false;
+        for room in queued.into_iter().filter_map(|w| w.upgrade()) {
+            room.stale.queued.store(false, SeqCst);
+            reopened |= self.recheck_stale(&room, usize::MAX, true).0;
+        }
+        reopened | self.takes_owed()
+    }
+    fn recheck_stale(
+        &self,
+        load_limits: &LoadLimits,
+        budget: usize,
+        notify: bool,
+    ) -> (bool, bool, bool) {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
         let mut payloads = DeferredPayloads::default();
-        let _load_defer = LoadDefer::enter(&mut payloads);
+        let mut defer = LoadDefer::enter(&mut payloads);
+        if load_limits.unobservable_in_flight.load(Acquire) == 0 {
+            return load_limits.reconcile_stale((None, budget, notify), defer.sink());
+        }
         let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
@@ -3696,18 +4014,10 @@ impl Admitted {
                 reopened |= since.recheck_unobservable();
             }
         }
-        if stale_gen != 0 {
-            let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
-            for held in kept.workers.values() {
-                for m in held.of.iter().filter(stale) {
-                    reopened |= m.since.rejudged();
-                }
-            }
-        }
-        if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
-            reopened = true;
-        }
-        reopened
+        let (stale_reopened, more, wake) =
+            load_limits.reconcile_stale((Some(stale_gen), budget, notify), defer.sink());
+        drop(kept);
+        (reopened | stale_reopened, more, wake)
     }
 
     pub(crate) fn reported(
@@ -4397,6 +4707,7 @@ impl Admitted {
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
+        drop(payloads);
         (reopened_for_waiters | self.takes_owed(), faults)
     }
 
@@ -5007,6 +5318,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
+    look::{at_before_claim, at_before_clear_stale, at_the_claim},
     on_set_step,
 };
 

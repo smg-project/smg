@@ -677,15 +677,24 @@ impl Since {
         self.rejudged();
     }
 
-    /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
-    /// capacity stale.
+    /// Unwind-safe for non-`load()` rollback: uses only atomics and records this member stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
-        self.load_limits.mark_unobservable_stale();
+        if self.load.over.load(SeqCst) & RETIRED == 0 {
+            self.mark_stale();
+        }
         self.mark_sizing_dirty();
+    }
+
+    pub(super) fn mark_stale(&self) {
+        let slot = self.stale_slot.load(Acquire);
+        if slot != super::sizing::NO_SLOT {
+            self.stale_pending.store(true, SeqCst);
+            self.load_limits.mark_stale_member(slot);
+        }
     }
 
     #[inline(always)]
@@ -931,6 +940,10 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        self.stabilize_checked(notify_resized).0
+    }
+
+    pub(super) fn stabilize_checked(&self, notify_resized: bool) -> (bool, bool) {
         #[cfg(test)]
         super::tests::run_the_wait_step(
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
@@ -940,11 +953,13 @@ impl Since {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
+        let mut deferred_restate = false;
         let live = self.load.live_worker.is_some() || self.has_sends();
         let reads_full = loop {
             let step = self.rejudged_step(notify, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
+                deferred_restate = true;
                 break step.reads_full;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
@@ -967,10 +982,11 @@ impl Since {
         if flushed || (net_cleared != 0 && !enforced) {
             self.load_limits.latched();
             self.load_limits.owe();
-            return true;
+            return (true, deferred_restate);
         }
         // A net clear that reopened no level can still let a smaller sized ticket fit.
-        net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool)
+        let fits = net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool);
+        (fits, deferred_restate)
     }
 
     fn rejudged_step(
@@ -1155,6 +1171,7 @@ impl Since {
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
+        self.stale_pending.store(false, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
         self.memberships.store(2, SeqCst);
     }
@@ -1171,6 +1188,10 @@ impl Since {
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        let stale_slot = self.stale_slot.swap(super::sizing::NO_SLOT, SeqCst);
+        if stale_slot != super::sizing::NO_SLOT {
+            self.load_limits.stale.unregister(stale_slot, self);
+        }
     }
 }
 

@@ -2123,7 +2123,10 @@ fn recheck_unobservable_live_load_panic_payload_drops_after_kept_unlocks() {
     );
 
     // Part B: stale observable member rejudge inside `recheck_unobservable_in_flight`.
-    limits.mark_unobservable_stale();
+    admitted
+        .member_of(&limits, 0, (ids[1], 0))
+        .expect("w1 member")
+        .unpicked_without_rejudge(Part::default(), 0, false);
     armed.store(true, SeqCst);
     saw_locked.store(false, SeqCst);
     reentered.store(0, SeqCst);
