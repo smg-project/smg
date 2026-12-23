@@ -544,3 +544,46 @@ fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
     assert_eq!(after_merge.len(), owners);
     assert!(after_merge["http://split-pin-1:8000"] > before_merge_owner);
 }
+
+#[test]
+fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
+    let owners = 128usize;
+    let prefix: Vec<u32> = (0..16).collect();
+    let child: Vec<u32> = (0..32).collect();
+    let setup = |with_child: bool| {
+        let tree = TokenTree::new();
+        for i in 0..owners {
+            tree.insert_tokens(&prefix, &format!("http://evict-pin-{i}:8000"));
+        }
+        if with_child {
+            tree.insert_tokens(&child, "http://evict-pin-0:8000");
+        }
+        tree
+    };
+
+    let leaf_tree = setup(false);
+    let leaf_target = leaf_tree.total_token_size() - 1;
+    let (_, leaf_large) = counted(|| leaf_tree.evict_tenant_by_size(leaf_target));
+
+    let internal_tree = setup(true);
+    let internal_target = internal_tree.total_token_size() - 1;
+    let (_, internal_large) = counted(|| internal_tree.evict_tenant_by_size(internal_target));
+    assert_eq!(
+        internal_large, leaf_large,
+        "128-owner internal eviction made {internal_large} large allocs vs {leaf_large} for leaf"
+    );
+
+    let demote_tree = setup(false);
+    for i in 1..owners {
+        demote_tree.remove_tenant_all(&format!("http://evict-pin-{i}:8000").into());
+    }
+    let (demoted_calls, demoted_large) = counted(|| {
+        let res = demote_tree.match_prefix_with_counts(&prefix);
+        assert_eq!(res.matched_tenants.len(), 1);
+        assert_eq!(res.matched_tenants[0].as_ref(), "http://evict-pin-0:8000");
+    });
+    assert!(
+        demoted_calls <= 1 && demoted_large == 0,
+        "demoted singleton node asked the heap ({demoted_calls} calls, {demoted_large} large)"
+    );
+}

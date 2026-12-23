@@ -317,9 +317,10 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
     assert_eq!(cloned_many.get(&touched), Some(99));
     let entries: Vec<_> = map
         .iter()
-        .map(|e| (e.key().to_string(), *e.value()))
+        .map(|TenantEntry(k, v)| (k.to_string(), v))
         .collect();
     assert_eq!(entries.len(), 3);
+    assert!(map.capacity() > 0);
     assert!(map
         .remove_if("absent", |_, _| {
             removed_cb += 1;
@@ -341,6 +342,8 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
         })
         .is_some());
     assert!(!map.is_empty());
+    assert!(map.capacity() > 0);
+    let t3_ts = map.get(&t3).expect("t3 before demote");
     assert!(map
         .remove_if(&t2, |_, _| {
             removed_cb += 1;
@@ -348,6 +351,8 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
         })
         .is_some());
     assert!(!map.is_empty());
+    assert_eq!(map.capacity(), 0);
+    assert_eq!(map.get(&t3), Some(t3_ts));
     assert!(map
         .remove_if(&t3, |_, _| {
             removed_cb += 1;
@@ -356,10 +361,57 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
         .is_some());
     assert_eq!(removed_cb, 4);
     assert!(map.is_empty());
+    assert_eq!(map.capacity(), 0);
     assert!(map.matched_tenants().is_empty());
     assert!(!cloned_many.is_empty());
     cloned_many.clear();
     assert!(cloned_many.is_empty());
+    assert_eq!(cloned_many.capacity(), 0);
+
+    let small_many = NodeTenants::new();
+    let small_keys: Vec<_> = (0..10)
+        .map(|i| intern_tenant(&format!("nt-small-{i}")))
+        .collect();
+    for (i, k) in small_keys.iter().enumerate() {
+        small_many.insert(k.clone(), i as u64 + 1);
+    }
+    assert_eq!(small_many.capacity(), 14);
+    for k in &small_keys[..7] {
+        assert!(small_many.remove(k).is_some());
+    }
+    assert_eq!(small_many.capacity(), 14);
+
+    let shrink_many = NodeTenants::new();
+    let shrink_keys: Vec<_> = (0..30)
+        .map(|i| intern_tenant(&format!("nt-shrink-{i}")))
+        .collect();
+    for (i, k) in shrink_keys.iter().enumerate() {
+        shrink_many.insert(k.clone(), i as u64 + 100);
+    }
+    assert_eq!(shrink_many.capacity(), 56);
+    for k in &shrink_keys[..10] {
+        assert!(shrink_many.remove(k).is_some());
+    }
+    assert_eq!(shrink_many.capacity(), 56);
+    for k in &shrink_keys[10..16] {
+        assert!(shrink_many.remove(k).is_some());
+    }
+    assert_eq!(shrink_many.capacity(), 56);
+    assert!(shrink_many.remove(&shrink_keys[16]).is_some());
+    assert_eq!(shrink_many.capacity(), 28);
+    for k in &shrink_keys[17..24] {
+        assert!(shrink_many.remove(k).is_some());
+    }
+    assert_eq!(shrink_many.capacity(), 14);
+    for k in &shrink_keys[24..28] {
+        assert!(shrink_many.remove(k).is_some());
+    }
+    assert_eq!(shrink_many.capacity(), 14);
+    assert!(shrink_many.remove(&shrink_keys[28]).is_some());
+    assert_eq!(shrink_many.capacity(), 0);
+    assert_eq!(shrink_many.get(&shrink_keys[29]), Some(129));
+    assert!(shrink_many.remove(&shrink_keys[29]).is_some());
+    assert!(shrink_many.is_empty());
 
     let node = Arc::new(Node::new(make_tokens(1, 1)));
     assert!(!node.touch_existing_tenant(&t1, 10, true));

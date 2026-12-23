@@ -850,7 +850,7 @@ impl Tree {
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
         let epoch = get_epoch();
-        prev.tenant_last_access_time.upsert_max(&tenant_id, epoch);
+        prev.tenant_last_access_time.set(&tenant_id, epoch);
         self.record(&prev, naming);
     }
 
@@ -1097,7 +1097,7 @@ impl Tree {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.tenant_last_access_time.upsert_max(&tenant_id, epoch);
+            leaf.tenant_last_access_time.set(&tenant_id, epoch);
             self.record_hash(leaf, path_hash);
         } else {
             let resume = current.map(|i| {
@@ -1141,7 +1141,7 @@ impl Tree {
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
             let m = &match_node.tenant_last_access_time;
-            m.touch_existing(&tenant, epoch);
+            m.store_existing(&tenant, epoch);
         }
 
         PrefixMatchResult {
@@ -1214,7 +1214,7 @@ impl Tree {
             hook();
         }
         curr.tenant_last_access_time
-            .touch_existing(&tenant_id, get_epoch());
+            .store_existing(&tenant_id, get_epoch());
 
         take_chars(text, matched_chars)
     }
@@ -2182,39 +2182,9 @@ fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {
     children.into_iter().map(|(_, n)| n).collect()
 }
 
-const MAX_IMPORTED_EPOCH: u64 = 1 << 62;
-
-fn sync_restored_epochs(nodes: &[SnapshotNode], root: &NodeRef) {
-    let (mut max_ordinary, mut ranks) = (0u64, Vec::new());
-    for &(_, e) in nodes.iter().flat_map(|n| &n.tenants) {
-        if e < MAX_IMPORTED_EPOCH {
-            max_ordinary = max_ordinary.max(e);
-        } else {
-            ranks.push(e);
-        }
-    }
-    EPOCH_COUNTER.fetch_max(max_ordinary + 1, Ordering::Relaxed);
-    if !ranks.is_empty() {
-        ranks.sort_unstable();
-        ranks.dedup();
-        let base = EPOCH_COUNTER.fetch_add(ranks.len() as u64, Ordering::Relaxed);
-        let mut stack = vec![Arc::clone(root)];
-        while let Some(node) = stack.pop() {
-            let m = &node.tenant_last_access_time;
-            for e in m {
-                if let Ok(rank) = ranks.binary_search(e.value()) {
-                    m.insert(e.key().clone(), base + rank as u64);
-                }
-            }
-            stack.extend(node.children.iter().map(|c| Arc::clone(c.value())));
-        }
-    }
-}
-
 impl Tree {
     /// The snapshot must be in pre-order (parent before children) with `child_count` giving the
-    /// structure. Moves the shared epoch counter past every restored stamp; stamps at or above
-    /// 2^62 are renumbered, in order, to fresh epochs so the counter keeps its headroom.
+    /// structure.
     pub fn from_snapshot(snapshot: &TreeSnapshot) -> Self {
         let tree = Tree::new();
         if snapshot.nodes.is_empty() {
@@ -2267,7 +2237,6 @@ impl Tree {
             }
         }
 
-        sync_restored_epochs(nodes, &tree.root);
         tree
     }
 

@@ -528,6 +528,10 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
             assert_eq!(inline_map.get(&t1), Some(41));
             assert!(!inline_map.upsert_max(&t1, 10));
             assert_eq!(inline_map.get(&t1), Some(41));
+            inline_map.store_existing(&t1, 17);
+            assert_eq!(inline_map.get(&t1), Some(17));
+            inline_map.set(&t1, 13);
+            assert_eq!(inline_map.get(&t1), Some(13));
             assert!(inline_map.first_key().is_some());
             let touched = inline_map.touch_first(53).expect("touch_first");
             assert_eq!(inline_map.get(&touched), Some(53));
@@ -540,6 +544,12 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     });
     worker_result.expect("shared-lock updates panicked");
     recv_result.expect("shared-lock updates blocked on a held read guard");
+
+    let t3 = intern_tenant("http://node-tenants-race-3:8000");
+    inline_map.store_existing(&t3, 88);
+    assert!(!inline_map.contains_key(&t3));
+    inline_map.set(&t3, 88);
+    assert_eq!(inline_map.get(&t3), Some(88));
 
     for _ in 0..64 {
         assert!(inline_map.insert(t1.clone(), 5).is_some());

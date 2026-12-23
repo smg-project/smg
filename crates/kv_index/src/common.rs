@@ -145,8 +145,8 @@ pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 #[cfg(test)]
 pub(super) type TenantMap<V> = DashMap<TenantKey, V, TenantHashBuilder>;
 
-/// Invariant: `Many` is never empty (`remove_if` demotes to `Inline(None)`), so `is_empty` checks
-/// only the variant.
+/// Invariant: `Many` always holds at least two entries (`remove_if` demotes singletons to
+/// `Inline`), so `is_empty` checks only `Inline(None)`.
 pub(super) enum TenantEntries {
     Inline(Option<(TenantKey, AtomicU64)>),
     Many(HashMap<TenantKey, AtomicU64, TenantHashBuilder>),
@@ -191,7 +191,7 @@ impl TenantEntries {
     }
 }
 
-pub(super) struct TenantEntry(TenantKey, u64);
+pub(super) struct TenantEntry(pub(super) TenantKey, pub(super) u64);
 
 impl TenantEntry {
     pub(super) fn key(&self) -> &TenantKey {
@@ -258,16 +258,29 @@ impl NodeTenants {
 
     #[inline]
     pub(super) fn touch_existing(&self, key: &TenantKey, ts: u64) -> bool {
-        self.0.read().get(key).is_some_and(|v| {
+        if let Some(v) = self.0.read().get(key) {
             v.fetch_max(ts, Ordering::Relaxed);
-            true
-        })
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn store_existing(&self, key: &TenantKey, ts: u64) {
+        if let Some(v) = self.0.read().get(key) {
+            v.store(ts, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn insert(&self, key: TenantKey, val: u64) -> Option<u64> {
         let mut prev = None;
         self.upsert(&key, val, |v| prev = Some(v.swap(val, Ordering::Relaxed)));
         prev
+    }
+
+    #[inline]
+    pub(super) fn set(&self, key: &TenantKey, ts: u64) {
+        self.upsert(key, ts, |v| v.store(ts, Ordering::Relaxed));
     }
 
     #[inline]
@@ -310,9 +323,16 @@ impl NodeTenants {
             Inline(s) => s.take_if(|(k, v)| (*k).borrow() == key && pred(k, v.get_mut()))?,
             Many(map) => {
                 let (k, v) = map.get_key_value(key)?;
-                let e = pred(k, &v.load(Ordering::Relaxed)).then(|| map.remove_entry(key))??;
-                map.is_empty().then(|| *guard = Inline(None));
-                e
+                if !pred(k, &v.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let removed = map.remove_entry(key)?;
+                if map.len() == 1 {
+                    *guard = Inline(std::mem::take(map).into_iter().next());
+                } else if map.capacity() > 14 && map.len() * 4 < map.capacity() {
+                    map.shrink_to(map.capacity() / 2);
+                }
+                removed
             }
         };
         Some((k, v.into_inner()))
@@ -386,6 +406,14 @@ impl NodeTenants {
     #[cfg(test)]
     pub(super) fn is_write_locked(&self) -> bool {
         self.0.try_read().is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        match &*self.0.read() {
+            Inline(_) => 0,
+            Many(m) => m.capacity(),
+        }
     }
 }
 

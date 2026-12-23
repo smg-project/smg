@@ -21,7 +21,7 @@ use super::common::MATCHED_TENANTS_CAP;
 use super::{
     common::{
         ensure_root_rows, intern_tenant, MatchResult, NodeTenants, SizeKey, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey,
+        TenantEntry, TenantHashBuilder, TenantId, TenantKey,
     },
     RadixTree,
 };
@@ -3547,11 +3547,7 @@ impl TokenTree {
             } else {
                 // The tenants are named first, so the stamp map's guard ends with the list and no
                 // child is probed under it.
-                let tenants: Vec<(TenantKey, u64)> = node
-                    .tenant_last_access_time
-                    .iter()
-                    .map(|entry| (TenantKey::clone(entry.key()), *entry.value()))
-                    .collect();
+                let tenants = node.tenant_last_access_time.iter();
                 let node_ptr = Arc::as_ptr(&node) as usize;
                 pins.push(Arc::downgrade(&node));
                 for child in children {
@@ -3562,7 +3558,7 @@ impl TokenTree {
                             .push(Arc::downgrade(child));
                     }
                 }
-                for (tenant, ts) in tenants {
+                for TenantEntry(tenant, ts) in tenants {
                     let key = (node_ptr, tenant);
                     if !witnesses.contains_key(&key) {
                         result.push((Arc::clone(&node), key.1, ts));
