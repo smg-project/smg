@@ -1297,7 +1297,9 @@ impl SseUsageTracker {
             self.event_data.clear();
             if let Some(scan) = self.frame.take() {
                 self.multi_sequence |= scan.placed;
-                if (scan.broken || !scan.closed) && self.route == GENERATE_ROUTE {
+                if (scan.broken || !scan.closed || (scan.running && scan.finished))
+                    && self.route == GENERATE_ROUTE
+                {
                     self.ambiguous_multi = true;
                 }
                 if let Some((placed, prompt, completion, cached)) = scan.end() {
@@ -1430,7 +1432,7 @@ impl SseUsageTracker {
                 false
             }
             GENERATE_ROUTE => {
-                Self::generate_frame(latest, multi_sequence, data);
+                Self::generate_frame(latest, multi_sequence, ambiguous_multi, data);
                 false
             }
             _ => false,
@@ -1440,7 +1442,12 @@ impl SseUsageTracker {
     /// A sample's last frame carries a finish reason and its counts are the sample's; a batch or
     /// multi-sample stream reports the sum of outputs and no prompt, since each sample repeats the
     /// prompt count.
-    fn generate_frame(latest: &mut Option<ReportedUsage>, multi_sequence: &mut bool, data: &[u8]) {
+    fn generate_frame(
+        latest: &mut Option<ReportedUsage>,
+        multi_sequence: &mut bool,
+        ambiguous_multi: &mut bool,
+        data: &[u8],
+    ) {
         #[derive(Deserialize)]
         struct Frame {
             index: Option<IgnoredAny>,
@@ -1454,7 +1461,35 @@ impl SseUsageTracker {
             #[serde(default)]
             cached_tokens: OptionalCount,
         }
-        if memchr::memmem::rfind(data, b"\"finish_reason\":null").is_some() {
+        #[derive(Deserialize)]
+        struct FinishCheck {
+            index: Option<IgnoredAny>,
+            meta_info: Option<FinishMeta>,
+        }
+        #[derive(Deserialize)]
+        struct FinishMeta {
+            finish_reason: Option<IgnoredAny>,
+        }
+        let null_reason = b"\"finish_reason\":null";
+        if let Some(pos) = memchr::memmem::rfind(data, null_reason) {
+            let after = pos + null_reason.len();
+            if memchr::memmem::find(&data[..pos], b"\"finish_reason\"").is_some()
+                || memchr::memmem::find(&data[after..], b"\"finish_reason\"").is_some()
+            {
+                match serde_json::from_slice::<FinishCheck>(data) {
+                    Ok(frame) => {
+                        *multi_sequence |= frame.index.is_some();
+                        if frame
+                            .meta_info
+                            .and_then(|meta| meta.finish_reason)
+                            .is_some()
+                        {
+                            *ambiguous_multi = true;
+                        }
+                    }
+                    Err(_) => *ambiguous_multi = true,
+                }
+            }
             return;
         }
         let Ok(Frame { index, meta_info }) = serde_json::from_slice::<Frame>(data) else {
