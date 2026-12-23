@@ -951,8 +951,13 @@ impl RankCredit {
     /// (`SeqCst`) before `release_held` resets `ended` and lowers `held`, so releases past `max_since`
     /// return `None` (and `<= max_since` cannot undercount). `end_held` skips raising it because it
     /// immediately marks the whole held balance ended.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(feature = "in-process", test))]
     pub(crate) fn flying_live(&self, max_since: u64) -> Option<(u32, u64)> {
+        self.flying_live_stamped(max_since).map(|(r, t, _)| (r, t))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_live_stamped(&self, max_since: u64) -> Option<(u32, u64, [u64; 3])> {
         let e = self.ended();
         let a_tok = e.sends[1].load(Ordering::SeqCst);
         let a_req = e.sends[0].load(Ordering::SeqCst);
@@ -963,10 +968,15 @@ impl RankCredit {
         tests::ended::run_the_live_read_step(1);
         fence(Ordering::SeqCst);
         let (b_req, b_tok) = self.ended_so_far();
-        let reqs = (i128::from(c.requests) - i128::from(a_req.min(b_req))).max(0);
+        let ended_req = a_req.min(b_req);
+        let reqs = (i128::from(c.requests) - i128::from(ended_req)).max(0);
         let toks = (i128::from(c.tokens) - i128::from(a_tok.min(b_tok))).max(0);
-        (self.released_through().load(Ordering::SeqCst) <= max_since)
-            .then_some((reqs.min(i128::from(u32::MAX)) as u32, toks as u64))
+        let released = self.released_through().load(Ordering::SeqCst);
+        (released <= max_since).then_some((
+            reqs.min(i128::from(u32::MAX)) as u32,
+            toks as u64,
+            [u64::from(c.requests), ended_req as u64, released],
+        ))
     }
     #[cold]
     #[inline(never)]

@@ -34,8 +34,9 @@ use crate::{
     engine::{
         decision::{Pair, ShedReason, Target},
         framework::admission::{
-            at_the_discounted_read, at_the_unobservable_recheck, booked::tests::records,
-            clear_set_step, on_set_step, on_worker_load,
+            at_the_discounted_read, at_the_in_flight_read, at_the_put_out_look,
+            at_the_unobservable_recheck, booked::tests::records, clear_set_step, on_set_step,
+            on_worker_load,
         },
         in_process::pair::take_decode_kept_copies,
         worker_id,
@@ -1972,7 +1973,8 @@ fn decode_again_discounted_read_sees_alternate_send_before_guard_drop() {
     let settled_hook = Rc::clone(&settled);
     let _hook = on_worker_load(move |w| {
         if w.url() == target_url && !fired_hook.swap(true, Ordering::SeqCst) {
-            if let Some((mut alt, alt_guard)) = pending_hook.borrow_mut().take() {
+            let taken = pending_hook.borrow_mut().take();
+            if let Some((mut alt, alt_guard)) = taken {
                 alt.sent(Side::Decode);
                 drop(alt_guard);
                 *settled_hook.borrow_mut() = Some(alt);
@@ -1984,6 +1986,10 @@ fn decode_again_discounted_read_sees_alternate_send_before_guard_drop() {
     assert!(
         fired.load(Ordering::SeqCst),
         "discounted worker load hook must run during decode_again"
+    );
+    assert!(
+        settled.borrow().is_some(),
+        "interleaving hook must complete dispatch and guard drop without panicking"
     );
     assert!(
         matches!(
@@ -1998,4 +2004,279 @@ fn decode_again_discounted_read_sees_alternate_send_before_guard_drop() {
     );
     drop(_hook);
     drop((settled, pending, fill_b1, fill_b2, direct));
+}
+
+#[test]
+fn decode_again_discounted_read_sees_guard_start_before_send_end() {
+    let mut spec = pair_spec(json!({
+        "decode": [{
+            "limit": 2,
+            "metrics": [
+                { "name": "sent.requests" },
+                { "name": "candidate.in_flight" },
+            ],
+        }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decode_a = ready_decode("grpc://decode-0:9000");
+    let decode_b = ready_decode("grpc://decode-1:9001");
+    let sides = Sides {
+        published: [
+            Arc::clone(&prefills),
+            Arc::from([Arc::clone(&decode_a), Arc::clone(&decode_b)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+    };
+
+    let (mut alt, booked_d, taken_d) = place_taking_alternate(engine, &sides, &decode_a, &decode_b);
+    alt.sent(Side::Prefill);
+    alt.sent(Side::Decode);
+
+    let mut direct = engine
+        .place(&sides.request(true))
+        .expect("caller books the alternate decoder");
+    assert_eq!(direct.decode_id(), Some(worker_id(taken_d.as_ref())));
+
+    let fill_b1 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    let fill_b2 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    direct.sent(Side::Prefill);
+
+    let target = Arc::clone(&taken_d);
+    let target_id = worker_id(taken_d.as_ref());
+    let held_guard = Rc::new(RefCell::new(None));
+    let held_guard_hook = Rc::clone(&held_guard);
+    at_the_in_flight_read(move || {
+        let new_guard = WorkerLoadGuard::with_key(target, None);
+        alt.ended(Side::Decode, ok_outcome(Side::Decode, target_id));
+        *held_guard_hook.borrow_mut() = Some(new_guard);
+    });
+
+    let again = direct.decode_again(&sides.request(true));
+    assert!(
+        held_guard.borrow().is_some(),
+        "interleaving hook must start the new guard and end the earlier send"
+    );
+    assert!(
+        matches!(
+            again,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "guard-start+send-end (2+0 -> 2+1 -> 1+1) must not misread as 1+0: {again:?}"
+    );
+    drop((held_guard, fill_b1, fill_b2, direct));
+}
+
+#[tokio::test]
+async fn decode_preemption_reopens_sees_send_before_guard_drop() {
+    let mut spec = putting_out(pair_spec(json!({
+        "decode": [{
+            "limit": 2,
+            "metrics": [
+                { "name": "sent.requests" },
+                { "name": "candidate.in_flight" },
+            ],
+        }],
+    })));
+    spec.profiles
+        .get_mut("decode")
+        .expect("decode profile")
+        .sent_ttl_ms = Some(5_000);
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decode_a = ready_decode("grpc://decode-0:9000");
+    let decode_b = ready_decode("grpc://decode-1:9001");
+    let sides = Sides {
+        published: [
+            Arc::clone(&prefills),
+            Arc::from([Arc::clone(&decode_a), Arc::clone(&decode_b)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+    };
+
+    let (mut alt, booked_d, taken_d) = place_taking_alternate(engine, &sides, &decode_a, &decode_b);
+    alt.sent(Side::Prefill);
+    let fill_b1 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    let fill_b2 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+
+    let (low, preempted) =
+        engine.preemptible(|| engine.place(&sides.request(false)).map(Placement::kept));
+    let low = low.expect("low priority victim places on taken_d");
+    assert_eq!(low.decode_id(), Some(worker_id(taken_d.as_ref())));
+    let preempted = preempted.expect("victim is listed");
+    let low_pair = PlacedPair::by_engine(low, Stated::nothing()).expect("placed pair");
+    let low_p_guard = low_pair.prefill.guard(None);
+    let low_d_guard = low_pair.decode.guard(None);
+
+    let mut evicted = pin!(preempted.preempted());
+    let (evicted_woke, evicted_waker) = recording_waker();
+    let mut ev_cx = Context::from_waker(&evicted_waker);
+    assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_look = Arc::clone(&armed);
+    let armed_hook = Arc::clone(&armed);
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = Arc::clone(&fired);
+    let target_url = taken_d.url().to_owned();
+    let pending = Rc::new(RefCell::new(None));
+    let settled = Rc::new(RefCell::new(None));
+    let pending_look = Rc::clone(&pending);
+    let pending_hook = Rc::clone(&pending);
+    let settled_hook = Rc::clone(&settled);
+    let look_target = Arc::clone(&taken_d);
+    at_the_put_out_look(move || {
+        let alt_guard = WorkerLoadGuard::with_key(look_target, None);
+        *pending_look.borrow_mut() = Some((alt, alt_guard));
+        armed_look.store(true, Ordering::SeqCst);
+    });
+    let _hook = on_worker_load(move |w| {
+        if w.url() == target_url
+            && armed_hook.load(Ordering::SeqCst)
+            && !fired_hook.swap(true, Ordering::SeqCst)
+        {
+            let taken = pending_hook.borrow_mut().take();
+            if let Some((mut alt, alt_guard)) = taken {
+                alt.sent(Side::Decode);
+                drop(alt_guard);
+                *settled_hook.borrow_mut() = Some(alt);
+            }
+        }
+    });
+
+    let high_req = PlaceRequest {
+        priority: -5,
+        ..sides.request(false)
+    };
+    let Err(Unplaced::Held(_high_ticket)) = engine.place(&high_req) else {
+        panic!("high priority arrival waits when taken_d stays full");
+    };
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "worker load hook must run during preemption lookahead"
+    );
+    assert!(
+        settled.borrow().is_some(),
+        "interleaving hook must complete dispatch and guard drop without panicking"
+    );
+    assert!(
+        !evicted_woke.0.load(Ordering::SeqCst),
+        "victim must not be preempted when send+guard-drop ((1,2) -> (2,1)) keeps decoder full"
+    );
+    assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+    drop(_hook);
+    drop((settled, pending, low_p_guard, low_d_guard, fill_b1, fill_b2));
+}
+
+#[tokio::test]
+async fn decode_preemption_reopens_sees_guard_start_before_send_end() {
+    let spec = putting_out(pair_spec(json!({
+        "decode": [{
+            "limit": 3,
+            "metrics": [
+                { "name": "sent.requests" },
+                { "name": "candidate.in_flight" },
+            ],
+        }],
+    })));
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decode_a = ready_decode("grpc://decode-0:9000");
+    let decode_b = ready_decode("grpc://decode-1:9001");
+    let sides = Sides {
+        published: [
+            Arc::clone(&prefills),
+            Arc::from([Arc::clone(&decode_a), Arc::clone(&decode_b)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+    };
+
+    let (mut alt, booked_d, taken_d) = place_taking_alternate(engine, &sides, &decode_a, &decode_b);
+    let fill_b1 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    let fill_b2 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    let fill_b3 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+
+    let mut s1 = engine
+        .place(&sides.request(false))
+        .expect("first credited send places on taken_d");
+    assert_eq!(s1.decode_id(), Some(worker_id(taken_d.as_ref())));
+    s1.sent(Side::Prefill);
+    s1.sent(Side::Decode);
+
+    let mut s2 = engine
+        .place(&sides.request(false))
+        .expect("second credited send places on taken_d");
+    assert_eq!(s2.decode_id(), Some(worker_id(taken_d.as_ref())));
+    s2.sent(Side::Prefill);
+    s2.sent(Side::Decode);
+
+    let (low, preempted) =
+        engine.preemptible(|| engine.place(&sides.request(false)).map(Placement::kept));
+    let low = low.expect("low priority victim places on taken_d");
+    assert_eq!(low.decode_id(), Some(worker_id(taken_d.as_ref())));
+    let preempted = preempted.expect("victim is listed");
+    let low_pair = PlacedPair::by_engine(low, Stated::nothing()).expect("placed pair");
+    let low_p_guard = low_pair.prefill.guard(None);
+    let low_d_guard = low_pair.decode.guard(None);
+
+    let mut evicted = pin!(preempted.preempted());
+    let (evicted_woke, evicted_waker) = recording_waker();
+    let mut ev_cx = Context::from_waker(&evicted_waker);
+    assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+
+    let target = Arc::clone(&taken_d);
+    let target_id = worker_id(taken_d.as_ref());
+    let held_guard = Rc::new(RefCell::new(None));
+    let held_guard_hook = Rc::clone(&held_guard);
+    at_the_put_out_look(move || {
+        alt.sent(Side::Prefill);
+        alt.sent(Side::Decode);
+        at_the_in_flight_read(move || {
+            let new_guard = WorkerLoadGuard::with_key(target, None);
+            alt.ended(Side::Decode, ok_outcome(Side::Decode, target_id));
+            *held_guard_hook.borrow_mut() = Some(new_guard);
+        });
+    });
+
+    let high_req = PlaceRequest {
+        priority: -5,
+        ..sides.request(false)
+    };
+    let Err(Unplaced::Held(_high_ticket)) = engine.place(&high_req) else {
+        panic!("high priority arrival waits when taken_d stays full");
+    };
+    assert!(
+        held_guard.borrow().is_some(),
+        "interleaving hook must start the new guard and end the earlier send"
+    );
+    assert!(
+        !evicted_woke.0.load(Ordering::SeqCst),
+        "victim must not be preempted when guard-start+send-end (3+0 -> 3+1 -> 2+1) keeps decoder full"
+    );
+    assert!(evicted.as_mut().poll(&mut ev_cx).is_pending());
+    drop((
+        held_guard,
+        low_p_guard,
+        low_d_guard,
+        s1,
+        s2,
+        fill_b1,
+        fill_b2,
+        fill_b3,
+    ));
 }

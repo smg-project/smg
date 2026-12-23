@@ -800,20 +800,33 @@ impl LoadLimits {
             off.0.max(live_guards)
         };
         let entries = &self.hold.entries;
-        let on = load.on.read();
-        let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
-        let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
-        let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
-        let on_if = if reads_live {
-            let live = load.in_flight();
-            if live == i64::MAX {
-                return false;
+        if reads_live && load.load_panicked.load(SeqCst) {
+            return false;
+        }
+        let mixed_fallback = reads_live && self.readings(load).any(|(r, _)| r.is_mixed());
+        let mut fallback: Option<((i64, i64, i64), i64)> = None;
+        let mut read_fallback = || -> Option<((i64, i64, i64), i64)> {
+            if let Some(pair) = fallback {
+                return Some(pair);
             }
-            live
-        } else {
-            0
+            let pair = if !reads_live {
+                (load.on.read(), 0)
+            } else if mixed_fallback {
+                let (on, live) = load.on_and_in_flight(super::ReadMode::Admit, Some(turn));
+                if live == i64::MAX {
+                    return None;
+                }
+                (on, live)
+            } else {
+                let live = load.in_flight();
+                if live == i64::MAX {
+                    return None;
+                }
+                (load.on.read(), live)
+            };
+            fallback = Some(pair);
+            Some(pair)
         };
-        let stays_if = (on_if - off_if).max(0);
         let rules = self.readings(load);
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
@@ -827,6 +840,25 @@ impl LoadLimits {
             let (whole, cap) = stated.read();
             let marks = rule.marks(entries, level, cap);
             let counts_free = rule.reads_dispatch_credits() && rule.counts_take_ends();
+            let ((on, on_if), live_units) = if counts_free && reads_live && rule.is_mixed() {
+                let (snap, live_if) = rule.sample_live(load, turn, whole.1, super::ReadMode::Admit);
+                if live_if == i64::MAX {
+                    return false;
+                }
+                ((snap.on, live_if), snap.live.map(|(u, _)| u))
+            } else {
+                let Some(pair) = read_fallback() else {
+                    return false;
+                };
+                let live = counts_free
+                    .then(|| rule.live_units(load, turn, whole.1))
+                    .flatten();
+                (pair, live)
+            };
+            let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
+            let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
+            let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
+            let stays_if = (on_if - off_if).max(0);
             let frees_in_flight = rule.terms.in_flight != 0.0 && off_if > 0;
             // Under a finite `sent_ttl_ms`, an unsent booking has no issued TTL credit yet:
             // cancelling it removes the entire booking from `load.on`.
@@ -861,10 +893,7 @@ impl LoadLimits {
             } else {
                 rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, on_if as f64])
             };
-            if let Some(live) = counts_free
-                .then(|| rule.live_units(load, turn, whole.1))
-                .flatten()
-            {
+            if let Some(live) = live_units {
                 let rep = stated.reported();
                 let l = [
                     live[0] - off.0 as f64,

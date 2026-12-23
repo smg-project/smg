@@ -407,20 +407,26 @@ impl LoadLimitRule {
     }
 
     #[inline(always)]
-    fn live_in_flight(&self, load: &WorkerLoad, mode: ReadMode<'_>, in_flight_offset: i64) -> f64 {
-        if self.terms.in_flight == 0.0 {
-            0.0
-        } else {
-            live_count_offset(load.read_in_flight(mode), in_flight_offset)
-        }
+    fn is_mixed(&self) -> bool {
+        self.terms.in_flight != 0.0 && self.reads_dispatch_credits()
     }
 
     #[inline(always)]
     fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>) -> f64 {
-        // Sample in-flight before sends so a dispatch + guard-drop cannot under-read.
-        let in_flight = self.live_in_flight(load, mode, 0);
-        let (requests, tokens, left) = load.on.read();
-        self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
+        if self.terms.in_flight == 0.0 {
+            let (requests, tokens, left) = load.on.read();
+            return self.weighed_units([requests as f64, tokens as f64, left as f64, 0.0]);
+        }
+        if !self.reads_dispatch_credits() {
+            return live_count(load.read_in_flight(mode)) * self.terms.in_flight;
+        }
+        let ((requests, tokens, left), in_flight) = load.on_and_in_flight(mode, None);
+        self.weighed_units([
+            requests as f64,
+            tokens as f64,
+            left as f64,
+            live_count(in_flight),
+        ])
     }
 
     fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
@@ -428,12 +434,27 @@ impl LoadLimitRule {
             return None;
         }
         let (sent, on) = (load.sent.read(), load.on.read());
+        self.live_units_from(load, turn, sends, sent, on)
+            .map(|(units, _)| units)
+    }
+
+    fn live_units_from(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+        sent: (i64, i64, i64),
+        on: (i64, i64, i64),
+    ) -> Option<([f64; 3], [[u64; 3]; 3])> {
+        if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
+            return None;
+        }
         if sends == 0.0 && sent == (0, 0, 0) {
             return None;
         }
         let at = self.loads.then(|| load.report_at.load(SeqCst));
         let read = |c: &Option<Arc<DispatchCredit>>| match c {
-            None => Some((0.0, 0.0, false)),
+            None => Some((0.0, 0.0, false, [0; 3])),
             Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
         };
         let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
@@ -441,11 +462,40 @@ impl LoadLimitRule {
             return None;
         }
         let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
-        Some([
+        let units = [
             s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
             s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
             rem + (on.2 - sent.2).max(0) as f64,
-        ])
+        ];
+        Some((units, [s.3, l.3, u.3]))
+    }
+
+    fn send_snap(&self, load: &WorkerLoad, turn: u32, sends: f64) -> (u32, SendSnap) {
+        let restating = load.restating.load(SeqCst);
+        let epoch = load.tx_epoch.load(SeqCst);
+        let (sent, on) = (load.sent.read(), load.on.read());
+        let live = self.live_units_from(load, turn, sends, sent, on);
+        (
+            restating,
+            SendSnap {
+                epoch,
+                sent,
+                on,
+                live,
+            },
+        )
+    }
+
+    fn sample_live(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+        mode: ReadMode<'_>,
+    ) -> (SendSnap, i64) {
+        load.sample_with_in_flight(mode, (turn & 1 == 0).then_some(turn), || {
+            self.send_snap(load, turn, sends)
+        })
     }
 
     fn live(
@@ -468,15 +518,29 @@ impl LoadLimitRule {
         in_flight_offset: i64,
     ) -> ((f64, f64), f64) {
         let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
-        // Sample in-flight before sends so a dispatch + guard-drop cannot under-read.
-        let in_flight = self.live_in_flight(load, mode, in_flight_offset);
-        if let Some([r, t, l]) = self.live_units(load, turn, held.1) {
+        if self.terms.in_flight == 0.0 {
+            if let Some([r, t, l]) = self.live_units(load, turn, held.1) {
+                return ((stated.reported(), 0.0), self.weighed_units([r, t, l, 0.0]));
+            }
+            let (requests, tokens, left) = load.on.read();
+            return (
+                held,
+                self.weighed_units([requests as f64, tokens as f64, left as f64, 0.0]),
+            );
+        }
+        if !self.reads_dispatch_credits() {
+            let in_flight = live_count_offset(load.read_in_flight(mode), in_flight_offset);
+            return (held, in_flight * self.terms.in_flight);
+        }
+        let (snap, live_if) = self.sample_live(load, turn, held.1, mode);
+        let in_flight = live_count_offset(live_if, in_flight_offset);
+        if let Some(([r, t, l], _)) = snap.live {
             return (
                 (stated.reported(), 0.0),
                 self.weighed_units([r, t, l, in_flight]),
             );
         }
-        let (requests, tokens, left) = load.on.read();
+        let (requests, tokens, left) = snap.on;
         (
             held,
             self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight]),
@@ -1282,11 +1346,31 @@ const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
 
+#[derive(Clone, Copy, PartialEq)]
+struct SendSnap {
+    epoch: u64,
+    sent: (i64, i64, i64),
+    on: (i64, i64, i64),
+    live: Option<([f64; 3], [[u64; 3]; 3])>,
+}
+
 enum ReadMode<'a> {
     Admit,
     AdmitDeferred(&'a mut worker::DeferredPanics),
     Restate,
     Usage(&'a AtomicU8),
+}
+
+impl ReadMode<'_> {
+    #[inline(always)]
+    fn reborrow(&mut self) -> ReadMode<'_> {
+        match self {
+            ReadMode::Admit => ReadMode::Admit,
+            ReadMode::AdmitDeferred(deferred) => ReadMode::AdmitDeferred(deferred),
+            ReadMode::Restate => ReadMode::Restate,
+            ReadMode::Usage(state) => ReadMode::Usage(state),
+        }
+    }
 }
 
 #[inline(never)]
@@ -1331,6 +1415,57 @@ impl WorkerLoad {
     #[inline(always)]
     pub(super) fn in_flight(&self) -> i64 {
         self.read_in_flight(ReadMode::Admit)
+    }
+
+    #[inline(always)]
+    fn on_stamp(&self) -> (u32, SendSnap) {
+        (
+            self.restating.load(SeqCst),
+            SendSnap {
+                epoch: self.tx_epoch.load(SeqCst),
+                sent: self.sent.read(),
+                on: self.on.read(),
+                live: None,
+            },
+        )
+    }
+
+    /// Revalidates send state across `read_in_flight` so neither dispatch+guard-drop
+    /// nor guard-start+send-end/unpick can pair stale values across both counters.
+    fn sample_with_in_flight(
+        &self,
+        mut mode: ReadMode<'_>,
+        expected_turn: Option<u32>,
+        read_snap: impl Fn() -> (u32, SendSnap),
+    ) -> (SendSnap, i64) {
+        let mut before = read_snap();
+        let mut spins = 0_u32;
+        loop {
+            let in_flight = self.read_in_flight(mode.reborrow());
+            if in_flight == i64::MAX {
+                return (before.1, i64::MAX);
+            }
+            let after = read_snap();
+            if after == before || expected_turn.is_some_and(|t| after.0 != t) {
+                return (before.1, in_flight);
+            }
+            before = after;
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    fn on_and_in_flight(
+        &self,
+        mode: ReadMode<'_>,
+        expected_turn: Option<u32>,
+    ) -> ((i64, i64, i64), i64) {
+        let (snap, in_flight) = self.sample_with_in_flight(mode, expected_turn, || self.on_stamp());
+        (snap.on, in_flight)
     }
 
     #[inline(always)]
@@ -2074,16 +2209,19 @@ impl Held {
                 #[cfg(test)]
                 tests::run_the_set_step();
                 // Read after publication to catch picks and sends that saw the old values.
-                let on = load.on.read();
-                let in_flight = if rule.terms.in_flight == 0.0 {
-                    0
+                let (on, in_flight) = if rule.terms.in_flight == 0.0 {
+                    (load.on.read(), 0)
                 } else {
                     let mode = if try_live {
                         ReadMode::Restate
                     } else {
                         ReadMode::Admit
                     };
-                    let live = load.read_in_flight(mode);
+                    let (on, live) = if rule.reads_dispatch_credits() {
+                        load.on_and_in_flight(mode, None)
+                    } else {
+                        (load.on.read(), load.read_in_flight(mode))
+                    };
                     if live == i64::MAX {
                         try_live = false;
                     }
@@ -2091,7 +2229,7 @@ impl Held {
                     if since.unobservable {
                         since.last_unobservable_in_flight.store(live, SeqCst);
                     }
-                    live
+                    (on, live)
                 };
                 let added = rule.weighed_units([
                     on.0 as f64,

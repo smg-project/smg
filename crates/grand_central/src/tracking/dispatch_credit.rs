@@ -501,17 +501,21 @@ impl DispatchCredit {
         &self,
         (id, first, ranks): (WorkerId, u16, u16),
         at: Option<u64>,
-    ) -> Option<(f64, f64, bool)> {
+    ) -> Option<(f64, f64, bool, [u64; 3])> {
         let max = at.map_or(u64::MAX, |at| at.saturating_sub(self.report_delay_micros));
         let tally = self.credits().tally.load();
         let (mut reqs, mut toks, mut saw) = (0.0, 0.0, false);
+        let mut stamp = [0_u64; 3];
         for rank in first..first.saturating_add(ranks) {
             if let Some(row) = tally.get(&(id, rank)) {
-                let (r, t) = row.flying_live(max)?;
+                let (r, t, s) = row.flying_live_stamped(max)?;
                 (reqs, toks, saw) = (reqs + f64::from(r), toks + t as f64, true);
+                for (dst, v) in stamp.iter_mut().zip(s) {
+                    *dst = dst.wrapping_add(v);
+                }
             }
         }
-        Some((reqs, toks, saw))
+        Some((reqs, toks, saw, stamp))
     }
     #[inline(always)]
     pub(crate) fn limited(&self) -> bool {
