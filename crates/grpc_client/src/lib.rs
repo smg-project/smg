@@ -194,7 +194,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, false, None)
+            self.subscribe_kv_events_asking(start_sequence_number, 0, false, None)
                 .await
         }
 
@@ -204,18 +204,40 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true, None)
+            self.subscribe_kv_events_with_load_records_at(start_sequence_number, 0)
                 .await
+        }
+
+        /// Like [`Self::subscribe_kv_events_with_load_records`], echoing the publisher incarnation
+        /// `start_sequence_number` belongs to so a restarted relay rejects the stale cursor.
+        pub async fn subscribe_kv_events_with_load_records_at(
+            &self,
+            start_sequence_number: u64,
+            publisher_incarnation: u64,
+        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.subscribe_kv_events_asking(
+                start_sequence_number,
+                publisher_incarnation,
+                true,
+                None,
+            )
+            .await
         }
 
         /// Subscribe to KV cache events with load records using a prepared transport verdict.
         pub async fn subscribe_kv_events_with_load_records_prepared(
             &self,
             start_sequence_number: u64,
+            publisher_incarnation: u64,
             prep: $crate::KvChannelPrep,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true, Some(prep))
-                .await
+            self.subscribe_kv_events_asking(
+                start_sequence_number,
+                publisher_incarnation,
+                true,
+                Some(prep),
+            )
+            .await
         }
 
         /// A servicer that predates `loads_only` streams its events too; the caller drops them.
@@ -228,6 +250,7 @@ macro_rules! impl_subscribe_kv_events {
                     load_records_before_first_batch: true,
                     loads_only: true,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 },
                 None,
             )
@@ -245,6 +268,7 @@ macro_rules! impl_subscribe_kv_events {
                     load_records_before_first_batch: true,
                     loads_only: true,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 },
                 Some(prep),
             )
@@ -254,6 +278,7 @@ macro_rules! impl_subscribe_kv_events {
         async fn subscribe_kv_events_asking(
             &self,
             start_sequence_number: u64,
+            publisher_incarnation: u64,
             load_records_before_first_batch: bool,
             prep: Option<$crate::KvChannelPrep>,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
@@ -263,6 +288,7 @@ macro_rules! impl_subscribe_kv_events {
                     load_records_before_first_batch,
                     loads_only: false,
                     content_hashes_only: false,
+                    publisher_incarnation,
                 },
                 prep,
             )

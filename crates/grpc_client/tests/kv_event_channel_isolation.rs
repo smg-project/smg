@@ -1643,7 +1643,7 @@ async fn hookless_channel_claims_no_liveness_isolation() {
         "hook-less channel must not claim liveness isolation (isolated == false)"
     );
     let mut kv = client
-        .subscribe_kv_events_with_load_records_prepared(0, prep)
+        .subscribe_kv_events_with_load_records_prepared(0, 0, prep)
         .await
         .expect("hookless kv");
     assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
@@ -1701,6 +1701,7 @@ async fn primary_instance_change_resyncs_kv_collector_from_zero() {
             let applied = self.applied.load(Ordering::Acquire);
             (applied > 0).then_some(KvCursor {
                 applied,
+                publisher_incarnation: 0,
                 replay_pending: false,
                 degraded: false,
             })
@@ -2071,6 +2072,7 @@ async fn collector_resyncs_on_publisher_change_at_cursor_zero() {
         fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
             (self.admits.load(Ordering::Acquire) > 0).then_some(KvCursor {
                 applied: 0,
+                publisher_incarnation: 0,
                 replay_pending: false,
                 degraded: false,
             })
@@ -2206,7 +2208,7 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
                 "prepare seeing primary redial mid-probe must never report isolated == true"
             );
             let mut kv = client
-                .subscribe_kv_events_with_load_records_prepared(0, prep)
+                .subscribe_kv_events_with_load_records_prepared(0, 0, prep)
                 .await
                 .expect("subscribe ok");
             assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
@@ -2302,7 +2304,7 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
             .expect("primary redials conn 3 -> pod A");
     }
     let mut kv0 = vip0
-        .subscribe_kv_events_with_load_records_prepared(0, prep0)
+        .subscribe_kv_events_with_load_records_prepared(0, 0, prep0)
         .await
         .expect("subscribe on primary");
     assert_eq!(kv0.message().await.unwrap().unwrap().sequence_number, 1);
@@ -2391,7 +2393,7 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
         vip_client.health_check().await.expect("conn 3 -> pod A");
     }
     let err = vip_client
-        .subscribe_kv_events_with_load_records_prepared(0, prep_b)
+        .subscribe_kv_events_with_load_records_prepared(0, 0, prep_b)
         .await
         .expect_err(
             "lost sibling after prepare(true) must fail instead of silently subscribing on primary",
@@ -2403,7 +2405,7 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
         .expect("re-prepare sees Shared");
     assert!(!prep_b2.is_isolated());
     let mut kv2 = vip_client
-        .subscribe_kv_events_with_load_records_prepared(0, prep_b2)
+        .subscribe_kv_events_with_load_records_prepared(0, 0, prep_b2)
         .await
         .expect("after re-prepare(false), subscribe on primary succeeds");
     assert_eq!(kv2.message().await.unwrap().unwrap().sequence_number, 1);

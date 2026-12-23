@@ -291,25 +291,33 @@ impl GrpcClient {
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    pub async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
             Self::Sglang(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::Vllm(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::Trtllm(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::TokenSpeed(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::Mlx(_) => Err(tonic::Status::unimplemented(
@@ -321,27 +329,29 @@ impl GrpcClient {
     pub async fn subscribe_kv_events_prepared(
         &self,
         start_seq: u64,
+        publisher_incarnation: u64,
         prep: KvChannelPrep,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        let inc = publisher_incarnation;
         match self {
             Self::Sglang(client) => {
                 client
-                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, inc, prep)
                     .await
             }
             Self::Vllm(client) => {
                 client
-                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, inc, prep)
                     .await
             }
             Self::Trtllm(client) => {
                 client
-                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, inc, prep)
                     .await
             }
             Self::TokenSpeed(client) => {
                 client
-                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, inc, prep)
                     .await
             }
             Self::Mlx(_) => Err(tonic::Status::unimplemented(

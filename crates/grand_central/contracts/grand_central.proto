@@ -371,13 +371,12 @@ message HelloPage {
 // message names a worker the controller does not list.
 //
 // A pair returns a side at a time, and whole or not at all: a side on a
-// worker the controller does not list restores neither. A prefill stated
-// dispatched files the pair, and the decode's dispatch follows where that
-// side states one. A decode side listed with no prefill is of a pair whose
+// worker the controller does not list restores neither. A side stated
+// dispatched files the pair, prefill ahead of decode when both are stated
+// dispatched. A decode side listed with no prefill is of a pair whose
 // prefill ended at the gateway: the pair is filed with that side ended, by
 // the decode's dispatch, and its record names no prefill worker. A prefill
-// listed with no decode is read and not restored. So is a pair whose decode
-// is stated dispatched beside a prefill that waits.
+// listed with no decode is read and not restored.
 //
 // A lease the controller holds already under `lease.id` stays as it is
 // held. It counts as restored, whatever worker of those it lists at that
@@ -418,7 +417,9 @@ message LeaseAssertion {
   // `target_index` is 0 files the lease, and one at another index files
   // nothing. A gateway lists a lease that waits on the first target of its
   // pick, the one a Dispatched names by index 0. A pair's side states its
-  // own dispatch, and a pair that waits is filed by its prefill's frame.
+  // own dispatch, and a pair that waits is filed by its own Dispatched
+  // frame: its prefill's, or its decode's where a parallel dispatch says
+  // that first.
   bool dispatched = 5;
   // No build reads it: a restored lease is dated at its restore, as an
   // issue is dated where its controller files it.
@@ -968,6 +969,16 @@ message DecideRequest {
   // every ask. A gateway older than the field states none, and reads as
   // one that holds no request.
   bool holds_requests = 13;
+  // The request's places on its host's hash ring for a binding's canary
+  // profile that reads a hash ring by a place of its own (another form,
+  // another prefix depth, or a ring behind a profile that reads none).
+  // Ordered and bounded as `RequestFacts.ring_positions`: 64 places at most,
+  // the deepest head first. Absent or empty where no such canary takes the
+  // request, or from a host older than the field: the controller then places
+  // a canary-taken request on the canary stage's own ring, never by
+  // `RequestFacts.ring_positions`. Ignored by a controller older than the
+  // field.
+  repeated fixed64 canary_ring_positions = 14 [packed = true];
 }
 
 // The controller checks the request against each worker's registration.

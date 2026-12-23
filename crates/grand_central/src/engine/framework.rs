@@ -5977,6 +5977,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     some_stand: [bool; 2],
     seat_flags: u8,
+    canary_places_apart: bool,
     explain_sample: u32,
     #[cfg(feature = "follower")]
     host_holds: bool,
@@ -7475,6 +7476,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             some_stand: if rows_stand { [false; 2] } else { some_stand },
             seat_flags: u8::from(shadows) * SHADOWS,
+            canary_places_apart: false,
             explain_sample: 0,
             #[cfg(feature = "follower")]
             host_holds: false,

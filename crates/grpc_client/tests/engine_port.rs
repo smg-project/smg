@@ -471,12 +471,14 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
                     load_records_before_first_batch: true,
                     loads_only: false,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 },
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 0,
                     load_records_before_first_batch: true,
                     loads_only: true,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 },
             ];
             assert_eq!(

@@ -285,12 +285,22 @@ impl EngineConnection for SglangSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_kv_events_prepared(
         &self,
         start_seq: u64,
+        publisher_incarnation: u64,
         prep: KvChannelPrep,
     ) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, publisher_incarnation, prep)
             .await
     }
 
@@ -367,12 +377,22 @@ impl EngineConnection for VllmEngineClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_kv_events_prepared(
         &self,
         start_seq: u64,
+        publisher_incarnation: u64,
         prep: KvChannelPrep,
     ) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, publisher_incarnation, prep)
             .await
     }
 
@@ -447,12 +467,22 @@ impl EngineConnection for TrtllmServiceClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_kv_events_prepared(
         &self,
         start_seq: u64,
+        publisher_incarnation: u64,
         prep: KvChannelPrep,
     ) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, publisher_incarnation, prep)
             .await
     }
 
@@ -583,12 +613,22 @@ impl EngineConnection for TokenSpeedSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_kv_events_prepared(
         &self,
         start_seq: u64,
+        publisher_incarnation: u64,
         prep: KvChannelPrep,
     ) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, publisher_incarnation, prep)
             .await
     }
 
