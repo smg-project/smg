@@ -45,10 +45,8 @@ impl Drains {
         if let Some(e) = only.and_then(|w| self.map.get_mut(&w).filter(|e| !e.counted && f(w))) {
             (e.counted, self.counted) = (true, self.counted + 1);
         } else if only.is_none() {
-            for (&w, e) in &mut self.map {
-                if !e.counted && f(w) {
-                    (e.counted, self.counted) = (true, self.counted + 1);
-                }
+            for (_, e) in self.map.iter_mut().filter(|(&w, e)| !e.counted && f(w)) {
+                (e.counted, self.counted) = (true, self.counted + 1);
             }
         }
         self.counted != before
@@ -69,12 +67,10 @@ impl Drains {
         at: std::time::Instant,
         idle: impl Fn(WorkerId) -> bool,
     ) -> Result<Vec<(WorkerId, PendingDrain)>, Option<std::time::Instant>> {
-        let mut ready = Vec::new();
-        for (&w, &e) in &self.map {
-            if e.deadline.is_some_and(|x| at >= x) || (e.counted && idle(w)) {
-                ready.push((w, e));
-            }
-        }
+        let due = |(&w, &e): (&WorkerId, &PendingDrain)| {
+            (e.deadline.is_some_and(|x| at >= x) || (e.counted && idle(w))).then_some((w, e))
+        };
+        let ready: Vec<_> = self.map.iter().filter_map(due).collect();
         let next = || self.next_deadline();
         (!ready.is_empty()).then_some(ready).ok_or_else(next)
     }

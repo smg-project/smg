@@ -1534,7 +1534,7 @@ async fn concurrent_second_restore_and_retained_handle_prevent_premature_idle_re
         while door.objects.idle.booking.try_read().is_some() {
             assert!(
                 Instant::now() < deadline,
-                "remove_idle_under did not block on booking.write() while booking.read() was held"
+                "idle drain removal did not block on booking.write() while booking.read() was held"
             );
             thread::yield_now();
         }
@@ -1545,7 +1545,7 @@ async fn concurrent_second_restore_and_retained_handle_prevent_premature_idle_re
     assert_eq!(
         door.objects.read_row_under(URL).map(|r| r.status),
         Some(WorkerStatus::Draining),
-        "in-flight booking under booking.read() must abort remove_idle_under"
+        "in-flight booking under booking.read() must abort pre-deadline idle drain removal"
     );
 
     worker_obj.decrement_load();
