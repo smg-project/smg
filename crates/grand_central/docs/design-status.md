@@ -124,10 +124,10 @@ The record writer and its tests are 3,354 more.
   the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent, in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), and under a controller (whose frame carries the canary's places in `DecideRequest.canary_ring_positions`), beside a match on a fact of the request too: a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own, and an older gateway that omits them falls back to the canary stage's own ring;
   such a ring place stays refused by the canary's path on a pair's side and under a lender whose requests a maker of its own makes
 
-- An `admission` switched on: `mode: count-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
+- An `admission` switched on: unscheduled `load_limits` run in an SMG gateway, in the standalone service and in a host that links the library, steering placement without holding requests ([the admission step](admission.md));
   the gateway's metrics page and the service's show the counts;
-  `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
-  a gateway beside its priority scheduler refuses `enforce` at its `mode`;
+  a written `scheduler` always enforces and runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
+  a gateway beside its priority scheduler refuses a written `scheduler` at `admissions.<name>.scheduler`;
   the standalone service says that it holds requests, for the gateways that say they do: an ask that says so takes a ticket there, and any other ask is shed where it would be held;
   on an `epd` binding the service holds an encode request so too: a frame with an item takes a ticket
 

@@ -209,7 +209,6 @@ fn single_enforce_spec(limit: u32) -> PolicySpec {
             "single": [{ "limit": limit, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -236,7 +235,6 @@ fn pair_enforce_spec() -> PolicySpec {
                     "decode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
                 },
@@ -1406,7 +1404,6 @@ fn sent_only_enforce_spec(limit: u32) -> PolicySpec {
             "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 500 }],
         },
@@ -2218,7 +2215,6 @@ fn silver_replacement_does_not_inherit_gold_only_membership_before_upkeep() {
                     "single": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
                 },
@@ -2797,7 +2793,6 @@ fn wildcard_rebind_short_circuits_before_scanning_model_cards() {
                     "single": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
                 },

@@ -54,6 +54,7 @@ fn over_an_index(document: &PolicySpec) -> (&'static InProcess, Arc<ChainIndex>)
     let catalog = StageRegistry::builtin()
         .asking_by_placing_calls()
         .holding_labels()
+        .holding_requests()
         .naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     let engine = InProcess::new(spec.expect("the document validates"));
