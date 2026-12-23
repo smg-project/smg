@@ -1469,8 +1469,10 @@ a stream in a few large bursts yields a coarse estimate (a single burst yields
 none). For each batch size `b`, `calibrate` runs up to `--repeats` waves of `b`
 concurrent streaming requests with unique 16-word prompts (no prefix hit) and
 `max_tokens` set to `--decode-tokens`, adding up to `repeats *
-sum(decode_batches)` requests in total. Each body wake-up drains everything
-ready into one timed burst `(time, visible_events)`. Within each repeat, the
+sum(decode_batches)` requests in total. For each decode stream, chunks that
+become ready within 1 ms of a burst's first visible-event chunk join into one
+timed burst `(time, visible_events)` (the prefill sweep reads chunk by chunk
+with a fresh timestamp per chunk and no burst draining). Within each repeat, the
 overlap window is `[max(first_burst), min(last_burst)]`; each stream requires at
 least two bursts inside that window (and known `completion_tokens >= 2`) and
 computes its window mean `(last_inside - first_inside) / (later_inside_events *

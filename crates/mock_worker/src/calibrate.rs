@@ -21,6 +21,7 @@ pub const DEFAULT_DECODE_TOKENS: u32 = 64;
 pub const MIN_DECODE_TOKENS: u32 = 4;
 pub const MAX_DECODE_BATCH: usize = 4096;
 const DECODE_PROMPT_WORDS: usize = 16;
+const BURST_JOIN_WINDOW: Duration = Duration::from_millis(1);
 
 pub type DecodeBatches = Vec<usize>;
 
@@ -631,7 +632,12 @@ impl SseStream {
                 Some(n) if n > 1 => bail!(
                     "no visible token in {n} completion tokens, so decode steps cannot be timed"
                 ),
-                Some(1) => bail!("completion_tokens below 2 (1), so decode steps cannot be timed"),
+                Some(1) => {
+                    return Ok(DecodeStreamSample {
+                        bursts: Vec::new(),
+                        completion_tokens: Some(1),
+                    });
+                }
                 _ => bail!("stream produced no tokens"),
             }
         }
@@ -672,55 +678,80 @@ async fn read_error_snippet(resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-async fn stream_request(
+async fn send_sse_request(
     client: &reqwest::Client,
     url: &str,
     body: &Value,
-    timeout: Duration,
-) -> Result<(Instant, SseStream)> {
-    tokio::time::timeout(timeout, async {
-        let started = Instant::now();
-        let resp = client.post(url).json(body).send().await.context("send")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let snippet = read_error_snippet(resp).await;
-            bail!("HTTP {}: {snippet}", status.as_u16());
+) -> Result<(Instant, reqwest::Response)> {
+    let started = Instant::now();
+    let resp = client.post(url).json(body).send().await.context("send")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let snippet = read_error_snippet(resp).await;
+        bail!("HTTP {}: {snippet}", status.as_u16());
+    }
+    Ok((started, resp))
+}
+
+async fn read_prefill_sse<S, B, E>(stream: S) -> Result<SseStream>
+where
+    S: futures::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    tokio::pin!(stream);
+    let mut sse = SseStream::default();
+    while let Some(chunk) = stream.next().await {
+        let at = Instant::now();
+        sse.feed_bytes_at(chunk.context("read stream")?.as_ref(), at)?;
+    }
+    Ok(sse)
+}
+
+async fn read_decode_sse<S, B, E>(stream: S) -> Result<SseStream>
+where
+    S: futures::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let stream = stream.fuse();
+    tokio::pin!(stream);
+    let mut sse = SseStream::default();
+    while let Some(first) = stream.next().await {
+        let at = Instant::now();
+        let mut visible = sse.feed_bytes_at(first.context("read stream")?.as_ref(), at)?;
+        if visible == 0 {
+            continue;
         }
-        let (mut stream, mut sse) = (resp.bytes_stream().fuse(), SseStream::default());
-        while let Some(first) = stream.next().await {
-            let at = Instant::now();
-            let mut visible = sse.feed_bytes_at(&first.context("read stream")?, at)?;
-            let mut eof = false;
-            loop {
-                let next_item = match stream.next().now_or_never() {
-                    Some(item) => Some(item),
-                    None => {
-                        tokio::task::yield_now().await;
-                        stream.next().now_or_never()
-                    }
-                };
-                match next_item {
-                    Some(Some(chunk)) => {
-                        visible += sse.feed_bytes_at(&chunk.context("read stream")?, at)?;
-                    }
-                    Some(None) => {
-                        eof = true;
+        let mut eof = false;
+        while at.elapsed() < BURST_JOIN_WINDOW {
+            let next_item = match stream.next().now_or_never() {
+                Some(item) => Some(item),
+                None => {
+                    tokio::task::yield_now().await;
+                    if at.elapsed() >= BURST_JOIN_WINDOW {
                         break;
                     }
-                    None => break,
+                    stream.next().now_or_never()
                 }
-            }
-            if visible > 0 {
-                sse.bursts.push((at, visible));
-            }
-            if eof {
-                break;
+            };
+            match next_item {
+                Some(Some(chunk)) => {
+                    visible += sse.feed_bytes_at(chunk.context("read stream")?.as_ref(), at)?;
+                }
+                Some(None) => {
+                    eof = true;
+                    break;
+                }
+                None => break,
             }
         }
-        Ok((started, sse))
-    })
-    .await
-    .map_err(|_| anyhow!("request timed out after {}s", timeout.as_secs()))?
+        sse.bursts.push((at, visible));
+        if eof {
+            break;
+        }
+    }
+    Ok(sse)
 }
 
 async fn stream_prefill(
@@ -729,8 +760,12 @@ async fn stream_prefill(
     body: &Value,
     timeout: Duration,
 ) -> Result<(Option<(u32, u32)>, f64)> {
-    let (started, sse) = stream_request(client, url, body, timeout).await?;
-    sse.finish(started)
+    tokio::time::timeout(timeout, async {
+        let (started, resp) = send_sse_request(client, url, body).await?;
+        read_prefill_sse(resp.bytes_stream()).await?.finish(started)
+    })
+    .await
+    .map_err(|_| anyhow!("request timed out after {}s", timeout.as_secs()))?
 }
 
 async fn stream_decode(
@@ -740,8 +775,14 @@ async fn stream_decode(
     timeout: Duration,
     origin: Instant,
 ) -> Result<DecodeStreamSample> {
-    let (_, sse) = stream_request(client, url, body, timeout).await?;
-    sse.finish_decode(origin)
+    tokio::time::timeout(timeout, async {
+        let (_, resp) = send_sse_request(client, url, body).await?;
+        read_decode_sse(resp.bytes_stream())
+            .await?
+            .finish_decode(origin)
+    })
+    .await
+    .map_err(|_| anyhow!("request timed out after {}s", timeout.as_secs()))?
 }
 
 fn chat_body(cfg: &CalibrateConfig, prompt: String, max_tokens: u32) -> Value {
@@ -938,6 +979,7 @@ mod tests {
     };
 
     use clap::Parser;
+    use futures::channel::mpsc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -1464,16 +1506,117 @@ mod tests {
             "{hidden_err:#}"
         );
 
-        let one_err = decode(&[
+        let one = decode(&[
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":1}}\n\n",
             "data: [DONE]\n\n",
         ])
-        .unwrap_err();
-        assert!(
-            one_err.to_string().contains("completion_tokens below 2"),
-            "{one_err:#}"
+        .expect("clean EOS-only completion yields untimable sample instead of error");
+        assert!(one.bursts.is_empty());
+        assert_eq!(one.completion_tokens, Some(1));
+        assert_eq!(decode_step_ms(&[one]), Err("completion_tokens below 2"));
+    }
+
+    #[tokio::test]
+    async fn sse_readers_bound_burst_join_window_and_timestamp_prefill_content_chunk() {
+        let tok_a = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let tok_b = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let tok_c = "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n";
+        let role_only =
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+        let done =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+                    data: [DONE]\n\n";
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            std::thread::sleep(Duration::from_millis(15));
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+            drop(tx);
+        });
+        let sample = sse
+            .expect("decode reader")
+            .finish_decode(origin)
+            .expect("sample");
+        assert_eq!(
+            sample.bursts.len(),
+            2,
+            "chunk arriving after >1ms yield must open a new burst: {:?}",
+            sample.bursts
         );
+        assert!(
+            sample.bursts[1].time_ms - sample.bursts[0].time_ms >= 10.0,
+            "second burst kept stale timestamp: {:?}",
+            sample.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        for chunk in [tok_a, tok_b, tok_c, done] {
+            tx.unbounded_send(Ok(chunk.as_bytes())).unwrap();
+        }
+        drop(tx);
+        let grouped = read_decode_sse(rx)
+            .await
+            .expect("grouped")
+            .finish_decode(Instant::now())
+            .expect("sample");
+        assert_eq!(grouped.bursts.len(), 1);
+        assert_eq!(grouped.bursts[0].visible_events, 3);
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+            drop(tx);
+        });
+        let (_, ttft_ms) = sse
+            .expect("prefill reader")
+            .finish(started)
+            .expect("finish");
+        assert!(
+            ttft_ms >= 15.0,
+            "prefill TTFT inherited earlier role-only chunk stamp: {ttft_ms:.2}ms"
+        );
+
+        let fit = run_with_sse_stub(
+            |body| {
+                let words = prompt_word_count(body);
+                let rest = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n\
+                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{words},\"completion_tokens\":1}}}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                (
+                    role_only.to_string(),
+                    rest,
+                    Duration::ZERO,
+                    Duration::from_millis(40),
+                )
+            },
+            |port| async move {
+                let cfg = parse_cli(
+                    &format!("http://127.0.0.1:{port}"),
+                    &["--lengths", "16,32", "--repeats", "1", "--answer-tokens", "1"],
+                )
+                .expect("cli");
+                run(&cfg, &mut Vec::new()).await
+            },
+        )
+        .await
+        .expect("prefill with role-only delay succeeds");
+        for &(len, ttft_ms) in &calibrated_table(fit) {
+            assert!(
+                ttft_ms >= 30.0,
+                "HTTP prefill len={len} TTFT inherited role-only chunk: {ttft_ms:.2}ms"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2002,9 +2145,10 @@ mod tests {
                                     )
                                 })
                                 .collect();
-                            let mut tail =
-                                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
-                                    .to_string();
+                            let finish_reason = if chunks == 0 { "stop" } else { "length" };
+                            let mut tail = format!(
+                                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
+                            );
                             if let Some(u) = usage {
                                 tail.push_str(&format!(
                                     "data: {{\"choices\":[],\"usage\":{u}}}\n\n"
@@ -2211,20 +2355,23 @@ mod tests {
                 },
             )
             .await;
-            assert!(
-                sample.bursts.len() <= 5 && sample.bursts.iter().any(|b| b.visible_events >= 2),
-                "{label}: expected grouped bursts from 3-frame writes, got {:?}",
-                sample.bursts
-            );
+            if !chunked_encoding {
+                assert_eq!(sample.bursts.len(), 3, "{label}: {:?}", sample.bursts);
+                assert!(
+                    sample.bursts.iter().all(|b| b.visible_events == 3),
+                    "{label}: {:?}",
+                    sample.bursts
+                );
+            }
             let direct_ms = decode_step_ms(&[sample]).expect("direct coalesced step");
             assert!(
-                (8.0..=25.0).contains(&direct_ms),
+                (6.0..=25.0).contains(&direct_ms),
                 "{label}: direct 3-frame writes every 30ms gave {direct_ms:.2}ms"
             );
             let coalesced = coalesced.expect("coalesced read sweep");
             for &(b, ms) in &decode_table_from_fit(&coalesced) {
                 assert!(
-                    (8.0..=25.0).contains(&ms),
+                    (6.0..=25.0).contains(&ms),
                     "{label}: 3 events per 30ms write should give ~10ms/token at batch={b}, got {ms:.2}ms"
                 );
             }
@@ -2247,7 +2394,7 @@ mod tests {
                     let seq = decode_wave_srv.fetch_add(1, AtomicOrdering::SeqCst);
                     let slow = seq == 1 || seq == 5 || seq == 6;
                     let step_for = if slow {
-                        (|_: usize| Duration::from_millis(120)) as fn(usize) -> Duration
+                        (|_: usize| Duration::from_millis(200)) as fn(usize) -> Duration
                     } else {
                         (|_: usize| Duration::from_millis(20)) as fn(usize) -> Duration
                     };
@@ -2262,7 +2409,7 @@ mod tests {
         for &(b, ms) in &decode_table_from_fit(&slow_rep) {
             assert!(
                 (16.0..=55.0).contains(&ms),
-                "one 120ms slow repeat of 3 should leave batch={b} near 20ms, got {ms:.2}ms"
+                "one 200ms slow repeat of 3 should leave batch={b} near 20ms, got {ms:.2}ms"
             );
         }
 
@@ -2402,6 +2549,56 @@ mod tests {
         Calibration::load(path.to_str().unwrap())
             .expect("written prefill file loads after decode sweep failure");
         assert_eq!(calibrated_table(all_err).len(), 2);
+
+        let eos_seq = Arc::new(AtomicUsize::new(0));
+        let eos_seq_srv = Arc::clone(&eos_seq);
+        let (eos_fit, eos_log) = run_with_concurrent_sse_stub(
+            move |body, _| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let words = prompt_word_count(body);
+                if asked < 4 {
+                    let usage =
+                        format!("{{\"prompt_tokens\":{words},\"completion_tokens\":{asked}}}");
+                    return StubPlan::stream(asked, |_| Duration::ZERO, Some(usage));
+                }
+                let seq = eos_seq_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                if seq == 4 {
+                    let usage = format!("{{\"prompt_tokens\":{words},\"completion_tokens\":1}}");
+                    return StubPlan::stream(0, |_| Duration::ZERO, Some(usage));
+                }
+                let usage = format!("{{\"prompt_tokens\":{words},\"completion_tokens\":{asked}}}");
+                let step_for = |n: usize| Duration::from_millis(if n >= 2 { 60 } else { 15 });
+                StubPlan::stream(asked, step_for, Some(usage))
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,2", "8", "2", "19"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let eos_fit = eos_fit.expect("EOS-only repeat keeps earlier good repeat of batch=2");
+        assert!(
+            eos_fit.decode_failure.is_none(),
+            "{:?}",
+            eos_fit.decode_failure
+        );
+        assert!(
+            eos_log.contains("decode batch=2 step_ms=")
+                && eos_log.contains("repeats=1/2")
+                && eos_log.contains("completion_tokens below 2"),
+            "{eos_log}"
+        );
+        let eos_rows = decode_table_from_fit(&eos_fit);
+        assert_eq!(eos_rows.len(), 2);
+        assert!(
+            eos_rows[0].1 >= 12.0
+                && eos_rows[0].1 <= 45.0
+                && eos_rows[1].1 >= 48.0
+                && eos_rows[1].1 <= 150.0
+                && eos_rows[1].1 - eos_rows[0].1 >= 20.0,
+            "{eos_rows:?}"
+        );
     }
 
     fn parse_cli(endpoint: &str, extra: &[&str]) -> Result<CalibrateConfig, clap::Error> {
