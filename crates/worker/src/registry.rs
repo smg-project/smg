@@ -353,7 +353,6 @@ struct TransitionTestHooks {
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
-    #[cfg(test)]
     after_card_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_model_index_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
@@ -1152,7 +1151,7 @@ impl<G: Generation> WorkerRegistry<G> {
         (self.global_generation(), held_back)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fn pause_hook(pause: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>) {
         if let Some((reached, resume)) = pause {
             let _ = reached.send(());
@@ -2170,6 +2169,10 @@ impl<G: Generation> WorkerRegistry<G> {
     /// or the cards are unchanged.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
         if worker.models() == models {
+            let publication = self.global_routing_update.lock();
+            if publication.cards_changed {
+                self.publish_global(publication);
+            }
             return false;
         }
         let empty = {
@@ -2188,7 +2191,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
         };
         self.forget_emptied_overload_counts(empty);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         {
             let pause = self.transition_test_hooks.lock().after_card_write.take();
             Self::pause_hook(pause);
@@ -3186,6 +3189,14 @@ impl<G: Generation> WorkerRegistry<G> {
                 .expect("the paused transition is waiting");
             paused.join().expect("the transition did not panic")
         })
+    }
+
+    pub fn pause_after_card_write(
+        &self,
+        reached: test_mpsc::Sender<()>,
+        resume: test_mpsc::Receiver<()>,
+    ) {
+        self.transition_test_hooks.lock().after_card_write = Some((reached, resume));
     }
 }
 

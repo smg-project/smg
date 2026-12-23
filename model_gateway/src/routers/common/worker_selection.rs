@@ -261,14 +261,19 @@ impl<'a> WorkerSelector<'a> {
         require_available: bool,
     ) -> Vec<Arc<dyn Worker>> {
         let fleet = self.registry.global_generation();
-        fleet
-            .routing()
-            .eligible_for_model(
-                req.model_id,
-                (req.worker_type, req.connection_mode, req.runtime_type),
-                req.router
-                    .map(|r| move |p: Option<&ProviderType>| r.takes(p)),
-            )
+        let eligible = fleet.routing().eligible_for_model(
+            req.model_id,
+            (req.worker_type, req.connection_mode, req.runtime_type),
+            req.router
+                .map(|r| move |p: Option<&ProviderType>| r.takes(p)),
+        );
+        debug_assert!(
+            eligible.is_some() || fleet.is_empty(),
+            "global_generation() with workers must carry a fleet provider index"
+        );
+        eligible
+            .into_iter()
+            .flatten()
             .filter(|w| !require_available || w.is_available())
             .filter(|w| !req.require_realtime_capable || w.is_realtime_capable())
             .cloned()
@@ -447,10 +452,16 @@ fn preserve_card_metadata(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec
         .filter(|_| is_external && worker_provider.is_none());
     let ids: rustc_hash::FxHashSet<String> = cards.iter().map(|c| c.id.clone()).collect();
     let meta = worker.metadata();
+    let keep_aliases = !meta.has_discovered_models();
     for card in &mut cards {
-        if let Some(s) = meta.find_model(&card.id).filter(|s| s.id == card.id) {
+        if let Some(s) = keep_aliases
+            .then(|| meta.find_model(&card.id))
+            .flatten()
+            .filter(|s| s.id == card.id)
+        {
             for a in &s.aliases {
-                if !ids.contains(a) && !card.aliases.contains(a) {
+                let owned = meta.find_model(a).is_some_and(|o| std::ptr::eq(o, s));
+                if !ids.contains(a) && !card.aliases.contains(a) && owned {
                     card.aliases.push(a.clone());
                 }
             }
@@ -2971,6 +2982,16 @@ mod tests {
             .expect("URL-inferred api.openai.com worker must not block proxy claude card");
         assert_eq!(claude_with_host_pick.url(), proxy_url);
 
+        let gemini_with_host_pick = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gemini-2.5-pro",
+                router: Some(known::GEMINI),
+                ..Default::default()
+            })
+            .await
+            .expect("URL-inferred api.openai.com worker must not block proxy gemini card");
+        assert_eq!(gemini_with_host_pick.url(), proxy_url);
+
         let gpt_on_anthropic = selector
             .select_worker(&SelectWorkerRequest {
                 model_id: "gpt-4o",
@@ -3524,6 +3545,7 @@ mod tests {
         assert_eq!(effective_calls.load(Ordering::Relaxed), CARDS);
     }
 
+    #[cfg(feature = "provider-openai")]
     #[tokio::test]
     async fn refresh_preserves_configured_aliases_for_surviving_canonical_models() {
         use axum::{http::StatusCode, routing::get, Json, Router};
@@ -3652,5 +3674,326 @@ mod tests {
             .expect_err("alias of model absent from refresh must not survive");
         server.abort();
         assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn select_worker_uses_effective_card_provider_over_worker_default_even_when_less_loaded()
+    {
+        let make_ant_default = |url: &str, card_provider: ProviderType| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.runtime_type = RuntimeType::External;
+            spec.provider = Some(ProviderType::Anthropic);
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .model(ModelCard::new("shared").with_provider(card_provider))
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+
+        let registry = WorkerRegistry::new();
+        let ant_card = make_ant_default("http://127.0.0.1:18230", ProviderType::Anthropic);
+        let openai_card = make_ant_default("http://127.0.0.1:18231", ProviderType::OpenAI);
+        ant_card.increment_load();
+        ant_card.increment_load();
+        registry
+            .register(Arc::clone(&ant_card))
+            .expect("register ant_card");
+        registry
+            .register(Arc::clone(&openai_card))
+            .expect("register openai_card");
+
+        let selector = WorkerSelector::new(&registry);
+        let picked_two = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "shared",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic router picks Anthropic card");
+        assert_eq!(
+            picked_two.url(),
+            ant_card.url(),
+            "Anthropic router must not pick less-loaded OpenAI card on Anthropic-default proxy"
+        );
+
+        let mut gemini_spec = WorkerSpec::new("http://127.0.0.1:18232");
+        gemini_spec.runtime_type = RuntimeType::External;
+        gemini_spec.provider = Some(ProviderType::Gemini);
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(gemini_spec)
+                    .model(ModelCard::new("gemini-2.5").with_provider(ProviderType::Gemini))
+                    .health_config(no_health_check())
+                    .build(),
+            ))
+            .expect("register gemini");
+
+        let picked_three = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "shared",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic router picks Anthropic card with third provider present");
+        assert_eq!(
+            picked_three.url(),
+            ant_card.url(),
+            "Anthropic default must not rescue explicit OpenAI card in mixed fleet"
+        );
+
+        let picked_openai = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "shared",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("OpenAI router picks explicit OpenAI card");
+        assert_eq!(picked_openai.url(), openai_card.url());
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_refresh_completes_pending_fleet_publication_instead_of_404() {
+        use std::{sync::mpsc, time::Duration};
+
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [{"id": "old-model"}, {"id": "just-discovered"}]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let url = format!("http://{addr}");
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url.clone())
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("old-model"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register(Arc::clone(&proxy)).expect("register");
+
+        let (reached, at_pause) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        registry.pause_after_card_write(reached, paused);
+
+        let reg_first = Arc::clone(&registry);
+        let proxy_first = Arc::clone(&proxy);
+        let first = std::thread::spawn(move || {
+            reg_first.refresh_models(
+                &proxy_first,
+                vec![
+                    ModelCard::new("old-model"),
+                    ModelCard::new("just-discovered"),
+                ],
+            )
+        });
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first refresh pauses after installing cards");
+
+        let picked = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "just-discovered",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await;
+
+        resume.send(()).expect("resume first refresh");
+        assert!(first.join().expect("first refresh finishes"));
+        server.abort();
+
+        let worker = picked.expect(
+            "concurrent refresh seeing already-written cards must not return 404 before fleet swap",
+        );
+        assert_eq!(worker.url(), url);
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn refresh_does_not_resurrect_retired_discovered_dated_variants() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use smg_worker::jobs::WorkerJobAsker;
+        use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+        use crate::{
+            app_context::testing::app_context_for_tests,
+            config::RouterConfig,
+            workflow::{
+                data::WorkerRegistrationMode,
+                steps::{
+                    create_worker_workflow_data, ActivateWorkersStep, ClassifyWorkerTypeStep,
+                    CreateExternalWorkersStep, DiscoverModelsStep, RegisterWorkersStep,
+                },
+            },
+        };
+
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_route = Arc::clone(&retired);
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let retired_route = Arc::clone(&retired_route);
+                async move {
+                    if retired_route.load(Ordering::Relaxed) {
+                        Json(serde_json::json!({"data": [{"id": "gpt-4o"}]}))
+                    } else {
+                        Json(serde_json::json!({
+                            "data": [{"id": "gpt-4o"}, {"id": "gpt-4o-2024-08-06"}]
+                        }))
+                    }
+                }
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+        let url = format!("http://{addr}");
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "api_key": "test-discovery-key",
+        }))
+        .expect("discovered worker spec");
+        let data = create_worker_workflow_data(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            app_ctx,
+            WorkerJobAsker::Api,
+        );
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            ClassifyWorkerTypeStep
+                .execute(&mut ctx)
+                .await
+                .expect("classify"),
+            StepResult::Success
+        );
+        assert_eq!(
+            DiscoverModelsStep
+                .execute(&mut ctx)
+                .await
+                .expect("discover"),
+            StepResult::Success
+        );
+        assert_eq!(
+            CreateExternalWorkersStep
+                .execute(&mut ctx)
+                .await
+                .expect("create"),
+            StepResult::Success
+        );
+        assert_eq!(
+            RegisterWorkersStep
+                .execute(&mut ctx)
+                .await
+                .expect("register"),
+            StepResult::Success
+        );
+        assert_eq!(
+            ActivateWorkersStep
+                .execute(&mut ctx)
+                .await
+                .expect("activate"),
+            StepResult::Success
+        );
+
+        let selector = WorkerSelector::new(&registry);
+        let before = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-4o-2024-08-06",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("discovered dated variant works before retirement");
+        assert_eq!(before.url(), url);
+
+        retired.store(true, Ordering::Relaxed);
+        let trigger = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "unlisted-trigger",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("unlisted model triggers complete /v1/models refresh");
+        assert_eq!(trigger.status(), StatusCode::NOT_FOUND);
+
+        let after_retired = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-4o-2024-08-06",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await;
+        let active = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-4o",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("canonical gpt-4o remains selectable after refresh");
+        server.abort();
+
+        assert_eq!(active.url(), url);
+        assert_eq!(
+            active.effective_provider_for_model("gpt-4o"),
+            Some(ProviderType::OpenAI)
+        );
+        let err = after_retired.expect_err(
+            "complete refresh omitting retired dated variant must not resurrect it as an alias",
+        );
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn temporary_omission_does_not_let_shadowed_alias_hijack_canonical_model_provider() {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18235")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(vec![
+                    ModelCard::new("model-a")
+                        .with_alias("model-b")
+                        .with_provider(ProviderType::OpenAI),
+                    ModelCard::new("model-b").with_provider(ProviderType::XAI),
+                ])
+                .health_config(no_health_check())
+                .build(),
+        );
+
+        let first = preserve_card_metadata(worker.as_ref(), vec![ModelCard::new("model-a")]);
+        assert!(
+            first[0].aliases.is_empty(),
+            "shadowed alias model-b must not be restored onto model-a when model-b is omitted"
+        );
+        worker.set_models(first);
+
+        let second = preserve_card_metadata(
+            worker.as_ref(),
+            vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+        );
+        assert_eq!(second[0].provider, Some(ProviderType::OpenAI));
+        assert_eq!(
+            second[1].provider,
+            Some(ProviderType::XAI),
+            "returning canonical model-b must keep its spec XAI provider, not model-a's OpenAI"
+        );
     }
 }

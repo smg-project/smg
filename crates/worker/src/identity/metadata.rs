@@ -23,6 +23,7 @@ use crate::{
 pub(crate) struct SpecCardIndex(
     std::sync::Weak<WorkerSpec>,
     Arc<rustc_hash::FxHashMap<String, usize>>,
+    bool,
 );
 
 impl SpecCardIndex {
@@ -30,7 +31,13 @@ impl SpecCardIndex {
         Self(
             Arc::downgrade(spec),
             Arc::new(index_card_names(spec.models.all())),
+            false,
         )
+    }
+
+    pub(crate) fn with_discovered(mut self, discovered: bool) -> Self {
+        self.2 = discovered;
+        self
     }
 
     pub(crate) fn find<'a>(&self, spec: &'a Arc<WorkerSpec>, id: &str) -> Option<&'a ModelCard> {
@@ -39,6 +46,10 @@ impl SpecCardIndex {
         } else {
             spec.models.find(id)
         }
+    }
+
+    pub(crate) fn is_discovered(&self, spec: &Arc<WorkerSpec>) -> bool {
+        self.2 && std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(spec))
     }
 }
 
@@ -429,6 +440,11 @@ impl WorkerMetadata {
     /// Check if this worker is in wildcard mode (accepts any model).
     pub fn is_wildcard(&self) -> bool {
         self.spec.models.is_wildcard()
+    }
+
+    /// Whether the spec's model cards came from upstream discovery rather than operator config.
+    pub fn has_discovered_models(&self) -> bool {
+        self.spec_card_index.is_discovered(&self.spec)
     }
 }
 

@@ -37,6 +37,7 @@ struct ExternalWorkerParts<'a> {
     /// Discovered or configured models; none for a wildcard worker, which accepts any
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
+    discovered_models: bool,
     provider: Option<openai_protocol::worker::ProviderType>,
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -57,6 +58,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
         .models(parts.model_cards.to_vec())
+        .discovered_models(parts.discovered_models)
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .runtime_type(RuntimeType::External)
@@ -95,10 +97,11 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let config = &context.data.config;
         let app_context = require_app_context(context.data.host.as_ref())?;
-        let model_cards = if context.data.model_cards.is_empty() {
-            config.models.all()
-        } else {
+        let discovered_models = !context.data.model_cards.is_empty();
+        let model_cards = if discovered_models {
             context.data.model_cards.as_slice()
+        } else {
+            config.models.all()
         };
 
         let base_retry = app_context.router_config.effective_retry_config();
@@ -168,6 +171,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             url: &normalized_url,
             engine_connector: app_context.engine_connector(),
             model_cards,
+            discovered_models,
             provider,
             api_key: config.api_key.as_deref(),
             labels: &labels,

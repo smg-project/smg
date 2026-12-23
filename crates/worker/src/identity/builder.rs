@@ -73,6 +73,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
+    discovered_models: bool,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -109,6 +110,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            discovered_models: false,
             #[cfg(feature = "workflow")]
             explicit_card_fields: ExplicitCardFields::empty(),
         }
@@ -139,6 +141,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .overload_defaults(metadata.overload)
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
+        builder.discovered_models = metadata.has_discovered_models();
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
@@ -398,6 +401,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         ) {
             self.explicit_card_fields = ExplicitCardFields::empty();
         }
+        self.discovered_models = false;
         self.spec.models = models;
         self
     }
@@ -407,6 +411,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// `.model(...)`.
     pub fn model(self, model: ModelCard) -> Self {
         self.models(WorkerModels::Single(Box::new(model)))
+    }
+
+    /// Mark the spec's models as upstream-discovered so refresh skips restoring dated variants.
+    pub fn discovered_models(mut self, discovered: bool) -> Self {
+        self.discovered_models = discovered;
+        self
     }
 
     /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
@@ -462,7 +472,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             http2: self.http2,
             discovered_labels: Arc::new(self.discovered_labels),
         };
-        metadata.spec_card_index = SpecCardIndex::for_spec(&metadata.spec);
+        metadata.spec_card_index =
+            SpecCardIndex::for_spec(&metadata.spec).with_discovered(self.discovered_models);
 
         let engine_connector = if self.key_check.result().is_ok() {
             self.engine_connector.or_else(D::default_connector)

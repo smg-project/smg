@@ -10,6 +10,7 @@ fn parts<'a>(
         url: "https://api.example.com",
         engine_connector: BackendConnector::shared(),
         model_cards: cards,
+        discovered_models: false,
         provider: None,
         api_key: Some("key"),
         labels,
@@ -165,6 +166,7 @@ async fn create_external_workers_step_preserves_configured_models_when_discovery
         !kept.metadata().is_wildcard(),
         "configured cards must survive skipped discovery"
     );
+    assert!(!kept.metadata().has_discovered_models());
     assert_eq!(
         kept.metadata().model_ids().collect::<Vec<_>>(),
         ["gpt-4o", "grok-3"]
@@ -186,12 +188,14 @@ async fn create_external_workers_step_preserves_configured_models_when_discovery
         wildcard.metadata().is_wildcard(),
         "worker becomes wildcard only when neither discovery nor config lists models"
     );
+    assert!(!wildcard.metadata().has_discovered_models());
 
     let discovered = run(
         configured,
         vec![ModelCard::new("discovered-only").with_provider(ProviderType::XAI)],
     )
     .await;
+    assert!(discovered.metadata().has_discovered_models());
     assert_eq!(
         discovered.metadata().model_ids().collect::<Vec<_>>(),
         ["discovered-only"]

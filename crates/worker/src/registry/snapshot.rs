@@ -321,6 +321,13 @@ impl InferencePoolCounts {
     }
 }
 
+#[derive(Default)]
+struct FleetProviderIndex {
+    providers: FxHashMap<(WorkerType, Wire), Option<Option<ProviderType>>>,
+    model_providers: FxHashMap<Box<str>, Vec<ModelProvider>>,
+    wildcard_workers: Vec<Arc<dyn Worker>>,
+}
+
 /// A generation's workers sorted into routing pools, with their counts, built whole before any
 /// request reads it.
 pub struct RoutingSnapshot {
@@ -335,9 +342,8 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
-    default_providers: FxHashMap<(WorkerType, Wire), Option<Option<ProviderType>>>,
-    model_providers: FxHashMap<Box<str>, Vec<ModelProvider>>,
-    wildcard_workers: Vec<Arc<dyn Worker>>,
+    // Filled only by `of_fleet`; `None` on per-model generations.
+    provider_index: Option<Box<FleetProviderIndex>>,
 }
 
 /// The indexes are left out: they repeat the members, and the base URLs keyed
@@ -461,9 +467,7 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
-            default_providers: FxHashMap::default(),
-            model_providers: FxHashMap::default(),
-            wildcard_workers: Vec::new(),
+            provider_index: None,
         }
     }
 
@@ -481,14 +485,16 @@ impl RoutingSnapshot {
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
         let mut seen = FxHashSet::default();
-        let (dp, mp) = (&mut snap.default_providers, &mut snap.model_providers);
-        for w in snap.members.iter() {
-            let d = w.default_provider();
-            let k = (*w.worker_type(), Self::wire_of(w.as_ref()));
-            let slot = dp.entry(k).or_insert_with(|| Some(d.cloned()));
-            if slot.as_ref().is_some_and(|p| p.as_ref() != d) {
+        let mut idx = FleetProviderIndex::default();
+        let mut record = |k, p: Option<&ProviderType>| {
+            let slot = idx.providers.entry(k).or_insert_with(|| Some(p.cloned()));
+            if slot.as_ref().is_some_and(|first| first.as_ref() != p) {
                 *slot = None;
             }
+        };
+        for w in snap.members.iter() {
+            let k = (*w.worker_type(), Self::wire_of(w.as_ref()));
+            record(k, w.default_provider());
             seen.clear();
             w.any_model(&mut |c| {
                 seen.insert(c.id.clone());
@@ -496,14 +502,16 @@ impl RoutingSnapshot {
                 false
             });
             if seen.is_empty() {
-                snap.wildcard_workers.push(Arc::clone(w));
+                idx.wildcard_workers.push(Arc::clone(w));
             }
             for id in seen.drain() {
                 let p = w.effective_provider_for_model(&id);
-                let v = mp.entry(id.into_boxed_str()).or_default();
+                record(k, p.as_ref());
+                let v = idx.model_providers.entry(id.into_boxed_str()).or_default();
                 v.push((Arc::clone(w), p));
             }
         }
+        snap.provider_index = Some(Box::new(idx));
         snap
     }
 
@@ -629,8 +637,10 @@ impl RoutingSnapshot {
         self.several_models
     }
 
-    /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`. When the filtered
-    /// fleet's default providers differ, keeps workers `takes` accepts by default or card provider.
+    /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)` from the fleet
+    /// provider index, or `None` on a per-model snapshot built without [`Self::of_fleet`]. When
+    /// the filtered fleet spans multiple providers, keeps workers `takes` accepts by effective
+    /// provider (plus providerless workers when `takes(None)` holds).
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,
@@ -640,25 +650,28 @@ impl RoutingSnapshot {
             Option<RuntimeType>,
         ),
         takes: Option<F>,
-    ) -> impl Iterator<Item = &'a Arc<dyn Worker>> {
+    ) -> Option<impl Iterator<Item = &'a Arc<dyn Worker>>> {
+        let index = self.provider_index.as_deref()?;
         let ok = move |w, (r, c)| {
             wt.is_none_or(|x| w == x) && cm.is_none_or(|x| c == x) && rt.is_none_or(|x| r == x)
         };
         let mut first = None;
         let takes = takes.filter(|_| {
-            self.default_providers.iter().any(|((w, wire), prov)| {
+            index.providers.iter().any(|((w, wire), prov)| {
                 ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
             })
         });
-        let entries = self.model_providers.get(model_id);
+        let entries = index.model_providers.get(model_id);
         let by_id = entries.into_iter().flatten().map(|(w, e)| (w, e.as_ref()));
-        by_id
-            .chain(self.wildcard_workers.iter().map(|w| (w, None)))
-            .filter_map(move |(w, e)| {
-                let wire = Self::wire_of(w.as_ref());
-                let has_p = |f: &F| f(w.default_provider()) || e.is_some_and(|p| f(Some(p)));
-                (ok(*w.worker_type(), wire) && takes.as_ref().is_none_or(has_p)).then_some(w)
-            })
+        let wild = index
+            .wildcard_workers
+            .iter()
+            .map(|w| (w, w.default_provider()));
+        Some(by_id.chain(wild).filter_map(move |(w, eff)| {
+            let wire = Self::wire_of(w.as_ref());
+            let has_p = |f: &F| f(eff) || (w.default_provider().is_none() && f(None));
+            (ok(*w.worker_type(), wire) && takes.as_ref().is_none_or(has_p)).then_some(w)
+        }))
     }
 }
 
@@ -2135,6 +2148,7 @@ mod tests {
         ) -> Vec<String> {
             let mut out: Vec<String> = snap
                 .eligible_for_model(model, filter, takes)
+                .expect("fleet snapshot carries provider index")
                 .map(|w| w.url().to_owned())
                 .collect();
             out.sort();
@@ -2414,9 +2428,32 @@ mod tests {
                 (None, None, None),
                 Some(|p: Option<&ProviderType>| matches!(p, Some(ProviderType::Anthropic))),
             )
+            .expect("fleet snapshot carries provider index")
             .map(|w| w.url())
             .collect();
         assert_eq!(found, vec!["http://multi-model-proxy:8000"]);
+        assert_eq!(
+            fleet
+                .eligible_for_model(
+                    "missing-model",
+                    (None, None, None),
+                    None::<fn(Option<&ProviderType>) -> bool>,
+                )
+                .expect("fleet snapshot distinguishes a genuine miss from an unavailable index")
+                .count(),
+            0
+        );
+        let per_model = registry.generation("model-3");
+        assert!(
+            per_model
+                .eligible_for_model(
+                    "model-3",
+                    (None, None, None),
+                    None::<fn(Option<&ProviderType>) -> bool>,
+                )
+                .is_none(),
+            "per-model generation must return None rather than silently reporting empty"
+        );
 
         effective_calls.store(0, Ordering::Relaxed);
         let refreshed_cards: Vec<ModelCard> = (0..CARDS)
@@ -2430,11 +2467,21 @@ mod tests {
         );
 
         effective_calls.store(0, Ordering::Relaxed);
-        let _ = RoutingSnapshot::of(Arc::from([Arc::clone(&worker)]));
+        let non_fleet = RoutingSnapshot::of(Arc::from([Arc::clone(&worker)]));
         assert_eq!(
             effective_calls.load(Ordering::Relaxed),
             0,
             "per-model RoutingSnapshot::of must not build the fleet provider index"
+        );
+        assert!(
+            non_fleet
+                .eligible_for_model(
+                    "refreshed-0",
+                    (None, None, None),
+                    None::<fn(Option<&ProviderType>) -> bool>,
+                )
+                .is_none(),
+            "RoutingSnapshot::of must report None when provider index is unavailable"
         );
 
         effective_calls.store(0, Ordering::Relaxed);
@@ -2445,6 +2492,106 @@ mod tests {
             effective_calls.load(Ordering::Relaxed),
             0,
             "removing the only worker must not call effective_provider_for_model"
+        );
+    }
+
+    #[test]
+    fn eligible_for_model_prefers_card_provider_over_worker_default_and_keeps_providerless_fallback(
+    ) {
+        use crate::worker::WorkerSpec;
+
+        let openai_takes = |p: Option<&ProviderType>| {
+            matches!(
+                p,
+                None | Some(ProviderType::OpenAI | ProviderType::XAI | ProviderType::Custom(_))
+            )
+        };
+        let anthropic_takes = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Anthropic));
+        let urls = |snap: &RoutingSnapshot, takes: &dyn Fn(Option<&ProviderType>) -> bool| {
+            let mut out: Vec<String> = snap
+                .eligible_for_model("shared", (None, None, None), Some(takes))
+                .expect("fleet snapshot carries provider index")
+                .map(|w| w.url().to_owned())
+                .collect();
+            out.sort();
+            out
+        };
+
+        let make_ant_default = |url: &str, card_provider: ProviderType| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.runtime_type = RuntimeType::External;
+            spec.provider = Some(ProviderType::Anthropic);
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .model(ModelCard::new("shared").with_provider(card_provider))
+                    .build(),
+            )
+        };
+
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        registry
+            .register(make_ant_default(
+                "http://ant-card:8000",
+                ProviderType::Anthropic,
+            ))
+            .expect("ant-card");
+        registry
+            .register(make_ant_default(
+                "http://openai-card:8000",
+                ProviderType::OpenAI,
+            ))
+            .expect("openai-card");
+
+        let two_snap = registry.global_generation();
+        assert_eq!(
+            urls(&two_snap, &anthropic_takes),
+            vec!["http://ant-card:8000"],
+            "explicit OpenAI card on Anthropic-default proxy must not pass Anthropic filter"
+        );
+        assert_eq!(
+            urls(&two_snap, &openai_takes),
+            vec!["http://openai-card:8000"],
+            "explicit Anthropic card on Anthropic-default proxy must not pass OpenAI filter"
+        );
+
+        let mut gemini_spec = WorkerSpec::new("http://gemini:8000");
+        gemini_spec.runtime_type = RuntimeType::External;
+        gemini_spec.provider = Some(ProviderType::Gemini);
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(gemini_spec)
+                    .model(ModelCard::new("gemini-2.5").with_provider(ProviderType::Gemini))
+                    .build(),
+            ))
+            .expect("gemini");
+
+        let three_snap = registry.global_generation();
+        assert_eq!(
+            urls(&three_snap, &anthropic_takes),
+            vec!["http://ant-card:8000"],
+            "adding a third provider must still exclude Anthropic-default proxy's OpenAI card"
+        );
+        assert_eq!(
+            urls(&three_snap, &openai_takes),
+            vec!["http://openai-card:8000"]
+        );
+
+        let providerless: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://providerless:8000")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("shared").with_provider(ProviderType::Anthropic))
+                .build(),
+        );
+        registry.register(providerless).expect("providerless");
+        let with_providerless = registry.global_generation();
+        assert_eq!(
+            urls(&with_providerless, &anthropic_takes),
+            vec!["http://ant-card:8000", "http://providerless:8000"]
+        );
+        assert_eq!(
+            urls(&with_providerless, &openai_takes),
+            vec!["http://openai-card:8000", "http://providerless:8000"],
+            "providerless proxy stays eligible on fallback OpenAI router via takes(None)"
         );
     }
 }

@@ -2280,3 +2280,46 @@ fn of_model_receives_exact_model_index_key() {
     assert!(!Arc::ptr_eq(&c1, &c2) && Arc::ptr_eq(&c1.shared, &c2.shared));
     assert_eq!(c2.key.as_deref(), Some("m"));
 }
+
+#[test]
+fn concurrent_identical_refresh_models_publishes_pending_fleet_cards() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://refresh-race:8000", "old-model");
+    registry.register(Arc::clone(&worker)).expect("registered");
+
+    let cards = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    registry.pause_after_card_write(reached, paused);
+
+    thread::scope(|scope| {
+        let first = scope.spawn(|| registry.refresh_models(&worker, cards.clone()));
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first refresh pauses after writing cards");
+
+        assert!(
+            !registry.refresh_models(&worker, cards.clone()),
+            "second identical refresh observes already-written cards"
+        );
+        let fleet = registry.global_generation();
+        let found: Vec<&str> = fleet
+            .eligible_for_model(
+                "new-model",
+                (None, None, None),
+                None::<fn(Option<&ProviderType>) -> bool>,
+            )
+            .expect("fleet snapshot carries provider index")
+            .map(|w| w.url())
+            .collect();
+        resume.send(()).expect("resume first refresh");
+        assert!(first.join().expect("first refresh finishes"));
+        assert_eq!(
+            found,
+            vec!["http://refresh-race:8000"],
+            "unchanged refresh must publish pending card changes before returning"
+        );
+    });
+}
