@@ -73,7 +73,7 @@ use super::{
 #[cfg(feature = "controller")]
 use crate::document::spec::ViewLists;
 #[cfg(feature = "follower")]
-use crate::service::client::Link;
+use crate::service::client::{Link, WeakLink};
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -378,7 +378,7 @@ pub struct Objects<G> {
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
     #[cfg(feature = "follower")]
-    peer_link: RwLock<Option<Link>>,
+    peer_link: RwLock<Option<WeakLink>>,
     #[cfg(feature = "follower")]
     peer_link_source: AtomicUsize,
 }
@@ -848,10 +848,13 @@ impl<G: Generation> Objects<G> {
     #[cfg(feature = "follower")]
     pub(crate) fn bind_peer_vetoes(&self, link: &Link) {
         let new_source = link.source_id();
+        if self.peer_link_source.load(Acquire) == new_source {
+            return;
+        }
         let old_source = {
             let mut slot = self.peer_link.write();
-            let prev = slot.as_ref().map(Link::source_id);
-            *slot = Some(link.clone());
+            let prev = slot.as_ref().map(WeakLink::source_id);
+            *slot = Some(link.downgrade());
             prev.filter(|&s| s != new_source)
         };
         let standing: Vec<(WorkerId, Arc<dyn Worker>)> = {
@@ -868,20 +871,31 @@ impl<G: Generation> Objects<G> {
                 }
             }
         }
-        link.bind_peer_workers(&standing);
-        self.peer_link_source.store(new_source, Release);
+        for (row, worker) in &standing {
+            if self.stands_with_object(*row, place_of(worker)) {
+                link.bind_peer_worker(*row, worker);
+            }
+        }
+        if self
+            .peer_link
+            .read()
+            .as_ref()
+            .is_some_and(|w| w.source_id() == new_source)
+        {
+            self.peer_link_source.store(new_source, Release);
+        }
     }
 
     #[cfg(feature = "follower")]
     fn bind_peer_row(&self, row: WorkerId, object: &Arc<dyn Worker>) {
-        if let Some(link) = self.peer_link.read().clone() {
+        if let Some(link) = self.peer_link.read().as_ref().and_then(WeakLink::upgrade) {
             link.bind_peer_worker(row, object);
         }
     }
 
     #[cfg(feature = "follower")]
     fn unbind_peer_row(&self, row: WorkerId, object: &Arc<dyn Worker>) {
-        if let Some(link) = self.peer_link.read().clone() {
+        if let Some(link) = self.peer_link.read().as_ref().and_then(WeakLink::upgrade) {
             link.unbind_peer_worker(row, object);
         }
     }

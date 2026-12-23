@@ -330,12 +330,12 @@ fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
     assert!(peer_stands(any(HTTP), local(9, HTTP), me));
 
     // Exhaustive check across all 8 x 8 wire sets and the three reachabilities against `taken_by`.
-    let froms = [
+    let origins = [
         Reachability::Any,
         Reachability::Gateway(me),
         Reachability::Gateway(GatewayId(9)),
     ];
-    for peer_from in froms {
+    for peer_from in origins {
         for peer_bits in 0..8u8 {
             let peer = Reach {
                 wires: WireModes::from_bits(peer_bits),

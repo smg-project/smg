@@ -101,10 +101,9 @@ fn stands_beside<G: Generation>(
         link,
         list,
     } = found;
-    let source = objects.peer_link_source();
-    if source == 0 {
-        objects.bind_peer_vetoes(link);
-    } else if source != link.source_id() {
+    if objects.peer_link_source() != link.source_id()
+        || !objects.stands_with_object(row, std::ptr::from_ref(worker).cast::<()>().addr())
+    {
         return None;
     }
     // Without a welcome subject, gateway zero admits only workers reachable by all gateways.

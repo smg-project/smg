@@ -757,19 +757,6 @@ impl Shared {
         }
     }
 
-    pub(super) fn bind_peer_workers(&self, workers: &[(WorkerId, Arc<dyn Worker>)]) {
-        let src = std::ptr::from_ref(self).addr();
-        let now = Instant::now();
-        let mut st = self.state.lock();
-        for (row, worker) in workers {
-            st.peer_workers.insert(*row, Arc::downgrade(worker));
-            let end = st.veto_end(*row, now);
-            if let Some(runtime) = worker.runtime_state() {
-                runtime.set_peer_excluded_until(src, row.0, end);
-            }
-        }
-    }
-
     pub(super) fn unbind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
         let src = std::ptr::from_ref(self).addr();
         let mut st = self.state.lock();

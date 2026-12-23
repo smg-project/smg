@@ -220,6 +220,7 @@ impl<G: Generation> Watcher<G> {
         if let Some(own) = link.gateway() {
             self.objects.follow_as(own);
         }
+        self.objects.bind_peer_vetoes(link);
         self.open_with(|request| link.watch_workers(request)).await
     }
 

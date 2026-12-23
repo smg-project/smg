@@ -1341,27 +1341,32 @@ impl<G: Generation> WorkerRegistry<G> {
             stored.strong_count() > 0
                 && std::ptr::addr_eq(stored.as_ptr(), std::ptr::from_ref(worker))
         };
-        let mut models: Vec<String> = self
-            .worker_indexed_models
-            .get(&ptr)
-            .and_then(|e| {
-                let (stored, indexed) = e.value();
-                same(stored).then(|| indexed.iter().cloned().collect())
-            })
-            .unwrap_or_default();
-        if let Some(entry) = self.worker_registered_models.get(&ptr) {
-            let (stored, registered) = entry.value();
+        let Some(registered) = self.worker_registered_models.get(&ptr).and_then(|entry| {
+            let (stored, models) = entry.value();
+            same(stored).then(|| Arc::clone(models))
+        }) else {
+            return ExtraModelPeerIndexes::Incomplete;
+        };
+        let mut models: Vec<String> = registered.iter().map(|m| m.to_string()).collect();
+        if let Some(entry) = self.worker_indexed_models.get(&ptr) {
+            let (stored, indexed) = entry.value();
             if same(stored) {
-                for m in registered.iter() {
-                    if !models.iter().any(|known| known == m.as_ref()) {
-                        models.push(m.to_string());
+                for m in indexed {
+                    if !models.iter().any(|known| known == m) {
+                        models.push(m.clone());
                     }
                 }
             }
         }
-        if models.is_empty() && worker.metadata().spec.models.all().len() > 1 {
-            return ExtraModelPeerIndexes::Incomplete;
-        }
+        worker.any_model(&mut |card| {
+            if !card.id.is_empty()
+                && card.id != UNKNOWN_MODEL_ID
+                && !models.iter().any(|known| known == &card.id)
+            {
+                models.push(card.id.clone());
+            }
+            false
+        });
         if models.len() <= 1 {
             return ExtraModelPeerIndexes::SingleModel;
         }

@@ -4,12 +4,13 @@ use std::{
     collections::BTreeSet,
     mem, ptr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
 
-use parking_lot::Mutex;
+use arc_swap::ArcSwapOption;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
@@ -118,6 +119,38 @@ impl State {
         }
     }
 
+    fn insert_slot(
+        &mut self,
+        ptr: usize,
+        mut entry: PeerEntry,
+        healthy: bool,
+        until: Option<Instant>,
+    ) {
+        entry.1 &= WIRE_MASK;
+        if let Some(&(existing_ptr, existing_entry, was_h, old_until)) = self.slots.get(&entry.0) {
+            if existing_ptr == ptr {
+                if was_h != healthy || old_until != until {
+                    if was_h {
+                        self.toggle(existing_entry, old_until, false);
+                    }
+                    self.slots.insert(entry.0, (ptr, entry, healthy, until));
+                    if healthy {
+                        self.toggle(entry, until, true);
+                    }
+                }
+                return;
+            }
+            if was_h {
+                self.toggle(existing_entry, old_until, false);
+            }
+            self.slots.remove(&entry.0);
+        }
+        self.slots.insert(entry.0, (ptr, entry, healthy, until));
+        if healthy {
+            self.toggle(entry, until, true);
+        }
+    }
+
     fn pick(&self, (wires, gw, exclude, now): Query) -> Option<(u64, usize)> {
         let need = wires & WIRE_MASK;
         for from in [None, gw] {
@@ -149,11 +182,23 @@ impl State {
     }
 }
 
+#[derive(Debug)]
+struct PendingSlot {
+    ptr: usize,
+    entry: PeerEntry,
+    healthy: bool,
+    until: Option<Instant>,
+    retired: Arc<AtomicBool>,
+    next: Option<Arc<PendingSlot>>,
+}
+
 /// O(1) healthy-peer eligibility index over [`BasicWorker`]s carrying [`PeerEntry`] keys.
 #[derive(Debug, Default)]
 pub struct PoolPeerIndex {
     pending_init: AtomicUsize,
     state: Mutex<State>,
+    pending: ArcSwapOption<PendingSlot>,
+    has_pending: AtomicBool,
 }
 
 pub(crate) fn basic_peer_entry(worker: &dyn Worker) -> Option<(&BasicWorker, PeerEntry)> {
@@ -197,6 +242,8 @@ impl PoolPeerIndex {
                 let index = Arc::new(Self {
                     pending_init: AtomicUsize::new(1),
                     state: Mutex::default(),
+                    pending: ArcSwapOption::const_empty(),
+                    has_pending: AtomicBool::new(false),
                 });
                 workers.iter().for_each(|w| index.insert_worker(w));
                 index.complete_init_step();
@@ -217,8 +264,69 @@ impl PoolPeerIndex {
         self.pending_init.fetch_sub(1, Ordering::AcqRel);
     }
 
+    #[inline]
+    fn drain_pending(&self, st: &mut State) {
+        if self.has_pending.load(Ordering::Relaxed) {
+            self.drain_pending_slow(st);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_slow(&self, st: &mut State) {
+        self.has_pending.swap(false, Ordering::Acquire);
+        let Some(mut node) = self.pending.swap(None) else {
+            return;
+        };
+        if node.next.is_none() {
+            if !node.retired.load(Ordering::SeqCst) {
+                st.insert_slot(node.ptr, node.entry, node.healthy, node.until);
+            }
+            self.complete_init_step();
+            return;
+        }
+        let mut batch = Vec::new();
+        loop {
+            let next = node.next.clone();
+            batch.push(node);
+            let Some(next) = next else {
+                break;
+            };
+            node = next;
+        }
+        for op in batch.into_iter().rev() {
+            if !op.retired.load(Ordering::SeqCst) {
+                st.insert_slot(op.ptr, op.entry, op.healthy, op.until);
+            }
+            self.complete_init_step();
+        }
+    }
+
+    #[inline]
+    fn unlock_and_drain<'a>(&'a self, mut st: MutexGuard<'a, State>) {
+        loop {
+            self.drain_pending(&mut st);
+            drop(st);
+            fence(Ordering::SeqCst);
+            if !self.has_pending.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(next) = self.state.try_lock() else {
+                return;
+            };
+            st = next;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.is_ready() && self.state.lock().slots.is_empty()
+        if !self.is_ready() {
+            return false;
+        }
+        let mut st = self.state.lock();
+        self.drain_pending(&mut st);
+        let empty = st.slots.is_empty();
+        self.unlock_and_drain(st);
+        empty
     }
 
     pub fn insert_worker(self: &Arc<Self>, worker: &Arc<dyn Worker>) {
@@ -231,41 +339,57 @@ impl PoolPeerIndex {
         }
     }
 
-    pub(crate) fn insert_slot(
+    pub(crate) fn insert_slot_nonblocking(
         &self,
         ptr: usize,
-        mut entry: PeerEntry,
+        entry: PeerEntry,
         healthy: bool,
         until: Option<Instant>,
+        retired: &Arc<AtomicBool>,
     ) {
-        entry.1 &= WIRE_MASK;
-        let mut st = self.state.lock();
-        if let Some(&(existing_ptr, existing_entry, was_h, old_until)) = st.slots.get(&entry.0) {
-            if existing_ptr == ptr {
-                if was_h != healthy || old_until != until {
-                    if was_h {
-                        st.toggle(existing_entry, old_until, false);
-                    }
-                    st.slots.insert(entry.0, (ptr, entry, healthy, until));
-                    if healthy {
-                        st.toggle(entry, until, true);
-                    }
-                }
-                return;
+        if let Some(mut st) = self.state.try_lock() {
+            self.drain_pending(&mut st);
+            if !retired.load(Ordering::SeqCst) {
+                st.insert_slot(ptr, entry, healthy, until);
             }
-            if was_h {
-                st.toggle(existing_entry, old_until, false);
-            }
-            st.slots.remove(&entry.0);
+            self.unlock_and_drain(st);
+            return;
         }
-        st.slots.insert(entry.0, (ptr, entry, healthy, until));
-        if healthy {
-            st.toggle(entry, until, true);
+        self.insert_slot_deferred(ptr, entry, healthy, until, retired);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_slot_deferred(
+        &self,
+        ptr: usize,
+        entry: PeerEntry,
+        healthy: bool,
+        until: Option<Instant>,
+        retired: &Arc<AtomicBool>,
+    ) {
+        self.begin_deferred_init();
+        let retired = Arc::clone(retired);
+        self.pending.rcu(|head| {
+            Some(Arc::new(PendingSlot {
+                ptr,
+                entry,
+                healthy,
+                until,
+                retired: Arc::clone(&retired),
+                next: head.as_ref().cloned(),
+            }))
+        });
+        self.has_pending.swap(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if let Some(st) = self.state.try_lock() {
+            self.unlock_and_drain(st);
         }
     }
 
     pub(crate) fn remove_worker(&self, row: u64, ptr: usize) {
         let mut st = self.state.lock();
+        self.drain_pending(&mut st);
         if st.slots.get(&row).is_some_and(|s| s.0 == ptr) {
             if let Some((_, entry, healthy, until)) = st.slots.remove(&row) {
                 if healthy {
@@ -273,22 +397,28 @@ impl PoolPeerIndex {
                 }
             }
         }
+        self.unlock_and_drain(st);
     }
 
     pub(crate) fn set_worker_healthy(&self, row: u64, ptr: usize, now_healthy: bool) {
         let mut st = self.state.lock();
+        self.drain_pending(&mut st);
         if let Some(&mut (p, entry, ref mut healthy, until)) = st.slots.get_mut(&row) {
             if p == ptr && *healthy != now_healthy {
                 *healthy = now_healthy;
                 st.toggle(entry, until, now_healthy);
             }
         }
+        self.unlock_and_drain(st);
     }
 
     pub fn set_excluded_until(&self, row: u64, until: Option<Instant>) {
         #[cfg(any(test, feature = "test-util"))]
         PEER_INDEX_EXCLUSION_TOUCHES.with(|p| p.set(p.get() + 1));
-        self.state.lock().set_excluded(row, until);
+        let mut st = self.state.lock();
+        self.drain_pending(&mut st);
+        st.set_excluded(row, until);
+        self.unlock_and_drain(st);
     }
 
     /// Returns `(row_id, worker_ptr)` for a healthy, unvetoed standing peer in O(1), or `None`
@@ -297,13 +427,17 @@ impl PoolPeerIndex {
         if !self.is_ready() {
             return None;
         }
-        self.state.lock().pick(q)
+        let mut st = self.state.lock();
+        self.drain_pending(&mut st);
+        let picked = st.pick(q);
+        self.unlock_and_drain(st);
+        picked
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::mpsc, thread, time::Duration};
 
     use super::*;
     use crate::{
@@ -459,5 +593,61 @@ mod tests {
             Some((1, worker_ptr(&workers[0])))
         );
         assert_eq!(PEER_TREE_ITERS.with(|p| p.get()), 0);
+    }
+
+    #[test]
+    fn pool_peer_index_insert_worker_does_not_block_while_state_lock_is_held() {
+        let w0 = peer_worker("http://w0:8000", PeerEntry(1, 0b001, None), &["m1"]);
+        let w1 = peer_worker("http://w1:8000", PeerEntry(2, 0b001, None), &["m1"]);
+        let w2 = peer_worker("http://w2:8000", PeerEntry(3, 0b001, None), &["m1"]);
+        let w3 = peer_worker("http://w3:8000", PeerEntry(4, 0b001, None), &["m1"]);
+        let index = PoolPeerIndex::new();
+        index.insert_worker(&w0);
+        let (entered, started) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let index_bg = Arc::clone(&index);
+        let w1_bg = Arc::clone(&w1);
+        let w2_bg = Arc::clone(&w2);
+        let w3_bg = Arc::clone(&w3);
+        let guard = index.state.lock();
+        let handle = thread::spawn(move || {
+            entered.send(()).expect("signal start");
+            index_bg.insert_worker(&w1_bg);
+            index_bg.insert_worker(&w2_bg);
+            index_bg.insert_worker(&w3_bg);
+            done_tx.send(()).expect("signal done");
+        });
+        started.recv().expect("thread started");
+        let completed = done_rx.recv_timeout(Duration::from_millis(200));
+        assert!(
+            completed.is_ok(),
+            "insert_worker must not block while another worker's health update holds index.state"
+        );
+        handle.join().expect("insert_worker thread finished");
+        assert!(
+            !index.is_ready(),
+            "index must withhold readiness until deferred slots drain"
+        );
+        assert_eq!(index.find_peer((0b001, None, 1, Instant::now())), None);
+
+        // Retire w2 and flip w3 unhealthy concurrently before state unlocks.
+        let w2_retire = Arc::clone(&w2);
+        let retire_handle = thread::spawn(move || retire_peer_worker(w2_retire.as_ref()));
+        let w3_flip = Arc::clone(&w3);
+        let flip_handle = thread::spawn(move || w3_flip.set_status(WorkerStatus::NotReady));
+
+        index.unlock_and_drain(guard);
+        retire_handle.join().expect("retire finished");
+        flip_handle.join().expect("health flip finished");
+
+        assert!(index.is_ready());
+        let now = Instant::now();
+        assert_eq!(
+            index.find_peer((0b001, None, 1, now)),
+            Some((2, worker_ptr(&w1)))
+        );
+        // Once w0 and w1 are excluded/not ready, neither retired w2 nor unhealthy w3 stands.
+        w1.set_status(WorkerStatus::NotReady);
+        assert_eq!(index.find_peer((0b001, None, 1, now)), None);
     }
 }

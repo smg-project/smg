@@ -6928,3 +6928,76 @@ fn extra_model_peer_indexes_does_not_drop_missing_model_index() {
         ExtraModelPeerIndexes::Complete(ref indexes) if indexes.len() == 2
     ));
 }
+
+#[test]
+fn extra_model_peer_indexes_reports_incomplete_during_same_row_replacement() {
+    use super::ExtraModelPeerIndexes;
+    use crate::runtime::PeerEntry;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://same-row-replace:8000")
+            .models(vec![ModelCard::new("m1")])
+            .peer_entry(PeerEntry(1, 0b001, None))
+            .build(),
+    );
+    let next: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://same-row-replace:8000")
+            .models(vec![ModelCard::new("m1"), ModelCard::new("m2")])
+            .peer_entry(PeerEntry(1, 0b001, None))
+            .build(),
+    );
+    registry.register_or_replace(Arc::clone(&old));
+
+    let (reached, resume) = registry.arm_before_model_deindex_pause();
+    let reg_bg = Arc::clone(&registry);
+    let next_bg = Arc::clone(&next);
+    let handle = std::thread::spawn(move || {
+        reg_bg.register_or_replace(next_bg);
+    });
+    reached.recv().expect("paused at before_model_deindex");
+    assert!(
+        matches!(
+            registry.extra_model_peer_indexes(old.as_ref()),
+            ExtraModelPeerIndexes::Incomplete
+        ),
+        "replaced worker on same row must report Incomplete so new model m2 cannot be hidden"
+    );
+    resume.send(()).expect("resume replacement");
+    handle.join().expect("replacement completed");
+    assert!(matches!(
+        registry.extra_model_peer_indexes(next.as_ref()),
+        ExtraModelPeerIndexes::Complete(ref indexes) if indexes.len() == 2
+    ));
+
+    // Replacing a multi-model worker on the same row also reports Incomplete for the outgoing handle.
+    let shrunk: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://same-row-replace:8000")
+            .models(vec![ModelCard::new("m1")])
+            .peer_entry(PeerEntry(1, 0b001, None))
+            .build(),
+    );
+    let (reached, resume) = registry.arm_before_model_deindex_pause();
+    let reg_bg = Arc::clone(&registry);
+    let shrunk_bg = Arc::clone(&shrunk);
+    let handle = std::thread::spawn(move || {
+        reg_bg.register_or_replace(shrunk_bg);
+    });
+    reached
+        .recv()
+        .expect("paused at shrink before_model_deindex");
+    assert!(matches!(
+        registry.extra_model_peer_indexes(next.as_ref()),
+        ExtraModelPeerIndexes::Incomplete
+    ));
+    resume.send(()).expect("resume shrink replacement");
+    handle.join().expect("shrink replacement completed");
+    assert!(matches!(
+        registry.extra_model_peer_indexes(shrunk.as_ref()),
+        ExtraModelPeerIndexes::SingleModel
+    ));
+    assert!(matches!(
+        registry.extra_model_peer_indexes(next.as_ref()),
+        ExtraModelPeerIndexes::Incomplete
+    ));
+}

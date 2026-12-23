@@ -2332,7 +2332,13 @@ impl WorkerRuntime {
                 if !node.retired.load(Ordering::SeqCst) {
                     peers.push_index(&index, node.entry.0, node.ptr);
                     let until = peers.exclusion_for(node.entry.0);
-                    index.insert_slot(node.ptr, node.entry, healthy, until);
+                    index.insert_slot_nonblocking(
+                        node.ptr,
+                        node.entry,
+                        healthy,
+                        until,
+                        &node.retired,
+                    );
                 }
                 index.complete_init_step();
             }
@@ -2389,7 +2395,7 @@ impl WorkerRuntime {
                     == WorkerStatus::Ready;
                 peers.push_index(index, entry.0, ptr);
                 let until = peers.exclusion_for(entry.0);
-                index.insert_slot(ptr, entry, healthy, until);
+                index.insert_slot_nonblocking(ptr, entry, healthy, until, retired);
             }
             self.unlock_and_drain_peers(peers);
             return;

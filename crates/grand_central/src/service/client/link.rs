@@ -96,6 +96,23 @@ pub struct Link {
     shared: Arc<Shared>,
 }
 
+/// Weak handle to a [`Link`] so [`Objects`](crate::worker_host::Objects) can mirror vetoes
+/// without keeping the session open past its keeper's stop.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakLink {
+    shared: Weak<Shared>,
+}
+
+impl WeakLink {
+    pub(crate) fn source_id(&self) -> usize {
+        self.shared.as_ptr().addr()
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Link> {
+        self.shared.upgrade().map(|shared| Link { shared })
+    }
+}
+
 /// Why an ask has no usable decision; the host can decide the request itself.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -415,12 +432,14 @@ impl Link {
         std::ptr::from_ref(&*self.shared).addr()
     }
 
-    pub(crate) fn bind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
-        self.shared.bind_peer_worker(row, worker);
+    pub(crate) fn downgrade(&self) -> WeakLink {
+        WeakLink {
+            shared: Arc::downgrade(&self.shared),
+        }
     }
 
-    pub(crate) fn bind_peer_workers(&self, workers: &[(WorkerId, Arc<dyn Worker>)]) {
-        self.shared.bind_peer_workers(workers);
+    pub(crate) fn bind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {
+        self.shared.bind_peer_worker(row, worker);
     }
 
     pub(crate) fn unbind_peer_worker(&self, row: WorkerId, worker: &Arc<dyn Worker>) {

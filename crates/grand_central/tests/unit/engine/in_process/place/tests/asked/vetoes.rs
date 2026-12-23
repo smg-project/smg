@@ -1018,7 +1018,7 @@ async fn a_replaced_peer_not_yet_retired_from_registry_does_not_authorize_vetoin
 
     let (holds, held) = mpsc::channel();
     let (lets_go, let_go) = mpsc::channel();
-    let placed = thread::scope(|scope| {
+    let (placed, gave_up) = thread::scope(|scope| {
         let hold = scope.spawn(move || {
             registry.apply_if_revision(&id, stood, |_| {
                 holds.send(()).expect("signal held");
@@ -1039,18 +1039,21 @@ async fn a_replaced_peer_not_yet_retired_from_registry_does_not_authorize_vetoin
         }
         // Old worker 1 has left `objects.held` while its registry replacement is still stalled
         // before `abort_background_tasks` runs; worker 0 is now the sole worker serving MODEL.
-        let placed = asked.place(&stated);
+        let out = asked.place_saying(&stated);
         drop(release);
         assert!(hold.join().expect("hold ended").is_some());
         assert!(lay.join().expect("lay ended").is_some());
-        placed
+        out
     });
-    assert!(placed.is_err() || placed.is_ok());
-    let next = report(&mut peer).await;
-    assert!(
-        !matches!(next, Frame::Veto(_)),
-        "replaced peer that left MODEL must not authorize vetoing last standing worker: {next:?}"
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    let placement = placed.expect("local fallback places on the stale list's ready worker");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    assert_eq!(
+        report(&mut peer).await,
+        released(Reason::CommitFailed),
+        "replaced peer that left MODEL must not authorize vetoing last standing worker"
     );
+    assert!(silent(&mut peer));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1192,5 +1195,85 @@ async fn breaker_vetoes_touch_only_indexes_containing_affected_worker_and_skip_r
     );
     assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
     drop(unrelated_gens);
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unbound_host_without_link_keeper_does_not_scan_or_bind_workers_during_veto() {
+    use smg_worker::runtime::take_peer_index_exclusion_touches;
+
+    const POOL: usize = 64;
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let store = MemoryStore::new();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let rows: Vec<WorkerId> = (0..POOL)
+        .map(|at| {
+            let key = format!("http://unbound-worker-{at}:8000");
+            let stated = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                wire_modes: WireModes::HTTP,
+                reachable_from: Reachability::Any,
+                ..WorkerFacts::default()
+            };
+            objects
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the store takes the write")
+                .id()
+        })
+        .collect();
+    let workers: Arc<[Arc<dyn Worker>]> = rows
+        .iter()
+        .map(|row| {
+            let id = objects.object(*row).expect("the row's object");
+            let worker = objects.registry().get(&id).expect("it stands");
+            worker.set_status(WorkerStatus::Ready);
+            worker
+        })
+        .collect();
+    let engine = hosted(preset("round_robin"));
+    let link = peer.link.clone();
+    link.say_breaker_vetoes();
+    let liveness = proto::gateway_veto::Kind::Liveness;
+    for &row in &rows[1..POOL - 1] {
+        link.veto(row, liveness, Duration::from_secs(120))
+            .expect("liveness veto");
+        assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+    }
+    trip(&workers[0]);
+    let generation = objects.registry().generation(MODEL);
+    let lent = objects.lent(&generation, Role::Single);
+    let stated = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+    };
+    let told = pick_of(&[rows[0], rows[POOL - 1]]);
+    let answers = async {
+        let sent = peer.requests.next().await.expect("an ask went out");
+        let [id] = sent.request_id[..] else {
+            panic!("a case's request states an id of one byte");
+        };
+        peer.answer(id, link.term_floor(), told);
+    };
+    let asking = engine.place_asked(&link, &objects, &stated, WAIT);
+    let ((), asked) = tokio::join!(answers, asking);
+    let _ = take_peer_index_exclusion_touches();
+    let mut placement = asked.place(&stated).expect("last worker stands");
+    let touches = take_peer_index_exclusion_touches();
+    assert_eq!(
+        touches, 0,
+        "unbound host must not scan workers or bind exclusions during placement"
+    );
+    assert_eq!(
+        objects.peer_link_source(),
+        0,
+        "placement must not lazily bind Objects to Link"
+    );
+    placement.sent(Side::Single);
+    assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
     assert!(silent(&mut peer));
 }
