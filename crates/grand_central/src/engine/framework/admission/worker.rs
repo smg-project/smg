@@ -1078,7 +1078,7 @@ impl Since {
 
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
-    /// overload mark and whether it opened queue room on this member.
+    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
     pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
