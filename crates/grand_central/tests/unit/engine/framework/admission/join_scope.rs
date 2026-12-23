@@ -200,7 +200,7 @@ fn assert_kept_invariants(admitted: &Admitted) {
     let mut list_pairs = Vec::new();
     for (ki, known) in kept.known.iter().enumerate() {
         for (pool, lists) in known.lists.iter().enumerate() {
-            for (lid, _, ks) in lists.iter() {
+            for (lid, _, _, ks) in lists.iter() {
                 for &k in ks {
                     list_pairs.push((ki, pool, *lid, k));
                 }
@@ -221,7 +221,7 @@ fn assert_kept_invariants(admitted: &Admitted) {
         "key_lists provenance must stay 1-to-1 with Known::lists"
     );
     let mut expected_retry = Vec::new();
-    for &k in &kept.retry.keys {
+    for &k in kept.retry.keys.keys() {
         let held = kept
             .workers
             .get(&k)
@@ -1326,6 +1326,7 @@ fn retiring_a_wide_binding_preserves_a_pinned_rank_senders_entry() {
         Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         },
     );
     assert_eq!(member_b.load.sent.requests.load(Relaxed), 1);
@@ -1461,6 +1462,7 @@ async fn retrying_an_interrupted_join_and_unrelated_join_recover_dirty_senders()
         Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         },
     );
     assert_eq!(m_wide.load.sent.requests.load(Relaxed), 1);
@@ -1562,6 +1564,7 @@ async fn retrying_an_interrupted_prune_restores_and_publishes_all_survivors() {
                 Part {
                     tokens: 1,
                     uncached: 0,
+                    output: 0,
                 },
             );
             assert_eq!(member.load.sent.requests.load(Relaxed), 1);
@@ -2020,6 +2023,7 @@ async fn decode_join_reopening_with_expired_prefill_cannot_book_pd_turn() {
         let part = Part {
             tokens: 0,
             uncached: 0,
+            output: 0,
         };
         assert!(
             !lim.book(part, FIRST | DECODES),
@@ -2558,6 +2562,7 @@ async fn join_time_restate_expired_panic_preserves_prefill_expiry_timer() {
     let part = Part {
         tokens: 0,
         uncached: 0,
+        output: 0,
     };
     assert!(
         !lim.book(part, FIRST | DECODES),
@@ -3142,6 +3147,7 @@ async fn decode_only_join_retries_pending_prefill_overload_before_waking_pd_turn
         let part = Part {
             tokens: 0,
             uncached: 0,
+            output: 0,
         };
         assert!(
             !lim.book(part, FIRST | DECODES),
@@ -3294,6 +3300,7 @@ async fn join_time_restate_expired_routing_state_panic_uncounts_expired_prefill_
         let part = Part {
             tokens: 0,
             uncached: 0,
+            output: 0,
         };
         assert!(
             !lim.book(part, FIRST | DECODES),
@@ -3515,6 +3522,7 @@ async fn uncount_expired_protects_infinite_cap_store_with_restate_turn_against_c
     let three_tokens = Part {
         tokens: 3,
         uncached: 0,
+        output: 0,
     };
     assert!(
         !lim.fits(three_tokens, FIRST),

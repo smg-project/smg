@@ -387,6 +387,7 @@ impl Bed {
         let tokens = Part {
             tokens: part.tokens,
             uncached: 0,
+            output: 0,
         };
         let stated = if pool == 0 { held } else { 0 };
         let moved = self
@@ -551,7 +552,15 @@ fn drifted(seed: u64, steps: usize) {
                 let tokens = 1 + seeded.below(64) as u32;
                 let uncached = seeded.below(u64::from(tokens) + 1) as u32;
                 let band = -50 - seeded.below(50) as i32;
-                bed.turn(Part { tokens, uncached }, seeded.below(4) == 0, band);
+                bed.turn(
+                    Part {
+                        tokens,
+                        uncached,
+                        output: 0,
+                    },
+                    seeded.below(4) == 0,
+                    band,
+                );
             }
             4 | 16 | 17 if !bed.turns.is_empty() => {
                 let picks = [0, 1].map(|pool| seeded.below(SIZES[pool] as u64) as usize);
@@ -653,6 +662,7 @@ fn a_send_after_the_worker_rejoins_counts_on_the_new_member_before_a_restate() {
     let part = Part {
         tokens: 64,
         uncached: 16,
+        output: 0,
     };
     bed.turn(part, false, -50);
     bed.place(false, [0, 0]);
@@ -674,6 +684,7 @@ fn each_dispatch_replaces_only_its_own_side_of_the_listing() {
         Part {
             tokens: 80,
             uncached: 70,
+            output: 0,
         },
         true,
         -50,
@@ -698,6 +709,7 @@ fn a_decode_is_credited_no_more_than_its_count_holds() {
         Part {
             tokens: 80,
             uncached: 70,
+            output: 0,
         },
         true,
         -50,
