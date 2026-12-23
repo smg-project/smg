@@ -1684,6 +1684,13 @@ fn moving_a_hash_onto_a_position_refilled_in_the_same_store_keeps_replacement() 
         .apply_stored(w, &second, None)
         .expect("ref second");
     assert_eq!(scores(&index, &[x, x]), vec![(w, 2)]);
+    assert_eq!(
+        scores(&index, &[x, x]),
+        reference
+            .find_matches(&[x, x])
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
     assert_eq!(index.worker_block_count(w), 2);
     assert_eq!(index.stats().moved_hashes, 1);
     assert_eq!(index.debug_blocks(), reference.blocks());
@@ -1705,6 +1712,12 @@ fn moving_a_hash_onto_a_position_refilled_in_the_same_store_keeps_replacement() 
         .expect("shift3");
     ref3.apply_stored(w3, &shift3, None).expect("ref shift3");
     assert_eq!(scores(&index3, &[x, x, x]), vec![(w3, 3)]);
+    assert_eq!(
+        scores(&index3, &[x, x, x]),
+        ref3.find_matches(&[x, x, x])
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
     assert_eq!(index3.worker_block_count(w3), 3);
     assert_eq!(index3.debug_blocks(), ref3.blocks());
 
@@ -1733,8 +1746,178 @@ fn moving_a_hash_onto_a_position_refilled_in_the_same_store_keeps_replacement() 
         .expect("dup");
     ref3.apply_stored(dup_w, &dup, None).expect("ref dup");
     assert_eq!(scores(&index3, &[x, x]), vec![(w3, 2)]);
+    assert_eq!(
+        scores(&index3, &[x, x]),
+        ref3.find_matches(&[x, x]).into_iter().collect::<Vec<_>>()
+    );
     assert_eq!(index3.worker_block_count(dup_w), 1);
     assert_eq!(index3.debug_blocks(), ref3.blocks());
+}
+
+#[test]
+fn shifted_store_across_forwarded_single_block_runs_refills_via_run_index() {
+    let x = content(97, 0);
+    let n = 128usize;
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: x,
+    };
+
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let mut reference = ReferenceIndexer::new();
+
+    let blocks_a: Vec<StoredBlock> = (0..n).map(|i| blk(1_000 + i as u64)).collect();
+    let blocks_b: Vec<StoredBlock> = (0..n).map(|i| blk(2_000 + i as u64)).collect();
+    index.apply_stored(a, &blocks_a, None, &mut ma).expect("a");
+    reference.apply_stored(a, &blocks_a, None).expect("ref a");
+    index.apply_stored(b, &blocks_b, None, &mut mb).expect("b");
+    reference.apply_stored(b, &blocks_b, None).expect("ref b");
+
+    for block in &blocks_a {
+        index.apply_removed(a, &[block.seq_hash], &mut ma);
+        reference.apply_removed(a, &[block.seq_hash]);
+    }
+    assert_eq!(index.worker_block_count(a), 0);
+
+    let shifted: Vec<StoredBlock> = (0..n).map(|i| blk(2_001 + i as u64)).collect();
+    index
+        .apply_stored(b, &shifted, None, &mut mb)
+        .expect("shifted");
+    reference
+        .apply_stored(b, &shifted, None)
+        .expect("ref shifted");
+
+    let query = vec![x; n];
+    assert_eq!(scores(&index, &query), vec![(b, n as u32)]);
+    assert_eq!(
+        scores(&index, &query),
+        reference
+            .find_matches(&query)
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(index.worker_block_count(b), n);
+    assert_eq!(index.stats().moved_hashes, n - 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    let multi = ChainIndex::with_max_workers(8);
+    let w = multi.intern_worker("w").expect("w");
+    let mut mw = ChainBlockMap::default();
+    let init = [blk(50), blk(51), blk(52), blk(53)];
+    multi.apply_stored(w, &init, None, &mut mw).expect("init");
+    let run_id = mw.get(init[0].seq_hash).expect("run").run;
+    let swapped = [blk(50), blk(51), blk(53), blk(52)];
+    let pending = [
+        Placed {
+            run: run_id,
+            offset: 0,
+            start: 0,
+            count: 2,
+            already_held: true,
+        },
+        Placed {
+            run: run_id,
+            offset: 2,
+            start: 2,
+            count: 2,
+            already_held: true,
+        },
+    ];
+    assert!(!multi.write_placements(w, &swapped, &pending, &mut mw));
+    assert_eq!(scores(&multi, &[x, x, x, x]), vec![(w, 4)]);
+    assert_eq!(multi.worker_block_count(w), 4);
+    assert_eq!(multi.stats().moved_hashes, 2);
+    assert_eq!(multi.stats().engine_conflicts, 2);
+}
+
+#[test]
+fn store_in_run_classifies_already_held_prefix_and_newly_held_suffix() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..10).map(|p| content(98, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+    index
+        .apply_stored(b, &blocks[..5], None, &mut mb)
+        .expect("b prefix");
+    let run_id = ma.get(blocks[0].seq_hash).expect("run").run;
+
+    let mut mixed = vec![blocks[0]];
+    mixed.extend(twins_of(&blocks[2..5]));
+    mixed.extend_from_slice(&blocks[5..8]);
+    let mut pending = PendingRuns::Empty;
+    {
+        let mut meta = index.slab.writer(run_id).meta.lock();
+        assert!(matches!(
+            index.store_in_run(b, run_id, &mut meta, 2, &mixed[1..7], 1, &mut pending),
+            InRun::Done
+        ));
+    }
+    let parts: Vec<_> = pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.run, p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(
+        parts,
+        vec![(run_id, 2, 1, 3, true), (run_id, 5, 4, 3, false)]
+    );
+    assert!(!index.write_placements(b, &mixed, pending.as_slice(), &mut mb));
+    assert_eq!(index.stats().engine_conflicts, 3);
+    assert_eq!(scores(&index, &chain), vec![(a, 10), (b, 8)]);
+
+    let mut promoted_twins = vec![blocks[0]];
+    promoted_twins.extend(blocks[2..6].iter().map(|block| StoredBlock {
+        seq_hash: SequenceHash(block.seq_hash.0 ^ 0x7373_0000),
+        content_hash: block.content_hash,
+    }));
+    let mut full_pending = PendingRuns::Empty;
+    {
+        let mut meta = index.slab.writer(run_id).meta.lock();
+        assert!(matches!(
+            index.store_in_run(
+                b,
+                run_id,
+                &mut meta,
+                2,
+                &promoted_twins[1..5],
+                1,
+                &mut full_pending,
+            ),
+            InRun::Done
+        ));
+    }
+    let full_parts: Vec<_> = full_pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.run, p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(full_parts, vec![(run_id, 2, 1, 4, true)]);
+    assert!(!index.write_placements(b, &promoted_twins, full_pending.as_slice(), &mut mb));
+    assert_eq!(index.stats().engine_conflicts, 7);
+    assert_eq!(scores(&index, &chain), vec![(a, 10), (b, 8)]);
+
+    let mut same_pending = PendingRuns::Empty;
+    {
+        let mut meta = index.slab.writer(run_id).meta.lock();
+        assert!(matches!(
+            index.store_in_run(b, run_id, &mut meta, 0, &blocks[..2], 0, &mut same_pending),
+            InRun::Done
+        ));
+    }
+    let same_parts: Vec<_> = same_pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.run, p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(same_parts, vec![(run_id, 0, 0, 2, true)]);
+    assert!(!index.write_placements(b, &blocks, same_pending.as_slice(), &mut mb));
+    assert_eq!(index.stats().engine_conflicts, 7);
 }
 
 #[test]

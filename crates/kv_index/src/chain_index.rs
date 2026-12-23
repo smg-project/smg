@@ -1245,32 +1245,22 @@ impl ChainIndex {
         &self,
         old: BlockRef,
         blocks: &[StoredBlock],
-        pending: &[Placed],
+        by_run: &FxHashMap<u32, InlineTwo<Placed>>,
         map: &ChainBlockMap,
     ) -> bool {
-        let mut at = old;
-        let mut expected = None;
+        let (mut at, mut expected) = (old, None);
         loop {
-            for placed in pending {
-                if at.run != placed.run {
-                    continue;
-                }
-                if let Some(delta) = at
-                    .offset
-                    .checked_sub(placed.offset)
-                    .map(|d| d as usize)
-                    .filter(|&d| d < placed.count)
-                {
-                    return map.get(blocks[placed.start + delta].seq_hash) == Some(at);
+            for p in by_run.get(&at.run).map_or(&[][..], InlineTwo::as_slice) {
+                if let Some(d) = at.offset.checked_sub(p.offset) {
+                    if (d as usize) < p.count {
+                        return map.get(blocks[p.start + d as usize].seq_hash) == Some(at);
+                    }
                 }
             }
-            match self.hop(at, expected) {
-                Hop::Next(next, generation) => {
-                    at = next;
-                    expected = Some(generation);
-                }
-                Hop::Here(_) | Hop::Gone => return false,
-            }
+            let Hop::Next(next, generation) = self.hop(at, expected) else {
+                return false;
+            };
+            (at, expected) = (next, Some(generation));
         }
     }
 
@@ -1312,7 +1302,12 @@ impl ChainIndex {
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
-            moved.retain(|&old| !self.refilled_in_batch(old, blocks, pending, map));
+            let mut by_run: FxHashMap<u32, InlineTwo<Placed>> =
+                FxHashMap::with_capacity_and_hasher(pending.len(), FxBuildHasher);
+            for &p in pending {
+                by_run.entry(p.run).or_insert(InlineTwo::Empty).push(p);
+            }
+            moved.retain(|&old| !self.refilled_in_batch(old, blocks, &by_run, map));
             if self.apply_removals(worker, moved) {
                 self.apply_cleared(worker, map);
                 return true;
@@ -1614,13 +1609,21 @@ impl ChainIndex {
             self.credit(worker, reach - held);
         }
         self.settle_distinct(worker, before, run_id);
-        pending.push(Placed {
-            run: run_id,
-            offset: offset as u32,
-            start: block_start,
-            count: matched,
-            already_held: false,
-        });
+        let had = (held - offset).min(matched);
+        for (off, start, count, already_held) in [
+            (offset, block_start, had, true),
+            (offset + had, block_start + had, matched - had, false),
+        ] {
+            if count > 0 {
+                pending.push(Placed {
+                    run: run_id,
+                    offset: off as u32,
+                    start,
+                    count,
+                    already_held,
+                });
+            }
+        }
         if matched == remaining.len() {
             self.cap_prefix_holders(run_id, meta);
             return InRun::Done;
