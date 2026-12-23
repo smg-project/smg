@@ -107,7 +107,7 @@ fn run_entry_by_hash_across_tokens_lock(
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         let _abort = AbortOnPanic(&aborted);
-        let tokens_guard = leaf.tokens.write();
+        let tokens_guard = leaf.write_lock.write();
         let handle = scope.spawn(|| {
             let _worker_abort = AbortOnPanic(&aborted);
             let entry = tree.entry_by_hash(hash);
