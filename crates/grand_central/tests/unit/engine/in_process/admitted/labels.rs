@@ -435,62 +435,15 @@ fn enforcing_gold_in_flight_engine() -> &'static InProcess {
 }
 
 fn warm_published_list(engine: &InProcess, list: &Arc<PublishedList>) {
-    use std::sync::Weak;
-
-    use parking_lot::Mutex;
-    use smg_worker::registry::{event::WorkerEvent, WorkerId as ObjectId};
-    use tokio::sync::broadcast;
-
     use crate::engine::in_process::{
-        lists::{LentList, ModelLists},
+        lists::{tests::PublishedHost, ModelLists},
         membership::Members,
     };
 
-    #[derive(Debug)]
-    struct Host {
-        list: Mutex<Weak<PublishedList>>,
-        tx: broadcast::Sender<WorkerEvent>,
-    }
-
-    impl Members for Host {
-        fn events(&self) -> broadcast::Receiver<WorkerEvent> {
-            self.tx.subscribe()
-        }
-
-        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
-            let list = self.list.lock().upgrade();
-            let Some(list) = list else {
-                return Vec::new();
-            };
-            list.workers()
-                .iter()
-                .enumerate()
-                .map(|(at, worker)| (ObjectId::from_string(format!("w-{at}")), Arc::clone(worker)))
-                .collect()
-        }
-    }
-
-    impl ModelLists for Host {
-        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
-            if model != MODEL {
-                return;
-            }
-            let list = self.list.lock().upgrade();
-            if let Some(list) = list {
-                hand(list.lent());
-            }
-        }
-    }
-
-    let (tx, _) = broadcast::channel(4);
-    let host = Arc::new(Host {
-        list: Mutex::new(Arc::downgrade(list)),
-        tx,
-    });
+    let host = PublishedHost::new(list);
     engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
     engine.set_lists(host as Arc<dyn ModelLists>);
-    let mut follow = None;
-    engine.follow_registry(&mut follow);
+    engine.follow_registry(&mut None);
 }
 
 #[test]

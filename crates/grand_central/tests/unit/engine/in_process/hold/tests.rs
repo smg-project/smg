@@ -2013,75 +2013,19 @@ async fn a_panicking_restore_counts_upkeep_fault_on_join_and_sweep_and_still_pla
     );
 }
 
-#[test]
-fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skipped_duplicates() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
-        Weak,
-    };
-
-    use parking_lot::Mutex;
-    use smg_worker::registry::{event::WorkerEvent, WorkerId as ObjectId};
-    use tokio::sync::broadcast;
+/// `warmed` fills each list's cell through the host's lists before its first decision; a cold
+/// list is filled by that decision.
+fn a_duplicate_url_list_restores_its_last_worker_on_sweep(warmed: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     use crate::engine::{
         framework::admission::on_worker_runtime_state,
         in_process::{
-            lists::{LentList, ModelLists},
+            lists::{tests::PublishedHost, ModelLists},
             membership::Members,
         },
         records::take_winning_position_runs,
     };
-
-    #[derive(Debug)]
-    struct PublishedHost {
-        list: Mutex<Weak<PublishedList>>,
-        tx: broadcast::Sender<WorkerEvent>,
-    }
-
-    impl PublishedHost {
-        fn new(list: &Arc<PublishedList>) -> Arc<Self> {
-            let (tx, _) = broadcast::channel(4);
-            Arc::new(Self {
-                list: Mutex::new(Arc::downgrade(list)),
-                tx,
-            })
-        }
-
-        fn publish(&self, list: &Arc<PublishedList>) {
-            *self.list.lock() = Arc::downgrade(list);
-        }
-    }
-
-    impl Members for PublishedHost {
-        fn events(&self) -> broadcast::Receiver<WorkerEvent> {
-            self.tx.subscribe()
-        }
-
-        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
-            let list = self.list.lock().upgrade();
-            let Some(list) = list else {
-                return Vec::new();
-            };
-            list.workers()
-                .iter()
-                .enumerate()
-                .map(|(at, worker)| (ObjectId::from_string(format!("w-{at}")), Arc::clone(worker)))
-                .collect()
-        }
-    }
-
-    impl ModelLists for PublishedHost {
-        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
-            if model != MODEL {
-                return;
-            }
-            let list = self.list.lock().upgrade();
-            if let Some(list) = list {
-                hand(list.lent());
-            }
-        }
-    }
 
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
@@ -2109,17 +2053,19 @@ fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skippe
         Arc::clone(&first),
         Arc::clone(&second),
     ])));
-    let host = PublishedHost::new(&dup_list);
-    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
-    engine.set_lists(Arc::clone(&host) as Arc<dyn ModelLists>);
+    let host = warmed.then(|| PublishedHost::new(&dup_list));
     let mut follow = None;
     let _ = take_winning_position_runs();
-    engine.follow_registry(&mut follow);
-    assert_eq!(
-        take_winning_position_runs(),
-        1,
-        "ModelLists publication warming computes winning positions once off the request thread"
-    );
+    if let Some(host) = &host {
+        engine.set_registry(Arc::clone(host) as Arc<dyn Members>);
+        engine.set_lists(Arc::clone(host) as Arc<dyn ModelLists>);
+        engine.follow_registry(&mut follow);
+        assert_eq!(
+            take_winning_position_runs(),
+            1,
+            "the fill ahead of the first decision computes winning positions once"
+        );
+    }
 
     let req_dup = request(-100, 0, None, WorkerLists::Single(dup_list.lent()));
     drop(
@@ -2129,8 +2075,8 @@ fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skippe
     );
     assert_eq!(
         take_winning_position_runs(),
-        0,
-        "first engine.place on a publication-warmed duplicate list must run winning_positions zero times"
+        usize::from(!warmed),
+        "the first decision computes winning positions once on a cold list, never on a filled one"
     );
     assert_eq!(engine.upkeep_faults(), 0);
 
@@ -2157,6 +2103,11 @@ fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skippe
         matches!(held_after, Err(Unplaced::Held(_))),
         "restored second worker must enforce candidate.in_flight"
     );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "a list's later decisions compute no winning positions"
+    );
 
     let spec_v2 = holding(stock("round_robin"), 2, load_limits, 8);
     let applied_v2 = AppliedSpec::validate_in(&spec_v2, &catalog, &[]).expect("gen 2 validates");
@@ -2165,14 +2116,15 @@ fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skippe
         Arc::clone(&first),
         Arc::clone(&second),
     ])));
-    host.publish(&dup_list_v2);
-    let _ = take_winning_position_runs();
-    engine.follow_registry(&mut follow);
-    assert_eq!(
-        take_winning_position_runs(),
-        1,
-        "policy reload warming via ModelLists computes winning positions once off the request thread"
-    );
+    if let Some(host) = &host {
+        host.publish(&dup_list_v2);
+        engine.follow_registry(&mut follow);
+        assert_eq!(
+            take_winning_position_runs(),
+            1,
+            "the fill after a policy reload computes winning positions once"
+        );
+    }
     let req_dup_v2 = request(-100, 0, None, WorkerLists::Single(dup_list_v2.lent()));
     drop(
         engine
@@ -2181,11 +2133,22 @@ fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skippe
     );
     assert_eq!(
         take_winning_position_runs(),
-        0,
-        "first engine.place after policy reload warming must run winning_positions zero times"
+        usize::from(!warmed),
+        "the first decision after a reload computes winning positions once on a cold list only"
     );
     assert_eq!(engine.upkeep_faults(), 0);
     armed.store(false, SeqCst);
+}
+
+#[test]
+fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skipped_duplicates() {
+    a_duplicate_url_list_restores_its_last_worker_on_sweep(true);
+}
+
+#[test]
+fn a_cold_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skipped_duplicates()
+{
+    a_duplicate_url_list_restores_its_last_worker_on_sweep(false);
 }
 
 #[tokio::test]
