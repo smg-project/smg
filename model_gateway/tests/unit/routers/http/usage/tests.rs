@@ -2313,10 +2313,13 @@ fn oversized_generate_running_frame_preserves_feedback_and_tracks_index() {
     }
 
     let truncated = format!(r#"{{"text":"{text}","meta_info":{{"finish_reason":null"#);
-    let bad_count = format!(
-        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":"bad","completion_tokens":1}}}}"#
+    let repeated_count = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"prompt_tokens":8,"completion_tokens":1}}}}"#
     );
-    for (label, malformed) in [("truncated", &truncated), ("bad_count", &bad_count)] {
+    for (label, malformed) in [
+        ("truncated", &truncated),
+        ("repeated_count", &repeated_count),
+    ] {
         let stream = generate_stream(&[malformed, GENERATE_LAST]);
         let (heard, guard, end) = heard_request();
         let mut observer = StreamUsageObserver::for_stream(
@@ -2509,7 +2512,7 @@ fn invalid_choices_metadata_withholds_feedback_but_preserves_accounting() {
     }
 }
 
-fn assert_nested_finish_reason_null_terminal_withholds_feedback(cases: &[(&str, String)]) {
+fn assert_nested_finish_reason_null_terminal_counts_as_a_sample(cases: &[(&str, String)]) {
     let feedback = latency_feedback_policy();
     let limited = limiting_tokens();
     let single = ReportedUsage {
@@ -2727,7 +2730,7 @@ fn assert_single_sample_running_preserves_feedback(cases: &[(&str, String)]) {
 }
 
 #[test]
-fn nested_finish_reason_null_terminal_under_bound_withholds_feedback() {
+fn nested_finish_reason_null_terminal_under_bound_counts_as_a_sample() {
     let cases = [
         (
             "nested_before_stop_spaced",
@@ -2754,7 +2757,7 @@ fn nested_finish_reason_null_terminal_under_bound_withholds_feedback() {
             r#"{"spec":{"finish_reason":null},"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
         ),
     ];
-    assert_nested_finish_reason_null_terminal_withholds_feedback(&cases);
+    assert_nested_finish_reason_null_terminal_counts_as_a_sample(&cases);
 
     let feedback = latency_feedback_policy();
     let malformed = r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":"bad","completion_tokens":9}}"#;
@@ -2801,7 +2804,7 @@ fn nested_finish_reason_null_terminal_under_bound_withholds_feedback() {
 }
 
 #[test]
-fn nested_finish_reason_null_terminal_over_bound_withholds_feedback() {
+fn nested_finish_reason_null_terminal_over_bound_counts_as_a_sample() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
     let cases = [
         (
@@ -2841,7 +2844,7 @@ fn nested_finish_reason_null_terminal_over_bound_withholds_feedback() {
             ),
         ),
     ];
-    assert_nested_finish_reason_null_terminal_withholds_feedback(&cases);
+    assert_nested_finish_reason_null_terminal_counts_as_a_sample(&cases);
 
     let running_cases = [
         (
@@ -2858,4 +2861,147 @@ fn nested_finish_reason_null_terminal_over_bound_withholds_feedback() {
         ),
     ];
     assert_single_sample_running_preserves_feedback(&running_cases);
+}
+
+#[test]
+fn generate_index_and_last_frame_counts_guard_feedback_under_and_over_the_bound() {
+    const KEPT: (bool, bool) = (false, false);
+    const MULTI: (bool, bool) = (true, false);
+    const AMBIGUOUS: (bool, bool) = (false, true);
+    // Each frame goes on after `{"pad":"..",` and stands before `GENERATE_LAST`; the flags are
+    // the tracker's `(multi_sequence, ambiguous_multi)`.
+    let cases: [(&str, &str, (bool, bool)); 18] = [
+        (
+            "indexed running",
+            r#""index":1,"meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            MULTI,
+        ),
+        (
+            "indexed running, spaced",
+            r#""index": 1, "meta_info": {"finish_reason": null, "prompt_tokens": 7, "completion_tokens": 1}}"#,
+            MULTI,
+        ),
+        (
+            "indexed running, nested null",
+            r#""index":1,"meta_info":{"spec":{"finish_reason":null},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            MULTI,
+        ),
+        (
+            "running, index last",
+            r#""meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1},"index":1}"#,
+            MULTI,
+        ),
+        (
+            "running, null index",
+            r#""index":null,"meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, nested index",
+            r#""logprobs":[{"index":1}],"meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, text index",
+            r#""text":"index","meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, text finish_reason, no prompt_tokens",
+            r#""text":"finish_reason","meta_info":{"completion_tokens":1,"finish_reason":null}}"#,
+            KEPT,
+        ),
+        (
+            "running, spaced, no counts",
+            r#""meta_info": {"finish_reason": null}}"#,
+            KEPT,
+        ),
+        ("no meta_info", r#""error":{"message":"m"}}"#, KEPT),
+        (
+            "running, prompt_tokens a string",
+            r#""meta_info":{"finish_reason":null,"prompt_tokens":"bad","completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, nested null, prompt_tokens a float",
+            r#""meta_info":{"spec":{"finish_reason":null},"finish_reason":null,"prompt_tokens":7.5,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "last, no completion_tokens",
+            r#""meta_info":{"finish_reason":"stop","prompt_tokens":7}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, nested null, no completion_tokens",
+            r#""meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, no prompt_tokens",
+            r#""meta_info":{"finish_reason":"stop","completion_tokens":9}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, prompt_tokens a string",
+            r#""meta_info":{"finish_reason":"stop","prompt_tokens":"7","completion_tokens":9}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, prompt_tokens twice",
+            r#""meta_info":{"finish_reason":"stop","prompt_tokens":7,"prompt_tokens":8,"completion_tokens":9}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "indexed last, no completion_tokens",
+            r#""index":1,"meta_info":{"finish_reason":"stop","prompt_tokens":7}}"#,
+            (true, true),
+        ),
+    ];
+    let single = UsageOutcome::Reported(ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    });
+    let (feedback, limited) = (latency_feedback_policy(), limiting_tokens());
+    let heard_by = |policies: &PolicyRegistry, stream: &[u8], cut: usize| {
+        let (heard, guard, end) = heard_request();
+        let (callers, cached) = (policies.callers(), CachedPart::Stated);
+        let mut observer =
+            StreamUsageObserver::for_stream(None, GENERATE_ROUTE, &end, callers, cached, false)
+                .expect("a heard end under a reader of usage");
+        observer.feed(&stream[..cut]);
+        observer.feed(&stream[cut..]);
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        let tracker = observer.tracker;
+        let flags = (tracker.multi_sequence, tracker.ambiguous_multi);
+        (last_heard(&heard), flags, tracker.finish_clean())
+    };
+    let mut wrong = Vec::new();
+    for (label, rest, flags) in cases {
+        for pad in [1, MAX_SSE_USAGE_EVENT_BYTES + 64] {
+            let frame = format!(r#"{{"pad":"{}",{rest}"#, "x".repeat(pad));
+            let stream = generate_stream(&[&frame, GENERATE_LAST]);
+            let stream = stream.as_bytes();
+            for cut in [stream.len(), stream.len() / 2] {
+                let word = if flags == KEPT {
+                    "completed Ok 200 in 7 out 9"
+                } else {
+                    "completed Ok 200"
+                };
+                let got = heard_by(&feedback, stream, cut);
+                if got != (word.to_owned(), flags, single) {
+                    wrong.push(format!("{label}, pad {pad}, cut {cut}: {got:?}"));
+                }
+                let (word, _, billed) = heard_by(&limited, stream, cut);
+                if (word.as_str(), billed) != ("completed Ok 200 in 7 out 9", single) {
+                    wrong.push(format!("{label}, pad {pad}, cut {cut}, limited: {word}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

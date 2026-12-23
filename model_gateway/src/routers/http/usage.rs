@@ -1297,10 +1297,13 @@ impl SseUsageTracker {
             self.event_data.clear();
             if let Some(scan) = self.frame.take() {
                 self.multi_sequence |= scan.placed;
-                if (scan.broken || !scan.closed) && self.route == GENERATE_ROUTE {
+                let sample = scan.end();
+                if (scan.broken || !scan.closed || (scan.finished && sample.is_none()))
+                    && self.route == GENERATE_ROUTE
+                {
                     self.ambiguous_multi = true;
                 }
-                if let Some((placed, prompt, completion, cached)) = scan.end() {
+                if let Some((placed, prompt, completion, cached)) = sample {
                     Self::sample_ended(
                         &mut self.latest,
                         &mut self.multi_sequence,
@@ -1342,7 +1345,7 @@ impl SseUsageTracker {
         if data == b"[DONE]" {
             return false;
         }
-        let has_usage = memchr::memmem::find(data, b"usage").is_some();
+        let has_usage = route != GENERATE_ROUTE && memchr::memmem::find(data, b"usage").is_some();
         match route {
             CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => {
                 if !*multi_sequence && !has_usage && has_nonfirst_choice_hint(data) {
@@ -1449,38 +1452,43 @@ impl SseUsageTracker {
         #[derive(Deserialize)]
         struct Frame {
             index: Option<IgnoredAny>,
+            #[serde(default)]
             meta_info: Counts,
         }
-        #[derive(Deserialize)]
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
         struct Counts {
             finish_reason: Option<IgnoredAny>,
-            prompt_tokens: u64,
-            completion_tokens: u64,
-            #[serde(default)]
+            prompt_tokens: OptionalCount,
+            completion_tokens: OptionalCount,
             cached_tokens: OptionalCount,
         }
         let null_reason = b"\"finish_reason\":null";
-        let mut nested = false;
         if let Some(pos) = memchr::memmem::rfind(data, null_reason) {
-            nested = memchr::memmem::find(&data[..pos], b"\"finish_reason\"").is_some()
+            let nested = memchr::memmem::find(&data[..pos], b"\"finish_reason\"").is_some()
                 || memchr::memmem::find(&data[pos + null_reason.len()..], b"\"finish_reason\"")
                     .is_some();
-            if !nested {
+            // Only the parse tells a nested reason from the frame's own, or reads an index.
+            if !nested && (*multi_sequence || memchr::memmem::find(data, b"\"index\"").is_none()) {
                 return;
             }
         }
         let Ok(Frame { index, meta_info }) = serde_json::from_slice::<Frame>(data) else {
-            *ambiguous_multi |= nested;
+            *ambiguous_multi = true;
             return;
         };
+        *multi_sequence |= index.is_some();
         if meta_info.finish_reason.is_none() {
             return;
         }
-        let (prompt, completion, cached) = (
-            meta_info.prompt_tokens,
-            meta_info.completion_tokens,
+        let (Some(prompt), Some(completion), cached) = (
+            meta_info.prompt_tokens.0,
+            meta_info.completion_tokens.0,
             meta_info.cached_tokens.0,
-        );
+        ) else {
+            *ambiguous_multi = true;
+            return;
+        };
         Self::sample_ended(
             latest,
             multi_sequence,
@@ -1651,13 +1659,9 @@ impl FrameScan {
                     .and_then(|tens| tens.checked_add(u64::from(byte - b'0')));
                 match next {
                     Some(n) => self.count = Some(n),
-                    None if self.key == CACHED_TOKENS => {
-                        self.count = None;
-                        self.key = 0;
-                    }
                     None => {
                         self.count = None;
-                        self.broken = true;
+                        self.key = 0;
                     }
                 }
                 return;
@@ -1665,14 +1669,8 @@ impl FrameScan {
             self.count = None;
             let is_float = matches!(byte, b'.' | b'e' | b'E');
             match self.key {
-                PROMPT_TOKENS => {
-                    self.prompt = Some(count);
-                    self.broken |= is_float;
-                }
-                COMPLETION_TOKENS => {
-                    self.completion = Some(count);
-                    self.broken |= is_float;
-                }
+                PROMPT_TOKENS if !is_float => self.prompt = Some(count),
+                COMPLETION_TOKENS if !is_float => self.completion = Some(count),
                 CACHED_TOKENS if !is_float => self.cached = Some(count),
                 _ => {}
             }
@@ -1721,15 +1719,8 @@ impl FrameScan {
                 self.meta = byte == b'{';
                 self.broken |= !self.meta;
             }
-            CACHED_TOKENS => {
-                if byte.is_ascii_digit() {
-                    self.count = Some(u64::from(byte - b'0'));
-                    return;
-                }
-            }
-            PROMPT_TOKENS | COMPLETION_TOKENS => {
-                self.count = byte.is_ascii_digit().then(|| u64::from(byte - b'0'));
-                self.broken |= self.count.is_none();
+            PROMPT_TOKENS | COMPLETION_TOKENS | CACHED_TOKENS if byte.is_ascii_digit() => {
+                self.count = Some(u64::from(byte - b'0'));
                 return;
             }
             _ => {}

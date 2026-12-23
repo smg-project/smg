@@ -335,8 +335,9 @@ async fn latency_feedback_collects_reported_http_usage_without_admission_limits(
     ] {
         let (fast_url, fast_hits, fast_sent) =
             spawn_usage_worker(Duration::ZERO, content_type, payload).await;
+        // Keep the slow worker well over 2.7x slower than fast under parallel test load.
         let (slow_url, slow_hits, slow_sent) =
-            spawn_usage_worker(Duration::from_millis(250), content_type, payload).await;
+            spawn_usage_worker(Duration::from_millis(1_000), content_type, payload).await;
         let router = streaming_router(
             PolicyConfig::RoundRobin,
             1024 * 1024,
@@ -540,8 +541,9 @@ async fn unread_generate_route_streaming_request_collects_usage_without_admissio
         ("single-sse", "text/event-stream", SINGLE_SSE),
     ] {
         let (fast_url, fast_hits) = spawn_gen_worker(Duration::ZERO, content_type, payload).await;
+        // Keep the slow worker well over 2.7x slower than fast under parallel test load.
         let (slow_url, slow_hits) =
-            spawn_gen_worker(Duration::from_millis(250), content_type, payload).await;
+            spawn_gen_worker(Duration::from_millis(1_000), content_type, payload).await;
         let router = streaming_router(
             PolicyConfig::RoundRobin,
             1024 * 1024,
@@ -1081,8 +1083,9 @@ async fn fast_multi_chunk_real_listener_upload_is_sampled_by_latency_feedback() 
         url
     }
 
-    let fast_url = spawn_chat_worker(Duration::from_millis(50)).await;
-    let slow_url = spawn_chat_worker(Duration::from_millis(300)).await;
+    // Keep loopback upload stalls under the 20% material-wait share under parallel test load.
+    let fast_url = spawn_chat_worker(Duration::from_millis(500)).await;
+    let slow_url = spawn_chat_worker(Duration::from_millis(2_000)).await;
     let router = Arc::new(streaming_router(
         PolicyConfig::RoundRobin,
         1024 * 1024,
