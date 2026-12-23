@@ -359,7 +359,7 @@ impl Shared {
     }
 
     fn fail_on_panic(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         session: u64,
         welcome: Option<Arc<Welcome>>,
         panic: Box<dyn Any + Send>,
@@ -368,6 +368,7 @@ impl Shared {
         if let Some(welcome) = welcome {
             contained(|| self.schedule_alone(welcome));
         }
+        contained(move || drop(self));
         resume_unwind(panic);
     }
 
@@ -422,13 +423,7 @@ impl Shared {
             shared: self,
             session,
         };
-        let mut first = None;
-        for open in before.0.into_iter().chain(before.1) {
-            catching(&mut first, move || open.drop_contained());
-        }
-        if let Some(panic) = first {
-            resume_unwind(panic);
-        }
+        Open::drop_pair(before);
         (seat, floor)
     }
 
@@ -440,7 +435,9 @@ impl Shared {
             None
         };
         drop(state);
-        drop(seated);
+        if let Some(seated) = seated {
+            seated.drop_contained();
+        }
     }
 
     pub(super) fn session_frames(
@@ -562,7 +559,7 @@ impl Shared {
             }
         }
         if let Some(panic) = first {
-            self.fail_on_panic(session, Some(welcome), panic);
+            Arc::clone(self).fail_on_panic(session, Some(welcome), panic);
         }
         Some([
             self.reader(
@@ -813,7 +810,7 @@ impl Shared {
         }
         let gone = (state.close(Error::FrameQueueFull), state.seated.take());
         drop(state);
-        drop(gone);
+        Open::drop_pair(gone);
         Ok(())
     }
 
@@ -851,7 +848,9 @@ impl Shared {
         if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
             let full = state.close(Error::FrameQueueFull);
             drop(state);
-            drop(full);
+            if let Some(open) = full {
+                open.drop_contained();
+            }
         }
     }
 
@@ -904,7 +903,9 @@ impl Shared {
                 let full = state.close(Error::FrameQueueFull);
                 state.wait(frame, single, retired);
                 drop(state);
-                drop(full);
+                if let Some(open) = full {
+                    open.drop_contained();
+                }
             }
             Err(mpsc::error::TrySendError::Closed((frame, _))) => {
                 state.wait(frame, single, retired);
@@ -1164,7 +1165,7 @@ impl Shared {
             }),
         }
         if let Some(open) = closed {
-            catching(&mut first, move || open.drop_contained());
+            open.drop_into(&mut first);
         }
         if let Some(panic) = wakes.flush() {
             if first.is_some() {
@@ -1369,6 +1370,28 @@ impl Shared {
         drop(retired);
         #[cfg(test)]
         test_hook::after_lets_go(id);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let open = state.open.take();
+        let seated = state.seated.take();
+        let spec = mem::replace(&mut self.spec, watch::Sender::new(None));
+        let gateways = mem::replace(&mut self.gateways, watch::Sender::new(0));
+        let mut first = None;
+        if let Some(open) = open {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(seated) = seated {
+            catching(&mut first, move || seated.drop_contained());
+        }
+        catching(&mut first, move || drop(spec));
+        catching(&mut first, move || drop(gateways));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
     }
 }
 

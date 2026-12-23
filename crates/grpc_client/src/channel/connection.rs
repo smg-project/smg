@@ -28,7 +28,7 @@ use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    time::{sleep, sleep_until, timeout_at, Instant},
+    time::{sleep, sleep_until, Instant},
 };
 use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
@@ -63,6 +63,7 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// h2 charges every buffered DATA frame under 256 bytes against one per-connection budget; once it
 /// is gone the client sends GOAWAY ENHANCE_YOUR_CALM, failing every RPC on the connection.
+/// Also bounds `smg_worker::kv_events::FLOW_CONTROL_LAG` (with the default 16 KiB DATA frame).
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
@@ -71,6 +72,9 @@ pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
+
+// `open` leaves HTTP/2 max frame size at the 16 KiB protocol default.
+const _: () = assert!(STREAM_WINDOW as u64 + 16 * 1024 <= smg_worker::kv_events::FLOW_CONTROL_LAG);
 
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
@@ -248,10 +252,24 @@ impl fmt::Display for DialFailure {
 
 impl std::error::Error for DialFailure {}
 
+/// Runs `fut` under `d`, never polling once `d` passes (`timeout_at` polls `fut` first).
 async fn before<T>(d: RequestDeadline, peer: &str, fut: impl Future<Output = T>) -> io::Result<T> {
     let err = || DialFailure::timed_out(&peer, d.timeout());
-    (Instant::now() < d.at()).then_some(()).ok_or_else(err)?;
-    timeout_at(d.at(), fut).await.map_err(|_| err())
+    let mut fut = pin!(fut);
+    let mut timer = pin!(sleep_until(d.at()));
+    poll_fn(|cx| {
+        if Instant::now() >= d.at() {
+            return Poll::Ready(Err(err()));
+        }
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(out));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(err()));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// A connection to `origin`, dialled under `dial_deadline`: the TCP
@@ -322,14 +340,19 @@ pub(super) async fn connect_addrs<Fut: Future<Output = io::Result<T>>, T>(
     let (total, mut last) = (addresses.len(), DialFailure::no_address(host));
     for (idx, address) in addresses.into_iter().enumerate() {
         let rem = dial_deadline.at().saturating_duration_since(Instant::now());
-        let err = || DialFailure::timed_out(&address, dial_deadline.timeout());
-        (!rem.is_zero()).then_some(()).ok_or_else(err)?;
+        if rem.is_zero() {
+            return Err(if last.kind() == io::ErrorKind::TimedOut {
+                last
+            } else {
+                DialFailure::timed_out(&host, dial_deadline.timeout())
+            });
+        }
         let left = u32::try_from(total - idx).unwrap_or(u32::MAX).max(1);
         let each = (rem / left).max(Duration::from_nanos(1));
         match tokio::time::timeout(each, dial(address)).await {
             Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(e)) => last = DialFailure::at(&address, &e),
-            Err(_) => last = err(),
+            Err(_) => last = DialFailure::timed_out(&address, dial_deadline.timeout()),
         }
     }
     Err(last)

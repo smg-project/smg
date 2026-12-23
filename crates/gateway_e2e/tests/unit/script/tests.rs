@@ -1740,7 +1740,7 @@ async fn worker_replace_cutoff_excludes_open_send_finished_during_deregistration
             json!([])
         };
         json!({
-            "workers": [{ "worker": admin_key, "requests": count }],
+            "workers": [{ "worker": admin_key, "requests": count, "aborts": { "count": 0 } }],
             "records": records,
             "next": count,
         })

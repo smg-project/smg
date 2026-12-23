@@ -531,16 +531,40 @@ pub fn budgets() -> Budgets {
     }
 }
 
-/// Milliseconds since this process took its first stamp.
-pub fn now_ms() -> u64 {
-    ms_at(Instant::now())
+/// Offset so instants captured before `EPOCH` keep exact millisecond differences.
+const EPOCH_ORIGIN_MS: u64 = 3_600_000;
+
+fn epoch_for(at: Instant, now: Instant) -> Instant {
+    at.min(now)
 }
 
-/// `at` in milliseconds on the clock [`now_ms`] reads, for a stamp read once and shared by several
-/// notes.
+fn ms_since(epoch: Instant, at: Instant) -> u64 {
+    match at.checked_duration_since(epoch) {
+        Some(after) => {
+            EPOCH_ORIGIN_MS.saturating_add(u64::try_from(after.as_millis()).unwrap_or(u64::MAX))
+        }
+        None => {
+            let before_ms = u64::try_from(
+                epoch
+                    .saturating_duration_since(at)
+                    .as_nanos()
+                    .div_ceil(1_000_000),
+            )
+            .unwrap_or(u64::MAX);
+            EPOCH_ORIGIN_MS.saturating_sub(before_ms)
+        }
+    }
+}
+
+/// Monotonic millisecond timestamp on Tokio's clock (virtual when paused, system clock otherwise).
+pub fn now_ms() -> u64 {
+    ms_at(tokio::time::Instant::now().into_std())
+}
+
+/// `at` in milliseconds on Tokio's clock (virtual when paused, system clock otherwise), for a stamp
+/// shared across notes; callers must stamp `at` via [`tokio::time::Instant`].
 pub fn ms_at(at: Instant) -> u64 {
-    let epoch = *EPOCH.get_or_init(Instant::now);
-    u64::try_from(at.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX)
+    ms_since(*EPOCH.get_or_init(|| epoch_for(at, Instant::now())), at)
 }
 
 /// A deadline or engine-side error means slow or wrong, not gone; this is not interchangeable with
@@ -553,6 +577,17 @@ pub fn is_connection_code(code: tonic::Code) -> bool {
             | tonic::Code::Cancelled
             | tonic::Code::Aborted
     )
+}
+
+pub(crate) fn is_local_dial_abort(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && std::error::Error::source(status)
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::Interrupted
+                    && io.raw_os_error().is_none()
+                    && io.get_ref().is_some()
+            })
 }
 
 fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> Option<StallReason> {
@@ -1338,6 +1373,49 @@ mod tests {
             assert_eq!(is_connection_code(code), expected, "{code:?}: {why}");
         }
         assert_eq!(codes.iter().filter(|&&code| expectation(code).0).count(), 4);
+    }
+
+    #[test]
+    fn is_local_dial_abort_matches_only_synthetic_interrupted_unavailable() {
+        use std::io;
+
+        let mut local_abort =
+            tonic::Status::unavailable("127.0.0.1:1: dial ended without an outcome");
+        local_abort.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            io::Error::other("dial ended without an outcome"),
+        )));
+        assert!(is_local_dial_abort(&local_abort));
+
+        let wire = tonic::Status::unavailable("dial ended without an outcome");
+        assert!(!is_local_dial_abort(&wire));
+
+        let mut wrong_code = tonic::Status::internal("dial ended without an outcome");
+        wrong_code.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::Interrupted,
+            io::Error::other("dial ended without an outcome"),
+        )));
+        assert!(!is_local_dial_abort(&wrong_code));
+
+        let mut bare_interrupted = tonic::Status::unavailable("interrupted");
+        bare_interrupted.set_source(Arc::new(io::Error::from(io::ErrorKind::Interrupted)));
+        assert!(!is_local_dial_abort(&bare_interrupted));
+
+        let mut raw_eintr = tonic::Status::unavailable("eintr");
+        raw_eintr.set_source(Arc::new(io::Error::from_raw_os_error(4)));
+        assert!(!is_local_dial_abort(&raw_eintr));
+
+        let connect_wrapped = tonic::Status::from_error(Box::new(tonic::ConnectError(Box::new(
+            io::Error::new(io::ErrorKind::Interrupted, "eintr"),
+        ))));
+        assert!(!is_local_dial_abort(&connect_wrapped));
+
+        let mut timed_out = tonic::Status::unavailable("timed out");
+        timed_out.set_source(Arc::new(io::Error::new(
+            io::ErrorKind::TimedOut,
+            io::Error::other("timed out"),
+        )));
+        assert!(!is_local_dial_abort(&timed_out));
     }
 
     #[test]
@@ -5326,5 +5404,160 @@ mod tests {
             );
             assert!(!rt.transport_failure_pending());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_drives_liveness_now_ms_and_veto_thresholds() {
+        let t0 = now_ms();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(now_ms() - t0, 250);
+
+        let stale_worker = worker();
+        stale_worker.runtime_state().unwrap().note_load_record();
+        on_contact(&stale_worker);
+        tokio::time::advance(DEFAULT_STALE - Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), Some(StallReason::Unreachable));
+        on_contact(&stale_worker);
+        assert_eq!(stale_worker.stall_reason(), None);
+
+        on_contact_failed_with(&stale_worker, "kv stream", DEFAULT_STALL);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(DEFAULT_STALL - Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), Some(StallReason::Unreachable));
+        on_contact(&stale_worker);
+        assert_eq!(stale_worker.stall_reason(), None);
+
+        let wedge_worker = worker();
+        tracked_pile(&wedge_worker, WEDGE_PILE);
+        tokio::time::advance(DEFAULT_WEDGE - Duration::from_millis(1)).await;
+        sweep_with(&wedge_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(wedge_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&wedge_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(wedge_worker.stall_reason(), Some(StallReason::Wedged));
+    }
+
+    #[test]
+    fn now_ms_outside_tokio_runtime_and_ms_at_stay_monotonic() {
+        let before = now_ms();
+        let paused_delta = thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                let start = now_ms();
+                tokio::time::advance(Duration::from_secs(10_000)).await;
+                now_ms() - start
+            })
+        })
+        .join()
+        .expect("paused thread");
+        assert_eq!(paused_delta, 10_000_000);
+
+        let after = now_ms();
+        assert!(after >= before);
+        assert!(after - before < 60_000);
+
+        let base = Instant::now();
+        assert!(ms_at(base) >= EPOCH_ORIGIN_MS);
+        assert_eq!(ms_at(base + Duration::from_millis(250)) - ms_at(base), 250);
+    }
+
+    #[test]
+    fn epoch_for_and_ms_since_stay_exact_across_epoch_regardless_of_order() {
+        let origin = Instant::now();
+        assert_eq!(
+            epoch_for(origin + Duration::from_secs(10_000), origin),
+            origin
+        );
+        let later = origin + Duration::from_secs(5);
+        assert_eq!(epoch_for(origin, later), origin);
+        assert_eq!(epoch_for(origin, origin), origin);
+
+        let epoch = origin + Duration::from_secs(7_200);
+        assert_eq!(ms_since(epoch, epoch), EPOCH_ORIGIN_MS);
+        assert_eq!(
+            ms_since(epoch, epoch + Duration::from_millis(250)),
+            EPOCH_ORIGIN_MS + 250
+        );
+
+        let five_before = epoch - Duration::from_secs(5);
+        assert_eq!(ms_since(epoch, five_before), EPOCH_ORIGIN_MS - 5_000);
+        assert_eq!(
+            ms_since(epoch, five_before + Duration::from_millis(10)) - ms_since(epoch, five_before),
+            10
+        );
+        assert_eq!(
+            ms_since(epoch, five_before + Duration::from_secs(10)) - ms_since(epoch, five_before),
+            10_000
+        );
+
+        assert_eq!(ms_since(epoch, epoch - Duration::from_secs(3_600)), 0);
+        assert_eq!(ms_since(epoch, epoch - Duration::from_secs(3_599)), 1_000);
+        assert_eq!(ms_since(epoch, origin), 0);
+
+        let sub_before = epoch - Duration::from_micros(500);
+        let sub_after = epoch + Duration::from_micros(500);
+        assert_eq!(ms_since(epoch, sub_before), EPOCH_ORIGIN_MS - 1);
+        assert_eq!(ms_since(epoch, sub_after), EPOCH_ORIGIN_MS);
+        assert_eq!(ms_since(epoch, sub_after) - ms_since(epoch, sub_before), 1);
+        assert_eq!(
+            ms_since(epoch, sub_before + Duration::from_secs(1_000)) - ms_since(epoch, sub_before),
+            1_000_000
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_nanos(1)),
+            EPOCH_ORIGIN_MS - 1
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_millis(1)),
+            EPOCH_ORIGIN_MS - 1
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_nanos(1_000_001)),
+            EPOCH_ORIGIN_MS - 2
+        );
+
+        let fresh_epoch = OnceLock::new();
+        let ms_at_fresh = |at: Instant| {
+            ms_since(
+                *fresh_epoch.get_or_init(|| epoch_for(at, Instant::now())),
+                at,
+            )
+        };
+        let (paused_a, paused_b) = thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10_000)).await;
+                let a = tokio::time::Instant::now().into_std();
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let b = tokio::time::Instant::now().into_std();
+                (a, b)
+            })
+        })
+        .join()
+        .expect("paused thread");
+        assert_eq!(ms_at_fresh(paused_b) - ms_at_fresh(paused_a), 5_000);
+
+        let unpaused = Instant::now();
+        assert_eq!(
+            ms_at_fresh(unpaused + Duration::from_millis(50)) - ms_at_fresh(unpaused),
+            50
+        );
+        assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
     }
 }

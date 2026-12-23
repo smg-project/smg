@@ -92,16 +92,15 @@ fn is_message_size_refusal(status: &tonic::Status) -> bool {
 }
 
 fn is_local_dial_abort(status: &tonic::Status) -> bool {
-    let mut interrupted = false;
-    for e in std::iter::successors(std::error::Error::source(status), |e| e.source()) {
-        if e.is::<tonic::ConnectError>() {
-            return false;
-        }
-        interrupted |= e
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|i| i.kind() == std::io::ErrorKind::Interrupted);
-    }
-    interrupted && status.code() == Code::Unavailable && dial_failure_without_peer(status).is_some()
+    status.code() == Code::Unavailable
+        && std::error::Error::source(status)
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::Interrupted
+                    && io.raw_os_error().is_none()
+                    && io.get_ref().is_some()
+            })
+        && dial_failure_without_peer(status).is_some()
 }
 
 /// Another worker's answer would be as large, so do not retry; recheck tonic 0.14's private
