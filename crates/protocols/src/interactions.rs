@@ -337,7 +337,7 @@ pub(crate) mod direct_json {
 
     use serde::de::DeserializeOwned as De;
 
-    pub(crate) use crate::rerank::fast_json::{self as fj, read_str};
+    pub(crate) use crate::rerank::fast_json as fj;
     use crate::validated::{check, poll_stock_ready, Normalizable, ValidatedJson};
 
     pub(crate) type DirectPoll<T> = Poll<Result<ValidatedJson<T>, axum::response::Response>>;
@@ -368,7 +368,7 @@ pub(crate) mod direct_json {
                 return Ok(r);
             }
             Err(Some(i)) => i,
-            Err(None) if b.len() < 128 => return read_str(s, o).ok_or(false),
+            Err(None) if b.len() < 128 => 0,
             Err(None) => return Err(false),
         };
         let (v, r) = fj::unescape_str_from(b, i).ok_or(false)?;
@@ -438,7 +438,7 @@ pub(crate) mod direct_json {
         (n, mut s, mut seen, req_bit, suffix): (usize, &str, u16, u16, bool),
         req: &mut T,
         seed: impl FnOnce(&mut T, u16),
-        mut f: impl for<'a> FnMut(&mut T, &mut u16, &str, &'a str, &mut bool) -> Step<'a>,
+        mut f: impl for<'a> FnMut(&mut T, &mut u16, Cow<'a, str>, &'a str, &mut bool) -> Step<'a>,
     ) -> ColdOut {
         let mut ok = false;
         loop {
@@ -447,7 +447,7 @@ pub(crate) mod direct_json {
                 Some((k, a)) => (Cow::Borrowed(k), after_key(a, "").ok_or(None)?),
                 None => fj::read_key_slow(s).ok_or(None)?,
             };
-            let rest = match f(req, &mut seen, &key, vp, &mut ok) {
+            let rest = match f(req, &mut seen, key, vp, &mut ok) {
                 Ok(r) => r,
                 Err(true) if suffix && off >= 256 && entry.len() <= off * 4 => {
                     seed(req, prev);
@@ -564,9 +564,9 @@ pub(crate) fn typed_poll_interactions(
                 }
             },
             |req, seen, key, v, ok| {
-                let Some(field) = F::from_str(key) else {
+                let Some(field) = F::from_str(&key) else {
                     let (val, r) = dj::serde_val(v, ok)?;
-                    req.other.insert(key.to_owned(), val);
+                    req.other.insert(key.into_owned(), val);
                     return Ok(r);
                 };
                 let bit = 1u16 << (field as u8);

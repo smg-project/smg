@@ -270,7 +270,7 @@ pub(crate) fn typed_poll_realtime_session(
                 (seen & F::OutputModalities.bit() == 0).then(|| r.output_modalities = audio());
             },
             |req, seen, key, v, ok| {
-                let Some(f) = F::from_str(key) else {
+                let Some(f) = F::from_str(&key) else {
                     return dj::serde_val::<de::IgnoredAny>(v, &mut true).map(|(_, r)| r);
                 };
                 let b = f.bit();

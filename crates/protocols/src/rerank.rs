@@ -363,42 +363,20 @@ pub(crate) mod fast_json {
         Some((stream.next()?.ok()?, start.get(stream.byte_offset()..)?))
     }
 
-    #[inline(always)]
-    fn swar_scan(b: &[u8]) -> usize {
-        let mut n = 0;
-        #[cfg(target_endian = "little")]
-        for &c in b.get(..128).unwrap_or(b).as_chunks::<8>().0 {
-            let w = u64::from_le_bytes(c);
-            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v;
-            let m = ((w.wrapping_sub(0x2020_2020_2020_2020) & !w)
-                | z(w ^ 0x2222_2222_2222_2222)
-                | z(w ^ 0x5C5C_5C5C_5C5C_5C5C))
-                & 0x8080_8080_8080_8080;
-            if m != 0 {
-                return n + (m.trailing_zeros() >> 3) as usize;
-            }
-            n += 8;
-        }
-        if n == 128 && b.len() >= 192 {
-            return 128 + scan_plain_long(&b[128..]);
-        }
-        while n < b.len() && b[n] >= 0x20 && b[n] != b'"' && b[n] != b'\\' {
-            n += 1;
-        }
-        n
-    }
-
     #[inline(never)]
     pub(crate) fn scan_plain_long(b: &[u8]) -> usize {
         let f = |s, &c: &u8| s + u8::from(c < 0x20) + u8::from(c == b'"') + u8::from(c == b'\\');
         let ch = b.as_chunks::<32>().0;
-        let i = 32 * ch.iter().take_while(|k| k.iter().fold(0, f) == 0).count();
-        i + swar_scan(&b[i..])
+        let mut i = 32 * ch.iter().take_while(|k| k.iter().fold(0, f) == 0).count();
+        while i < b.len() && b[i] >= 0x20 && b[i] != b'"' && b[i] != b'\\' {
+            i += 1;
+        }
+        i
     }
 
     #[cold]
     #[inline(never)]
-    fn unescape_json_str(start: &str) -> Option<(String, &str)> {
+    pub(crate) fn unescape_json_str(start: &str) -> Option<(String, &str)> {
         unescape_str_from(start.strip_prefix('"')?, 0)
     }
 
@@ -410,16 +388,36 @@ pub(crate) mod fast_json {
             })
         }
         let bytes = body.as_bytes();
-        let mut out = String::with_capacity(i.saturating_add(4).max(32));
+        let mut out = String::with_capacity(i.saturating_add(4).max(64));
         out.push_str(body.get(..i)?);
         while i < bytes.len() {
-            let n = swar_scan(&bytes[i..]);
-            match n {
-                0 => {}
-                1 if bytes[i] < 0x80 => out.push(bytes[i] as char),
-                _ => out.push_str(&body[i..i + n]),
+            let (seg, rem, mut hit) = (i, &bytes[i..], false);
+            #[cfg(target_endian = "little")]
+            for &chunk in rem.get(..128).unwrap_or(rem).as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(chunk);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if mask != 0 {
+                    i += (mask.trailing_zeros() >> 3) as usize;
+                    hit = true;
+                    break;
+                }
+                i += 8;
             }
-            i += n;
+            if !hit {
+                if i - seg == 128 && bytes.len() - i >= 64 {
+                    i += scan_plain_long(&bytes[i..]);
+                }
+                while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
+                    i += 1;
+                }
+            }
+            match i - seg {
+                0 => {}
+                1 if bytes[seg] < 0x80 => out.push(bytes[seg] as char),
+                _ => out.push_str(body.get(seg..i)?),
+            }
             match *bytes.get(i)? {
                 b'"' => return Some((out, body.get(i + 1..)?)),
                 b'\\' => {
