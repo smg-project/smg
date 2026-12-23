@@ -163,16 +163,31 @@ fn object_in<G: Generation>(
     Some((listed, at))
 }
 
-/// Decode handles are verified by pointer identity after prefill, so require the row's current
-/// object rather than a predecessor handle.
+/// Decode handles are verified by pointer identity after prefill, so require a registry-current
+/// handle in the lent list without accepting a stale predecessor.
 pub(super) fn current_object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
     row: WorkerId,
 ) -> Option<(Arc<dyn Worker>, usize)> {
+    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
     let own = objects.object_of(row)?;
-    let at = list.cell.place_of(list.workers, &own)?;
-    Some((own, at))
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    if Arc::ptr_eq(&listed, &own) {
+        let at = place(&own)?;
+        return Some((own, at));
+    }
+    if objects.leaving() {
+        return None;
+    }
+    if objects
+        .previous_object_of(row)
+        .is_some_and(|prev| Arc::ptr_eq(&prev, &listed))
+    {
+        return None;
+    }
+    let at = place(&listed)?;
+    Some((listed, at))
 }
 
 pub(super) fn holds<G: Generation>(

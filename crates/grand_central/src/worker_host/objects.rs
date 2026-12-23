@@ -141,6 +141,7 @@ fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowR
     let new_meta = new_object.metadata();
     let old_spec = &old_meta.spec;
     let new_spec = &new_meta.spec;
+    let kv_engine_id = |worker: &dyn Worker| worker.kv_engine_id().filter(|id| !id.is_empty());
     engine_of(old.object.as_ref()) == engine_of(new_object)
         && old_meta.base_url() == new_meta.base_url()
         && old_spec.worker_type == new_spec.worker_type
@@ -150,6 +151,10 @@ fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowR
         && old_spec.dp_size == new_spec.dp_size
         && old_spec.bootstrap_port == new_spec.bootstrap_port
         && old_spec.bootstrap_host == new_spec.bootstrap_host
+        && old_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
+            == new_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
+        && kv_engine_id(old.object.as_ref()) == kv_engine_id(new_object)
+        && old_spec.labels.get("dp_size") == new_spec.labels.get("dp_size")
         && old_meta.http2() == new_meta.http2()
         && old.object.api_key() == new_object.api_key()
         && old_spec.provider == new_spec.provider

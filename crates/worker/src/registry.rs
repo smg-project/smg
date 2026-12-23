@@ -247,7 +247,7 @@ fn capped_shard_amount(parallelism: NonZeroUsize) -> usize {
         .next_power_of_two()
 }
 
-type ModelAliasIndex = Arc<DashMap<String, ResolvedAlias, FxBuildHasher>>;
+type ModelAliasIndex<G> = Arc<DashMap<String, ResolvedAlias<G>, FxBuildHasher>>;
 
 type ModelImports = Arc<DashMap<String, Vec<Arc<dyn Worker>>, FxBuildHasher>>;
 
@@ -456,15 +456,17 @@ impl AtomicGate {
 
     fn enter_atomic(&self) -> Option<AtomicGuard<'_>> {
         let me = current().id();
-        let is_owner = *self.owner.lock() == Some(me);
+        if *self.owner.lock() == Some(me) {
+            return None;
+        }
         let gate_addr = std::ptr::from_ref(self).addr();
-        // A write on this thread holds the read side: the write lock would wait on it.
         let reading = ATOMIC_GATE_READ_DEPTH
             .try_with(|depths| depths.borrow().iter().any(|(a, _)| *a == gate_addr))
             .unwrap_or(false);
-        if is_owner || reading {
-            return None;
-        }
+        assert!(
+            !reading,
+            "batch_membership_atomic cannot nest inside a registry write callback that holds the shared gate"
+        );
         let _defer = WorkerRuntime::defer_readiness_notifications();
         let _lock = self.lock.write();
         *self.owner.lock() = Some(me);
@@ -480,6 +482,7 @@ struct MembershipBatch<'a, G: Generation>(&'a WorkerRegistry<G>);
 
 impl<G: Generation> Drop for MembershipBatch<'_, G> {
     fn drop(&mut self) {
+        let _drain = DrainPromotionsGuard::new(self.0);
         let _write = self.0.atomic_gate.enter_write();
         let mut update = self.0.global_routing_update.lock();
         update.batch = None;
@@ -512,6 +515,39 @@ impl Drop for MutationLockGuard<'_> {
     }
 }
 
+/// Drains deferred Ready promotions after a write or mutation-lock path releases its locks and
+/// gate, keeping readiness notifications deferred until the drain finishes so a panicking observer
+/// cannot bypass promotion recovery. Declare before `_write`, `lock`, and `update`.
+struct DrainPromotionsGuard<'a, G: Generation> {
+    registry: &'a WorkerRegistry<G>,
+    active: bool,
+    // Field drop order: `Drop::drop` runs the drain while `_defer` is still held, then `_defer`
+    // dispatches deferred readiness observers outside all registry locks.
+    _defer: ReadinessNotifyDefer,
+}
+
+impl<'a, G: Generation> DrainPromotionsGuard<'a, G> {
+    fn new(registry: &'a WorkerRegistry<G>) -> Self {
+        Self {
+            registry,
+            active: true,
+            _defer: WorkerRuntime::defer_readiness_notifications(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl<G: Generation> Drop for DrainPromotionsGuard<'_, G> {
+    fn drop(&mut self) {
+        if self.active && !std::thread::panicking() {
+            self.registry.drain_ready_promotions_if_published();
+        }
+    }
+}
+
 struct ResetInFlush(bool);
 
 impl Drop for ResetInFlush {
@@ -540,6 +576,7 @@ impl<G: Generation> Drop for FlushEventsGuard<'_, G> {
             }
         }
         update.flushing_atomic_events = false;
+        self.registry.sync_pending_promotions_flag(&update);
     }
 }
 
@@ -656,7 +693,7 @@ pub struct WorkerRegistry<G> {
 
     /// Lock order: `global_routing_update` precedes an entry of this map, which precedes
     /// `model_index`; never take them in the reverse order.
-    model_alias_index: ModelAliasIndex,
+    model_alias_index: ModelAliasIndex<G>,
 
     #[cfg(any(test, feature = "test-util"))]
     transition_test_hooks: parking_lot::Mutex<TransitionTestHooks>,
@@ -1007,6 +1044,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 };
                 #[cfg(test)]
                 self.pause_at_hook(|h| &mut h.after_alias_resolve);
+                if let Some(pinned) = &resolved.pinned {
+                    return Some(Arc::clone(pinned));
+                }
                 if let Some(snapshot) =
                     self.canonical_model_generation(resolved.canonical_id.as_ref())
                 {
@@ -1245,9 +1285,11 @@ impl<G: Generation> WorkerRegistry<G> {
         if self_hosted_only && !resolved.self_hosted {
             return None;
         }
-        self.model_index
-            .contains_key(resolved.canonical_id.as_ref())
-            .then(|| Arc::clone(&resolved.canonical_id))
+        (resolved.pinned.is_some()
+            || self
+                .model_index
+                .contains_key(resolved.canonical_id.as_ref()))
+        .then(|| Arc::clone(&resolved.canonical_id))
     }
 
     fn active_aliases(&self, update: &FleetUpdate) -> Vec<PublishedModelAlias> {
@@ -1585,7 +1627,13 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         self.model_alias_index
             .get(model_id)
-            .is_some_and(|resolved| self.model_has_workers(resolved.canonical_id.as_ref()))
+            .is_some_and(|resolved| {
+                resolved
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|g| !g.members().is_empty())
+                    || self.model_has_workers(resolved.canonical_id.as_ref())
+            })
     }
 
     /// Whether `model_id` itself is directly served in `model_index`, ignoring `model_alias_index`.
@@ -1745,9 +1793,9 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
-    // The register, replace, status and remove methods hold the per-worker mutation lock and emit
-    // at most one `WorkerEvent` before releasing it (a batch sends it after its publication); new
-    // mutation methods must follow this pattern.
+    // Mutation methods declare `DrainPromotionsGuard` before `_write`, `lock`, and `update` so
+    // deferred Ready promotions drain before readiness observers dispatch, hold the per-worker
+    // mutation lock, and emit at most one `WorkerEvent` (batches send after publication).
 
     /// Register a new local worker under its URL's id, a reserved one included; `None` when a
     /// worker already stands there.
@@ -1922,6 +1970,7 @@ impl<G: Generation> WorkerRegistry<G> {
         import: Option<ImportRecord>,
         status_policy: ReplacementStatus,
     ) -> bool {
+        let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
         let lock = self.mutation_lock_for(worker_id);
         let _guard = lock.lock();
@@ -2191,13 +2240,6 @@ impl<G: Generation> WorkerRegistry<G> {
             old_indexed_models,
         );
 
-        drop(_guard);
-        drop(lock);
-        drop(_write);
-        if !atomic {
-            self.drain_ready_promotions_if_published();
-        }
-
         true
     }
 
@@ -2244,13 +2286,20 @@ impl<G: Generation> WorkerRegistry<G> {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
+        let mut drain = DrainPromotionsGuard::new(self);
         let lock = self.mutation_lock_for(&worker_id);
         let _guard = lock.lock();
         let current = self
             .workers
             .get(&worker_id)
             .is_some_and(|standing| Arc::ptr_eq(standing.value(), worker));
-        current.then(f)
+        if !current {
+            drain.disarm();
+            drop(_guard);
+            drop(lock);
+            return None;
+        }
+        Some(f())
     }
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
@@ -2264,6 +2313,7 @@ impl<G: Generation> WorkerRegistry<G> {
     where
         F: FnOnce(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
     {
+        let _drain = DrainPromotionsGuard::new(self);
         let lock = self.mutation_lock_for(worker_id);
 
         #[cfg(any(test, feature = "test-util"))]
@@ -2304,10 +2354,6 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             _ => None,
         };
-
-        drop(_guard);
-        drop(lock);
-        self.drain_ready_promotions_if_published();
 
         Some((result, transition))
     }
@@ -2480,6 +2526,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.models() == models {
             return false;
         }
+        let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
         let empty = {
             let mut edge = self.hold_overload_edge();
@@ -2524,6 +2571,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Publish every model's generation again over its same workers, and the global generation.
     pub fn publish_again(&self) {
+        let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
         let mut update = self.global_routing_update.lock();
         if update.atomic_batch {
@@ -2545,8 +2593,6 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         drop(previous);
         self.publish_global_again(self.global_routing_update.lock());
-        drop(_write);
-        self.drain_ready_promotions_if_published();
     }
 
     fn model_value(model_id: &str, members: Arc<[Arc<dyn Worker>]>) -> Arc<G> {
@@ -2660,6 +2706,7 @@ impl<G: Generation> WorkerRegistry<G> {
         condition: Option<RemovalCondition<'_>>,
         keep_reservation: bool,
     ) -> Option<Arc<dyn Worker>> {
+        let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
         let lock = self.mutation_lock_for(worker_id);
         let _guard = lock.lock();
@@ -2668,10 +2715,6 @@ impl<G: Generation> WorkerRegistry<G> {
             let held = self.get(worker_id);
             let holds = held.as_ref().map(condition);
             if holds != Some(true) {
-                drop(_guard);
-                drop(lock);
-                drop(_write);
-                self.drain_ready_promotions_if_published();
                 return None;
             }
         }
@@ -2682,10 +2725,6 @@ impl<G: Generation> WorkerRegistry<G> {
                     worker_id = %worker_id.as_str(),
                     "Aborting removal: worker origin changed before the lock was acquired"
                 );
-                drop(_guard);
-                drop(lock);
-                drop(_write);
-                self.drain_ready_promotions_if_published();
                 return None;
             }
         }
@@ -2772,15 +2811,9 @@ impl<G: Generation> WorkerRegistry<G> {
             } else {
                 drop(lock);
             }
-            drop(_write);
-            self.drain_ready_promotions_if_published();
 
             Some(worker)
         } else {
-            drop(_guard);
-            drop(lock);
-            drop(_write);
-            self.drain_ready_promotions_if_published();
             None
         }
     }
@@ -2930,6 +2963,7 @@ impl<G: Generation> WorkerRegistry<G> {
         origin: WorkerOrigin,
         use_reservation: bool,
     ) -> Option<WorkerId> {
+        let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
         let worker_id = match self.url_to_id.entry(worker.url().to_string()) {
             Entry::Occupied(_) if !use_reservation => return None,
@@ -2968,6 +3002,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(_guard);
             drop(lock);
             drop(_write);
+            drop(_drain);
             return self.register_inner(worker, origin, use_reservation);
         }
 
@@ -3052,10 +3087,6 @@ impl<G: Generation> WorkerRegistry<G> {
 
         drop(_guard);
         drop(lock);
-        drop(_write);
-        if !atomic {
-            self.drain_ready_promotions_if_published();
-        }
         Some(worker_id)
     }
 
@@ -3302,7 +3333,9 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Group synchronous writes on this thread so model indexes, aliases and the fleet publish
-    /// once at batch end, including replacements.
+    /// once at batch end, including replacements. Nested calls share an outer atomic batch;
+    /// calling with `count > 1` inside a non-batch write callback (such as [`Self::remove_if`])
+    /// panics before running `write` rather than publishing non-atomically.
     pub fn batch_membership_atomic<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = (count > 1)
             .then(|| self.atomic_gate.enter_atomic())
@@ -3317,6 +3350,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     update = self.global_routing_update.lock();
                 }
                 update.atomic_batch = true;
+                self.sync_pending_promotions_flag(&update);
                 AtomicMembershipBatch {
                     registry: self,
                     _gate: gate,
@@ -3327,7 +3361,10 @@ impl<G: Generation> WorkerRegistry<G> {
 
     fn sync_pending_promotions_flag(&self, update: &FleetUpdate) {
         self.has_pending_ready_promotions.store(
-            !update.pending_ready_promotions.is_empty(),
+            !update.pending_ready_promotions.is_empty()
+                && !update.changed
+                && !update.atomic_batch
+                && !update.flushing_atomic_events,
             Ordering::Release,
         );
     }
@@ -3337,8 +3374,6 @@ impl<G: Generation> WorkerRegistry<G> {
         update.atomic_batch = false;
         let pending = std::mem::take(&mut update.pending_models);
         let pending_aliases = std::mem::take(&mut update.pending_aliases);
-        let batch_promotions = std::mem::take(&mut update.pending_ready_promotions);
-        self.sync_pending_promotions_flag(&update);
         let pending_body_edit = std::mem::take(&mut update.pending_body_edit);
 
         let mut built_models = Vec::new();
@@ -3386,7 +3421,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         let mut previous = Vec::with_capacity(built_models.len() + emptied_models.len());
-        let mut deferred_models = Vec::new();
+        let mut deferred_models: FxHashMap<String, Arc<G>> = FxHashMap::default();
         let mut install_model = |model_id: String, next: Arc<G>| {
             let prev = self.model_index.insert(model_id.clone(), Arc::clone(&next));
             let old_members = prev.as_ref().map_or(&[][..], |g| g.members());
@@ -3400,7 +3435,7 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         for (model_id, next) in built_models {
             if deferred_keys.contains(&model_id) {
-                deferred_models.push((model_id, next));
+                deferred_models.insert(model_id, next);
             } else {
                 install_model(model_id, next);
             }
@@ -3409,12 +3444,21 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.after_atomic_model_flush);
 
+        let mut pinned_aliases = Vec::new();
         let is_live = |id: &str| {
             !emptied_models.contains(id)
-                && (deferred_keys.contains(id) || self.model_index.contains_key(id))
+                && (deferred_models.contains_key(id) || self.model_index.contains_key(id))
         };
         for alias in pending_aliases {
-            self.reconcile_alias_atomic(&mut update, &alias, will_publish_fleet, &is_live);
+            if self.reconcile_alias_atomic(
+                &mut update,
+                &alias,
+                will_publish_fleet,
+                &is_live,
+                &deferred_models,
+            ) {
+                pinned_aliases.push(alias);
+            }
         }
         if !emptied_models.is_empty() && !update.held_aliases.is_empty() {
             let handoffs: Vec<String> = update
@@ -3429,12 +3473,22 @@ impl<G: Generation> WorkerRegistry<G> {
                     .indexed_claimants_for(&alias, None, &is_live)
                     .next()
                 {
-                    self.model_alias_index
-                        .entry(alias)
-                        .or_insert(ResolvedAlias {
-                            canonical_id: Arc::from(winner),
-                            self_hosted: false,
-                        });
+                    let pinned = deferred_models.get(winner).map(Arc::clone);
+                    let was_pinned = pinned.is_some();
+                    let inserted = match self.model_alias_index.entry(alias.clone()) {
+                        Entry::Occupied(_) => false,
+                        Entry::Vacant(slot) => {
+                            slot.insert(ResolvedAlias {
+                                canonical_id: Arc::from(winner),
+                                self_hosted: false,
+                                pinned,
+                            });
+                            true
+                        }
+                    };
+                    if inserted && was_pinned {
+                        pinned_aliases.push(alias);
+                    }
                 }
             }
         }
@@ -3444,6 +3498,13 @@ impl<G: Generation> WorkerRegistry<G> {
 
         for (model_id, next) in deferred_models {
             install_model(model_id, next);
+        }
+        for alias in pinned_aliases {
+            let dropped = self
+                .model_alias_index
+                .get_mut(&alias)
+                .and_then(|mut entry| entry.pinned.take());
+            drop(dropped);
         }
         for model_id in emptied_models {
             if let Some((_, old)) = self.model_index.remove(&model_id) {
@@ -3455,15 +3516,11 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
-        if !batch_promotions.is_empty() {
-            update.pending_ready_promotions.extend(batch_promotions);
-            self.sync_pending_promotions_flag(&update);
-        }
-
         let previous_fleet = if will_publish_fleet {
             Some(self.publish_global_snapshot(&mut update))
         } else {
             self.flush_held_aliases(&mut update);
+            self.sync_pending_promotions_flag(&update);
             None
         };
         let sampling_workers = std::mem::take(&mut update.pending_sampling_checks);
@@ -3503,13 +3560,14 @@ impl<G: Generation> WorkerRegistry<G> {
         alias: &str,
         will_publish_fleet: bool,
         is_live: &impl Fn(&str) -> bool,
-    ) {
+        deferred_models: &FxHashMap<String, Arc<G>>,
+    ) -> bool {
         let Entry::Occupied(mut entry) = self.model_alias_index.entry(alias.to_string()) else {
-            return;
+            return false;
         };
         if is_live(alias) {
             entry.remove();
-            return;
+            return false;
         }
         match update
             .alias_claims
@@ -3517,27 +3575,35 @@ impl<G: Generation> WorkerRegistry<G> {
             .next()
         {
             Some((winner, self_hosted)) => {
-                if entry.get().canonical_id.as_ref() != winner {
+                if entry.get().canonical_id.as_ref() == winner {
+                    if entry.get().self_hosted && !self_hosted {
+                        entry.get_mut().self_hosted = false;
+                    } else if !entry.get().self_hosted && self_hosted {
+                        if will_publish_fleet {
+                            update.held_aliases.push(alias.to_owned());
+                        } else {
+                            entry.get_mut().self_hosted = true;
+                        }
+                    }
+                    false
+                } else {
                     let hold_promotion = self_hosted && will_publish_fleet;
+                    let pinned = deferred_models.get(winner).map(Arc::clone);
+                    let was_pinned = pinned.is_some();
                     entry.insert(ResolvedAlias {
                         canonical_id: Arc::from(winner),
                         self_hosted: self_hosted && !hold_promotion,
+                        pinned,
                     });
                     if hold_promotion {
                         update.held_aliases.push(alias.to_owned());
                     }
-                } else if entry.get().self_hosted && !self_hosted {
-                    entry.get_mut().self_hosted = false;
-                } else if !entry.get().self_hosted && self_hosted {
-                    if will_publish_fleet {
-                        update.held_aliases.push(alias.to_owned());
-                    } else {
-                        entry.get_mut().self_hosted = true;
-                    }
+                    was_pinned
                 }
             }
             None => {
                 entry.remove();
+                false
             }
         }
     }
@@ -3561,6 +3627,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>, replaced: bool) {
         update.changed = true;
+        self.sync_pending_promotions_flag(&update);
         if !update.atomic_batch && (replaced || !update.batching_here()) {
             self.publish_global(update);
         }
@@ -3613,6 +3680,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
         update.changed = false;
         update.cards_changed = false;
+        self.sync_pending_promotions_flag(update);
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -3635,18 +3703,13 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(previous);
             return;
         }
-        let holding_mutation_lock = MUTATION_LOCK_DEPTH
-            .try_with(std::cell::Cell::get)
-            .unwrap_or(0)
-            > 0;
-        if holding_mutation_lock {
-            drop(update);
-            drop(previous);
-            return;
-        }
         self.flush_promotions_and_events(update, Some(previous), Vec::new());
     }
 
+    /// Drains pending Ready promotions and their queued events once the fleet is published and
+    /// this thread holds no per-worker mutation lock. Invoked automatically by
+    /// [`DrainPromotionsGuard`] after locks and the atomic gate drop, while readiness observer
+    /// notifications remain deferred.
     fn drain_ready_promotions_if_published(&self) {
         if !self.has_pending_ready_promotions.load(Ordering::Acquire)
             || MUTATION_LOCK_DEPTH
@@ -3676,13 +3739,21 @@ impl<G: Generation> WorkerRegistry<G> {
         previous_fleet: Option<Arc<G>>,
         previous_models: Vec<Arc<G>>,
     ) {
-        if update.flushing_atomic_events {
+        let holding_mutation_lock = MUTATION_LOCK_DEPTH
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(0)
+            > 0;
+        let in_flush = IN_PROMOTION_FLUSH
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false);
+        if update.flushing_atomic_events || holding_mutation_lock || in_flush {
             drop(update);
             drop(previous_fleet);
             drop(previous_models);
             return;
         }
         update.flushing_atomic_events = true;
+        self.sync_pending_promotions_flag(&update);
         let mut guard = FlushEventsGuard {
             registry: self,
             active: true,
@@ -3745,6 +3816,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
             update.flushing_atomic_events = false;
+            self.sync_pending_promotions_flag(&update);
             guard.active = false;
             break;
         }
@@ -3984,6 +4056,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 entry.insert(ResolvedAlias {
                     canonical_id: Arc::from(canonical_id),
                     self_hosted,
+                    pinned: None,
                 });
             }
         }
@@ -4054,6 +4127,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 entry.insert(ResolvedAlias {
                     canonical_id: Arc::from(next_canonical_id),
                     self_hosted: self_hosted && !hold_promotion,
+                    pinned: None,
                 });
                 if hold_promotion {
                     update.held_aliases.push(alias.to_owned());

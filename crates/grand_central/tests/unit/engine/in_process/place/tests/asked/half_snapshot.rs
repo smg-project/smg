@@ -1194,3 +1194,318 @@ async fn paused_decode_in_place_relabel_selects_current_alternate_for_pair_and_d
     };
     assert_eq!(sent.target_index, 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn decode_reselection_accepts_registry_replacement_from_another_writer() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, model_card::ModelCard,
+        test_support::no_health_check, worker::WorkerType,
+    };
+
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0_u32, 1][..]]);
+    let mut peer = Peer::speaking(8, 2);
+    peer.read_hello().await;
+    let host = Host::stating(later(), 4, &peer, |at, stated| {
+        stated.role = if at < 2 { Role::Prefill } else { Role::Decode };
+    });
+    let (p0, d0) = (host.rows[0], host.rows[2]);
+    let old_d0 = Arc::clone(&host.workers[2]);
+
+    let init_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("init gen");
+    let init_prefills = pool_of(&host.objects, &init_gen, Role::Prefill);
+    let init_decodes = pool_of(&host.objects, &init_gen, Role::Decode);
+    let init_lists = PairLists::of(init_prefills.lent(), init_decodes.lent(), &classes, &Open);
+    let init_req = PlaceRequest {
+        decode_again: true,
+        ..PairHost::request(ID, init_lists)
+    };
+    let (_, asked_init) = host
+        .asked_beside(
+            &mut peer,
+            &init_req,
+            pairs_under(&[(p0, d0)], &[proto::Side::Prefill]),
+            None,
+        )
+        .await;
+    let mut placement = asked_init.place(&init_req).expect("prefill placement");
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("expected initial prefill Dispatched");
+    };
+
+    let ask = placement.decode_asked(&host.objects, &init_req, WAIT);
+    let told = pairs_under(&[(p0, d0)], &[proto::Side::Decode]);
+    let (_, decode_asked) = host.answered(&mut peer, ask, told, None).await;
+
+    let other_d0: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(old_d0.url())
+            .worker_type(WorkerType::Decode)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .status(ObjectStatus::Ready)
+            .build(),
+    );
+    let registry = host.objects.registry();
+    registry.register_or_replace(Arc::clone(&other_d0));
+    let obj_id = host.objects.object(d0).expect("row object id");
+    assert!(Arc::ptr_eq(
+        &registry.get(&obj_id).expect("listed"),
+        &other_d0
+    ));
+    assert!(Arc::ptr_eq(
+        &host.objects.object_of(d0).expect("held"),
+        &old_d0
+    ));
+
+    let fresh_gen = registry.model_generation(MODEL).expect("fresh gen");
+    let fresh_prefills = pool_of(&host.objects, &fresh_gen, Role::Prefill);
+    let fresh_decodes = PublishedList::new(
+        registry
+            .get_by_model(MODEL)
+            .iter()
+            .filter(|w| *w.worker_type() == WorkerType::Decode)
+            .cloned()
+            .collect(),
+    );
+    assert!(fresh_decodes
+        .lent()
+        .workers
+        .iter()
+        .any(|w| Arc::ptr_eq(w, &other_d0)));
+    let fresh_lists = PairLists::of(fresh_prefills.lent(), fresh_decodes.lent(), &classes, &Open);
+    let fresh_req = PlaceRequest {
+        decode_again: true,
+        ..PairHost::request(ID, fresh_lists)
+    };
+    placement
+        .decode_placed(decode_asked, &fresh_req)
+        .expect("decode reselection must accept registry-current replacement from another writer");
+    let chosen = placement.decode.as_ref().expect("chosen decode");
+    assert!(
+        Arc::ptr_eq(chosen, &other_d0),
+        "decode reselection must pick registry-current other_d0"
+    );
+    assert!(registry.is_current_handle(chosen));
+    placement.sent(Side::Decode);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("expected reselected Decode Dispatched");
+    };
+    assert_eq!(sent.target_index, 0);
+
+    let mut peer_stale = Peer::speaking(8, 2);
+    peer_stale.read_hello().await;
+    let host_stale = Host::stating(paired(), 4, &peer_stale, |at, stated| {
+        stated.role = if at < 2 { Role::Prefill } else { Role::Decode };
+    });
+    let (sp0, sd0, sd1) = (host_stale.rows[0], host_stale.rows[2], host_stale.rows[3]);
+    let stale_d0 = Arc::clone(&host_stale.workers[2]);
+    let stale_d1 = Arc::clone(&host_stale.workers[3]);
+    let stale_gen = host_stale
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("stale gen");
+    let stale_prefills = pool_of(&host_stale.objects, &stale_gen, Role::Prefill);
+    let stale_decodes = pool_of(&host_stale.objects, &stale_gen, Role::Decode);
+    let replacement_d0: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(stale_d0.url())
+            .worker_type(WorkerType::Decode)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .status(ObjectStatus::Ready)
+            .build(),
+    );
+    host_stale
+        .objects
+        .registry()
+        .register_or_replace(replacement_d0);
+    let stale_lists = PairLists::of(stale_prefills.lent(), stale_decodes.lent(), &classes, &Open);
+    let stale_req = PairHost::request(ID, stale_lists);
+    let (_, asked_stale) = host_stale
+        .asked(
+            &mut peer_stale,
+            &stale_req,
+            pairs_of(&[(sp0, sd0), (sp0, sd1)]),
+        )
+        .await;
+    let (placed, gave_up) = asked_stale.place_saying(&stale_req);
+    assert_eq!(gave_up, None);
+    let mut placed = placed.expect("falls back to current alternate d1");
+    let chosen_decode = placed.decode.as_ref().expect("decode");
+    assert!(
+        Arc::ptr_eq(chosen_decode, &stale_d1),
+        "stale own decode superseded in registry must not be selected"
+    );
+    assert!(host_stale
+        .objects
+        .registry()
+        .is_current_handle(chosen_decode));
+    placed.sent(Side::Prefill);
+    placed.sent(Side::Decode);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_mooncake_prefill_kv_handoff_relabel_does_not_retain_stale_predecessor() {
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0_u32, 1][..]]);
+    let row_of = |objects: &Objects<Members>, id| {
+        objects
+            .row_of(&objects.object(id).expect("standing obj"))
+            .expect("standing row")
+    };
+
+    let mut peer = Peer::speaking(8, 2);
+    peer.read_hello().await;
+    let host = Host::stating(paired(), 4, &peer, |at, stated| {
+        stated.role = if at < 2 { Role::Prefill } else { Role::Decode };
+        if at == 0 {
+            stated
+                .labels
+                .insert("kv_connector".to_owned(), "MooncakeConnector".to_owned());
+            stated
+                .labels
+                .insert("kv_engine_id".to_owned(), "engine-1".to_owned());
+        }
+    });
+    let (p0, p1, d0, d1) = (host.rows[0], host.rows[1], host.rows[2], host.rows[3]);
+    let old_p0 = Arc::clone(&host.workers[0]);
+    let old_p1 = Arc::clone(&host.workers[1]);
+
+    let init_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("init gen");
+    let init_prefills = pool_of(&host.objects, &init_gen, Role::Prefill);
+    let init_decodes = pool_of(&host.objects, &init_gen, Role::Decode);
+    let init_lists = PairLists::of(init_prefills.lent(), init_decodes.lent(), &classes, &Open);
+    let init_req = PairHost::request(ID, init_lists);
+    let (_, asked_pair) = host
+        .asked(&mut peer, &init_req, pairs_of(&[(p0, d1), (p1, d1)]))
+        .await;
+
+    let mut relabel_p0 = row_of(&host.objects, p0);
+    relabel_p0.revision += 1;
+    relabel_p0
+        .facts
+        .labels
+        .insert("kv_engine_id".to_owned(), "engine-2".to_owned());
+    let mut relabel_d0 = row_of(&host.objects, d0);
+    relabel_d0.revision += 1;
+    relabel_d0
+        .facts
+        .labels
+        .insert("tier".to_owned(), "canary".to_owned());
+    let cut = StoreCheckpoint {
+        at: Position { seq: 10, term: 2 },
+        epoch: 10,
+        rows: vec![
+            relabel_p0,
+            row_of(&host.objects, p1),
+            relabel_d0,
+            row_of(&host.objects, d1),
+        ],
+    };
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (had_prev, chosen_prefill, gave_up) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 2 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx
+            .recv()
+            .expect("paused after Mooncake prefill engine-id relabel");
+
+        let had_prev = objects.previous_object_of(p0).is_some();
+        let mid_gen = objects.registry().model_generation(MODEL).expect("mid gen");
+        let mid_prefills = pool_of(objects, &mid_gen, Role::Prefill);
+        let mid_decodes = pool_of(objects, &mid_gen, Role::Decode);
+        let mid_lists = PairLists::of(mid_prefills.lent(), mid_decodes.lent(), &classes, &Open);
+        let mid_req = PairHost::request(ID, mid_lists);
+        let (placed, gave_up) = asked_pair.place_saying(&mid_req);
+        let mut placed = placed.expect("falls back to current pair (p1, d1)");
+        let chosen = Arc::clone(&placed.worker);
+        placed.sent(Side::Prefill);
+        placed.sent(Side::Decode);
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (had_prev, chosen, gave_up)
+    });
+
+    assert!(
+        !had_prev,
+        "Mooncake kv_engine_id change must not retain stale prefill predecessor"
+    );
+    assert_eq!(gave_up, None);
+    assert!(
+        !Arc::ptr_eq(&chosen_prefill, &old_p0),
+        "paused Mooncake kv_engine_id change must never pair obsolete prefill handle"
+    );
+    assert!(Arc::ptr_eq(&chosen_prefill, &old_p1));
+
+    let cur_p0 = host.objects.object_of(p0).expect("standing p0");
+    let mut connector_p0 = row_of(&host.objects, p0);
+    connector_p0.revision += 1;
+    connector_p0
+        .facts
+        .labels
+        .insert("kv_connector".to_owned(), "NixlConnector".to_owned());
+    assert!(host.objects.watch_from(
+        &host.store,
+        StoreCheckpoint {
+            at: Position { seq: 11, term: 2 },
+            epoch: 11,
+            rows: vec![
+                connector_p0,
+                row_of(&host.objects, p1),
+                row_of(&host.objects, d0),
+                row_of(&host.objects, d1),
+            ],
+        },
+    ));
+    assert!(
+        host.objects.previous_object_of(p0).is_none(),
+        "kv_connector change must not retain predecessor"
+    );
+    drop(cur_p0);
+
+    let refreshed_p0 = host.objects.object_of(p0).expect("standing p0");
+    let mut tier_p0 = row_of(&host.objects, p0);
+    assert!(refreshed_p0.refresh_kv_engine_id(Some("engine-refreshed".to_owned())));
+    tier_p0.revision += 1;
+    tier_p0
+        .facts
+        .labels
+        .insert("tier".to_owned(), "beta".to_owned());
+    assert!(host.objects.watch_from(
+        &host.store,
+        StoreCheckpoint {
+            at: Position { seq: 12, term: 2 },
+            epoch: 12,
+            rows: vec![
+                tier_p0,
+                row_of(&host.objects, p1),
+                row_of(&host.objects, d0),
+                row_of(&host.objects, d1),
+            ],
+        },
+    ));
+    assert!(
+        host.objects.previous_object_of(p0).is_none(),
+        "effective kv_engine_id mismatch after refresh must not retain predecessor"
+    );
+    drop(refreshed_p0);
+}
