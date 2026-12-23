@@ -138,7 +138,8 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 }
 
 /// The holder writes the new entry first, so the registry can still list the old row's object under
-/// that id; skip this fallback while a row is leaving.
+/// that id; skip the registry fallback while a row is leaving, while still matching the same row's
+/// previous in-place object.
 pub(super) fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
@@ -148,6 +149,11 @@ pub(super) fn object_in<G: Generation>(
     let own = objects.object_of(row)?;
     if let Some(at) = place(&own) {
         return Some((own, at));
+    }
+    if let Some(prev) = objects.previous_object_of(row) {
+        if let Some(at) = place(&prev) {
+            return Some((prev, at));
+        }
     }
     if objects.leaving() {
         return None;

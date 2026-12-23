@@ -364,6 +364,97 @@ fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_
     assert!(registry.get_by_model("old-model").is_empty());
     assert_eq!(registry.get_by_model("new-model").len(), 1);
     assert_eq!(replacement.status(), WorkerStatus::Ready);
+
+    // Repeat the same index-before-Ready ordering check inside `batch_membership_atomic`,
+    // and confirm a replacement whose status moves (Draining) before flush is not promoted.
+    let registry_atomic = Arc::new(WorkerRegistry::new());
+    let old_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap-atomic-a:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-model"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap-atomic-b:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-model-b"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry_atomic.register(Arc::clone(&old_a)).unwrap();
+    let id_b = registry_atomic.register(Arc::clone(&old_b)).unwrap();
+    registry_atomic.transition_status(&id_a, WorkerStatus::Failed);
+    registry_atomic.transition_status(&id_b, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+    let rev_b = old_b.revision();
+
+    let observed_a = Arc::new(AtomicBool::new(false));
+    let old_indexed_a = Arc::new(AtomicBool::new(true));
+    let new_indexed_a = Arc::new(AtomicBool::new(false));
+    let rep_a: Arc<dyn Worker> = Arc::new(InspectOnReady {
+        inner: Arc::new(
+            BasicWorkerBuilder::new("http://worker-swap-atomic-a:8080")
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("new-model"))
+                .health_config(no_health_check())
+                .build(),
+        ),
+        registry: Arc::clone(&registry_atomic),
+        observed_ready: Arc::clone(&observed_a),
+        old_model_indexed_on_ready: Arc::clone(&old_indexed_a),
+        new_model_indexed_on_ready: Arc::clone(&new_indexed_a),
+    });
+    let rep_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap-atomic-b:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-model-b"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry_atomic.batch_membership_atomic(2, || {
+        assert!(registry_atomic.replace_claiming_local_unless_draining(
+            &id_a,
+            Arc::clone(&rep_a),
+            rev_a,
+        ));
+        assert!(
+            !observed_a.load(Ordering::SeqCst),
+            "Ready promotion must wait until atomic batch publication"
+        );
+        assert_eq!(
+            old_a.status(),
+            WorkerStatus::Failed,
+            "failed predecessor must remain unroutable while old-model stays published"
+        );
+        assert!(registry_atomic.replace_claiming_local_unless_draining(
+            &id_b,
+            Arc::clone(&rep_b),
+            rev_b,
+        ));
+        assert_eq!(
+            registry_atomic.transition_status(&id_b, WorkerStatus::Draining),
+            Some((WorkerStatus::Failed, WorkerStatus::Draining))
+        );
+    });
+    assert!(
+        observed_a.load(Ordering::SeqCst),
+        "deferred promotion must run at atomic batch flush"
+    );
+    assert!(
+        !old_indexed_a.load(Ordering::SeqCst),
+        "old-model must be removed from the live index before Ready is written in atomic batch"
+    );
+    assert!(
+        new_indexed_a.load(Ordering::SeqCst),
+        "new-model must be indexed before Ready is written in atomic batch"
+    );
+    assert_eq!(rep_a.status(), WorkerStatus::Ready);
+    assert_eq!(
+        rep_b.status(),
+        WorkerStatus::Draining,
+        "deferred promotion must recheck status and not overwrite Draining"
+    );
 }
 
 #[test]
@@ -5793,6 +5884,64 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
         "remove unwind must keep summary aligned with model_index"
     );
     assert_eq!(registry.indexed_group_keys(&w_ok), vec![key("m-occ")]);
+
+    // Repeat the same panic-alignment invariants inside `batch_membership_atomic`.
+    let atomic_reg = super::WorkerRegistry::<PanickingGen>::new();
+    let w_av = make("http://panic-atomic-vacant:8000", "m-av", Some(2));
+    let w_av2 = make("http://panic-atomic-vacant-2:8000", "m-av", Some(3));
+    let mut av_id = None;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        atomic_reg.batch_membership_atomic(2, || {
+            av_id = atomic_reg.register(Arc::clone(&w_av));
+            atomic_reg.register(Arc::clone(&w_av2));
+            PANIC_AFTER.set(Some(0));
+        });
+    }));
+    assert!(res.is_err(), "atomic vacant build must unwind");
+    assert!(atomic_reg.get_by_model("m-av").is_empty());
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-av")),
+        WorkerGroupSummary::default(),
+        "atomic vacant add unwind must leave summary empty"
+    );
+    assert!(
+        atomic_reg.indexed_group_keys(&w_av).is_empty(),
+        "atomic vacant add unwind must leave reverse index empty"
+    );
+    if let Some(id) = av_id {
+        assert!(atomic_reg.remove(&id).is_some());
+    }
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-av")),
+        WorkerGroupSummary::default(),
+        "subsequent removal after atomic build panic must leave no phantom summary"
+    );
+
+    let w_aok = make("http://panic-atomic-ok:8000", "m-aocc", Some(10));
+    let id_aok = atomic_reg.register(Arc::clone(&w_aok)).unwrap();
+    let w_afail = make("http://panic-atomic-fail:8000", "m-aocc", Some(2));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        atomic_reg.batch_membership_atomic(2, || {
+            atomic_reg.register(Arc::clone(&w_afail));
+            atomic_reg.remove(&id_aok);
+            PANIC_AFTER.set(Some(0));
+        });
+    }));
+    assert!(res.is_err(), "atomic occupied build must unwind");
+    assert_eq!(atomic_reg.get_by_model("m-aocc").len(), 1);
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-aocc")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(10),
+        },
+        "atomic occupied unwind must keep summary aligned with model_index"
+    );
+    assert!(
+        atomic_reg.indexed_group_keys(&w_afail).is_empty(),
+        "atomic occupied unwind must not track failed worker"
+    );
+    assert_eq!(atomic_reg.indexed_group_keys(&w_aok), vec![key("m-aocc")]);
 }
 
 #[test]
@@ -6859,4 +7008,246 @@ fn ranked_dp_bases_track_register_replace_and_remove() {
     assert!(!registry.has_ranked_dp_base(base));
     assert!(registry.ranked_dp_bases.is_empty());
     assert!(registry.remove(&plain_id).is_some());
+}
+
+#[test]
+fn readiness_observer_can_start_atomic_batch_outside_gate() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use crate::runtime::WorkerReadinessObserver;
+
+    #[derive(Debug)]
+    struct BatchingObserver {
+        registry: Arc<WorkerRegistry>,
+        calls: AtomicUsize,
+    }
+
+    impl WorkerReadinessObserver for BatchingObserver {
+        fn on_readiness_changed(&self) {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < 4 {
+                self.registry.batch_membership_atomic(2, || {
+                    let u1 = format!("http://obs-batch-{n}-a:8080");
+                    let u2 = format!("http://obs-batch-{n}-b:8080");
+                    let _ = self.registry.register(Arc::new(
+                        BasicWorkerBuilder::new(&u1)
+                            .model(ModelCard::new("obs-m"))
+                            .health_config(no_health_check())
+                            .build(),
+                    ));
+                    let _ = self.registry.register(Arc::new(
+                        BasicWorkerBuilder::new(&u2)
+                            .model(ModelCard::new("obs-m"))
+                            .health_config(no_health_check())
+                            .build(),
+                    ));
+                });
+            }
+        }
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let registry = Arc::new(WorkerRegistry::new());
+        let observer = Arc::new(BatchingObserver {
+            registry: Arc::clone(&registry),
+            calls: AtomicUsize::new(0),
+        });
+
+        let w_remove: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-remove:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let id_remove = registry.register(Arc::clone(&w_remove)).expect("reg");
+        let _g1 = w_remove
+            .runtime_state()
+            .expect("rt")
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        assert!(registry.remove(&id_remove).is_some());
+
+        let w_replace: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-replace:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let id_replace = registry.register(Arc::clone(&w_replace)).expect("reg");
+        let _g2 = w_replace
+            .runtime_state()
+            .expect("rt")
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        let next: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-replace:8080")
+                .model(ModelCard::new("m"))
+                .build(),
+        );
+        assert_eq!(
+            registry.register_or_replace_starting_anew(next, false),
+            id_replace
+        );
+
+        let w_reg: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-register:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let reg_rt = w_reg.runtime_state().expect("rt");
+        reg_rt.set_status(WorkerStatus::Failed);
+        let _g_reg = reg_rt
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        assert!(registry.register(Arc::clone(&w_reg)).is_some());
+
+        let w_batch: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-batch-remove:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let id_batch = registry.register(Arc::clone(&w_batch)).expect("reg");
+        let _g3 = w_batch
+            .runtime_state()
+            .expect("rt")
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.remove(&id_batch).is_some());
+            assert!(registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new("http://obs-batch-peer:8080")
+                        .model(ModelCard::new("m"))
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .is_some());
+        });
+
+        assert_eq!(observer.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(registry.get_by_model("obs-m").len(), 8);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reentrant readiness observer calling batch_membership_atomic must not deadlock");
+    handle.join().expect("worker thread finished");
+}
+
+#[test]
+fn remove_if_condition_can_register_while_atomic_batch_waits() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let w_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://reentrant-read-a:8080")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry.register(w_a).expect("register a");
+
+    let (cond_tx, cond_rx) = mpsc::channel();
+    let (batch_go_tx, batch_go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let reg1 = Arc::clone(&registry);
+    let id_a_copy = id_a.clone();
+    let t1 = thread::spawn(move || {
+        let removed = reg1.remove_if(&id_a_copy, |_| {
+            let _ = cond_tx.send(());
+            let _ = batch_go_rx.recv_timeout(Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(50));
+            let w_b: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://reentrant-read-b:8080")
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            assert!(reg1.register(w_b).is_some());
+            true
+        });
+        assert!(removed.is_some());
+        let _ = done_tx.send(());
+    });
+
+    cond_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("remove_if condition entered");
+    let reg2 = Arc::clone(&registry);
+    let (t2_done_tx, t2_done_rx) = mpsc::channel();
+    let t2 = thread::spawn(move || {
+        let _ = batch_go_tx.send(());
+        reg2.batch_membership_atomic(2, || {
+            let w_c: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://reentrant-read-c:8080")
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let w_d: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://reentrant-read-d:8080")
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            assert!(reg2.register(w_c).is_some());
+            assert!(reg2.register(w_d).is_some());
+        });
+        let _ = t2_done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("nested register inside remove_if must not deadlock behind waiting atomic batch");
+    t2_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("waiting atomic batch must finish once remove_if returns");
+    t1.join().expect("t1 finished");
+    t2.join().expect("t2 finished");
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn atomic_batch_warns_on_divergent_sampling_defaults() {
+    let registry = WorkerRegistry::new();
+    registry.batch_membership_atomic(2, || {
+        assert!(registry
+            .register(worker_with_sampling_defaults(
+                "grpc://atomic-samp-a:8080",
+                "m-samp",
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+                Some(r#"{"temperature":0.1}"#),
+            ))
+            .is_some());
+        assert!(registry
+            .register(worker_with_sampling_defaults(
+                "grpc://atomic-samp-b:8080",
+                "m-samp",
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+                Some(r#"{"temperature":0.9}"#),
+            ))
+            .is_some());
+    });
+
+    logs_assert(|lines: &[&str]| {
+        if lines.iter().any(|line| {
+            line.contains(
+                "Divergent default sampling params reported by workers in the same routing group",
+            )
+        }) {
+            Ok(())
+        } else {
+            Err("missing divergent default sampling params warning for atomic batch".to_string())
+        }
+    });
 }

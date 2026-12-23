@@ -885,6 +885,81 @@ fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_batch()
 }
 
 #[test]
+fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_atomic_batch() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    registry.batch_membership_atomic(6, || {
+        let local_a1: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a1:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        let local_a1_id = registry.register(local_a1).expect("local A1");
+        registry.remove(&ext_a_id).expect("remove ext A");
+        registry.remove(&local_a1_id).expect("remove local A1");
+
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_a2: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a2:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        registry.register(local_b).expect("local B");
+        registry.register(local_a2).expect("local A2");
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+
+    let registry2 = WorkerRegistry::<Members>::new();
+    let a1: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://a1:8000")
+            .model(ModelCard::new("A").with_alias("y"))
+            .build(),
+    );
+    let b1: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://b1:8000")
+            .model(ModelCard::new("B").with_alias("y"))
+            .build(),
+    );
+    let a1_id = registry2.register(a1).expect("a1");
+    registry2.register(b1).expect("b1");
+    assert_eq!(registry2.resolve_model_alias("y").as_deref(), Some("A"));
+
+    registry2.batch_membership_atomic(2, || {
+        registry2.remove(&a1_id).expect("remove a1");
+        let a2: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://a2:8000")
+                .model(ModelCard::new("A").with_alias("y"))
+                .build(),
+        );
+        registry2.register(a2).expect("register a2");
+    });
+
+    assert_eq!(registry2.resolve_model_alias("y").as_deref(), Some("B"));
+    assert_eq!(
+        registry2.resolve_self_hosted_model_alias("y").as_deref(),
+        Some("B")
+    );
+}
+
+#[test]
 fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
     use crate::test_support::Members;
 
@@ -2480,4 +2555,82 @@ fn atomic_batch_defers_aliases_and_serializes_concurrent_writers() {
         registry.model_generation("r").expect("r").members().len(),
         1
     );
+}
+
+#[test]
+fn atomic_batch_alias_handoff_never_exposes_none_during_flush() {
+    use std::{
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let w_a = worker_with_model_aliases("http://a:8000", "m", &["alias"], WorkerType::Regular);
+    let w_b = ready_worker("http://b:8000", "m");
+    let id_a = registry.register(Arc::clone(&w_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&w_b)).expect("register b");
+    let before_m = registry.model_generation("m").expect("m");
+
+    let (reached1_tx, reached1_rx) = mpsc::channel();
+    let (resume1_tx, resume1_rx) = mpsc::channel();
+    let (reached2_tx, reached2_rx) = mpsc::channel();
+    let (resume2_tx, resume2_rx) = mpsc::channel();
+    {
+        let mut hooks = registry.transition_test_hooks.lock();
+        hooks.after_atomic_model_flush = Some((reached1_tx, resume1_rx));
+        hooks.before_atomic_empty_remove = Some((reached2_tx, resume2_rx));
+    }
+
+    let writer_reg = StdArc::clone(&registry);
+    let rep_a = worker_with_model_aliases("http://a:8000", "n", &["alias"], WorkerType::Regular);
+    let w_c = ready_worker("http://c:8000", "n");
+    let rep_a_check = Arc::clone(&rep_a);
+    let w_c_check = Arc::clone(&w_c);
+
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            writer_reg.batch_membership_atomic(3, || {
+                assert!(writer_reg.replace(&id_a, rep_a));
+                assert!(writer_reg.remove(&id_b).is_some());
+                assert!(writer_reg.register(w_c).is_some());
+            });
+        });
+
+        reached1_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("paused after non-empty model flush");
+        let mid1 = registry
+            .model_generation("alias")
+            .expect("alias must stay resolvable during atomic batch flush");
+        assert!(
+            Arc::ptr_eq(&mid1, &before_m),
+            "before alias redirect, alias must still resolve to old generation"
+        );
+        resume1_tx.send(()).expect("resume to alias redirect");
+
+        reached2_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("paused after alias redirect, before empty model removal");
+        let mid2 = registry
+            .model_generation("alias")
+            .expect("alias must stay resolvable after redirect before empty removal");
+        let is_new = mid2.members().len() == 2
+            && mid2.members().iter().any(|w| Arc::ptr_eq(w, &rep_a_check))
+            && mid2.members().iter().any(|w| Arc::ptr_eq(w, &w_c_check));
+        assert!(
+            is_new,
+            "after alias redirect, alias must resolve to new generation"
+        );
+        resume2_tx.send(()).expect("resume empty removal");
+        batch.join().expect("batch finished");
+    });
+
+    assert!(registry.model_generation("m").is_none());
+    let after = registry.model_generation("alias").expect("alias after");
+    assert_eq!(after.members().len(), 2);
+    assert!(after.members().iter().any(|w| Arc::ptr_eq(w, &rep_a_check)));
+    assert!(after.members().iter().any(|w| Arc::ptr_eq(w, &w_c_check)));
 }

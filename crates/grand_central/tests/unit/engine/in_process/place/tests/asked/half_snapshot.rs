@@ -659,3 +659,153 @@ async fn settled_narrowed_list_after_watch_snapshot_keeps_alternate() {
     };
     assert_eq!(sent.target_index, 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn paused_in_place_relabel_of_two_workers_does_not_funnel_onto_unchanged_third() {
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let (id_a, id_b, id_c) = (host.rows[0], host.rows[1], host.rows[2]);
+    let old_a = Arc::clone(&host.workers[0]);
+    let old_b = Arc::clone(&host.workers[1]);
+    let old_c = Arc::clone(&host.workers[2]);
+
+    let mut row_a = host
+        .objects
+        .row_of(&host.objects.object(id_a).expect("a obj"))
+        .expect("a row");
+    row_a.revision += 1;
+    row_a
+        .facts
+        .labels
+        .insert("tier".to_owned(), "canary".to_owned());
+    let mut row_b = host
+        .objects
+        .row_of(&host.objects.object(id_b).expect("b obj"))
+        .expect("b row");
+    row_b.revision += 1;
+    row_b
+        .facts
+        .labels
+        .insert("tier".to_owned(), "canary".to_owned());
+    let row_c = host
+        .objects
+        .row_of(&host.objects.object(id_c).expect("c obj"))
+        .expect("c row");
+
+    let cut = StoreCheckpoint {
+        at: Position { seq: 10, term: 2 },
+        epoch: 10,
+        rows: vec![row_a, row_b, row_c],
+    };
+
+    let (_, asked_mid) = host
+        .asked(&mut peer, &host.request(), pick_of(&[id_a, id_b, id_c]))
+        .await;
+    let (_, asked_stale) = host
+        .asked(&mut peer, &host.request(), pick_of(&[id_a, id_b, id_c]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (mid_gen, mid_profile, mid_worker, mid_gave_up) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 2 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx
+            .recv()
+            .expect("reconcile paused after in-place relabels of A and B");
+
+        let mid_gen = objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("model generation stands");
+        assert_eq!(mid_gen.members().len(), 3);
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_a)));
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_b)));
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_c)));
+
+        let mid_list = pool_of(objects, &mid_gen, Role::Single);
+        let mid_req = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(mid_list.lent()))
+        };
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let mut placed = placed.expect("primary A resolved on mid-reconcile list");
+        let profile = placed.profile;
+        let worker = Arc::clone(&placed.worker);
+        placed.sent(Side::Single);
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (mid_gen, profile, worker, gave_up)
+    });
+
+    assert_eq!(mid_gave_up, None);
+    assert_eq!(mid_profile, "controller");
+    assert!(
+        Arc::ptr_eq(&mid_worker, &old_a),
+        "must dispatch primary A, not funnel onto unchanged C"
+    );
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("expected Dispatched");
+    };
+    assert_eq!(sent.target_index, 0);
+    let Frame::Completed(_) = report(&mut peer).await else {
+        panic!("expected Completed after mid placement drop");
+    };
+
+    let stale_list = pool_of(objects, &mid_gen, Role::Single);
+    let stale_req = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(stale_list.lent()))
+    };
+    let (stale_placed, stale_gave_up) = asked_stale.place_saying(&stale_req);
+    assert_eq!(stale_gave_up, None);
+    let mut stale_placed = stale_placed.expect("primary A resolved on stale pre-reconcile list");
+    assert!(Arc::ptr_eq(&stale_placed.worker, &old_a));
+    stale_placed.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("expected Dispatched");
+    };
+    assert_eq!(sent.target_index, 0);
+    drop(stale_placed);
+    let Frame::Completed(_) = report(&mut peer).await else {
+        panic!("expected Completed after stale placement drop");
+    };
+
+    let new_a = host.objects.object_of(id_a).expect("new A");
+    let new_b = host.objects.object_of(id_b).expect("new B");
+    new_a.set_status(ObjectStatus::Ready);
+    new_b.set_status(ObjectStatus::Ready);
+    let final_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("final gen");
+    let final_list = pool_of(&host.objects, &final_gen, Role::Single);
+    let final_req = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(final_list.lent()))
+    };
+    let (_, asked_final) = host
+        .asked(&mut peer, &final_req, pick_of(&[id_a, id_b, id_c]))
+        .await;
+    let (final_placed, final_gave_up) = asked_final.place_saying(&final_req);
+    assert_eq!(final_gave_up, None);
+    let mut final_placed = final_placed.expect("final primary A dispatched");
+    assert!(Arc::ptr_eq(&final_placed.worker, &new_a));
+    final_placed.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("expected Dispatched");
+    };
+    assert_eq!(sent.target_index, 0);
+}

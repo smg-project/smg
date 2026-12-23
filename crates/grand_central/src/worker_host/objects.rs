@@ -118,6 +118,8 @@ struct Laid {
     object: Arc<dyn Worker>,
     count: Arc<dyn HostCount>,
     since: Arc<Since>,
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    previous: Option<Weak<dyn Worker>>,
     #[cfg(feature = "in-process")]
     stated: Stated,
 }
@@ -336,10 +338,11 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     })
 }
 
-/// Lock order: a door's turn or document door's `applying` lock, the holder's turn, the document
-/// door's `held` lock, a leases' file turn, an object's mutation lock, the store's membership lock
-/// (`workers`, then `loads`). Publication takes `held` and membership under `Objects::turn`, so no
-/// `on_standing` or `observing` callback under `held` may take the non-reentrant turn.
+/// Lock order: a door's turn or document door's `applying` lock, the holder's turn, the registry's
+/// atomic batch gate (when batching) and `staged`, the document door's `held` lock, a leases' file
+/// turn, an object's mutation lock, the store's membership lock (`workers`, then `loads`).
+/// Publication takes `held` and membership under `Objects::turn`, so no `on_standing` or
+/// `observing` callback under `held` may take the non-reentrant turn.
 pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     connector: Option<Arc<dyn EngineConnector>>,
@@ -363,8 +366,9 @@ pub struct Objects<G> {
     leaving: AtomicU32,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
-    /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
-    /// held, and never again on a thread whose guard is alive.
+    /// Held across the registry's write (`StagedGuard`): take it under `turn`, with no `held` lock
+    /// held, and never again on a thread whose guard is alive. A reconcile takes it under the
+    /// registry's atomic gate, so a taker outside `turn` would invert the two.
     #[cfg(feature = "in-process")]
     staged: Mutex<Staged>,
     /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
@@ -918,6 +922,14 @@ impl<G: Generation> Objects<G> {
             .map(|(_, laid)| Arc::clone(&laid.object))
     }
 
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    pub(crate) fn previous_object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .and_then(|(_, laid)| laid.previous.as_ref()?.upgrade())
+    }
+
     pub fn len(&self) -> usize {
         self.held.read().objects.len()
     }
@@ -952,7 +964,17 @@ impl<G: Generation> Objects<G> {
             .collect();
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
-        let mutations = built.iter().filter(|w| w.is_some()).count();
+        let mutations: usize = rows
+            .iter()
+            .zip(&built)
+            .filter_map(|(row, worker)| worker.as_ref().map(|_| row))
+            .map(|row| {
+                let moves = self
+                    .object_of(row.id)
+                    .is_some_and(|w| w.url() != row.facts.key);
+                1 + usize::from(moves)
+            })
+            .sum();
         let count = gone.len() + replaced.len() + mutations;
         #[cfg(feature = "in-process")]
         let _outgoing = self.hold_outgoing();
@@ -1192,36 +1214,41 @@ impl<G: Generation> Objects<G> {
         let remainder = Arc::new(beside);
         #[cfg(feature = "in-process")]
         let stated = self.stated_of(&remainder, object.as_ref());
-        let laid = Laid {
-            remainder,
-            object: Arc::clone(&object),
-            count: host_count::of(&object),
-            since,
-            #[cfg(feature = "in-process")]
-            stated,
-        };
+        let count = host_count::of(&object);
         // The registry is asked for it ahead of the entries' lock.
         let left = if self.standing(&id).is_some() {
             None
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
-        let standing = {
+        let (standing, laid) = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
             entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
-            let count = entries.rows.get(&id).map(|standing| &standing.count);
-            let first = Laid {
-                remainder: Arc::clone(&laid.remainder),
+            let old_count = entries.rows.get(&id).map(|standing| &standing.count);
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            let previous = entries
+                .objects
+                .get(&row.id)
+                .filter(|(old_id, old)| old_id == &id && !Arc::ptr_eq(&old.object, &object))
+                .map(|(_, old)| Arc::downgrade(&old.object));
+            let laid = Laid {
+                remainder,
                 object: Arc::clone(&object),
-                count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
-                since: Arc::clone(&laid.since),
+                count,
+                since,
+                #[cfg(all(feature = "in-process", feature = "follower"))]
+                previous,
                 #[cfg(feature = "in-process")]
-                stated: laid.stated,
+                stated,
             };
-            entries.replace(row.id, Some((id.clone(), first)))
+            let first = Laid {
+                count: Arc::clone(old_count.or(left.as_ref()).unwrap_or(&laid.count)),
+                ..laid.clone()
+            };
+            (entries.replace(row.id, Some((id.clone(), first))), laid)
         };
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
@@ -1286,6 +1313,8 @@ impl<G: Generation> Objects<G> {
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
+            #[cfg(all(feature = "in-process", feature = "follower"))]
+            previous: None,
             #[cfg(feature = "in-process")]
             stated,
         };
