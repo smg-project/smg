@@ -93,10 +93,9 @@ The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
 When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
 
-The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
+The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
-The standalone controller does not declare `answering_refusal_blocks`.
-It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
+For a custom `refusal` block on a rate limit, scheduler or `has-capacity` filter, the controller sends the block on `Decision.refusal`.
 It holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.
@@ -656,8 +655,7 @@ It reads its parameters there, and it can ask two things more.
 
 - Where the profile sets `sent_report_delay_ms`, the report that ends a send is sampled at least that long after it.
 
-- In a standalone controller's decision the report is its load monitor's.
-  A spec that holds a stage that keeps reports is given none yet, so there no report ends a send.
+- In a standalone controller's decision the report is its load monitor's, kept after the load task tells any stage that keeps reports.
 
 - A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones.
   A folded send counts on, and stops counting when the newest send of its fold does.
@@ -763,8 +761,10 @@ stages.scorer_with("least-pending", |build| {
 
 - A polled report that keeps a rank's pushed record takes the earlier of two instants.
   One is the poll's own.
-  The other is that of the last pushed record the monitor took for the worker, of whatever rank.
+  The other is the newest kept record's, of a rank that has reported where one has.
   Each kept rank keeps its own record's instant.
+
+- While a worker's ranks are renumbered, a polled report that reads none of the poll's own ranks takes the second instant alone.
 
 - Where one row's report lists several ranks, the row has a value only where every rank it lists states the name under one unit.
   The listed values are then made one as `across_ranks` says, under the oldest sample among them.
@@ -862,7 +862,10 @@ stages.scorer_with("least-pending", |build| {
   It reads the fallback's answer once, where it is made.
   A load report told to such a stage goes to the fallback alone: the plugin hears none of it.
 
-- A controller tells none yet: under it a spec that holds such a stage reads no load report, in any of its profiles.
+- A standalone controller delivers each worker's new report from its load task, across worker updates and spec reloads, before keeping that snapshot for decisions.
+
+- On a controller, `keeps_loads` callbacks run serially outside the holder's turn and store locks.
+  Reading worker rows from `on_signal` does not deadlock concurrent writes, though blocking delays later callbacks.
 
 - At each load snapshot it takes, `InProcess` tells the reports whose sample instant is new, before it keeps the snapshot for its decisions.
   It tells them for the workers its task follows in the host's registry.

@@ -120,6 +120,11 @@ impl ModelWorkerSnapshot {
         (**spelling == *model_id).then_some(*floor)
     }
 
+    pub(crate) fn cached_floor(&self, pool: RoutingPool, model: &str) -> Option<WindowFloor> {
+        let (s, f) = self.window_floors[pool.index()].get()?;
+        (**s == *model).then_some(*f)
+    }
+
     /// `None` for a spelling past [`KEPT_SPELLINGS`] and for a snapshot without a worker: the
     /// caller then reads the workers itself.
     pub(crate) fn labels(
@@ -257,7 +262,9 @@ impl ModelWorkerSnapshot {
                 let workers = Arc::clone(self.pool(pool));
                 let facts = stated_facts(&workers);
                 let summary = self.routing.pool_summary(pool).cloned();
+                let index = self.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)
+                    .with_member_index(index)
             })
             .lent()
     }

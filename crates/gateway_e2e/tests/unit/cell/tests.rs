@@ -77,6 +77,7 @@ fn a_cell_file_reads_into_its_words() {
             open: true,
             held: false,
             path: None,
+            method: SendMethod::Post,
             headers: BTreeMap::new(),
             prompt_tokens: Some(16000),
             body: None,
@@ -276,7 +277,7 @@ fn steps_conditions_and_expectations_require_one_kind_with_a_value() {
         (
             entry,
             "- {}",
-            "an expectation is one of `answers`, `received`, `peak` and `metric`",
+            "an expectation is one of `answers`, `received`, `calls`, `peak` and `metric`",
         ),
     ] {
         let refusal = refusal(&edited(from, to));
@@ -1847,21 +1848,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             ),
             "an open send of a `body` without `messages` to a gateway of gRPC workers",
         ),
-        (
-            worker("role: encode"),
-            "the worker `idle`: `workers[].role` `encode`",
-        ),
-        (
-            edited("args: [--log-level, debug]", "args: [--epd-disaggregation]"),
-            "`gateway.args` `--epd-disaggregation`",
-        ),
-        (
-            edited(
-                "args: [--log-level, debug]",
-                "args: [--encode, \"http://127.0.0.1:9\"]",
-            ),
-            "`gateway.args` `--encode`",
-        ),
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
@@ -1923,10 +1909,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "the map `{ not: x }`",
         ),
         (
-            answers("stream: { events: { min: 40 }, done: false, error: false }"),
-            "entry 1 of the expected answers: `answers.stream`",
-        ),
-        (
             answers("still_open: 3"),
             "entry 1 of the expected answers: `answers.still_open`",
         ),
@@ -1966,10 +1948,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            answers("stream: ~"),
-            "entry 1 of the expected answers: `answers.stream`",
         ),
         (
             answers("still_open: ~"),
@@ -2518,8 +2496,9 @@ expect:
         refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
         format!("{shared}, so `attempts` cannot tell their requests apart")
     );
-    // Prefill worker counts are checked in the run alone; only the run knows single-worker routes.
+    // Prefill counts and `one_worker` check receipts in the run; only the run knows single-worker routes.
     parse(&pair.replace("in_turn: true", "worker: { p1: 1 }")).unwrap();
+    parse(&pair.replace("in_turn: true", "one_worker: true")).unwrap();
     // Without `in_turn: true`, or with single workers, no receipt is read.
     parse(&pair.replace(", in_turn: true", "")).unwrap();
     parse(
@@ -3362,18 +3341,16 @@ expect:
         Some(Some(Role::Single))
     );
 
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{valid}")).is_ok());
+
     for (text, want) in [
         (
             valid.replace("role: prefill", "role: ~"),
             "the worker `p1`: `role` is null",
         ),
         (
-            valid.replace("role: prefill", "role: encode"),
-            "`workers[].role` `encode` is not supported yet",
-        ),
-        (
             valid.replace("role: prefill", "role: single"),
-            "mixes `single` with `prefill` or `decode`",
+            "mixes `single` with `prefill`, `decode` or `encode`",
         ),
         (
             valid.replace("role: decode", "role: prefill"),
@@ -3385,10 +3362,6 @@ expect:
                 "    role: prefill\n    args: [--worker-type, prefill]",
             ),
             "names in its `args` `--worker-type`",
-        ),
-        (
-            format!("controller: {{ replicas: [lead] }}\n{valid}"),
-            "worker roles under `controller` is not supported yet",
         ),
         // The harness writes no rendezvous, which a pair worker asks of every request.
         (
@@ -3402,6 +3375,662 @@ expect:
     ] {
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn encode_worker_role_is_accepted_and_validated() {
+    let valid = "
+shows: An EPD cell.
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+  - name: e2
+    wire: grpc
+    role: encode
+    joins: later
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+script:
+  - join: e2
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    let cell = parse(valid).unwrap();
+    assert_eq!(cell.workers[0].role, Some(Some(Role::Encode)));
+    assert_eq!(cell.workers[1].role, Some(Some(Role::Encode)));
+    assert_eq!(cell.workers[2].role, Some(Some(Role::Prefill)));
+    assert_eq!(cell.workers[3].role, Some(Some(Role::Decode)));
+
+    let minimal = "
+shows: Minimal EPD cell.
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    parse(minimal).unwrap();
+
+    assert!(parse(&format!("controller: {{ replicas: [lead] }}\n{minimal}")).is_ok());
+
+    for (text, want) in [
+        (
+            minimal.replace("  - name: e1\n    wire: grpc\n", "  - name: e1\n"),
+            "`encode` workers require `wire: grpc`",
+        ),
+        (
+            minimal.replace("role: prefill", "role: single"),
+            "mixes `single` with `prefill`, `decode` or `encode`",
+        ),
+        (
+            minimal.replace("role: decode", "role: encode"),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            minimal.replace("role: prefill", "role: encode"),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            "shows: Encode only.\nworkers:\n  - { name: e1, wire: grpc, role: encode }\n\
+             script: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
+                .to_string(),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            "shows: Encode joins later only.\nworkers:\n  - { name: e1, wire: grpc, role: encode, joins: later }\n\
+             \x20 - { name: p1, wire: grpc, role: prefill }\n  - { name: d1, wire: grpc, role: decode }\n\
+             script: [{ join: e1 }, { send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
+                .to_string(),
+            "must start with at least one `encode` worker",
+        ),
+        (
+            minimal.replace(
+                "    role: encode",
+                "    role: encode\n    args: [--worker-type, encode]",
+            ),
+            "names in its `args` `--worker-type`",
+        ),
+        (
+            format!("gateway: {{ args: [--epd-disaggregation] }}\n{minimal}"),
+            "`gateway.args` names `--epd-disaggregation`: the harness sets it",
+        ),
+        (
+            format!("gateway: {{ args: [--encode, \"grpc://127.0.0.1:9\"] }}\n{minimal}"),
+            "`gateway.args` names `--encode`: the harness sets it",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn epd_refuses_multi_item_in_turn_non_tokenspeed_wire_and_at_once_encode_worker() {
+    let base = "
+shows: EPD send checks.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: assistant
+            content:
+              - { type: refusal, refusal: no }
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    parse(base).unwrap();
+    parse(&base.replace(
+        "role: encode }",
+        "role: encode, args: [--grpc-wire, tokenspeed] }",
+    ))
+    .unwrap();
+
+    let single_positional_image = parse(
+        &base
+            .replace(
+                "      count: 2\n",
+                "      count: 2\n      path: /v1/messages\n",
+            )
+            .replace(
+                "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+                "          - [\"user\", [[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null]]]",
+            ),
+    )
+    .unwrap();
+    let Step::Send(single_send) = &single_positional_image.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let multi_image = base.replace(
+        "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n\
+         \x20             - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }",
+    );
+    let mixed_messages_images = base
+        .replace(
+            "      count: 2\n",
+            "      count: 2\n      path: /v1/messages\n",
+        )
+        .replace(
+            "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+            "          - [\"user\", [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }, [\"image\", { type: url, url: \"data:image/png;base64,BB==\" }, null]]]",
+        );
+    let positional_tool_result_images = base
+        .replace(
+            "      count: 2\n",
+            "      count: 2\n      path: /v1/messages\n",
+        )
+        .replace(
+            "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+            "          - [\"user\", [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }, [\"tool_result\", \"t1\", [[\"image\", { type: url, url: \"data:image/png;base64,BB==\" }, null]], false, null]]]",
+        );
+    let sglang_space = base.replace(
+        "role: encode }",
+        "role: encode, args: [--grpc-wire, sglang] }",
+    );
+    let sglang_eq = base.replace(
+        "role: prefill }",
+        "role: prefill, args: [--grpc-wire=sglang] }",
+    );
+    let sglang_worker_only = sglang_space.replace(", in_turn: true", "");
+    let at_once_encode_worker = base
+        .replace("      count: 2", "      count: 2\n      at_once: true")
+        .replace(", in_turn: true", "");
+
+    for (text, want) in [
+        (multi_image, "more than one media item"),
+        (mixed_messages_images, "more than one media item"),
+        (positional_tool_result_images, "more than one media item"),
+        (sglang_space, "non-tokenspeed `--grpc-wire`"),
+        (sglang_eq, "non-tokenspeed `--grpc-wire`"),
+        (sglang_worker_only, "non-tokenspeed `--grpc-wire`"),
+        (at_once_encode_worker, "goes at once"),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn epd_counts_nested_numeric_image_tags_in_messages_tool_results() {
+    let base = "
+shows: EPD messages tool_result nested tag forms.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - [\"user\", [[\"tool_result\", \"t1\", [[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]], false, null]]]
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let single = parse(base).unwrap();
+    let Step::Send(single_send) = &single.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let top_level_numeric = parse(&base.replace(
+        "[\"tool_result\", \"t1\", [[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]], false, null]",
+        "[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], { type: 1, source: { type: url, url: \"data:image/png;base64,BB==\" } }",
+    ))
+    .unwrap();
+    let Step::Send(top_level_send) = &top_level_numeric.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(top_level_send.path.as_deref(), top_level_send.body.as_ref()),
+        0
+    );
+
+    let mixed_positional = base.replace(
+        "[[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]]",
+        "[[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null], [1, { type: url, url: \"data:image/png;base64,BB==\" }, null]]",
+    );
+    let mixed_map = base.replace(
+        "[\"tool_result\", \"t1\", [[1, { type: url, url: \"data:image/png;base64,AA==\" }, null], [0, \"ok\", null, null]], false, null]",
+        "{ type: tool_result, tool_use_id: \"t1\", content: [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }, { type: 1, source: { type: url, url: \"data:image/png;base64,BB==\" } }] }",
+    );
+    for text in [mixed_positional, mixed_map] {
+        let got = refusal(&text);
+        assert!(
+            got.contains("more than one media item"),
+            "expected `more than one media item`, got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn epd_messages_media_count_restricts_to_user_turns() {
+    let positional_system_tool_result = "
+shows: EPD messages ignores system tool_result images.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - [\"system\", [[\"tool_result\", \"t0\", [[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null]], false, null]]]
+          - role: user
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let pos = parse(positional_system_tool_result).unwrap();
+    let Step::Send(pos_send) = &pos.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(pos_send.path.as_deref(), pos_send.body.as_ref()),
+        1
+    );
+
+    let map_system_tool_result = positional_system_tool_result
+        .replace("path: /v1/messages", "path: /v1/messages?beta=true")
+        .replace(
+            "[\"system\", [[\"tool_result\", \"t0\", [[\"image\", { type: url, url: \"data:image/png;base64,AA==\" }, null]], false, null]]]",
+            "{ role: system, content: [{ type: tool_result, tool_use_id: \"t0\", content: [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }] }] }",
+        );
+    let map = parse(&map_system_tool_result).unwrap();
+    let Step::Send(map_send) = &map.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(map_send.path.as_deref(), map_send.body.as_ref()),
+        1
+    );
+
+    let chat_system_image = "
+shows: EPD chat counts system images.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: system
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let got = refusal(chat_system_image);
+    assert!(
+        got.contains("more than one media item"),
+        "expected `more than one media item`, got `{got}`"
+    );
+}
+
+#[test]
+fn epd_normalizes_dot_segment_paths_for_media_item_count() {
+    let base = "
+shows: EPD normalizes dot segments in request paths.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/./chat/completions
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let single = parse(base).unwrap();
+    let Step::Send(single_send) = &single.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let two_chat_dot = base.replace(
+        "- { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "- { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n              - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }",
+    );
+    let two_chat_parent = two_chat_dot.replace(
+        "path: /v1/./chat/completions",
+        "path: /v1/foo/../chat/completions?stream=false",
+    );
+    let two_messages_dot = "
+shows: EPD normalizes dot segments on /v1/messages.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/./messages?beta=true
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    for text in [
+        two_chat_dot.as_str(),
+        two_chat_parent.as_str(),
+        two_messages_dot,
+    ] {
+        let got = refusal(text);
+        assert!(
+            got.contains("more than one media item"),
+            "expected `more than one media item`, got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn epd_messages_counts_map_form_user_role_media_items() {
+    let single_map_role = "
+shows: EPD messages counts map-form user role and ignores map-form system role.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - role: { system: null }
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }
+          - role: { user: null }
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let single = parse(single_map_role).unwrap();
+    let Step::Send(single_send) = &single.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        media_item_count(single_send.path.as_deref(), single_send.body.as_ref()),
+        1
+    );
+
+    let mixed_map_and_string = "
+shows: EPD messages counts mixed map-form and string user roles.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        messages:
+          - role: { user: null }
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }
+          - role: user
+            content:
+              - { type: image, source: { type: url, url: \"data:image/png;base64,BB==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    let mixed_positional_and_string = mixed_map_and_string.replace(
+        "          - role: { user: null }\n            content:\n              - { type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }",
+        "          - [{ user: null }, [{ type: image, source: { type: url, url: \"data:image/png;base64,AA==\" } }]]",
+    );
+    for text in [mixed_map_and_string, mixed_positional_and_string.as_str()] {
+        let got = refusal(text);
+        assert!(
+            got.contains("more than one media item"),
+            "expected `more than one media item`, got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn epd_refuses_per_request_encode_checks_after_held_send() {
+    let base = "
+shows: EPD sends around a held image send.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: before
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+  - send:
+      as: hold
+      open: true
+      held: true
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }
+  - until:
+      metric: { name: smg_policy_admission_held, is: 1 }
+  - send:
+      as: after
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,CC==\" } }
+expect:
+  - answers: { of: before, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+  - answers: { of: after, status: 200, worker: { d1: 2 } }
+";
+    parse(base).unwrap();
+
+    let pair_only = base
+        .replace("  - { name: e1, wire: grpc, role: encode }\n", "")
+        .replace("worker: { e1: 2, d1: 2 }", "worker: { d1: 2 }")
+        .replace(
+            "of: after, status: 200, worker: { d1: 2 }",
+            "of: after, status: 200, worker: { d1: 2 }, in_turn: true",
+        );
+    parse(&pair_only).unwrap();
+
+    let after_in_turn = base.replace(
+        "of: after, status: 200, worker: { d1: 2 }",
+        "of: after, status: 200, worker: { d1: 2 }, in_turn: true",
+    );
+    let after_encode_worker = base.replace(
+        "of: after, status: 200, worker: { d1: 2 }",
+        "of: after, status: 200, worker: { e1: 2, d1: 2 }",
+    );
+    let after_text_in_turn = after_in_turn.replace(
+        "      as: after\n      count: 2\n      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,CC==\" } }",
+        "      as: after\n      count: 2",
+    );
+
+    let want = "the send `after` reads each encoder's count around its requests, and the held requests of step 2 may reach an encoder at any time";
+    for text in [after_in_turn, after_encode_worker, after_text_in_turn] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn epd_refuses_ends_on_non_held_media_sends() {
+    let delayed_encoder = "
+shows: Delayed EPD encoder timeout with ends on a non-held image send.
+gateway:
+  args: [--grpc-request-timeout-secs, \"1\"]
+workers:
+  - { name: e1, wire: grpc, role: encode, args: [--encode-ms-per-item, \"15000\"] }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: slow
+      open: true
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+      ends: [{ status: 504 }]
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let with_chat_query = delayed_encoder.replace(
+        "      open: true\n",
+        "      open: true\n      path: /v1/chat/completions?debug=1\n",
+    );
+    let with_audio = delayed_encoder.replace(
+        "{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "{ type: audio_url, audio_url: { url: \"data:audio/wav;base64,AA==\" } }",
+    );
+    let with_array_tool = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - [\"tool\", [{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }], \"c1\"]",
+    );
+    let want =
+        "step 1 of the script: `send.ends` on a non-held EPD media send is not supported yet";
+    for text in [
+        delayed_encoder.to_string(),
+        with_chat_query,
+        with_audio,
+        with_array_tool,
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+
+    let null_ends = delayed_encoder.replace("ends: [{ status: 504 }]", "ends: ~");
+    let got_null = refusal(&null_ends);
+    assert!(
+        got_null.contains("step 1 of the script: `send.ends` is null"),
+        "expected null `send.ends` refusal, got `{got_null}`"
+    );
+
+    let held_image = delayed_encoder
+        .replace("      open: true\n", "      open: true\n      held: true\n")
+        .replace(
+            "expect:\n  - metric: { name: smg_http_responses_total, min: 1 }",
+            "  - until: { metric: { name: smg_policy_admission_held, is: 1 } }\n\
+             expect:\n  - metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }",
+        );
+    let text_with_refusal = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - role: assistant\n            content:\n              - { type: refusal, refusal: no }\n          - role: user\n            content: hi",
+    );
+    let default_text = delayed_encoder.replace(
+        "      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n",
+        "",
+    );
+    let without_ends = delayed_encoder.replace("      ends: [{ status: 504 }]\n", "");
+    let pd_only = delayed_encoder.replace(
+        "  - { name: e1, wire: grpc, role: encode, args: [--encode-ms-per-item, \"15000\"] }\n",
+        "",
+    );
+    let completions = delayed_encoder.replace(
+        "      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n",
+        "      path: /v1/completions\n      body: { model: mock-model, prompt: hi }\n",
+    );
+    let array_tool_text = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - [\"tool\", \"ok\", \"c1\"]",
+    );
+    let array_function_media = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - [\"function\", [{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }], \"fn1\"]",
+    );
+    for (label, text) in [
+        ("held image", held_image),
+        ("text with assistant refusal", text_with_refusal),
+        ("default text", default_text),
+        ("non-held image without ends", without_ends),
+        ("PD-only image with ends", pd_only),
+        ("completions with ends", completions),
+        ("array tool text", array_tool_text),
+        ("array function media", array_function_media),
+    ] {
+        parse(&text).unwrap_or_else(|err| panic!("should accept {label}: {err:#}"));
     }
 }
 
@@ -4081,5 +4710,337 @@ expect:
             && got.contains("empty `body.rid`")
             && got.contains("`send.ends`"),
         "unexpected refusal: {got}"
+    );
+}
+
+#[test]
+fn answers_stream_fault_and_until_aborts_parse_and_refuse_invalid_forms() {
+    let ok = "\
+shows: Requests in motion.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - fault: { worker: a, status: 503, count: 1 }
+  - until: { aborts: { worker: a, count: 1 } }
+  - send: { as: one, body: { model: mock-model, stream: true, messages: [{ role: user, content: hi }] } }
+expect:
+  - answers: { of: one, status: 200, stream: { events: { min: 1 }, done: true, usage: true, error: false } }
+";
+    let cell = parse(ok).unwrap();
+    assert!(matches!(cell.script[0], Step::Fault(_)));
+    assert!(matches!(
+        cell.script[1],
+        Step::Until(Until {
+            condition: Condition::Aborts(_),
+            ..
+        })
+    ));
+
+    for (edit_from, edit_to, want) in [
+        (
+            "args: [--engine, realistic]",
+            "args: []",
+            "`fault` requires `--engine realistic`",
+        ),
+        (
+            "aborts: { worker: a, count: 1 }",
+            "aborts: { worker: a, count: { min: 0 } }",
+            "`until.aborts.count` holds of every number",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: ~",
+            "`answers.stream` is null",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: {}",
+            "`answers.stream` names no field",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: { events: { min: 0 } }",
+            "`answers.stream.events` holds of all",
+        ),
+    ] {
+        let got = refusal(&ok.replacen(edit_from, edit_to, 1));
+        assert!(got.contains(want), "{edit_to}: {got}");
+    }
+
+    let after_kill = "\
+shows: Fault on killed worker.
+workers: [{ name: a, args: [--engine, realistic] }]
+script:
+  - kill: a
+  - fault: { worker: a, status: 503 }
+  - restart: a
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let got = refusal(after_kill);
+    assert!(got.contains("is not running"), "{got}");
+}
+
+#[test]
+fn answers_stream_requires_streamed_body_and_modeled_route() {
+    let make = |send: &str| {
+        format!(
+            "shows: Stream load check.\nworkers: [{{ name: a }}]\n\
+             script: [{{ send: {send} }}]\n\
+             expect: [{{ answers: {{ of: s, status: 200, stream: {{ done: true }} }} }}]\n"
+        )
+    };
+    for (send, want) in [
+        ("{ as: s }", "body.stream: true"),
+        ("{ as: s, body: { stream: false } }", "body.stream: true"),
+        (
+            "{ as: s, path: /v1/responses, body: { stream: true } }",
+            "/v1/responses",
+        ),
+        (
+            "{ as: s, path: '/v1/responses?x=1', body: { stream: true } }",
+            "/v1/responses",
+        ),
+    ] {
+        let got = refusal(&make(send));
+        assert!(got.contains(want), "{send}: {got}");
+    }
+    for path in [
+        "/v1/chat/completions?x=1",
+        "/v1/messages?x=1#frag",
+        "/generate?x=1",
+        "/v1/completions?x=1",
+    ] {
+        let send = format!("{{ as: s, path: '{path}', body: {{ stream: true }} }}");
+        parse(&make(&send)).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+    }
+}
+
+#[test]
+fn remote_tokenizer_calls_expectation_and_zero_gateways_under_controller_validate() {
+    let ok = "\
+shows: Standalone controller registers a gRPC worker without fetching its tokenizer.
+controller: { replicas: [lead] }
+gateways: []
+workers: [{ name: a, wire: grpc, tokenizer: remote }]
+script:
+  - until: { metric: { of: lead, name: smg_policy_admission_load_limit_workers, is: 1 } }
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - calls: { method: get_model_info, worker: { a: { min: 1 } } }
+";
+    let parsed = parse(ok).unwrap();
+    assert!(parsed.gateway_names().is_empty());
+    assert!(parsed.harness_flags().next().is_none());
+
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, tokenizer: remote }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` requires `wire: grpc`",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "the cell has no gateway to send `one` to",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { metric: { name: smg_policy_hosts, is: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "set `metric.of` to the controller replica",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }, { calls: { method: get_tokenizer, worker: { gone: 0 } } }]\n",
+            "no worker is named `gone`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn zero_gateways_refuses_leave_replace_spec_and_report_read() {
+    for (text, want) in [
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ leave: a }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`leave` with no gateway is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ replace: a }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`replace` with no gateway is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ spec: { file: other.yaml } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`spec` under `controller` is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { report_read: { worker: a, running: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`until.report_read` under `controller` is not supported yet",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn remote_tokenizer_refuses_trtllm_wire_and_advertised_flag() {
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire, trtllm] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` is not served on `--grpc-wire trtllm`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire=trtllm] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` is not served on `--grpc-wire trtllm`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, args: [--advertised-tokenizer-path, /tmp/t] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`--advertised-tokenizer-path`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+
+    let ok_vllm = "\
+shows: Remote tokenizer works on vllm wire.
+workers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire, vllm] }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    parse(ok_vllm).unwrap();
+}
+
+#[test]
+fn send_method_accepts_get_and_post_and_rejects_get_with_body_or_prompt() {
+    let ok = "\
+shows: Explicit GET and POST methods parse.
+workers: [{ name: a }]
+script:
+  - send: { as: probe, path: /health_generate, method: GET }
+  - send: { as: post, path: /v1/chat/completions, method: POST }
+expect:
+  - answers: { of: probe, status: 200 }
+  - answers: { of: post, status: 200 }
+";
+    let parsed = parse(ok).unwrap();
+    let Step::Send(probe) = &parsed.script[0] else {
+        panic!("expected send");
+    };
+    let Step::Send(post) = &parsed.script[1] else {
+        panic!("expected send");
+    };
+    assert_eq!(probe.method, SendMethod::Get);
+    assert_eq!(post.method, SendMethod::Post);
+
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a }]\nscript: [{ send: { as: p, path: /health_generate, method: GET, body: {} } }]\nexpect: [{ answers: { of: p, status: 200 } }]\n",
+            "a GET send takes neither `body` nor `prompt_tokens`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a }]\nscript: [{ send: { as: p, path: /health_generate, method: GET, prompt_tokens: 4 } }]\nexpect: [{ answers: { of: p, status: 200 } }]\n",
+            "a GET send takes neither `body` nor `prompt_tokens`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a }]\nscript: [{ send: { as: p, method: DELETE } }]\nexpect: [{ answers: { of: p, status: 200 } }]\n",
+            "unknown variant `DELETE`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn fault_load_check_rejects_flag_value_shaped_engine_arg() {
+    let cell_with = |args: &str| {
+        format!(
+            "shows: Fault CLI check.\n\
+             workers: [{{ name: a, args: [{args}] }}]\n\
+             script:\n\
+               - fault: {{ worker: a, status: 503, count: 1 }}\n\
+               - send: {{ as: one }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        )
+    };
+    for args in [
+        "--model, --engine=realistic",
+        "--engine=realistic",
+        "--model, --engine, realistic",
+    ] {
+        let got = refusal(&cell_with(args));
+        assert!(
+            got.contains("`fault` requires `--engine realistic`"),
+            "{args}: {got}"
+        );
+    }
+}
+
+#[test]
+fn fault_load_check_accepts_realistic_after_flag_named_model() {
+    let text = "\
+shows: Fault CLI check with flag-shaped model name.
+workers: [{ name: a, args: [--model, --engine, --engine, realistic] }]
+script:
+  - fault: { worker: a, status: 503, count: 1 }
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    parse(text).unwrap();
+}
+
+#[test]
+fn fault_after_tokens_rejected_on_encode_and_prefill_workers() {
+    let epd = |fault: &str| {
+        format!(
+            "shows: EPD fault validation.\n\
+             workers:\n\
+               - {{ name: enc, wire: grpc, role: encode, args: [--engine, realistic] }}\n\
+               - {{ name: pre, wire: grpc, role: prefill, args: [--engine, realistic] }}\n\
+               - {{ name: dec, wire: grpc, role: decode, args: [--engine, realistic] }}\n\
+             script:\n\
+               - fault: {fault}\n\
+               - send: {{ as: one }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        )
+    };
+    for (fault, role) in [
+        ("{ worker: enc, status: 503, after_tokens: 2 }", "encode"),
+        ("{ worker: enc, finish: error, after_tokens: 1 }", "encode"),
+        ("{ worker: pre, status: 503, after_tokens: 2 }", "prefill"),
+        ("{ worker: pre, finish: error, after_tokens: 1 }", "prefill"),
+    ] {
+        let got = refusal(&epd(fault));
+        assert!(
+            got.contains("`fault.after_tokens`") && got.contains(role),
+            "{fault}: {got}"
+        );
+    }
+    for fault in [
+        "{ worker: enc, status: 503, count: 1 }",
+        "{ worker: enc, status: 503, after_tokens: 0 }",
+        "{ worker: pre, status: 503, count: 1 }",
+        "{ worker: pre, status: 503, after_tokens: 0 }",
+        "{ worker: dec, status: 500, after_tokens: 2, count: 1 }",
+        "{ worker: dec, finish: error, after_tokens: 2 }",
+    ] {
+        parse(&epd(fault)).unwrap_or_else(|e| panic!("{fault}: {e:#}"));
+    }
+
+    let pd = "\
+shows: PD prefill fault validation.
+workers:
+  - { name: pre, role: prefill, args: [--engine, realistic] }
+  - { name: dec, role: decode, args: [--engine, realistic] }
+script:
+  - fault: { worker: pre, status: 503, after_tokens: 2 }
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let got = refusal(pd);
+    assert!(
+        got.contains("`fault.after_tokens`") && got.contains("prefill"),
+        "{got}"
     );
 }

@@ -360,6 +360,7 @@ fn a_queue_covering_every_priority_sizes_a_ticket_only_until_it_starves() {
         let turn = Part {
             tokens: 40,
             uncached: 0,
+            output: 0,
         };
         assert!(Room::book(&room, turn, FIRST, Some(i32::MAX)));
         let facts = RequestFacts {
@@ -415,6 +416,7 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
         let part = Part {
             tokens: 500,
             uncached: 100,
+            output: 0,
         };
         let lower = if reserves { 1 } else { 2 };
         for (band, free) in [(-100, lower), (-5, 2)] {
