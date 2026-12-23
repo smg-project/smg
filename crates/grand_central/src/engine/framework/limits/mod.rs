@@ -1,6 +1,11 @@
 //! Counters of an admission's rate limits: token buckets per admission or per tenant that refill
 //! the whole budget in a minute.
 
+#[cfg(feature = "controller")]
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
 use std::{
     array,
     hint::cold_path,
@@ -224,6 +229,52 @@ impl Budget {
     }
 }
 
+const DIRTY: u64 = (cfg!(feature = "controller") as u64) << 63;
+const TIME: u64 = !DIRTY;
+
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+struct Superseded(AtomicBool);
+
+#[cfg(not(feature = "controller"))]
+#[derive(Debug)]
+struct Superseded;
+
+impl Superseded {
+    const fn new() -> Self {
+        #[cfg(feature = "controller")]
+        {
+            Self(AtomicBool::new(false))
+        }
+        #[cfg(not(feature = "controller"))]
+        {
+            Self
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn mark_superseded(superseded: &Superseded) {
+    superseded.0.store(true, Release);
+}
+
+#[cfg(not(feature = "controller"))]
+#[inline(always)]
+const fn mark_superseded(_: &Superseded) {}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn is_superseded(superseded: &Superseded) -> bool {
+    superseded.0.load(Acquire)
+}
+
+#[cfg(not(feature = "controller"))]
+#[inline(always)]
+const fn is_superseded(_: &Superseded) -> bool {
+    false
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Counter<const N: usize> {
     spent: [f64; N],
@@ -242,16 +293,19 @@ impl<const N: usize> Default for Counter<N> {
 impl<const N: usize> Counter<N> {
     /// A `now` at or behind the last refill leaves the stamp: moving it back would pay the same
     /// stretch out twice at the next refill.
-    fn refill(&mut self, budget: &Budget, now: u64) {
-        let since = now.saturating_sub(self.refilled_at);
+    fn refill(&mut self, budget: &Budget, now: u64) -> bool {
+        #[cfg(feature = "controller")]
+        let now = now.min(TIME);
+        let since = now.saturating_sub(self.refilled_at & TIME);
         if since == 0 {
-            return;
+            return false;
         }
         let since = since as f64;
         for (spent, amount) in self.spent.iter_mut().zip(&budget.0) {
             *spent = (*spent - since * amount.a_micro.get()).max(0.0);
         }
-        self.refilled_at = now;
+        self.refilled_at = (self.refilled_at & DIRTY) | now;
+        true
     }
 
     fn charge(&mut self, budget: &Budget, tokens: impl Size, now: u64) -> bool {
@@ -488,6 +542,7 @@ impl<const N: usize> Counters<N> {
         &self,
         (budget, default): (&Budget, &Budget),
         ask: Ask<impl Size>,
+        superseded: &Superseded,
         read: impl FnOnce(&Budget, &Counter<N>, &mut Judged<N>, u8) -> R,
     ) -> R {
         match self {
@@ -497,12 +552,17 @@ impl<const N: usize> Counters<N> {
                 counter.refill(budget, ask.now);
                 read(budget, counter, judged, 0)
             }
-            Self::Tenants(tenants) => tenants.inspect((budget, default), ask, read),
+            Self::Tenants(tenants) => tenants.inspect((budget, default), ask, superseded, read),
         }
     }
 
-    fn can_refuse_early(&self, budgets: (&Budget, &Budget), ask: Ask) -> bool {
-        self.inspect(budgets, ask, |budget, counter, _, _| {
+    fn can_refuse_early(
+        &self,
+        budgets: (&Budget, &Budget),
+        ask: Ask,
+        superseded: &Superseded,
+    ) -> bool {
+        self.inspect(budgets, ask, superseded, |budget, counter, _, _| {
             counter.wait_before_estimate(budget, ask.tokens)
         })
         .is_some_and(|wait| wait != Wait::None)
@@ -614,6 +674,7 @@ pub(crate) struct Limit {
     carried_since: [AtomicU64; REFUNDABLE.len()],
     latched: AtomicU8,
     said: AtomicU8,
+    superseded: Superseded,
 }
 
 impl Limit {
@@ -636,6 +697,7 @@ impl Limit {
             carried_since: array::from_fn(|_| AtomicU64::new(u64::MAX)),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
+            superseded: Superseded::new(),
         }
     }
 
@@ -786,13 +848,14 @@ impl Limit {
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
     /// its amounts pay the time before the push.
     pub(crate) fn succeed(&self, standing: &Self) {
-        if self.by == standing.by && self.by_kind == standing.by_kind {
-            let _ = self.state.set(Arc::clone(standing.state()));
-            if Arc::ptr_eq(self.state(), standing.state()) {
-                let (s, prev) = (self.budget.states(), standing.carried_since());
-                for ((slot, since), a) in self.carried_since.iter().zip(prev).zip(REFUNDABLE) {
-                    (s[a as usize] && since != u64::MAX).then(|| slot.store(since, Relaxed));
-                }
+        if self.by == standing.by
+            && self.by_kind == standing.by_kind
+            && self.state.set(Arc::clone(standing.state())).is_ok()
+        {
+            mark_superseded(&standing.superseded);
+            let (s, prev) = (self.budget.states(), standing.carried_since());
+            for ((slot, since), a) in self.carried_since.iter().zip(prev).zip(REFUNDABLE) {
+                (s[a as usize] && since != u64::MAX).then(|| slot.store(since, Relaxed));
             }
         }
     }
@@ -846,7 +909,8 @@ impl Limit {
             }
             Counters::Tenants(tenants) => {
                 let budgets = (self.budget_of(tenant), &self.budget);
-                let (answer, lacks, cause) = tenants.charge(tenant, budgets, tokens, now);
+                let (answer, lacks, cause) =
+                    tenants.charge(tenant, budgets, tokens, now, &self.superseded);
                 if answer != Answer::Passed {
                     self.latch(cause);
                     if let Some(amount) = lacks {
@@ -902,7 +966,8 @@ impl Limit {
             Counters::Tenants(tenants) => {
                 let rest = |longest: &mut Wait| enforced::<W, S>(rest, ask, longest);
                 let budgets = (self.budget_of(ask.tenant), &self.budget);
-                let (passed, cause) = tenants.enforce::<W, S>(budgets, ask, longest, rest);
+                let (passed, cause) =
+                    tenants.enforce::<W, S>(budgets, ask, longest, &self.superseded, rest);
                 if cause != 0 {
                     self.latch(cause);
                 }
@@ -975,20 +1040,27 @@ impl Limit {
     #[inline(always)]
     fn look_in<S: Size, const N: usize>(&self, counters: &Counters<N>, ask: Ask<S>) {
         let budgets = (self.budget_of(ask.tenant), &self.budget);
-        counters.inspect(budgets, ask, |budget, counter, judged, cause| {
-            if let Some(amount) = counter.kept_out_by(budget, ask.tokens) {
-                count_by(&mut judged.would_refuse, amount);
-                self.latch(cause);
-            }
-        });
+        counters.inspect(
+            budgets,
+            ask,
+            &self.superseded,
+            |budget, counter, judged, cause| {
+                if let Some(amount) = counter.kept_out_by(budget, ask.tokens) {
+                    count_by(&mut judged.would_refuse, amount);
+                    self.latch(cause);
+                }
+            },
+        );
     }
 
     fn can_refuse_early(&self, ask: Ask) -> bool {
         let budget = || (self.budget_of(ask.tenant), &self.budget);
         self.enforces
             && match &self.state().counters {
-                Slot::Plain(counters) => counters.can_refuse_early(budget(), ask),
-                Slot::ByKind(counters) => counters.can_refuse_early(budget(), ask),
+                Slot::Plain(counters) => counters.can_refuse_early(budget(), ask, &self.superseded),
+                Slot::ByKind(counters) => {
+                    counters.can_refuse_early(budget(), ask, &self.superseded)
+                }
             }
     }
 
@@ -1032,7 +1104,7 @@ impl Limit {
             }
             Some(refusal)
         };
-        counters.inspect(budgets, ask, check)
+        counters.inspect(budgets, ask, &self.superseded, check)
     }
 
     #[cold]
@@ -1045,8 +1117,12 @@ impl Limit {
     pub(crate) fn sweep(&self, now: u64) {
         let budget = |tenant| self.budget_of(tenant);
         match self.state.get().map(|state| &state.counters) {
-            Some(Slot::Plain(Counters::Tenants(tenants))) => tenants.sweep(budget, now),
-            Some(Slot::ByKind(Counters::Tenants(tenants))) => tenants.sweep(budget, now),
+            Some(Slot::Plain(Counters::Tenants(tenants))) => {
+                tenants.sweep(budget, now, &self.superseded);
+            }
+            Some(Slot::ByKind(Counters::Tenants(tenants))) => {
+                tenants.sweep(budget, now, &self.superseded);
+            }
             Some(Slot::Plain(Counters::Admission(_)) | Slot::ByKind(Counters::Admission(_)))
             | None => {}
         }
@@ -1095,8 +1171,12 @@ impl Limit {
 
     fn settle_in<const N: usize>(&self, counters: &Counters<N>, now: u64) {
         match counters {
-            Counters::Admission(counter) => counter.lock().0.refill(&self.budget, now),
-            Counters::Tenants(tenants) => tenants.sweep(|tenant| self.budget_of(tenant), now),
+            Counters::Admission(counter) => {
+                counter.lock().0.refill(&self.budget, now);
+            }
+            Counters::Tenants(tenants) => {
+                tenants.sweep(|tenant| self.budget_of(tenant), now, &self.superseded);
+            }
         }
     }
 

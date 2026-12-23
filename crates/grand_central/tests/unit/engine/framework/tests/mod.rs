@@ -522,6 +522,7 @@ fn whole_pass(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> 
             partnered: None,
             fold: None,
             encode: false,
+            healthy: false,
             vetoed: entry.vetoed,
         },
         &Constraints::default(),
