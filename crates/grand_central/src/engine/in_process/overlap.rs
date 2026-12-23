@@ -292,13 +292,10 @@ impl Top {
             s.candidate_visits += 1;
             s.peak_buffer = s.peak_buffer.max(above.len());
         });
-        if d == 0 || d < self.cut {
+        if d == 0 || d < self.cut || (self.len == cap && d < above[0].1) {
             return;
         }
         if self.len == cap {
-            if d < above[0].1 {
-                return;
-            }
             self.clear_ties(above[0].1, self.len);
             while self.len > 0 && above[0].1 == self.cut {
                 self.set_tie(above[0].0);
@@ -508,11 +505,11 @@ fn keep_within_groups(
     if cap == 0 || kept.is_empty() {
         return kept.clear();
     }
-    if let Some(groups) = groups {
+    let top = if let Some(groups) = groups {
         let table = groups.read();
         let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
         prefixes.clear();
-        kept.retain_mut(|(worker, depth)| {
+        let top = keep_deepest(kept, cap, |(worker, depth)| {
             let Some(view) = table.view(*worker) else {
                 return *depth > 0;
             };
@@ -527,22 +524,35 @@ fn keep_within_groups(
             *depth > 0
         });
         let _ = PREFIXES.try_with(|list| list.set(prefixes));
+        top
     } else {
-        kept.retain(|&(_, depth)| depth > 0);
+        keep_deepest(kept, cap, |(_, depth)| *depth > 0)
+    };
+    if let Some(mut top) = top {
+        top.finish(cap, below, kept);
     }
-    keep_deepest(kept, cap, below);
 }
 
-fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
+fn keep_deepest(
+    kept: &mut Vec<(u32, u32)>,
+    cap: usize,
+    mut f: impl FnMut(&mut (u32, u32)) -> bool,
+) -> Option<Top> {
     if kept.len() <= cap {
-        return;
+        kept.retain_mut(|e| {
+            #[cfg(all(test, feature = "controller"))]
+            note_stats(|s| s.candidate_visits += 1);
+            f(e)
+        });
+        return None;
     }
     let mut top = Top::default();
     for i in 0..kept.len() {
-        let (worker, depth) = kept[i];
-        top.push(kept, cap, worker, depth);
+        let mut e = kept[i];
+        f(&mut e);
+        top.push(kept, cap, e.0, e.1);
     }
-    top.finish(cap, below, kept);
+    Some(top)
 }
 
 /// Where a host keeps its models' indexes of cache events, and its trees of the prompts it sent.

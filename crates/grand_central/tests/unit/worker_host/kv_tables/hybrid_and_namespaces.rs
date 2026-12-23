@@ -1584,7 +1584,7 @@ fn group_aware_tie_break_drops_read_guard_before_below() {
 
 #[cfg(feature = "controller")]
 #[test]
-fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
+fn lookups_at_or_under_cap_skip_top_and_bitset() {
     use kv_index::{ChainBlockMap, ChainIndex, GroupViews, ShardedChainIndex, StoredBlock};
 
     use crate::engine::overlap;
@@ -1654,7 +1654,7 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
     let us = overlap::take_lookup_stats();
     assert_eq!(
         (u_kept, us.word_probes, us.peak_heap, us.candidate_visits),
-        (all_ties.clone(), 0, 0, 1_024)
+        (all_ties.clone(), 0, 0, 2_048)
     );
 
     let cap_g = GroupViews::new();
@@ -1676,7 +1676,27 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
     let cs = overlap::take_lookup_stats();
     assert_eq!(
         (capped, cs.word_probes, cs.peak_heap, cs.candidate_visits),
-        (vec![(1, 2), (2, 2)], 0, 0, 3)
+        (vec![(1, 2), (2, 2)], 0, 0, 6)
+    );
+    // Oversized group lookup caps worker 0 and pushes survivors into `Top` in one pass.
+    let (mut over, mut over_asked) = (Vec::new(), Vec::new());
+    overlap::deepest_within_groups(
+        &unsharded,
+        &cap_g,
+        &[11, 22],
+        4,
+        &[0b111],
+        1,
+        &mut |n| {
+            over_asked.push(n);
+            1
+        },
+        &mut over,
+    );
+    let os = overlap::take_lookup_stats();
+    assert_eq!(
+        (over_asked, over, os.peak_heap, os.candidate_visits),
+        (vec![2], vec![(2, 2)], 1, 6)
     );
 
     #[cfg(feature = "test-util")]
@@ -1696,9 +1716,10 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
             let s = overlap::take_lookup_stats();
             assert_eq!(
                 (compacted, s.word_probes, s.peak_heap, s.candidate_visits),
-                (vec![(1, 2)], 0, 0, 3)
+                (vec![(1, 2)], 0, 0, 6)
             );
         }
+        // Duplicate IDs exist here only to exercise `Top::finish`'s nonempty fitting-ties loop.
         let mut dup_kept = Vec::new();
         overlap::deepest_of_within_groups(
             all_ties.iter().copied().chain(std::iter::once((0, 2))),
@@ -1782,6 +1803,7 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
     );
     #[cfg(feature = "test-util")]
     {
+        // Duplicate IDs here exercise the heap-backed path of `Top::finish`'s fitting-ties loop.
         let mut w_dup = Vec::new();
         overlap::deepest_of_within_groups(
             [(0, 2), (1, 2), (1088, 2), (1089, 2), (0, 2)],

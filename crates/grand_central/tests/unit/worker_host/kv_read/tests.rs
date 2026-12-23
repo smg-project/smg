@@ -959,46 +959,38 @@ fn cross_shard_prefix_handoff_never_false_misses() {
                 .expect("ext");
         });
     };
+    let drop_22 = |row: WorkerId, seq: u64, key_seq: u64| {
+        remove_keys(&bed.tables, row, seq, &[SequenceHash(1_000 * key_seq + 22)]);
+    };
+    let blocks = || (index.worker_blocks(n0), index.worker_blocks(n8));
     let (base0, base8) = (seqs.0, seqs.1 + 1);
     store_ok(&bed.tables, rows[8], base8, &[11]);
     let mut suffix_state = (base0 + 1, base8 + 1, 0u64, base8 + 1);
     extend_22(rows[8], suffix_state.3, base8);
-    remove_keys(
-        &bed.tables,
-        rows[0],
-        suffix_state.0,
-        &[SequenceHash(1_000 * base0 + 22)],
-    );
+    drop_22(rows[0], suffix_state.0, base0);
+    assert_eq!(blocks(), (1, 2));
     // Gate each transfer of block 22 from n8 to n0 after shard 0's probe and assert the original lookup.
     run_gated_rounds(
         40,
         true,
         &mut suffix_state,
         |(s0, s8, s0_22, s8_22), _| {
-            (*s0, *s8) = (*s0 + 1, *s8 + 1);
-            *s0_22 = *s0;
+            assert_eq!(blocks(), (1, 2));
+            (*s0, *s8, *s0_22) = (*s0 + 1, *s8 + 1, *s0 + 1);
             extend_22(rows[0], *s0_22, base0);
-            remove_keys(
-                &bed.tables,
-                rows[8],
-                *s8,
-                &[SequenceHash(1_000 * *s8_22 + 22)],
-            );
+            drop_22(rows[8], *s8, *s8_22);
+            assert_eq!(blocks(), (2, 1));
         },
         |(s0, s8, s0_22, s8_22), _| {
-            (*s0, *s8) = (*s0 + 1, *s8 + 1);
-            *s8_22 = *s8;
+            (*s0, *s8, *s8_22) = (*s0 + 1, *s8 + 1, *s8 + 1);
             extend_22(rows[8], *s8_22, base8);
-            remove_keys(
-                &bed.tables,
-                rows[0],
-                *s0,
-                &[SequenceHash(1_000 * *s0_22 + 22)],
-            );
+            drop_22(rows[0], *s0, *s0_22);
+            assert_eq!(blocks(), (1, 2));
         },
         || {
             let mut kept = Vec::new();
-            index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
+            let mut no_tie = |_| panic!("unexpected tie draw");
+            index.deepest_into(&[11, 22], 4, &both, 1, &mut no_tie, &mut kept);
             assert_eq!(
                 (kept, overlap::take_lookup_stats().scans),
                 (vec![(n0, 2)], 2)
@@ -1597,7 +1589,7 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
         u_ask(&[11, 22], 64, &mut |n| draw_below(&mut d, n)),
         (asked64, seeded_ref(99, 64))
     );
-    // Unsharded group lookup buffers all 1,024 holders before `Top` visits them with heap peak 1.
+    // Unsharded group lookup buffers 1,024 holders, then caps and pushes them into `Top` in one pass.
     let u1 = (vec![1024], vec![(513, 2)]);
     assert_eq!(u_ask(&[11, 22], 1, &mut |_| 513), u1);
     assert_eq!(st(overlap::take_lookup_stats()), [1_024, 1, 2_048, 0]);
