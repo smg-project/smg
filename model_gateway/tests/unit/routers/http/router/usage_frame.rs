@@ -231,3 +231,215 @@ async fn an_asked_stream_is_kept_where_nobody_reads_its_usage() {
     assert_eq!(read, stream_of(Writes::NoMember, false));
     assert_eq!(options_sent(&sent), Some(json!({"include_usage": true})));
 }
+
+#[tokio::test]
+async fn latency_feedback_collects_reported_http_usage_without_admission_limits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use openai_protocol::worker::WorkerStatus;
+    use smg_grand_central::{
+        engine::{worker_id, Candidate, RequestFacts, Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet, Lease, Outcome},
+    };
+
+    use crate::routers::common::placement::Stated;
+
+    #[derive(Debug)]
+    struct Seen(Arc<Mutex<Vec<(u32, u32, u32)>>>);
+    impl Lifecycle for Seen {
+        fn on_completed(&self, _: &Lease, o: &Outcome) {
+            self.0
+                .lock()
+                .expect("seen")
+                .push((o.tokens_in, o.tokens_out, o.tokens_cached));
+        }
+        fn hears(&self) -> EventSet {
+            EventSet::NONE.with(EventKind::Completed)
+        }
+    }
+    impl Scorer for Seen {
+        fn name(&self) -> &'static str {
+            "seen"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":100}}}"#;
+    const STREAMED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
+                            data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":100}}}\n\n\
+                            data: [DONE]\n\n";
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn spawn_usage_worker(
+        delay: Duration,
+        content_type: &'static str,
+        payload: &'static str,
+    ) -> (String, Arc<AtomicUsize>, Sent) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let sent = Sent::default();
+        let (h, s) = (Arc::clone(&hits), Arc::clone(&sent));
+        let app = axum::Router::new().fallback(axum::routing::any(move |body: Bytes| {
+            let (h, s) = (Arc::clone(&h), Arc::clone(&s));
+            async move {
+                h.fetch_add(1, Ordering::Relaxed);
+                let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                s.lock().expect("sent").push(parsed);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                ([(CONTENT_TYPE, content_type)], payload)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, hits, sent)
+    }
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy"],
+                "score": [
+                    {"latency-feedback": {"decay_ms": 0}},
+                    {"seen": {"weight": 0.0001}}
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{"match": {"model": "*"}, "profile": "p"}]
+    }))
+    .expect("valid policy doc");
+
+    for (streamed, content_type, payload) in [
+        (false, "application/json", WHOLE),
+        (true, "text/event-stream", STREAMED),
+    ] {
+        let (fast_url, fast_hits, fast_sent) =
+            spawn_usage_worker(Duration::ZERO, content_type, payload).await;
+        let (slow_url, slow_hits, slow_sent) =
+            spawn_usage_worker(Duration::from_millis(80), content_type, payload).await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&fast_url), plain_worker(&slow_url)],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let mut stages = StageRegistry::builtin();
+        stages
+            .scorer("seen", move || Box::new(Seen(Arc::clone(&sink))))
+            .expect("register seen");
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+        engine_on(&router.policy_registry, spec);
+
+        let callers = router.policy_registry.callers();
+        assert!(callers.reads_usage(), "streamed={streamed}");
+        assert!(!callers.limits_tokens(), "streamed={streamed}");
+        assert_eq!(
+            callers.states_unread(Stated::nothing(), || panic!("no caller lookup")),
+            Some(Stated::nothing()),
+            "streamed={streamed}"
+        );
+
+        let send_one = || {
+            let router = &router;
+            async move {
+                let req: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "m",
+                    "stream": streamed,
+                    "messages": [{"role": "user", "content": "hello"}],
+                }))
+                .expect("chat request");
+                let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+                let resp = router
+                    .route_chat(None, &tenant, Arc::new(req), UNKNOWN_MODEL_ID)
+                    .await;
+                let _ = read(resp).await;
+            }
+        };
+        let wait_seen = |want: usize| {
+            let seen = Arc::clone(&seen);
+            async move {
+                for _ in 0..1_000 {
+                    if seen.lock().expect("seen").len() >= want {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+
+        let all = router.worker_registry.get_all();
+        let fast_w = all.iter().find(|w| w.url() == fast_url).expect("fast");
+        let slow_w = all.iter().find(|w| w.url() == slow_url).expect("slow");
+
+        slow_w.set_status(WorkerStatus::NotReady);
+        send_one().await;
+        wait_seen(1).await;
+
+        slow_w.set_status(WorkerStatus::Ready);
+        fast_w.set_status(WorkerStatus::NotReady);
+        send_one().await;
+        wait_seen(2).await;
+
+        fast_w.set_status(WorkerStatus::Ready);
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![(1_000, 20, 100), (1_000, 20, 100)],
+            "streamed={streamed}: HTTP usage must reach on_completed without admission limits"
+        );
+        assert_eq!(options_sent(&fast_sent), None, "streamed={streamed}");
+        assert_eq!(options_sent(&slow_sent), None, "streamed={streamed}");
+
+        let engine = router.policy_registry.engine().expect("gc engine");
+        let spec = engine.spec();
+        let feedback = &spec.engine().profiles()[0].scorers[0].scorer;
+        let cand = |pos: u32, w: &Arc<dyn Worker>| {
+            let mut c = Candidate::default();
+            c.position = pos;
+            c.id = worker_id(w.as_ref());
+            c.health.healthy = true;
+            c
+        };
+        let pool = [cand(0, fast_w), cand(1, slow_w)];
+        let mut out = [0.0f32; 2];
+        feedback.score(&RequestFacts::default(), &pool, &[0, 1], &mut out);
+        assert_eq!(out[0], 1.0, "streamed={streamed}: fast worker scores 1.0");
+        assert!(
+            out[1] < 0.5,
+            "streamed={streamed}: slow worker must score < 0.5, got {out:?}"
+        );
+
+        fast_hits.store(0, Ordering::Relaxed);
+        slow_hits.store(0, Ordering::Relaxed);
+        for _ in 0..4 {
+            send_one().await;
+        }
+        assert_eq!(
+            (
+                fast_hits.load(Ordering::Relaxed),
+                slow_hits.load(Ordering::Relaxed)
+            ),
+            (4, 0),
+            "streamed={streamed}: follow-up HTTP requests must route to fast worker"
+        );
+    }
+}

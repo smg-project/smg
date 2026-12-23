@@ -765,3 +765,31 @@ fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
         check_warnings(lines, rows.map(|(name, .., reason)| (name, reason)))
     });
 }
+
+#[test]
+fn latency_feedback_sets_reads_usage_without_body_sizing_or_caller_lookup() {
+    let callers = read_off(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":["latency-feedback"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    );
+    assert!(callers.reads_usage());
+    assert!(!callers.limits_tokens());
+    let stated = Stated::of_limit(Some(64));
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let unasked = || panic!("no caller is looked up");
+    let unwalked = || panic!("no body is walked");
+    assert_eq!(callers.states_by(stated, unasked), stated);
+    assert_eq!(callers.states_sized(stated, Some(&meta), unwalked), stated);
+    assert_eq!(callers.states_unread(stated, unasked), Some(stated));
+
+    let unbound = read_off(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+                "plain":{"pick":"round-robin"},
+                "fb":{"score":["latency-feedback"],"pick":"best"}
+            },
+            "bindings":[{"match":{"model":"*"},"profile":"plain"}]}"#,
+    );
+    assert!(!unbound.reads_usage() && !unbound.limits_tokens());
+}

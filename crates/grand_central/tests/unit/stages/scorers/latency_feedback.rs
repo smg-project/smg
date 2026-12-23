@@ -1092,3 +1092,89 @@ fn unmeasured_completions_clear_failures_without_inserting_or_evicting_slots() {
         assert_eq!(scorer.tracked_workers(), 1);
     }
 }
+
+#[test]
+fn counted_prompt_only_singles_record_prefill_latency() {
+    let scorer = LatencyFeedback::new(LatencyFeedback::DEFAULT_ALPHA, 3_000, 0);
+    let pair = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+    let lease = lease_at(1_000_000, 1_000);
+
+    let fast = ok_outcome(pair[0].id, Side::Single, 0, 45_000, 1_000, 0);
+    let slow = ok_outcome(pair[1].id, Side::Single, 0, 135_000, 1_000, 0);
+    scorer.on_completed(&lease, &fast);
+    scorer.on_completed(&lease, &slow);
+    scorer.score(
+        &RequestFacts {
+            now_micros: 1_200_000,
+            ..RequestFacts::default()
+        },
+        &pair,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(out[0], 1.0);
+    assert!(
+        (out[1] - 0.45).abs() < 1e-6,
+        "1,000-token prompt-only Single 45 ms vs 135 ms should score [1.0, 0.45], got {out:?}"
+    );
+
+    let fleet = LatencyFeedback::default();
+    let pool: Vec<Candidate> = (0..16).map(candidate).collect();
+    let kept_all: Vec<u32> = (0..16).collect();
+    let mut scores = vec![0.0f32; 16];
+    let mut rng: u64 = 0x5eed_cafe_1234_5678;
+    let mut now = 1_000_000u64;
+    for step in 0..320u64 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let u = ((rng >> 11) as f64) / ((1u64 << 53) as f64);
+        let tokens = (50.0 * (100.0_f64).powf(u)).round() as u32;
+        let dur = 15_000 + tokens * 30;
+        let idx = (step % 16) as usize;
+        let rec = ok_outcome(pool[idx].id, Side::Single, 0, dur, tokens, 0);
+        fleet.on_completed(&lease_at(now, tokens), &rec);
+        now += 25_000;
+        fleet.score(
+            &RequestFacts {
+                now_micros: now,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept_all,
+            &mut scores,
+        );
+        assert!(
+            scores.iter().all(|&s| s == 1.0),
+            "step {step}: identical embedding workers must tie at 1.0, got {scores:?}"
+        );
+    }
+
+    for _ in 0..16 {
+        let straggler = ok_outcome(
+            pool[0].id,
+            Side::Single,
+            0,
+            3 * (15_000 + 1_000 * 30),
+            1_000,
+            0,
+        );
+        fleet.on_completed(&lease_at(now, 1_000), &straggler);
+        now += 25_000;
+    }
+    fleet.score(
+        &RequestFacts {
+            now_micros: now,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept_all,
+        &mut scores,
+    );
+    assert!(
+        scores[0] < 0.5,
+        "3x prompt-only Single straggler must score < 0.5, got {}",
+        scores[0]
+    );
+    assert!(scores[1..].iter().all(|&s| s == 1.0));
+}

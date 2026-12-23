@@ -587,8 +587,14 @@ With this scorer alone, `best` draws from those rows before the others.
 
 `latency-feedback` tracks each worker's EWMA normalized TTFT and decode TPOT from completed dispatches, plus a decaying penalty for transport or 5xx failures.
 Healthy workers within 1.35x of the lower-median baseline tie at 1, while slower stragglers and recently failed workers score lower.
-Over HTTP, `latency-feedback` learns latency on decoding sides only where token counts are stated; without them, only transport and 5xx failures apply.
 A worker's entry leaves when membership removes, replaces or re-adds that worker.
+
+A side that decodes learns latency from a stated time to first token, which gRPC streams alone carry.
+On a single worker, it also learns from stated input and output counts, or from a stated input with no output.
+Any other decoding side, such as an HTTP or non-streaming PD decode side, learns only from transport and 5xx failures.
+
+Over HTTP, a reachable `latency-feedback` profile collects worker-reported usage on chat, completions, responses, messages and `/generate` without a token rate limit.
+Chat and completions streams carry usage only when asked, via `stream_options.include_usage` or a token rate limit.
 
 | Setting | Default | Bounds |
 |---|---|---|

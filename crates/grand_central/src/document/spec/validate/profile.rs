@@ -133,20 +133,15 @@ fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
             }
         }
         ScoreStage::LatencyFeedback(p) => {
-            at.number(
-                "alpha",
-                p.alpha,
-                |v| v > 0.0 && v <= 1.0,
-                "a finite number above 0 and at most 1",
-            )?;
-            if let Some(ms) = p
-                .failure_penalty_ms
-                .filter(|&v| v > LatencyFeedback::MAX_FAILURE_PENALTY_MS)
-            {
-                return Err(at.bad("failure_penalty_ms", ms, "at most 300000"));
+            use LatencyFeedback as Lf;
+            let msg = "a finite number above 0 and at most 1";
+            at.number("alpha", p.alpha, |v| v > 0.0 && v <= 1.0, msg)?;
+            let (fp, dec) = (p.failure_penalty_ms, p.decay_ms);
+            if let Some(n) = fp.filter(|&v| v > Lf::MAX_FAILURE_PENALTY_MS) {
+                return Err(at.bad("failure_penalty_ms", n, "at most 300000"));
             }
-            if let Some(ms) = p.decay_ms.filter(|&v| v > LatencyFeedback::MAX_DECAY_MS) {
-                return Err(at.bad("decay_ms", ms, "at most 3600000"));
+            if let Some(n) = dec.filter(|&v| v > Lf::MAX_DECAY_MS) {
+                return Err(at.bad("decay_ms", n, "at most 3600000"));
             }
             Ok(())
         }
