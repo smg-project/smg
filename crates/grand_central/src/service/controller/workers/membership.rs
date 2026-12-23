@@ -1,15 +1,21 @@
 //! The door is the process's only membership writer: a call's read, its write and its read back run
 //! under the door's one lock, so a mode's test and the answered row are exact.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::identity::{
     basic::{ConnectionMode, Worker},
     builder::rank_url,
 };
+use tokio::sync::watch;
 use tonic::{Code, Status};
 use tracing::info;
 
@@ -42,6 +48,18 @@ const INCARNATION_LIMIT: FactPastBound = FactPastBound {
     why: "the worker incarnation count is exhausted",
 };
 
+pub(crate) const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_DRAIN_DEADLINE_SECS: u64 = 86_400;
+const DRAIN_RETRY: Duration = Duration::from_millis(100);
+
+type PendingDrain = (u64, Instant);
+
+fn drain_window(facts: &WorkerFacts) -> Duration {
+    facts.drain_settle_secs.map_or(DEFAULT_DRAIN_DEADLINE, |s| {
+        Duration::from_secs(u64::from(s).min(MAX_DRAIN_DEADLINE_SECS))
+    })
+}
+
 pub(crate) struct MembershipCalls {
     store: Arc<MemoryStore>,
     /// Each run draws a base below `membership::HALF` in case a term recurs.
@@ -50,6 +68,7 @@ pub(crate) struct MembershipCalls {
     log: Arc<Log>,
     turn: Mutex<()>,
     objects: Arc<Objects<Members>>,
+    drains: Mutex<FxHashMap<WorkerId, PendingDrain>>,
 }
 
 fn invalid(refused: Refused) -> Status {
@@ -101,6 +120,7 @@ impl MembershipCalls {
             log,
             turn: Mutex::new(()),
             objects,
+            drains: Mutex::new(FxHashMap::default()),
         }
     }
 
@@ -112,8 +132,13 @@ impl MembershipCalls {
         maker: Registrant,
         term: u64,
     ) -> Option<MembershipChange> {
-        self.objects
-            .upsert_under(&self.store, facts, maker, Some(term))
+        let change = self
+            .objects
+            .upsert_under(&self.store, facts, maker, Some(term))?;
+        if let MembershipChange::Replaced { old, .. } = change {
+            self.disarm_drain(old, None);
+        }
+        Some(change)
     }
 
     fn patch_row(
@@ -128,8 +153,44 @@ impl MembershipCalls {
     }
 
     fn take_row(&self, id: WorkerId, revision: u64, term: u64) -> Option<MembershipChange> {
+        let change = self
+            .objects
+            .remove_under(&self.store, id, revision, Some(term))?;
+        self.disarm_drain(id, None);
+        Some(change)
+    }
+
+    fn active_leases(&self, id: WorkerId) -> usize {
+        self.objects.object_of(id).map_or(0, |worker| worker.load())
+    }
+
+    fn set_armed(&self, count: usize) {
         self.objects
-            .remove_under(&self.store, id, revision, Some(term))
+            .idle_wake()
+            .armed
+            .store(count, Ordering::SeqCst);
+    }
+
+    fn arm_drain(&self, id: WorkerId, term: u64, deadline: Instant) {
+        let mut drains = self.drains.lock();
+        let entry = drains.entry(id).or_insert((term, deadline));
+        if entry.0 != term || deadline < entry.1 {
+            *entry = (term, deadline);
+        }
+        self.set_armed(drains.len());
+        drop(drains);
+        self.objects.idle_wake().wake.notify_one();
+    }
+
+    fn disarm_drain(&self, id: WorkerId, term: Option<u64>) {
+        let mut drains = self.drains.lock();
+        if drains
+            .get(&id)
+            .is_some_and(|&(t, _)| term.is_none_or(|x| t == x))
+        {
+            drains.remove(&id);
+            self.set_armed(drains.len());
+        }
     }
 
     fn connect_row(&self, id: WorkerId, revision: u64, term: u64) {
@@ -487,17 +548,109 @@ impl MembershipCalls {
         request: &proto::DeregisterWorkerRequest,
     ) -> Result<proto::WorkerEvent, Status> {
         let standing = self.guarded(maker, request.worker_id, request.revision)?;
-        if request.drain && standing.status == WorkerStatus::Draining {
-            return self.unchanged(DEREGISTER, by, standing);
+        let (id, rev) = (standing.id, standing.revision);
+        let window = drain_window(&standing.facts);
+        if !request.drain || window.is_zero() || self.active_leases(id) == 0 {
+            return self.changed(DEREGISTER, by, admitted, || {
+                self.take_row(id, rev, admitted).is_some()
+            });
         }
-        self.changed(DEREGISTER, by, admitted, || {
-            if request.drain {
-                self.drain_row(standing.id, standing.revision, admitted)
-            } else {
-                self.take_row(standing.id, standing.revision, admitted)
-                    .is_some()
+        let at = tokio::time::Instant::now().into_std();
+        let event = if standing.status == WorkerStatus::Draining {
+            self.unchanged(DEREGISTER, by, standing)?
+        } else {
+            self.changed(DEREGISTER, by, admitted, || {
+                self.drain_row(id, rev, admitted)
+            })?
+        };
+        self.arm_drain(id, admitted, at.checked_add(window).unwrap_or(at));
+        Ok(event)
+    }
+
+    pub(crate) fn sweep_drains(
+        &self,
+        by: &Principal,
+        leading: &impl Fn() -> Result<u64, Status>,
+        at: Instant,
+    ) -> Option<Instant> {
+        let ready: Vec<(WorkerId, PendingDrain)> = {
+            let mut drains = self.drains.lock();
+            if drains.is_empty() {
+                return None;
             }
-        })
+            let Ok(term) = leading() else {
+                drains.retain(|_, &mut (t, _)| self.log.leads(t).is_ok());
+                self.set_armed(drains.len());
+                return (!drains.is_empty()).then(|| at + DRAIN_RETRY);
+            };
+            drains.retain(|_, &mut (t, _)| t == term);
+            self.set_armed(drains.len());
+            drains
+                .iter()
+                .filter(|&(&id, &(_, due))| at >= due || self.active_leases(id) == 0)
+                .map(|(&id, &p)| (id, p))
+                .collect()
+        };
+        let mut retry = false;
+        for (id, (term, due)) in ready {
+            retry |= self.in_turn(|| {
+                let live = leading();
+                if live.as_ref().ok().copied() != Some(term) {
+                    let dead = live.is_ok() || self.log.leads(term).is_err();
+                    if dead {
+                        self.disarm_drain(id, Some(term));
+                    }
+                    return !dead;
+                }
+                let Some(row) = self.row(id).filter(|r| r.status == WorkerStatus::Draining) else {
+                    self.disarm_drain(id, None);
+                    return false;
+                };
+                if at < due && self.active_leases(id) > 0 {
+                    return false;
+                }
+                let wrote = self.changed(DEREGISTER, by, term, || {
+                    self.take_row(row.id, row.revision, term).is_some()
+                });
+                if wrote.is_ok() {
+                    return false;
+                }
+                let gone = self.log.leads(term).is_err() || self.row(id).is_none();
+                if gone {
+                    self.disarm_drain(id, Some(term));
+                }
+                !gone
+            });
+        }
+        retry
+            .then(|| at + DRAIN_RETRY)
+            .or_else(|| self.drains.lock().values().map(|&(_, due)| due).min())
+    }
+
+    pub(crate) async fn run_drains(
+        self: Arc<Self>,
+        by: Principal,
+        leading: impl Fn() -> Result<u64, Status>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let wake = Arc::clone(self.objects.idle_wake());
+        while !*stop.borrow() {
+            let notified = wake.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let next = self.sweep_drains(&by, &leading, tokio::time::Instant::now().into_std());
+            let timeout = async {
+                match next {
+                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = &mut notified => {}
+                () = timeout => {}
+                _ = stop.wait_for(|stop| *stop) => break,
+            }
+        }
     }
 
     /// The maker is tested first: a caller that did not make the row is told so whatever revision

@@ -387,6 +387,8 @@ pub struct Objects<G> {
     /// alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
+    #[cfg(feature = "controller")]
+    idle: Arc<host_count::IdleWake>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -458,6 +460,8 @@ impl<G: Generation> Objects<G> {
             staged: Mutex::new(Staged::default()),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
+            #[cfg(feature = "controller")]
+            idle: Arc::default(),
         }
     }
 
@@ -1194,7 +1198,7 @@ impl<G: Generation> Objects<G> {
         let laid = Laid {
             remainder,
             object: Arc::clone(&object),
-            count: host_count::of(&object),
+            count: self.host_count(&object),
             since,
             #[cfg(feature = "in-process")]
             stated,
@@ -1203,7 +1207,7 @@ impl<G: Generation> Objects<G> {
         let left = if self.standing(&id).is_some() {
             None
         } else {
-            self.registry.get(&id).as_ref().map(host_count::of)
+            self.registry.get(&id).map(|w| self.host_count(&w))
         };
         let standing = {
             let mut entries = self.held.write();
@@ -1282,7 +1286,7 @@ impl<G: Generation> Objects<G> {
         let stated = self.stated_of(&remainder, object.as_ref());
         let laid = Laid {
             remainder,
-            count: host_count::of(&object),
+            count: self.host_count(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
             #[cfg(feature = "in-process")]

@@ -5,7 +5,7 @@ use crate::tests::logs::{subscribe, CapturedLogs};
 fn every_call_leaves_its_audit_line_written_unmoved_or_refused() {
     let logs = CapturedLogs::start();
 
-    let (_store, door) = door();
+    let (store, door) = door();
     let add = ask(spec(URL), Mode::Add);
     let row = row_of(
         &door
@@ -23,6 +23,7 @@ fn every_call_leaves_its_audit_line_written_unmoved_or_refused() {
     };
     door.patch(&operator(), under(TERM), &nothing)
         .expect("unmoved");
+    issue_lease(&store, WorkerId(row.id), 1, TERM);
     let drain = proto::DeregisterWorkerRequest {
         worker_id: row.id,
         revision: row.revision,

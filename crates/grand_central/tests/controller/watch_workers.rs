@@ -272,22 +272,22 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     let passed = operator
         .deregister_worker(drain(&row_of(&told[0])))
         .await
-        .expect("draining")
+        .expect("removed")
         .into_inner();
     let mine = operator
         .deregister_worker(drain(&other_row))
         .await
-        .expect("draining")
+        .expect("removed")
         .into_inner();
     assert_eq!(
         mine.event,
-        Some(Event::Status({
-            let mut status_changed = proto::StatusChanged::default();
-            status_changed.worker_id = other_row.id;
-            status_changed.old = proto::WorkerStatus::Pending as i32;
-            status_changed.new = proto::WorkerStatus::Draining as i32;
-            status_changed.health = proto::HealthFlag::Draining as u32;
-            status_changed
+        Some(Event::Removed({
+            let mut removed = proto::Removed::default();
+            removed.worker_id = other_row.id;
+            removed.registration_key = other.to_owned();
+            removed.revision = other_row.revision;
+            removed.draining = false;
+            removed
         }))
     );
     assert_eq!(next(&mut narrow).await, mine);
@@ -296,24 +296,6 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         assert_eq!(next(stream).await, mine);
     }
     told.extend([passed, mine]);
-
-    let mut removal = proto::DeregisterWorkerRequest::default();
-    removal.worker_id = other_row.id;
-    removal.revision = other_row.revision;
-    removal.drain = false;
-    let removed = operator
-        .deregister_worker(stated("operator-a", removal))
-        .await
-        .expect("removed")
-        .into_inner();
-    assert!(
-        matches!(removed.event, Some(Event::Removed(_))),
-        "{removed:?}"
-    );
-    for stream in [&mut first, &mut second, &mut narrow] {
-        assert_eq!(next(stream).await, removed);
-    }
-    told.push(removed);
 
     let taken = told[99].clone();
     let mut resumed = opened(&mut gateway, "gateway-a", after(taken.seq, taken.term)).await;

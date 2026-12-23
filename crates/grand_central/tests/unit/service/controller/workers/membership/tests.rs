@@ -28,9 +28,10 @@ use crate::{
         replication,
     },
     store::{
-        self, identity, GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow,
-        WorkerStatus,
+        self, identity, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord, Reachability,
+        Registrant, WorkerFacts, WorkerRow, WorkerStatus,
     },
+    tracking::lease::{Lease, LeaseId, Outcome, ReleaseReason, Side, TransportClass, DISPATCH_TTL},
     worker_host::{
         tests::{
             check_encode, check_event_signal, check_expectations, check_guard, check_health_scope,
@@ -45,6 +46,7 @@ use crate::{
 mod audit;
 mod changes;
 mod connect_signal;
+mod drain;
 mod engine_id;
 mod lives;
 mod makers;
@@ -124,6 +126,48 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
         Event::Replaced(replaced) => replaced.new.expect("the new row"),
         other => panic!("no row in {other:?}"),
     }
+}
+
+fn issue_lease(store: &MemoryStore, worker: WorkerId, lease: u64, term: u64) -> LeaseId {
+    let at = tokio::time::Instant::now().into_std();
+    let id = LeaseId(lease);
+    store
+        .issue(LeaseRecord {
+            lease: Lease {
+                id,
+                side: Side::Single,
+                booked: worker,
+                generation: 1,
+                ..Lease::default()
+            },
+            gateway: GatewayId(1),
+            request: lease,
+            target: worker,
+            picked: PickRecord::default(),
+            decode: None,
+            untold: true,
+            term,
+            issued_at: at,
+            dispatch_deadline: at + DISPATCH_TTL,
+            state: LeaseState::ISSUED,
+        })
+        .expect("lease filed");
+    id
+}
+
+fn complete_lease(store: &MemoryStore, worker: WorkerId, lease: LeaseId) {
+    let outcome = Outcome {
+        side: Side::Single,
+        served: worker,
+        status: 200,
+        class: TransportClass::Ok,
+        ttft_micros: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        duration_micros: 0,
+        tokens_cached: 0,
+    };
+    assert!(store.completed(GatewayId(1), lease, &outcome));
 }
 
 /// Record membership changes and run the armed thread-local hook once at the first release after a
@@ -472,6 +516,7 @@ fn a_drain_replies_at_its_own_position_even_if_a_later_verdict_evicts_it() {
         door.register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
             .expect("registered");
         let id = numbered(URL, 0);
+        issue_lease(&store, id, 1, TERM);
         let report = move |value| {
             assert!(store.overload_told(id, 1, Some(value), LeadWord::FREE, || {
                 Arc::from(["model-a".to_owned()])
@@ -1015,6 +1060,7 @@ fn a_drain_whose_term_ends_at_its_telling(ends: usize) {
             .expect("registered"),
     );
     let id = WorkerId(row.id);
+    issue_lease(&store, id, 1, TERM);
     let drain = proto::DeregisterWorkerRequest {
         worker_id: row.id,
         revision: row.revision,

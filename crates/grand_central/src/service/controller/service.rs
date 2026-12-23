@@ -609,6 +609,13 @@ impl Shared {
         let gateways = Arc::clone(&self.gateways);
         async move { gateways.run(stop).await }
     }
+
+    pub(crate) async fn run_drains(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        let by = Principal::replica(&self.controller_id);
+        Arc::clone(&self.door)
+            .run_drains(by, move || self.writes_under(Instant::now()), stop)
+            .await;
+    }
 }
 
 pub(crate) struct LeaseHand {

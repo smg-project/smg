@@ -1307,8 +1307,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A patch sets and removes labels and can replace overload thresholds.
 
-- A deregistration can mark draining, or remove.
-  A drain needs a later remove.
+- A deregistration with `drain` removes an idle row at once, or marks a busy row draining.
+  A draining row leaves when its last lease ends or its drain window elapses (30 seconds by default, or `drain_settle_secs`).
+  Re-registering the URL cancels the pending drain removal.
 
 - A patch or a deregistration of a row that another maker holds is refused with `PERMISSION_DENIED`, whatever revision it names.
   A row that discovery wrote is one such.

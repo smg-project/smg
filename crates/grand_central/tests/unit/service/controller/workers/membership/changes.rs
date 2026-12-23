@@ -82,6 +82,7 @@ fn a_drain_answers_the_status_change_and_a_removal_the_row_as_it_last_stood() {
         revision: row.revision,
         drain: true,
     };
+    issue_lease(&store, WorkerId(row.id), 1, TERM);
     let told = door
         .deregister(&operator(), under(TERM), &drain)
         .expect("draining");
@@ -155,6 +156,7 @@ fn a_drain_ends_with_the_registration_it_named() {
         revision: row.revision,
         drain: true,
     };
+    issue_lease(&store, WorkerId(row.id), 1, TERM);
     door.deregister(&operator(), under(TERM), &drain)
         .expect("draining");
     let patch = proto::PatchWorkerRequest {
@@ -187,6 +189,7 @@ fn a_drain_ends_with_the_registration_it_named() {
         revision: anew.revision,
         drain: true,
     };
+    issue_lease(&store, anew.id, 2, TERM);
     door.deregister(&operator(), under(TERM), &drain)
         .expect("draining again");
     let told = door
@@ -221,6 +224,7 @@ fn a_rows_revision_counts_its_stated_facts_and_no_status_change() {
         revision: row.revision,
         drain: true,
     };
+    issue_lease(&store, WorkerId(row.id), 1, TERM);
     door.deregister(&operator(), under(TERM), &drain)
         .expect("draining");
     assert_eq!(

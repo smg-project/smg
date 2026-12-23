@@ -1193,6 +1193,33 @@ async fn a_drain_keeps_the_published_veto_after_one_clear_reading() {
     let worker = holder.read_row_under(A).expect("the worker");
     assert!(!worker.overloaded);
     let start = replica.log.head();
+    let at = time::Instant::now().into_std();
+    {
+        use crate::{
+            store::{LeaseRecord, LeaseState, PickRecord},
+            tracking::lease::{Lease, LeaseId},
+        };
+        replica
+            .store
+            .issue(LeaseRecord {
+                lease: Lease {
+                    id: LeaseId(1),
+                    booked: worker.id,
+                    ..Default::default()
+                },
+                gateway: GatewayId(1),
+                request: 1,
+                target: worker.id,
+                picked: PickRecord::default(),
+                decode: None,
+                untold: true,
+                term: 1,
+                issued_at: at,
+                dispatch_deadline: at + Duration::from_secs(5),
+                state: LeaseState::ISSUED,
+            })
+            .expect("active lease");
+    }
     let door = MembershipCalls::new(Arc::clone(&replica.store), Arc::clone(&replica.log), holder);
     let drain = DeregisterWorkerRequest {
         worker_id: worker.id.0,
