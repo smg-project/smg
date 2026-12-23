@@ -369,7 +369,7 @@ What that leaves of a binding's block:
   A binding with no block says the defaults.
   A standalone controller reads it at each document that takes force: its document door states the word on the holder of its worker objects behind each generation's entry, under the door's lock, and the objects the word changes are built again before the entry returns.
   Its default is off where every binding switches it off.
-  A controller refuses a document whose bindings disagree on it, by the path of the first binding that differs from the first, at every pass of its document door: a start, an apply, a dry run, a rollback, a spec store's bind and a leader's generation that a standby follows.
+  A controller refuses a document whose bindings disagree on it, by the path of the first binding that differs from the first, at every pass of its document door: a start, an apply, a dry run and a leader's generation that a standby follows.
   At a standby's restore the snapshot's rows are built ahead of its generation: where that generation moves the word, a row it changes is built twice.
   A worker's own thresholds veto either way.
 
@@ -518,7 +518,7 @@ Then its policy picks.
 
 The engine reads fewer workers where it draws for such a request.
 Over a list of 16 workers or more it reads the worker the list's counter points at, with no turn taken.
-Where the filters keep that worker, it reads the workers the draw then takes and a worker that another request claimed for the key meanwhile (`Engine::decide_claimed` in `engine/framework.rs`).
+Where the filters keep that worker, it reads the workers the draw then takes and a worker that another request claimed for the key meanwhile (`Engine::decide_claimed_with` in `engine/framework.rs`).
 Where they keep the worker the draw's own turn lands on too, the decision's cost does not grow with the list.
 In the other cases, a worker the filters refuse at either of those two reads among them, the engine reads every worker, as classic does.
 

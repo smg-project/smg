@@ -30,16 +30,17 @@ pub(super) fn slots_for(needed: usize) -> usize {
 }
 
 /// An allocation never crosses a chunk, so any array is one slice.
+#[repr(C)]
 pub(super) struct WordArena {
+    /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
+    pub(super) free_arrays: Box<[SegQueue<u32>]>,
+    pub(super) free_tables: Box<[SegQueue<u32>]>,
+    pub(super) free_partials: Box<[SegQueue<u32>]>,
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
-    pub(super) next: AtomicU64,
     /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
-    /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
-    pub(super) free_arrays: Vec<SegQueue<u32>>,
-    pub(super) free_tables: Vec<SegQueue<u32>>,
-    pub(super) free_partials: Vec<SegQueue<u32>>,
+    pub(super) next: CachePadded<AtomicU64>,
     #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
     #[cfg(test)]
@@ -49,12 +50,12 @@ pub(super) struct WordArena {
 impl WordArena {
     pub(super) fn new() -> Self {
         Self {
-            dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
-            next: AtomicU64::new(1),
-            cap_words: WORD_CHUNK,
             free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
             free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
+            dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
+            cap_words: WORD_CHUNK,
+            next: CachePadded::new(AtomicU64::new(1)),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
             #[cfg(test)]
