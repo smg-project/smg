@@ -1093,6 +1093,7 @@ fn an_encode_requests_pick_carries_each_items_encoder_beside_the_decision() {
     let placed = proto::EncodePlaced {
         encoders: vec![named(61, 1), named(62, 0), named(61, 1)],
         one: true,
+        overload_lifted: true,
     };
     let items = Items {
         stated: proto::EncodeItems::default(),

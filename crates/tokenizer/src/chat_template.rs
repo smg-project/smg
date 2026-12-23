@@ -1754,16 +1754,7 @@ impl Object for PreparedMap {
             return Err(MinijinjaError::from(ErrorKind::UnknownMethod));
         };
         match name {
-            "get" if (args.len() == 1 || args.len() == 2) && !args.iter().any(Value::is_kwargs) => {
-                Ok(match args[0].as_str().and_then(|key| self.get_str(key)) {
-                    Some(value) => value,
-                    None => args
-                        .get(1)
-                        .filter(|value| !value.is_undefined())
-                        .cloned()
-                        .unwrap_or_else(|| Value::from(())),
-                })
-            }
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
             "items" if args.is_empty() => {
                 Ok(self
                     .iter_linear(|(key, val)| Value::from(vec![Value::from(&**key), val.clone()])))
@@ -4844,6 +4835,25 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// Linear-scan cap for pre-render message and content-part lookups; wider maps hash.
+const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
+
+#[inline]
+fn small_map_get<'a>(
+    map: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    crate::small_map::get(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
+#[inline]
+fn small_map_get_mut<'a>(
+    map: &'a mut serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a mut JsonValue> {
+    crate::small_map::get_mut(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
 /// The role of a chat message, found by walking its entries rather than by
 /// the map's lookup, which hashes the key: a message holds a handful of
 /// entries, the role first in the messages a router hands over, and the
@@ -4940,14 +4950,17 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
             others.push(message);
             continue;
         }
-        let text = match message.get("content") {
+        let text = match message
+            .as_object()
+            .and_then(|fields| small_map_get(fields, "content"))
+        {
             Some(serde_json::Value::String(text)) => text.clone(),
             Some(serde_json::Value::Array(parts)) => parts
                 .iter()
                 .filter_map(|part| match part {
                     serde_json::Value::String(text) => Some(text.as_str()),
                     serde_json::Value::Object(fields) => {
-                        fields.get("text").and_then(serde_json::Value::as_str)
+                        small_map_get(fields, "text").and_then(serde_json::Value::as_str)
                     }
                     _ => None,
                 })
@@ -5409,6 +5422,27 @@ impl std::fmt::Debug for OwnedMap {
     }
 }
 
+#[inline]
+fn dispatch_map_get(
+    args: &[Value],
+    lookup: impl FnOnce(&Value) -> Option<Value>,
+) -> std::result::Result<Value, MinijinjaError> {
+    match args {
+        [key] => Ok(lookup(key).unwrap_or_else(|| Value::from(()))),
+        [key, default] => Ok(lookup(key).unwrap_or_else(|| {
+            if default.is_undefined() {
+                Value::from(())
+            } else {
+                default.clone()
+            }
+        })),
+        _ => {
+            let (key, default): (&Value, Option<Value>) = minijinja::value::from_args(args)?;
+            Ok(lookup(key).unwrap_or_else(|| default.unwrap_or_else(|| Value::from(()))))
+        }
+    }
+}
+
 impl Object for OwnedMap {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
@@ -5422,6 +5456,26 @@ impl Object for OwnedMap {
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         self.get_value_by_str(key.as_str()?)
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        match name {
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
+            "items" => {
+                if !args.is_empty() {
+                    let () = minijinja::value::from_args(args)?;
+                }
+                Ok(Value::make_object_iterable(Arc::clone(self), |m| {
+                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
+                }))
+            }
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
@@ -5558,6 +5612,20 @@ impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessag
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         self.field(key.as_str()?)
+    }
+
+    // Keep `items`/`keys`/`values` on `pycompat` -> `Object::enumerate` so
+    // walks reuse `self.values` `OnceLock` cells without per-`S` iterators.
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        match name {
+            "get" => dispatch_map_get(args, |k| self.get_value(k)),
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     /// The enumerator kind of the converted map, so that every walk the
@@ -5858,8 +5926,11 @@ pub(crate) fn string_content_as_text_parts(
 /// engine joins a result's text parts back into one string, so a string it
 /// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
-    match message.get("content") {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let tool = small_map_get(fields, "role").and_then(serde_json::Value::as_str) == Some("tool");
+    match small_map_get(fields, "content") {
         Some(serde_json::Value::String(_)) => !tool,
         Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
         _ => false,
@@ -5868,8 +5939,11 @@ fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
 
 /// Whether a content part is a text part with its text.
 fn is_text_part(part: &serde_json::Value) -> bool {
-    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
-        && part.get("text").is_some_and(serde_json::Value::is_string)
+    let Some(fields) = part.as_object() else {
+        return false;
+    };
+    small_map_get(fields, "type").and_then(serde_json::Value::as_str) == Some("text")
+        && small_map_get(fields, "text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
@@ -5881,14 +5955,19 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         if !needs_text_part_wrap(message) {
             continue;
         }
-        let Some(content) = message.get_mut("content") else {
+        let Some(content) = message
+            .as_object_mut()
+            .and_then(|fields| small_map_get_mut(fields, "content"))
+        else {
             continue;
         };
         *content = match content.take() {
             serde_json::Value::Array(parts) => serde_json::Value::String(
                 parts
                     .iter()
-                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .filter_map(|part| {
+                        small_map_get(part.as_object()?, "text").and_then(serde_json::Value::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
