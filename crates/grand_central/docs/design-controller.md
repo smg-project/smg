@@ -68,6 +68,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | `Session` (stream) | a gateway reports dispatched, completed, released | [below](#on-main-call-by-call) |
 | `WatchWorkers` (stream) | a gateway follows the worker list | [below](#on-main-call-by-call) |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
+| `FlushWorkerCache` | gateways and operators | served by the leader; purges sent-prefix trees and predictor records |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | [below](#on-main-call-by-call) |
 | `GetSnapshot`, `Explain` | operators | [below](#on-main-call-by-call) |
 | `Leader` | anyone | served by every replica |

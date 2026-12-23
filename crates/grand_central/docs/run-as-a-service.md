@@ -57,7 +57,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 | Listener | Default | Who uses it |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, the worker list, and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
 | `--replication-listen` | `0.0.0.0:30102` | [Standby controllers](#6-run-more-than-one-controller): replicas that copy the leader's state and can take its place. |
 | `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
