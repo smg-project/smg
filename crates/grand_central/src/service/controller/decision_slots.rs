@@ -539,7 +539,7 @@ impl DecisionSlots {
         }
         // A replica's shared state gave the store its word already, and the
         // first stays: this gives it for deciders started with no such state.
-        lifecycle::tells(&reads.store, &reads.objects);
+        lifecycle::tells(&reads.store, &reads.objects, reads.loads.clone());
         let told = Arc::new(watch::Sender::new(false));
         let shared = Arc::new(Shared::default());
         let queues = (0..deciders)
@@ -1281,7 +1281,8 @@ fn decode_call(
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let held = store.held_pair(taken.gateway, lease).map_err(busy_of)?;
-    if frame_decision::names_decode(world, objects, taken, frames) {
+    let pair = (held.held_tokens, held.named);
+    if frame_decision::names_decode(world, objects, taken, pair, frames) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
     let decided =

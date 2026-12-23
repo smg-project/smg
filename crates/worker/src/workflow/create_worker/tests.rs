@@ -1702,6 +1702,584 @@ async fn carrying_a_worker_keeps_its_card_record_and_reregistering_replaces_it()
 }
 
 #[tokio::test]
+async fn hand_set_card_fields_stand_at_registration_and_over_label_changes_or_removals() {
+    let host = ordinary_host();
+    let labels_map = HashMap::from([(0, "neg".to_string()), (1, "pos".to_string())]);
+    let matching = [
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("id2label_json", r#"{"0":"neg","1":"pos"}"#),
+        ("context_length", "4096"),
+        ("tokenizer_path", "/tok/a"),
+        ("tool_parser", "json"),
+        ("reasoning_parser", "qwen3"),
+    ];
+    let moved = [
+        ("model_type", "qwen3"),
+        ("architectures", r#"["Qwen3ForCausalLM"]"#),
+        ("num_labels", "3"),
+        ("context_length", "8192"),
+        ("tokenizer_path", "/tok/b"),
+        ("tool_parser", "steptml"),
+        ("reasoning_parser", "deepseek-r1"),
+    ];
+    let own = ModelCard::new("m")
+        .with_hf_model_type("llama")
+        .with_architectures(vec!["LlamaForCausalLM".to_string()])
+        .with_id2label(labels_map.clone())
+        .with_context_length(4096)
+        .with_tokenizer_path("/tok/a")
+        .with_tool_parser("json")
+        .with_reasoning_parser("qwen3");
+
+    let worker = registered_local(Some(own.clone()), &matching, &host).await;
+    let card = worker.models().remove(0);
+    for target in [&moved[..], &[][..]] {
+        let (next, changed) = card_for_worker_labels(
+            worker.as_ref(),
+            &card,
+            &labels_of(&matching),
+            &labels_of(target),
+        );
+        assert_eq!(next.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(next.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(next.id2label, labels_map);
+        assert_eq!(next.num_labels, 2);
+        assert_eq!(next.context_length, Some(4096));
+        assert_eq!(next.tokenizer_path.as_deref(), Some("/tok/a"));
+        assert_eq!(next.tool_parser.as_deref(), Some("json"));
+        assert_eq!(next.reasoning_parser.as_deref(), Some("qwen3"));
+        assert!(changed.is_empty(), "target={target:?} changed={changed:?}");
+    }
+
+    let conflicting = registered_local(Some(own), &moved, &host).await;
+    let conflicting_card = conflicting.models().remove(0);
+    assert_eq!(conflicting_card.hf_model_type.as_deref(), Some("llama"));
+    assert_eq!(conflicting_card.architectures, ["LlamaForCausalLM"]);
+    assert_eq!(conflicting_card.id2label, labels_map);
+    assert_eq!(conflicting_card.num_labels, 2);
+
+    let count_only = registered_local(
+        Some(ModelCard::new("m").with_num_labels(3)),
+        &[("num_labels", "3")],
+        &host,
+    )
+    .await;
+    let count_card = count_only.models().remove(0);
+    assert!(count_card.id2label.is_empty());
+    assert_eq!(count_card.num_labels, 3);
+    for (before, target) in [
+        (&[("num_labels", "3")][..], &[("num_labels", "5")][..]),
+        (&[("num_labels", "3")][..], &[][..]),
+        (&[][..], &[("id2label_json", r#"{"0":"a","1":"b"}"#)][..]),
+    ] {
+        let (next, changed) = card_for_worker_labels(
+            count_only.as_ref(),
+            &count_card,
+            &labels_of(before),
+            &labels_of(target),
+        );
+        assert!(
+            next.id2label.is_empty(),
+            "before={before:?} target={target:?}"
+        );
+        assert_eq!(next.num_labels, 3);
+        assert!(changed.is_empty(), "before={before:?} target={target:?}");
+    }
+}
+
+#[tokio::test]
+async fn num_labels_only_card_adopts_compatible_id2label_and_keeps_count_pinned() {
+    let host = ordinary_host();
+    let initial = [("id2label_json", r#"{"0":"negative","1":"positive"}"#)];
+    let renamed = [("id2label_json", r#"{"0":"no","1":"yes"}"#)];
+    let three_class = [("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)];
+    let out_of_range = [("id2label_json", r#"{"0":"a","5":"b"}"#)];
+
+    let worker = registered_local(
+        Some(ModelCard::new("clf").with_num_labels(2)),
+        &initial,
+        &host,
+    )
+    .await;
+    let card = worker.models().remove(0);
+    assert_eq!(card.num_labels, 2);
+    assert!(card.is_classifier());
+    assert_eq!(card.get_label(1), "positive");
+    assert_eq!(
+        card.id2label,
+        HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())])
+    );
+
+    let (followed, changed) = card_for_worker_labels(
+        worker.as_ref(),
+        &card,
+        &labels_of(&initial),
+        &labels_of(&renamed),
+    );
+    assert_eq!(followed.num_labels, 2);
+    assert_eq!(
+        followed.id2label,
+        HashMap::from([(0, "no".to_string()), (1, "yes".to_string())])
+    );
+    assert_eq!(changed, vec!["id2label"]);
+
+    for target in [&[][..], &three_class[..], &out_of_range[..]] {
+        let (cleared, cleared_changed) = card_for_worker_labels(
+            worker.as_ref(),
+            &card,
+            &labels_of(&initial),
+            &labels_of(target),
+        );
+        assert!(cleared.id2label.is_empty(), "target={target:?}");
+        assert_eq!(cleared.num_labels, 2, "target={target:?}");
+        assert_eq!(cleared_changed, vec!["id2label"], "target={target:?}");
+    }
+
+    let mismatched = registered_local(
+        Some(ModelCard::new("clf").with_num_labels(2)),
+        &three_class,
+        &host,
+    )
+    .await;
+    let mismatched_card = mismatched.models().remove(0);
+    assert!(mismatched_card.id2label.is_empty());
+    assert_eq!(mismatched_card.num_labels, 2);
+    let (adopted, adopted_changed) = card_for_worker_labels(
+        mismatched.as_ref(),
+        &mismatched_card,
+        &labels_of(&three_class),
+        &labels_of(&initial),
+    );
+    assert_eq!(adopted.num_labels, 2);
+    assert_eq!(adopted.get_label(1), "positive");
+    assert_eq!(adopted_changed, vec!["id2label"]);
+
+    let three = registered_local(
+        Some(ModelCard::new("clf3").with_num_labels(3)),
+        &three_class,
+        &host,
+    )
+    .await;
+    let three_card = three.models().remove(0);
+    assert_eq!(three_card.num_labels, 3);
+    assert_eq!(three_card.get_label(2), "pos");
+}
+
+#[tokio::test]
+async fn explicit_id2label_without_num_labels_derives_count_and_stays_pinned() {
+    let host = ordinary_host();
+    let own: ModelCard =
+        serde_json::from_str(r#"{"id":"clf","id2label":{"0":"negative","1":"positive"}}"#).unwrap();
+    assert_eq!(own.num_labels, 0);
+    assert!(!own.is_classifier());
+
+    let expected_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let matching = [("id2label_json", r#"{"0":"negative","1":"positive"}"#)];
+    let conflicting = [("id2label_json", r#"{"0":"a","1":"b","2":"c"}"#)];
+
+    let worker = registered_local(Some(own.clone()), &matching, &host).await;
+    let card = worker.models().remove(0);
+    assert_eq!(card.id2label, expected_map);
+    assert_eq!(card.num_labels, 2);
+    assert!(card.is_classifier());
+
+    for target in [&[("num_labels", "5")][..], &conflicting[..], &[][..]] {
+        let (next, changed) = card_for_worker_labels(
+            worker.as_ref(),
+            &card,
+            &labels_of(&matching),
+            &labels_of(target),
+        );
+        assert_eq!(next.id2label, expected_map, "target={target:?}");
+        assert_eq!(next.num_labels, 2, "target={target:?}");
+        assert!(next.is_classifier(), "target={target:?}");
+        assert!(changed.is_empty(), "target={target:?} changed={changed:?}");
+    }
+
+    let conflict_worker = registered_local(Some(own), &conflicting, &host).await;
+    let conflict_card = conflict_worker.models().remove(0);
+    assert_eq!(conflict_card.id2label, expected_map);
+    assert_eq!(conflict_card.num_labels, 2);
+    assert!(conflict_card.is_classifier());
+}
+
+#[tokio::test]
+async fn explicit_id2label_and_num_labels_both_stand_without_overwriting_count() {
+    let host = ordinary_host();
+    let three_map = HashMap::from([
+        (0, "neg".to_string()),
+        (1, "neu".to_string()),
+        (2, "pos".to_string()),
+    ]);
+    let fewer_count = ModelCard::new("clf")
+        .with_id2label(three_map.clone())
+        .with_num_labels(2);
+    assert_eq!(fewer_count.num_labels, 2);
+    assert_eq!(fewer_count.id2label.len(), 3);
+
+    let worker = registered_local(Some(fewer_count.clone()), &[], &host).await;
+    let card = worker.models().remove(0);
+    assert_eq!(card.num_labels, 2);
+    assert_eq!(card.id2label, three_map);
+
+    for target in [
+        &[("num_labels", "5")][..],
+        &[("id2label_json", r#"{"0":"a","1":"b"}"#)][..],
+        &[][..],
+    ] {
+        let (next, changed) =
+            card_for_worker_labels(worker.as_ref(), &card, &HashMap::new(), &labels_of(target));
+        assert_eq!(next.num_labels, 2, "target={target:?}");
+        assert_eq!(next.id2label, three_map, "target={target:?}");
+        assert!(changed.is_empty(), "target={target:?} changed={changed:?}");
+    }
+
+    let conflict_worker = registered_local(
+        Some(fewer_count),
+        &[("id2label_json", r#"{"0":"a","1":"b"}"#)],
+        &host,
+    )
+    .await;
+    let conflict_card = conflict_worker.models().remove(0);
+    assert_eq!(conflict_card.num_labels, 2);
+    assert_eq!(conflict_card.id2label, three_map);
+
+    let two_map = HashMap::from([(0, "neg".to_string()), (1, "pos".to_string())]);
+    let larger_count = ModelCard::new("clf5")
+        .with_id2label(two_map.clone())
+        .with_num_labels(5);
+    let larger_worker = registered_local(Some(larger_count), &[], &host).await;
+    let larger_card = larger_worker.models().remove(0);
+    assert_eq!(larger_card.num_labels, 5);
+    assert_eq!(larger_card.id2label, two_map);
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn num_labels_only_card_warns_at_registration_when_id2label_json_is_incompatible() {
+    let mut spec = WorkerSpec::new("http://user:secret@worker-clf:8000");
+    spec.models = WorkerModels::Single(Box::new(ModelCard::new("clf").with_num_labels(2)));
+    let aliases = HashMap::new();
+
+    let mismatched = build_model_card(
+        "clf",
+        &spec,
+        &labels_of(&[("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)]),
+        &aliases,
+    );
+    assert!(mismatched.id2label.is_empty());
+    assert_eq!(mismatched.num_labels, 2);
+    assert!(logs_contain(
+        "skipped an id2label_json label that does not name classes 0..num_labels worker=http://***@worker-clf:8000 num_labels=2"
+    ));
+    assert!(!logs_contain("secret"));
+
+    let (updated, changed) = card_for_labels(
+        &mismatched,
+        &labels_of(&[("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)]),
+        &labels_of(&[("id2label_json", r#"{"0":"a","5":"b"}"#)]),
+        ExplicitCardFields::NUM_LABELS,
+    );
+    assert!(updated.id2label.is_empty());
+    assert!(changed.is_empty());
+
+    let compatible = build_model_card(
+        "clf",
+        &spec,
+        &labels_of(&[("id2label_json", r#"{"0":"neg","1":"pos"}"#)]),
+        &aliases,
+    );
+    assert_eq!(compatible.id2label.len(), 2);
+
+    for empty_case in [&[][..], &[("id2label_json", "")][..]] {
+        let card = build_model_card("clf", &spec, &labels_of(empty_case), &aliases);
+        assert!(card.id2label.is_empty());
+        assert_eq!(card.num_labels, 2);
+    }
+
+    logs_assert(|lines: &[&str]| {
+        let logged = lines
+            .iter()
+            .filter(|line| line.contains("skipped an id2label_json label"))
+            .count();
+        if logged == 1 {
+            Ok(())
+        } else {
+            Err(format!("logged {logged} times"))
+        }
+    });
+}
+
+#[tokio::test]
+async fn hand_set_model_type_stands_while_label_derived_vision_follows() {
+    let host = ordinary_host();
+    let (emb, emb_changed) = updated_registered(
+        ModelCard::new("m").with_model_type(ModelType::EMBEDDINGS),
+        &[("is_embedding", "true")],
+        &[],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (emb.model_type, emb_changed),
+        (ModelType::EMBEDDINGS, Vec::new())
+    );
+
+    let (rerank, rerank_changed) = updated_registered(
+        ModelCard::new("m").with_model_type(ModelType::RERANK),
+        &[("is_generation", "false"), ("model_type", "reranker")],
+        &[],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (rerank.model_type, rerank.hf_model_type, rerank_changed),
+        (ModelType::RERANK, None, vec!["hf_model_type"])
+    );
+
+    for target in [&[("supports_vision", "false")][..], &[][..]] {
+        let (vision, vision_changed) = updated_registered(
+            ModelCard::new("m").with_model_type(ModelType::VISION_LLM),
+            &[("supports_vision", "true")],
+            target,
+            &host,
+        )
+        .await;
+        assert_eq!(
+            (vision.model_type, vision_changed),
+            (ModelType::VISION_LLM, Vec::new())
+        );
+    }
+
+    let (llm, llm_changed) =
+        updated_registered(ModelCard::new("m"), &[], &[("is_embedding", "true")], &host).await;
+    assert_eq!((llm.model_type, llm_changed), (ModelType::LLM, Vec::new()));
+
+    let vlm = registered_local(
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &[],
+        &host,
+    )
+    .await;
+    let card = vlm.models().remove(0);
+    let (with_vision, gained) = card_for_worker_labels(
+        vlm.as_ref(),
+        &card,
+        &HashMap::new(),
+        &labels_of(&[("supports_vision", "true")]),
+    );
+    assert_eq!(
+        (with_vision.model_type, with_vision.context_length, gained),
+        (ModelType::VISION_LLM, Some(4096), vec!["model_type"])
+    );
+    let carried: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&vlm)
+            .model(with_vision.clone())
+            .build(),
+    );
+    let (without_vision, dropped) = card_for_worker_labels(
+        carried.as_ref(),
+        &with_vision,
+        &labels_of(&[("supports_vision", "true")]),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        (
+            without_vision.model_type,
+            without_vision.context_length,
+            dropped
+        ),
+        (ModelType::LLM, Some(4096), vec!["model_type"])
+    );
+
+    let (mm_emb, mm_changed) = updated_registered(
+        ModelCard::new("m").with_model_type(ModelType::EMBEDDINGS),
+        &[("is_embedding", "true"), ("supports_vision", "true")],
+        &[("is_embedding", "true")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (mm_emb.model_type, mm_changed),
+        (ModelType::EMBEDDINGS, vec!["model_type"])
+    );
+}
+
+#[tokio::test]
+async fn unset_card_fields_follow_label_changes_and_removals() {
+    let host = ordinary_host();
+    let initial = [
+        ("served_model_name", "m"),
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("id2label_json", r#"{"0":"neg","1":"pos"}"#),
+        ("context_length", "4096"),
+        ("tokenizer_path", "/tok/a"),
+        ("tool_parser", "json"),
+        ("reasoning_parser", "qwen3"),
+        ("supports_vision", "true"),
+    ];
+    let updated = [
+        ("served_model_name", "m"),
+        ("model_type", "qwen3"),
+        ("architectures", r#"["Qwen3ForCausalLM"]"#),
+        ("num_labels", "3"),
+        ("context_length", "8192"),
+        ("tokenizer_path", "/tok/b"),
+        ("tool_parser", "steptml"),
+        ("reasoning_parser", "deepseek-r1"),
+        ("is_embedding", "true"),
+    ];
+    let wildcard = registered_local(None, &initial, &host).await;
+    let card = wildcard.models().remove(0);
+    let (moved, changed) = card_for_worker_labels(
+        wildcard.as_ref(),
+        &card,
+        &labels_of(&initial),
+        &labels_of(&updated),
+    );
+    assert_eq!(moved.model_type, ModelType::EMBEDDINGS);
+    assert_eq!(moved.hf_model_type.as_deref(), Some("qwen3"));
+    assert_eq!(moved.architectures, ["Qwen3ForCausalLM"]);
+    assert_eq!(moved.num_labels, 3);
+    assert_eq!(moved.id2label.len(), 3);
+    assert_eq!(moved.context_length, Some(8192));
+    assert_eq!(moved.tokenizer_path.as_deref(), Some("/tok/b"));
+    assert_eq!(moved.tool_parser.as_deref(), Some("steptml"));
+    assert_eq!(moved.reasoning_parser.as_deref(), Some("deepseek-r1"));
+    assert_eq!(
+        changed,
+        vec![
+            "model_type",
+            "hf_model_type",
+            "architectures",
+            "id2label",
+            "num_labels",
+            "context_length",
+            "tokenizer_path",
+            "tool_parser",
+            "reasoning_parser",
+        ]
+    );
+
+    let (cleared, cleared_fields) = card_for_worker_labels(
+        wildcard.as_ref(),
+        &moved,
+        &labels_of(&updated),
+        &labels_of(&[("served_model_name", "m")]),
+    );
+    assert_eq!(cleared.model_type, ModelType::LLM);
+    assert_eq!(cleared.hf_model_type, None);
+    assert!(cleared.architectures.is_empty());
+    assert!(cleared.id2label.is_empty());
+    assert_eq!(cleared.num_labels, 0);
+    assert_eq!(cleared.context_length, None);
+    assert_eq!(cleared.tokenizer_path, None);
+    assert_eq!(cleared.tool_parser, None);
+    assert_eq!(cleared.reasoning_parser, None);
+    assert_eq!(cleared_fields, changed);
+
+    let partial = registered_local(
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &initial,
+        &host,
+    )
+    .await;
+    let partial_card = partial.models().remove(0);
+    let (partial_next, partial_changed) = card_for_worker_labels(
+        partial.as_ref(),
+        &partial_card,
+        &labels_of(&initial),
+        &labels_of(&updated),
+    );
+    assert_eq!(partial_next.context_length, Some(4096));
+    assert_eq!(partial_next.model_type, ModelType::LLM);
+    assert_eq!(partial_next.hf_model_type.as_deref(), Some("qwen3"));
+    assert_eq!(partial_next.architectures, ["Qwen3ForCausalLM"]);
+    assert_eq!(partial_next.num_labels, 3);
+    assert_eq!(partial_next.tokenizer_path.as_deref(), Some("/tok/b"));
+    assert_eq!(partial_next.tool_parser.as_deref(), Some("steptml"));
+    assert_eq!(
+        partial_next.reasoning_parser.as_deref(),
+        Some("deepseek-r1")
+    );
+    assert!(!partial_changed.contains(&"context_length"));
+    assert!(partial_changed.contains(&"hf_model_type"));
+    assert!(partial_changed.contains(&"architectures"));
+    assert!(partial_changed.contains(&"id2label"));
+    assert!(partial_changed.contains(&"num_labels"));
+}
+
+#[tokio::test]
+async fn carrying_cloning_and_retargeting_card_provenance() {
+    let host = ordinary_host();
+    let before = labels_of(&[
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("context_length", "4096"),
+    ]);
+    let now = labels_of(&[
+        ("model_type", "qwen3"),
+        ("architectures", r#"["Qwen3ForCausalLM"]"#),
+        ("context_length", "8192"),
+    ]);
+    let pinned = registered_local(
+        Some(
+            ModelCard::new("m")
+                .with_hf_model_type("llama")
+                .with_architectures(vec!["LlamaForCausalLM".to_string()])
+                .with_context_length(4096),
+        ),
+        &[
+            ("model_type", "llama"),
+            ("architectures", r#"["LlamaForCausalLM"]"#),
+            ("context_length", "4096"),
+        ],
+        &host,
+    )
+    .await;
+
+    let cloned: Arc<dyn Worker> = Arc::new(
+        pinned
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .unwrap()
+            .clone(),
+    );
+    let carried: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&pinned)
+            .models(WorkerModels::Single(Box::new(pinned.models().remove(0))))
+            .build(),
+    );
+    for worker in [&cloned, &carried] {
+        let card = worker.models().remove(0);
+        let (next, changed) = card_for_worker_labels(worker.as_ref(), &card, &before, &now);
+        assert_eq!(next.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(next.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(next.context_length, Some(4096));
+        assert!(changed.is_empty());
+    }
+
+    let other_card = ModelCard::new("other").with_context_length(4096);
+    let (other_next, other_changed) =
+        card_for_worker_labels(pinned.as_ref(), &other_card, &before, &now);
+    assert_eq!(other_next.context_length, Some(8192));
+    assert!(other_changed.contains(&"context_length"));
+
+    let retargeted: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&pinned)
+            .model(ModelCard::new("other").with_context_length(4096))
+            .build(),
+    );
+    let retargeted_card = retargeted.models().remove(0);
+    let (retargeted_next, retargeted_changed) =
+        card_for_worker_labels(retargeted.as_ref(), &retargeted_card, &before, &now);
+    assert_eq!(retargeted_next.context_length, Some(8192));
+    assert!(retargeted_changed.contains(&"context_length"));
+}
+
+#[tokio::test]
 async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() {
     for (worker_type, configured, discovered, expected) in [
         (WorkerType::Prefill, None, Some("8999"), Some(8999)),
@@ -1762,4 +2340,505 @@ async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
             "unexpected error for {bad:?}: {err}"
         );
     }
+}
+
+fn class_labels_from(labels: &[(&str, &str)]) -> (HashMap<u32, String>, u32) {
+    let spec = WorkerSpec::new("http://worker:8080");
+    let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());
+    (card.id2label, card.num_labels)
+}
+
+fn synthetic_labels(n: u32) -> HashMap<u32, String> {
+    (0..n).map(|i| (i, format!("LABEL_{i}"))).collect()
+}
+
+#[test]
+fn an_unreadable_id2label_json_gives_way_to_num_labels() {
+    let expected = (synthetic_labels(3), 3);
+    for bad in [
+        "not json",
+        "[]",
+        "123",
+        "{}",
+        r#"{"0": 1}"#,
+        r#"{"a": "neg", "b": "pos"}"#,
+        r#"{"-1": "neg", "4294967296": "overflow"}"#,
+        "   ",
+        "",
+    ] {
+        assert_eq!(
+            class_labels_from(&[("id2label_json", bad), ("num_labels", "3")]),
+            expected,
+            "id2label_json={bad:?}"
+        );
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn valid_id2label_json_takes_precedence_over_num_labels() {
+    assert_eq!(
+        class_labels_from(&[
+            ("id2label_json", r#"{"0":"negative","1":"positive"}"#),
+            ("num_labels", "3"),
+        ]),
+        (
+            HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]),
+            2,
+        )
+    );
+    assert_eq!(
+        class_labels_from(&[
+            ("id2label_json", r#"{"0":"negative","bad":"ignored"}"#),
+            ("num_labels", "3"),
+        ]),
+        (HashMap::from([(0, "negative".to_string())]), 1)
+    );
+    assert_eq!(
+        class_labels_from(&[
+            ("id2label_json", r#"{"0":"negative"}"#),
+            ("num_labels", "abc"),
+        ]),
+        (HashMap::from([(0, "negative".to_string())]), 1)
+    );
+    assert!(!logs_contain("label=id2label_json"));
+    assert!(!logs_contain("label=num_labels"));
+}
+
+#[test]
+fn unusable_class_labels_leave_no_class_labels() {
+    for labels in [
+        &[("id2label_json", "not json"), ("num_labels", "0")][..],
+        &[("id2label_json", "not json"), ("num_labels", "abc")][..],
+        &[("id2label_json", "not json"), ("num_labels", "4294967296")][..],
+        &[("num_labels", "0")][..],
+        &[("num_labels", "")][..],
+    ] {
+        assert_eq!(class_labels_from(labels), (HashMap::new(), 0), "{labels:?}");
+    }
+    assert_eq!(
+        class_labels_from(&[("num_labels", "3")]),
+        (synthetic_labels(3), 3)
+    );
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_registration_warns_once_of_a_skipped_class_label_and_a_label_update_does_not() {
+    let labels = labels_of(&[("id2label_json", "not json"), ("num_labels", "3")]);
+    let spec = WorkerSpec::new("http://user:secret@worker:8080");
+    let card = build_model_card("m", &spec, &labels, &HashMap::new());
+    assert_eq!(
+        (card.id2label.clone(), card.num_labels),
+        (synthetic_labels(3), 3)
+    );
+    assert!(logs_contain(
+        "worker=http://***@worker:8080 label=id2label_json value=not json bytes=8"
+    ));
+    let now = labels_of(&[("id2label_json", "not json"), ("num_labels", "4")]);
+    let (followed, changed) = model_card_for_labels(&card, &labels, &now);
+    assert_eq!(
+        (followed.id2label.clone(), followed.num_labels, changed),
+        (synthetic_labels(4), 4, vec!["id2label", "num_labels"])
+    );
+    let fixed = labels_of(&[
+        ("id2label_json", r#"{"0":"neg","1":"pos"}"#),
+        ("num_labels", "4"),
+    ]);
+    let (updated, changed) = model_card_for_labels(&followed, &now, &fixed);
+    assert_eq!(
+        (updated.id2label, updated.num_labels, changed),
+        (
+            HashMap::from([(0, "neg".to_string()), (1, "pos".to_string())]),
+            2,
+            vec!["id2label", "num_labels"],
+        )
+    );
+    logs_assert(|lines: &[&str]| {
+        let logged = lines
+            .iter()
+            .filter(|line| line.contains("label=id2label_json"))
+            .count();
+        if logged == 1 {
+            Ok(())
+        } else {
+            Err(format!("logged {logged} times"))
+        }
+    });
+    assert!(!logs_contain("secret"));
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_skipped_class_label_warning_bounds_its_preview_and_masks_the_worker() {
+    let long = "x".repeat(4096);
+    let card = build_model_card(
+        "m",
+        &WorkerSpec::new("http://token@2130706433"),
+        &labels_of(&[("id2label_json", long.as_str()), ("num_labels", "3")]),
+        &HashMap::new(),
+    );
+    assert_eq!((card.id2label, card.num_labels), (synthetic_labels(3), 3));
+    assert!(!logs_contain("token"));
+    let shown = format!(
+        "worker=http://***@2130706433 label=id2label_json value={} bytes=4096",
+        "x".repeat(32)
+    );
+    assert!(logs_contain(&shown), "{shown}");
+    assert!(!logs_contain(&"x".repeat(33)));
+
+    let card = build_model_card(
+        "m",
+        &WorkerSpec::new("http://worker:8080"),
+        &labels_of(&[("num_labels", "abc")]),
+        &HashMap::new(),
+    );
+    assert_eq!((card.id2label, card.num_labels), (HashMap::new(), 0));
+    assert!(logs_contain(
+        "worker=http://worker:8080 label=num_labels value=abc bytes=3"
+    ));
+
+    let card = build_model_card(
+        "m",
+        &WorkerSpec::new("http://empty-check:8080"),
+        &labels_of(&[("id2label_json", ""), ("num_labels", "3")]),
+        &HashMap::new(),
+    );
+    assert_eq!((card.id2label, card.num_labels), (synthetic_labels(3), 3));
+    assert!(!logs_contain("worker=http://empty-check:8080"));
+}
+
+#[tokio::test]
+async fn a_registered_worker_follows_fallback_class_labels_on_label_update() {
+    let host = ordinary_host();
+    let raw = [
+        ("served_model_name", "m"),
+        ("id2label_json", "not json"),
+        ("num_labels", "2"),
+    ];
+    let worker = registered_local(None, &raw, &host).await;
+    let card = worker.models().remove(0);
+    assert_eq!(
+        (card.id2label.clone(), card.num_labels),
+        (synthetic_labels(2), 2)
+    );
+    let before = labels_of(&raw);
+    let now = labels_of(&[
+        ("served_model_name", "m"),
+        ("id2label_json", "not json"),
+        ("num_labels", "3"),
+    ]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &card, &before, &now);
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (synthetic_labels(3), 3, vec!["id2label", "num_labels"])
+    );
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn oversized_num_labels_is_skipped_on_registration() {
+    let spec = WorkerSpec::new("http://user:secret@worker:8080");
+    let at_cap = build_model_card(
+        "m",
+        &spec,
+        &labels_of(&[("id2label_json", "not json"), ("num_labels", "4096")]),
+        &HashMap::new(),
+    );
+    assert_eq!((at_cap.id2label.len(), at_cap.num_labels), (4_096, 4_096));
+    assert!(!logs_contain("label=num_labels"));
+
+    // Ask 4097 before billion-scale counts so an unbounded regression fails cleanly without OOM.
+    for count in ["4097", "2147483647", "3000000000", "4294967295"] {
+        for labels in [
+            &[("id2label_json", "not json"), ("num_labels", count)][..],
+            &[("num_labels", count)][..],
+        ] {
+            let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());
+            assert_eq!(
+                (card.id2label.len(), card.num_labels),
+                (0, 0),
+                "registration labels={labels:?}"
+            );
+        }
+    }
+    assert!(logs_contain(
+        "worker=http://***@worker:8080 label=num_labels value=4097 bytes=4"
+    ));
+    assert!(!logs_contain("secret"));
+    logs_assert(|lines: &[&str]| {
+        let logged = lines
+            .iter()
+            .filter(|line| line.contains("label=num_labels"))
+            .count();
+        if logged == 8 {
+            Ok(())
+        } else {
+            Err(format!("expected 8 registration warnings, got {logged}"))
+        }
+    });
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn oversized_num_labels_is_skipped_on_label_refresh() {
+    let before_raw = [
+        ("served_model_name", "m"),
+        ("id2label_json", "not json"),
+        ("num_labels", "3"),
+    ];
+    let before_labels = labels_of(&before_raw);
+    let host = ordinary_host();
+    let worker = registered_local(None, &before_raw, &host).await;
+    let base = worker.models().remove(0);
+    assert_eq!((base.id2label.len(), base.num_labels), (3, 3));
+
+    for count in ["4097", "2147483647", "3000000000", "4294967295"] {
+        for now_raw in [
+            &[("id2label_json", "not json"), ("num_labels", count)][..],
+            &[("num_labels", count)][..],
+        ] {
+            let now = labels_of(now_raw);
+            let (next, changed) = model_card_for_labels(&base, &before_labels, &now);
+            assert_eq!(
+                (next.id2label.len(), next.num_labels, changed),
+                (0, 0, vec!["id2label", "num_labels"]),
+                "model_card_for_labels labels={now_raw:?}"
+            );
+            let (via_worker, changed) =
+                card_for_worker_labels(worker.as_ref(), &base, &before_labels, &now);
+            assert_eq!(
+                (via_worker.id2label.len(), via_worker.num_labels, changed),
+                (0, 0, vec!["id2label", "num_labels"]),
+                "card_for_worker_labels labels={now_raw:?}"
+            );
+            let recovered = labels_of(&[("id2label_json", "not json"), ("num_labels", "4")]);
+            let (after, changed) = model_card_for_labels(&next, &now, &recovered);
+            assert_eq!(
+                (after.id2label, after.num_labels, changed),
+                (synthetic_labels(4), 4, vec!["id2label", "num_labels"]),
+                "recover from {now_raw:?}"
+            );
+        }
+    }
+    assert!(!logs_contain("label=num_labels"));
+}
+
+#[test]
+fn operator_id2label_is_not_overwritten_by_synthetic_num_labels_on_registration() {
+    let own_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let mut spec = WorkerSpec::new("http://worker:8080");
+    spec.models =
+        WorkerModels::Single(Box::new(ModelCard::new("m").with_id2label(own_map.clone())));
+
+    for labels in [
+        &[("id2label_json", "{}"), ("num_labels", "2")][..],
+        &[("id2label_json", "{}"), ("num_labels", "3")][..],
+        &[("id2label_json", ""), ("num_labels", "2")][..],
+        &[("num_labels", "2")][..],
+        &[("id2label_json", "not json"), ("num_labels", "3")][..],
+    ] {
+        let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());
+        assert_eq!(
+            (card.id2label, card.num_labels),
+            (own_map.clone(), 2),
+            "registration labels={labels:?}"
+        );
+    }
+
+    let card = build_model_card(
+        "m",
+        &spec,
+        &labels_of(&[
+            ("id2label_json", r#"{"0":"a","1":"b","2":"c"}"#),
+            ("num_labels", "4"),
+        ]),
+        &HashMap::new(),
+    );
+    assert_eq!((card.id2label, card.num_labels), (own_map, 2));
+}
+
+#[tokio::test]
+async fn operator_id2label_and_count_survive_synthetic_num_labels_refresh() {
+    let own_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let own = || ModelCard::new("m").with_id2label(own_map.clone());
+
+    for (before_raw, now_raw) in [
+        (
+            &[("id2label_json", "{}"), ("num_labels", "2")][..],
+            &[("id2label_json", "{}"), ("num_labels", "3")][..],
+        ),
+        (
+            &[("id2label_json", ""), ("num_labels", "2")][..],
+            &[("id2label_json", ""), ("num_labels", "3")][..],
+        ),
+        (&[("num_labels", "2")][..], &[("num_labels", "3")][..]),
+    ] {
+        let (next, changed) =
+            model_card_for_labels(&own(), &labels_of(before_raw), &labels_of(now_raw));
+        assert_eq!(
+            (next.id2label, next.num_labels, changed),
+            (own_map.clone(), 2, Vec::<&str>::new()),
+            "model_card_for_labels {before_raw:?} -> {now_raw:?}"
+        );
+    }
+
+    let host = ordinary_host();
+    let (next, changed) = updated_registered(
+        own(),
+        &[("id2label_json", "{}"), ("num_labels", "2")],
+        &[("id2label_json", "{}"), ("num_labels", "3")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (own_map.clone(), 2, Vec::new())
+    );
+
+    let literal_synthetic = synthetic_labels(2);
+    let (next, changed) = updated_registered(
+        ModelCard::new("m").with_id2label(literal_synthetic.clone()),
+        &[("num_labels", "2")],
+        &[("num_labels", "3")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (literal_synthetic, 2, Vec::new())
+    );
+
+    let (next, changed) = updated_registered(
+        own(),
+        &[
+            ("id2label_json", r#"{"0":"negative","1":"positive"}"#),
+            ("num_labels", "2"),
+        ],
+        &[("id2label_json", "{}"), ("num_labels", "3")],
+        &host,
+    )
+    .await;
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (own_map, 2, Vec::new())
+    );
+}
+
+#[tokio::test]
+async fn count_only_operator_card_acquires_class_names_on_refresh() {
+    let own = || ModelCard::new("m").with_num_labels(2);
+    let two_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let three_map = HashMap::from([
+        (0, "a".to_string()),
+        (1, "b".to_string()),
+        (2, "c".to_string()),
+    ]);
+    let named_two = labels_of(&[("id2label_json", r#"{"0":"negative","1":"positive"}"#)]);
+    let named_three = labels_of(&[("id2label_json", r#"{"0":"a","1":"b","2":"c"}"#)]);
+    let empty_json = labels_of(&[("id2label_json", "{}")]);
+    let invalid_with_count = labels_of(&[("id2label_json", "{}"), ("num_labels", "5")]);
+
+    let (next, changed) = model_card_for_labels(&own(), &HashMap::new(), &named_two);
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (two_map.clone(), 2, vec!["id2label"])
+    );
+
+    let (next, changed) = model_card_for_labels(&own(), &HashMap::new(), &named_three);
+    assert_eq!(
+        (next.id2label, next.num_labels, changed),
+        (three_map, 3, vec!["id2label", "num_labels"])
+    );
+
+    let (kept, changed) = model_card_for_labels(&own(), &HashMap::new(), &empty_json);
+    assert_eq!(
+        (kept.id2label, kept.num_labels, changed),
+        (HashMap::new(), 2, Vec::new())
+    );
+
+    let host = ordinary_host();
+    let worker = registered_local(Some(own()), &[], &host).await;
+    let initial = worker.models().remove(0);
+    assert_eq!(
+        (initial.id2label.clone(), initial.num_labels),
+        (HashMap::new(), 2)
+    );
+
+    let (named, changed) =
+        card_for_worker_labels(worker.as_ref(), &initial, &HashMap::new(), &named_two);
+    assert_eq!(
+        (named.id2label.clone(), named.num_labels, changed),
+        (two_map, 2, vec!["id2label"])
+    );
+
+    let (fallback, changed) =
+        card_for_worker_labels(worker.as_ref(), &named, &named_two, &invalid_with_count);
+    assert_eq!(
+        (fallback.id2label.clone(), fallback.num_labels, changed),
+        (HashMap::new(), 2, vec!["id2label"])
+    );
+
+    let (rejected, changed) = card_for_worker_labels(
+        worker.as_ref(),
+        &fallback,
+        &invalid_with_count,
+        &named_three,
+    );
+    assert_eq!(
+        (rejected.id2label, rejected.num_labels, changed),
+        (HashMap::new(), 2, Vec::new())
+    );
+}
+
+#[tokio::test]
+async fn deserialized_operator_id2label_derives_missing_num_labels() {
+    let own: ModelCard =
+        serde_json::from_str(r#"{"id":"m","id2label":{"0":"negative","1":"positive"}}"#).unwrap();
+    let own_map = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    assert_eq!(own.num_labels, 0);
+    assert!(!own.is_classifier());
+
+    let mut spec = WorkerSpec::new("http://worker:8080");
+    spec.models = WorkerModels::Single(Box::new(own.clone()));
+    for labels in [
+        &[("num_labels", "2")][..],
+        &[("id2label_json", "{}"), ("num_labels", "3")][..],
+        &[("id2label_json", "not json"), ("num_labels", "4")][..],
+        &[][..],
+    ] {
+        let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());
+        assert_eq!(
+            (card.id2label.clone(), card.num_labels, card.is_classifier()),
+            (own_map.clone(), 2, true),
+            "registration labels={labels:?}"
+        );
+    }
+
+    let host = ordinary_host();
+    let worker = registered_local(Some(own), &[("num_labels", "2")], &host).await;
+    let initial = worker.models().remove(0);
+    assert_eq!(
+        (
+            initial.is_classifier(),
+            initial.id2label.clone(),
+            initial.num_labels
+        ),
+        (true, own_map.clone(), 2)
+    );
+    let (kept, changed) = card_for_worker_labels(
+        worker.as_ref(),
+        &initial,
+        &labels_of(&[("num_labels", "2")]),
+        &labels_of(&[("id2label_json", "not json"), ("num_labels", "3")]),
+    );
+    assert_eq!(
+        (
+            kept.is_classifier(),
+            kept.id2label,
+            kept.num_labels,
+            changed
+        ),
+        (true, own_map, 2, Vec::new())
+    );
 }

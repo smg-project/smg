@@ -739,7 +739,7 @@ async fn a_controllers_refusal_writes_no_block() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
 
-    let mut peer = Peer::new(3);
+    let mut peer = Peer::new(4);
     peer.read_hello().await;
     let host = Host::of(engine, 2, &peer);
     let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
@@ -750,13 +750,30 @@ async fn a_controllers_refusal_writes_no_block() {
     let own = request.refusal_block().map(|block| block.status().as_u16());
     assert_eq!(own, Some(529), "the block of the host's own limit");
     request.refusal_block_kept = Some(&kept[1]);
-    for (name, sent) in [
-        (ADMISSION_LIMIT, proto::LimitAmount::Requests),
-        (ADMISSION, proto::LimitAmount::Unspecified),
-        ("capacity", proto::LimitAmount::Unspecified),
+    for (reason, name, sent) in [
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION,
+            proto::LimitAmount::Unspecified,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            "capacity",
+            proto::LimitAmount::Unspecified,
+        ),
+        (
+            proto::ShedReason::Saturated,
+            "not-overloaded",
+            proto::LimitAmount::Unspecified,
+        ),
     ] {
         let shed = proto::Shed {
-            reason: proto::ShedReason::FlowLimit.into(),
+            reason: reason.into(),
             emptied_by: name.to_owned(),
             retry_after_secs: 7,
             amount: sent.into(),
@@ -1454,6 +1471,7 @@ fn placed_on(rows: &[WorkerId], one: bool) -> proto::EncodePlaced {
     proto::EncodePlaced {
         encoders: rows.iter().map(encoder).collect(),
         one,
+        overload_lifted: false,
     }
 }
 
@@ -1650,4 +1668,53 @@ async fn an_answers_target_off_the_requests_hold_is_passed_over() {
     assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
     assert!(placed.is_err(), "nobody held: no placement");
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn asked_session_survives_link_close_after_reply() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.session().expect("open session");
+    let host = Host::new(2, &peer);
+    let mut ask = pin!(host.ask(&host.request()));
+    assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    let sent = timeout(PATIENCE, peer.requests.next())
+        .await
+        .expect("request leaves")
+        .expect("request frame");
+    let [id] = sent.request_id[..] else {
+        panic!("single-byte request id");
+    };
+    let next_term = host.link.term_floor() + 1;
+    let shed = Answer::Decision(proto::Decision {
+        outcome: Some(proto::decision::Outcome::Shed(proto::Shed {
+            reason: proto::ShedReason::NoEndpoints.into(),
+            emptied_by: "healthy".to_owned(),
+            ..proto::Shed::default()
+        })),
+        ..proto::Decision::default()
+    });
+    peer.answer(id, next_term, shed);
+    timeout(PATIENCE, async {
+        while host.link.term_floor() < next_term {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decide reader delivers reply");
+    peer.end_session().await;
+    assert_eq!(
+        peer.link.session(),
+        None,
+        "link ended before waiter resumed"
+    );
+    let asked = timeout(PATIENCE, ask)
+        .await
+        .expect("delivered reply resolves");
+    assert!(asked.shed_no_endpoints(), "delivered shed preserved");
+    assert_eq!(
+        asked.session(),
+        Some(session),
+        "answering session survives link close after reply"
+    );
 }

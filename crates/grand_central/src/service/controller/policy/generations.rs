@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 use super::super::{
     replication::standby::Lag,
     spec_store::{SpecStore, StoreRefused},
-    wire,
+    warm_lists, wire,
     workers::worker_wire::{self, Refused as Unfollowed},
 };
 pub(crate) use crate::document::operator::{
@@ -26,7 +26,8 @@ use crate::{
     document::{
         operator::{
             above, audit, over_bound, spec_file::Door, Checked, DocumentManager, DryRun,
-            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
+            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, Preparing,
+            SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -175,6 +176,7 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
         let leads = || lead_under(fence.as_deref()).is_some();
         holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
         holder.publish_again();
+        warm_lists::warm_all(store, &holder);
     })
 }
 
@@ -197,6 +199,19 @@ impl Generations {
         lag: Arc<Lag>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
+        let warm_holder = Arc::clone(&holder);
+        let warm: Preparing = Box::new(move |needs, commit| {
+            if !needs.ring {
+                return commit();
+            }
+            warm_holder.warm_rings();
+            #[cfg(test)]
+            tests::after_outside_warm();
+            warm_holder.turn(|| {
+                warm_holder.warm_rings();
+                commit()
+            })
+        });
         let states = states_on(holder, fence.clone());
         let entered = watch::Sender::new(0);
         let told = entered.clone();
@@ -209,7 +224,7 @@ impl Generations {
         });
         Self {
             entered,
-            ..Self::over(door.telling(hook), fence, lag)
+            ..Self::over(door.preparing(warm).telling(hook), fence, lag)
         }
     }
 

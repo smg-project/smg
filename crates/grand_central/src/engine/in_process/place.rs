@@ -400,6 +400,19 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
+pub(super) fn picked_local<'d>(
+    own: Loaded<'_, '_>,
+    decision: &'d Decision,
+) -> Result<&'d Pick, Unplaced> {
+    let answer = picked(decision);
+    if let (Decision::Shed(shed), Err(unplaced)) = (decision, answer) {
+        if shed.reason == ShedReason::Saturated && unplaced.refusal().is_none() {
+            super::refusal::note_overload_block(own, shed.trace.profile);
+        }
+    }
+    answer
+}
+
 fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -459,7 +472,10 @@ pub(super) fn walk_naming_side<'a>(
     states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    let pick = picked_own(&decided.decision)?;
+    let pick = match &decided.decision {
+        Decision::Shed(_) => picked_local(engine, &decided.decision)?,
+        other => picked_own(other)?,
+    };
     let mut failed = [[None; 2]; MAX_TARGETS];
     let mut ask = || {
         for (index, target) in pick.targets.iter().enumerate() {
@@ -778,6 +794,7 @@ impl InProcess {
                 engine: self,
                 reason,
                 name: emptied_by,
+                kept: request.refusal_block_kept,
             })
         } else {
             None
