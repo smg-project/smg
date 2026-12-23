@@ -164,6 +164,7 @@ mod tests {
         );
         let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
 
+        assert_eq!(tokenizer.vocab_size(), 278);
         assert_eq!(tokenizer.id_to_token(2).as_deref(), Some("<|endoftext|>"));
         assert_eq!(
             tokenizer.id_to_token(277).as_deref(),
