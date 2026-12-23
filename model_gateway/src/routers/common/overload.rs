@@ -24,6 +24,7 @@ use smg_worker::{
 use tracing::debug;
 
 use crate::{
+    config::policy_document::extend_refusal_headers,
     observability::metrics::Metrics,
     routers::{
         common::{placement, retry::mark_non_retryable},
@@ -357,9 +358,7 @@ fn shed(
     let mut response =
         error::create_error(status, WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, message);
     if let Some(block) = block {
-        response
-            .headers_mut()
-            .extend(block.headers().iter().cloned());
+        extend_refusal_headers(response.headers_mut(), block);
     }
     placement::attach_refusal_reason(&mut response, reason);
     response.headers_mut().insert(

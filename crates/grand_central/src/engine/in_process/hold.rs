@@ -751,6 +751,7 @@ fn filed<'m>(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Step<'m> {
+    let remote = asker.is_some();
     // A host's own word of the step, where no controller states one.
     let asker = asker
         .copied()
@@ -867,6 +868,8 @@ fn filed<'m>(
             }
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if remote {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             Step::Answer(Decision::Queue(Queue {
                 ticket: id,
@@ -887,6 +890,8 @@ fn filed<'m>(
             };
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if remote {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             refused(judged, reason, ADMISSION, retry_after_secs, returned)
         }
@@ -1481,6 +1486,8 @@ pub(super) fn prepare_ticket<'e, 'd>(
         tickets::TicketState::Held(ticket, max_wait_micros) => {
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
+            } else if asker.is_some() {
+                super::refusal::note_asked_scheduler(own, load_limits.name());
             }
             let trace = Trace {
                 seed: facts.seed,
