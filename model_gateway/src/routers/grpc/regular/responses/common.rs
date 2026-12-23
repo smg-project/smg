@@ -9,7 +9,7 @@ use openai_protocol::{
     },
 };
 use serde_json::{json, Value};
-use smg_mcp::{McpToolSession, ToolExecutionOutput};
+use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionOutput};
 use tracing::{trace, warn};
 
 use super::conversions;
@@ -25,7 +25,9 @@ use crate::{
         error,
         grpc::{
             common::responses::{
+                ensure_mcp_connection,
                 history::current_input_items,
+                load_history_mapped,
                 streaming::OutputItemKind,
                 tool_call_limit,
                 utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
@@ -35,6 +37,7 @@ use crate::{
             regular::stages::reading,
             utils,
         },
+        inference_pool::scope_of_meta,
     },
 };
 
@@ -69,6 +72,44 @@ pub(super) struct ResponsesCallContext {
 }
 
 impl ResponsesCallContext {
+    fn check_pool(&self, ctx: &ResponsesContext) -> Result<(), Response> {
+        ctx.pipeline
+            .check_inference_pool_scope(Some(&self.tenant_request_meta), &self.model_id)
+    }
+
+    pub(super) async fn load_and_connect(
+        &self,
+        ctx: &ResponsesContext,
+        request: &ResponsesRequest,
+        tenant: Option<&str>,
+    ) -> Result<(LoadedHistory, Option<Vec<McpServerBinding>>), Response> {
+        let loaded = match load_history_mapped(ctx.history_stores(), request, tenant).await {
+            Ok(loaded) => loaded,
+            Err(response) => {
+                if response.status() == http::StatusCode::BAD_REQUEST {
+                    self.check_pool(ctx)?;
+                }
+                return Err(response);
+            }
+        };
+        // History and inline tool declarations can both add MCP servers. Check the same
+        // tools we are about to bind, before a connection or the first tool turn.
+        let tools = loaded.request.tools.as_deref();
+        if scope_of_meta(Some(&self.tenant_request_meta)).is_some()
+            && tools.unwrap_or_default().iter().any(|tool| {
+                matches!(tool, responses::ResponseTool::Mcp(_))
+                    || openai_bridge::builtin_type_for_response_tool(tool).is_some_and(|kind| {
+                        ctx.mcp_orchestrator.find_builtin_server(kind).is_some()
+                    })
+            })
+        {
+            self.check_pool(ctx)?;
+        }
+        let (uses_mcp, servers) =
+            ensure_mcp_connection(&ctx.mcp_orchestrator, &ctx.mcp_format_registry, tools).await?;
+        Ok((loaded, uses_mcp.then_some(servers)))
+    }
+
     pub(super) fn to_chat(
         &self,
         ctx: &ResponsesContext,
@@ -82,8 +123,7 @@ impl ResponsesCallContext {
             Ok(converted) => Ok(converted),
             Err(e) => {
                 // Only a failed conversion needs a substitute for worker selection.
-                ctx.pipeline
-                    .check_inference_pool_scope(Some(&self.tenant_request_meta), &self.model_id)?;
+                self.check_pool(ctx)?;
                 warn!(
                     function = "to_chat",
                     error = %e,

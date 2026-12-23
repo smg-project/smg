@@ -14,8 +14,7 @@ use crate::{
     routers::{
         common::json_response,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history_mapped, streaming::with_issued_session,
-            BackgroundStream, ResponsesContext,
+            streaming::with_issued_session, BackgroundStream, ResponsesContext,
         },
     },
     tenant::storage_tenant,
@@ -114,24 +113,15 @@ async fn route_responses_streaming(
     background: Option<BackgroundStream>,
 ) -> Response {
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let loaded = match load_history_mapped(ctx.history_stores(), &request, tenant.as_deref()).await
-    {
-        Ok(loaded) => loaded,
-        Err(response) => return response,
-    };
-
-    let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
-        &ctx.mcp_orchestrator,
-        &ctx.mcp_format_registry,
-        loaded.request.tools.as_deref(),
-    )
-    .await
+    let (loaded, servers) = match params
+        .load_and_connect(ctx, &request, tenant.as_deref())
+        .await
     {
         Ok(result) => result,
         Err(response) => return response,
     };
 
-    if has_mcp_tools {
+    if let Some(mcp_servers) = servers {
         debug!("MCP tools detected in streaming mode, using streaming tool loop");
 
         return streaming::execute_tool_loop_streaming(

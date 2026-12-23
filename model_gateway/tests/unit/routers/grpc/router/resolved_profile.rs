@@ -1914,3 +1914,162 @@ async fn responses_refuses_an_empty_pool_before_queueing_or_connecting_to_mcp() 
         assert!(prompt_sent(&seen).is_none());
     }
 }
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn a_scoped_response_checks_inline_and_replayed_tools_before_mcp_or_validation_errors() {
+    use smg_data_connector::{ResponseId, StoredResponse};
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::InferencePoolScope;
+
+    const MODEL: &str = "scoped-history/direct";
+    const FAST: &str = "scoped-history/fast";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(MODEL).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let scoped = tenant.clone().with_extension(Arc::new(scope));
+    for (tool, status, code) in [
+        (
+            json!({"type":"mcp", "server_label":"unconfigured"}),
+            StatusCode::FAILED_DEPENDENCY,
+            "connect_mcp_server_failed",
+        ),
+        (
+            json!({"type":"function", "name":"search", "parameters":{"type":"object"}, "allowed_callers":["programmatic"]}),
+            StatusCode::BAD_REQUEST,
+            "tool_not_supported",
+        ),
+    ] {
+        let inline = json!({"type":"additional_tools", "role":"developer", "tools":[tool]});
+        let message = json!({"role":"user", "content":"hi"});
+        let id = format!("resp_{code}");
+        let mut stored = StoredResponse::new(None);
+        stored.id = ResponseId::from(id.as_str());
+        stored.input = json!([inline, message]);
+        stored.raw_response = json!({"id":id, "store":true, "status":"completed", "output":[]});
+        ctx.response_storage
+            .store_response(stored)
+            .await
+            .expect("store a turn");
+        for mut request in [
+            json!({"model":FAST, "input":"hi", "tools":[tool]}),
+            json!({"model":FAST, "input":[inline, message]}),
+            json!({"model":FAST, "input":[{"type":"tool_search_output", "tools":[tool]}, message]}),
+            json!({"model":FAST, "input":"continue", "previous_response_id":id}),
+        ] {
+            for stream in [false, true] {
+                request["stream"] = json!(stream);
+                for (meta, expected_status, expected_code) in [
+                    (&tenant, status, code),
+                    (
+                        &scoped,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "inference_pool_unavailable",
+                    ),
+                ] {
+                    let body: ResponsesRequest = validated(request.clone()).await;
+                    let response = router.route_responses(None, meta, body, FAST).await;
+                    assert_eq!(response.status(), expected_status, "{request}");
+                    assert_eq!(
+                        error::extract_error_code_from_response(&response),
+                        expected_code,
+                        "{request}"
+                    );
+                    assert!(prompt_sent(&seen).is_none());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn unsupported_chat_and_responses_scopes_never_reserve_tenant_quota() {
+    use smg_worker::{
+        connection::backend_tls::BackendTlsPolicyConfig, inference_pool::InferencePoolKey,
+    };
+
+    use crate::{
+        rate_limit::RateLimitManager,
+        routers::inference_pool::{InferencePoolScope, PoolTlsContext},
+    };
+
+    #[derive(Default)]
+    struct Exhausted(AtomicUsize);
+
+    #[async_trait]
+    impl RateLimitBackend for Exhausted {
+        async fn reserve(&self, _request: ReserveRequest<'_>) -> ReserveOutcome {
+            self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            ReserveOutcome::Denied {
+                retry_after_secs: 1,
+            }
+        }
+        async fn settle_success(&self, _id: Uuid, _usage: UsageSettlement) {}
+        async fn close_reserved_only(&self, _id: Uuid) {}
+        async fn abandon(&self, _id: Uuid) {}
+    }
+
+    const MODEL: &str = "scoped-quota/direct";
+    let quota = Arc::new(Exhausted::default());
+    let mut ctx = grpc_ctx(regular_routing_mode()).await;
+    Arc::get_mut(&mut ctx)
+        .expect("unique context")
+        .rate_limit_manager = Some(Arc::new(RateLimitManager::new(quota.clone())));
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(MODEL)).await;
+    let tls = PoolTlsContext::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![],
+        use_well_known_roots: true,
+        sni_hostname: Some("backend.internal".to_owned()),
+        subject_alt_names: vec![],
+        client_identity: None,
+    })
+    .expect("tls context");
+    for (mode, policy, status, code) in [
+        (
+            Mode::PrefillDecode,
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unsupported_mode",
+        ),
+        (
+            Mode::Regular,
+            Some(Arc::new(tls)),
+            StatusCode::BAD_GATEWAY,
+            "backend_tls_unsupported",
+        ),
+    ] {
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let scope =
+            InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), policy);
+        let tenant =
+            TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+        let chat: ChatCompletionRequest =
+            validated(json!({"model":MODEL, "messages":[{"role":"user", "content":"hi"}]})).await;
+        let response = router
+            .route_chat(None, &tenant, Arc::new(chat), MODEL)
+            .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(error::extract_error_code_from_response(&response), code);
+        for stream in [false, true] {
+            let body: ResponsesRequest =
+                validated(json!({"model":MODEL,"input":"hi","stream":stream})).await;
+            let response = router.route_responses(None, &tenant, body, MODEL).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(error::extract_error_code_from_response(&response), code);
+        }
+    }
+    assert_eq!(quota.0.load(AtomicOrdering::SeqCst), 0);
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ResponsesRequest = validated(json!({"model":MODEL, "input":"hi"})).await;
+    let response = router.route_responses(None, &tenant, body, MODEL).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(quota.0.load(AtomicOrdering::SeqCst), 1);
+    assert!(prompt_sent(&seen).is_none());
+}

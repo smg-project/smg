@@ -20,7 +20,7 @@ use openai_protocol::{
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
     profile::ProviderProfile,
-    responses::{ResponseTool, ResponsesRequest},
+    responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
 };
@@ -59,7 +59,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, lora, openai_bridge, placement,
+            json_response, lora, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -248,6 +248,24 @@ impl GrpcRouter {
         response
     }
 
+    /// Only check availability for an early reply. Otherwise placement owns the decision,
+    /// including how Grand Central accounts for an empty pool.
+    fn check_scope_at_admission(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        model_id: &str,
+        early_reply: bool,
+    ) -> Result<(), Response> {
+        if early_reply {
+            self.pipeline
+                .check_inference_pool_scope(Some(tenant_meta), model_id)
+        } else if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            self.pipeline.check_pool_support(scope)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Resolve the route once. Keep the requested name until the chat context selects its wire.
     fn chat_request_for_pipeline(
         &self,
@@ -270,21 +288,16 @@ impl GrpcRouter {
                 .map(|_| served)
         });
         let provider = ProviderProfile::for_resolved_model(model_id, target);
-        if let Err(err) = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target)
+        let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
+        if let Err(refusal) =
+            self.check_scope_at_admission(tenant_meta, served, validation.is_err())
         {
-            // Scope outranks a new validation refusal. A valid request must still reach
-            // placement so Grand Central can account for an empty pool.
-            if let Err(refusal) = self
-                .pipeline
-                .check_inference_pool_scope(Some(tenant_meta), served)
-            {
-                const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
-                self.pipeline.record_request(ENDPOINT, served, body.stream);
-                self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
-                return Err(refusal);
-            }
-            return Err(openai_protocol::validated::validation_error_response(&err));
+            const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+            self.pipeline.record_request(ENDPOINT, served, body.stream);
+            self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
+            return Err(refusal);
         }
+        validation.map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
         let model_id_cloned = served.to_owned();
         Ok((body, model_id_cloned, provider))
     }
@@ -411,16 +424,11 @@ impl GrpcRouter {
                 return error::model_not_found(model_id);
             }
             let refused = refuse_tools_without_a_direct_caller(body.tools.as_deref());
-            // A foreground request without a gateway-managed tool can go to placement.
-            if scope_of_meta(Some(tenant_meta)).is_some()
-                && (refused.is_some() || needs_responses_preflight(responses_context, &body))
+            let queued = body.background == Some(true) && responses_context.background.enabled();
+            if let Err(response) =
+                self.check_scope_at_admission(tenant_meta, model_id, refused.is_some() || queued)
             {
-                if let Err(response) = self
-                    .pipeline
-                    .check_inference_pool_scope(Some(tenant_meta), model_id)
-                {
-                    return response;
-                }
+                return response;
             }
             if let Some(response) = refused {
                 return response;
@@ -1157,23 +1165,6 @@ impl RouterTrait for GrpcRouter {
     fn router_type(&self) -> &'static str {
         self.mode.router_type()
     }
-}
-
-/// Queueing and MCP setup can precede the first worker selection. A built-in with no
-/// configured server passes through to the model and needs no early check.
-fn needs_responses_preflight(ctx: &ResponsesContext, request: &ResponsesRequest) -> bool {
-    (request.background == Some(true) && ctx.background.enabled())
-        || request
-            .tools
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|tool| {
-                matches!(tool, ResponseTool::Mcp(_))
-                    || openai_bridge::builtin_type_for_response_tool(tool).is_some_and(|kind| {
-                        ctx.mcp_orchestrator.find_builtin_server(kind).is_some()
-                    })
-            })
 }
 
 /// Resolve a Responses request's model alias, for both the routing decisions

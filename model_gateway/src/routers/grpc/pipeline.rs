@@ -82,6 +82,7 @@ use crate::{
         error,
         inference_pool::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+            InferencePoolScope,
         },
     },
 };
@@ -360,15 +361,8 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
-    /// Check the admitted model only when a refusal or early reply would skip placement.
-    pub(super) fn check_inference_pool_scope(
-        &self,
-        tenant_meta: Option<&TenantRequestMeta>,
-        canonical_model_id: &str,
-    ) -> Result<(), Response> {
-        let Some(scope) = scope_of_meta(tenant_meta) else {
-            return Ok(());
-        };
+    /// Unsupported scopes never reach placement and must not reserve tenant quota.
+    pub(super) fn check_pool_support(&self, scope: &InferencePoolScope) -> Result<(), Response> {
         if self.mode != Mode::Regular {
             return Err(pool_unsupported_mode(format!(
                 "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
@@ -380,6 +374,19 @@ impl RequestPipeline {
                 "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
             )));
         }
+        Ok(())
+    }
+
+    /// Check the admitted model only when a refusal or early reply would skip placement.
+    pub(super) fn check_inference_pool_scope(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(tenant_meta) else {
+            return Ok(());
+        };
+        self.check_pool_support(scope)?;
         let snapshot = self
             .worker_registry
             .get_canonical_routing_snapshot(canonical_model_id);
