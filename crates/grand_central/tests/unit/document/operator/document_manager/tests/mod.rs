@@ -1327,3 +1327,114 @@ fn an_enforces_time_by_the_documents_size() {
         .expect("stdout");
     }
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_panicking_on_standing_hook_still_drains_built_new_keepers() {
+    use crate::{
+        engine::{Scorer, TieBand},
+        stages::Lifecycle,
+        tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct WatchingKeeper {
+        snapshot_seen: Arc<AtomicBool>,
+        unlocked_on_drain: Arc<AtomicBool>,
+        prepare_lock: Arc<Mutex<()>>,
+    }
+
+    impl Lifecycle for WatchingKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if matches!(change, Membership::Snapshot(_)) {
+                self.unlocked_on_drain
+                    .store(self.prepare_lock.try_lock().is_some(), Ordering::Release);
+                self.snapshot_seen.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Scorer for WatchingKeeper {
+        fn name(&self) -> &'static str {
+            "watching-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let snapshot_seen = Arc::new(AtomicBool::new(false));
+    let unlocked_on_drain = Arc::new(AtomicBool::new(false));
+    let prepare_lock = Arc::new(Mutex::new(()));
+    let mut catalog = StageRegistry::builtin();
+    let seen_ref = Arc::clone(&snapshot_seen);
+    let unlocked_ref = Arc::clone(&unlocked_on_drain);
+    let lock_ref = Arc::clone(&prepare_lock);
+    catalog
+        .scorer("watching-keeper", move || {
+            Box::new(WatchingKeeper {
+                snapshot_seen: Arc::clone(&seen_ref),
+                unlocked_on_drain: Arc::clone(&unlocked_ref),
+                prepare_lock: Arc::clone(&lock_ref),
+            })
+        })
+        .expect("free scorer name");
+
+    let store = Arc::new(MemoryStore::new());
+    let prep_lock = Arc::clone(&prepare_lock);
+    let door = DocumentManager::new(Arc::clone(&store), Arc::new(catalog), Vec::new()).preparing(
+        Box::new(move |_, commit| {
+            let _guard = prep_lock.lock();
+            commit()
+        }),
+    );
+
+    let document = br#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "score": ["watching-keeper"], "pick": "best" } },
+        "bindings": [{ "profile": "p" }]
+    }"#;
+
+    let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+        door.apply_notifying(
+            document.to_vec(),
+            Format::Json,
+            |_| None,
+            |published, spec| published.apply_admitted_deferred(spec, || true),
+            |_| {},
+            |_, _| panic!("on_standing hook panic"),
+        )
+    }));
+    assert!(caught.is_err(), "on_standing panic must unwind");
+    assert_eq!(
+        store.with_snapshot(|world| world.spec().generation()),
+        1,
+        "generation stays in force after on_standing panics"
+    );
+    assert!(
+        snapshot_seen.load(Ordering::Acquire),
+        "BuiltNew keeper must receive Membership::Snapshot even when on_standing panics"
+    );
+    assert_eq!(
+        *store.generations().borrow(),
+        1,
+        "generations watch must advance after on_standing panics so tell_keepers does not stall"
+    );
+    assert!(
+        unlocked_on_drain.load(Ordering::Acquire),
+        "preparing lock must be released before draining keepers during unwind"
+    );
+}

@@ -19,7 +19,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 use tracing::info;
 
-pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
+pub(super) use self::{
+    charged_here::{clear_taken_cached, pop_taken, push_taken},
+    found::UNCHARGED,
+};
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
@@ -1032,11 +1035,12 @@ impl Ticket {
     fn taken_up_else(&self, room: &(impl Room + ?Sized), until: Instant, seed: u64) {
         self.ended_else(room, TicketEnd::Turn, until);
         if self.counts == Counts::Listed {
+            let charged = self.filed_under != UNCHARGED;
             let carried = Carried {
                 seed,
                 waited: self.waited(until),
                 held_tokens: self.held_tokens,
-                under: Some(self.under),
+                under: Some(if charged { self.under } else { UNCHARGED }),
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
         }
@@ -2547,7 +2551,7 @@ impl Tickets {
         rooms: &impl Rooms,
         now: Instant,
     ) -> Admitted {
-        self.admit_with_aged(asked, room, rooms, now).0
+        self.admit_with_aged(asked, room, rooms, now, false).0
     }
 
     /// [`Self::admit`], also returning the removed ticket's booked-turn `(model, aged)` (if any),
@@ -2559,6 +2563,7 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
+        uncharged: bool,
     ) -> (Admitted, Option<TakenTicket>) {
         #[cfg(test)]
         tests::run_at_the_file();
@@ -2761,7 +2766,11 @@ impl Tickets {
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
-                        let word = found::filed_under(gateway, stated, under, asked.minted_under);
+                        let word = if uncharged {
+                            UNCHARGED
+                        } else {
+                            found::filed_under(gateway, stated, under, asked.minted_under)
+                        };
                         (under, word, 0, asked.held_tokens, false)
                     },
                     |paid| {
@@ -3100,6 +3109,9 @@ impl Tickets {
                 return;
             };
             ticket.under = charged_under;
+            if charged_under == UNCHARGED {
+                ticket.filed_under = UNCHARGED;
+            }
             if in_force < file.under {
                 return;
             }
@@ -3274,10 +3286,15 @@ impl Tickets {
     /// tokens since the charge.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         self.turned_charged(id, model, pools)
-            .map(|(under, _)| under)
+            .map(|(under, ..)| under)
     }
 
-    pub(crate) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+    pub(crate) fn turned_charged(
+        &self,
+        id: u64,
+        model: &str,
+        pools: u8,
+    ) -> Option<(u64, u32, bool)> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
             return file.charged_here.turned_charged(id, model, pools);
@@ -3285,7 +3302,8 @@ impl Tickets {
         let own = matches!(ticket.stands, Stands::Turned(..))
             && *ticket.model == *model
             && ticket.pools == pools;
-        own.then_some((ticket.under, ticket.charged_cached))
+        let charged = ticket.filed_under != UNCHARGED;
+        own.then_some((ticket.under, ticket.charged_cached, charged))
     }
 
     pub(crate) fn charged_cached(&self, id: u64, cached: u32) {

@@ -57,7 +57,7 @@ mod signals;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
-pub(super) use interleaved::run_the_crossing_step;
+pub(super) use interleaved::{run_the_crossing_step, run_the_stated_step, run_the_wait_step};
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
@@ -4005,6 +4005,221 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
 }
 
 #[test]
+fn admission_prompt_size_needs_propagate_to_bound_phases() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::view::Phase,
+        stages::StageRegistry,
+    };
+
+    let stages = StageRegistry::builtin().holding_requests();
+    let parse = |json: &str| {
+        let document: PolicySpec = serde_json::from_str(json).expect("a policy spec");
+        AppliedSpec::validate_in(&document, &stages, &[]).expect("a valid policy spec")
+    };
+    let sizes = |spec: &AppliedSpec| {
+        let engine = spec.engine();
+        (
+            spec.needs().prompt_size,
+            engine.needs_for_phase(Phase::Single).prompt_size,
+            engine.needs_for_phase(Phase::Prefill).prompt_size,
+            engine.needs_for_phase(Phase::Decode).prompt_size,
+        )
+    };
+
+    let pair_prefill_uncached = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_prefill_uncached),
+        (true, false, true, true),
+        "prefill sent.uncached_tokens needs prompt size on pair phases"
+    );
+
+    let pair_decode_uncached = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_decode_uncached),
+        (true, false, true, true),
+        "decode sent.uncached_tokens needs prompt size on pair phases"
+    );
+
+    let pair_rate_limit_tokens = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"rate_limits":[{"by":"admission","tokens_per_minute":1000,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_rate_limit_tokens),
+        (true, false, true, true),
+        "token rate limits need prompt size on pair phases"
+    );
+
+    for (order, metric, expected) in [
+        ("smallest-first", "sent.requests", (true, false, true, true)),
+        ("first-fit", "sent.tokens", (true, false, true, true)),
+        ("best-fit", "sent.tokens", (true, false, true, true)),
+        ("first-fit", "sent.requests", (false, false, false, false)),
+        ("best-fit", "sent.requests", (false, false, false, false)),
+    ] {
+        let pair_ordered = parse(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"gate":{{"load_limits":{{"decode":[{{"limit":1,"metrics":[{{"name":"{metric}"}}]}}]}},
+                    "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                        "queues":[{{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"{order}"}}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
+        ));
+        assert_eq!(
+            sizes(&pair_ordered),
+            expected,
+            "{order} with {metric} on pd-pair"
+        );
+    }
+
+    let pair_matched_second = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_matched_second),
+        (true, false, true, true),
+        "request-matched binding ahead of an admitted pair binding keeps pair prompt_size"
+    );
+
+    let pair_fifo = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"order":"fifo"}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_fifo),
+        (false, false, false, false),
+        "fifo with sent.requests needs no prompt size"
+    );
+
+    let pair_count_only = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"count-only","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_count_only),
+        (false, false, false, false),
+        "count-only scheduler queues hold nothing and need no prompt size"
+    );
+
+    let quiet_pair_over_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_sized_single),
+        (true, true, false, false),
+        "a single-only sized admission behind a catch-all pd-pair binding leaves pair phases unsized"
+    );
+
+    let quiet_pair_over_matched_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_matched_sized_single),
+        (true, true, false, false),
+        "request-matched single admission behind an unconditional wildcard pair leaves pair phases unsized"
+    );
+
+    let conditional_then_quiet_pair_over_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&conditional_then_quiet_pair_over_sized_single),
+        (true, true, false, false),
+        "fallthrough past a conditional pair stops at the unconditional wildcard pair"
+    );
+
+    let quiet_pair_over_matched_sized_pair = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_matched_sized_pair),
+        (true, false, false, false),
+        "request-matched pair admission behind an unconditional wildcard pair leaves pair phases unsized"
+    );
+}
+
+#[test]
 fn request_room_rejects_oversized_request_during_restate_window() {
     use std::sync::{atomic::Ordering::SeqCst, Barrier};
 
@@ -4067,6 +4282,359 @@ fn request_room_rejects_oversized_request_during_restate_window() {
         Some(true),
         "worker with 600 live tokens must refuse 500-token request during restate window"
     );
+}
+
+#[test]
+fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizing() {
+    use crate::{
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::framework::{Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .stating_tenants()
+        .naming_profiles();
+    let parse = |json: &str| {
+        let document: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("spec validates")
+    };
+
+    for (label, json, expected) in [
+        (
+            "prefill sent.tokens enforced",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill sent.tokens count-only",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"mode":"count-only","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill sent.uncached_tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill least-cost sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "scored":{"filter":["healthy"],"score":[{"least-cost":{"terms":{"sent.tokens":1.0}}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"scored","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill has-room sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "hr":{"filter":["healthy",{"has-room":{"used":{"sent.tokens":1.0},"capacity_per_worker":1000}}],"pick":"round-robin"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"hr","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill override allowed with sent.tokens profile",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "scored":{"filter":["healthy"],"score":[{"least-cost":{"terms":{"sent.tokens":1.0}}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"override":"allowed"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "decode sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"decode":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "decode sent.uncached_tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "prefill smallest-first over sent.requests",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "pair token rate limit",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"rate_limits":[{"by":"admission","tokens_per_minute":1000}]}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "prefill prefix-affinity with least-cost sent.requests",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "ca":{"filter":["healthy"],"score":[
+                        {"prefix-affinity":{"source":"predictor","threshold":0.5}},
+                        {"least-cost":{"terms":{"sent.requests":1.0}}}
+                    ],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"ca","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "prefill has-room request.prompt_tokens and sent.requests",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "hr":{"filter":["healthy",{"has-room":{"used":{"request.prompt_tokens":1.0,"sent.requests":1.0},"capacity_per_worker":1000}}],"pick":"round-robin"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"hr","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+        (
+            "unreachable prefill sent.tokens behind unconditional wildcard pair",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{"headers":["x-tier"]},
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                    {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+                ]}"#,
+            false,
+        ),
+        (
+            "conditional wildcard pair falls through to prefill sent.tokens",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{"headers":["x-tier"]},
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                    "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                        "queues":[{"size":4,"timeout_ms":60000}]}}},
+                "bindings":[
+                    {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill bucket parameterized",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":[{"bucket":{"abs_threshold":64,"rel_threshold":1.5,"adjust_interval_s":60}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill bucket bare",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "decode bucket only",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"bucketed"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            parse(json).engine().sizes_prefill_sends(),
+            expected,
+            "{label}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct LeaseSizedScorer {
+        name: &'static str,
+        hears_lease: bool,
+    }
+    impl Lifecycle for LeaseSizedScorer {
+        fn hears(&self) -> EventSet {
+            if self.hears_lease {
+                EventSet::NONE.with(EventKind::Issued)
+            } else {
+                EventSet::NONE
+            }
+        }
+    }
+    impl Scorer for LeaseSizedScorer {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                prompt_size: true,
+                ..Needs::default()
+            }
+        }
+    }
+
+    let mut host_catalog = StageRegistry::builtin();
+    host_catalog
+        .scorer("hears_sized", || {
+            Box::new(LeaseSizedScorer {
+                name: "hears_sized",
+                hears_lease: true,
+            })
+        })
+        .expect("free scorer name");
+    host_catalog
+        .scorer("quiet_sized", || {
+            Box::new(LeaseSizedScorer {
+                name: "quiet_sized",
+                hears_lease: false,
+            })
+        })
+        .expect("free scorer name");
+    for (label, scorer_name, expected) in [
+        (
+            "host scorer hearing lease with prompt_size",
+            "hears_sized",
+            true,
+        ),
+        (
+            "host scorer with prompt_size and no lease events",
+            "quiet_sized",
+            false,
+        ),
+    ] {
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "custom":{{"filter":["healthy"],"score":["{scorer_name}"],"pick":"best"}},
+                    "p":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"custom","decode":"p"}}}},
+                    {{"match":{{"model":"*"}},"profile":"p"}}
+                ]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        let spec = AppliedSpec::validate_in(&document, &host_catalog, &[]).expect("spec validates");
+        assert_eq!(spec.engine().sizes_prefill_sends(), expected, "{label}");
+    }
 }
 
 #[test]

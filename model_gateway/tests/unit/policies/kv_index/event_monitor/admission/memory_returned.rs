@@ -197,6 +197,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 applied: last,
                 replay_pending: true,
                 degraded: false,
+                publisher_incarnation: 0,
             }),
             "cycle {cycle}: reconnect before unrecovered gap must keep replay pending"
         );
@@ -265,6 +266,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 applied: gap_seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -368,6 +370,7 @@ fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
                 applied: 1,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -447,6 +450,7 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
             applied: 11,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
