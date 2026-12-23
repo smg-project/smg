@@ -198,8 +198,12 @@ impl Duty for EdgeDuty {
         // The in-flight guard is held for the response body's lifetime: streaming handlers return
         // at once, and the guard is what `wait_for_drain()` and the age histogram observe.
         let progress = BodyProgress::new(&response);
-        let preempt_stream = PreemptStreamKind::of(&response, outcome.path());
         let duties = BodyDuties::take(&mut response);
+        let preempt_stream = if duties.placed.is_some() {
+            PreemptStreamKind::of(&response, outcome.path())
+        } else {
+            PreemptStreamKind::None
+        };
         let head_at = duties.head_at.unwrap_or_else(clock_now);
         Metrics::record_http_duration(
             method,

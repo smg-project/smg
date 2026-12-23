@@ -531,31 +531,67 @@ async fn a_stream_put_out_behind_the_head_of_a_fallible_path_emits_policy_preemp
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stream_put_out_ahead_of_a_ready_first_frame_emits_policy_preempted_error() {
-    let (registry, policies) = under_always();
-    let mut worker = None;
-    let work = async {
-        let hold = RequestHold::default();
-        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
-        let (frames, head) = stream_over(placed.expect("the load limit has room"));
-        worker = Some(frames);
-        head
-    };
-    let head = watched(&policies, work).await;
-    let worker = worker.expect("the work ran");
-    let mut body = at_the_edge(head).into_body();
-    let turning = arrival(&registry, &policies);
-    let first = Bytes::from_static(b"data: 1\n\n");
-    worker.send(Ok(first)).await.expect("the body's end stands");
-    let event = body
-        .frame()
-        .await
-        .expect("policy_preempted frame")
-        .expect("ok frame");
-    assert_policy_preempted_sse_frame(event.data_ref().expect("data frame"));
-    assert!(body.frame().await.is_none(), "no [DONE] after error");
-    placed_at_its_turn(turning, &registry, &policies).await;
+#[test]
+fn a_stream_put_out_ahead_of_a_ready_first_frame_emits_policy_preempted_error() {
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
+    let rendered = run_with_metrics(|| async {
+        let (registry, policies) = under_always();
+        let mut worker = None;
+        let work = async {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                "m",
+                metrics_labels::ENDPOINT_CHAT,
+                "true",
+            );
+            let hold = RequestHold::default();
+            let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+            let (frames, head) = stream_over(placed.expect("the load limit has room"));
+            worker = Some(frames);
+            Metrics::record_router_duration(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                "m",
+                metrics_labels::ENDPOINT_CHAT,
+                Duration::from_millis(5),
+            );
+            head
+        };
+        let head = watched(&policies, work).await;
+        let worker = worker.expect("the work ran");
+        let mut body = at_the_edge(head).into_body();
+        let turning = arrival(&registry, &policies);
+        let first = Bytes::from_static(b"data: 1\n\n");
+        worker.send(Ok(first)).await.expect("the body's end stands");
+        let event = body
+            .frame()
+            .await
+            .expect("policy_preempted frame")
+            .expect("ok frame");
+        assert_policy_preempted_sse_frame(event.data_ref().expect("data frame"));
+        assert!(body.frame().await.is_none(), "no [DONE] after error");
+        placed_at_its_turn(turning, &registry, &policies).await;
+    });
+
+    let http_rows = metric_lines(&rendered, "smg_http_responses_total{");
+    assert_eq!(http_rows.len(), 1, "{http_rows:?}\n{rendered}");
+    assert!(http_rows[0].contains(r#"status_code="200""#));
+    assert!(http_rows[0].contains(r#"error_code="stream_error""#));
+    assert!(http_rows[0].ends_with(" 1"));
+
+    let router_err = metric_lines(&rendered, "smg_router_request_errors_total{");
+    assert_eq!(router_err.len(), 1, "{router_err:?}\n{rendered}");
+    assert!(router_err[0].contains(r#"error_type="unavailable""#));
+    assert!(router_err[0].contains(r#"reason="overload_shed""#));
+    assert!(router_err[0].ends_with(" 1"));
+    assert!(
+        !rendered.contains("smg_router_request_duration_seconds"),
+        "preempted stream must not record success duration:\n{rendered}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1066,6 +1102,22 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
+    run_with_metrics_mode(true, scenario)
+}
+
+fn run_with_metrics_live<F, Fut>(scenario: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    run_with_metrics_mode(false, scenario)
+}
+
+fn run_with_metrics_mode<F, Fut>(start_paused: bool, scenario: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -1073,7 +1125,7 @@ where
     ::metrics::with_local_recorder(&recorder, || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .start_paused(true)
+            .start_paused(start_paused)
             .build()
             .expect("runtime");
         rt.block_on(scenario());
@@ -1245,15 +1297,33 @@ fn http_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_wor
         metric_lines(&rendered, "smg_worker_errors_total{").is_empty(),
         "preemption must not record worker errors:\n{rendered}"
     );
+    assert!(
+        !rendered.contains("smg_router_request_duration_seconds"),
+        "post-head preemption must not record success duration:\n{rendered}"
+    );
 }
 
 #[test]
 fn grpc_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_worker_breaker() {
     use axum::{http::Request, routing::post, Router};
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+    use llm_tokenizer::{traits::Tokenizer, MockTokenizer};
+    use openai_protocol::{
+        chat::ChatCompletionRequest,
+        model_card::ModelCard,
+        worker::{ConnectionMode, RuntimeType},
+    };
+    use smg_grpc_client::{
+        codec::SizedProstCodec,
+        vllm_engine::{proto, AbortOnDropStream, VllmEngineClient},
+    };
     use smg_worker::{
-        health::circuit_breaker::CircuitBreakerConfig, identity::basic::Worker,
+        health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::{Worker, WorkerType},
         test_support::no_health_check,
     };
+    use tonic::codec::Codec;
     use tower::ServiceExt;
 
     use crate::{
@@ -1264,12 +1334,21 @@ fn grpc_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_wor
         },
         routers::grpc::{
             backend_client::BasicWorkerBuilder,
-            common::responses::{build_sse_response_driven, driven_channel, ReadingEnd},
+            context::{DispatchMetadata, ExecutionResult, LoadGuards, WorkerSelection},
+            proto_wrapper::ProtoStream,
+            regular::streaming::StreamingProcessor,
+            spec::ChatResponseSpec,
+            test_engine::mock_engine,
+            utils::StreamSource,
         },
     };
 
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:9002")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
             .circuit_breaker_config(CircuitBreakerConfig {
                 failure_threshold: 1,
                 ..Default::default()
@@ -1278,20 +1357,35 @@ fn grpc_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_wor
             .build(),
     );
     let worker_check = Arc::clone(&worker);
-    let rendered = run_with_metrics(move || async move {
-        let (registry, policies) = with_the_right();
-        let client_closed = Arc::new(AtomicBool::new(false));
-        let client_closed_task = Arc::clone(&client_closed);
+    let rendered = run_with_metrics_live(move || async move {
+        let registry = Arc::new(WorkerRegistry::new());
+        registry
+            .register(Arc::clone(&worker))
+            .expect("worker registers");
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        policies.set_engine(engine_under(
+            &registry,
+            &banded_spec(serde_json::json!({ "can_preempt": true })),
+        ));
+
+        let (url, server) = mock_engine(MODEL).await;
+        let client = VllmEngineClient::connect(&url)
+            .await
+            .expect("connect mock engine");
+        let (frame_tx, frame_rx) = mpsc::channel::<Result<Frame<Bytes>, tonic::Status>>(1);
+        let frame_rx = Arc::new(std::sync::Mutex::new(Some((frame_rx, client))));
+
         let app = Router::new()
             .route(
                 "/v1/chat/completions",
                 post({
                     let registry = Arc::clone(&registry);
                     let policies = policies.clone();
+                    let frame_rx = Arc::clone(&frame_rx);
                     move || {
                         let registry = Arc::clone(&registry);
                         let policies = policies.clone();
-                        let client_closed = Arc::clone(&client_closed_task);
+                        let (rx, client) = frame_rx.lock().expect("rx").take().expect("once");
                         async move {
                             let inner_policies = policies.clone();
                             watched(&policies, async move {
@@ -1299,25 +1393,77 @@ fn grpc_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_wor
                                     metrics_labels::ROUTER_GRPC,
                                     metrics_labels::BACKEND_REGULAR,
                                     metrics_labels::CONNECTION_GRPC,
-                                    "m",
+                                    MODEL,
                                     metrics_labels::ENDPOINT_CHAT,
                                     "true",
                                 );
                                 let hold = RequestHold::default();
                                 let placed = ask_as(&registry, &inner_policies, ("", UNDER), &hold)
                                     .expect("placed");
-                                let (tx, rx) = driven_channel();
-                                let reading = Box::pin(async move {
-                                    tx.closed().await;
-                                    client_closed.store(true, Ordering::Release);
-                                    ReadingEnd::Complete
-                                });
-                                let response = build_sse_response_driven(reading, rx, placed);
+                                assert_eq!(placed.worker().url(), "grpc://127.0.0.1:9002");
+                                let selection = WorkerSelection::Single { worker: placed };
+                                let load_guards = LoadGuards::new(&selection, None);
+                                let dispatch = DispatchMetadata {
+                                    request_id: "chatcmpl-preempt-grpc".to_string(),
+                                    model: MODEL.to_string(),
+                                    created: 1,
+                                    weight_version: None,
+                                    selection: None,
+                                };
+                                let source = StreamSource::new(
+                                    Some(&selection),
+                                    &dispatch,
+                                    metrics_labels::ENDPOINT_CHAT,
+                                );
+                                let mut codec = SizedProstCodec::<
+                                    Box<proto::GenerateResponse>,
+                                    Box<proto::GenerateResponse>,
+                                >::default();
+                                let streaming = tonic::Streaming::new_response(
+                                    codec.decoder(),
+                                    StreamBody::new(ReceiverStream::new(rx)),
+                                    StatusCode::OK,
+                                    None,
+                                    None,
+                                );
+                                let stream = ProtoStream::Vllm(
+                                    AbortOnDropStream::new(
+                                        streaming,
+                                        dispatch.request_id.clone(),
+                                        client,
+                                    )
+                                    .with_release_drain_bound(Duration::from_millis(50)),
+                                );
+                                let chat_req: ChatCompletionRequest =
+                                    serde_json::from_value(serde_json::json!({
+                                        "model": MODEL,
+                                        "messages": [],
+                                        "stream": true,
+                                    }))
+                                    .expect("chat request");
+                                let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+                                let response = Arc::new(StreamingProcessor::new(
+                                    metrics_labels::BACKEND_REGULAR,
+                                ))
+                                .process_streaming_response(
+                                    ExecutionResult::Single {
+                                        stream,
+                                        dispatch_start: Instant::now(),
+                                    },
+                                    ChatResponseSpec::from(&chat_req),
+                                    dispatch,
+                                    tokenizer,
+                                    false,
+                                    None,
+                                    Some(load_guards),
+                                    source,
+                                )
+                                .await;
                                 Metrics::record_router_duration(
                                     metrics_labels::ROUTER_GRPC,
                                     metrics_labels::BACKEND_REGULAR,
                                     metrics_labels::CONNECTION_GRPC,
-                                    "m",
+                                    MODEL,
                                     metrics_labels::ENDPOINT_CHAT,
                                     Duration::from_millis(5),
                                 );
@@ -1360,11 +1506,13 @@ fn grpc_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_wor
             turning
         };
         assert!(body.frame().await.is_none(), "no [DONE] after error");
-        until("gRPC reading observes channel close", || {
-            client_closed.load(Ordering::Acquire)
+        until("gRPC reading drops upstream stream", || {
+            frame_tx.is_closed()
         })
         .await;
+        tokio::task::yield_now().await;
         placed_at_its_turn(turning, &registry, &policies).await;
+        server.abort();
     });
 
     assert!(
@@ -1387,6 +1535,10 @@ fn grpc_stream_preempted_after_200_head_emits_policy_preempted_and_preserves_wor
     assert!(
         metric_lines(&rendered, "smg_worker_errors_total{").is_empty(),
         "preemption must not record worker errors:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("smg_router_request_duration_seconds"),
+        "post-head preemption must not record success duration:\n{rendered}"
     );
 }
 
@@ -1751,4 +1903,511 @@ fn keep_alive_non_sse_errored_head_and_empty_frame_edge_cases_under_post_head_pr
     let http_rows = metric_lines(&rendered, "smg_http_responses_total{");
     assert_eq!(http_rows.len(), 1, "{http_rows:?}");
     assert!(http_rows[0].contains(r#"error_code="stream_error""#));
+}
+
+#[test]
+fn a_stream_closed_by_worker_after_preemption_still_emits_policy_preempted() {
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
+    let rendered = run_with_metrics(|| async {
+        let (registry, policies) = with_the_right();
+        let mut worker = None;
+        let work = async {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                MODEL,
+                metrics_labels::ENDPOINT_CHAT,
+                "true",
+            );
+            let hold = RequestHold::default();
+            let placed = ask_as(&registry, &policies, ("", UNDER), &hold).expect("placed");
+            let (frames, head) = stream_over(placed);
+            worker = Some(frames);
+            Metrics::record_router_duration(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                MODEL,
+                metrics_labels::ENDPOINT_CHAT,
+                Duration::from_millis(5),
+            );
+            head
+        };
+        let head = watched(&policies, work).await;
+        let worker = worker.expect("worker");
+        let mut body = at_the_edge(head).into_body();
+        let turning = {
+            let mut frame = pin!(body.frame());
+            let (parked, _) = poll_noting(frame.as_mut());
+            assert!(parked.is_pending());
+            let turning = arrival(&registry, &policies);
+            drop(worker);
+            let event = frame
+                .await
+                .expect("preemption before EOF must emit policy_preempted, not clean EOF")
+                .expect("ok frame");
+            assert_policy_preempted_sse_frame(event.data_ref().expect("data"));
+            turning
+        };
+        assert!(body.frame().await.is_none());
+        placed_at_its_turn(turning, &registry, &policies).await;
+    });
+
+    let http_rows = metric_lines(&rendered, "smg_http_responses_total{");
+    assert_eq!(http_rows.len(), 1, "{http_rows:?}\n{rendered}");
+    assert!(http_rows[0].contains(r#"status_code="200""#));
+    assert!(http_rows[0].contains(r#"error_code="stream_error""#));
+
+    let router_err = metric_lines(&rendered, "smg_router_request_errors_total{");
+    assert_eq!(router_err.len(), 1, "{router_err:?}\n{rendered}");
+    assert!(router_err[0].contains(r#"reason="overload_shed""#));
+    assert!(
+        !rendered.contains("smg_router_request_duration_seconds"),
+        "preempted stream must not record success duration:\n{rendered}"
+    );
+}
+
+#[test]
+fn responses_stream_preempted_after_200_head_emits_typed_responses_error_event() {
+    use axum::{http::Request, routing::post, Router};
+    use tower::ServiceExt;
+
+    use crate::{
+        middleware::HttpMetricsLayer,
+        observability::{
+            inflight_tracker::InFlightRequestTracker,
+            metrics::{metrics_labels, Metrics},
+        },
+    };
+
+    let rendered = run_with_metrics(|| async {
+        let (registry, policies) = with_the_right();
+        let keep_tx = Arc::new(std::sync::Mutex::new(None));
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                post({
+                    let registry = Arc::clone(&registry);
+                    let policies = policies.clone();
+                    let keep_tx = Arc::clone(&keep_tx);
+                    move || {
+                        let registry = Arc::clone(&registry);
+                        let policies = policies.clone();
+                        let keep_tx = Arc::clone(&keep_tx);
+                        async move {
+                            let inner_policies = policies.clone();
+                            watched(&policies, async move {
+                                Metrics::record_router_request(
+                                    metrics_labels::ROUTER_HTTP,
+                                    metrics_labels::BACKEND_REGULAR,
+                                    metrics_labels::CONNECTION_HTTP,
+                                    MODEL,
+                                    metrics_labels::ENDPOINT_RESPONSES,
+                                    "true",
+                                );
+                                let hold = RequestHold::default();
+                                let placed = ask_as(&registry, &inner_policies, ("", UNDER), &hold)
+                                    .expect("placed");
+                                let (tx, response) = stream_over(placed);
+                                *keep_tx.lock().expect("tx") = Some(tx);
+                                Metrics::record_router_duration(
+                                    metrics_labels::ROUTER_HTTP,
+                                    metrics_labels::BACKEND_REGULAR,
+                                    metrics_labels::CONNECTION_HTTP,
+                                    MODEL,
+                                    metrics_labels::ENDPOINT_RESPONSES,
+                                    Duration::from_millis(5),
+                                );
+                                response
+                            })
+                            .await
+                        }
+                    }
+                }),
+            )
+            .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let turning = {
+            let mut frame = pin!(body.frame());
+            let (parked, wake) = poll_noting(frame.as_mut());
+            assert!(parked.is_pending());
+            let turning = arrival(&registry, &policies);
+            until("put-out wakes Responses stream", || wake.woken()).await;
+            let (ended, _) = poll_noting(frame.as_mut());
+            let Poll::Ready(Some(Ok(event))) = ended else {
+                panic!("expected typed Responses error SSE frame");
+            };
+            let text = std::str::from_utf8(event.data_ref().expect("data")).expect("utf-8");
+            assert!(!text.contains("[DONE]"), "{text:?}");
+            let data = text
+                .strip_prefix("data: ")
+                .and_then(|rest| rest.strip_suffix("\n\n"))
+                .unwrap_or_else(|| panic!("expected Responses SSE data frame, got {text:?}"));
+            let value: serde_json::Value = serde_json::from_str(data).expect("valid JSON");
+            assert_eq!(value["type"], "error", "{value}");
+            assert_eq!(value["code"], PREEMPTED_CODE, "{value}");
+            assert_eq!(value["message"], PREEMPTED_MESSAGE, "{value}");
+            assert!(value["param"].is_null(), "{value}");
+            assert_eq!(value["sequence_number"], 0, "{value}");
+            turning
+        };
+        assert!(body.frame().await.is_none());
+        drop(keep_tx);
+        placed_at_its_turn(turning, &registry, &policies).await;
+    });
+
+    let http_rows = metric_lines(&rendered, "smg_http_responses_total{");
+    assert_eq!(http_rows.len(), 1, "{http_rows:?}\n{rendered}");
+    assert!(http_rows[0].contains(r#"path="/v1/responses""#));
+    assert!(http_rows[0].contains(r#"status_code="200""#));
+    assert!(http_rows[0].contains(r#"error_code="stream_error""#));
+
+    let router_err = metric_lines(&rendered, "smg_router_request_errors_total{");
+    assert_eq!(router_err.len(), 1, "{router_err:?}\n{rendered}");
+    assert!(router_err[0].contains(r#"endpoint="responses""#));
+    assert!(router_err[0].contains(r#"reason="overload_shed""#));
+    assert!(
+        !rendered.contains("smg_router_request_duration_seconds"),
+        "preempted Responses stream must not record success duration:\n{rendered}"
+    );
+}
+
+#[test]
+fn upstream_cut_racing_post_head_preemption_records_one_router_error_and_preserves_worker_diagnostics(
+) {
+    use axum::{http::Request, routing::post, Router};
+    use http::{header::CONTENT_TYPE, HeaderMap};
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::Worker,
+        test_support::{no_health_check, RefusedAddress},
+    };
+    use tower::ServiceExt;
+
+    use crate::{
+        middleware::HttpMetricsLayer,
+        observability::{
+            inflight_tracker::InFlightRequestTracker,
+            metrics::{metrics_labels, Metrics},
+        },
+        routers::{
+            grpc::{
+                backend_client::BasicWorkerBuilder,
+                context::{DispatchMetadata, WorkerSelection},
+                utils::{StreamFailure, StreamSource},
+            },
+            http::{
+                stream_failure::RelaySource,
+                stream_relay::{relay_streaming_body, ChunkMode, Relay},
+            },
+        },
+        server::http_client_builder,
+    };
+
+    // 1. HTTP relay upstream error recorded before EdgeBody commits under post-head preemption.
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9003")
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .health_config(no_health_check())
+            .build(),
+    );
+    let worker_check = Arc::clone(&worker);
+    let rendered = run_with_metrics_live(move || async move {
+        let refused = RefusedAddress::reserve();
+        let reqwest_err = http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(format!("http://{}/v1/chat/completions", refused.addr()))
+            .send()
+            .await
+            .expect_err("connection refused");
+
+        let (registry, policies) = with_the_right();
+        let (upstream_tx, upstream_rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(1);
+        let upstream_rx = Arc::new(std::sync::Mutex::new(Some(upstream_rx)));
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post({
+                    let registry = Arc::clone(&registry);
+                    let policies = policies.clone();
+                    let worker = Arc::clone(&worker);
+                    let upstream_rx = Arc::clone(&upstream_rx);
+                    move || {
+                        let registry = Arc::clone(&registry);
+                        let policies = policies.clone();
+                        let worker = Arc::clone(&worker);
+                        let rx = upstream_rx.lock().expect("rx").take().expect("once");
+                        async move {
+                            let inner_policies = policies.clone();
+                            watched(&policies, async move {
+                                Metrics::record_router_request(
+                                    metrics_labels::ROUTER_HTTP,
+                                    metrics_labels::BACKEND_REGULAR,
+                                    metrics_labels::CONNECTION_HTTP,
+                                    MODEL,
+                                    metrics_labels::ENDPOINT_CHAT,
+                                    "true",
+                                );
+                                let hold = RequestHold::default();
+                                let placed = ask_as(&registry, &inner_policies, ("", UNDER), &hold)
+                                    .expect("placed");
+                                let mut headers = HeaderMap::new();
+                                headers.insert(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                );
+                                let guard = placed.guard_keeping_end(None);
+                                let end = RequestEnd::of(&guard);
+                                let response = relay_streaming_body(
+                                    ReceiverStream::new(rx),
+                                    Relay {
+                                        status: StatusCode::OK,
+                                        upstream_sse: true,
+                                        source: RelaySource::new(
+                                            MODEL,
+                                            "/v1/chat/completions",
+                                            Arc::clone(&worker),
+                                        ),
+                                        guard,
+                                        end,
+                                        headers,
+                                        mode: ChunkMode::Plain,
+                                        usage: None,
+                                    },
+                                );
+                                Metrics::record_router_duration(
+                                    metrics_labels::ROUTER_HTTP,
+                                    metrics_labels::BACKEND_REGULAR,
+                                    metrics_labels::CONNECTION_HTTP,
+                                    MODEL,
+                                    metrics_labels::ENDPOINT_CHAT,
+                                    Duration::from_millis(5),
+                                );
+                                response
+                            })
+                            .await
+                        }
+                    }
+                }),
+            )
+            .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let mut body = response.into_body();
+        // Upstream cuts and runs RelaySource::account before preemption wins and EdgeBody polls.
+        upstream_tx.send(Err(reqwest_err)).await.expect("send err");
+        until("relay records worker breaker failure", || {
+            !worker_check.circuit_breaker_can_execute()
+        })
+        .await;
+
+        let turning = arrival(&registry, &policies);
+        let event = body
+            .frame()
+            .await
+            .expect("policy_preempted frame")
+            .expect("ok frame");
+        assert_policy_preempted_sse_frame(event.data_ref().expect("data"));
+        assert!(body.frame().await.is_none());
+        placed_at_its_turn(turning, &registry, &policies).await;
+    });
+
+    let router_err = metric_lines(&rendered, "smg_router_request_errors_total{");
+    assert_eq!(
+        router_err.len(),
+        1,
+        "upstream cut racing preemption must record one router error, not two: {router_err:?}\n{rendered}"
+    );
+    assert!(router_err[0].ends_with(" 1"), "{router_err:?}");
+    let worker_err = metric_lines(&rendered, "smg_worker_errors_total{");
+    assert_eq!(
+        worker_err.len(),
+        1,
+        "worker error diagnostics must stay intact: {worker_err:?}\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("smg_router_request_duration_seconds"),
+        "preempted stream must not record success duration:\n{rendered}"
+    );
+
+    // 2. gRPC StreamSource upstream failure racing post-head preemption records one router error.
+    let grpc_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9004")
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .health_config(no_health_check())
+            .build(),
+    );
+    let grpc_worker_check = Arc::clone(&grpc_worker);
+    let rendered = run_with_metrics(move || async move {
+        let (registry, policies) = with_the_right();
+        let source_slot = Arc::new(std::sync::Mutex::new(None));
+        let mut frames_tx = None;
+        let head = watched(&policies, async {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_GRPC,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_GRPC,
+                MODEL,
+                metrics_labels::ENDPOINT_CHAT,
+                "true",
+            );
+            let hold = RequestHold::default();
+            let placed = ask_as(&registry, &policies, ("", UNDER), &hold).expect("placed");
+            let selection = WorkerSelection::Single {
+                worker: Arc::clone(&grpc_worker).into(),
+            };
+            let dispatch = DispatchMetadata {
+                request_id: "chatcmpl-race-grpc".to_string(),
+                model: MODEL.to_string(),
+                created: 1,
+                weight_version: None,
+                selection: None,
+            };
+            *source_slot.lock().expect("slot") = Some(StreamSource::new(
+                Some(&selection),
+                &dispatch,
+                metrics_labels::ENDPOINT_CHAT,
+            ));
+            let (tx, head) = stream_over(placed);
+            frames_tx = Some(tx);
+            Metrics::record_router_duration(
+                metrics_labels::ROUTER_GRPC,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_GRPC,
+                MODEL,
+                metrics_labels::ENDPOINT_CHAT,
+                Duration::from_millis(5),
+            );
+            head
+        })
+        .await;
+        let source = source_slot.lock().expect("slot").take().expect("source");
+        let _frames_tx = frames_tx.expect("tx");
+        let mut body = at_the_edge(head).into_body();
+        let turning = {
+            let mut frame = pin!(body.frame());
+            let (parked, wake) = poll_noting(frame.as_mut());
+            assert!(parked.is_pending());
+            let turning = arrival(&registry, &policies);
+            until("put-out wakes gRPC stream", || wake.woken()).await;
+            let (ended, _) = poll_noting(frame.as_mut());
+            let Poll::Ready(Some(Ok(event))) = ended else {
+                panic!("expected policy_preempted frame");
+            };
+            assert_policy_preempted_sse_frame(event.data_ref().expect("data"));
+            turning
+        };
+        // Reader finishes accounting its concurrent upstream failure after EdgeBody preempted.
+        source.account(&StreamFailure::upstream(
+            tonic::Status::unavailable("engine reset"),
+            0,
+        ));
+        assert!(body.frame().await.is_none());
+        placed_at_its_turn(turning, &registry, &policies).await;
+    });
+
+    assert!(
+        !grpc_worker_check.circuit_breaker_can_execute(),
+        "concurrent gRPC upstream failure must still trip worker breaker"
+    );
+    let router_err = metric_lines(&rendered, "smg_router_request_errors_total{");
+    assert_eq!(
+        router_err.len(),
+        1,
+        "gRPC failure racing preemption must record one router error: {router_err:?}\n{rendered}"
+    );
+    assert!(router_err[0].contains(r#"reason="overload_shed""#));
+    assert!(router_err[0].ends_with(" 1"));
+    let worker_err = metric_lines(&rendered, "smg_worker_errors_total{");
+    assert_eq!(
+        worker_err.len(),
+        1,
+        "gRPC worker error metric must stay intact: {worker_err:?}\n{rendered}"
+    );
+}
+
+#[test]
+fn non_preempted_watched_stream_emits_deferred_head_duration_on_first_frame() {
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
+    let rendered = run_with_metrics(|| async {
+        let (registry, policies) = with_the_right();
+        let mut worker = None;
+        let head = watched(&policies, async {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                MODEL,
+                metrics_labels::ENDPOINT_CHAT,
+                "true",
+            );
+            let hold = RequestHold::default();
+            let placed = ask_as(&registry, &policies, ("", UNDER), &hold).expect("placed");
+            let (tx, head) = stream_over(placed);
+            worker = Some(tx);
+            Metrics::record_router_duration(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                MODEL,
+                metrics_labels::ENDPOINT_CHAT,
+                Duration::from_millis(12),
+            );
+            head
+        })
+        .await;
+        let worker = worker.expect("worker");
+        let mut body = at_the_edge(head).into_body();
+        worker
+            .send(Ok(Bytes::from_static(b"data: ok\n\n")))
+            .await
+            .expect("send");
+        let frame = body.frame().await.expect("frame").expect("ok");
+        assert_eq!(
+            frame.data_ref().map(Bytes::as_ref),
+            Some(&b"data: ok\n\n"[..])
+        );
+        drop(worker);
+        assert!(body.frame().await.is_none());
+    });
+
+    assert!(
+        metric_lines(&rendered, "smg_router_request_errors_total{").is_empty(),
+        "non-preempted stream must record no router errors:\n{rendered}"
+    );
+    let durations = metric_lines(&rendered, "smg_router_request_duration_seconds_count{");
+    assert_eq!(durations.len(), 1, "{durations:?}\n{rendered}");
+    assert!(durations[0].ends_with(" 1"));
 }

@@ -271,3 +271,87 @@ fn a_response_without_a_producers_word_hands_the_edge_no_cell() {
     assert_eq!(duties.head_at, Some(head_at));
     assert!(duties.failure.is_none());
 }
+
+#[test]
+fn preempt_stream_kind_refuses_non_2xx_and_declared_length_sse_bodies() {
+    let streaming = || {
+        let (_tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+        Body::from_stream(ReceiverStream::new(rx))
+    };
+    let cases = [
+        (
+            "chat SSE",
+            "/v1/chat/completions",
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(streaming())
+                .expect("response"),
+            PreemptStreamKind::OpenAi,
+        ),
+        (
+            "responses SSE",
+            "/v1/responses",
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(streaming())
+                .expect("response"),
+            PreemptStreamKind::Responses,
+        ),
+        (
+            "messages SSE",
+            "/v1/messages",
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(streaming())
+                .expect("response"),
+            PreemptStreamKind::Messages,
+        ),
+        (
+            "non-2xx SSE",
+            "/v1/chat/completions",
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(streaming())
+                .expect("response"),
+            PreemptStreamKind::None,
+        ),
+        (
+            "SSE with content-length header",
+            "/v1/chat/completions",
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .header(CONTENT_LENGTH, "16")
+                .body(streaming())
+                .expect("response"),
+            PreemptStreamKind::None,
+        ),
+        (
+            "SSE with exact size_hint body",
+            "/v1/chat/completions",
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from("data: hi\n\n"))
+                .expect("response"),
+            PreemptStreamKind::None,
+        ),
+        (
+            "non-SSE 200 stream",
+            "/v1/chat/completions",
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(streaming())
+                .expect("response"),
+            PreemptStreamKind::None,
+        ),
+    ];
+    for (name, path, response, want) in cases {
+        assert_eq!(PreemptStreamKind::of(&response, path), want, "case: {name}");
+    }
+}

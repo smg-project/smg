@@ -25,6 +25,7 @@ use super::{
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
+        common::placement::{self, RouterErrorClaim},
         error::error_type_for_status,
         grpc::context::{DispatchMetadata, WorkerSelection},
     },
@@ -256,6 +257,7 @@ pub(crate) struct StreamSource {
     worker: Option<Arc<dyn Worker>>,
     worker_type: &'static str,
     prefill: Option<Arc<dyn Worker>>,
+    router_error_claim: Option<RouterErrorClaim>,
 }
 
 impl StreamSource {
@@ -279,6 +281,7 @@ impl StreamSource {
             worker,
             worker_type,
             prefill: workers.and_then(WorkerSelection::prefill_worker).cloned(),
+            router_error_claim: placement::router_error_claim(),
         }
     }
 
@@ -374,6 +377,9 @@ impl StreamSource {
                 worker.connection_mode().as_metric_label()
             }),
         );
+        if !RouterErrorClaim::claim_slot(self.router_error_claim.as_ref()) {
+            return;
+        }
         Metrics::record_router_error(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,

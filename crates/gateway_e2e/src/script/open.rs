@@ -47,11 +47,15 @@ fn is_pre_admission(code: &str) -> bool {
 }
 
 fn event_error_code(event: &Value) -> Option<&str> {
-    let error = event.get("error")?.as_object()?;
-    error
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("details")?.get("error_code")?.as_str())
+    if let Some(error) = event.get("error").and_then(Value::as_object) {
+        return error
+            .get("code")
+            .and_then(Value::as_str)
+            .or_else(|| error.get("details")?.get("error_code")?.as_str());
+    }
+    (event["type"] == "error")
+        .then(|| event.get("code")?.as_str())
+        .flatten()
 }
 
 fn body_error_code(body: &[u8]) -> BodyCode {
@@ -236,6 +240,7 @@ async fn read_open(
                         && e.code.as_deref().is_some_and(|want| code == Some(want))
                 });
                 ensure!(allowed, ended("an error event"));
+                ensure!(!reached, ended("an error event after the stream's end"));
                 ensure!(!matched_error, ended("more than one error event"));
                 matched_error = true;
                 continue;

@@ -58,7 +58,7 @@ Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, 
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
 | `via` | The gateway the requests go to, by name: one that `gateways` names. Refused with `to` or as `null`. | The first gateway |
 | `cancel` | `{ after_ms }` or `{ after_events }`, on an open send to the gateway: when the client drops each request. `after_events` asks for a streamed body (`body.stream: true`). | Requests stay open until the cell ends |
-| `ends` | A list of `{ status, code }`, on an open send: non-success outcomes with which an open request may end by itself (`code` optional, matched against `error.code`, or `x-smg-error-code` when a JSON `error` object omits `code`). | None |
+| `ends` | A list of `{ status, code }`, on an open send: outcomes with which an open request may end by itself — non-success statuses (`code` optional, matched against `error.code`, or `x-smg-error-code` when a JSON `error` object omits `code`), or `{ status: 200, code }` on a streamed send (`body.stream: true`) to match a terminal SSE error event. | None |
 
 `at_once` may also be a number, the most requests in flight at once; that is not supported yet.
 
@@ -88,11 +88,12 @@ A stream is read as the event-stream format reads it: a line ends at a CR, a LF 
 A stream that stops inside an event, after any field of it, is cut too.
 So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` short of its `data: [DONE]` event, and one on `/v1/messages` short of `message_stop`.
 So does one whose stream holds an event whose data is no JSON, other than `[DONE]`.
-So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
+So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed, unless `ends` lists `{ status: 200, code }` matching that event.
 Such an event's data, its `data:` lines joined, is JSON of the type `error`, or holds an `error` that is not null.
 So is one that holds a choice whose `finish_reason` is `abort`, `error` or `failed`.
 An event whose data is over 64 KiB fails its request too: the harness keeps no more of one.
 When `ends` lists non-success outcomes (`status` in `100..600` outside `200..300`, and an optional non-empty `code`), an open request whose whole answer carries a listed status (and `error.code`, or `x-smg-error-code` when a JSON `error` object omits `code` as on `/v1/messages`, where named) ends cleanly there while the script goes on.
+On a streamed open send (`body.stream: true`), `ends` may also list `{ status: 200, code }` with a non-empty `code`: it matches a single SSE error event whose `error.code`, `error.details.error_code`, or (for `type: "error"`) top-level `code` equals `code`, and fails if the stream's terminator (`[DONE]` or `message_stop`) precedes it or if `[DONE]` or any other event follows it (so it matches a post-head preemption, not a mid-stream worker cut that appends `[DONE]`).
 On a non-held open send to the gateway, listed endings without `x-smg-routed-worker-id` or `x-smg-preempted` are correlated against worker receipts: requests no worker received do not leave the step waiting for a worker count that cannot arrive, while requests a worker already counted (such as upstream `504` timeouts or gRPC worker errors) still wait for every remaining request of the send to be counted.
 Such a send is refused for the request IDs that `attempts` refuses. It fails where an ended request cannot be matched to its receipts, such as by an ID that turns out ambiguous in the run: at once during the request's step, or when the run ends, after the last receipts are read, for a request that ended after its step.
 On an EPD bed, `ends` on a non-held media send is not supported yet: a TokenSpeed prefill files its receipt before waiting for encode, so the wait cannot tell an aborted handoff from a counted prefill.

@@ -3,8 +3,7 @@
 //! the permit and keep-alive end with the head, and the span closes unpolled.
 
 use std::{
-    future::Future,
-    pin::{pin, Pin},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, PoisonError,
@@ -36,7 +35,10 @@ use crate::{
         metrics::Metrics,
     },
     routers::{
-        common::placement::{PreemptDuty, PreemptRoute, PREEMPTED_CODE, PREEMPTED_MESSAGE},
+        common::{
+            placement::{PreemptDuty, PREEMPTED_CODE, PREEMPTED_MESSAGE},
+            sse::SseEncoder,
+        },
         grpc::utils::stream_failure::STREAM_ERROR_TYPE,
     },
 };
@@ -45,6 +47,7 @@ use crate::{
 pub(super) enum PreemptStreamKind {
     None,
     OpenAi,
+    Responses,
     Messages,
 }
 
@@ -53,7 +56,7 @@ impl PreemptStreamKind {
         let is_sse = response
             .headers()
             .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
+            .and_then(|v| v.to_str().ok())
             .is_some_and(names_event_stream);
         if !response.status().is_success()
             || !is_sse
@@ -64,24 +67,28 @@ impl PreemptStreamKind {
         }
         if is_messages_route(path) {
             Self::Messages
+        } else if path == "/v1/responses" || path.starts_with("/v1/responses/") {
+            Self::Responses
         } else {
             Self::OpenAi
         }
     }
 
     fn error_event(self) -> Option<Bytes> {
-        let frame = match self {
-            Self::None => return None,
-            Self::OpenAi => format!(
+        match self {
+            Self::None => None,
+            Self::Responses => {
+                Some(SseEncoder::new().encode_responses_error(PREEMPTED_CODE, PREEMPTED_MESSAGE, 0))
+            }
+            Self::OpenAi => Some(Bytes::from(format!(
                 "data: {}\n\n",
                 json!({"error": {"message": PREEMPTED_MESSAGE, "type": STREAM_ERROR_TYPE, "code": PREEMPTED_CODE}})
-            ),
-            Self::Messages => format!(
+            ))),
+            Self::Messages => Some(Bytes::from(format!(
                 "event: error\ndata: {}\n\n",
                 json!({"type": "error", "error": {"type": messages_error_type(StatusCode::SERVICE_UNAVAILABLE), "message": PREEMPTED_MESSAGE, "details": {"error_code": PREEMPTED_CODE}}})
-            ),
-        };
-        Some(Bytes::from(frame))
+            ))),
+        }
     }
 }
 
@@ -248,8 +255,13 @@ impl EdgeBody {
     }
 
     fn finished(&mut self) {
+        let failed = self.failure.as_ref().is_some_and(BodyFailure::told);
+        self.finished_as(failed);
+    }
+
+    fn finished_as(&mut self, failed: bool) {
         self.release();
-        if self.failure.as_ref().is_some_and(BodyFailure::told) {
+        if failed {
             self.outcome.body_failed();
         } else {
             self.outcome.completed();
@@ -289,44 +301,36 @@ impl EdgeBody {
             return None;
         }
         self.first_data_out = true;
-        if let Some(placed) = self.placed.take() {
-            if !placed.wait.commit() {
-                return Some(self.end_policy_preempted(placed.route));
-            }
+        if let Some(ended) = self.commit_before_end() {
+            return Some(ended);
         }
-        let allowed = self
-            .permit
-            .as_mut()
-            .is_none_or(|permit| permit.first_data_frame());
+        let allowed = self.permit.as_mut().is_none_or(|p| p.first_data_frame());
         (!allowed).then(|| self.end_before_first_byte())
     }
 
     fn poll_put_out(&mut self, cx: &mut Context<'_>) -> Option<FramePoll> {
-        let put_out = |placed: &PreemptDuty| pin!(placed.wait.preempted()).poll(cx).is_ready();
-        if !self.placed.as_ref().is_some_and(put_out) {
+        if !self.placed.as_ref().is_some_and(|p| p.poll_preempted(cx)) {
             return None;
         }
-        let route = self.placed.take().and_then(|placed| placed.route);
-        Some(self.end_policy_preempted(route))
+        if let Some(placed) = self.placed.take() {
+            placed.put_out();
+        }
+        Some(self.end_policy_preempted())
     }
 
-    fn end_policy_preempted(&mut self, route: Option<PreemptRoute>) -> FramePoll {
+    fn commit_before_end(&mut self) -> Option<FramePoll> {
+        let placed = self.placed.take()?;
+        (!placed.commit()).then(|| self.end_policy_preempted())
+    }
+
+    fn end_policy_preempted(&mut self) -> FramePoll {
         self.inner = Body::empty();
         self.placed = None;
         self.ended = true;
-        if let Some(route) = route {
-            route.record_preempted();
-        }
         if let Some(event) = self.preempt_stream.error_event() {
             let frame = Frame::data(event);
             self.progress.frame_out(&frame, true);
-            self.release();
-            self.outcome.body_failed();
-            if let Some(span) = &mut self.span {
-                span.ended(self.progress.sent());
-            }
-            self.permit = None;
-            self.keep_alive = None;
+            self.finished_as(true);
             return Poll::Ready(Some(Ok(frame)));
         }
         let error = axum::Error::new(std::io::Error::new(
@@ -361,12 +365,8 @@ impl HttpBody for EdgeBody {
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    if data.is_empty() {
-                        if let Some(ended) = this.poll_put_out(cx) {
-                            return ended;
-                        }
-                    } else {
+                match frame.data_ref() {
+                    Some(data) if !data.is_empty() => {
                         if let Some(ended) = this.check_first_frame() {
                             return ended;
                         }
@@ -374,19 +374,33 @@ impl HttpBody for EdgeBody {
                             keep_alive.frame_out(data);
                         }
                     }
+                    _ => {
+                        if let Some(ended) = this.poll_put_out(cx) {
+                            return ended;
+                        }
+                    }
                 }
                 // At its end a consumer may stop polling and never ask for the None, under the
                 // http_body contract (an HTTP/1.1 server stops at the declared length).
                 if this.progress.frame_out(&frame, this.inner.is_end_stream()) {
+                    if let Some(ended) = this.commit_before_end() {
+                        return ended;
+                    }
                     this.finished();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
+                if let Some(ended) = this.commit_before_end() {
+                    return ended;
+                }
                 this.finished();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
+                if let Some(ended) = this.commit_before_end() {
+                    return ended;
+                }
                 this.failed(&error);
                 Poll::Ready(Some(Err(error)))
             }
@@ -443,8 +457,12 @@ pub(crate) fn at_the_edge(mut response: Response) -> Response {
     let mut outcome = ResponseOutcome::pending(super::metrics::PathLabel::Static("/test"));
     outcome.head(&mut response);
     let progress = BodyProgress::new(&response);
-    let preempt_stream = PreemptStreamKind::of(&response, outcome.path());
     let duties = BodyDuties::take(&mut response);
+    let preempt_stream = if duties.placed.is_some() {
+        PreemptStreamKind::of(&response, outcome.path())
+    } else {
+        PreemptStreamKind::None
+    };
     response.map(|body| {
         Body::new(EdgeBody::new(
             body,

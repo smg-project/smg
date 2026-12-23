@@ -1004,19 +1004,36 @@ async fn held_open_matches_a_listed_stream_error_event_without_done() {
     .unwrap();
     assert_eq!(outcome, Outcome::Completed);
 
-    for (reply, want) in [
+    let responses = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+                     data: {\"type\":\"error\",\"code\":\"policy_preempted\",\"message\":\"put out\",\"param\":null,\"sequence_number\":0}\n\n";
+    let outcome = held_open(
+        "stream".to_string(),
+        0,
+        post(responses, "/v1/responses"),
+        None,
+        ends.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Completed);
+
+    for (path, reply, want) in [
         (
+            "/v1/chat/completions",
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
              data: {\"error\":{\"message\":\"put out\",\"type\":\"stream_error\",\"code\":\"policy_preempted\"}}\n\n\
              data: [DONE]\n\n",
             "a `[DONE]` event after an error event",
         ),
         (
+            "/v1/chat/completions",
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
              data: {\"error\":{\"message\":\"other\",\"type\":\"stream_error\",\"code\":\"other\"}}\n\n",
             "an error event",
         ),
         (
+            "/v1/chat/completions",
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
             "no `[DONE]` event",
         ),
@@ -1026,7 +1043,7 @@ async fn held_open_matches_a_listed_stream_error_event_without_done() {
             held_open(
                 "stream".to_string(),
                 0,
-                post(reply, "/v1/chat/completions"),
+                post(reply, path),
                 None,
                 ends.clone(),
                 None,
@@ -1035,5 +1052,53 @@ async fn held_open_matches_a_listed_stream_error_event_without_done() {
             .unwrap_err()
         );
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[tokio::test]
+async fn held_open_rejects_a_listed_stream_error_after_a_stream_terminator() {
+    let client = http::client().unwrap();
+    let ends = vec![Ending {
+        status: 200,
+        code: Some("policy_preempted".to_string()),
+    }];
+    let post = |reply: &'static str, path: &'static str| {
+        let addr = hanging_up(reply);
+        let url = format!("{addr}{path}");
+        client
+            .post(url)
+            .body(json!({ "model": "m", "stream": true }).to_string())
+    };
+    for (path, reply) in [
+        (
+            "/v1/chat/completions",
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+             data: [DONE]\n\n\
+             data: {\"error\":{\"message\":\"put out\",\"type\":\"stream_error\",\"code\":\"policy_preempted\"}}\n\n",
+        ),
+        (
+            "/v1/messages",
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+             event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n\
+             event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"put out\",\"details\":{\"error_code\":\"policy_preempted\"}}}\n\n",
+        ),
+    ] {
+        let got = format!(
+            "{:#}",
+            held_open(
+                "stream".to_string(),
+                0,
+                post(reply, path),
+                None,
+                ends.clone(),
+                None,
+            )
+            .await
+            .unwrap_err()
+        );
+        assert!(
+            got.contains("an error event after the stream's end"),
+            "expected reverse-order rejection on {path}, got `{got}`"
+        );
     }
 }

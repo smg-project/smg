@@ -12,9 +12,12 @@ use tracing::warn;
 
 use crate::{
     observability::metrics::{error_reason_from_status, metrics_labels, Metrics},
-    routers::grpc::utils::{
-        error_type_from_status, route_to_endpoint,
-        stream_failure::{MESSAGES_API_ERROR_TYPE, STREAM_ERROR_TYPE},
+    routers::{
+        common::placement::{self, RouterErrorClaim},
+        grpc::utils::{
+            error_type_from_status, route_to_endpoint,
+            stream_failure::{MESSAGES_API_ERROR_TYPE, STREAM_ERROR_TYPE},
+        },
     },
 };
 
@@ -85,6 +88,7 @@ pub(crate) struct RelaySource {
     worker: Arc<dyn Worker>,
     worker_type: &'static str,
     backend: &'static str,
+    router_error_claim: Option<RouterErrorClaim>,
 }
 
 impl RelaySource {
@@ -121,6 +125,7 @@ impl RelaySource {
             worker,
             worker_type,
             backend,
+            router_error_claim: placement::router_error_claim(),
         }
     }
 
@@ -154,6 +159,9 @@ impl RelaySource {
             metrics_labels::CONNECTION_HTTP,
             error_type,
         );
+        if !RouterErrorClaim::claim_slot(self.router_error_claim.as_ref()) {
+            return;
+        }
         Metrics::record_router_error(
             metrics_labels::ROUTER_HTTP,
             self.backend,
