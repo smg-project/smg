@@ -4920,19 +4920,11 @@ fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
     let mut map = ChainBlockMap::default();
     let mut by_stripe: [Option<(usize, ContentHash, SequenceHash)>; ROOT_NONEMPTY_WORDS] =
         [None; ROOT_NONEMPTY_WORDS];
-    let mut stream = 10_000u64;
-    while by_stripe.iter().any(Option::is_none) {
-        assert!(
-            stream < 20_000,
-            "root sharding missed stripes: {:?}",
-            by_stripe
-                .iter()
-                .enumerate()
-                .filter_map(|(i, slot)| slot.is_none().then_some(i))
-                .collect::<Vec<_>>()
-        );
-        let h = content(stream, 0);
-        stream += 1;
+    for attempt in 0..10_000u64 {
+        if by_stripe.iter().all(Option::is_some) {
+            break;
+        }
+        let h = content(10_000 + attempt, 0);
         let shard = index.root_for(h.0) as usize;
         let stripe = shard / ROOT_STRIPE_BITS;
         if !shard.is_multiple_of(ROOT_STRIPE_BITS) && by_stripe[stripe].is_none() {
@@ -4946,6 +4938,15 @@ fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
             );
         }
     }
+    assert!(
+        by_stripe.iter().all(Option::is_some),
+        "root sharding missed stripes: {:?}",
+        by_stripe
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.is_none().then_some(i))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(index.debug_blocks().len(), ROOT_NONEMPTY_WORDS);
 
     let entries: Vec<_> = by_stripe.into_iter().flatten().collect();
@@ -5009,12 +5010,20 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
     let h1 = content(20_001, 0);
     let shard = index.root_for(h1.0);
     let root_id = ROOT_TAG | shard;
-    let mut h2 = content(20_002, 0);
-    let mut probe = 20_003u64;
-    while index.root_for(h2.0) != shard {
-        h2 = content(probe, 0);
-        probe += 1;
+    let mut found_h2 = None;
+    for attempt in 0..10_000u64 {
+        let stream = 20_002 + attempt;
+        let candidate = content(stream, 0);
+        if index.root_for(candidate.0) == shard {
+            found_h2 = Some((stream + 1, candidate));
+            break;
+        }
     }
+    assert!(
+        found_h2.is_some(),
+        "root sharding did not find a second head for shard {shard} within 10_000 attempts"
+    );
+    let (probe, h2) = found_h2.expect("second head in shard");
 
     let b1 = blocks_of(&[h1, content(20_001, 1)]);
     index.apply_stored(w, &b1, None, &mut map).expect("store 1");
@@ -5057,12 +5066,20 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
         assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
     }
 
-    let mut other_stream = probe + 100;
-    let mut h_other = content(other_stream, 0);
-    while index.root_for(h_other.0) == shard {
-        other_stream += 1;
-        h_other = content(other_stream, 0);
+    let mut found_other = None;
+    for attempt in 0..10_000u64 {
+        let stream = probe + 100 + attempt;
+        let candidate = content(stream, 0);
+        if index.root_for(candidate.0) != shard {
+            found_other = Some((stream, candidate));
+            break;
+        }
     }
+    assert!(
+        found_other.is_some(),
+        "root sharding did not find a head outside shard {shard} within 10_000 attempts"
+    );
+    let (other_stream, h_other) = found_other.expect("head outside shard");
     let other_blocks = blocks_of(&[h_other, content(other_stream, 1)]);
     index
         .apply_stored(w, &other_blocks, None, &mut map)
@@ -5129,6 +5146,48 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
     assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
     let after = index.stats();
     assert_eq!(after.arena_bytes - after.arena_free_bytes, empty_arena);
+
+    let mut steady_arena = None;
+    for cycle in 0..8u64 {
+        let mut c1 = vec![h1];
+        let mut c2 = vec![h2];
+        for pos in 1..8 {
+            c1.push(content(30_000 + cycle * 2, pos));
+            c2.push(content(30_001 + cycle * 2, pos));
+        }
+        let ext1 = blocks_of(&c1);
+        let ext2 = blocks_of(&c2);
+        index
+            .apply_stored(w, &ext1[..4], None, &mut map)
+            .expect("cycle store 1");
+        index
+            .apply_stored(w, &ext2[..4], None, &mut map)
+            .expect("cycle store 2");
+        assert_ne!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+        let before_append = index.stats().arena_bytes;
+        index
+            .apply_stored(w, &ext1[4..8], Some(ext1[3].seq_hash), &mut map)
+            .expect("cycle append 1");
+        index
+            .apply_stored(w, &ext2[4..8], Some(ext2[3].seq_hash), &mut map)
+            .expect("cycle append 2");
+        assert_eq!(index.stats().arena_bytes, before_append);
+        assert_eq!(scores(&index, &c1), vec![(w, 8)]);
+        assert_eq!(scores(&index, &c2), vec![(w, 8)]);
+
+        index.apply_cleared(w, &mut map);
+        assert!(index.is_empty());
+        assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+        let cleared = index.stats();
+        assert_eq!(cleared.runs_live, 0);
+        assert_eq!(cleared.blocks_live, 0);
+        assert_eq!(cleared.arena_bytes - cleared.arena_free_bytes, empty_arena);
+        if let Some(expected) = steady_arena {
+            assert_eq!(cleared.arena_bytes, expected);
+        } else {
+            steady_arena = Some(cleared.arena_bytes);
+        }
+    }
 }
 
 #[test]
@@ -5143,16 +5202,11 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
     let last_stripe = ROOT_NONEMPTY_WORDS - 1;
     let mut h_first = None;
     let mut h_last = None;
-    let mut stream = 70_000u64;
-    while h_first.is_none() || h_last.is_none() {
-        assert!(
-            stream < 80_000,
-            "root sharding missed stripes: 0={}, {last_stripe}={}",
-            h_first.is_some(),
-            h_last.is_some()
-        );
-        let h = content(stream, 0);
-        stream += 1;
+    for attempt in 0..10_000u64 {
+        if h_first.is_some() && h_last.is_some() {
+            break;
+        }
+        let h = content(70_000 + attempt, 0);
         let stripe = index.root_for(h.0) as usize / ROOT_STRIPE_BITS;
         if stripe == 0 && h_first.is_none() {
             h_first = Some(h);
@@ -5160,6 +5214,12 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
             h_last = Some(h);
         }
     }
+    assert!(
+        h_first.is_some() && h_last.is_some(),
+        "root sharding missed stripes: 0={}, {last_stripe}={}",
+        h_first.is_some(),
+        h_last.is_some()
+    );
     let b_first = blocks_of(&[h_first.expect("stripe 0")]);
     let b_last = blocks_of(&[h_last.expect("last stripe")]);
 
