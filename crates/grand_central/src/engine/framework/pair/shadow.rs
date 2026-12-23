@@ -157,11 +157,14 @@ impl Engine {
                 };
                 // Unless a prefill waits on its limit alone, a shed among first partners runs the
                 // side again over every open class, which stand in `firsts` behind the swap.
+                let prefill_healthy =
+                    self.session_needs_healthy(&entry.binding, index, false, &prefill_facts);
                 let firsts_shed = scratch.among_first && refused(&run);
                 let waits = firsts_shed && {
                     let stated = with_lent(&prefill_facts, ahead_lent());
                     let shown = stated.as_ref().unwrap_or(&prefill_facts);
-                    let takes = Half::new(profile, index, shown, prefills, run_cx);
+                    let takes = Half::new(profile, index, shown, prefills, run_cx)
+                        .with_healthy(prefill_healthy);
                     takes.waits_among(&scratch.classes)
                 };
                 if waits {
@@ -183,17 +186,26 @@ impl Engine {
                         None
                     };
                     let live_decode_facts = whole.as_ref().unwrap_or(&decode_facts);
+                    let live_decode_healthy = self.session_needs_healthy(
+                        &entry.binding,
+                        live_decode,
+                        true,
+                        live_decode_facts,
+                    );
                     let stated = with_lent(&prefill_facts, lent());
                     let shown = stated.as_ref().unwrap_or(&prefill_facts);
                     let sides = [
-                        Half::new(profile, index, shown, prefills, cx).placed_by_rule(placed),
+                        Half::new(profile, index, shown, prefills, cx)
+                            .placed_by_rule(placed)
+                            .with_healthy(prefill_healthy),
                         Half::new(
                             live_decode_profile,
                             live_decode,
                             live_decode_facts,
                             decodes,
                             decode_cx,
-                        ),
+                        )
+                        .with_healthy(live_decode_healthy),
                     ];
                     // The live decode's filters stood in the pair's decision, which is over; one
                     // that reads more than a row or holds a decision scope may answer otherwise.
@@ -271,10 +283,13 @@ impl Engine {
                         )
                     }
                 } else {
+                    let decode_healthy =
+                        self.session_needs_healthy(&entry.binding, index, true, &decode_facts);
                     let stated = with_lent(&decode_facts, lent());
                     let shown = stated.as_ref().unwrap_or(&decode_facts);
-                    let half =
-                        Half::new(profile, index, shown, decodes, decode_cx).placed_by_rule(placed);
+                    let half = Half::new(profile, index, shown, decodes, decode_cx)
+                        .placed_by_rule(placed)
+                        .with_healthy(decode_healthy);
                     half.usable(defaulted, steers, &mut scratch.decode);
                     let classes = pools.table.of(&class);
                     vetoed::paired_decode_with::<true>(
