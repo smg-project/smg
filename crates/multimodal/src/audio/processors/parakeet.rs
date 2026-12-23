@@ -538,46 +538,56 @@ fn power_and_mel_chunk(
     let (filter_rows, filter_rem) = filters.as_chunks::<BINS>();
     let count = frame_chunks.len();
     debug_assert!(rem.is_empty() && filter_rem.is_empty() && filter_rows.len() == n_mels);
-    debug_assert!(count <= FRAMES_PER_CHUNK && out_chunk.len() == count * n_mels);
-    let Some(sums) = sums
-        .get_mut(..n_mels)
-        .filter(|_| n_mels > 0 && count <= FRAMES_PER_CHUNK)
-    else {
+    debug_assert!(count <= FRAMES_PER_CHUNK);
+    let (Some(sums), Some(filter_rows)) = (
+        sums.get_mut(..n_mels).filter(|_| {
+            n_mels > 0 && count <= FRAMES_PER_CHUNK && out_chunk.len() == count * n_mels
+        }),
+        filter_rows.get(..n_mels),
+    ) else {
         return;
     };
     let mut chunk_finite = true;
-    let mut row_power = [0.0_f32; BINS];
-    for (k, frame) in frame_chunks.iter().enumerate() {
-        for (slot, c) in row_power.iter_mut().zip(&frame[..BINS]) {
-            *slot = c.re * c.re + c.im * c.im;
-        }
-        chunk_finite &= row_power.iter().fold(true, |ok, p| ok & p.is_finite());
-        for (bin_lanes, &p) in power.iter_mut().zip(&row_power) {
-            bin_lanes.0[k] = p;
+    for (k, frame) in frame_chunks.iter().take(FRAMES_PER_CHUNK).enumerate() {
+        let Some(bins) = frame.first_chunk::<BINS>() else {
+            return;
+        };
+        for bin in 0..BINS {
+            let c = bins[bin];
+            let p = c.re * c.re + c.im * c.im;
+            power[bin].0[k] = p;
+            chunk_finite &= p.is_finite();
         }
     }
     if count < FRAMES_PER_CHUNK {
         for bin_lanes in power.iter_mut() {
-            bin_lanes.0[count..].fill(0.0);
-        }
-    }
-    for (mel, (&band, filter_row)) in bands.iter().zip(filter_rows).enumerate() {
-        // Full-row fallback keeps `0.0 * inf = NaN` without changing finite lanes.
-        let (first, last) = if chunk_finite { band } else { (0, BINS) };
-        let mut energy = ChunkFrames([0.0_f32; FRAMES_PER_CHUNK]);
-        for (&weight, bin_power) in filter_row[first..last].iter().zip(&power[first..last]) {
-            for (acc, &p) in energy.0.iter_mut().zip(&bin_power.0) {
-                *acc += weight * p;
+            for lane in &mut bin_lanes.0[count..] {
+                *lane = 0.0;
             }
         }
-        for (row, &e) in out_chunk.chunks_exact_mut(n_mels).zip(&energy.0) {
-            row[mel] = (e + LOG_ZERO_GUARD).ln();
-        }
     }
-    for row in out_chunk.chunks_exact(n_mels) {
-        for (sum, &x) in sums.iter_mut().zip(row) {
-            *sum += f64::from(x);
+    for mel in 0..n_mels {
+        // Full-row fallback keeps `0.0 * inf = NaN` without changing finite lanes.
+        let (first, last) = if chunk_finite { bands[mel] } else { (0, BINS) };
+        let last = last.min(BINS);
+        let first = first.min(last);
+        let filter_row = &filter_rows[mel];
+        let mut energy = ChunkFrames([0.0_f32; FRAMES_PER_CHUNK]);
+        for bin in first..last {
+            let weight = filter_row[bin];
+            let bin_power = &power[bin].0;
+            for lane in 0..FRAMES_PER_CHUNK {
+                energy.0[lane] += weight * bin_power[lane];
+            }
         }
+        // Continue the running sum so chunk width cannot reassociate frame-order f64 rounding.
+        let mut sum = sums[mel];
+        for (row, &e) in out_chunk.chunks_exact_mut(n_mels).zip(&energy.0) {
+            let logged = (e + LOG_ZERO_GUARD).ln();
+            row[mel] = logged;
+            sum += f64::from(logged);
+        }
+        sums[mel] = sum;
     }
 }
 
