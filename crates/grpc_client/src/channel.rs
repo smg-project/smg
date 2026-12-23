@@ -682,6 +682,7 @@ impl Channel {
         let b = tonic::body::Body::new(http_body_util::Full::new(Bytes::from_static(&[0; 5])));
         let req = match Request::post("/grpc.health.v1.Health/Check")
             .header("content-type", "application/grpc")
+            .header("te", "trailers")
             .body(b)
         {
             Ok(req) => req,
@@ -695,6 +696,9 @@ impl Channel {
                         .call(req)
                         .await
                         .map_err(tonic::Status::from_error)?;
+                    if resp.status() == StatusCode::NOT_FOUND {
+                        return Ok(None);
+                    }
                     if resp.status() != StatusCode::OK {
                         return Err(http_probe_status(resp.status()));
                     }
@@ -930,6 +934,7 @@ fn http_probe_status(status: StatusCode) -> tonic::Status {
         400 => Code::Internal,
         401 => Code::Unauthenticated,
         403 => Code::PermissionDenied,
+        404 => Code::Unimplemented,
         429 | 502 | 503 | 504 => Code::Unavailable,
         _ => Code::Unknown,
     };

@@ -6042,6 +6042,132 @@ async fn idless_ok_and_unimplemented_health_probe_preserve_shared_fallback() {
     }
 }
 
+#[tokio::test]
+async fn identity_probe_sends_te_trailers_required_by_strict_grpc_servers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let probes = Arc::new(AtomicUsize::new(0));
+    let resets = Arc::new(AtomicUsize::new(0));
+    let probes_srv = Arc::clone(&probes);
+    let resets_srv = Arc::clone(&resets);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server enforcing gRPC te: trailers on identity probes"
+    )]
+    let accept_task = tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            let probes = Arc::clone(&probes_srv);
+            let resets = Arc::clone(&resets_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let has_te_trailers = req
+                        .headers()
+                        .get(http::header::TE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("trailers"));
+                    if !has_te_trailers {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                        respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                        continue;
+                    }
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("ok probe response");
+                    let _ = respond.send_response(reply, true);
+                }
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    let prep = primary
+        .prepare_sibling()
+        .await
+        .expect("identity probe must send te: trailers for strict gRPC servers");
+    assert!(prep.is_isolated());
+    assert!(prep.use_sibling());
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    assert!(primary.shared.peer().mode == super::SiblingMode::Verified);
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn http_404_health_probe_preserves_shared_fallback() {
+    for with_body in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test server answering HTTP 404 for identity health probes"
+        )]
+        let accept_task = tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+                tokio::spawn(async move {
+                    let Ok(mut h2) = h2::server::handshake(io).await else {
+                        return;
+                    };
+                    while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                        let reply = http::Response::builder()
+                            .status(404)
+                            .header("content-type", "text/plain")
+                            .body(())
+                            .expect("404 response");
+                        if with_body {
+                            if let Ok(mut send) = respond.send_response(reply, false) {
+                                let _ =
+                                    send.send_data(Bytes::from_static(b"404 page not found"), true);
+                            }
+                        } else {
+                            let _ = respond.send_response(reply, true);
+                        }
+                    }
+                });
+            }
+        });
+
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+        let primary =
+            Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+                .expect("channel");
+        let prep = primary
+            .prepare_sibling()
+            .await
+            .expect("plain HTTP 404 on health probe must fall back cleanly to shared primary");
+        assert!(
+            !prep.is_isolated(),
+            "with_body={with_body} must stay on shared primary"
+        );
+        assert!(
+            !prep.use_sibling(),
+            "with_body={with_body} must stay on shared primary"
+        );
+        {
+            let g = primary.shared.peer();
+            assert!(g.mode == super::SiblingMode::Shared);
+            assert!(g.id == super::PeerId::Missing);
+        }
+        accept_task.abort();
+    }
+    assert_eq!(
+        super::http_probe_status(http::StatusCode::NOT_FOUND).code(),
+        tonic::Code::Unimplemented
+    );
+}
+
 struct StalledWriteIo {
     dropped: Arc<AtomicBool>,
 }
