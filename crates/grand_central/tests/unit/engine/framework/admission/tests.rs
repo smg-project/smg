@@ -59,6 +59,7 @@ mod torn_restate;
 mod window;
 pub(super) use index::run_the_rebind_step;
 pub(super) use interleaved::run_the_crossing_step;
+pub(crate) use torn_restate::on_restate_worker;
 pub(super) use torn_restate::run_the_restate_step;
 
 const MODEL: &str = "model-a";

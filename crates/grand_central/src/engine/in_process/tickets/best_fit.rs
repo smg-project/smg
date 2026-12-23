@@ -133,8 +133,10 @@ impl Chooses for BestFit {
             if left >= least {
                 continue;
             }
-            if room.candidate(read.part, read.pools, band) {
-                (least, best) = (left, Some((at, read.id)));
+            match room.candidate_checked(read.part, read.pools, band) {
+                Some(true) => (least, best) = (left, Some((at, read.id))),
+                Some(false) => {}
+                None => return Look::End,
             }
         }
         let Some((at, id)) = best else {

@@ -95,7 +95,7 @@ impl Chooses for FirstFit {
                 Self::measured(&mut self.measure, room, band)
             };
             if measure.full() {
-                if moved && room.candidate(ticket.part, ticket.pools, band) {
+                if moved && room.candidate_checked(ticket.part, ticket.pools, band) == Some(true) {
                     return Look::Take(at, ticket);
                 }
                 return Look::End;
@@ -104,10 +104,10 @@ impl Chooses for FirstFit {
                 return Look::Past;
             }
         }
-        if room.candidate(ticket.part, ticket.pools, band) {
-            Look::Take(at, ticket)
-        } else {
-            Look::Past
+        match room.candidate_checked(ticket.part, ticket.pools, band) {
+            Some(true) => Look::Take(at, ticket),
+            Some(false) => Look::Past,
+            None => Look::End,
         }
     }
 

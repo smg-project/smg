@@ -152,9 +152,22 @@ impl LoadLimits {
         self.queue_pools != 0
     }
 
+    fn steady_free<T>(&self, mut read: impl FnMut(Option<u32>) -> Option<T>) -> T {
+        let multi = self.enforced_queue_pools().count_ones() > 1;
+        loop {
+            if let Some(res) = read(multi.then(|| self.free_gen.load(SeqCst))) {
+                return res;
+            }
+        }
+    }
+
     /// The turn is counted before it is judged, so two tickets woken together never take the one
     /// worker with room; a failed turn sets the latch from the counts as they stand, never blind.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
+        self.steady_free(|g| self.book_once(part, pools, g))
+    }
+
+    fn book_once(&self, part: impl Booked, pools: u8, g: Option<u32>) -> Option<bool> {
         let level = part.level();
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
@@ -175,27 +188,38 @@ impl LoadLimits {
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
             stands &= !unbooking && i64::from(free) > i64::from(out);
         }
-        if stands && self.before_count() {
+        let torn = stands && g.is_some_and(|g| self.free_gen.load(SeqCst) != g);
+        if stands && !torn && self.before_count() {
             stands = self.first.take(self.number);
         }
         for (pool, room) in self.pools.iter().enumerate() {
             if on & (1 << pool) == 0 {
                 continue;
             }
-            if stands {
+            if stands && !torn {
                 self.close(pool);
             } else {
                 room.turns_out.fetch_sub(1, SeqCst);
             }
         }
+        if torn {
+            return None;
+        }
         if !stands {
             self.latched();
         }
-        stands
+        Some(stands)
     }
 
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
+        self.steady_free(|gen| {
+            let ok = self.candidate_once(part);
+            (!ok || gen.is_none_or(|g| self.free_gen.load(SeqCst) == g)).then_some(ok)
+        })
+    }
+
+    fn candidate_once(&self, part: impl Booked) -> bool {
         if self.waiting_for_count() {
             return false;
         }
@@ -497,15 +521,14 @@ impl LoadLimits {
     fn steady_sizing<T>(&self, fallback: T, mut read: impl FnMut() -> T) -> T {
         loop {
             let turn = self.sizing_restating.load(SeqCst);
-            if turn & 1 != 0 {
-                if self.leave_to_sizing_restate(turn) {
-                    return fallback;
-                }
-                continue;
+            if turn & 1 != 0 && self.leave_to_sizing_restate(turn) {
+                return fallback;
             }
-            let result = read();
-            if self.sizing_restating.load(SeqCst) == turn {
-                return result;
+            if turn & 1 == 0 {
+                let result = read();
+                if self.sizing_restating.load(SeqCst) == turn {
+                    return result;
+                }
             }
         }
     }
@@ -532,7 +555,11 @@ impl LoadLimits {
 
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
-        self.steady_sizing(false, || self.fits_steady(part, pools))
+        self.fits_checked(part, pools).unwrap_or(false)
+    }
+
+    pub(crate) fn fits_checked(&self, part: impl Booked, pools: u8) -> Option<bool> {
+        self.steady_sizing(None, || Some(self.fits_steady(part, pools)))
     }
 
     fn fits_steady(&self, part: impl Booked, pools: u8) -> bool {

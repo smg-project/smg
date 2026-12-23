@@ -1456,3 +1456,303 @@ fn woken_without_refresh_preserves_deferred_orders_and_cap_overflow_for_wake_def
         }
     }
 }
+
+/// A sizing restate finishing mid-scan must not let an equally sized FirstFit follower steal head's turn.
+#[test]
+fn first_fit_deferred_sizing_restate_preserves_head_over_equally_sized_follower() {
+    use std::{
+        cell::Cell,
+        sync::{mpsc, Arc},
+        thread,
+    };
+
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        test_support::ready_worker,
+    };
+
+    use crate::{
+        document::spec::QueueOrder,
+        engine::{
+            decision::{Pair, Target},
+            framework::admission::{
+                booked::{DECODES, FIRST},
+                on_restate_worker, Admitted as AdmissionRoom, BandEntries, BandTerms,
+                DeferredDrops, Hold, LoadLimitRule, LoadLimits,
+            },
+            records::{worker_id, DecisionClock},
+            view::WorkerId,
+        },
+        stages::cost_terms::{Coefficients, CostTerm, LoadField},
+        tracking::dispatch_credit::{DispatchCredit, SentSettings},
+    };
+
+    struct RestateSpec {
+        room: Arc<LoadLimits>,
+    }
+
+    impl Rooms for RestateSpec {
+        type Room<'a> = &'a LoadLimits;
+
+        fn room<'a>(&'a self, _: &str, _: &str, _: u8) -> Option<Self::Room<'a>> {
+            Some(&*self.room)
+        }
+
+        fn number(&self) -> u64 {
+            1
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    struct MidScanReleaseRoom<'a> {
+        inner: &'a LoadLimits,
+        admitted: Arc<AdmissionRoom>,
+        target: Target,
+        now: Instant,
+        p0_id: WorkerId,
+        defer_on_call: usize,
+        calls: Cell<usize>,
+        woke: Cell<bool>,
+    }
+
+    impl MidScanReleaseRoom<'_> {
+        fn check_with<T>(&self, run: impl FnOnce(&LoadLimits) -> T) -> T {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n != self.defer_on_call {
+                return run(self.inner);
+            }
+            let (enter_tx, enter_rx) = mpsc::sync_channel(0);
+            let (exit_tx, exit_rx) = mpsc::sync_channel(0);
+            let adm = Arc::clone(&self.admitted);
+            let target = self.target;
+            let p0_id = self.p0_id;
+            let now = self.now;
+            let restater = thread::spawn(move || {
+                let clock = DecisionClock::new();
+                let mut fired = false;
+                let _hook = on_restate_worker(move |(id, _)| {
+                    if id == p0_id && !fired {
+                        fired = true;
+                        let _ = enter_tx.send(());
+                        let _ = exit_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                });
+                adm.restated_of_added(&target, &clock, now)
+            });
+            enter_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("restate entered sizing hold");
+            let out = run(self.inner);
+            let _ = exit_tx.send(());
+            let (woke, faults) = restater.join().expect("restater joins");
+            assert_eq!(faults, 0);
+            self.woke.set(woke);
+            out
+        }
+    }
+
+    impl Room for MidScanReleaseRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.inner.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            Room::book(self.inner, part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.check_with(|inner| Room::candidate(inner, part, pools, band))
+        }
+        fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+            self.check_with(|inner| Room::candidate_checked(inner, part, pools, band))
+        }
+        fn sizing_turn(&self) -> u32 {
+            Room::sizing_turn(self.inner)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            Room::measure(self.inner, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            Room::arrives(self.inner, part, pools, band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            Room::unbook(self.inner, part, pools);
+        }
+        fn unstaffed(&self) -> bool {
+            self.inner.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.inner.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.inner.number()
+        }
+        fn waits(&self, any: bool) {
+            self.inner.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            Room::terms(self.inner)
+        }
+        fn entries(&self) -> &BandEntries {
+            Room::entries(self.inner)
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.inner.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            Room::put_out(self.inner, part, pools, band)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.inner.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            Room::took_turn(self.inner, part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            Room::owing(self.inner)
+        }
+    }
+
+    let entries = BandEntries::of([BandTerms {
+        bands: (-100, -1),
+        queue_timeout_ms: 5_000,
+        queue_size: 16,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    }]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 5_000,
+        queue_size: 16,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let p_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let d_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = |role, index, pool, sent: &Arc<DispatchCredit>| LoadLimitRule {
+        role,
+        index,
+        pool,
+        terms: Coefficients::of(&[
+            (CostTerm::Load(LoadField::Queued), 1.0),
+            (CostTerm::SentTokens, 1.0),
+        ]),
+        request_terms: Default::default(),
+        loads: true,
+        bound: 100.0,
+        rest: 100,
+        reopen: 100,
+        sent: Some(Arc::clone(sent)),
+        untold: None,
+        uncached: 0.0,
+        left: None,
+        signals: Box::default(),
+        capacity: None,
+    };
+    let mut admitted = AdmissionRoom::new(1);
+    admitted.admit(
+        ADMISSION,
+        (i32::MIN, -1),
+        vec![
+            rule("prefill", 0, 0, &p_tally),
+            rule("decode", 1, 1, &d_tally),
+        ],
+        hold,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let p0 = ready_worker("http://ff-prefill:8000", MODEL);
+    let d0 = ready_worker("http://ff-decode:8000", MODEL);
+    let (p0_id, d0_id) = (worker_id(&*p0), worker_id(&*d0));
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let snap = |q, at| {
+        let mut r = one_rank_load_reqs_only(q, 0.0, 0.0);
+        r.sampled_at = Some(at);
+        LoadSnapshot::from_loads_for_test(
+            [
+                ("http://ff-prefill:8000".to_owned(), r.clone()),
+                ("http://ff-decode:8000".to_owned(), r),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    };
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        Some(&snap(100, t0)),
+        (&clock, t0),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+
+    let spec = RestateSpec {
+        room: Arc::clone(&limits),
+    };
+    let tickets = Tickets::default();
+    let ask = |tokens, seed| Asked {
+        part: Part {
+            tokens,
+            uncached: 0,
+            output: 0,
+        },
+        pools: FIRST | DECODES,
+        ..asked(-50, seed)
+    };
+    // Head t_big (80) cannot fit 50 remaining room (80 <= cap 100); t1 (40) and t2 (40) both fit.
+    let t_big = held(tickets.admit(&ask(80, 1), &*limits, &spec, t0));
+    let t1 = held(tickets.admit(&ask(40, 2), &*limits, &spec, t0));
+    let t2 = held(tickets.admit(&ask(40, 3), &*limits, &spec, t0));
+
+    let t1_at = t0 + Duration::from_secs(1);
+    assert_eq!(admitted.reported(&snap(50, t1_at), &clock, t1_at), 0);
+
+    let target = Target {
+        id: p0_id,
+        pair: Some(Pair {
+            decode_id: d0_id,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    // Call 1 is t_big (non-fit); call 2 is t1 (defers during sizing restate, which ends before t2).
+    let wrapper = MidScanReleaseRoom {
+        inner: &limits,
+        admitted: Arc::clone(&admitted),
+        target,
+        now: t1_at,
+        p0_id,
+        defer_on_call: 2,
+        calls: Cell::new(0),
+        woke: Cell::new(false),
+    };
+    wake(&tickets, ADMISSION, MODEL, &wrapper, t1_at);
+    assert!(
+        wrapper.woke.get(),
+        "restate must owe wake for deferred FirstFit scan"
+    );
+    assert_eq!(
+        stands(&tickets, t2),
+        None,
+        "equally sized follower t2 must not steal t1's turn after mid-scan sizing restate"
+    );
+    assert_eq!(stands(&tickets, t1), None);
+    assert_eq!(stands(&tickets, t_big), None);
+
+    // Post-restate wake restarts selection from the head: t1 (older) takes the only turn.
+    wake(&tickets, ADMISSION, MODEL, &*limits, t1_at);
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t2), None);
+    assert_eq!(stands(&tickets, t_big), None);
+}

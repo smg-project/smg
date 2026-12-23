@@ -36,6 +36,20 @@ impl Room for LoadLimits {
         }
     }
 
+    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        let entries = self.entries();
+        let level = entries.level_of(band);
+        if entries.sizes(band) {
+            self.fits_checked(Under { part, level }, pools)
+        } else {
+            Some(Self::candidate(self, Under { part, level }))
+        }
+    }
+
+    fn sizing_turn(&self) -> u32 {
+        Self::sizing_turn(self)
+    }
+
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
         let level = self.entries().level_of(band);
         Self::candidate(self, Under { part, level }) && self.pass_first()
@@ -62,7 +76,7 @@ impl Room for LoadLimits {
     }
 
     fn unbooking_closed(&self) -> bool {
-        Self::unbooking_closed(self)
+        Self::seek_deferred_hold(self)
     }
 
     fn unstaffed(&self) -> bool {

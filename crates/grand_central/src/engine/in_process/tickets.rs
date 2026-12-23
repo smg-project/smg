@@ -78,6 +78,12 @@ pub(crate) trait Room {
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
+    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        Some(self.candidate(part, pools, band))
+    }
+    fn sizing_turn(&self) -> u32 {
+        0
+    }
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
@@ -134,6 +140,14 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).candidate(part, pools, band)
+    }
+
+    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        (**self).candidate_checked(part, pools, band)
+    }
+
+    fn sizing_turn(&self) -> u32 {
+        (**self).sizing_turn()
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -233,6 +247,14 @@ impl Room for Handed<'_> {
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         self.left.get() && Room::candidate(self.room, part, pools, band)
+    }
+
+    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        Some(self.left.get() && Room::candidate_checked(self.room, part, pools, band)?)
+    }
+
+    fn sizing_turn(&self) -> u32 {
+        Room::sizing_turn(self.room)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -1911,7 +1933,11 @@ impl File {
                 }
                 Look::End => break,
             };
+            let turn = room.sizing_turn();
             let booked = room.book(ticket.part, ticket.pools, Some(band));
+            if !booked && (turn & 1 != 0 || room.sizing_turn() != turn) {
+                break;
+            }
             if booked {
                 ticket.turn(now, TurnBooking::Room(room.number()));
                 Self::tell(turned, ticket, at.1);

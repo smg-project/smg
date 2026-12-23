@@ -20,9 +20,8 @@ use tracing::warn;
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, RestateFree, Senders, Since, Stated, Tally, Update,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
+    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -133,12 +132,11 @@ impl Held {
         columns: &[SignalColumn],
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
-        pass: &mut RestateFree<'_>,
     ) -> Option<(u64, bool)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads, pass)?;
+        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -398,13 +396,18 @@ impl LoadLimits {
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
-            for (level, free) in free.take(self.hold.entries.levels()) {
+            for (level, _) in free.take(self.hold.entries.levels()) {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    let Some(prev) = self.add_free(pool, level, i32::from(has) - i32::from(had))
+                    else {
+                        continue;
+                    };
                     if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
                         gained = true;
+                    } else if !has && self.staging_here() {
+                        self.close(pool);
                     }
                 }
             }
@@ -423,11 +426,28 @@ impl LoadLimits {
         }
     }
 
-    pub(super) fn add_free(&self, pool: usize, level: usize, by: i32) {
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
+    fn add_free(&self, pool: usize, level: usize, by: i32) -> Option<i32> {
+        let room = &self.pools[pool];
+        if by > 0 {
+            if self.staging_here() {
+                self.stage_free(pool, level, by);
+                return None;
+            }
+            return Some(room.free[level].fetch_add(by, SeqCst));
+        }
+        let mut need = -by;
+        let mut cur = room.staged[level].load(SeqCst);
+        while cur > 0 && need > 0 {
+            let take = cur.min(need);
+            match room.staged[level].compare_exchange_weak(cur, cur - take, SeqCst, SeqCst) {
+                Ok(_) => (need, cur) = (need - take, cur - take),
+                Err(now) => cur = now,
+            }
+        }
+        (need != 0).then(|| room.free[level].fetch_sub(need, SeqCst))
     }
 
-    pub(super) fn moved_counted(&self, pool: usize, was: u64, is: u64) {
+    fn moved_counted(&self, pool: usize, was: u64, is: u64) {
         let turned = |was: bool, is: bool, count: &AtomicU32| {
             if was && !is {
                 count.fetch_sub(1, SeqCst);
@@ -506,8 +526,7 @@ impl<'a> PendingFree<'a> {
                     *deferred -= cancel;
                     let rem = delta + cancel;
                     if rem != 0 {
-                        self.load_limits.add_free(self.pool, level, rem);
-                        decreased = true;
+                        decreased |= self.load_limits.add_free(self.pool, level, rem).is_some();
                     }
                 } else if delta > 0 {
                     *deferred += delta;
@@ -537,10 +556,11 @@ impl<'a> PendingFree<'a> {
         {
             let amount = std::mem::replace(delta, 0);
             if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
-                if amount > 0 {
-                    restored = true;
-                }
+                let applied = self
+                    .load_limits
+                    .add_free(self.pool, level, amount)
+                    .is_some();
+                restored |= applied && amount > 0;
             }
         }
         restored
@@ -552,24 +572,6 @@ impl Drop for PendingFree<'_> {
         if self.apply() {
             self.load_limits.latched();
             self.load_limits.owe();
-        }
-    }
-}
-
-enum FreeSink<'a, 'b, 'c> {
-    Local(&'a mut PendingFree<'b>),
-    Pass(&'a mut RestateFree<'c>),
-}
-
-impl FreeSink<'_, '_, '_> {
-    fn apply(&mut self, lim: &LoadLimits, pool: usize, was: u64, is: u64, counted: bool) -> bool {
-        match self {
-            Self::Local(p) if counted => p.apply_closing(was, is),
-            Self::Local(p) => {
-                p.defer(was, is);
-                false
-            }
-            Self::Pass(pass) => pass.apply(lim, pool, was, is, counted),
         }
     }
 }
@@ -729,18 +731,15 @@ impl Since {
     /// owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
-        self.judged_with(true, None)
+        self.judged_with(true)
     }
 
     #[inline(always)]
-    fn judged_with(&self, publish: bool, mut pass: Option<&mut RestateFree<'_>>) -> bool {
+    fn judged_with(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
-            let newly_set = match pass.as_deref_mut() {
-                Some(pass) => self.crossed_with_pending(Some(&mut FreeSink::Pass(pass))),
-                None => self.crossed(),
-            };
+            let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize_with(false, pass);
+                return self.stabilize(false);
             }
         }
         if publish && self.load.room_lock.is_some() {
@@ -842,7 +841,7 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut FreeSink<'_, '_, '_>>) -> u64 {
+    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
@@ -874,7 +873,7 @@ impl Since {
         load_limits.moved_over(was, was | marks);
         self.mark_sizing_dirty();
         let should_close = match pending {
-            Some(pending) => pending.apply(load_limits, self.pool, was, was | marks, true),
+            Some(pending) => pending.apply_closing(was, was | marks),
             None => {
                 load_limits.moved(self.pool, was, was | marks);
                 true
@@ -927,28 +926,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
-        self.stabilize_with(notify_resized, None)
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn stabilize_with(
-        &self,
-        notify_resized: bool,
-        pass: Option<&mut RestateFree<'_>>,
-    ) -> bool {
         let mut deferred = DeferredPanics::default();
-        let mut local = PendingFree::new(&self.load_limits, self.pool);
-        let in_pass = pass.is_some();
-        let mut sink = match pass {
-            Some(pass) => FreeSink::Pass(pass),
-            None => FreeSink::Local(&mut local),
-        };
+        let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut sink, &mut deferred);
+            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
                 break;
@@ -958,17 +942,17 @@ impl Since {
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
-                recrossed = self.crossed_with_pending(Some(&mut sink));
+                recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
             }
             if !live || (recrossed == 0 && step.added == 0) {
                 break;
             }
         }
-        if in_pass {
+        let flushed = pending.flush();
+        if self.load_limits.staging_here() {
             return net_cleared != 0;
         }
-        let flushed = local.flush();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -980,7 +964,7 @@ impl Since {
     fn rejudged_step(
         &self,
         notify_resized: bool,
-        pending: &mut FreeSink<'_, '_, '_>,
+        pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
@@ -1096,11 +1080,11 @@ impl Since {
                     let added = next & !was;
                     let cleared = was & !next;
                     let mid = was | next;
-                    if added != 0 && pending.apply(load_limits, self.pool, was, mid, true) {
+                    if added != 0 && pending.apply_closing(was, mid) {
                         load_limits.close(self.pool);
                     }
                     if cleared != 0 {
-                        let _ = pending.apply(load_limits, self.pool, mid, next, false);
+                        pending.defer(mid, next);
                     }
                     // Full Dekker fence behind both set and clear CAS transitions so
                     // the follow-up `worker.load()` (`Acquire`) read is totally
@@ -1117,9 +1101,10 @@ impl Since {
         }
     }
 
-    /// Keep marks set or cleared since this restate began, then check any mark we cleared.
-    /// Returns whether this restate cleared an overload mark; positive free deltas defer in `pass`.
-    pub(super) fn restated(&self, read: u64, is: u64, pass: &mut RestateFree<'_>) -> bool {
+    /// Keep marks set or cleared since this restate began, then check any mark
+    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
+    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1128,20 +1113,19 @@ impl Since {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut gained = false;
                     if was != next {
-                        if pass.apply(&self.load_limits, self.pool, was, next, true) {
-                            self.load_limits.close(self.pool);
-                        }
+                        gained = self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged_with(false, Some(pass));
+                            self.judged_with(false);
                         }
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.stabilize_with(true, Some(pass));
+                        cleared |= self.rejudged();
                     }
-                    return cleared;
+                    return (cleared, gained);
                 }
                 Err(now) => was = now,
             }

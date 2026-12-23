@@ -2,11 +2,14 @@
 
 use std::{
     cell::RefCell,
+    future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
+    pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
-        Arc, Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc, Arc,
     },
+    task::{Context, Poll, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -20,9 +23,9 @@ use smg_worker::{
 };
 
 use super::{
-    load_limit, look, worker_id, Admitted, BandEntries, DecisionClock, DispatchCredit, Hold,
-    IncrementalSink, Key, LoadLimitRule, LoadLimits, Part, QueuedSample, SentSettings, Target,
-    WorkerId, DECODES, FIRST, MODEL, QUEUED,
+    clear_set_step, load_limit, look, on_set_step, worker_id, Admitted, BandEntries, DecisionClock,
+    DispatchCredit, Hold, IncrementalSink, Key, LoadLimitRule, LoadLimits, Part, QueuedSample,
+    SentSettings, Target, WorkerId, DECODES, FIRST, MODEL, QUEUED,
 };
 use crate::{
     document::{
@@ -56,7 +59,7 @@ pub(crate) fn run_the_restate_step(key: (WorkerId, u16)) {
     }
 }
 
-struct RestateHookGuard;
+pub(crate) struct RestateHookGuard;
 
 impl Drop for RestateHookGuard {
     fn drop(&mut self) {
@@ -64,9 +67,53 @@ impl Drop for RestateHookGuard {
     }
 }
 
-fn on_restate_worker(step: impl FnMut((WorkerId, u16)) + 'static) -> RestateHookGuard {
+pub(crate) fn on_restate_worker(step: impl FnMut((WorkerId, u16)) + 'static) -> RestateHookGuard {
     RESTATE_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
     RestateHookGuard
+}
+
+struct MidGate {
+    enter_tx: mpsc::SyncSender<()>,
+    exit_rx: mpsc::Receiver<()>,
+}
+
+struct MidWaiter {
+    enter_rx: mpsc::Receiver<()>,
+    exit_tx: mpsc::SyncSender<()>,
+}
+
+fn mid_gate() -> (MidGate, MidWaiter) {
+    let (enter_tx, enter_rx) = mpsc::sync_channel(0);
+    let (exit_tx, exit_rx) = mpsc::sync_channel(0);
+    (
+        MidGate { enter_tx, exit_rx },
+        MidWaiter { enter_rx, exit_tx },
+    )
+}
+
+impl MidGate {
+    fn pause(&self) {
+        if self.enter_tx.send(()).is_ok() {
+            let _ = self.exit_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+impl MidWaiter {
+    fn run<T>(self, f: impl FnOnce() -> T) -> Option<T> {
+        let Self { enter_rx, exit_tx } = self;
+        enter_rx.recv_timeout(Duration::from_secs(5)).ok()?;
+        struct Release(Option<mpsc::SyncSender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let _release = Release(Some(exit_tx));
+        Some(f())
+    }
 }
 
 fn free_at(limits: &LoadLimits, pool: usize, level: usize) -> i32 {
@@ -291,33 +338,23 @@ fn join_restate_does_not_expose_new_prefiller_before_unready_decoder_drops() {
     let mut join_req = PlaceRequest::of(MODEL, WorkerLists::Pair(pair2));
     join_req.priority = -100;
 
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
+    let (gate, waiter) = mid_gate();
     let saw_p1_before_d0 = Arc::new(AtomicBool::new(false));
     let saw_d0 = Arc::new(AtomicBool::new(false));
-    let mid_open = Arc::new(AtomicBool::new(false));
-    let mid_candidate = Arc::new(AtomicBool::new(false));
-    let mid_book = Arc::new(AtomicBool::new(false));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_open = Arc::clone(&mid_open);
-    let t_cand = Arc::clone(&mid_candidate);
-    let t_book = Arc::clone(&mid_book);
     let canceller = thread::spawn(move || {
-        t_enter.wait();
-        // Cancel FIFO ticket t1 -> Tickets::release_ticket -> lock-free load_limits -> book(t2).
-        engine.give_up(t1, ReleaseReason::Abandoned);
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        t_open.store(room.open(), SeqCst);
-        t_cand.store(room.candidate(Part::default()), SeqCst);
-        let booked = room.book(Part::default(), FIRST | DECODES);
-        if booked {
-            room.unbook(FIRST | DECODES);
-        }
-        t_book.store(booked, SeqCst);
-        t_exit.wait();
+        waiter.run(|| {
+            engine.give_up(t1, ReleaseReason::Abandoned);
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            let open = room.open();
+            let cand = room.candidate(Part::default());
+            let booked = room.book(Part::default(), FIRST | DECODES);
+            if booked {
+                room.unbook(FIRST | DECODES);
+            }
+            (open, cand, booked)
+        })
     });
 
     let h_saw_p1 = Arc::clone(&saw_p1_before_d0);
@@ -327,20 +364,19 @@ fn join_restate_does_not_expose_new_prefiller_before_unready_decoder_drops() {
             h_saw_d0.store(true, SeqCst);
         } else if id == p1_id && !h_saw_d0.load(SeqCst) {
             h_saw_p1.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate.pause();
         }
     });
 
-    // Placing against the new prefill list triggers staff_pools_first -> Update::Join restate.
     let join_outcome = engine.place(&join_req);
     drop(_hook);
-    canceller.join().expect("canceller thread joins");
+    let observed = canceller.join().expect("canceller thread joins");
 
     assert!(
         saw_p1_before_d0.load(SeqCst),
         "test must visit new prefiller before unready decoder"
     );
+    let (mid_open, mid_candidate, mid_book) = observed.expect("canceller observed mid-restate");
     let t3 = match join_outcome {
         Err(Unplaced::Held(t)) => t,
         other => panic!("join request must stay held with decoder unready, got {other:?}"),
@@ -355,15 +391,9 @@ fn join_restate_does_not_expose_new_prefiller_before_unready_decoder_drops() {
         0,
         "FIFO ticket t2 must not hold a decode turn booked against torn PD state"
     );
-    assert!(!mid_open.load(SeqCst), "latch must stay closed mid-restate");
-    assert!(
-        !mid_candidate.load(SeqCst),
-        "candidate() must stay false mid-restate"
-    );
-    assert!(
-        !mid_book.load(SeqCst),
-        "book() must not grant a turn mid-restate"
-    );
+    assert!(!mid_open, "latch must stay closed mid-restate");
+    assert!(!mid_candidate, "candidate() must stay false mid-restate");
+    assert!(!mid_book, "book() must not grant a turn mid-restate");
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 0);
     assert!(!limits.open());
@@ -443,25 +473,20 @@ fn symmetric_decode_join_does_not_expose_new_decoder_before_unready_prefiller_dr
     p0.set_status(WorkerStatus::NotReady);
     let expanded_decode: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0), Arc::clone(&d1)]);
 
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
+    let (gate, waiter) = mid_gate();
     let saw_d1_before_p0 = Arc::new(AtomicBool::new(false));
     let saw_p0 = Arc::new(AtomicBool::new(false));
-    let mid_book = Arc::new(AtomicBool::new(false));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_book = Arc::clone(&mid_book);
     let reader = thread::spawn(move || {
-        t_enter.wait();
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        let booked = room.book(Part::default(), FIRST | DECODES);
-        if booked {
-            room.unbook(FIRST | DECODES);
-        }
-        t_book.store(booked, SeqCst);
-        t_exit.wait();
+        waiter.run(|| {
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            let booked = room.book(Part::default(), FIRST | DECODES);
+            if booked {
+                room.unbook(FIRST | DECODES);
+            }
+            booked
+        })
     });
 
     let h_saw_d1 = Arc::clone(&saw_d1_before_p0);
@@ -471,8 +496,7 @@ fn symmetric_decode_join_does_not_expose_new_decoder_before_unready_prefiller_dr
             h_saw_p0.store(true, SeqCst);
         } else if id == d1_id && !h_saw_p0.load(SeqCst) {
             h_saw_d1.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate.pause();
         }
     });
 
@@ -489,10 +513,10 @@ fn symmetric_decode_join_does_not_expose_new_decoder_before_unready_prefiller_dr
         (|_| true, |_| {}),
     );
     drop(_hook);
-    reader.join().expect("reader joins");
+    let mid_book = reader.join().expect("reader joins");
 
     assert!(saw_d1_before_p0.load(SeqCst));
-    assert!(!mid_book.load(SeqCst));
+    assert!(!mid_book.expect("reader observed mid-restate"));
     assert_eq!(free_at(&limits, 0, 0), 0);
     assert_eq!(free_at(&limits, 1, 0), 1);
 }
@@ -558,25 +582,20 @@ async fn publication_restate_does_not_expose_reopened_prefiller_before_shrunk_de
     let snap1 = monitor.load_snapshot();
     assert!(snap1.changed_since(snap0.cursor()).is_some());
 
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
+    let (gate, waiter) = mid_gate();
     let saw_p0_before_d0 = Arc::new(AtomicBool::new(false));
     let saw_d0 = Arc::new(AtomicBool::new(false));
-    let mid_book = Arc::new(AtomicBool::new(false));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_book = Arc::clone(&mid_book);
     let reader = thread::spawn(move || {
-        t_enter.wait();
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        let booked = room.book(Part::default(), FIRST | DECODES);
-        if booked {
-            room.unbook(FIRST | DECODES);
-        }
-        t_book.store(booked, SeqCst);
-        t_exit.wait();
+        waiter.run(|| {
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            let booked = room.book(Part::default(), FIRST | DECODES);
+            if booked {
+                room.unbook(FIRST | DECODES);
+            }
+            booked
+        })
     });
 
     let h_saw_p0 = Arc::clone(&saw_p0_before_d0);
@@ -586,17 +605,16 @@ async fn publication_restate_does_not_expose_reopened_prefiller_before_shrunk_de
             h_saw_d0.store(true, SeqCst);
         } else if id == p0_id && !h_saw_d0.load(SeqCst) {
             h_saw_p0.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate.pause();
         }
     });
 
     assert_eq!(admitted.reported(&snap1, &clock, t1), 0);
     drop(_hook);
-    reader.join().expect("reader joins");
+    let mid_book = reader.join().expect("reader joins");
 
     assert!(saw_p0_before_d0.load(SeqCst));
-    assert!(!mid_book.load(SeqCst));
+    assert!(!mid_book.expect("reader observed mid-restate"));
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 0);
     assert!(!limits.open());
@@ -654,29 +672,24 @@ fn multi_level_band_restate_does_not_expose_lower_band_before_other_pool_drops()
     let t1 = t0 + Duration::from_secs(1);
     let snap1 = snapshot_of(&[(&p0_url, 2), (&d0_url, 6)], t1);
 
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
+    let (gate, waiter) = mid_gate();
     let saw_p0_before_d0 = Arc::new(AtomicBool::new(false));
     let saw_d0 = Arc::new(AtomicBool::new(false));
-    let mid_lvl1_book = Arc::new(AtomicBool::new(false));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_lvl1 = Arc::clone(&mid_lvl1_book);
     let reader = thread::spawn(move || {
-        t_enter.wait();
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        let part = Under {
-            part: Part::default(),
-            level: 1,
-        };
-        let booked = room.book(part, FIRST | DECODES);
-        if booked {
-            room.unbook(FIRST | DECODES);
-        }
-        t_lvl1.store(booked, SeqCst);
-        t_exit.wait();
+        waiter.run(|| {
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            let part = Under {
+                part: Part::default(),
+                level: 1,
+            };
+            let booked = room.book(part, FIRST | DECODES);
+            if booked {
+                room.unbook(FIRST | DECODES);
+            }
+            booked
+        })
     });
 
     let h_saw_p0 = Arc::clone(&saw_p0_before_d0);
@@ -686,17 +699,16 @@ fn multi_level_band_restate_does_not_expose_lower_band_before_other_pool_drops()
             h_saw_d0.store(true, SeqCst);
         } else if id == p0_id && !h_saw_d0.load(SeqCst) {
             h_saw_p0.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate.pause();
         }
     });
 
     assert_eq!(admitted.reported(&snap1, &clock, t1), 0);
     drop(_hook);
-    reader.join().expect("reader joins");
+    let mid_lvl1_book = reader.join().expect("reader joins");
 
     assert!(saw_p0_before_d0.load(SeqCst));
-    assert!(!mid_lvl1_book.load(SeqCst));
+    assert!(!mid_lvl1_book.expect("reader observed mid-restate"));
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 0, 1), 1);
     assert_eq!(free_at(&limits, 1, 0), 1);
@@ -784,24 +796,16 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
     let t1 = t0 + Duration::from_secs(1);
     let snap_join = snapshot_of(&[(&p0_url, 90), (&p1_url, 0), (&d0_url, 0)], t1);
 
-    let enter_join = Arc::new(Barrier::new(2));
-    let exit_join = Arc::new(Barrier::new(2));
+    let (gate_j, waiter_j) = mid_gate();
     let saw_p1_before_d0 = Arc::new(AtomicBool::new(false));
     let saw_d0_join = Arc::new(AtomicBool::new(false));
-    let mid_join_fits = Arc::new(AtomicBool::new(false));
-    let mid_join_measure_full = Arc::new(AtomicBool::new(false));
 
     let t_adm_j = Arc::clone(&admitted);
-    let t_enter_j = Arc::clone(&enter_join);
-    let t_exit_j = Arc::clone(&exit_join);
-    let t_fits_j = Arc::clone(&mid_join_fits);
-    let t_meas_j = Arc::clone(&mid_join_measure_full);
     let reader_j = thread::spawn(move || {
-        t_enter_j.wait();
-        let room = t_adm_j.load_limits(0, MODEL).expect("pd room");
-        t_fits_j.store(room.fits(ask50, FIRST | DECODES), SeqCst);
-        t_meas_j.store(room.measure(0).full(), SeqCst);
-        t_exit_j.wait();
+        waiter_j.run(|| {
+            let room = t_adm_j.load_limits(0, MODEL).expect("pd room");
+            (room.fits(ask50, FIRST | DECODES), room.measure(0).full())
+        })
     });
 
     let h_saw_p1 = Arc::clone(&saw_p1_before_d0);
@@ -811,8 +815,7 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
             h_saw_d0_j.store(true, SeqCst);
         } else if id == p1_id && !h_saw_d0_j.load(SeqCst) {
             h_saw_p1.store(true, SeqCst);
-            enter_join.wait();
-            exit_join.wait();
+            gate_j.pause();
         }
     });
 
@@ -829,13 +832,14 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
         (|_| true, |_| {}),
     );
     drop(_hook_j);
-    reader_j.join().expect("join reader joins");
+    let observed_j = reader_j.join().expect("join reader joins");
     assert!(saw_p1_before_d0.load(SeqCst));
+    let (mid_join_fits, mid_join_measure_full) = observed_j.expect("join reader observed mid");
     assert!(
-        !mid_join_fits.load(SeqCst),
+        !mid_join_fits,
         "sized fits(50) must not observe new prefiller alongside unready decoder"
     );
-    assert!(mid_join_measure_full.load(SeqCst));
+    assert!(mid_join_measure_full);
     assert!(!limits.fits(ask50, FIRST | DECODES));
 
     // Subcase B: existing p0 grows 10 -> 100 in Publication while d0 becomes NotReady.
@@ -850,24 +854,16 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
     let t2 = t1 + Duration::from_secs(1);
     let snap1 = snapshot_of(&[(&p0_url, 0), (&d0_url, 0)], t2);
 
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
+    let (gate_b, waiter_b) = mid_gate();
     let saw_p0_before_d0 = Arc::new(AtomicBool::new(false));
     let saw_d0 = Arc::new(AtomicBool::new(false));
-    let mid_fits = Arc::new(AtomicBool::new(false));
-    let mid_measure_full = Arc::new(AtomicBool::new(false));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_fits = Arc::clone(&mid_fits);
-    let t_meas = Arc::clone(&mid_measure_full);
     let reader = thread::spawn(move || {
-        t_enter.wait();
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        t_fits.store(room.fits(ask50, FIRST | DECODES), SeqCst);
-        t_meas.store(room.measure(0).full(), SeqCst);
-        t_exit.wait();
+        waiter_b.run(|| {
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            (room.fits(ask50, FIRST | DECODES), room.measure(0).full())
+        })
     });
 
     let h_saw_p0 = Arc::clone(&saw_p0_before_d0);
@@ -877,22 +873,22 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
             h_saw_d0.store(true, SeqCst);
         } else if id == p0_id && !h_saw_d0.load(SeqCst) {
             h_saw_p0.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate_b.pause();
         }
     });
 
     assert_eq!(admitted.reported(&snap1, &clock, t2), 0);
     drop(_hook);
-    reader.join().expect("reader joins");
+    let observed_b = reader.join().expect("reader joins");
 
     assert!(saw_p0_before_d0.load(SeqCst));
+    let (mid_fits, mid_measure_full) = observed_b.expect("reader observed mid");
     assert!(
-        !mid_fits.load(SeqCst),
+        !mid_fits,
         "sized fits(50) must not observe grown prefiller alongside unready decoder"
     );
     assert!(
-        mid_measure_full.load(SeqCst),
+        mid_measure_full,
         "sized measure() must report FULL during torn PD restate"
     );
     assert!(!limits.fits(ask50, FIRST | DECODES));
@@ -903,24 +899,20 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
     let _ = admitted.swept(&clock, t2);
     assert!(limits.fits(ask50, FIRST | DECODES));
 
-    let enter_wake = Arc::new(Barrier::new(2));
-    let exit_wake = Arc::new(Barrier::new(2));
+    let (gate_w, waiter_w) = mid_gate();
     let t_adm2 = Arc::clone(&admitted);
-    let t_enter2 = Arc::clone(&enter_wake);
-    let t_exit2 = Arc::clone(&exit_wake);
     let waiter = thread::spawn(move || {
-        t_enter2.wait();
-        let room = t_adm2.load_limits(0, MODEL).expect("pd room");
-        assert!(!room.fits(ask50, FIRST | DECODES));
-        t_exit2.wait();
+        waiter_w.run(|| {
+            let room = t_adm2.load_limits(0, MODEL).expect("pd room");
+            room.fits(ask50, FIRST | DECODES)
+        })
     });
 
     let fired = Arc::new(AtomicBool::new(false));
     let h_fired = Arc::clone(&fired);
     let _hook2 = on_restate_worker(move |(id, _)| {
         if id == p0_id && !h_fired.swap(true, SeqCst) {
-            enter_wake.wait();
-            exit_wake.wait();
+            gate_w.pause();
         }
     });
     let pair_target = Target {
@@ -933,9 +925,13 @@ fn sized_pd_restate_does_not_expose_grown_prefiller_before_unready_decoder_drops
     };
     let (woke, faults) = admitted.restated_of_added(&pair_target, &clock, t2);
     drop(_hook2);
-    waiter.join().expect("waiter joins");
+    let mid_wake_fits = waiter.join().expect("waiter joins");
     assert_eq!(faults, 0);
     assert!(fired.load(SeqCst));
+    assert!(
+        !mid_wake_fits.expect("waiter observed mid-restate"),
+        "fits() must defer during multi-pool sizing restate"
+    );
     assert!(
         woke,
         "deferred sized fits() during restate must trigger post-pass wake"
@@ -985,25 +981,20 @@ fn restated_of_pair_does_not_expose_opened_prefiller_before_unready_decoder_drop
     p0.set_status(WorkerStatus::Ready);
     d0.set_status(WorkerStatus::NotReady);
 
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
+    let (gate, waiter) = mid_gate();
     let saw_p0_first = Arc::new(AtomicBool::new(false));
     let saw_d0 = Arc::new(AtomicBool::new(false));
-    let mid_book = Arc::new(AtomicBool::new(false));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_book = Arc::clone(&mid_book);
     let reader = thread::spawn(move || {
-        t_enter.wait();
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        let booked = room.book(Part::default(), FIRST | DECODES);
-        if booked {
-            room.unbook(FIRST | DECODES);
-        }
-        t_book.store(booked, SeqCst);
-        t_exit.wait();
+        waiter.run(|| {
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            let booked = room.book(Part::default(), FIRST | DECODES);
+            if booked {
+                room.unbook(FIRST | DECODES);
+            }
+            booked
+        })
     });
 
     let h_p0 = Arc::clone(&saw_p0_first);
@@ -1013,8 +1004,7 @@ fn restated_of_pair_does_not_expose_opened_prefiller_before_unready_decoder_drop
             h_d0.store(true, SeqCst);
         } else if id == p0_id && !h_d0.load(SeqCst) {
             h_p0.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate.pause();
         }
     });
 
@@ -1028,11 +1018,11 @@ fn restated_of_pair_does_not_expose_opened_prefiller_before_unready_decoder_drop
     };
     let (_, faults) = admitted.restated_of(&pair_target, &clock, now);
     drop(_hook);
-    reader.join().expect("reader joins");
+    let mid_book = reader.join().expect("reader joins");
 
     assert_eq!(faults, 0);
     assert!(saw_p0_first.load(SeqCst));
-    assert!(!mid_book.load(SeqCst));
+    assert!(!mid_book.expect("reader observed mid-restate"));
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 0);
 }
@@ -1079,25 +1069,20 @@ fn join_restate_panic_in_other_worker_still_closes_unready_decoder_and_flushes_f
 
     let expanded_prefill: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
 
+    let (gate, waiter) = mid_gate();
     let saw_p1_before_d0 = Arc::new(AtomicBool::new(false));
     let saw_d0 = Arc::new(AtomicBool::new(false));
-    let mid_book = Arc::new(AtomicBool::new(false));
-    let enter_mid = Arc::new(Barrier::new(2));
-    let exit_mid = Arc::new(Barrier::new(2));
 
     let t_adm = Arc::clone(&admitted);
-    let t_enter = Arc::clone(&enter_mid);
-    let t_exit = Arc::clone(&exit_mid);
-    let t_book = Arc::clone(&mid_book);
     let reader = thread::spawn(move || {
-        t_enter.wait();
-        let room = t_adm.load_limits(0, MODEL).expect("pd room");
-        let booked = room.book(Part::default(), FIRST | DECODES);
-        if booked {
-            room.unbook(FIRST | DECODES);
-        }
-        t_book.store(booked, SeqCst);
-        t_exit.wait();
+        waiter.run(|| {
+            let room = t_adm.load_limits(0, MODEL).expect("pd room");
+            let booked = room.book(Part::default(), FIRST | DECODES);
+            if booked {
+                room.unbook(FIRST | DECODES);
+            }
+            booked
+        })
     });
 
     let h_saw_p1 = Arc::clone(&saw_p1_before_d0);
@@ -1107,8 +1092,7 @@ fn join_restate_panic_in_other_worker_still_closes_unready_decoder_and_flushes_f
             h_saw_d0.store(true, SeqCst);
         } else if id == p1_id && !h_saw_d0.load(SeqCst) {
             h_saw_p1.store(true, SeqCst);
-            enter_mid.wait();
-            exit_mid.wait();
+            gate.pause();
             // Next worker in iteration order is p0: panic inside p0's Held::restate.
             look::at_the_look(|| panic!("injected join restate panic"));
         }
@@ -1130,7 +1114,7 @@ fn join_restate_panic_in_other_worker_still_closes_unready_decoder_and_flushes_f
     }));
     drop(_hook);
     look::at_the_look(|| {});
-    reader.join().expect("reader joins");
+    let mid_book = reader.join().expect("reader joins");
 
     assert!(res.is_err(), "join restate must resume injected panic");
     assert!(saw_p1_before_d0.load(SeqCst));
@@ -1138,7 +1122,7 @@ fn join_restate_panic_in_other_worker_still_closes_unready_decoder_and_flushes_f
         saw_d0.load(SeqCst),
         "d0 must still be restated after p0 panicked"
     );
-    assert!(!mid_book.load(SeqCst));
+    assert!(!mid_book.expect("reader observed mid-restate"));
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 0);
     assert!(!limits.open());
@@ -1149,10 +1133,9 @@ fn join_restate_panic_in_other_worker_still_closes_unready_decoder_and_flushes_f
     assert!(limits.open());
 }
 
-/// An uncaught unwind mid-Sweep must flush all deferred +free deltas, clear staging, and release
-/// the multi-pool sizing restate guard so PoolRoom::free never drifts and fits() never wedges.
+/// An uncaught unwind mid-Sweep keeps affected rooms closed until reconciliation without drifting free counts.
 #[test]
-fn uncaught_unwind_during_sweep_flushes_staged_free_and_releases_sizing_hold() {
+fn uncaught_unwind_during_sweep_holds_staged_free_until_reconciliation_and_releases_sizing_hold() {
     let entries = BandEntries::of([BandTerms {
         bands: (-100, -1),
         queue_order: QueueOrder::FirstFit,
@@ -1188,7 +1171,6 @@ fn uncaught_unwind_during_sweep_flushes_staged_free_and_releases_sizing_hold() {
         (|_| true, |_| {}),
     );
 
-    // Close p0, then mark p0 Ready so the next Sweep stages +1 on pool 0 before unwinding.
     p0.set_status(WorkerStatus::NotReady);
     let _ = admitted.swept(&clock, now);
     assert_eq!(free_at(&limits, 0, 0), 0);
@@ -1211,23 +1193,561 @@ fn uncaught_unwind_during_sweep_flushes_staged_free_and_releases_sizing_hold() {
 
     assert!(res.is_err());
     assert!(saw_p0.load(SeqCst));
-    // Drop flushed +1 cleanly, cleared CROSSED on latch, owed a wake, and released sizing hold.
+    // Unwind keeps staged +1 unpublished and room closed until a full Sweep visits every worker.
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+    assert_ne!(limits.latch.load(SeqCst) & CROSSED, 0);
+    assert!(!limits.fits(Part::default(), FIRST | DECODES));
+
+    // Reconciling full Sweep visits both workers, flushes staged +1, opens latch, and wakes waiters.
+    let (drops, faults) = admitted.swept(&clock, now);
+    assert_eq!(faults, 0);
+    assert!(
+        drops.reopened,
+        "reconciling sweep must wake waiting tickets"
+    );
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 1);
-    assert_eq!(
-        limits.latch.load(SeqCst) & CROSSED,
-        0,
-        "Drop must clear CROSSED on latch after flush"
-    );
-    assert!(
-        limits.fits(Part::default(), FIRST | DECODES),
-        "Drop must release sizing restate hold"
-    );
-    assert!(admitted.takes_owed(), "Drop must owe wake for waiters");
+    assert_eq!(limits.latch.load(SeqCst) & CROSSED, 0);
+    assert!(limits.fits(Part::default(), FIRST | DECODES));
     limits.waits(false);
-    assert!(limits.open(), "latch must be open once waiters clear");
+    assert!(limits.open());
 
     // A subsequent Sweep must not double-flush any stale staged delta.
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+}
+
+/// FIFO book() must not combine pre-drop prefill=1 with post-flush decode=1 across a restate pass.
+#[test]
+fn fifo_book_does_not_combine_pre_drop_prefill_with_post_flush_decode() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_sent_rules(1.0),
+        pd_hold(BandEntries::NONE),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let (p0, p0_id) = ready_with_id("http://split-prefill:8000");
+    let (d0, d0_id) = ready_with_id("http://split-decode:8000");
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+
+    d0.set_status(WorkerStatus::NotReady);
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+
+    p0.set_status(WorkerStatus::NotReady);
+    d0.set_status(WorkerStatus::Ready);
+
+    let (gate, waiter) = mid_gate();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let h_calls = Arc::clone(&calls);
+    let t_limits = Arc::clone(&limits);
+    let booker = thread::spawn(move || {
+        struct ClearSetStep;
+        impl Drop for ClearSetStep {
+            fn drop(&mut self) {
+                clear_set_step();
+            }
+        }
+        let _clear = ClearSetStep;
+        on_set_step(move || {
+            if h_calls.fetch_add(1, SeqCst) == 1 {
+                gate.pause();
+            }
+        });
+        let booked = t_limits.book(Part::default(), FIRST | DECODES);
+        if booked {
+            t_limits.unbook(FIRST | DECODES);
+        }
+        booked
+    });
+
+    let ran_restate = waiter
+        .run(|| {
+            let _ = admitted.swept(&clock, now);
+        })
+        .is_some();
+    let booked = booker.join().expect("booker joins");
+
+    assert!(ran_restate, "on_set_step must pause on second pool read");
+    assert!(calls.load(SeqCst) >= 2);
+    assert!(
+        !booked,
+        "book() must not combine pre-drop prefill=1 with post-flush decode=1"
+    );
+    assert_eq!(limits.pools[0].turns_out.load(SeqCst), 0);
+    assert_eq!(limits.pools[1].turns_out.load(SeqCst), 0);
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+}
+
+/// Single-pool restated_of_added and unrelated models must not take sizing_restating.
+#[test]
+fn unpaired_restated_of_added_and_other_model_do_not_take_sizing_restate_turn() {
+    const MODEL_B: &str = "model-b";
+    let entries = BandEntries::of([BandTerms {
+        bands: (-100, -1),
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    }]);
+    let p_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let d_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rules = vec![
+        LoadLimitRule {
+            role: "prefill",
+            pool: 0,
+            reopen: 100,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&p_tally))
+        },
+        LoadLimitRule {
+            role: "decode",
+            index: 1,
+            pool: 1,
+            reopen: 100,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&d_tally))
+        },
+    ];
+    let mut admitted = Admitted::new(1);
+    admitted.admit("pd", (i32::MIN, -1), rules, pd_hold(entries), [0]);
+    let admitted = Arc::new(admitted);
+    let room_a = admitted.load_limits(0, MODEL).expect("model-a room");
+    let room_b = admitted.load_limits(0, MODEL_B).expect("model-b room");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let (pa, pa_id) = ready_with_id("http://scope-a-prefill:8000");
+    let (da, da_id) = ready_with_id("http://scope-a-decode:8000");
+    let pb = ready_worker("http://scope-b-prefill:8000", MODEL_B);
+    let db = ready_worker("http://scope-b-decode:8000", MODEL_B);
+    let (pb_id, db_id) = (worker_id(&*pb), worker_id(&*db));
+    let pa_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pa)]);
+    let da_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&da)]);
+    let pb_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pb)]);
+    let db_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&db)]);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &room_a,
+        &[
+            Some((0, (&pa_list, None, &[pa_id], None, 0))),
+            Some((1, (&da_list, None, &[da_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    admitted.staffed_into_pools(
+        &room_b,
+        &[
+            Some((0, (&pb_list, None, &[pb_id], None, 0))),
+            Some((1, (&db_list, None, &[db_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    let ask50 = Part {
+        tokens: 50,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(room_a.fits(ask50, FIRST | DECODES));
+    assert!(room_b.fits(ask50, FIRST | DECODES));
+
+    // Unpaired restated_of_added touches only pool 0 of model-a: neither room holds sizing turn.
+    let (gate1, waiter1) = mid_gate();
+    let (ra1, rb1) = (Arc::clone(&room_a), Arc::clone(&room_b));
+    let reader1 = thread::spawn(move || {
+        waiter1.run(|| {
+            (
+                ra1.fits(ask50, FIRST | DECODES),
+                rb1.fits(ask50, FIRST | DECODES),
+            )
+        })
+    });
+    let _hook1 = on_restate_worker(move |(id, _)| {
+        if id == pa_id {
+            gate1.pause();
+        }
+    });
+    let unpaired = Target {
+        id: pa_id,
+        ..Target::default()
+    };
+    let (_, faults1) = admitted.restated_of_added(&unpaired, &clock, now);
+    drop(_hook1);
+    let (fit_a1, fit_b1) = reader1
+        .join()
+        .expect("reader1 joins")
+        .expect("unpaired hook fired");
+    assert_eq!(faults1, 0);
+    assert!(
+        fit_a1,
+        "unpaired single-pool restate must not block model-a"
+    );
+    assert!(
+        fit_b1,
+        "unpaired single-pool restate must not block model-b"
+    );
+
+    // Paired restated_of_added on model-a holds sizing turn for model-a only, leaving model-b open.
+    let (gate2, waiter2) = mid_gate();
+    let (ra2, rb2) = (Arc::clone(&room_a), Arc::clone(&room_b));
+    let reader2 = thread::spawn(move || {
+        waiter2.run(|| {
+            (
+                ra2.fits(ask50, FIRST | DECODES),
+                rb2.fits(ask50, FIRST | DECODES),
+            )
+        })
+    });
+    let fired2 = Arc::new(AtomicBool::new(false));
+    let h_fired2 = Arc::clone(&fired2);
+    let _hook2 = on_restate_worker(move |(id, _)| {
+        if id == pa_id && !h_fired2.swap(true, SeqCst) {
+            gate2.pause();
+        }
+    });
+    let paired = Target {
+        id: pa_id,
+        pair: Some(Pair {
+            decode_id: da_id,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let (_, faults2) = admitted.restated_of_added(&paired, &clock, now);
+    drop(_hook2);
+    let (fit_a2, fit_b2) = reader2
+        .join()
+        .expect("reader2 joins")
+        .expect("paired hook fired");
+    assert_eq!(faults2, 0);
+    assert!(
+        !fit_a2,
+        "paired multi-pool restate must hold model-a sizing turn"
+    );
+    assert!(
+        fit_b2,
+        "paired model-a restate must not hold unrelated model-b"
+    );
+}
+
+/// Preemption must defer while a reopening worker's +free is staged and evict once the pass ends.
+#[test]
+fn put_out_defers_during_staged_reopening_and_evicts_after_pass_finishes() {
+    let mut document =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    let admission: Admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "prefill": [{
+                "limit": 2,
+                "reopen_at_percent": 100,
+                "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+            }],
+            "decode": [{
+                "limit": 1,
+                "reopen_at_percent": 100,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -10, "size": 4, "timeout_ms": 5000, "can_preempt": true },
+                { "priority": -100, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+            ],
+        },
+    }))
+    .expect("pd preemption admission");
+    document.admissions.insert("pd".to_owned(), admission);
+    document.bindings[0].admission = Some("pd".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("spec validates");
+    let admitted = Arc::clone(spec.engine().admitted().expect("admission on"));
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let ((p0_url, p0, p0_id), (d0_url, d0, _)) = ordered_pair("evict-prefill", "evict-decode");
+    let prefills = Arc::new(PublishedList::new(Arc::from([Arc::clone(&p0)])));
+    let decodes = Arc::new(PublishedList::new(Arc::from([Arc::clone(&d0)])));
+    let classes = PartnerClasses::number(1, [&[0][..]]);
+    let t0 = Instant::now();
+    let snap0 = snapshot_of(&[(&p0_url, 1), (&d0_url, 0)], t0);
+    engine.reported(&snap0, t0);
+
+    let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &OpenPairs);
+    let mut victim_req = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+    victim_req.priority = -100;
+    let (victim, victim_wait) = engine.preemptible(|| engine.place(&victim_req));
+    let _victim = victim.expect("victim places on (p0, d0)");
+    let victim_wait = victim_wait.expect("victim listed for preemption");
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let snap1 = snapshot_of(&[(&p0_url, 0)], t1);
+
+    let (gate, waiter) = mid_gate();
+    let prefills_hi = Arc::clone(&prefills);
+    let decodes_hi = Arc::clone(&decodes);
+    let seeker = thread::spawn(move || {
+        waiter.run(|| {
+            let classes_hi = PartnerClasses::number(1, [&[0][..]]);
+            let pair_hi = PairLists::of(
+                prefills_hi.lent(),
+                decodes_hi.lent(),
+                &classes_hi,
+                &OpenPairs,
+            );
+            let mut hi_req = PlaceRequest::of(MODEL, WorkerLists::Pair(pair_hi));
+            hi_req.priority = -10;
+            matches!(engine.place(&hi_req), Err(Unplaced::Held(_)))
+        })
+    });
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let h_fired = Arc::clone(&fired);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == p0_id && !h_fired.swap(true, SeqCst) {
+            gate.pause();
+        }
+    });
+
+    engine.reported(&snap1, t1);
+    drop(_hook);
+    let hi_held = seeker
+        .join()
+        .expect("seeker joins")
+        .expect("seeker ran mid-restate");
+
+    assert!(fired.load(SeqCst));
+    assert!(
+        hi_held,
+        "high-priority arrival must queue while decode is full"
+    );
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+    let evicted = {
+        let mut ended = pin!(victim_wait.preempted());
+        let mut cx = Context::from_waker(Waker::noop());
+        matches!(ended.as_mut().poll(&mut cx), Poll::Ready(_))
+    };
+    assert!(
+        evicted,
+        "deferred seek must retry and evict victim once staged prefill reopening publishes"
+    );
+}
+
+/// Concurrent pick filling a staged worker must cancel staged credit before subtracting idle peer free.
+#[test]
+fn concurrent_pick_filling_staged_worker_does_not_close_idle_peer() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_sent_rules(1.0),
+        pd_hold(BandEntries::NONE),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let ((_, p0, p0_id), (_, p1, p1_id), (_, d0, d0_id)) =
+        ordered_triple("pick-prefill-a", "pick-prefill-b", "pick-decode", false);
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id, p1_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+
+    p0.set_status(WorkerStatus::NotReady);
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+    assert!(limits.open());
+
+    p0.set_status(WorkerStatus::Ready);
+
+    let (gate, waiter) = mid_gate();
+    let t_adm = Arc::clone(&admitted);
+    let t_lim = Arc::clone(&limits);
+    let picker = thread::spawn(move || {
+        waiter.run(|| {
+            let target = Target {
+                id: p0_id,
+                ..Target::default()
+            };
+            let recorded = t_adm.record(Key::Seed(1), &t_lim, Part::default(), FIRST, &target);
+            (
+                recorded,
+                free_at(&t_lim, 0, 0),
+                t_lim.open(),
+                t_lim.candidate(Part::default()),
+            )
+        })
+    });
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let h_fired = Arc::clone(&fired);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == p0_id && !h_fired.swap(true, SeqCst) {
+            gate.pause();
+        }
+    });
+
+    let _ = admitted.swept(&clock, now);
+    drop(_hook);
+    let (recorded, mid_free0, mid_open, mid_cand) = picker
+        .join()
+        .expect("picker joins")
+        .expect("picker ran mid-restate");
+
+    assert!(fired.load(SeqCst));
+    assert!(recorded);
+    assert_eq!(
+        mid_free0, 1,
+        "filling staged worker A must not subtract from idle peer B's published free"
+    );
+    assert!(mid_open, "pool must remain open for idle peer B mid-pass");
+    assert!(
+        mid_cand,
+        "candidate() must stay true for idle peer B mid-pass"
+    );
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+    assert!(limits.open());
+}
+
+/// Uncaught Sweep unwind after staging prefill +1 must keep admission closed against unvisited unready decoder.
+#[test]
+fn uncaught_sweep_unwind_does_not_publish_staged_prefill_against_unready_decoder() {
+    let entries = BandEntries::of([BandTerms {
+        bands: (-100, -1),
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    }]);
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_sent_rules(1.0),
+        pd_hold(entries),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let ((_, p0, p0_id), (_, d0, d0_id)) = ordered_pair("abort-prefill", "abort-decode");
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+
+    p0.set_status(WorkerStatus::NotReady);
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+
+    p0.set_status(WorkerStatus::Ready);
+    d0.set_status(WorkerStatus::NotReady);
+    let saw_p0 = Arc::new(AtomicBool::new(false));
+    let h_saw_p0 = Arc::clone(&saw_p0);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == p0_id {
+            h_saw_p0.store(true, SeqCst);
+            panic!("mid-sweep unwind before unready decoder");
+        }
+    });
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = admitted.swept(&clock, now);
+    }));
+    drop(_hook);
+
+    assert!(res.is_err());
+    assert!(saw_p0.load(SeqCst));
+    assert_eq!(
+        free_at(&limits, 0, 0),
+        0,
+        "unwind must not publish staged prefill +1 before unvisited decoder runs"
+    );
+    assert!(!limits.open(), "admission must stay closed after unwind");
+    assert!(!limits.candidate(Part::default()));
+    assert!(!limits.book(Part::default(), FIRST | DECODES));
+    assert!(!limits.fits(Part::default(), FIRST | DECODES));
+    assert!(limits.measure(0).full());
+
+    // Incremental restated_of on p0 alone must not publish aborted staged credit before full sweep.
+    let p0_only = Target {
+        id: p0_id,
+        ..Target::default()
+    };
+    let _ = admitted.restated_of(&p0_only, &clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert!(!limits.open());
+
+    // Reconciling full Sweep visits d0 (NotReady -> drops free[1]) then flushes staged prefill +1.
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+    assert!(!limits.open());
+    assert!(!limits.book(Part::default(), FIRST | DECODES));
+
+    // Once d0 recovers, the next Sweep restores exact (1, 1) with no drift or double-flush.
+    d0.set_status(WorkerStatus::Ready);
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+    assert!(limits.open());
+    assert!(limits.fits(Part::default(), FIRST | DECODES));
     let _ = admitted.swept(&clock, now);
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 1);

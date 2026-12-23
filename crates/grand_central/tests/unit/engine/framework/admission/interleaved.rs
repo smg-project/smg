@@ -12,7 +12,7 @@ use super::{
     BETWEEN, FIRST, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{over_bit, Kept, RestateFree, Since, CROSSED},
+    engine::framework::admission::{over_bit, CROSSED},
     stages::cost_terms::CostTerm,
 };
 
@@ -125,18 +125,6 @@ fn a_restate_inside_a_sends_judgment_is_no_second_count_of_the_send() {
     assert_eq!(word & over_bit(1, 0), 0, "9 tokens of 10, counted once");
 }
 
-fn restate_member(room: &Room, member: &Arc<Since>, read: u64, is: u64) {
-    let mut kept = room.admitted.kept.lock();
-    let Kept {
-        known,
-        known_by_number,
-        ..
-    } = &mut *kept;
-    let mut pass = RestateFree::enter(known, known_by_number);
-    let _ = member.restated(read, is, &mut pass);
-    let _ = pass.finish();
-}
-
 #[test]
 fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -148,7 +136,7 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark and kept it, and a clear ran before its exchange.
     let mark = over_bit(0, 0);
-    restate_member(room, &member, mark, mark);
+    member.restated(mark, mark);
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -169,7 +157,7 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
     let mark = over_bit(0, 0);
-    restate_member(room, &member, mark, mark);
+    member.restated(mark, mark);
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
