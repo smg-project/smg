@@ -72,7 +72,7 @@ use crate::{
             multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
             proto_wrapper::ENGINE_ERROR_MESSAGE,
             regular::{
-                responses::{route_responses, route_responses_background_stream},
+                responses::{route_responses, route_responses_background_stream, ResponsesProfile},
                 symphony::template::Templates,
             },
             test_engine::serve_on_loopback,
@@ -764,6 +764,7 @@ async fn chat_response(
 ) -> Response {
     let request: Arc<ChatCompletionRequest> =
         Arc::new(serde_json::from_value(request).expect("chat request"));
+    let provider = ProviderProfile::for_model(&request.model);
     tokio::time::timeout(
         Duration::from_secs(10),
         pipeline.execute_chat(
@@ -771,6 +772,7 @@ async fn chat_response(
             None,
             None,
             MODEL.to_string(),
+            provider,
             components,
             None,
             None,
@@ -2484,6 +2486,13 @@ async fn background_generation_completes_unaborted(
     wait_for_load_released(worker, deadline).await;
 }
 
+fn responses_profile(model: &str) -> ResponsesProfile {
+    ResponsesProfile {
+        provider: ProviderProfile::for_model(model),
+        prompt_effort: None,
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine_at_once() {
     let scheduler = GatedScheduler {
@@ -2501,6 +2510,7 @@ async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine
         None,
         anonymous(),
         MODEL.to_string(),
+        responses_profile(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -2553,6 +2563,7 @@ async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generatio
         None,
         anonymous(),
         MODEL.to_string(),
+        responses_profile(MODEL),
         BackgroundStream::new(slot),
     )
     .await;
@@ -2761,12 +2772,14 @@ async fn v41_run_chat_on(
     let components = v41_components(dir, worker_registry, with_multimodal).await;
     let request: Arc<ChatCompletionRequest> =
         Arc::new(serde_json::from_value(request).expect("chat request"));
+    let provider = ProviderProfile::for_model(&request.model);
     let response = pipeline
         .execute_chat(
             request,
             None,
             None,
             MODEL.to_string(),
+            provider,
             components,
             None,
             None,
@@ -3308,6 +3321,43 @@ fn a_refusal_for_a_drained_pool_is_counted_as_unavailable_not_as_a_backend_error
     assert!(line.ends_with(" 1"), "{line}");
 }
 
+#[test]
+fn a_preempted_request_is_counted_as_unavailable_overload_shed_on_regular_and_pd_pipelines() {
+    use std::num::NonZeroU16;
+
+    let refusal = placement::preempted(Some(NonZeroU16::MIN));
+    assert_eq!(refusal.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(RequestPipeline::stage_refusal(&refusal));
+
+    for (mode, backend_type) in [
+        (Mode::Regular, metrics_labels::BACKEND_REGULAR),
+        (Mode::PrefillDecode, metrics_labels::BACKEND_PD),
+    ] {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let pipeline = completion_pipeline(&worker_registry, mode);
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            pipeline.record_error(Some(metrics_labels::ENDPOINT_COMPLETIONS), MODEL, &refusal);
+        });
+        let rendered = handle.render();
+        let line = rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_router_request_errors_total{")
+                    && line.contains(&format!("router_type=\"{}\"", metrics_labels::ROUTER_GRPC))
+            })
+            .unwrap_or_else(|| panic!("a router error is counted:\n{rendered}"));
+        assert!(
+            line.contains(&format!("backend_type=\"{backend_type}\"")),
+            "{line}"
+        );
+        assert!(line.contains("error_type=\"unavailable\""), "{line}");
+        assert!(line.contains("reason=\"overload_shed\""), "{line}");
+        assert!(line.ends_with(" 1"), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn a_streamed_request_to_a_silent_worker_ends_at_the_request_timeout_and_is_aborted() {
     let (pipeline, worker, scheduler, components) =
@@ -3549,12 +3599,15 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     )
     .with_request_timeout(REQUEST_TIMEOUT);
     let ctx = responses_context_with_deps(Endpoint::Chat, Mode::Regular, &deps, 0).await;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let response = route_responses(
         &ctx,
         responses_request(false),
         None,
         anonymous(),
         MODEL.to_string(),
+        responses_profile(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -3569,6 +3622,16 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     assert!(
         body.contains("\"code\":\"call_upstream_timeout\""),
         "the event names the timeout as the 504 does: {body}"
+    );
+    let rendered = recorder.handle().render();
+    let errors: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{rendered}");
+    assert!(
+        errors[0].contains(r#"endpoint="responses""#) && errors[0].ends_with(" 1"),
+        "{rendered}"
     );
 }
 

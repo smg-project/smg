@@ -3,6 +3,8 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc, time::Duration};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::mpsc;
 
+#[cfg(feature = "workflow")]
+use super::basic::ExplicitCardFields;
 use super::{
     basic::{
         BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
@@ -71,9 +73,10 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
-    /// The operator's raw card from registration; carried by `carrying`,
-    /// cleared by `from_spec`.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
+    /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -106,7 +109,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
-            operator_card: None,
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: ExplicitCardFields::empty(),
         }
     }
 
@@ -116,7 +120,16 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let default = WorkerKeyCheck::default();
         let previous = worker.as_any().downcast_ref::<BasicWorker>();
         let policy = previous.map_or(&default, |worker| &worker.key_check);
-        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
+        let supports_tls = worker
+            .engine_connector()
+            .or_else(D::default_connector)
+            .is_some_and(|connector| connector.supports_tls());
+        policy.check_with_tls(
+            &worker.metadata().spec,
+            *worker.connection_mode(),
+            key,
+            supports_tls,
+        )
     }
 
     /// A builder holding a live worker's spec, resolved settings, HTTP client and current status,
@@ -139,7 +152,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
-            builder.operator_card.clone_from(&previous.operator_card);
+            #[cfg(feature = "workflow")]
+            {
+                builder.explicit_card_fields = previous.explicit_card_fields;
+            }
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -380,16 +396,26 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set models this worker can serve.
+    /// Set models this worker can serve. A change of model id or shape clears
+    /// `explicit_card_fields`, so callers must set `explicit_card_fields` after `.models(...)`.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
-        self.spec.models = models.into();
+        let models = models.into();
+        #[cfg(feature = "workflow")]
+        if !matches!(
+            (&self.spec.models, &models),
+            (WorkerModels::Single(prev), WorkerModels::Single(next)) if prev.id == next.id
+        ) {
+            self.explicit_card_fields = ExplicitCardFields::empty();
+        }
+        self.spec.models = models;
         self
     }
 
-    /// Set a single model this worker can serve.
-    pub fn model(mut self, model: ModelCard) -> Self {
-        self.spec.models = WorkerModels::Single(Box::new(model));
-        self
+    /// Set a single model this worker can serve. Delegates to [`Self::models`], so a change of
+    /// model id or shape clears `explicit_card_fields`; set `explicit_card_fields` after
+    /// `.model(...)`.
+    pub fn model(self, model: ModelCard) -> Self {
+        self.models(WorkerModels::Single(Box::new(model)))
     }
 
     /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
@@ -414,7 +440,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
-        self.key_check.validate(&mut self.spec);
+        let candidate_connector = self.engine_connector.or_else(D::default_connector);
+        let supports_tls = candidate_connector
+            .as_deref()
+            .is_some_and(EngineConnector::supports_tls);
+        self.key_check
+            .validate_with_tls(&mut self.spec, supports_tls);
 
         // An ipc:// ZMQ worker has no host, so bootstrap_host is not derived for it; host:port
         // parsing would warn and default to localhost.
@@ -446,7 +477,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         };
 
         let engine_connector = if self.key_check.result().is_ok() {
-            self.engine_connector.or_else(D::default_connector)
+            candidate_connector
         } else {
             self.engine_connection = None;
             self.shared_engine_connection = None;
@@ -489,6 +520,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
         let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
 
+        let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
+        let engine_activity = ArcSwap::from(runtime.engine_activity());
+
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -497,7 +531,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from(runtime),
+            engine_activity,
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
@@ -510,6 +545,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            liveness_retired: Arc::new(AtomicBool::new(false)),
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
@@ -519,7 +555,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
-            operator_card: self.operator_card,
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }

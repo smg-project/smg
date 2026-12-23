@@ -33,7 +33,7 @@ use crate::{
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
             apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
-            RenderedXtml, SYSTEM_REWRITES,
+            PendingStubCache, RenderedXtml, SYSTEM_REWRITES,
         },
         marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
     },
@@ -154,6 +154,9 @@ fn parse_skip_token_ids(config: &serde_json::Value) -> HashSet<TokenIdType> {
         .filter_map(|(id, _, special)| special.then_some(id))
         .collect()
 }
+
+/// `num_reserved_special_tokens` in upstream `tokenization_qwen4.py`.
+const QWEN4_RESERVED_SPECIAL_TOKENS: usize = 276;
 
 /// Load `tokenizer_config.json` from `dir`, returning both the parsed
 /// `TiktokenConfig` and the raw JSON value (so callers like Kimi detection
@@ -439,6 +442,8 @@ pub struct TiktokenTokenizer {
     /// The first of [`mistral_v15::CONTROLS`] a v15 file does not name: a
     /// render under [`Renderer::MistralV15`] fails on it.
     missing_control: Option<&'static str>,
+    /// Per-tokenizer cached IDs for Kimi K3's two constant generation-prompt stubs.
+    k3_pending_stubs: PendingStubCache,
 }
 
 /// The matcher over `spellings`, the added tokens of a vocabulary with their
@@ -568,6 +573,7 @@ impl TiktokenTokenizer {
             structural_controls: false,
             model_settings_builder: None,
             missing_control: None,
+            k3_pending_stubs: PendingStubCache::default(),
         })
     }
 
@@ -633,9 +639,23 @@ impl TiktokenTokenizer {
         // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
-            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
+            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, &ranks);
             Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
+            // `tokenization_qwen4.py` names its 276 reserved slots after the
+            // ranks, so the vocabulary reaches the model's `vocab_size`.
+            let qwen4 = tokenizer_config_value
+                .as_ref()
+                .and_then(|config| config.get("tokenizer_class"))
+                .and_then(serde_json::Value::as_str)
+                == Some("Qwen4Tokenizer");
+            if qwen4 {
+                kimi_k2_tokenizer::fill_reserved_special_tokens(
+                    &mut config.added_tokens,
+                    &ranks,
+                    QWEN4_RESERVED_SPECIAL_TOKENS,
+                );
+            }
             tokenizer_config_value
                 .as_ref()
                 .filter(|_| readings == Readings::Current)
@@ -1000,6 +1020,7 @@ impl TiktokenTokenizer {
             structural_controls,
             model_settings_builder,
             missing_control,
+            k3_pending_stubs: PendingStubCache::default(),
         };
         tokenizer.mark_built_controls();
         if let Some(native) = &tokenizer.native {
@@ -1456,15 +1477,19 @@ impl TiktokenTokenizer {
             render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
         let text = join_segments(&segments);
         // Piecewise encoding makes the stub's own count its share of the full
-        // encode: its ids, encoded once here for the count, are kept for the
-        // job, which writes the segments before and after them around them.
+        // encode: its ids, resolved once here (cached per tokenizer on the two
+        // constant stubs), are kept for the job, which writes the rest around them.
         let checkpoint_pieces = self.checkpoint_pieces;
-        let pending_ids = encode_segments(
-            &self.tokenizer,
-            self.native.as_deref(),
-            &segments[pending.clone()],
-            checkpoint_pieces,
-        )?;
+        let pending_ids =
+            self.k3_pending_stubs
+                .get_or_encode(&segments[pending.clone()], |pending_segs| {
+                    encode_segments(
+                        &self.tokenizer,
+                        self.native.as_deref(),
+                        pending_segs,
+                        checkpoint_pieces,
+                    )
+                })?;
         let unbilled_prompt_tokens = pending_ids.len() as u32;
         let bpe = Arc::clone(&self.tokenizer);
         let native = self.native.clone();
@@ -2113,6 +2138,96 @@ impl Decoder for TiktokenTokenizer {
             skip_special_tokens,
             UnknownId::Reject,
         )))
+    }
+
+    fn decode_window_owners(
+        &self,
+        query: &crate::traits::WindowOwnersQuery<'_>,
+    ) -> Option<crate::traits::WindowOwners> {
+        let ids = query.ids;
+        let held = query.prefix_index.min(ids.len());
+        let skip_special_tokens = query.skip_special_tokens;
+        let finish = query.finish;
+        let emitted = query.emitted;
+        let prefix = query.prefix;
+        let mut pending_dense = Vec::with_capacity(ids.len().saturating_sub(held) + 1);
+        let mut kept: Vec<(u32, TokenIdType)> = Vec::with_capacity(ids.len());
+        let mut dense = 0u32;
+        let mut base_dense = 0u32;
+        for (tok_idx, &id) in ids.iter().enumerate() {
+            if tok_idx == held {
+                base_dense = dense;
+                pending_dense.push(0);
+            }
+            if skip_special_tokens && self.skip_token_ids.contains(&id) {
+                if tok_idx >= held {
+                    pending_dense.push(dense - base_dense);
+                }
+                continue;
+            }
+            kept.push((dense, id));
+            dense += 1;
+            if tok_idx >= held {
+                pending_dense.push(dense - base_dense);
+            }
+        }
+        if pending_dense.is_empty() {
+            base_dense = dense;
+            pending_dense.push(0);
+        }
+        let mut raw_bytes = Vec::new();
+        let mut raw_owners = Vec::new();
+        if let Some(table) = &self.byte_level {
+            for (d, id) in kept {
+                let (bytes, _) = table.token_bytes(id)?;
+                raw_bytes.extend_from_slice(bytes);
+                raw_owners.extend(std::iter::repeat_n((d, d + 1), bytes.len()));
+            }
+        } else {
+            let core = self.tokenizer.get().ok()?;
+            for (d, id) in kept {
+                let chunk = core.decode_bytes(&[id]).ok()?;
+                raw_bytes.extend_from_slice(&chunk);
+                raw_owners.extend(std::iter::repeat_n((d, d + 1), chunk.len()));
+            }
+        }
+        if finish.is_some() {
+            let end = cut_start(&raw_bytes);
+            raw_bytes.truncate(end);
+            raw_owners.truncate(end);
+        }
+        let (full_text, full_owners) =
+            crate::tracked_decode::decode_lossy_utf8_tracked(&raw_bytes, &raw_owners);
+        let seeded_prefix;
+        let prefix = if prefix.is_empty() && held > 0 {
+            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
+            seeded_prefix.as_str()
+        } else {
+            prefix
+        };
+        let skip_bytes = if full_text.starts_with(prefix) {
+            prefix.len()
+        } else if finish.is_some() {
+            let rest = past_emitted(&full_text, prefix).into_text();
+            full_text.len() - rest.len()
+        } else {
+            let mut split_at = prefix.len().min(full_text.len());
+            while !full_text.is_char_boundary(split_at) && split_at > 0 {
+                split_at -= 1;
+            }
+            split_at
+        };
+        if &full_text[skip_bytes..] != emitted {
+            return None;
+        }
+        let byte_owners = full_owners[skip_bytes..]
+            .iter()
+            .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
+            .collect();
+        Some(crate::traits::WindowOwners {
+            byte_owners,
+            pending_dense,
+        })
     }
 }
 
@@ -3590,29 +3705,32 @@ mod tests {
 
     /// A tiktoken directory whose `config.json` selects the K3 renderer and
     /// whose vocabulary is every byte plus the four structural markers.
-    fn k3_byte_dir() -> tempfile::TempDir {
+    fn k3_byte_dir_with_base(base_id: u32) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("tiktoken.model"),
             full_byte_tiktoken_model(),
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            r#"{"added_tokens_decoder": {
-                "300": {"content": "<|open|>", "special": false},
-                "301": {"content": "<|close|>", "special": false},
-                "302": {"content": "<|sep|>", "special": false},
-                "303": {"content": "<|end_of_msg|>", "special": true}
-            }}"#,
-        )
-        .unwrap();
+        let cfg = serde_json::json!({
+            "added_tokens_decoder": {
+                base_id.to_string(): {"content": "<|open|>", "special": false},
+                (base_id + 1).to_string(): {"content": "<|close|>", "special": false},
+                (base_id + 2).to_string(): {"content": "<|sep|>", "special": false},
+                (base_id + 3).to_string(): {"content": "<|end_of_msg|>", "special": true},
+            }
+        });
+        std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
         )
         .unwrap();
         dir
+    }
+
+    fn k3_byte_dir() -> tempfile::TempDir {
+        k3_byte_dir_with_base(300)
     }
 
     fn tiktoken_dir_missing_z() -> tempfile::TempDir {
@@ -5241,6 +5359,140 @@ mod tests {
             };
             assert_eq!(job.run().unwrap().token_ids(), plain_ids.token_ids());
         }
+    }
+
+    #[test]
+    fn k3_pending_stub_cache_hits_on_repeat_isolates_tokenizers_and_skips_no_gen_prompt() {
+        use crate::encoders::kimi_k3_xtml::{pending_stub_cache_reads, pending_stub_encode_calls};
+
+        let tok_a = TiktokenTokenizer::from_dir(k3_byte_dir_with_base(300).path()).unwrap();
+        let tok_b = TiktokenTokenizer::from_dir(k3_byte_dir_with_base(310).path()).unwrap();
+        let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let oracle = |tok: &TiktokenTokenizer, thinking: bool, add_gen: bool| {
+            let p = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                thinking: Some(thinking),
+                ..Default::default()
+            };
+            let r = render_kimi_k3_xtml_prompt(KimiXtml::K3, &messages, &p, None).unwrap();
+            let pending_ids = encode_segments(
+                &tok.tokenizer,
+                tok.native.as_deref(),
+                &r.segments[r.pending.clone()],
+                tok.checkpoint_pieces,
+            )
+            .unwrap();
+            let all_ids = encode_segments(
+                &tok.tokenizer,
+                tok.native.as_deref(),
+                &r.segments,
+                tok.checkpoint_pieces,
+            )
+            .unwrap();
+            (pending_ids.len() as u32, all_ids)
+        };
+        let run = |tok: &TiktokenTokenizer, thinking: bool, add_gen: bool| {
+            let p = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                thinking: Some(thinking),
+                ..Default::default()
+            };
+            let out = tok
+                .apply_chat_template_with_encoding(&messages, p, None)
+                .unwrap();
+            let PromptEncoding::Deferred(job) = out.encoding else {
+                panic!("K3 must defer its encode");
+            };
+            (
+                out.unbilled_prompt_tokens,
+                job.run().unwrap().into_token_ids(),
+            )
+        };
+
+        let (want_a_t_u, want_a_t_ids) = oracle(&tok_a, true, true);
+        let (want_a_r_u, want_a_r_ids) = oracle(&tok_a, false, true);
+        let (want_a_ng_u, want_a_ng_ids) = oracle(&tok_a, true, false);
+        let (want_b_r_u, want_b_r_ids) = oracle(&tok_b, false, true);
+        assert_eq!(want_a_t_u, 7);
+        assert_eq!(want_a_r_u, 10);
+        assert_eq!(want_a_ng_u, 0);
+
+        let e0 = pending_stub_encode_calls();
+        let r0 = pending_stub_cache_reads();
+        assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 1);
+        assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 2);
+
+        assert_eq!(run(&tok_a, false, true), (want_a_r_u, want_a_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 3);
+        assert_eq!(run(&tok_a, false, true), (want_a_r_u, want_a_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 4);
+
+        let p_resp = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let owned_out = tok_a
+            .apply_chat_template_with_encoding_owned(messages.clone(), p_resp(), None)
+            .unwrap();
+        let PromptEncoding::Deferred(owned_job) = owned_out.encoding else {
+            panic!("K3 owned must defer its encode");
+        };
+        assert_eq!(
+            (
+                owned_out.unbilled_prompt_tokens,
+                owned_job.run().unwrap().into_token_ids()
+            ),
+            (want_a_r_u, want_a_r_ids.clone())
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 5);
+
+        let ctrl_out = tok_a
+            .apply_chat_template_with_encoding_and_controls(messages.clone(), p_resp(), None, &[])
+            .unwrap();
+        let PromptEncoding::Deferred(ctrl_job) = ctrl_out.encoding else {
+            panic!("K3 controls must defer its encode");
+        };
+        assert_eq!(
+            (
+                ctrl_out.unbilled_prompt_tokens,
+                ctrl_job.run().unwrap().into_token_ids()
+            ),
+            (want_a_r_u, want_a_r_ids.clone())
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 6);
+
+        // Alternate back to Think on tok_a to rule out a single-slot last-stub cache.
+        assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 7);
+
+        // Empty pending range bypasses the stub cache and hits `encode_segments`'s empty check.
+        let r_ng = pending_stub_cache_reads();
+        let ((u_ng, got_ng), sb_ng) = special_tokens_builds_during(|| run(&tok_a, true, false));
+        assert_eq!((u_ng, got_ng), (0, want_a_ng_ids));
+        assert_eq!(pending_stub_cache_reads() - r_ng, 0);
+        assert_eq!(sb_ng, 0);
+
+        // Same Response mode on tok_b immediately after tok_a's Response must isolate IDs.
+        let e_b = pending_stub_encode_calls();
+        assert_eq!(run(&tok_b, false, true), (want_b_r_u, want_b_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e_b, 1);
+        assert_eq!(run(&tok_b, false, true), (want_b_r_u, want_b_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e_b, 1);
+        assert_eq!(*want_b_r_ids.last().unwrap(), 312);
+        assert_eq!(*want_a_r_ids.last().unwrap(), 302);
+        // Re-check tok_a Response after tok_b to verify tok_a was never overwritten.
+        assert_eq!(run(&tok_a, false, true), (want_a_r_u, want_a_r_ids));
+        assert_eq!(pending_stub_encode_calls() - e_b, 1);
     }
 
     #[test]

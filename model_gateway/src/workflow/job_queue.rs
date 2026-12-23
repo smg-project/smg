@@ -34,8 +34,8 @@ use crate::{
         create_wasm_module_registration_workflow, create_wasm_registration_workflow_data,
         create_wasm_removal_workflow_data, create_worker_removal_workflow,
         create_worker_removal_workflow_data, create_worker_update_workflow,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
+        create_worker_update_workflow_data, create_worker_workflow_data, note_tokenizer_removed,
+        registered_entries, registered_in, worker_events::finish_tokenizer_load,
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
         WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
@@ -682,7 +682,11 @@ impl JobHost for AppContext {
 
     fn accepted(&self, job: &Job) {
         if let Job::AddTokenizer { config } = job {
-            self.tokenizer_load_failures.load_started(&config.name);
+            self.tokenizer_load_failures.load_started_job(
+                &config.name,
+                &config.id,
+                (config.source.clone(), config.chat_template_path.clone()),
+            );
         }
     }
 
@@ -1216,13 +1220,7 @@ impl AppContext {
                     .await
                 }
                 .await;
-                note_tokenizer_load_outcome(
-                    &context.tokenizer_load_failures,
-                    &context.tokenizer_registry,
-                    &context.worker_registry,
-                    &config.name,
-                    &result,
-                );
+                finish_tokenizer_load(context, &config.name, &config.id, &result).await;
                 result
             }
             Job::RemoveTokenizer { request } => {

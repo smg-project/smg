@@ -335,6 +335,7 @@ impl Listed {
         Part {
             tokens: (word >> 32) as u32,
             uncached: word as u32,
+            output: 0,
         }
     }
 
@@ -733,7 +734,7 @@ impl Restated {
     }
 
     /// Credit is capped at `reported` so cleared sends cannot fabricate credit against remaining
-    /// `sent.in_flight` load.
+    /// `candidate.in_flight` load.
     fn without(&self, off: [i64; 3], weighed: impl Fn([f64; 4]) -> f64) -> ((f64, f64), f64) {
         let (reported, sends) = *self.0.lock();
         let left = [0, 1, 2].map(|i| sends[i] - i128::from(off[i]));
@@ -804,7 +805,10 @@ impl LoadLimits {
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
             let sized = asked.filter(|_| rule.pool == pool);
-            if !rule.reads_sends() || !over && sized.is_none() {
+            if !rule.reads_sends() {
+                return sized.is_none_or(|p| rule.room_for(level, stated, (p.tokens, p.output)));
+            }
+            if !over && sized.is_none() {
                 return true;
             }
             let (whole, cap) = stated.read();
@@ -827,7 +831,7 @@ impl LoadLimits {
                 _ => (whole, 0.0),
             };
             // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
-            // credits stay until expiry while `sent.in_flight` drops with the guards.
+            // credits stay until expiry while `candidate.in_flight` drops with the guards.
             let mut added = if booking_free {
                 rule.weighed_units([
                     stays.0 as f64,
@@ -865,6 +869,14 @@ impl LoadLimits {
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {
+                let req = rule.request_terms.load_of(part.tokens, part.output);
+                if req > 0.0 {
+                    let (load, bound, _) = self.own_sides(marks.0, held, added);
+                    let scaled = load + req * self.report_weight(held, added);
+                    if super::reaches(scaled, bound, back_credit) {
+                        return false;
+                    }
+                }
                 let part = rule.added(self.counted(pool, part));
                 if fits(part, cap, 0.0) {
                     fits(held.0 + added + part, marks.0, credit)
@@ -914,7 +926,11 @@ impl LoadLimits {
         } else {
             0
         };
-        let part = Listed::packed(Part { tokens, uncached });
+        let part = Listed::packed(Part {
+            tokens,
+            uncached,
+            output: 0,
+        });
         listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
@@ -972,7 +988,7 @@ impl LoadLimits {
         (list.holds(band), looks)
     }
 
-    /// [`PutOut::Deferred`] means an unobservable `sent.in_flight` unbook hold or stale refresh is
+    /// [`PutOut::Deferred`] means an unobservable `candidate.in_flight` unbook hold or stale refresh is
     /// active: defer eviction until the post-unbook refresh completes.
     pub(crate) fn put_out_checked(&self, band: i32, arrival: Option<(Part, u8)>) -> PutOut {
         let Some(list) = self.outs.as_deref() else {

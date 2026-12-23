@@ -17,6 +17,7 @@ use crate::{
     },
     error::{Error, Result},
     protocol::{
+        cache_hits::{self, CacheHits, WireCacheStats},
         kv_transfer::KvTransferStats,
         vllm::{
             logprobs::{Logprobs, LogprobsFields, WireLogprobs},
@@ -328,7 +329,8 @@ struct WireEngineCoreOutputs {
 }
 
 /// The scheduler stats map as far as it is read; its KV-transfer samples are absent or nil when
-/// the engine runs no KV connector.
+/// the engine runs no KV connector. Every message moves it, so each cache record adds one word:
+/// the local hits, and the connector's boxed.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct WireSchedulerStats {
     num_running_reqs: u64,
@@ -338,17 +340,33 @@ struct WireSchedulerStats {
     kv_cache_usage: f64,
     #[serde(default)]
     kv_connector_stats: Option<OpaqueValue>,
+    #[serde(
+        rename = "prefix_cache_stats",
+        default,
+        deserialize_with = "cache_hits::local_hits"
+    )]
+    local_hits: u64,
+    #[serde(
+        rename = "connector_prefix_cache_stats",
+        default,
+        deserialize_with = "cache_hits::connector_hits"
+    )]
+    connector_hits: Option<Box<CacheHits>>,
 }
 
+type StatsBeside = (Option<Box<KvTransferStats>>, Option<Box<CacheHits>>);
+
 impl WireSchedulerStats {
-    /// The load and, when the connector recorded any, its samples.
-    fn split(self) -> (SchedulerStats, Option<Box<KvTransferStats>>) {
+    /// The load and, when the step recorded any, the connector's samples and cache hits.
+    fn split(self) -> (SchedulerStats, StatsBeside) {
         let Self {
             num_running_reqs,
             num_waiting_reqs,
             num_skipped_waiting_reqs,
             kv_cache_usage,
             kv_connector_stats,
+            local_hits,
+            connector_hits,
         } = self;
         let load = SchedulerStats {
             num_running_reqs,
@@ -361,12 +379,13 @@ impl WireSchedulerStats {
             .map(KvTransferStats::from_wire)
             .filter(|stats| !stats.is_empty())
             .map(Box::new);
-        (load, transfers)
+        let hits = CacheHits::of_step(local_hits, connector_hits);
+        (load, (transfers, hits))
     }
 }
 
 /// The same map on the send side: the load fields and, when the batch carries
-/// connector samples, their wire form.
+/// connector samples or cache hits, their wire form.
 #[derive(Serialize)]
 struct WireSchedulerStatsOut {
     num_running_reqs: u64,
@@ -375,17 +394,28 @@ struct WireSchedulerStatsOut {
     kv_cache_usage: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_connector_stats: Option<OpaqueValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_cache_stats: Option<WireCacheStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connector_prefix_cache_stats: Option<WireCacheStats>,
 }
 
 impl WireSchedulerStatsOut {
     fn from_batch(batch: &RequestBatchOutputs) -> Option<Self> {
         let load = batch.scheduler_stats?;
+        let (prefix_cache_stats, connector_prefix_cache_stats) =
+            match batch.cache_hits.as_deref().copied().map(CacheHits::to_wire) {
+                Some((local, connector)) => (Some(local), connector),
+                None => (None, None),
+            };
         Some(Self {
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
             num_skipped_waiting_reqs: load.num_skipped_waiting_reqs,
             kv_cache_usage: load.kv_cache_usage,
             kv_connector_stats: batch.kv_transfer.as_ref().map(|stats| stats.to_wire()),
+            prefix_cache_stats,
+            connector_prefix_cache_stats,
         })
     }
 }
@@ -406,6 +436,8 @@ pub struct RequestBatchOutputs {
     /// The KV-transfer samples the engine's connector reported with this
     /// batch, when it runs one and recorded any.
     pub kv_transfer: Option<Box<KvTransferStats>>,
+    /// The step's cached prompt tokens by source, when any.
+    pub cache_hits: Option<Box<CacheHits>>,
     pub timestamp: f64,
     pub finished_requests: Option<BTreeSet<String>>,
 }
@@ -533,12 +565,12 @@ impl WireEngineCoreOutputs {
             wave_complete,
             start_wave,
         } = self;
-        let (scheduler_stats, kv_transfer) = match scheduler_stats {
+        let (scheduler_stats, (kv_transfer, cache_hits)) = match scheduler_stats {
             Some(stats) => {
-                let (load, transfers) = stats.split();
-                (Some(load), transfers)
+                let (load, beside) = stats.split();
+                (Some(load), beside)
             }
-            None => (None, None),
+            None => (None, (None, None)),
         };
         let has_request_payload =
             !outputs.is_empty() || scheduler_stats.is_some() || finished_requests.is_some();
@@ -561,6 +593,7 @@ impl WireEngineCoreOutputs {
                     outputs: resolved,
                     scheduler_stats,
                     kv_transfer,
+                    cache_hits,
                     timestamp,
                     finished_requests,
                 }
@@ -1172,10 +1205,10 @@ mod tests {
         }
     }
 
-    /// The engine's scheduler stats map carries more than the load (cache hit
-    /// counts, eviction samples, speculative-decoding, graph and performance
-    /// stats, and whatever a newer engine adds): the decoder reads the load
-    /// fields (and the connector's samples, below) and skips the rest.
+    /// The engine's scheduler stats map carries more than the load (eviction
+    /// samples, speculative-decoding, graph and performance stats, and
+    /// whatever a newer engine adds): the decoder reads the load fields (and
+    /// the connector's samples and cache hits, below) and skips the rest.
     #[test]
     fn scheduler_stats_decode_the_load_and_skip_the_rest() {
         use rmpv::Value;
@@ -1272,6 +1305,14 @@ mod tests {
                 num_skipped_waiting_reqs: 1,
                 kv_cache_usage: 0.25,
             })
+        );
+        assert_eq!(
+            decoded.cache_hits.as_deref().copied(),
+            Some(
+                CacheHits::default()
+                    .with(cache_hits::CacheHitSource::Device, 7)
+                    .with(cache_hits::CacheHitSource::ExternalUnspecified, 1)
+            )
         );
     }
 

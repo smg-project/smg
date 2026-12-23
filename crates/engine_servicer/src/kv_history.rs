@@ -193,6 +193,32 @@ impl History {
         Ok(self.batches(skip))
     }
 
+    /// Batches after `cursor` when the suffix is in-window with no `Entry::Lost` holes.
+    pub(crate) fn unbroken_after(&self, cursor: u64) -> Option<Vec<EncodedBatch>> {
+        let (oldest, newest) = (self.oldest()?, self.newest()?);
+        if cursor > newest {
+            return None;
+        }
+        if cursor == newest {
+            return Some(Vec::new());
+        }
+        let want = cursor + 1;
+        if want < oldest {
+            return None;
+        }
+        let skip = (want - oldest) as usize;
+        if self.holes > 0
+            && self
+                .entries
+                .iter()
+                .skip(skip)
+                .any(|entry| matches!(entry, Entry::Lost))
+        {
+            return None;
+        }
+        Some(self.batches(skip))
+    }
+
     /// Every batch in the window, holes skipped.
     pub(crate) fn all(&self) -> Vec<EncodedBatch> {
         self.batches(0)

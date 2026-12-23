@@ -3,13 +3,14 @@
 use super::*;
 
 impl Call {
-    const ALL: [Call; 14] = [
+    const ALL: [Call; 15] = [
         Call::Session,
         Call::Decide,
         Call::WatchWorkers,
         Call::RegisterWorker,
         Call::PatchWorker,
         Call::DeregisterWorker,
+        Call::FlushWorkerCache,
         Call::GetSnapshot,
         Call::Explain,
         Call::ApplyPolicySpec,
@@ -24,13 +25,14 @@ impl Call {
 /// Keep this hand-written table in sync with the scopes in the contract header.
 #[test]
 fn every_call_keeps_the_scopes_copied_here_from_the_contracts_header() {
-    let expected: [(&str, &[Scope]); 14] = [
+    let expected: [(&str, &[Scope]); 15] = [
         ("Session", &[Scope::Gateway]),
         ("Decide", &[Scope::Gateway]),
         ("WatchWorkers", &[Scope::Gateway]),
         ("RegisterWorker", &[Scope::Control]),
         ("PatchWorker", &[Scope::Control]),
         ("DeregisterWorker", &[Scope::Control]),
+        ("FlushWorkerCache", &[Scope::Gateway, Scope::Control]),
         ("GetSnapshot", &[Scope::Control]),
         ("Explain", &[Scope::Control]),
         ("ApplyPolicySpec", &[Scope::Control]),
@@ -230,12 +232,15 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                     "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
                         .to_owned(),
                 )
+            } else if layer == Layer::AsTold && stated && *method == "RollbackPolicySpec" {
+                (
+                    Code::Unimplemented,
+                    "RollbackPolicySpec is not supported; edit --spec-file to change the policy spec"
+                        .to_owned(),
+                )
             } else if layer == Layer::AsTold
                 && stated
-                && matches!(
-                    *method,
-                    "ApplyPolicySpec" | "GetPolicySpec" | "RollbackPolicySpec"
-                )
+                && matches!(*method, "ApplyPolicySpec" | "GetPolicySpec")
             {
                 (
                     Code::Unimplemented,

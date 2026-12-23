@@ -67,6 +67,7 @@ pub(crate) struct TranscriptionResponseSpec {
 
 #[derive(Clone)]
 pub(crate) struct ChatResponseSpec {
+    pub from_responses: bool,
     /// The selected profile and requested model determine the stream shape and timing.
     pub wire: Wire,
     pub tool_choice: Option<ToolChoice>,
@@ -92,6 +93,7 @@ pub(crate) struct ChatResponseSpec {
     /// Stop token IDs the table sends the engine beyond the request's own
     /// (`helpers::table_stop_ids`); the decoder does not stop on them.
     pub engine_stop_ids: Vec<u32>,
+    pub marked_by_the_model: bool,
 }
 
 /// A `tool_choice` of `none` is the drivers' to check.
@@ -140,6 +142,7 @@ impl ChatResponseSpec {
     ) -> Self {
         let table_reads = assignment.format.reads_calls_without_tools();
         Self {
+            from_responses: false,
             wire: alias_wire
                 .filter(|_| provider == ProviderProfile::Minimax)
                 .unwrap_or_else(|| Wire::of(provider, &request.model)),
@@ -163,6 +166,7 @@ impl ChatResponseSpec {
             symphony: assignment,
             stop_rest: None,
             engine_stop_ids: Vec::new(),
+            marked_by_the_model: false,
         }
     }
 }
