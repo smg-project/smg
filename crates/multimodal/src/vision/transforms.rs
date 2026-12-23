@@ -7216,7 +7216,8 @@ fn fill_band_u8_f32_avx2_kernel(
         _mm_srli_si128, _mm_unpackhi_epi32, _mm_unpacklo_epi32,
     };
     const BAND: usize = 8;
-    // Width pass keeps lanes apart and drops lane 3 at `let [r, g, b, _] = sum[row];`.
+    // Width pass keeps lanes apart; `copy_sums_row_rgb` and `torch_aa_sums_to_window_avx2`
+    // discard lane 3.
     let shuf_lo: __m128i = bytemuck::must_cast([
         0_u8, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
     ]);
