@@ -1281,6 +1281,8 @@ fn cut_chunks(
     cuts
 }
 
+/// A window-only rank's token-bearing entries are the gateway's main signal, so they order with
+/// the main lane rather than as group-lane entries.
 fn is_group_lane_entry(block: &LiveBlock, window_only: bool) -> bool {
     block.lane != MAIN_LANE && (!window_only || block.tokens.is_empty())
 }
