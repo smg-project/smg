@@ -260,6 +260,25 @@ async fn is_current_session_tracks_seat_start_unseat_and_close() {
     ));
     drop(next_seat);
     assert!(!peer.link.shared.is_current_session(old_session + 1));
+
+    let mut peer = Peer::new(1);
+    drop(
+        peer.link
+            .shared
+            .begin(request(9), None, 0)
+            .expect("queued request"),
+    );
+    let mut requests = peer.requests;
+    let controller = peer.controller.take();
+    let decide = peer.decide.take();
+    let readers = peer.readers;
+    let weak = Arc::downgrade(&peer.link.shared);
+    drop(peer.link);
+    assert!(weak.upgrade().is_none());
+    assert!(matches!(poll(pin!(requests.next())), Poll::Ready(None)));
+    drop(controller);
+    drop(decide);
+    Peer::readers_end(readers).await;
 }
 
 async fn assert_close_contains_waker_panics(
@@ -330,7 +349,7 @@ async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn early_turns_deduplicate_prune_once_per_frame_and_clear_on_close() {
+async fn early_turns_deduplicate_prune_and_refresh_gone() {
     let mut peer = Peer::new(1);
     let link = peer.link.clone();
     let session = link.shared.state().session;
@@ -381,25 +400,31 @@ async fn early_turns_deduplicate_prune_once_per_frame_and_clear_on_close() {
         link.lets_go(id);
     }
     link.lets_go(10_000);
+    link.lets_go(10_000 + bound);
     {
         let state = link.shared.state();
-        assert_eq!(state.gone.len(), TURNS);
         assert_eq!(state.gone_ids.len(), TURNS);
+        assert!(state.gone_ids.contains_key(&10_000));
+        assert!(!state.gone_ids.contains_key(&10_001));
+        assert!(state.gone_ids.contains_key(&(10_000 + bound)));
     }
     send_turns(vec![10_000, 10_000 + bound - 1]);
     assert!(link.stands());
     assert!(!link.shared.state().turned.contains_key(&10_000));
 
-    link.lets_go(10_000 + bound);
+    while link.shared.state().gone.len() < 2 * TURNS {
+        link.lets_go(10_000);
+    }
+    assert_eq!(link.shared.state().gone.len(), 2 * TURNS);
+    link.lets_go(10_000);
     {
         let state = link.shared.state();
-        assert_eq!(state.gone.len(), TURNS);
         assert_eq!(state.gone_ids.len(), TURNS);
-        assert!(!state.gone_ids.contains(&10_000));
-        assert!(state.gone_ids.contains(&(10_000 + bound)));
+        assert_eq!(state.gone.len(), TURNS);
+        assert!(state.gone.capacity() <= 2 * TURNS);
     }
 
-    send_turns(vec![99_999]);
+    send_turns(vec![10_001]);
     assert!(!link.stands());
     assert!(matches!(
         link.ended().as_deref(),
@@ -409,10 +434,28 @@ async fn early_turns_deduplicate_prune_once_per_frame_and_clear_on_close() {
     assert!(!link.shared.is_current_session(session));
     peer.close_streams();
     Peer::readers_end(peer.readers).await;
+}
 
-    let mut peer = Peer::new(1);
+#[tokio::test(start_paused = true)]
+async fn early_turn_survives_redial_for_unfiled_queued_ticket() {
+    let mut peer = Peer::patient(8);
+    peer.read_hello().await;
     let link = peer.link.clone();
     let session = link.shared.state().session;
+
+    let mut asked = Box::pin(link.ask(request(1), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
+    let queued = decide_answer::Answer::Decision(Decision {
+        outcome: Some(decision::Outcome::Queue(Queue {
+            ticket: 77,
+            max_wait_micros: 30_000_000,
+        })),
+        ..Decision::default()
+    });
+    peer.answer(1, WELCOME_TERM, queued);
+    within(asked).await.expect("queued answer");
+
     link.shared.read_session(
         session,
         ControllerFrame {
@@ -422,8 +465,63 @@ async fn early_turns_deduplicate_prune_once_per_frame_and_clear_on_close() {
         },
     );
     assert!(link.shared.state().turned.contains_key(&77));
+
+    let mut old = peer.redial(8);
+    old.close_streams();
+    Peer::readers_end(old.readers).await;
+    peer.read_hello().await;
+    assert!(link.stands());
+    assert!(link.shared.state().turned.contains_key(&77));
+
+    let waiter = Waiter::for_test((Instant::now() + WAIT).into_std());
+    link.file_waiter(77, &waiter);
+    assert!(!link.shared.state().turned.contains_key(&77));
+    assert!(!waiter.mark_turned());
+
+    let next_session = link.shared.state().session;
+    link.shared.read_session(
+        next_session,
+        ControllerFrame {
+            term: WELCOME_TERM,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets: vec![78] })),
+            ..ControllerFrame::default()
+        },
+    );
     peer.end_session().await;
-    assert!(link.shared.state().turned.is_empty());
+    assert!(link.shared.state().turned.contains_key(&78));
+}
+
+#[tokio::test(start_paused = true)]
+async fn filed_and_gone_turns_skip_early_turn_pruning() {
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+    let send_turns = |tickets: Vec<u64>| {
+        link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: WELCOME_TERM,
+                frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+                ..ControllerFrame::default()
+            },
+        );
+    };
+
+    send_turns(vec![81]);
+    let waiter = Waiter::for_test((Instant::now() + WAIT).into_std());
+    link.file_waiter(82, &waiter);
+    link.lets_go(83);
+
+    advance(DISPATCH_TTL).await;
+    send_turns(vec![82, 83]);
+    assert!(!waiter.mark_turned());
+    assert!(link.shared.state().turned.contains_key(&81));
+
+    send_turns(vec![84]);
+    assert!(!link.shared.state().turned.contains_key(&81));
+    assert!(link.shared.state().turned.contains_key(&84));
+
+    peer.end_session().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -483,7 +581,7 @@ async fn files_consumes_early_turn_and_leaves_unturned_waiter_unmarked() {
     assert!(link.shared.state().turned.contains_key(&45));
     link.lets_go(45);
     assert!(!link.shared.state().turned.contains_key(&45));
-    assert!(link.shared.state().gone_ids.contains(&45));
+    assert!(link.shared.state().gone_ids.contains_key(&45));
 
     peer.end_session().await;
 }

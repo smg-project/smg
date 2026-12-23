@@ -1028,5 +1028,6 @@ fn unanswered_forgets_lazily_preserves_eviction_order_and_compacts() {
     compacted.keep(&id_of(2 * UNANSWERED));
     assert_eq!(compacted.ids.len(), 2);
     assert_eq!(compacted.oldest_first.len(), 2);
+    assert!(compacted.oldest_first.capacity() <= 2 * UNANSWERED);
     assert!(compacted.contains(&id_of(0)) && compacted.contains(&id_of(2 * UNANSWERED)));
 }

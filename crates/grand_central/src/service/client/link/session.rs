@@ -17,7 +17,7 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
@@ -66,7 +66,7 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
-    // Active session id (`open` or `seated`), else 0; shared with `State::current` and read unlocked.
+    // Active session id (`open` or `seated`), else 0; shared with `State::current_session` and read unlocked.
     current_session: Arc<AtomicU64>,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
@@ -212,7 +212,7 @@ impl Shared {
                 ended: None,
                 cut: 0,
                 session: 0,
-                current: Arc::clone(&current_session),
+                current_session: Arc::clone(&current_session),
                 welcome: Arc::default(),
                 gateways: 0,
                 spec: None,
@@ -236,7 +236,8 @@ impl Shared {
                 unfiled_until: None,
                 turned: FxHashMap::default(),
                 gone: VecDeque::new(),
-                gone_ids: FxHashSet::default(),
+                gone_ids: FxHashMap::default(),
+                gone_seq: 0,
                 roomless: BTreeSet::new(),
             }),
             current_session,
@@ -396,8 +397,13 @@ impl Shared {
         self.keys.lock().rows(listed);
     }
 
+    fn session_is_current(current: &AtomicU64, session: u64) -> bool {
+        session != 0 && current.load(Ordering::Acquire) == session
+    }
+
+    #[cfg(test)]
     pub(super) fn is_current_session(&self, session: u64) -> bool {
-        session != 0 && self.current_session.load(Ordering::Acquire) == session
+        Self::session_is_current(&self.current_session, session)
     }
 
     pub(super) fn seat(
@@ -470,14 +476,13 @@ impl Shared {
     }
 
     pub(super) fn decide_requests(
-        self: &Arc<Self>,
+        &self,
         session: u64,
         queued: mpsc::UnboundedReceiver<DecideRequest>,
     ) -> impl Stream<Item = DecideRequest> + use<> {
-        let shared = Arc::downgrade(self);
+        let current = Arc::clone(&self.current_session);
         UnboundedReceiverStream::new(queued).map_while(move |request| {
-            let current = shared.upgrade()?.is_current_session(session);
-            current.then_some(request)
+            Self::session_is_current(&current, session).then_some(request)
         })
     }
 
@@ -1150,9 +1155,10 @@ impl Shared {
             // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
-                state.prune_turned(now);
-                let mut turn = |id| state.turn(id, now, &mut wakes);
+                let mut pruned = false;
+                let mut turn = |id| state.turn(id, now, &mut pruned, &mut wakes);
                 if !turns.tickets.into_iter().all(&mut turn) {
+                    state.turned.clear();
                     closed = state.close(Error::FrameQueueFull);
                 }
                 Effect::None
