@@ -13,9 +13,7 @@ use smg_grpc_client::{
     MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
-use smg_worker::{
-    connection::engine::EngineConnection, identity::basic::RuntimeType, worker::EngineDial,
-};
+use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -272,11 +270,25 @@ impl GrpcClient {
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
-            Self::Sglang(client) => EngineConnection::subscribe_kv_events(client, start_seq).await,
-            Self::Vllm(client) => EngineConnection::subscribe_kv_events(client, start_seq).await,
-            Self::Trtllm(client) => EngineConnection::subscribe_kv_events(client, start_seq).await,
+            Self::Sglang(client) => {
+                client
+                    .subscribe_kv_events_with_load_records(start_seq)
+                    .await
+            }
+            Self::Vllm(client) => {
+                client
+                    .subscribe_kv_events_with_load_records(start_seq)
+                    .await
+            }
+            Self::Trtllm(client) => {
+                client
+                    .subscribe_kv_events_with_load_records(start_seq)
+                    .await
+            }
             Self::TokenSpeed(client) => {
-                EngineConnection::subscribe_kv_events(client, start_seq).await
+                client
+                    .subscribe_kv_events_with_load_records(start_seq)
+                    .await
             }
             Self::Mlx(_) => Err(tonic::Status::unimplemented(
                 "SubscribeKvEvents RPC not supported for MLX backend",

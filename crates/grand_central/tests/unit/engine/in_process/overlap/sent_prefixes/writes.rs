@@ -30,7 +30,10 @@ fn a_request_sent_a_moment_ago_writes_nothing() {
         }
 
         let keyed = Some(bed.spec.boundaries());
-        let record = bed.affinity.record_of(MODEL, 8, 1, false, keyed);
+        let record = bed
+            .affinity
+            .record_of(MODEL, 8, 1, false, bed.spec.generation(), keyed)
+            .expect("standing record");
         record.predictor.write().sweep(1);
         assert_eq!(
             bed.holders(&asked, last),
@@ -91,7 +94,10 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
 
     // Rewriting any slice end would move it past the marker.
     let keyed = Some(bed.spec.boundaries());
-    let record = bed.affinity.record_of(MODEL, 1, 1, false, keyed);
+    let record = bed
+        .affinity
+        .record_of(MODEL, 1, 1, false, bed.spec.generation(), keyed)
+        .expect("standing record");
     record.predictor.write().sweep(usize::MAX);
     assert_eq!(
         bed.holders(&marker, NOW),

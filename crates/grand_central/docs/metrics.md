@@ -151,9 +151,9 @@ A spec source adds the four spec series.
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
-After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
-If any rank reported work, they keep their last values.
-The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
+While that report stands, the gauges keep their last values.
+The controller drops it when the worker answers again or leaves, or on the first poll finding either the report or that work 30 seconds old.
 A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
@@ -260,7 +260,7 @@ This is the family an embedded gateway publishes.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
 
-- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
+- `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -571,7 +571,7 @@ It is read from the engine at each scrape.
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
-- `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+- `upkeep` is a step of the engine's upkeep that panicked, or a worker read isolated during an admission restate across upkeep, decisions, request ends, and send events (`InProcess::upkeep_faults`).
 
 - A classic gateway publishes no such family.
 

@@ -50,7 +50,7 @@ A figure rounds as its table rounds, and a figure of one repeat has no `spread`.
 Each cell with a ratio gives `RESULT metric=gc_perf.<cell>.instructions_a_candidate_512_over_64`.
 The last line is the largest ratio, `gc_perf.instructions_a_candidate_512_over_64_largest`, with `cell=<cell>`.
 The run prints these lines before its pages, so the print ends on what fails the run.
-`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 and full-pass cells stay at most `1.02` per candidate, outside per-cell `[[bound]]` entries and issue-tagged allowances.
+`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 (and at 512/8 via `[[growth]]` entries where the pool stays above small-list thresholds) and full-pass cells stay at most `1.02` per candidate, outside per-cell `[[bound]]` entries and issue-tagged allowances.
 
 
 `grand-central-perf report --out <folder>` prints the pages of a finished run again, writes its `results.txt` anew where the folder allows it, and ends with the run's code.
@@ -72,7 +72,7 @@ Useful switches of `run`:
 | `--confirm-counted` | Re-counts cells that fail an instruction gate or growth bound in the next repeat to confirm. |
 | `--counted-jobs 3` | Runs that many counted runs at once, beside the plain runs. |
 | `--cores 2-5` | Pins every run to these cores. |
-| `--growth <file>` | A growth bounds file in the place of `growth.toml` (empty disables the growth gate). |
+| `--growth <file>` | A growth bounds file in the place of `growth.toml` (empty disables the growth gate). `run` refuses an explicit file whose `[[growth]]` rules for a selected cell name a size the run skips or a metric it does not count, unless the file also has a rule for the same `(cell, from, to)` with the counted metric; the harness's own `growth.toml` lists such rules as not judged. |
 | `--base`, `--head` | The two folders of programs. Name one folder twice to read the method's own noise. |
 | `--fail-on allocation_calls_per_decision` | Only these metrics' gates fail the run; the others are reported. The default is every gated metric. A metric no gate compares with a base is an error. |
 
@@ -277,7 +277,7 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 [`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
 It posts `failures.md` and `summary.md` as a comment that each run updates, and writes `failures.md`, `summary.md`, `scaling.md`, `numbers.md` and `gate.md` to the job's summary.
-It fails on allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 growth bounds in `growth.toml`, and run errors.
+It fails on the head build's layout check (`test_layout.py`, on the 12 cheap cells in its `CELLS`), allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 and 512/8 `[[growth]]` bounds in `growth.toml` (including rules that fail as missing), and run errors.
 Failing instruction or growth cells are re-counted in a second repeat (`--confirm-counted`) before failing.
 The nine unsteady clock and queue cells stay report-only under valgrind, along with memory and time.
 
@@ -290,9 +290,10 @@ An id regresses only where its change is worse than its threshold and every repe
 A change for the worse beyond the threshold whose repeats overlap is suspect, never a failure.
 A gated id that the base has and the head has not is missing, and fails.
 
-**The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers.
-Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, a `[[bound]]` entry replaces its cell's bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`), and known scaling offenders stand under issue-tagged allowances.
-A cell fails only where no repeat of the head is within its bound.
+**The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers, plus explicit `[[growth]]` `(cell, metric, from, to, under)` bounds such as 512/8 on flat cells (a `64 -> 512` `[[growth]]` entry replaces the cell's default 512/64 row for that metric).
+Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, a `[[bound]]` entry replaces its cell's 512/64 bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`), and known scaling offenders stand under issue-tagged allowances.
+A judged row fails only where no repeat of the head is within its bound.
+A `[[growth]]` rule whose cell ran without positive counts at both sizes is listed under "Not judged:" on `scaling.md`, and fails as `FAIL missing` when the file was given by `--growth` (unless another rule in the file covers the same `(cell, from, to)` for the run's counted metric) or, for the harness's own `growth.toml`, when the cell ran at both sizes in a run that counted the rule's metric; otherwise it stays not judged (as the builtin valgrind 512/8 rules do under a `perf` run).
 
 **The speed bar** ([`bars.toml`](bars.toml)) judges the head against numbers.
 Its sentences stand under "Cost" on Grand Central's `docs/admission.md` and `docs/rate-limit.md`.

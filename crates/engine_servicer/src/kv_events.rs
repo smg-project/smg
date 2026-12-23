@@ -9,11 +9,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::RangeInclusive,
+    future::poll_fn,
+    ops::{Deref, DerefMut, RangeInclusive},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -33,8 +35,8 @@ use zeromq::{
 pub(crate) use crate::load_report::Sample;
 use crate::{
     engine_link::EngineLink,
-    kv_history::{Batches, EncodedBatch, History, HistoryBatch, PreparedFlat, Retired, Window},
-    kv_state::{LiveState, RankCut, Retired as Cleared, SnapshotChunks, SnapshotCopy},
+    kv_history::{Batches, EncodedBatch, FlatBatch, History, HistoryBatch, Retired, Window},
+    kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
     kv_wire::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
         Counts as WireCounts, Normalizer, WireBatch,
@@ -70,6 +72,8 @@ pub(crate) const HISTORY_BATCHES_ENV: &str = "SMG_KV_EVENT_HISTORY_BATCHES";
 pub(crate) const HISTORY_BYTES_ENV: &str = "SMG_KV_EVENT_HISTORY_BYTES";
 pub const DEFAULT_HISTORY_BATCHES: usize = 10_000;
 pub const DEFAULT_HISTORY_BYTES: usize = 256 << 20;
+/// Unrecovered losses above this clear pre-gap live state, matching the gateway's cursor.
+const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 const DEFAULT_REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Silence after a replay page's first batch that ends the page: the engine
 /// sends its buffer in one burst, so a pause this long means the rest was
@@ -94,8 +98,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const KNOCKS_PER_LOG: u64 = 60;
 const LIVE_CHANNEL: usize = 4_096;
 const SNAPSHOT_COPY_STEP: usize = 16_384;
-/// Matches the gateway's `GAP_CLEAR_THRESHOLD`: a larger mid-stream hole discards pre-gap state.
-const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 
 #[cfg(test)]
 thread_local! {
@@ -146,6 +148,7 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
+    #[cfg(not(feature = "test-util"))]
     pub(crate) fn for_publisher(
         kv_events_endpoint: &str,
         replay_endpoint: Option<&str>,
@@ -158,7 +161,13 @@ impl RelayConfig {
         )
     }
 
-    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+    /// Build a relay config from a base publisher endpoint and contiguous rank count.
+    #[cfg(feature = "test-util")]
+    pub fn for_publisher(endpoint: &str, replay: Option<&str>, topic: &str, ranks: u32) -> Self {
+        Self::from_sources(rank_sources(endpoint, replay, ranks), topic)
+    }
+
+    fn build_from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self {
             sources,
             topic: topic.to_string(),
@@ -170,6 +179,17 @@ impl RelayConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         }
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
+    }
+
+    /// Build a relay config from explicit per-rank publisher and replay sources.
+    #[cfg(feature = "test-util")]
+    pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
     }
 
     fn label(&self) -> &str {
@@ -557,35 +577,74 @@ pub(crate) fn install_handshake_relay(
     }
 }
 
-pub(crate) struct LoadSample {
-    pub(crate) record: common::EngineLoad,
-    pub(crate) sampled_at: Option<Instant>,
-    pub(crate) measured_at: Option<tokio::time::Instant>,
+mod load_source {
+    use super::*;
+
+    /// One load measurement for a data-parallel rank together with its sampling timestamps.
+    pub struct LoadSample {
+        pub(crate) record: common::EngineLoad,
+        pub(crate) sampled_at: Option<Instant>,
+        pub(crate) measured_at: Option<tokio::time::Instant>,
+    }
+
+    /// Supplies per-rank engine load snapshots and receives live-batch progress notifications.
+    pub trait LoadSource: Send + Sync {
+        /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
+        /// relay's to set.
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
+
+        /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            self.load(dp_rank).map(|record| match record.dp_rank_count {
+                Some(0) => LoadSample::unmeasured(record),
+                _ => LoadSample::measured_now(record),
+            })
+        }
+
+        /// Turns `true` once the engine is gone for good: `subscribe` then refuses and open streams
+        /// end with `UNAVAILABLE`. Each stream asks once, so a `None` leaves it no death signal.
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            None
+        }
+
+        /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
+        /// snapshot chunk or a `load_only` batch.
+        fn note_engine_progress(&self) {}
+    }
 }
 
+#[cfg(not(feature = "test-util"))]
+pub(crate) use load_source::{LoadSample, LoadSource};
+#[cfg(feature = "test-util")]
+pub use load_source::{LoadSample, LoadSource};
+
 impl LoadSample {
-    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+    /// Build a load sample stamped as measured now on Tokio's clock.
+    pub fn measured_now(record: common::EngineLoad) -> Self {
         Self {
             record,
             sampled_at: None,
             measured_at: Some(tokio::time::Instant::now()),
         }
     }
-}
 
-pub(crate) trait LoadSource: Send + Sync {
-    /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
-    /// relay's to set.
-    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
-
-    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
-    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-        self.load(dp_rank).map(LoadSample::measured_now)
+    /// Build an unmeasured placeholder load sample that accrues no queue age.
+    pub fn unmeasured(record: common::EngineLoad) -> Self {
+        Self::new(record, None, None)
     }
 
-    /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
-    /// snapshot chunk or a `load_only` batch.
-    fn note_engine_progress(&self) {}
+    /// Build a load sample with explicit sampling and measurement timestamps.
+    pub fn new(
+        record: common::EngineLoad,
+        sampled_at: Option<Instant>,
+        measured_at: Option<tokio::time::Instant>,
+    ) -> Self {
+        Self {
+            record,
+            sampled_at,
+            measured_at,
+        }
+    }
 }
 
 pub(crate) trait RankLoads: Send + Sync {
@@ -639,15 +698,33 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     }
 }
 
+/// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
+/// and stamping the next queued batch under HTTP/2 backpressure. Production servicers always
+/// install `LoadFromState`, so replay and snapshot bursts flush per batch rather than coalescing
+/// up to tonic's 32 KiB threshold.
+pub(crate) async fn yield_for_flush() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 fn ceil_millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
 /// outlives the state's last strong holder by nothing it should keep): the
-/// state's [`RankLoads::rank_load`] with the engine link's output silence,
-/// step reporting and prefill backlog on the record, the same way on every
-/// wire.
+/// state's [`RankLoads::rank_load_with_status`] with the engine link's output
+/// silence, step reporting and prefill backlog on the record, the same way on
+/// every wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
@@ -675,6 +752,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             sampled_at: reported.map(|sample| sample.received_at),
             measured_at: reported.map(|sample| sample.measured_at),
         })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.0.upgrade()?.engine_link().closed()
     }
 
     fn note_engine_progress(&self) {
@@ -883,6 +964,26 @@ pub struct RelayCounts {
     pub live_duplicates: u64,
 }
 
+impl RelayCounts {
+    fn add_rank(&mut self, other: &Self) {
+        self.relayed += other.relayed;
+        self.undecodable_batches += other.undecodable_batches;
+        self.publisher_gaps += other.publisher_gaps;
+        self.gap_batches_recovered += other.gap_batches_recovered;
+        self.gap_batches_lost += other.gap_batches_lost;
+        self.unknown_before_start += other.unknown_before_start;
+        self.primed_batches += other.primed_batches;
+        self.publisher_restarts += other.publisher_restarts;
+        self.live_duplicates += other.live_duplicates;
+    }
+}
+
+const EVENT_ID_CHUNK: u64 = 1_024;
+
+/// 128-byte alignment keeps each rank's mutex off adjacent ranks' cache lines.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 struct RankRecord {
     history: History,
     cursor: Option<u64>,
@@ -890,19 +991,15 @@ struct RankRecord {
     /// nothing from before it, which is how a relay that started (or
     /// restarted) after the publisher tells a resume from before its time.
     started_at: Option<u64>,
-    /// Sequences of this incarnation before the record or lost to unrecovered
-    /// mid-stream gaps (`> GAP_CLEAR_THRESHOLD` clears the rank and sets `to + 1`)
-    /// that a snapshot cannot cover; [`Self::unknown_before`] is what it reports.
+    /// Unrecovered sequences since incarnation start or last clear.
     unknown_before: u64,
-    /// Whether a relayed batch of this incarnation carried the engine's
-    /// `AllBlocksCleared`: nothing from before it is live, so the sequences
-    /// before the record no longer matter to a snapshot.
-    cleared: bool,
     /// What a replay relayed past the last live batch: the publisher's live
     /// copies of those sequences may still be queued on the socket (the
     /// start replay pages on to the engine's newest batch while the socket
     /// is not read), and are duplicates, not a restart.
     replayed_ahead: Option<ReplayedAhead>,
+    counts: RelayCounts,
+    wire: WireCounts,
 }
 
 /// The sequences a replay relayed past the last live batch of a rank, each with its payload's
@@ -959,20 +1056,23 @@ impl PayloadDigest {
     }
 }
 
-struct Shared {
-    /// Per source, in [`RelayConfig::sources`] order.
-    ranks: Vec<RankRecord>,
+#[derive(Default)]
+struct GlobalState {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
     counts: RelayCounts,
-    wire: Vec<WireCounts>,
-    /// A publisher task reserves its batch's run here and numbers the events off the lock.
-    event_id: u64,
     failed: Option<String>,
     subscribed: usize,
-    subscribers: Arc<SubscriberCounts>,
     snapshot_build: Weak<SnapshotBuild>,
+}
+
+/// Lock order is strictly `global` before `ranks[0] -> ranks[1] -> ... -> ranks[N - 1]`.
+struct RelayCore {
+    global: CachePadded<parking_lot::Mutex<GlobalState>>,
+    ranks: Box<[CachePadded<parking_lot::Mutex<RankRecord>>]>,
+    event_id: CachePadded<AtomicU64>,
+    subs: [AtomicUsize; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1015,19 +1115,14 @@ impl RankRecord {
             cursor: None,
             started_at: None,
             unknown_before: 0,
-            cleared: false,
             replayed_ahead: None,
+            counts: RelayCounts::default(),
+            wire: WireCounts::default(),
         }
     }
 
-    /// Publisher sequences before the record or lost to unrecovered gaps that a
-    /// snapshot cannot cover, until the engine clears its cache or restarts.
     fn unknown_before(&self) -> u64 {
-        if self.cleared {
-            0
-        } else {
-            self.unknown_before
-        }
+        self.unknown_before
     }
 
     fn admit(&self, seq: u64, startup_clear: bool) -> Admission {
@@ -1089,29 +1184,167 @@ impl RankRecord {
     }
 }
 
-impl Shared {
-    fn restart_rank(&mut self, index: usize, dp_rank: Option<i32>) -> (u64, (Retired, Cleared)) {
-        self.generation += 1;
-        let record = &mut self.ranks[index];
+impl RelayCore {
+    fn new(ranks: usize, history_batches: usize, history_bytes: usize) -> Self {
+        let make = |_| {
+            CachePadded(parking_lot::Mutex::new(RankRecord::new(
+                history_batches,
+                history_bytes,
+            )))
+        };
+        Self {
+            global: CachePadded(parking_lot::Mutex::new(GlobalState::default())),
+            ranks: (0..ranks).map(make).collect(),
+            event_id: CachePadded(AtomicU64::new(0)),
+            subs: Default::default(),
+        }
+    }
+
+    fn fast_only(&self) -> bool {
+        self.subs[0].load(Ordering::Acquire) == 0 && self.subs[1].load(Ordering::Acquire) != 0
+    }
+
+    fn register(self: &Arc<Self>, fast: bool) -> SubscriberGuard {
+        self.subs[usize::from(fast)].fetch_add(1, Ordering::AcqRel);
+        SubscriberGuard(Arc::clone(self), fast)
+    }
+
+    fn unregister(&self, fast: bool) {
+        self.subs[usize::from(fast)].fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn subscriber_count(&self, fast: bool) -> usize {
+        self.subs[usize::from(fast)].load(Ordering::Acquire)
+    }
+
+    fn global(&self) -> MutexGuard<'_, GlobalState> {
+        self.global.0.lock()
+    }
+
+    fn rank(&self, index: usize) -> MutexGuard<'_, RankRecord> {
+        self.ranks[index].0.lock()
+    }
+
+    fn lock_all(&self) -> AllRanks<'_> {
+        let global = self.global();
+        let ranks = self.ranks.iter().map(|rank| rank.0.lock()).collect();
+        AllRanks { global, ranks }
+    }
+
+    fn reserve_event_ids(&self, range: &mut (u64, u64), count: u64) -> u64 {
+        if range.1.saturating_sub(range.0) < count {
+            let take = count.max(EVENT_ID_CHUNK);
+            range.0 = self.event_id.0.fetch_add(take, Ordering::Relaxed);
+            range.1 = range.0 + take;
+        }
+        let first = range.0;
+        range.0 += count;
+        first
+    }
+
+    fn restart_rank(&self, index: usize, dp_rank: Option<i32>) -> u64 {
+        let mut global = self.global();
+        let mut record = self.rank(index);
+        global.generation += 1;
+        let generation = global.generation;
         let retired = record.history.clear();
         record.cursor = None;
         record.started_at = None;
         record.unknown_before = 0;
-        record.cleared = false;
         record.replayed_ahead = None;
-        let cleared = self.state.clear_rank(dp_rank);
-        self.counts.publisher_restarts += 1;
-        (self.generation, (retired, cleared))
+        global.state.clear_rank(dp_rank);
+        record.counts.publisher_restarts += 1;
+        drop((record, global, retired));
+        generation
     }
 
-    /// Every source's normalizer counters summed.
+    fn counts(&self) -> RelayCounts {
+        let mut total = self.global().counts.clone();
+        for rank in &self.ranks {
+            total.add_rank(&rank.0.lock().counts);
+        }
+        total
+    }
+
     fn wire_counts(&self) -> WireCounts {
-        self.wire
-            .iter()
-            .fold(WireCounts::default(), |mut total, counts| {
-                total.add(counts);
-                total
-            })
+        let mut total = WireCounts::default();
+        for rank in &self.ranks {
+            total.add(&rank.0.lock().wire);
+        }
+        total
+    }
+
+    fn log_summary(&self, label: &str) {
+        if !tracing::enabled!(tracing::Level::INFO) {
+            return;
+        }
+        let (live_blocks, live_entries) = {
+            let g = self.global();
+            (g.state.blocks(), g.state.entries())
+        };
+        info!(
+            endpoint = %label,
+            counts = ?self.counts(),
+            wire = ?self.wire_counts(),
+            live_blocks,
+            live_entries,
+            "KV event relay summary"
+        );
+    }
+}
+
+impl GlobalState {
+    fn lose_range(
+        &mut self,
+        record: &mut RankRecord,
+        dp_rank: Option<i32>,
+        from: u64,
+        to: u64,
+    ) -> (bool, Retired) {
+        if to < from {
+            return (false, Vec::new());
+        }
+        let lost = (to - from).saturating_add(1);
+        let retired = record.history.push_lost_range(from, to);
+        record.cursor = Some(to);
+        record.unknown_before = record.unknown_before.saturating_add(lost);
+        record.counts.gap_batches_lost += lost;
+        let cleared = lost > GAP_CLEAR_THRESHOLD;
+        if cleared {
+            self.state.clear_rank(dp_rank);
+        }
+        self.snapshot_build = Weak::new();
+        (cleared, retired)
+    }
+}
+
+struct AllRanks<'a> {
+    global: MutexGuard<'a, GlobalState>,
+    ranks: Vec<MutexGuard<'a, RankRecord>>,
+}
+
+impl Deref for AllRanks<'_> {
+    type Target = GlobalState;
+
+    fn deref(&self) -> &GlobalState {
+        &self.global
+    }
+}
+
+impl DerefMut for AllRanks<'_> {
+    fn deref_mut(&mut self) -> &mut GlobalState {
+        &mut self.global
+    }
+}
+
+impl AllRanks<'_> {
+    fn total_counts(&self) -> RelayCounts {
+        let mut total = self.global.counts.clone();
+        for record in &self.ranks {
+            total.add_rank(&record.counts);
+        }
+        total
     }
 
     fn relayed_anything(&self) -> bool {
@@ -1139,7 +1372,7 @@ impl Shared {
     }
 
     fn unknown_before(&self) -> u64 {
-        self.ranks.iter().map(RankRecord::unknown_before).sum()
+        self.ranks.iter().map(|r| r.unknown_before()).sum()
     }
 
     fn oldest(&self) -> Option<u64> {
@@ -1148,12 +1381,6 @@ impl Shared {
             .filter_map(|record| record.history.oldest())
             .min()
     }
-}
-
-/// The relay's lock. A `parking_lot` mutex, so a snapshot copy can hand it
-/// over fairly between its steps ([`MutexGuard::unlock_fair`]).
-fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock()
 }
 
 #[derive(Clone)]
@@ -1168,6 +1395,24 @@ fn relay_down(endpoint: &str, error: &str) -> Status {
     Status::failed_precondition(format!(
         "SubscribeKvEvents: the relay for {endpoint} is down: {error}"
     ))
+}
+
+pub(crate) fn engine_not_alive() -> Status {
+    Status::unavailable("engine is not alive")
+}
+
+pub(crate) fn is_engine_dead(closed: Option<&watch::Receiver<bool>>) -> bool {
+    closed.is_some_and(|rx| *rx.borrow())
+}
+
+pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = closed.as_mut() {
+        if rx.wait_for(|&dead| dead).await.is_ok() {
+            return;
+        }
+        *closed = None;
+    }
+    std::future::pending::<()>().await;
 }
 
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
@@ -1213,15 +1458,52 @@ impl LiveBatch {
     }
 }
 
+/// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
+/// check so a concurrent `set` wakes them; `set` ignores a send error (no open subscriber).
+struct LoadSourceSlot {
+    source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
+    installed: watch::Sender<()>,
+}
+
+impl LoadSourceSlot {
+    fn new() -> Self {
+        Self {
+            source: OnceLock::new(),
+            installed: watch::channel(()).0,
+        }
+    }
+
+    fn get(&self) -> Option<&Arc<dyn LoadSource>> {
+        self.source.get().map(|(source, _)| source)
+    }
+
+    fn installed_at(&self) -> Option<tokio::time::Instant> {
+        self.source.get().map(|(_, at)| *at)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.installed.subscribe()
+    }
+
+    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
+        let at = tokio::time::Instant::now();
+        let ok = self.source.set((source, at)).is_ok();
+        if ok {
+            let _ = self.installed.send(());
+        }
+        ok
+    }
+}
+
 /// One engine's KV-event relay: the publisher subscriptions (one per rank), their histories and the
 /// live channel its subscribers read.
 pub struct KvEventRelay {
     config: Arc<RelayConfig>,
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     live: broadcast::Sender<Live>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
-    load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    load_source: Arc<LoadSourceSlot>,
 }
 
 impl Drop for KvEventRelay {
@@ -1234,13 +1516,14 @@ impl Drop for KvEventRelay {
         {
             task.abort();
         }
-        let counts = self.counts();
-        let shared = lock(&self.shared);
+        let wire = self.shared.wire_counts();
+        let shared = self.shared.lock_all();
+        let counts = shared.total_counts();
         info!(
             endpoint = %self.config.label(),
             ranks = self.config.sources.len(),
             ?counts,
-            wire = ?shared.wire_counts(),
+            ?wire,
             window = shared.window(),
             holes = shared.holes(),
             bytes = shared.bytes(),
@@ -1255,44 +1538,50 @@ impl Drop for KvEventRelay {
 impl KvEventRelay {
     /// A config without any source is a caller bug.
     pub fn new(config: RelayConfig) -> Arc<Self> {
+        Self::new_with_capacity(config, live_channel_capacity())
+    }
+
+    /// Create a relay with a custom live broadcast channel capacity; panics if `capacity` is `0`.
+    #[cfg(feature = "test-util")]
+    pub fn with_live_channel_capacity(config: RelayConfig, capacity: usize) -> Arc<Self> {
+        Self::new_with_capacity(config, capacity)
+    }
+
+    fn new_with_capacity(config: RelayConfig, live_capacity: usize) -> Arc<Self> {
         assert!(
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
         );
-        let (live, _) = broadcast::channel(live_channel_capacity());
-        let ranks = config
-            .sources
-            .iter()
-            .map(|_| RankRecord::new(config.history_batches, config.history_bytes))
-            .collect();
+        let (live, _) = broadcast::channel(live_capacity);
+        let shared = Arc::new(RelayCore::new(
+            config.sources.len(),
+            config.history_batches,
+            config.history_bytes,
+        ));
         let prime_requests = config
             .sources
             .iter()
             .map(|_| Arc::new(Notify::new()))
             .collect();
         Arc::new(Self {
-            shared: Arc::new(parking_lot::Mutex::new(Shared {
-                ranks,
-                state: LiveState::new(),
-                generation: 0,
-                counts: RelayCounts::default(),
-                wire: vec![WireCounts::default(); config.sources.len()],
-                event_id: 0,
-                failed: None,
-                subscribed: 0,
-                subscribers: Arc::default(),
-                snapshot_build: Weak::new(),
-            })),
+            shared,
             config: Arc::new(config),
             live,
             tasks: Mutex::new(Vec::new()),
             prime_requests,
-            load_source: Arc::new(OnceLock::new()),
+            load_source: Arc::new(LoadSourceSlot::new()),
         })
     }
 
+    #[cfg(not(feature = "test-util"))]
     pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
+    }
+
+    /// Install the relay's load source once; returns `true` if installed or `false` if already set.
+    #[cfg(feature = "test-util")]
+    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        self.load_source.set(source)
     }
 
     pub(crate) fn for_publisher(
@@ -1316,22 +1605,22 @@ impl KvEventRelay {
     }
 
     pub fn counts(&self) -> RelayCounts {
-        lock(&self.shared).counts.clone()
+        self.shared.counts()
     }
 
     #[cfg(test)]
     pub(crate) fn wire_counts(&self) -> WireCounts {
-        lock(&self.shared).wire_counts()
+        self.shared.wire_counts()
     }
 
     #[cfg(test)]
     pub(crate) fn live_ranks(&self) -> usize {
-        lock(&self.shared).state.ranks()
+        self.shared.global().state.ranks()
     }
 
     #[cfg(test)]
     fn preload(&self, batches: impl IntoIterator<Item = common::KvEventBatch>) {
-        let mut shared = lock(&self.shared);
+        let mut global = self.shared.global();
         for batch in batches {
             let sequence = batch.sequence_number;
             let index = self
@@ -1340,17 +1629,17 @@ impl KvEventRelay {
                 .iter()
                 .position(|source| Some(source.rank) == batch.dp_rank)
                 .unwrap_or(0);
-            let record = &mut shared.ranks[index];
+            let mut record = self.shared.rank(index);
             record.history.push(sequence, EncodedBatch::new(&batch));
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
             }
             record.cursor = Some(sequence);
             if clears_rank(&batch) {
-                record.cleared = true;
+                record.unknown_before = 0;
             }
-            shared.state.apply(&batch);
-            shared.counts.relayed += 1;
+            global.state.apply(&batch);
+            record.counts.relayed += 1;
         }
     }
 
@@ -1377,15 +1666,15 @@ impl KvEventRelay {
         if !started {
             return true;
         }
-        let shared = lock(&self.shared);
-        shared.failed.is_some() || shared.subscribed == self.config.sources.len()
+        let global = self.shared.global();
+        global.failed.is_some() || global.subscribed == self.config.sources.len()
     }
 
     /// Starts one subscription task per rank's publisher, unless they are still running or the
     /// relay has failed.
     pub fn start(&self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        if tasks.iter().any(|task| !task.is_finished()) || lock(&self.shared).failed.is_some() {
+        if tasks.iter().any(|task| !task.is_finished()) || self.shared.global().failed.is_some() {
             return;
         }
         tasks.clear();
@@ -1410,6 +1699,12 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        let source_installed = self.load_source.subscribe();
+        let initial_source = self.load_source.get();
+        let engine_closed = initial_source.and_then(|source| source.engine_closed());
+        if is_engine_dead(engine_closed.as_ref()) {
+            return Err(engine_not_alive());
+        }
         self.start();
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
@@ -1418,7 +1713,7 @@ impl KvEventRelay {
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
         let (guard, rx, generation, serve) = {
-            let mut shared = lock(&self.shared);
+            let mut shared = self.shared.lock_all();
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
             }
@@ -1512,7 +1807,7 @@ impl KvEventRelay {
                      or a state snapshot",
                     self.config.sources.len()
                 );
-                info!(counts = ?shared.counts, "{message}");
+                info!(counts = ?shared.total_counts(), "{message}");
                 return Err(Status::out_of_range(message));
             } else {
                 let Some((source, record)) = self.config.sources.first().zip(shared.ranks.first())
@@ -1558,7 +1853,7 @@ impl KvEventRelay {
                             ),
                         };
                         info!(
-                            counts = ?shared.counts,
+                            counts = ?shared.total_counts(),
                             window = shared.window(),
                             holes = shared.holes(),
                             "{message}"
@@ -1567,7 +1862,8 @@ impl KvEventRelay {
                     }
                 }
             };
-            (shared.subscribers.register(flat), rx, generation, serve)
+            let guard = self.shared.register(flat);
+            (guard, rx, generation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1591,7 +1887,8 @@ impl KvEventRelay {
                     through = ?build.cuts.values().map(|cut| cut.through).collect::<Vec<_>>(),
                     joined = copy.is_none(),
                     replayed = replay.len(),
-                    "SubscribeKvEvents: serving a state snapshot (content_hashes_only={flat})"
+                    "SubscribeKvEvents: a window no longer starts at its publisher's first \
+                     batch; serving a state snapshot"
                 );
                 if let Some(copy) = copy {
                     // Off the runtime's workers, in short holds of the lock.
@@ -1617,7 +1914,10 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source: self.load_source.get().cloned(),
+            source: Arc::clone(&self.load_source),
+            source_installed,
+            engine_closed,
+            engine_closed_checked: initial_source.is_some(),
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -1628,10 +1928,13 @@ impl KvEventRelay {
                 .iter()
                 .map(|_| RankClock::new())
                 .collect(),
-            next_tick: tokio::time::Instant::now() + self.config.load_tick,
+            subscribed_at: tokio::time::Instant::now(),
+            next_tick: None,
             due: VecDeque::new(),
+            prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1640,14 +1943,14 @@ impl KvEventRelay {
     }
 
     /// `None` when the build cannot be joined: none, failed, cut before a restart, a window that no
-    /// longer reaches back to its cut, or a rank whose unknown count changed since. A refused build
-    /// goes to `rejected`, to be dropped after the lock, as it may be a snapshot's last reference.
+    /// longer reaches back to its cut or has a hole, or a rank whose unknown count changed since.
+    /// A refused build goes to `rejected`, dropped after the lock as it may be the last reference.
     fn join_snapshot(
         &self,
-        shared: &Shared,
+        shared: &AllRanks<'_>,
         flat: bool,
         rejected: &mut Option<Arc<SnapshotBuild>>,
-    ) -> Option<(Arc<SnapshotBuild>, Vec<HistoryBatch>)> {
+    ) -> Option<(Arc<SnapshotBuild>, Batches)> {
         let build = shared.snapshot_build.upgrade()?;
         match self.since_cut(shared, &build, flat) {
             Some(replay) => Some((build, replay)),
@@ -1658,7 +1961,7 @@ impl KvEventRelay {
         }
     }
 
-    fn since_cut(&self, shared: &Shared, build: &SnapshotBuild, flat: bool) -> Option<Batches> {
+    fn since_cut(&self, shared: &AllRanks<'_>, build: &SnapshotBuild, f: bool) -> Option<Batches> {
         let failed = match &*build.built.borrow() {
             Some(built) => built.is_err(),
             // A build whose sender is gone without an outcome stopped.
@@ -1671,9 +1974,9 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
-                Some(cut) => record.history.contiguous_after(cut.through, flat)?,
+                Some(cut) => record.history.unbroken_after_for(cut.through, f)?,
                 None if record.history.is_empty() => Vec::new(),
-                None if record.history.complete_from_start_for(flat) => record.history.all(),
+                None if record.history.complete_from_start_for(f) => record.history.all(),
                 None => return None,
             };
             replay.extend(since);
@@ -1693,7 +1996,7 @@ struct SnapshotBuild {
 type Built = Result<Arc<SnapshotChunks>, String>;
 
 struct PendingCopy {
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     copy: Option<SnapshotCopy>,
     build: Weak<SnapshotBuild>,
     done: watch::Sender<Option<Built>>,
@@ -1707,7 +2010,7 @@ impl Drop for PendingCopy {
     fn drop(&mut self) {
         if let Some(copy) = self.copy.take() {
             // Dropped after the lock is released.
-            let retired = lock(&self.shared).state.abandon_snapshot(&copy);
+            let retired = self.shared.global().state.abandon_snapshot(&copy);
             drop(retired);
         }
     }
@@ -1727,7 +2030,7 @@ impl PendingCopy {
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "a panic without a message".to_string());
                 {
-                    let mut shared = lock(&self.shared);
+                    let mut shared = self.shared.global();
                     shared.counts.snapshots_failed += 1;
                     // Under the lock joins are decided under: no subscriber
                     // joins the failed build after this.
@@ -1752,7 +2055,7 @@ impl PendingCopy {
         let (mut steps, mut longest_hold) = (0u64, Duration::ZERO);
         loop {
             let copy = self.copy.as_mut()?;
-            let mut shared = lock(&self.shared);
+            let mut shared = self.shared.global();
             if self.build.strong_count() == 0 {
                 let retired = shared.state.abandon_snapshot(copy);
                 shared.counts.snapshots_abandoned += 1;
@@ -1786,7 +2089,7 @@ impl PendingCopy {
             copied();
         }
         let Some(build) = self.build.upgrade() else {
-            lock(&self.shared).counts.snapshots_abandoned += 1;
+            self.shared.global().counts.snapshots_abandoned += 1;
             info!(
                 endpoint = %self.endpoint,
                 steps,
@@ -1819,12 +2122,12 @@ impl PendingCopy {
 
 enum Serve {
     History {
-        batches: Vec<HistoryBatch>,
+        batches: Batches,
         last_sent: BTreeMap<Option<i32>, u64>,
     },
     Snapshot {
         build: Arc<SnapshotBuild>,
-        replay: Vec<HistoryBatch>,
+        replay: Batches,
         copy: Option<PendingCopy>,
     },
     Live,
@@ -1849,35 +2152,12 @@ pub(crate) fn unix_seconds() -> f64 {
 
 type Item = Result<common::KvEventBatch, Status>;
 
-#[derive(Default)]
-struct SubscriberCounts([AtomicUsize; 2]);
-
-impl SubscriberCounts {
-    fn fast_only(&self) -> bool {
-        self.0[0].load(Ordering::Acquire) == 0 && self.0[1].load(Ordering::Acquire) > 0
-    }
-
-    fn register(self: &Arc<Self>, fast: bool) -> SubscriberGuard {
-        self.0[usize::from(fast)].fetch_add(1, Ordering::AcqRel);
-        let counts = Arc::clone(self);
-        SubscriberGuard { counts, fast }
-    }
-
-    #[cfg(test)]
-    fn count(&self, fast: bool) -> usize {
-        self.0[usize::from(fast)].load(Ordering::Acquire)
-    }
-}
-
 /// Incremented under the relay lock when `rx` joins; lock-free drop prevents reentrant deadlock.
-struct SubscriberGuard {
-    counts: Arc<SubscriberCounts>,
-    fast: bool,
-}
+struct SubscriberGuard(Arc<RelayCore>, bool);
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        self.counts.0[usize::from(self.fast)].fetch_sub(1, Ordering::AcqRel);
+        self.0.unregister(self.1);
     }
 }
 
@@ -1892,27 +2172,36 @@ struct Subscriber {
     generation: u64,
     sent: BTreeMap<Option<i32>, u64>,
     ranks: Vec<i32>,
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     endpoint: String,
     done: bool,
-    source: Option<Arc<dyn LoadSource>>,
+    source: Arc<LoadSourceSlot>,
+    source_installed: watch::Receiver<()>,
+    engine_closed: Option<watch::Receiver<bool>>,
+    engine_closed_checked: bool,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
     heartbeat_backoff: Duration,
     /// A rank's `load_only` batch repeats the rank's last sequence in `sent`.
     clocks: Vec<RankClock>,
+    subscribed_at: tokio::time::Instant,
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
-    next_tick: tokio::time::Instant,
+    next_tick: Option<tokio::time::Instant>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
+    /// Alternates biased `select!` order after each due-heartbeat round so slow subscribers still
+    /// observe queued live KV events/failures while overdue heartbeats cannot be starved.
+    prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
+    yield_before_next: bool,
 }
 
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
     Tick,
+    EngineDead,
 }
 
 enum RefillRefused {
@@ -1932,7 +2221,7 @@ impl Subscriber {
     }
 
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
-        if self.guard.fast {
+        if self.guard.1 {
             crate::kv_history::project_batch_prehashed(&mut batch);
         }
         let now = tokio::time::Instant::now();
@@ -1950,11 +2239,12 @@ impl Subscriber {
             }
         }
         add_queue_age(&mut batch, measured_at);
+        self.yield_before_next = batch.load.is_some();
         batch
     }
 
     fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
-        self.source.as_ref()?.load_sample(rank)
+        self.source.get()?.load_sample(rank)
     }
 
     fn record(
@@ -2024,22 +2314,64 @@ impl Subscriber {
         }
     }
 
+    fn refresh_engine_closed(&mut self) {
+        if !self.engine_closed_checked {
+            if let Some(source) = self.source.get() {
+                self.engine_closed = source.engine_closed();
+                self.engine_closed_checked = true;
+            }
+        }
+    }
+
+    fn fail_engine_dead(&mut self) -> Item {
+        self.due.clear();
+        self.done = true;
+        Err(engine_not_alive())
+    }
+
+    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+        let batch = self.stamped(batch);
+        self.refresh_engine_closed();
+        if is_engine_dead(self.engine_closed.as_ref()) {
+            return self.fail_engine_dead();
+        }
+        Ok(batch)
+    }
+
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
+        if self.yield_before_next {
+            self.yield_before_next = false;
+            yield_for_flush().await;
+        }
         loop {
+            self.refresh_engine_closed();
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(self.fail_engine_dead());
+            }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
+                self.yield_before_next = batch.load.is_some();
                 return Some(Ok(batch));
             }
             match &mut self.snapshot {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
-                        Ok(outcome) => outcome.clone(),
-                        Err(_) => None,
+                    let outcome = tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => {
+                            return Some(self.fail_engine_dead());
+                        }
+                        Ok(()) = self.source_installed.changed(), if !self.engine_closed_checked => {
+                            continue;
+                        }
+                        waited = built.wait_for(Option::is_some) => match waited {
+                            Ok(outcome) => outcome.clone(),
+                            Err(_) => None,
+                        }
                     };
                     let chunks = match outcome {
                         Some(Ok(chunks)) => chunks,
@@ -2073,7 +2405,7 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                        return Some(self.emit(chunk));
                     }
                     self.snapshot = SnapshotPhase::None;
                 }
@@ -2084,23 +2416,45 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                self.prefer_live = false;
+                return Some(self.emit(batch));
             }
-            let waited = if self.source.is_some() {
-                let next_tick = self.next_tick;
-                tokio::select! {
-                    received = self.rx.recv() => Waited::Live(received),
-                    () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+            let waited = if let Some(installed_at) = self.source.installed_at() {
+                self.refresh_engine_closed();
+                if is_engine_dead(self.engine_closed.as_ref()) {
+                    return Some(self.fail_engine_dead());
+                }
+                let first = self.subscribed_at.max(installed_at) + self.load_tick;
+                let next_tick = *self.next_tick.get_or_insert(first);
+                if self.prefer_live {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        received = self.rx.recv() => Waited::Live(received),
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                        received = self.rx.recv() => Waited::Live(received),
+                    }
                 }
             } else {
-                Waited::Live(self.rx.recv().await)
+                tokio::select! {
+                    received = self.rx.recv() => Waited::Live(received),
+                    Ok(()) = self.source_installed.changed() => continue,
+                }
             };
             let received = match waited {
+                Waited::EngineDead => return Some(self.fail_engine_dead()),
                 Waited::Tick => {
                     // The next tick a whole period from this one, whatever
                     // batches arrive meanwhile.
-                    self.next_tick = tokio::time::Instant::now() + self.load_tick;
+                    self.next_tick = Some(tokio::time::Instant::now() + self.load_tick);
                     self.queue_due_records();
+                    self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
                     continue;
                 }
                 Waited::Live(received) => received,
@@ -2124,14 +2478,16 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    self.prefer_live = false;
+                    return Some(self.emit(batch));
                 }
                 Ok(Live::FlatBatch(b)) => {
-                    if !self.guard.fast || self.sent.get(&b.dp_rank) >= Some(&b.sequence_number) {
+                    if self.sent.get(&b.dp_rank) >= Some(&b.sequence_number) {
                         continue;
                     }
                     self.sent.insert(b.dp_rank, b.sequence_number);
-                    return Some(Ok(self.stamped(common::KvEventBatch::clone(&b))));
+                    self.prefer_live = false;
+                    return Some(self.emit(common::KvEventBatch::clone(&b)));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
@@ -2142,8 +2498,8 @@ impl Subscriber {
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     // A rank this stream sent nothing of yet is owed its whole window, which only a
                     // window from the publisher's start can be.
-                    let refill: Result<Vec<HistoryBatch>, RefillRefused> = (|| {
-                        let mut shared = lock(&self.shared);
+                    let refill: Result<Batches, RefillRefused> = (|| {
+                        let mut shared = self.shared.lock_all();
                         if let Some(error) = &shared.failed {
                             return Err(RefillRefused::Failed(error.clone()));
                         }
@@ -2154,9 +2510,9 @@ impl Subscriber {
                         let mut batches = Vec::new();
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
                             let owed = match self.sent.get(&Some(*rank)) {
-                                Some(&last) => record.history.after_for(last, self.guard.fast),
+                                Some(&last) => record.history.after_for(last, self.guard.1),
                                 None if record.history.is_empty() => Ok(Vec::new()),
-                                None if record.history.complete_from_start_for(self.guard.fast) => {
+                                None if record.history.complete_from_start_for(self.guard.1) => {
                                     Ok(record.history.all())
                                 }
                                 None => Err(Window::Empty),
@@ -2220,22 +2576,22 @@ fn decode(payload: &[u8], sequence: u64) -> Decoded {
 async fn run(
     config: Arc<RelayConfig>,
     index: usize,
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     live: broadcast::Sender<Live>,
     prime_request: Arc<Notify>,
-    load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    load_source: Arc<LoadSourceSlot>,
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
     let mut socket = match connect(&source.endpoint, topic).await {
         Ok(socket) => {
-            lock(&shared).subscribed += 1;
+            shared.global().subscribed += 1;
             socket
         }
         Err(status) => {
             let error = status.message().to_string();
-            let mut shared = lock(&shared);
-            shared.failed = Some(error.clone());
+            let mut global = shared.global();
+            global.failed = Some(error.clone());
             let _ = live.send(Live::Failed(error));
             return;
         }
@@ -2248,6 +2604,7 @@ async fn run(
         live: &live,
         normalizer: Normalizer::from_env(),
         progress: &load_source,
+        event_ids: (0, 0),
     };
     if index == 0 {
         if let Some(check) = relay.normalizer.hash_check() {
@@ -2271,7 +2628,7 @@ async fn run(
                 continue;
             }
             () = prime_request.notified(), if source.replay_endpoint.is_some() => {
-                if lock(&shared).ranks[index].cursor.is_none() {
+                if shared.rank(index).cursor.is_none() {
                     primed = false;
                     next_prime = tokio::time::Instant::now();
                 }
@@ -2305,8 +2662,7 @@ async fn run(
                     .is_some_and(is_unowned_clear)
         );
         let (first, mut admission) = {
-            let shared = lock(&shared);
-            let record = &shared.ranks[index];
+            let record = relay.rank();
             (
                 record.cursor.is_none(),
                 record.admit_live(sequence, startup_clear, payload),
@@ -2315,7 +2671,7 @@ async fn run(
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
             relay.recover_start(sequence).await;
             // The replay may have given this sequence too.
-            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
+            admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
         // A batch that moves the cursor (or restarts the rank) settles the
         // start; a duplicate, an error or a malformed message does not.
@@ -2328,15 +2684,15 @@ async fn run(
         if let Admission::Gap { from, to } = admission {
             relay.recover_gap(from..=to).await;
             // The replay may have run past the live sequence.
-            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
+            admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
             Admission::Duplicate => {
                 let copy = {
-                    let mut shared = lock(&shared);
-                    shared.counts.live_duplicates += 1;
-                    shared.ranks[index].live_copy_read(sequence)
+                    let mut record = relay.rank();
+                    record.counts.live_duplicates += 1;
+                    record.live_copy_read(sequence)
                 };
                 // The live copy of a batch the replay gave back is progress, once per copy.
                 if copy {
@@ -2345,11 +2701,8 @@ async fn run(
             }
             Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
-                let (generation, counts, _) = {
-                    let mut shared = lock(&shared);
-                    let (generation, retired) = shared.restart_rank(index, Some(source.rank));
-                    (generation, shared.counts.clone(), retired)
-                };
+                let generation = shared.restart_rank(index, Some(source.rank));
+                let counts = shared.counts();
                 warn!(
                     endpoint = %source.endpoint,
                     rank = source.rank,
@@ -2365,7 +2718,7 @@ async fn run(
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
                     relay.recover_start(sequence).await;
-                    if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
+                    if relay.rank().admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
                     {
                         continue;
@@ -2400,13 +2753,27 @@ struct Relaying<'a> {
     config: &'a RelayConfig,
     source: &'a RankSource,
     index: usize,
-    shared: &'a parking_lot::Mutex<Shared>,
+    shared: &'a RelayCore,
     live: &'a broadcast::Sender<Live>,
     normalizer: Normalizer,
-    progress: &'a OnceLock<Arc<dyn LoadSource>>,
+    progress: &'a LoadSourceSlot,
+    event_ids: (u64, u64),
 }
 
 impl Relaying<'_> {
+    fn rank(&self) -> MutexGuard<'_, RankRecord> {
+        self.shared.rank(self.index)
+    }
+
+    fn record_start(&self, unknown_before: u64, primed: u64) -> RelayCounts {
+        {
+            let mut record = self.rank();
+            record.counts.unknown_before_start += unknown_before;
+            record.counts.primed_batches += primed;
+        }
+        self.shared.counts()
+    }
+
     /// The load source is told of progress first, so the load record the batch carries already
     /// counts from it; replayed batches are history, not progress.
     fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
@@ -2428,19 +2795,12 @@ impl Relaying<'_> {
     /// The socket's rank wins over the payload's, as in the Python relay: it is what the gateway
     /// keys its cursors by.
     fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let mut fast_only = false;
         let (batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
-                // The batch's run of event ids, reserved under the lock;
-                // the normalization runs off it.
-                let mut event_id = {
-                    let mut shared = lock(self.shared);
-                    let first = shared.event_id;
-                    shared.event_id += batch.events.len() as u64;
-                    fast_only = shared.subscribers.fast_only();
-                    first
-                };
+                let mut event_id = self
+                    .shared
+                    .reserve_event_ids(&mut self.event_ids, batch.events.len() as u64);
                 (
                     self.normalizer
                         .normalize_batch(batch, sequence, &mut event_id),
@@ -2457,12 +2817,15 @@ impl Relaying<'_> {
             ),
         };
         // Encoded or pre-hashed off the lock, and displaced blocks drop after it releases.
-        let mut prepared = fast_only.then(|| PreparedFlat::prepare(&batch));
-        let encoded = (!fast_only).then(|| EncodedBatch::new(&batch));
+        let (mut prepared, encoded) = if self.shared.fast_only() {
+            (Some(FlatBatch::prepare(&batch)), None)
+        } else {
+            (None, Some(EncodedBatch::new(&batch)))
+        };
         let mut off_lock = (None, Vec::new());
-        {
-            let mut shared = lock(self.shared);
-            let record = &mut shared.ranks[self.index];
+        let log_summary = {
+            let mut global = self.shared.global();
+            let mut record = self.rank();
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
             }
@@ -2476,55 +2839,45 @@ impl Relaying<'_> {
                     .push((sequence, digest)),
             }
             if clears_rank(&batch) {
-                // The engine's cache is empty, so the snapshots cover the rank whole from here on;
-                // a flag, not a reset of the count: the replay paths settle the count afterwards.
-                record.cleared = true;
+                record.unknown_before = 0;
             }
-            shared.state.apply(&batch);
-            shared.counts.relayed += 1;
+            global.state.apply(&batch);
+            record.counts.relayed += 1;
             if undecodable {
-                shared.counts.undecodable_batches += 1;
+                record.counts.undecodable_batches += 1;
             }
-            shared.wire[self.index] = self.normalizer.counts().clone();
-            if shared.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES) {
-                info!(
-                    endpoint = %self.config.label(),
-                    counts = ?shared.counts,
-                    wire = ?shared.wire_counts(),
-                    live_blocks = shared.state.blocks(),
-                    live_entries = shared.state.entries(),
-                    "KV event relay summary"
-                );
-            }
+            record.wire = self.normalizer.counts().clone();
             // Sent under the lock in which subscribers join, so the receivers counted here are the
             // ones this batch reaches and the last to claim takes it uncopied.
             let receivers = self.live.receiver_count();
-            let fast = receivers > 0 && shared.subscribers.fast_only();
-            let history = &mut shared.ranks[self.index].history;
-            if fast {
-                let prep = prepared.get_or_insert_with(|| PreparedFlat::prepare(&batch));
-                let (flat, out) = history.push_prepared(sequence, prep, batch);
+            if receivers != 0 && self.shared.fast_only() {
+                let prep = prepared.get_or_insert_with(|| FlatBatch::prepare(&batch));
+                let (flat, out) = record.history.push_flat(sequence, prep, batch);
                 off_lock.1 = out;
                 let _ = self.live.send(Live::FlatBatch(flat));
             } else {
                 let enc = encoded.unwrap_or_else(|| EncodedBatch::new(&batch));
-                off_lock.1 = history.push_encoded(sequence, enc);
-                if receivers > 0 {
+                off_lock.1 = record.history.push_encoded(sequence, enc);
+                if receivers != 0 {
                     let live = Live::Batch(Arc::new(LiveBatch::new(batch, receivers)));
                     let _ = self.live.send(live);
                 } else {
                     off_lock.0 = Some(batch);
                 }
             }
-        }
+            record.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES)
+        };
         drop(off_lock);
+        if log_summary {
+            self.shared.log_summary(self.config.label());
+        }
     }
 
     async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
         let (from, to) = (*gap.start(), *gap.end());
-        lock(self.shared).counts.publisher_gaps += 1;
-        let filled = self.fill(gap, false).await;
-        let counts = lock(self.shared).counts.clone();
+        self.rank().counts.publisher_gaps += 1;
+        let filled = self.fill(gap).await;
+        let counts = self.shared.counts();
         warn!(
             endpoint = %self.source.endpoint,
             rank = self.source.rank,
@@ -2542,13 +2895,9 @@ impl Relaying<'_> {
     /// ask its replay for everything before, and record what even the replay
     /// no longer had as unknown before the record's start.
     async fn recover_start(&mut self, first_seen: u64) {
-        let filled = self.fill(0..=first_seen - 1, true).await;
-        let counts = {
-            let mut shared = lock(self.shared);
-            shared.counts.unknown_before_start += filled.unknown_before;
-            shared.counts.clone()
-        };
-        if filled.unknown_before == 0 {
+        let filled = self.fill(0..=first_seen - 1).await;
+        let counts = self.record_start(filled.unknown_before, 0);
+        if filled.lost == 0 {
             info!(
                 endpoint = %self.source.endpoint,
                 rank = self.source.rank,
@@ -2564,10 +2913,11 @@ impl Relaying<'_> {
                 rank = self.source.rank,
                 first_seen,
                 recovered = filled.recovered,
+                lost = filled.lost,
                 unknown_before = filled.unknown_before,
                 ?counts,
-                "KV event relay joined a publisher already counting and its replay does not \
-                 reach back to the start; the history and the snapshots start late"
+                "KV event relay joined a publisher already counting and its replay did not \
+                 cover every batch before"
             );
         }
     }
@@ -2612,12 +2962,9 @@ impl Relaying<'_> {
                     Some((_, anchor_payload))
                         if PayloadDigest::of(anchor_payload) == prev_digest => {}
                     Some(_) => {
-                        let (generation, counts, _) = {
-                            let mut shared = lock(self.shared);
-                            let (generation, retired) =
-                                shared.restart_rank(self.index, Some(self.source.rank));
-                            (generation, shared.counts.clone(), retired)
-                        };
+                        let generation =
+                            self.shared.restart_rank(self.index, Some(self.source.rank));
+                        let counts = self.shared.counts();
                         warn!(
                             endpoint = %self.source.endpoint,
                             rank = self.source.rank,
@@ -2656,18 +3003,18 @@ impl Relaying<'_> {
                 };
                 // The publishers count from 0 (vLLM, SGLang) or 1 (the mock engine).
                 unknown_before = if head <= 1 { 0 } else { head };
-                {
-                    let mut shared = lock(self.shared);
-                    if shared.ranks[self.index].cursor.is_some() {
+                let cleared = {
+                    let mut global = self.shared.global();
+                    let mut record = self.rank();
+                    if record.cursor.is_some() {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    // Before the first batch is visible: a snapshot taken
-                    // between pages must not read the history as whole.
-                    shared.ranks[self.index].unknown_before = unknown_before;
-                }
-                if unknown_before > 0 {
-                    self.lose(0, head - 1);
+                    let rank = Some(self.source.rank);
+                    unknown_before != 0 && global.lose_range(&mut record, rank, 0, head - 1).0
+                };
+                if cleared {
+                    self.normalizer.clear_gap_blocks(Some(self.source.rank));
                 }
                 first = Some(head);
                 expected = head;
@@ -2699,7 +3046,7 @@ impl Relaying<'_> {
             }
         }
         let Some(first) = first else {
-            if lock(self.shared).ranks[self.index].cursor.is_some() {
+            if self.rank().cursor.is_some() {
                 return true;
             }
             if replay.complete() {
@@ -2714,13 +3061,7 @@ impl Relaying<'_> {
         // A replay ended at a roll may still have closed on the end marker:
         // what it skipped is not taken, so the start is not complete.
         let complete = replay.complete() && !rolled && anchor_confirmed;
-        let counts = {
-            let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = unknown_before;
-            shared.counts.unknown_before_start += unknown_before;
-            shared.counts.primed_batches += taken;
-            shared.counts.clone()
-        };
+        let counts = self.record_start(unknown_before, taken);
         if unknown_before == 0 {
             info!(
                 endpoint = %self.source.endpoint,
@@ -2749,11 +3090,8 @@ impl Relaying<'_> {
         true
     }
 
-    /// What the replay gives up to the gap's end is relayed under its sequence; what it does not
-    /// becomes holes. At the start (`at_start`), what the replay no longer reaches is recorded as
-    /// `unknown_before` before any batch of the gap is visible, so a snapshot taken between pages
-    /// never reads the history as whole.
-    async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool) -> Filled {
+    /// Relays what the replay returns up to the gap's end; anything missing becomes holes.
+    async fn fill(&mut self, gap: RangeInclusive<u64>) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
         let mut expected = from;
         let mut filled = Filled {
@@ -2790,9 +3128,6 @@ impl Relaying<'_> {
                     }
                     if first_known.is_none() {
                         first_known = Some(sequence);
-                        if at_start {
-                            lock(self.shared).ranks[self.index].unknown_before = sequence - from;
-                        }
                     }
                     if expected < sequence {
                         filled.lost += sequence - expected;
@@ -2805,34 +3140,26 @@ impl Relaying<'_> {
             }
         }
         filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
-        if at_start && first_known.is_none() {
-            lock(self.shared).ranks[self.index].unknown_before = filled.unknown_before;
-        }
         if expected <= to {
             filled.lost += to + 1 - expected;
             self.lose(expected, to);
         }
-        lock(self.shared).counts.gap_batches_recovered += filled.recovered;
+        self.rank().counts.gap_batches_recovered += filled.recovered;
         filled
     }
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        let mut shared = lock(self.shared);
-        let record = &mut shared.ranks[self.index];
-        let (retired, mut cleared) = (record.history.push_lost_range(from, to), None);
-        record.cursor = Some(to);
-        if record.started_at.is_some() {
-            let (lost, prev) = (to + 1 - from, record.unknown_before());
-            (record.cleared, record.unknown_before) = (false, prev.saturating_add(lost));
-            if lost > GAP_CLEAR_THRESHOLD {
-                record.unknown_before = to + 1;
-                cleared = Some(shared.state.clear_rank(Some(self.source.rank)));
-            }
+        let dp_rank = Some(self.source.rank);
+        let (cleared, retired) = {
+            let mut global = self.shared.global();
+            let mut record = self.rank();
+            global.lose_range(&mut record, dp_rank, from, to)
+        };
+        drop(retired);
+        if cleared {
+            self.normalizer.clear_gap_blocks(dp_rank);
         }
-        shared.counts.gap_batches_lost += to + 1 - from;
-        drop(shared);
-        drop((retired, cleared));
     }
 }
 
@@ -2844,7 +3171,7 @@ struct Replay<'a> {
     until: Option<u64>,
     timeout: Duration,
     idle: Duration,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     next: u64,
     overlap: bool,
     pages: usize,
@@ -2890,7 +3217,7 @@ impl<'a> Replay<'a> {
             until,
             timeout,
             idle,
-            deadline: Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
+            deadline: tokio::time::Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
             next: from,
             overlap,
             pages: 0,
@@ -2908,7 +3235,7 @@ impl<'a> Replay<'a> {
             self.stop("page bound");
             return Ok(None);
         }
-        if Instant::now() >= self.deadline {
+        if tokio::time::Instant::now() >= self.deadline {
             self.stop("time budget");
             return Ok(None);
         }
@@ -3015,11 +3342,11 @@ async fn replay_page(
     endpoint: &str,
     from: u64,
     until: Option<u64>,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     timeout: Duration,
     idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
-    let left = || deadline.saturating_duration_since(Instant::now());
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut dealer = DealerSocket::new();
     match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
         Ok(Ok(())) => {}

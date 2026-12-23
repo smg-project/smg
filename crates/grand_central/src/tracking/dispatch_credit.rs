@@ -16,12 +16,12 @@ use parking_lot::Mutex;
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
+#[cfg(all(test, feature = "in-process"))]
+use crate::tracking::rank_credit::SentCredit;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{
-            Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize, SentCredit,
-        },
+        rank_credit::{Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize},
         Lease, Membership, Side,
     },
 };
@@ -54,7 +54,7 @@ pub struct DispatchCredit {
     follows: OnceLock<Arc<DispatchCredit>>,
     /// `u64::MAX` where the profile sets no time limit: no clock reaches a cutoff that far back.
     ttl_micros: u64,
-    report_delay_micros: u64,
+    pub(crate) report_delay_micros: u64,
     limited: bool,
     floor: u32,
     /// The settings as the document writes them: a later profile of the document under equal ones
@@ -126,10 +126,6 @@ impl DispatchCredit {
     }
 
     #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load profile")
-    )]
     pub(crate) fn count_ended(&self) {
         debug_assert!(
             self.follows.get().is_none(),
@@ -143,42 +139,34 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    /// Records `rank`'s newest report under the active generation's `delay_micros`, creating a
-    /// row when `present()` confirms membership so a report ahead of the first dispatch is kept.
     #[cfg(feature = "controller")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by controller load teller")
-    )]
     pub(crate) fn reported(
         &self,
         rank: (WorkerId, u16),
         publication: u64,
         sampled: impl FnOnce() -> u64,
-        delay_micros: u64,
+        delay: (u64, u64),
         told_micros: u64,
-        present: impl FnOnce() -> bool,
     ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
-            row.count_behind(publication, sampled, delay_micros, told_micros);
-            return;
-        }
-        if publication == 0 {
-            return;
-        }
-        if let Some(row) = self.credits().entry_if(rank, present) {
-            row.count_behind(publication, sampled, delay_micros, told_micros);
+            row.count_behind(publication, sampled, delay, told_micros);
         }
     }
 
     #[cfg(feature = "controller")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by controller lease words")
-    )]
-    pub(crate) fn completed(&self, rank: (WorkerId, u16), sent_micros: u64, ended_micros: u64) {
+    pub(crate) fn completed(
+        &self,
+        rank: (WorkerId, u16),
+        (sent, ended): (u64, u64),
+        delay: (u64, u64),
+        latest: Option<(u64, u64)>,
+        sampled: impl FnOnce() -> u64,
+    ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
-            row.completed(sent_micros, ended_micros);
+            if let Some((publication, told)) = latest {
+                row.count_behind(publication, sampled, delay, told);
+            }
+            row.completed(sent, ended);
         }
     }
 
@@ -672,12 +660,9 @@ pub(crate) struct UnlimitedPass<'a> {
 /// [`UnlimitedPass::rows`]). The count of sends of no stated size may differ by a send that lands
 /// between the reads.
 pub(crate) trait ReportedSends {
+    #[cfg(all(test, feature = "in-process"))]
     fn reported(&self, row: &Candidate) -> SentCredit;
 
-    #[cfg_attr(
-        not(all(test, feature = "controller")),
-        expect(dead_code, reason = "wired by least-load completion credit")
-    )]
     fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)>;
 }
 
@@ -708,6 +693,7 @@ struct RowReads<'a, T> {
 }
 
 impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
+    #[cfg(all(test, feature = "in-process"))]
     #[inline(always)]
     fn reported(&self, row: &Candidate) -> SentCredit {
         debug_assert!(row.load.is_some(), "the row holds a report");

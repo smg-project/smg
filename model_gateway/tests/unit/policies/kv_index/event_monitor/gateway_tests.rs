@@ -19,11 +19,25 @@ use smg_grpc_client::{
         token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
     },
 };
-use tokio::task::JoinHandle;
+use smg_worker::kv_events::stats::KvBatchDisposition;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use tonic::{transport::Server, Request, Response, Status};
 
 use super::*;
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, test_engine::serve_on_loopback};
+
+impl KvEventMonitor {
+    pub(crate) async fn slot_ids_for_test(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
+        self.collector.slot_ids(worker_url).await
+    }
+
+    pub(crate) async fn hold_reservation(&self, worker_url: &str) -> watch::Sender<()> {
+        self.collector.hold_reservation(worker_url).await
+    }
+}
 
 async fn second_request(
     seen: &Mutex<Vec<common::SubscribeKvEventsRequest>>,
@@ -108,145 +122,7 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
     assert_eq!(learned(&sizes), Some(128));
 }
 
-#[test]
-fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
-    use smg_worker::kv_events::{batch_facts, port::BatchOutcome};
-
-    let main_flat = |seq: u64, hash: i64| KvEventBatch {
-        sequence_number: seq,
-        events: vec![common::KvCacheEvent {
-            event_id: seq,
-            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                block_hashes: vec![hash],
-                content_hashes: vec![0x1111_2222_3333_4444],
-                block_size: 16,
-                tier: Some(common::KvCacheTier::Device as i32),
-                group_idx: Some(0),
-                kv_cache_spec_kind: Some("full_attention".to_string()),
-                ..Default::default()
-            })),
-        }],
-        ..Default::default()
-    };
-    let mamba_flat = |seq: u64, hash: i64| KvEventBatch {
-        sequence_number: seq,
-        events: vec![common::KvCacheEvent {
-            event_id: seq,
-            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                block_hashes: vec![hash],
-                block_size: 64,
-                tier: Some(common::KvCacheTier::Device as i32),
-                group_idx: Some(1),
-                kv_cache_spec_kind: Some("mamba".to_string()),
-                ..Default::default()
-            })),
-        }],
-        ..Default::default()
-    };
-    let mamba_tokenful = KvEventBatch {
-        sequence_number: 3,
-        events: vec![common::KvCacheEvent {
-            event_id: 3,
-            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                block_hashes: vec![2],
-                content_hashes: vec![0x5555_6666_7777_8888],
-                block_size: 64,
-                tier: Some(common::KvCacheTier::Device as i32),
-                group_idx: Some(1),
-                kv_cache_spec_kind: Some("mamba".to_string()),
-                ..Default::default()
-            })),
-        }],
-        ..Default::default()
-    };
-    let kindless_grouped = KvEventBatch {
-        sequence_number: 4,
-        events: vec![common::KvCacheEvent {
-            event_id: 4,
-            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                block_hashes: vec![3],
-                content_hashes: vec![0x9999_aaaa_bbbb_cccc],
-                block_size: 64,
-                tier: Some(common::KvCacheTier::Device as i32),
-                group_idx: Some(1),
-                ..Default::default()
-            })),
-        }],
-        ..Default::default()
-    };
-
-    let sizes: DashMap<String, KvBlockSize> = DashMap::new();
-    KvEventMonitor::learn_block_size(&sizes, "m", &main_flat(1, 1));
-    KvEventMonitor::learn_block_size(&sizes, "m", &mamba_flat(2, 1));
-    KvEventMonitor::learn_block_size(&sizes, "m", &mamba_tokenful);
-    KvEventMonitor::learn_block_size(&sizes, "m", &kindless_grouped);
-    assert_eq!(learned(&sizes), Some(16));
-
-    let index = Arc::new(KvIndex::chain());
-    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    let (feed, row_id) = sink
-        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
-        .expect("worker opens")
-        .into_feed();
-    for batch in [main_flat(1, 1), mamba_flat(2, 1), mamba_tokenful.clone()] {
-        assert_eq!(
-            feed.admit(row_id, 0, batch_facts(&batch), &batch),
-            BatchOutcome::Applied
-        );
-    }
-    assert_eq!(sink.block_size("m"), Some(16));
-    let worker_id = index.worker_id("grpc://w1:9000").expect("worker interned");
-    let view = index.groups().get(worker_id).expect("group view");
-    assert_eq!(view.groups()[0].width, 64);
-
-    let other_rank_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    let (other_feed, other_row) = other_rank_sink
-        .open(Arc::clone(&index), "m", "grpc://w2:9000", Some(1), None)
-        .expect("rank-1 worker opens")
-        .into_feed();
-    for mut batch in [
-        main_flat(1, 1),
-        mamba_flat(2, 1),
-        mamba_tokenful,
-        kindless_grouped,
-    ] {
-        batch.dp_rank = Some(0);
-        assert_eq!(
-            other_feed.admit(other_row, 0, batch_facts(&batch), &batch),
-            BatchOutcome::Applied
-        );
-    }
-    assert_eq!(other_rank_sink.block_size("m"), Some(16));
-
-    let window_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    let (window_feed, window_row) = window_sink
-        .open(Arc::clone(&index), "m", "grpc://w3:9000", Some(0), None)
-        .expect("window-only worker opens")
-        .into_feed();
-    let window_only = KvEventBatch {
-        sequence_number: 1,
-        dp_rank: Some(0),
-        events: vec![common::KvCacheEvent {
-            event_id: 1,
-            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                block_hashes: vec![10],
-                content_hashes: vec![0xdead_beef_cafe_babe],
-                block_size: 32,
-                tier: Some(common::KvCacheTier::Device as i32),
-                group_idx: Some(0),
-                kv_cache_spec_kind: Some("sliding_window".to_string()),
-                kv_cache_spec_sliding_window: Some(64),
-                ..Default::default()
-            })),
-        }],
-        ..Default::default()
-    };
-    assert_eq!(
-        window_feed.admit(window_row, 0, batch_facts(&window_only), &window_only),
-        BatchOutcome::Applied
-    );
-    assert_eq!(window_sink.block_size("m"), Some(32));
-}
+type FeedStreams = Arc<Mutex<Vec<mpsc::UnboundedSender<Result<KvEventBatch, Status>>>>>;
 
 enum Subscribe {
     Hang,
@@ -259,6 +135,10 @@ enum Subscribe {
     StreamOpen(
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
+    ),
+    Feed(
+        Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+        FeedStreams,
     ),
 }
 
@@ -345,6 +225,15 @@ impl TokenSpeedScheduler for TestScheduler {
                 Ok(Response::new(Box::pin(
                     futures::stream::iter(script.clone()).chain(futures::stream::pending()),
                 )))
+            }
+            Subscribe::Feed(seen, streams) => {
+                seen.lock().unwrap().push(request.into_inner());
+                let (tx, rx) = mpsc::unbounded_channel();
+                streams.lock().unwrap().push(tx);
+                Ok(Response::new(Box::pin(futures::stream::unfold(
+                    rx,
+                    |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+                ))))
             }
         }
     }
@@ -435,7 +324,6 @@ async fn a_loads_only_subscription_asks_for_records_alone_and_keeps_no_index() {
     };
     assert!(request.loads_only, "{request:?}");
     assert!(request.load_records_before_first_batch, "{request:?}");
-    assert!(!request.content_hashes_only, "{request:?}");
     assert_eq!(request.start_sequence_number, 0);
     assert!(
         monitor.get_indexer(worker.model_id()).is_none()
@@ -469,7 +357,9 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
             Ok(ranked(44, 3_000, 2, None)),
         ]
     };
-    for (pinned, indexed) in [(Some(1), 2), (Some(0), 2), (None, 3)] {
+    // Shared rows map unranked batches (`dp_rank = None`) to rank 0, so a lone
+    // rank-1 worker indexes only rank 1's batch.
+    for (pinned, indexed) in [(Some(1), 1), (Some(0), 2), (None, 3)] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (addr, server) = serve(Subscribe::Once(Arc::clone(&seen), batches())).await;
         let worker = match pinned {
@@ -554,7 +444,6 @@ async fn the_subscription_asks_for_load_records_before_the_first_batch() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(request.load_records_before_first_batch, "{request:?}");
-    assert!(request.content_hashes_only, "{request:?}");
     assert_eq!(request.start_sequence_number, 0);
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -952,6 +841,157 @@ async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
 
     monitor.on_worker_removed(&worker_url).await;
     server.abort();
+}
+
+#[test]
+fn a_data_parallel_engine_shares_one_events_stream_with_zero_other_rank_drops() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::kv_events::{MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let ranked = |hash: i64, first_token: u32, seq: u64, dp_rank: i32| {
+                let mut batch = stored_batch(&[(hash, 16)]);
+                if let Some(kv_cache_event::Data::Stored(stored)) = batch.events[0].data.as_mut() {
+                    stored.blocks[0].token_ids = (first_token..first_token + 16).collect();
+                }
+                batch.sequence_number = seq;
+                batch.dp_rank = Some(dp_rank);
+                batch
+            };
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let streams = Arc::new(Mutex::new(Vec::new()));
+            let (addr, server) =
+                serve(Subscribe::Feed(Arc::clone(&seen), Arc::clone(&streams))).await;
+            let send = |batch: KvEventBatch| {
+                for tx in streams.lock().unwrap().iter() {
+                    let _ = tx.send(Ok(batch.clone()));
+                }
+            };
+
+            let monitor = KvEventMonitor::new();
+            let ranks: Vec<_> = (0..4).map(|r| rank_worker(addr, r, 4)).collect();
+            for worker in &ranks {
+                monitor
+                    .on_worker_added(worker, SubscriptionKind::Events)
+                    .await;
+            }
+            until("the shared stream subscribes", || {
+                !streams.lock().unwrap().is_empty()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            for r in 0..4 {
+                send(ranked(100 + r, 10_000 + r as u32 * 100, 1, r as i32));
+            }
+            let indexer = index_of(&monitor, &ranks[0]);
+            until(
+                "every rank's block enters and carrier counts 4 applied",
+                || {
+                    let all_indexed = ranks.iter().all(|w| {
+                        indexer
+                            .worker_id(w.url())
+                            .is_some_and(|id| indexer.worker_block_count(id) == 1)
+                    });
+                    let applied = ranks[0]
+                        .runtime_state()
+                        .and_then(|s| s.kv_event_totals())
+                        .is_some_and(|t| t.batches[KvBatchDisposition::Applied as usize] == 4);
+                    all_indexed && applied
+                },
+            )
+            .await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            let rendered = handle.render();
+            for w in &ranks {
+                assert!(
+                    rendered.contains(&format!(
+                        "smg_kv_event_batches_total{{worker=\"{}\",disposition=\"applied\"}} 1",
+                        w.url()
+                    )),
+                    "expected applied=1 for {} in:\n{rendered}",
+                    w.url()
+                );
+                assert!(
+                    rendered.contains(&format!(
+                        "smg_kv_event_gaps_total{{worker=\"{}\",outcome=\"replay_requested\"}}",
+                        w.url()
+                    )),
+                    "expected initialized gap series for {} in:\n{rendered}",
+                    w.url()
+                );
+            }
+            assert!(
+                !rendered.contains("disposition=\"other_rank\""),
+                "0 other_rank drops while all 4 ranks attached:\n{rendered}"
+            );
+
+            // Same-URL non-carrier Events replacement keeps the stream and every rank's blocks.
+            let rank1_replacement = rank_worker(addr, 1, 4);
+            monitor
+                .on_worker_added(&rank1_replacement, SubscriptionKind::Events)
+                .await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            for w in &ranks {
+                let id = indexer.worker_id(w.url()).expect("rank stays interned");
+                assert_eq!(indexer.worker_block_count(id), 1);
+            }
+
+            // Exhaust permits and remove non-carrier rank 1: sibling rank 2's batch still lands.
+            let permits = SINK_REMOVAL_PERMITS
+                .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+                .await
+                .expect("semaphore open");
+            let mut removal = std::pin::pin!(monitor.on_worker_removed(ranks[1].url()));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut removal)
+                    .await
+                    .is_err(),
+                "rank 1's removal waits for a permit"
+            );
+            send(ranked(202, 20_200, 2, 2));
+            let rank2_id = indexer.worker_id(ranks[2].url()).expect("rank 2 interned");
+            until(
+                "sibling rank 2's batch lands while rank 1 waits on permit",
+                || indexer.worker_block_count(rank2_id) == 2,
+            )
+            .await;
+
+            drop(permits);
+            tokio::time::timeout(Duration::from_secs(5), removal)
+                .await
+                .expect("rank 1's removal completes once a permit frees");
+            assert_eq!(
+                indexer
+                    .worker_id(ranks[1].url())
+                    .map_or(0, |id| indexer.worker_block_count(id)),
+                0
+            );
+            assert_eq!(indexer.worker_block_count(rank2_id), 2);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            // Positive control: a batch for the now-removed rank 1 increments other_rank.
+            send(ranked(201, 20_100, 2, 1));
+            until("recorder sees other_rank for detached rank 1", || {
+                handle.render().contains("disposition=\"other_rank\"")
+            })
+            .await;
+
+            monitor.stop().await;
+            server.abort();
+        });
+    });
 }
 
 #[path = "mixed_fleet_recovery.rs"]

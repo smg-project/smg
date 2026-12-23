@@ -13,7 +13,7 @@ use smg_worker::load::state::LoadSnapshot;
 pub(super) use self::decision::decided;
 use self::decision::{
     asked_of_its_admission, asked_sizing, asks_its_admission, decide, decided_keeping,
-    decided_unfiled, left_to_its_pair, Entry, SizedRoad,
+    decided_unfiled, left_to_its_pair, sized_unleased, Entry, SizedRoad,
 };
 use super::{
     hold::Step,
@@ -190,9 +190,9 @@ impl EncodeLists<'_> {
         // Under `enforce` the step reads as taken from the start.
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 super::hold::once(&mut taken, || {
-                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills);
                     super::hold::sized_step(engine, load_limits, facts, road, None, now, left)
                 })
             },
@@ -352,7 +352,7 @@ impl EncodeLists<'_> {
         let read = || engine.worker_verdicts(&request.facts, &pools, loads, now, true);
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
-            .judged_by(Role::Prefill, verdicts.as_ref());
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()));
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -385,20 +385,27 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts, laid);
-            let mut asked_under = 0;
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let facts = measured.as_ref().unwrap_or(facts);
+            let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+            let prefill_prep = prefill_records.prepare_kept((workers, &live), (prefills, pk, true));
+            let decode_prep =
+                decode_records.prepare_kept((decode_workers, &live), (decodes, dk, true));
+            let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
+            stamp(p, d, pair.classes, pair.admission);
             // Rows skip the worker objects only without a spread (several items, a prepared-input
             // encoder): the spread reads each encoder's count, which such rows lack.
-            let live = live.rested_where(stands, |word| {
-                asked_under = word;
+            let live = live.rested_where(stands, || {
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
-                    && prefill_records.stands(workers, word)
-                    && decode_records.stands(decode_workers, word)
-                    && records.stands(encode_workers, word)
+                    && prefill_records.all_three_stand(decode_records, records)
             });
-            let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             let named;
             let [decode_live, encode_live] =
                 if verdicts.is_some() || prefill_key.is_some() || decode_key.is_some() {
@@ -410,23 +417,11 @@ impl EncodeLists<'_> {
                 } else {
                     [&live; 2]
                 };
-            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len());
-            let measured = view.as_ref().map(|kv| RequestFacts {
-                decode_kv: Some(kv),
-                ..*facts
-            });
-            let facts = measured.as_ref().unwrap_or(facts);
-            stamp(prefills, decodes, pair.classes, pair.admission);
-            // The host's admission was asked between the word's read and this write: where a
-            // published state moved meanwhile, the encoders are read whole.
-            let moved;
-            let encode_live = if encode_live.stands_still(asked_under) {
-                encode_live
-            } else {
-                moved = encode_live.read_whole();
-                &moved
-            };
+            let (prefills, prefill_reported) =
+                prefill_records.finish_kept((workers, &live), prefills, prefill_prep);
+            let pool = prefill_records.facts(&live, prefill_reported);
+            let (decodes, _) =
+                decode_records.finish_kept((decode_workers, decode_live), decodes, decode_prep);
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             let limit = |at: usize| {
                 let stated = encode_workers
@@ -541,8 +536,12 @@ impl EncodeLists<'_> {
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
             let placed = RefCell::new(&mut *placed);
+            let places = overlap::Eligible::from_places(
+                prefill_cx.places.filter(|_| stepped.sizes()),
+                prefill_records,
+            );
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 answer: &mut Decision| {
                 if let Some(answered) = stepped.take(facts, prefill_column, prefill_cx) {
@@ -550,6 +549,7 @@ impl EncodeLists<'_> {
                     *answer = answered;
                     return;
                 }
+                let prefill_column = prefill_column.rows();
                 let pools = PairPools {
                     prefills,
                     decodes,
@@ -627,7 +627,7 @@ impl EncodeLists<'_> {
                     facts,
                     Some(|| listed(prefill, prefill_records)),
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     &mut buffers.scratch,
                     token_key,
                     // An encode request is hashed at its making.
@@ -644,7 +644,7 @@ impl EncodeLists<'_> {
                 facts,
                 Some(|| listed(prefill, prefill_records)),
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 &mut buffers.scratch,
                 token_key,
                 sends,
@@ -747,6 +747,26 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             if asks_its_admission(self, lists, &request.facts) {
+                let sized = self.document.sizes_encode;
+                if let Some((limits, road)) = sized
+                    .then(|| sized_unleased(self, lists, (request, &items), loads, now))
+                    .flatten()
+                {
+                    let (any, by) = (self.document.any_shadow, (self, limits, road, now));
+                    let room = sides.filter(|_| any).map(|s| (s, lends));
+                    let d = super::hold::sized_unleased(by, request, (true, asker), |o, r, f| {
+                        let (mut d, step) = (undecided(), StepBy(f));
+                        decide(
+                            o, lists, r, items, loads, placed, now, token_key, sends_to, encoder,
+                            counted, room, None, step, &mut d,
+                        );
+                        d
+                    });
+                    if d.pick().is_none() {
+                        placed.clear();
+                    }
+                    return d;
+                }
                 if let Some(asker) = asker.filter(|_| self.document.settles) {
                     let room = sides
                         .filter(|_| self.document.any_shadow)
@@ -824,6 +844,9 @@ impl Loaded<'_, '_> {
                 late,
                 answer,
             );
+            if let Some(made) = late {
+                made.note_shed_over(&answer.decision, super::pair::shed_over);
+            }
             // A host's own maker's shed is counted here; the engine's own call counts its answer at
             // its door.
             if let (None, Decision::Shed(shed)) = (late, &answer.decision) {

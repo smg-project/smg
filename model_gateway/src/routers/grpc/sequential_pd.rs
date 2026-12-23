@@ -19,10 +19,11 @@ use crate::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
+            snapshot::WorkerRegistry,
         },
         error,
         grpc::{
@@ -635,6 +636,7 @@ pub(crate) async fn execute_sequential_pd(
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     batch_dispatched_at: Option<Instant>,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let runtime = workers
         .disaggregated_runtime_type()
@@ -729,6 +731,11 @@ pub(crate) async fn execute_sequential_pd(
         guards = Some(held);
     }
     sides.workers = workers;
+    if let Some(decode) = workers.decode_worker() {
+        if !worker_registry.is_current_handle(decode) {
+            return Err(deregistered_decode_response(decode.as_ref()));
+        }
+    }
     // Moved whole: a harvest taken apart where it stands stays in this future beside its parts.
     let PrefillHarvest {
         stream: prefill_stream,
@@ -2323,3 +2330,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/sequential_pd/deregistered_decode.rs"]
+mod deregistered_decode;

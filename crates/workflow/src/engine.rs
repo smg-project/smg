@@ -1035,22 +1035,32 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         };
 
         let mut backoff = Self::create_backoff(&retry_policy.backoff);
+        let mut last_failure: Option<(WorkflowContext<D>, String, u32)> = None;
 
         loop {
-            if self.state_store.is_cancelled(instance_id).await? {
-                return Err(WorkflowError::Cancelled(instance_id));
+            let stop = match self.state_store.is_cancelled(instance_id).await {
+                Ok(false) => self.begin_attempt(instance_id, step, attempt).await.err(),
+                Ok(true) => Some(WorkflowError::Cancelled(instance_id)),
+                Err(err) => Some(err),
+            };
+            if let Some(err) = stop {
+                if let Some((context, error, failed_attempt)) = last_failure {
+                    self.give_up(step, &context, error, failed_attempt).await;
+                }
+                return Err(err);
             }
-
-            self.begin_attempt(instance_id, step, attempt).await?;
             let Attempt {
                 outcome,
                 context,
                 duration,
-            } = self.run_once(instance_id, step, step_timeout).await?;
+            } = self
+                .run_once(instance_id, step, step_timeout, attempt)
+                .await?;
 
             match outcome {
                 Outcome::Success => {
-                    self.succeed(instance_id, step, &context, duration).await?;
+                    self.succeed(instance_id, step, &context, duration, attempt)
+                        .await?;
                     return Ok(StepResult::Success);
                 }
                 Outcome::Skip => return Ok(StepResult::Skip),
@@ -1059,9 +1069,10 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                     self.record_failure(instance_id, step, &error, will_retry)
                         .await?;
                     if !will_retry {
-                        self.give_up(step, &context, error).await;
+                        self.give_up(step, &context, error, attempt).await;
                         return Ok(StepResult::Failure);
                     }
+                    last_failure = Some((context, error, attempt));
                     self.wait_before_retry(instance_id, step, &mut backoff, attempt)
                         .await;
                     attempt += 1;
@@ -1118,13 +1129,16 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         instance_id: WorkflowInstanceId,
         step: &StepDefinition<D>,
         step_timeout: Duration,
+        attempt: u32,
     ) -> WorkflowResult<Attempt<D>> {
         let mut context = self.state_store.get_context(instance_id).await?;
 
         let step_start = std::time::Instant::now();
         let result = {
-            let attempt = pin!(async { step.executor.execute(&mut context).await });
-            timeout(step_timeout, CatchPanic(attempt)).await
+            let execution = pin!(with_step_attempt(instance_id, attempt, async {
+                step.executor.execute(&mut context).await
+            }));
+            timeout(step_timeout, CatchPanic(execution)).await
         };
         let duration = step_start.elapsed();
 
@@ -1186,6 +1200,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         step: &StepDefinition<D>,
         context: &WorkflowContext<D>,
         duration: Duration,
+        attempt: u32,
     ) -> WorkflowResult<()> {
         self.state_store
             .update(instance_id, |s| {
@@ -1204,7 +1219,9 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             })
             .await;
 
-        let hook = pin!(async { step.executor.on_success(context).await });
+        let hook = pin!(with_step_attempt(instance_id, attempt, async {
+            step.executor.on_success(context).await
+        }));
         log_hook_end(&step.id, "on_success", CatchPanic(hook).await);
         Ok(())
     }
@@ -1281,12 +1298,20 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    async fn give_up(&self, step: &StepDefinition<D>, context: &WorkflowContext<D>, error: String) {
+    async fn give_up(
+        &self,
+        step: &StepDefinition<D>,
+        context: &WorkflowContext<D>,
+        error: String,
+        attempt: u32,
+    ) {
         let hook_error = WorkflowError::StepFailed {
             step_id: step.id.clone(),
             message: error,
         };
-        let hook = pin!(async { step.executor.on_failure(context, &hook_error).await });
+        let hook = pin!(with_step_attempt(context.instance_id, attempt, async {
+            step.executor.on_failure(context, &hook_error).await
+        }));
         log_hook_end(&step.id, "on_failure", CatchPanic(hook).await);
     }
 
@@ -1411,7 +1436,9 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             }
             // Check status first so a run that ended during the last sleep beats the timeout.
             if start.elapsed() > timeout_duration {
-                self.state_store.cleanup_if_terminal(instance_id).await;
+                if !(state.status == WorkflowStatus::Cancelled && step_on_its_task) {
+                    self.state_store.cleanup_if_terminal(instance_id).await;
+                }
                 return Err(format!(
                     "Workflow timeout after {}s for {}",
                     timeout_duration.as_secs(),

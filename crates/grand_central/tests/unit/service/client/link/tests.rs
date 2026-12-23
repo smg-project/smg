@@ -4,14 +4,17 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     mem,
+    panic::panic_any,
     pin::{pin, Pin},
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashSet;
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
     time::{advance, timeout},
 };
@@ -37,9 +40,12 @@ use crate::{
 
 mod asked_again;
 mod breaker_tells;
+mod channel_sends;
 mod counts;
+mod detached_open;
 mod documents;
 mod sessions;
+mod shared_drop;
 mod tells;
 mod vetoes;
 
@@ -163,6 +169,36 @@ impl Peer {
         mem::replace(self, next)
     }
 
+    pub(crate) fn redial_over(
+        &self,
+        window: u32,
+        session: mpsc::UnboundedReceiver<Result<ControllerFrame, Status>>,
+        decisions: mpsc::UnboundedReceiver<Result<DecideAnswer, Status>>,
+    ) -> Option<[JoinHandle<()>; 2]> {
+        let (report, reports) = mpsc::channel(FRAME_QUEUE);
+        let (request, requests) = mpsc::unbounded_channel();
+        let shared = &self.link.shared;
+        let (seat, floor) = shared.seat(
+            stub(Endpoint::from_static(NOWHERE)),
+            LEADER_TERM,
+            report,
+            request,
+        );
+        let number = seat.session();
+        let told = welcome(window, GRACE);
+        let first = shared.hello(GATEWAY, floor, told.protocol);
+        let _reports = shared.session_frames(number, first, reports);
+        let _requests = shared.decide_requests(number, requests);
+        shared.welcomed(number, WELCOME_TERM.max(floor), Some(0), &told.hashing);
+        shared.start(
+            number,
+            told,
+            WELCOME_TERM.max(floor),
+            UnboundedReceiverStream::new(session),
+            UnboundedReceiverStream::new(decisions),
+        )
+    }
+
     pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
         let told = Welcome {
             protocol,
@@ -198,6 +234,27 @@ impl Peer {
     pub(crate) async fn end_session(&mut self) {
         let link = self.link.clone();
         closes(&link, || drop(self.controller.take())).await;
+    }
+
+    pub(crate) fn close_controller(&mut self) {
+        self.controller = None;
+    }
+
+    pub(crate) fn close_streams(&mut self) {
+        self.controller = None;
+        self.decide = None;
+    }
+
+    pub(crate) fn end_now(&self) {
+        let (session, _) = self.link.shared.standing_session().expect("session stands");
+        self.link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: self.link.term_floor(),
+                frame: Some(controller_frame::Frame::NotLeader(NotLeader::default())),
+                ..ControllerFrame::default()
+            },
+        );
     }
 
     pub(crate) fn controller(&self, term: u64, frame: Option<controller_frame::Frame>) {
@@ -280,6 +337,37 @@ impl Peer {
             within(reader).await.expect("the reader ends cleanly");
         }
     }
+
+    pub(crate) async fn join_panicked_controller(self, expected: &str) {
+        self.join_panicked_pair(true, expected).await;
+    }
+
+    pub(crate) async fn join_panicked_decide(self, expected: &str) {
+        self.join_panicked_pair(false, expected).await;
+    }
+
+    async fn join_panicked_pair(self, controller_failed: bool, expected: &str) {
+        let [controller, decide] = self.readers;
+        let (failed, sibling) = if controller_failed {
+            (controller, decide)
+        } else {
+            (decide, controller)
+        };
+        let err = within(failed)
+            .await
+            .expect_err("failing reader must resume original panic");
+        assert!(err.is_panic(), "failing reader must end by panic");
+        let payload = err.into_panic();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(msg, Some(expected), "failing reader panic payload");
+        within(sibling)
+            .await
+            .expect("sibling reader must exit normally");
+        drop((self.controller, self.decide));
+    }
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -288,6 +376,66 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 
 pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+struct FnWaker<F: Fn() + Send + Sync> {
+    ran: AtomicBool,
+    done: Notify,
+    f: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> Wake for FnWaker<F> {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        (self.f)();
+        self.done.notify_one();
+    }
+}
+
+fn fn_waker<F: Fn() + Send + Sync + 'static>(f: F) -> (Arc<FnWaker<F>>, Waker) {
+    let state = Arc::new(FnWaker {
+        ran: AtomicBool::new(false),
+        done: Notify::new(),
+        f,
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+struct PanicWaker {
+    msg: &'static str,
+    ran: AtomicBool,
+}
+
+impl Wake for PanicWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        panic_any(self.msg);
+    }
+}
+
+fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
+    let state = Arc::new(PanicWaker {
+        msg,
+        ran: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+fn panic_str(payload: &(dyn Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
