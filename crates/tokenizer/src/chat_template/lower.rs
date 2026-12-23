@@ -313,7 +313,7 @@ fn is_const_nonneg_messages_slice(slice: &Slice<'_>) -> bool {
 }
 
 /// Fast byte prefilter: any eligible `messages[const:const]` slice contains
-/// `messages` followed by optional ASCII whitespace, `[`, and `:` before `]`.
+/// `messages` followed by optional ASCII whitespace / `)`, `[`, and `:` before `]`.
 fn may_slice_messages(template: &str) -> bool {
     let bytes = template.as_bytes();
     let mut offset = 0;
@@ -321,7 +321,7 @@ fn may_slice_messages(template: &str) -> bool {
         let after = offset + rel + 8;
         let ws = bytes[after..]
             .iter()
-            .take_while(|b| b.is_ascii_whitespace())
+            .take_while(|b| b.is_ascii_whitespace() || **b == b')')
             .count();
         #[cfg(test)]
         tests::count_scan(ws + 1);
@@ -340,7 +340,7 @@ fn may_slice_messages(template: &str) -> bool {
             offset = after + ws + 1 + at;
             continue;
         }
-        offset = after;
+        offset = after + ws;
     }
     false
 }
@@ -532,7 +532,7 @@ mod tests {
             let rest = &bytes[after..];
             let trimmed = rest
                 .iter()
-                .position(|byte| !byte.is_ascii_whitespace())
+                .position(|byte| !(byte.is_ascii_whitespace() || *byte == b')'))
                 .map_or(&[][..], |index| &rest[index..]);
             if let Some(inside) = trimmed.strip_prefix(b"[") {
                 for &byte in inside {
@@ -561,6 +561,10 @@ mod tests {
             "messages[a]messages[b]:",
             "messages  \n\t [1:]",
             "messages  \n\t [1]",
+            "(messages)[1:]",
+            "((messages) ) [1:]",
+            "(messages)(1)",
+            "(messages) [0]",
             "messages[messages[messages[]:]:]",
         ] {
             assert_eq!(
@@ -570,7 +574,7 @@ mod tests {
             );
         }
 
-        let alphabet = ["messages", "[", "]", ":", " ", "\n", "a"];
+        let alphabet = ["messages", "[", "]", ":", ")", " ", "\n", "a"];
         let mut buf = String::with_capacity(256);
         for seed in 0..200_000u64 {
             let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA24B_AED4_963E_E407;
@@ -626,6 +630,7 @@ mod tests {
         let rep_spaces = "messages   [".repeat(1_000);
         let mut rep_spaces_close = rep_spaces.clone();
         rep_spaces_close.push(']');
+        let rep_parens = "messages))) [".repeat(1_000);
         let minimax = include_str!("../../tests/fixtures/minimax_m2/chat_template.jinja");
 
         for (label, tmpl, expect) in [
@@ -639,6 +644,7 @@ mod tests {
                 rep_spaces_close.as_str(),
                 false,
             ),
+            ("repeated_parens", rep_parens.as_str(), false),
             ("minimax_m2_fixture", minimax, true),
         ] {
             PREFILTER_SCANNED.with(|n| n.set(0));
@@ -676,6 +682,18 @@ mod tests {
             "materialize_indexed_slices must not parse when no messages slice exists"
         );
         assert_eq!(AST_WALKS.with(Cell::get), 0);
+
+        // Parenthesized non-slice look-alikes must also skip both AST walk and parse.
+        for non_slice in [
+            "{%- set x = (messages)(1) -%}{{ {'k': 1} }}",
+            "{%- set x = (messages) [0] -%}{{ {'k': 1} }}",
+        ] {
+            PARSE_CALLS.with(|c| c.set(0));
+            AST_WALKS.with(|c| c.set(0));
+            assert!(materialize_indexed_slices(non_slice).is_none());
+            assert_eq!(PARSE_CALLS.with(Cell::get), 0);
+            assert_eq!(AST_WALKS.with(Cell::get), 0);
+        }
 
         // Positive control: a slice look-alike that DOES reach the AST check walks once and refuses.
         let look_alike = "{%- set v = messages[1::2] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}";
