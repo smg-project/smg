@@ -181,7 +181,7 @@ impl Worker {
     }
 }
 
-pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
+pub(super) fn check_roles(workers: &[Worker]) -> Result<()> {
     if !workers.iter().any(Worker::is_disaggregated) {
         return Ok(());
     }
@@ -218,9 +218,6 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
                 .any(|w| w.role() == Role::Encode && !w.starts_later()),
         "disaggregated `workers` with `encode` must start with at least one `encode` worker"
     );
-    if has_controller {
-        return Err(not_supported_yet("worker roles under `controller`"));
-    }
     Ok(())
 }
 

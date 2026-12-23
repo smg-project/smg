@@ -67,7 +67,7 @@ Use it on a loopback address, or behind a proxy or service mesh that checks call
 A listener outside that list refuses calls that need a name unless a client CA enables mutual TLS.
 Omit any listener with a client CA from `--identity-as-told`, and give gateways `--grand-central-client-cert-path` and `--grand-central-client-key-path` for mutual TLS.
 
-Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
+Each start requires `--spec-file`.
 
 On Kubernetes, [the deployment chart](../../../deploy/helm/smg/README.md#grand-central) can deploy the controller, and its value `router.grandCentralAddress` puts the chart's gateway under one.
 
@@ -78,6 +78,7 @@ A gateway under it does not register, discover or health-check workers.
 There are two ways to fill the list:
 
 - Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
+  Add `--pd-disaggregation` or `--epd-disaggregation` for disaggregated discovery roles.
   [Worker discovery](service.md#worker-discovery) lists each provider's flags.
 - Register each worker: call `RegisterWorker` on the control listener.
   Use a gRPC client of your own for registration with [the controller's contract](../contracts/grand_central.proto).
@@ -129,7 +130,8 @@ The gateway refuses to start with the address in these cases, among others:
 - without `--grand-central on`;
 - on a system other than Linux or macOS;
 - together with the gateway's own worker URLs: `--worker-urls`, `--encode`, `--prefill` or `--decode`;
-- together with `--service-discovery` or `--discovery-provider`.
+- together with `--service-discovery` or `--discovery-provider`;
+- together with ZMQ worker settings: `ipc://` or `tcp://` URLs, a ZMQ connection mode, `--zmq-engine-count`, `--decode-zmq-engine-count` or `--zmq-startup-timeout-secs`.
 
 A gateway with `--backend openai`, `--backend anthropic` or `--backend gemini` needs `--enable-igw` to follow a controller.
 A gateway that forwards only to one of these providers uses no routing policy.
@@ -209,15 +211,13 @@ For a few kinds of request the gateway never asks the controller.
 
 ## 5. Change the spec
 
-Use the Rust `smg` executable with the controller's **control** listener.
+Edit the watched `--spec-file` to change or roll back the policy spec.
+Use the Rust `smg` executable with the controller's **control** listener to read the running spec or run a dry run.
 The Python launcher supports only `launch` and `serve`.
-Each replica reports its own running spec, if it has one.
-Send previews, writes and rollbacks to the leader.
 
-| Source | How you change the spec | What the controller allows |
-|---|---|---|
-| `--spec-file PATH` | Edit the watched file. | You can read and preview. Writes report that the controller is read-only. |
-| `--spec-store DIR` | Use `smg spec` to apply or roll back. | The store retains the last eight generations for rollback. |
+Each replica reports its own running spec, if it has one.
+Send dry-run previews to the leader.
+The controller refuses enforce writes, audit writes and rollbacks with `UNIMPLEMENTED`.
 
 Enable `--identity-as-told control` only on loopback or behind a service that verifies callers.
 Anyone who can reach that listener can claim the name in `--principal`.
@@ -231,51 +231,25 @@ cargo build --release --locked -p smg --bin smg
 smg_spec() { target/release/smg spec --controller http://127.0.0.1:30101 --principal operator "$@"; }
 ```
 
-For a writable controller, replace `--spec-file policy.yaml` in [step 1](#1-build-and-start-the-controller) with `--spec-store DIR` and name an existing directory.
-With an empty store, the controller answers `Busy` until the first successful write and each gateway decides by itself.
-To start an empty store, preview and apply the first document.
-Use `--unguarded` only for this first write or to skip the digest check deliberately.
-
-```sh
-smg_spec apply policy.yaml --dry-run
-smg_spec apply policy.yaml --unguarded
-```
-
 Read the current spec with `smg_spec get > current.yaml`.
 `get` writes the original document alone to stdout.
 Set `digest` to the full `sha256:…` value that `get` prints on stderr alongside the generation, format and gateway replies.
-Save your changes in `edited.yaml`.
-Omit `generation` so the controller can assign the next number.
+Save your changes in `edited.yaml` and preview them against the leader before updating `--spec-file`.
+Omit `generation` so the controller can assign the next number when the file updates.
 
 ```sh
+smg_spec apply edited.yaml --dry-run
 smg_spec apply edited.yaml --dry-run --expected-digest "$digest"
-smg_spec apply edited.yaml --expected-digest "$digest"
 ```
 
-An apply accepts up to 128 KiB of YAML or, for a file with a `.json` extension, JSON.
+A dry run accepts up to 128 KiB of YAML or, for a file with a `.json` extension, JSON.
 If the filename starts with a dash, put it after `--`, as in `smg_spec apply --dry-run -- -policy.yaml`.
 
-The preview reserves no generation.
-The controller checks any supplied digest and validates the document again when it takes the write.
-A stale digest or invalid edit leaves the running generation unchanged and prints the reason on stderr.
+The preview reserves no generation and changes nothing.
+A stale digest or invalid edit prints the reason on stderr and leaves the running generation unchanged.
 Each validation issue takes one line, with control characters escaped.
 
-To restore generation 12, run `smg_spec rollback 12`.
-Rollback rechecks the retained document without a digest guard.
-A rollback that changes the spec gets a new generation.
-
 The command exits 0 on success, 1 on refusal or transport failure and 2 on usage errors.
-After a timeout, read the current spec before retrying.
-
-A start runs the newest stored spec that this build accepts.
-A newer one it refuses, such as one an older build stored under a looser rule, stays on file.
-The start logs it as `policy spec rejected`, with its generation and reason, and counts it in `smg_policy_spec_apply_total{result="rejected"}`.
-Alert on `smg_grand_central_spec_store_refused > 0`: the start counts before the first scrape, so the counter's rate shows nothing.
-
-To replace it, read it with `GetPolicySpec`, fix it, and apply it: the fix takes a number above the refused one.
-Where no stored spec is accepted, or the newest file cannot be read, the start is refused, naming that one and its reason.
-
-A spec store serves one controller only: the start refuses it together with `--lease-file` or `--lease-name`.
 [Updating a spec](guarantees.md#updating-a-spec) describes the calls and their modes.
 
 With a spec file, replace the file in one step: rename a new file over the old one, or swap a link as a mounted ConfigMap does.
@@ -416,16 +390,14 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 |---|---|
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
-| Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
 | Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
-| Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
+| Reach a worker over ZMQ | The gateway refuses `--grand-central-address` beside ZMQ settings, and the controller refuses ZMQ workers. That wire is host-local to one gateway. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
 | Route to a gRPC engine requiring an API key | Discovery cannot share the key with gateways. It refuses the registration. A worker registered through `RegisterWorker` gets no key, including for cache events. |
-| Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
+| Write or roll back a spec by gRPC call | The controller serves reads and dry runs only. Edit `--spec-file` to change the spec. |
 | Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
 
 [The reference](../REFERENCE.md#what-is-not-built-yet) describes the cases that are not built yet or not planned, and what the build does in each.
