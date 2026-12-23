@@ -875,6 +875,26 @@ mod tests {
     }
 
     #[test]
+    fn past_the_end_ignores_a_quoted_eot_in_a_json_answer_at_every_split() {
+        // `<|eot|>` is a terminal of the table. Inside the answer's string it is text, so the
+        // framing text behind `<|eom|>` is still dropped; the `<|eot|>` after it is the stop.
+        let output = " to=user<|message|>{\"x\":\"<|eot|>\"}<|eom|>framing<|eot|>tail";
+        let expected = "{\"x\":\"<|eot|>\"}tail";
+        for split in 0..=output.len() {
+            let pieces = [&output[..split], &output[split..]];
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end(),
+                PROMPT,
+                &pieces,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), expected, "split at {split}");
+        }
+    }
+
+    #[test]
     fn past_the_end_ignores_quoted_stop_in_json_answer_at_every_split() {
         let output = " to=user<|message|>{\"x\":\"<|end_of_text|>\"}<|eom|><|end_of_text|>";
         let expected = "{\"x\":\"<|end_of_text|>\"}";

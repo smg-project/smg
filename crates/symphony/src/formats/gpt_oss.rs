@@ -160,11 +160,20 @@ mod tests {
     #[test]
     fn past_the_end_each_stop_of_the_generation_config_ends_the_turn() {
         for stop in ["<|return|>", "<|endoftext|>"] {
-            let output = format!("<|channel|>final<|message|>OK<|end|>{stop}tail");
-            let mut engine = Engine::new(gpt_oss(), Declared::default()).past_the_end();
-            let events = drive(&mut engine, "<|start|>assistant", &[output.as_str()]);
-            let message = adapt::chat::message(0, &events).message;
-            assert_eq!(message.content.as_deref(), Some("OKtail"), "{stop}");
+            let answer = "<|channel|>final<|message|>OK<|end|>";
+            let output = format!("{answer}{stop}tail");
+            // Whole, and cut inside the stop.
+            for cut in [output.len(), answer.len() + 5] {
+                let mut engine = Engine::new(gpt_oss(), Declared::default()).past_the_end();
+                let pieces = [&output[..cut], &output[cut..]];
+                let events = drive(&mut engine, "<|start|>assistant", &pieces);
+                let message = adapt::chat::message(0, &events).message;
+                assert_eq!(
+                    message.content.as_deref(),
+                    Some("OKtail"),
+                    "{stop} cut at {cut}"
+                );
+            }
         }
     }
 
