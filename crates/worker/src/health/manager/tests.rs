@@ -5977,6 +5977,38 @@ async fn fleet_loads_uses_receipt_freshness_for_prefill_projection_and_exported_
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn fleet_loads_decays_pushed_prefill_work_under_paused_clock() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let pushed_at = tokio::time::Instant::now().into_std();
+    let mut report = load_report(&[(0, 1, 0, 0.2)]);
+    report.source = LoadReportSource::Events;
+    report.sampled_at = Some(pushed_at);
+    report.loads[0].sampled_at = Some(pushed_at);
+    report.loads[0].estimated_running_prefill_tokens = Some(1_000.0);
+    report.loads[0].estimated_prefill_token_rate = Some(200.0);
+    report.loads[0].kept_used_tokens_age_ms = Some(150);
+
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let expected_now = tokio::time::Instant::now().into_std();
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+
+    let work = body.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("rank 0 prefill work");
+    assert!(
+        (work - 600.0).abs() < 1e-6,
+        "pushed prefill work must decay over 2s paused advance (got {work})"
+    );
+    assert_eq!(body.sampled_at, Some(expected_now));
+    assert_eq!(body.loads[0].sampled_at, Some(expected_now));
+    assert_eq!(body.loads[0].kept_used_tokens_age_ms, Some(2_150));
+}
+
 #[tokio::test]
 async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
     let url_ok = spawn_admin_stub(StatusCode::OK).await;
