@@ -2694,6 +2694,76 @@ pub(crate) mod avx2 {
         }};
     }
 
+    #[inline(always)]
+    fn load_tail16(mut src: &[u8]) -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        let mut off = 0;
+        if let Some((&[a, b, c, d, e, f, g, h], t)) = src.split_first_chunk::<8>() {
+            buf[0] = a;
+            buf[1] = b;
+            buf[2] = c;
+            buf[3] = d;
+            buf[4] = e;
+            buf[5] = f;
+            buf[6] = g;
+            buf[7] = h;
+            src = t;
+            off = 8;
+        }
+        if let Some((&[a, b, c, d], t)) = src.split_first_chunk::<4>() {
+            buf[off] = a;
+            buf[off + 1] = b;
+            buf[off + 2] = c;
+            buf[off + 3] = d;
+            src = t;
+            off += 4;
+        }
+        if let Some((&[a, b], t)) = src.split_first_chunk::<2>() {
+            buf[off] = a;
+            buf[off + 1] = b;
+            src = t;
+            off += 2;
+        }
+        if let Some(&last) = src.first() {
+            buf[off] = last;
+        }
+        buf
+    }
+
+    #[inline(always)]
+    fn copy_tail_words<const W: usize>(mut dst: &mut [[u8; W]], src: &[[u8; W]; 16]) {
+        let mut off = 0;
+        if dst.len() >= 8 {
+            let (h, t) = dst.split_at_mut(8);
+            if let Ok(a) = <&mut [[u8; W]; 8]>::try_from(h) {
+                *a = [
+                    src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+                ];
+            }
+            dst = t;
+            off = 8;
+        }
+        if dst.len() >= 4 {
+            let (h, t) = dst.split_at_mut(4);
+            if let Ok(a) = <&mut [[u8; W]; 4]>::try_from(h) {
+                *a = [src[off], src[off + 1], src[off + 2], src[off + 3]];
+            }
+            dst = t;
+            off += 4;
+        }
+        if dst.len() >= 2 {
+            let (h, t) = dst.split_at_mut(2);
+            if let Ok(a) = <&mut [[u8; W]; 2]>::try_from(h) {
+                *a = [src[off], src[off + 1]];
+            }
+            dst = t;
+            off += 2;
+        }
+        if let Some(last) = dst.first_mut() {
+            *last = src[off];
+        }
+    }
+
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     macro_rules! write_f16_affine_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
@@ -2719,13 +2789,8 @@ pub(crate) mod avx2 {
                 *out = bytemuck::must_cast(f16_words!(*chunk, sl, ic, $mul_add));
             }
             if !rest.is_empty() {
-                let mut tail_in = [0u8; 16];
-                let k = rest.len().min(out_rest_w.len()).min(16);
-                let (rest_k, out_k) = (&rest[..k], &mut out_rest_w[..k]);
-                for i in 0..k {
-                    tail_in[i] = rest_k[i];
-                }
-                let words: [[u8; 2]; 16] = if k <= 8 {
+                let tail_in = load_tail16(rest);
+                let words: [[u8; 2]; 16] = if rest.len() <= 8 {
                     let raw: __m128i = bytemuck::must_cast(tail_in);
                     let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
                     let h0: [u8; 16] =
@@ -2736,9 +2801,7 @@ pub(crate) mod avx2 {
                 } else {
                     bytemuck::must_cast(f16_words!(tail_in, sl, ic, $mul_add))
                 };
-                for i in 0..k {
-                    out_k[i] = words[i];
-                }
+                copy_tail_words(out_rest_w, &words);
             }
         }};
     }
@@ -3775,16 +3838,8 @@ pub(crate) mod avx2 {
                 *o = bytemuck::must_cast(run16!(*c));
             }
             if !rest.is_empty() {
-                let mut tail_in = [0u8; 16];
-                let k = rest.len().min(or_w.len()).min(16);
-                let (rest_k, out_k) = (&rest[..k], &mut or_w[..k]);
-                for i in 0..k {
-                    tail_in[i] = rest_k[i];
-                }
-                let words: [[u8; 4]; 16] = bytemuck::must_cast(run16!(tail_in));
-                for i in 0..k {
-                    out_k[i] = words[i];
-                }
+                let words: [[u8; 4]; 16] = bytemuck::must_cast(run16!(load_tail16(rest)));
+                copy_tail_words(or_w, &words);
             }
         }};
     }
