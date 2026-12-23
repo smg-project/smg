@@ -306,7 +306,7 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
-    provider_staffed: (AtomicU64, OnceLock<Mutex<Vec<u64>>>),
+    provider_staffed: (AtomicU64, admitted::StaffedSet),
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1339,7 +1339,7 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
-            provider_staffed: (AtomicU64::new(0), OnceLock::new()),
+            provider_staffed: Default::default(),
         }
     }
 }

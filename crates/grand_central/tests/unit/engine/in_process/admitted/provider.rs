@@ -6,14 +6,18 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
     time::Instant,
 };
 
 use serde_json::json;
 use smg_worker::{
     connection::engine::NoConnector,
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{
+        basic::{Worker, WorkerLoadGuard},
+        builder::BasicWorkerBuilder,
+    },
+    test_support::without_runtime_state,
     worker::{RuntimeType, WorkerStatus},
 };
 
@@ -288,8 +292,24 @@ async fn high_priority_request_books_load_so_held_band_waits() {
     assert_eq!(wait.await, Turn::Now);
 }
 
+struct ResetBetweenPools;
+
+impl Drop for ResetBetweenPools {
+    fn drop(&mut self) {
+        on_between_pools(|_| {});
+    }
+}
+
+fn install_join_counter(joins: Arc<AtomicUsize>) {
+    on_between_pools(move |_| {
+        joins.fetch_add(1, Ordering::SeqCst);
+        install_join_counter(joins);
+    });
+}
+
 #[test]
 fn wildcard_worker_list_enforces_load_limits_across_multiple_models() {
+    let _reset = ResetBetweenPools;
     let engine = engine_from(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -303,7 +323,7 @@ fn wildcard_worker_list_enforces_load_limits_across_multiple_models() {
                 "scheduler": {
                     "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
-                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 5000 }]
+                    "queues": [{ "priority": 0, "size": 4, "timeout_ms": 5000 }]
                 }
             }
         },
@@ -314,10 +334,18 @@ fn wildcard_worker_list_enforces_load_limits_across_multiple_models() {
         }]
     }));
     let shared_list = external_list(&["https://provider-wild.example"]);
+    let joins = Arc::new(AtomicUsize::new(0));
+    install_join_counter(Arc::clone(&joins));
 
-    let req_a = PlaceRequest::of("gpt-4o", WorkerLists::Single(shared_list.lent()));
-    let guard_a = engine.admit(&req_a).expect("first model takes its slot");
+    let req_a1 = PlaceRequest::of("gpt-4o", WorkerLists::Single(shared_list.lent()));
+    let req_a2 = PlaceRequest::of("gpt-4o", WorkerLists::Single(shared_list.lent()));
+    let guard_a = engine.admit(&req_a1).expect("first model takes its slot");
     assert!(!guard_a.is_empty());
+    assert_eq!(joins.load(Ordering::SeqCst), 1);
+    let Err(Unplaced::Held(t_a)) = engine.admit(&req_a2) else {
+        panic!("second concurrent request for first model on wildcard list must be held");
+    };
+    assert_eq!(joins.load(Ordering::SeqCst), 1);
 
     let req_b1 = PlaceRequest::of("gpt-4o-mini", WorkerLists::Single(shared_list.lent()));
     let req_b2 = PlaceRequest::of("gpt-4o-mini", WorkerLists::Single(shared_list.lent()));
@@ -325,12 +353,47 @@ fn wildcard_worker_list_enforces_load_limits_across_multiple_models() {
         .admit(&req_b1)
         .expect("second model on same wildcard list admits within limit");
     assert!(!guard_b1.is_empty());
-    assert!(
-        matches!(engine.admit(&req_b2), Err(Unplaced::Held(_))),
-        "second concurrent request for second model on same wildcard list must be held"
+    assert_eq!(joins.load(Ordering::SeqCst), 2);
+    let Err(Unplaced::Held(t_b)) = engine.admit(&req_b2) else {
+        panic!("second concurrent request for second model on same wildcard list must be held");
+    };
+    assert_eq!(joins.load(Ordering::SeqCst), 2);
+
+    let req_c1 = PlaceRequest::of("gpt-4.1-mini", WorkerLists::Single(shared_list.lent()));
+    let req_c2 = PlaceRequest::of("gpt-4.1-mini", WorkerLists::Single(shared_list.lent()));
+    let guard_c1 = engine
+        .admit(&req_c1)
+        .expect("third model on same wildcard list admits within limit");
+    assert!(!guard_c1.is_empty());
+    assert_eq!(joins.load(Ordering::SeqCst), 3);
+    let Err(Unplaced::Held(t_c)) = engine.admit(&req_c2) else {
+        panic!("second concurrent request for third model on same wildcard list must be held");
+    };
+    assert_eq!(joins.load(Ordering::SeqCst), 3);
+
+    drop((guard_c1, guard_b1, guard_a));
+    for (model, ticket) in [("gpt-4o", t_a), ("gpt-4o-mini", t_b), ("gpt-4.1-mini", t_c)] {
+        let mut req = PlaceRequest::of(model, WorkerLists::Single(shared_list.lent()));
+        req.ticket = Some(ticket);
+        drop(
+            engine
+                .admit(&req)
+                .expect("woken ticket on cached model succeeds"),
+        );
+    }
+    for model in ["gpt-4o", "gpt-4o-mini", "gpt-4.1-mini"] {
+        let req = PlaceRequest::of(model, WorkerLists::Single(shared_list.lent()));
+        drop(
+            engine
+                .admit(&req)
+                .expect("repeated admit on cached model succeeds"),
+        );
+    }
+    assert_eq!(
+        joins.load(Ordering::SeqCst),
+        3,
+        "cached models across first and overflow set must not re-staff"
     );
-    drop(guard_b1);
-    drop(guard_a);
 }
 
 #[test]
@@ -372,13 +435,7 @@ fn count_only_admission_passes_without_refusing_or_holding() {
 
 #[tokio::test]
 async fn two_worker_external_list_books_both_workers_and_staffs_once() {
-    struct ResetHook;
-    impl Drop for ResetHook {
-        fn drop(&mut self) {
-            on_between_pools(|_| {});
-        }
-    }
-    let _reset = ResetHook;
+    let _reset = ResetBetweenPools;
     let engine = engine_from(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -404,19 +461,12 @@ async fn two_worker_external_list_books_both_workers_and_staffs_once() {
     }));
     let list = external_list(&["https://provider-a.example", "https://provider-b.example"]);
     let joins = Arc::new(AtomicUsize::new(0));
-    let arm = || {
-        let joins = Arc::clone(&joins);
-        on_between_pools(move |_| {
-            joins.fetch_add(1, Ordering::SeqCst);
-        });
-    };
+    install_join_counter(Arc::clone(&joins));
 
-    arm();
     let req1 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
     let guard1 = engine.admit(&req1).expect("first worker takes first admit");
     assert_eq!(joins.load(Ordering::SeqCst), 1, "first admit staffs once");
 
-    arm();
     let req2 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
     let guard2 = engine
         .admit(&req2)
@@ -427,7 +477,6 @@ async fn two_worker_external_list_books_both_workers_and_staffs_once() {
         "second admit on two-worker list must not re-run staffing"
     );
 
-    arm();
     let req3 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
     let ticket3 = match engine.admit(&req3) {
         Err(Unplaced::Held(ticket)) => ticket,
@@ -447,7 +496,6 @@ async fn two_worker_external_list_books_both_workers_and_staffs_once() {
     drop(guard1);
     assert_eq!(wait.await, Turn::Now);
 
-    arm();
     let mut req3_again = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
     req3_again.ticket = Some(ticket3);
     let guard3 = engine
@@ -508,4 +556,93 @@ fn republished_external_list_for_labeled_binding_is_restaffed() {
         "republished external list must be staffed so bookings continue holding at limit 1"
     );
     drop(guard2);
+}
+
+#[tokio::test]
+async fn unobservable_worker_enforces_in_flight_limit_and_wakes_on_recheck() {
+    let engine = engine_from(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "provider_hold": {
+                "share": 1.0,
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "p",
+            "admission": "provider_hold"
+        }]
+    }));
+    let base = BasicWorkerBuilder::<NoConnector>::new("https://provider-unobs.example")
+        .runtime_type(RuntimeType::External)
+        .build();
+    base.set_status(WorkerStatus::Ready);
+    let worker = without_runtime_state(Arc::new(base) as Arc<dyn Worker>);
+    assert!(
+        worker.runtime_state().is_none(),
+        "wrapped test worker must omit runtime_state()"
+    );
+    let list = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+
+    let req = || PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
+    drop(
+        engine
+            .admit(&req())
+            .expect("primes unobservable worker at 0/1"),
+    );
+    assert_eq!(worker.load(), 0);
+
+    let external_load = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    assert_eq!(worker.load(), 1);
+
+    let ticket = match engine.admit(&req()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        Ok(_) => {
+            panic!("cached provider admit must recheck unobservable worker and hold at limit 1")
+        }
+        Err(other) => panic!("expected Held at limit 1, got {other:?}"),
+    };
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+    drop(external_load);
+    assert_eq!(worker.load(), 0);
+
+    let queued = match engine.admit(&req()) {
+        Err(Unplaced::Held(other)) => other,
+        other => panic!("arrival must queue behind waiting ticket, got {other:?}"),
+    };
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "rechecking unobservable worker after load guard drop must wake waiting ticket"
+    );
+
+    let mut woken = req();
+    woken.ticket = Some(ticket);
+    drop(
+        engine
+            .admit(&woken)
+            .expect("woken ticket admits after load clears"),
+    );
+
+    assert_eq!(engine.turn(queued).await, Turn::Now);
+    let mut next = req();
+    next.ticket = Some(queued);
+    drop(
+        engine
+            .admit(&next)
+            .expect("queued arrival admits once turn opens"),
+    );
 }
