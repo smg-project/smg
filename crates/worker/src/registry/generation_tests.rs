@@ -2464,25 +2464,22 @@ fn a_refresh_that_waited_for_an_atomic_batch_writes_cards_that_the_batch_took_ba
     let old = vec![ModelCard::new("old-model")];
     let new = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
 
-    let (started, at_start) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    // The other refresh stops just ahead of the gate, so the batch takes the cards back at a known
+    // point of that call, with no timing.
+    let (reached, at_gate) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
     thread::scope(|scope| {
         let other = registry.batch_membership_atomic(2, || {
             assert!(registry.refresh_models(&worker, new.clone()));
-            let other = scope.spawn(|| {
-                started.send(()).expect("the batch's thread listens");
-                let wrote = registry.refresh_models(&worker, new.clone());
-                let _ = done_tx.send(());
-                wrote
-            });
-            at_start
+            registry.transition_test_hooks.lock().before_refresh_gate = Some((reached, paused));
+            let other = scope.spawn(|| registry.refresh_models(&worker, new.clone()));
+            at_gate
                 .recv_timeout(Duration::from_secs(10))
-                .expect("the other thread starts");
-            assert!(
-                done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-                "a refresh on another thread must wait for the atomic batch"
-            );
+                .expect("the other refresh reaches the gate while the cards read `new`");
             assert!(registry.refresh_models(&worker, old.clone()));
+            resume
+                .send(())
+                .expect("the other refresh waits ahead of the gate");
             other
         });
         assert!(

@@ -709,6 +709,8 @@ struct TransitionTestHooks {
     between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     after_card_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
+    before_refresh_gate: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
     after_model_index_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     before_model_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
@@ -2614,6 +2616,11 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
         // Compared behind the gate: an atomic batch can take back the cards that this call matches.
         let _drain = DrainPromotionsGuard::new(self);
+        #[cfg(test)]
+        {
+            let pause = self.transition_test_hooks.lock().before_refresh_gate.take();
+            Self::pause_hook(pause);
+        }
         let _write = self.atomic_gate.enter_write();
         if worker.models() == models {
             let publication = self.global_routing_update.lock();
