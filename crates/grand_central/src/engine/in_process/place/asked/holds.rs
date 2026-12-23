@@ -2,7 +2,10 @@
 //! follower lifts it, so the controller can keep shedding a request only that worker could serve
 //! even if the breaker allows an earlier trial.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
@@ -142,8 +145,9 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 }
 
 /// The holder writes the new entry first, so the registry can still list the old row's object under
-/// that id; skip this fallback while a row is leaving.
-pub(super) fn object_in<G: Generation>(
+/// that id; skip the registry fallback while a row is leaving, while still matching the same row's
+/// previous in-place object.
+fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
     row: WorkerId,
@@ -153,10 +157,44 @@ pub(super) fn object_in<G: Generation>(
     if let Some(at) = place(&own) {
         return Some((own, at));
     }
+    if let Some(prev) = objects.previous_object_of(row) {
+        if let Some(at) = place(&prev) {
+            return Some((prev, at));
+        }
+    }
     if objects.leaving() {
         return None;
     }
     let listed = objects.registry().get(&objects.object(row)?)?;
+    let at = place(&listed)?;
+    Some((listed, at))
+}
+
+/// Decode handles are verified by pointer identity after prefill, so require a registry-current
+/// handle in the lent list without accepting a stale or outgoing predecessor.
+pub(super) fn current_object_in<G: Generation>(
+    objects: &Objects<G>,
+    list: LentList<'_>,
+    row: WorkerId,
+) -> Option<(Arc<dyn Worker>, usize)> {
+    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let own = objects.object_of(row)?;
+    let current_own = own
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|w| !w.superseded.load(Ordering::Acquire));
+    if current_own {
+        if let Some(at) = place(&own) {
+            return Some((own, at));
+        }
+    }
+    if objects.leaving() {
+        return None;
+    }
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    if objects.is_outgoing_object_of(row, &listed) {
+        return None;
+    }
     let at = place(&listed)?;
     Some((listed, at))
 }
@@ -237,7 +275,7 @@ pub(super) fn pair_holds<G: Generation>(
         let Some(decode_row) = target.pair.map(|pair| pair.decode_id) else {
             continue;
         };
-        let Some((decode, decode_at)) = object_in(objects, lists.decode, decode_row) else {
+        let Some((decode, decode_at)) = current_object_in(objects, lists.decode, decode_row) else {
             continue;
         };
         if !opens(lists, at, decode_at, false) {

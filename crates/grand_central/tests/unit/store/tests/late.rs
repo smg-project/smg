@@ -265,6 +265,24 @@ fn a_pair_the_deadline_took_whole_is_filed_again_by_its_prefills_dispatch() {
     assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
 }
 
+#[test]
+fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    issue_pair(&store, chosen_pair(id.0, p, &[d], t0)).expect("the key is free");
+    assert_eq!(booked(&store, &[p, d]), [1, 0]);
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), end));
+    assert_eq!(booked(&store, &[p, d]), [1, 0]);
+    let decode = store.sides(GATEWAY, id).and_then(|sides| sides.decode);
+    assert_eq!(decode.map(|decode| decode.state), Some(LeaseState::Chosen));
+    assert!(store.dispatched(GATEWAY, id, on(Side::Decode, 0), end));
+    assert_eq!(booked(&store, &[p, d]), [1, 1]);
+}
+
 fn decode_first_re_files_expired_pair(
     make: fn(u64, WorkerId, &[WorkerId], Instant) -> (LeaseRecord, DecodeSide),
     initial_booked: [u32; 2],
@@ -325,24 +343,6 @@ fn decode_first_re_files_expired_pair(
 #[test]
 fn a_pair_the_deadline_took_whole_is_filed_again_by_its_decodes_dispatch() {
     decode_first_re_files_expired_pair(pair, [1, 1]);
-}
-
-#[test]
-fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
-    let store = hosted(MemoryStore::new());
-    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let (id, t0) = (LeaseId(1), Instant::now());
-    MemoryStore::set_term(&store, 1);
-    issue_pair(&store, chosen_pair(id.0, p, &[d], t0)).expect("the key is free");
-    assert_eq!(booked(&store, &[p, d]), [1, 0]);
-    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
-    assert_eq!(store.expire(end).len(), 1);
-    assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), end));
-    assert_eq!(booked(&store, &[p, d]), [1, 0]);
-    let decode = store.sides(GATEWAY, id).and_then(|sides| sides.decode);
-    assert_eq!(decode.map(|decode| decode.state), Some(LeaseState::Chosen));
-    assert!(store.dispatched(GATEWAY, id, on(Side::Decode, 0), end));
-    assert_eq!(booked(&store, &[p, d]), [1, 1]);
 }
 
 #[test]

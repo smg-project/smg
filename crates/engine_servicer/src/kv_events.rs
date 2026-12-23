@@ -8,7 +8,7 @@
 //! big-endian, msgpack batch]`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{hash_map::RandomState, BTreeMap, BTreeSet, VecDeque},
     future::poll_fn,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
@@ -1062,11 +1062,25 @@ impl PayloadDigest {
     }
 }
 
+fn next_incarnation(previous: u64) -> u64 {
+    use std::hash::BuildHasher;
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = RandomState::new().hash_one((seq, previous));
+        if id != 0 && id != previous {
+            return id;
+        }
+    }
+}
+
 #[derive(Default)]
 struct GlobalState {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
+    /// Non-zero publisher incarnation stamped on batches; changes on relay start or restart.
+    incarnation: u64,
     counts: RelayCounts,
     failed: Option<String>,
     subscribed: usize,
@@ -1198,7 +1212,10 @@ impl RelayCore {
             )))
         };
         Self {
-            global: CachePadded(parking_lot::Mutex::new(GlobalState::default())),
+            global: CachePadded(parking_lot::Mutex::new(GlobalState {
+                incarnation: next_incarnation(0),
+                ..Default::default()
+            })),
             ranks: (0..ranks).map(make).collect(),
             event_id: CachePadded(AtomicU64::new(0)),
         }
@@ -1233,6 +1250,7 @@ impl RelayCore {
         let mut global = self.global();
         let mut record = self.rank(index);
         global.generation += 1;
+        global.incarnation = next_incarnation(global.incarnation);
         let generation = global.generation;
         record.history.clear();
         record.cursor = None;
@@ -1628,6 +1646,10 @@ impl KvEventRelay {
         self.shared.counts()
     }
 
+    pub fn incarnation(&self) -> u64 {
+        self.shared.global().incarnation
+    }
+
     #[cfg(test)]
     pub(crate) fn wire_counts(&self) -> WireCounts {
         self.shared.wire_counts()
@@ -1727,19 +1749,37 @@ impl KvEventRelay {
         }
         self.start();
         let cursor = request.start_sequence_number;
+        let requested_incarnation = request.publisher_incarnation;
         let records_before_first_batch = request.load_records_before_first_batch;
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, generation, serve) = {
+        let (rx, generation, incarnation, serve) = {
             let mut shared = self.shared.lock_all();
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
+            }
+            if requested_incarnation != 0 && requested_incarnation != shared.incarnation {
+                shared.counts.out_of_range += 1;
+                let message = format!(
+                    "SubscribeKvEvents: publisher incarnation {requested_incarnation} does not \
+                     match current incarnation {} at {label}: the publisher restarted; \
+                     resubscribe from zero",
+                    shared.incarnation
+                );
+                info!(
+                    counts = ?shared.total_counts(),
+                    window = shared.window(),
+                    holes = shared.holes(),
+                    "{message}"
+                );
+                return Err(Status::out_of_range(message));
             }
             // Subscribed under the lock that relays: no batch lands between the history read below
             // and the live stream, and every later batch counts this receiver.
             let rx = self.live.subscribe();
             let generation = shared.generation;
+            let incarnation = shared.incarnation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
                     shared.counts.served_from_history += 1;
@@ -1878,7 +1918,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, generation, serve)
+            (rx, generation, incarnation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1918,6 +1958,7 @@ impl KvEventRelay {
             replay: replay.into(),
             rx,
             generation,
+            incarnation,
             sent,
             ranks: self
                 .config
@@ -2172,6 +2213,7 @@ struct Subscriber {
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
     generation: u64,
+    incarnation: u64,
     sent: BTreeMap<Option<i32>, u64>,
     ranks: Vec<i32>,
     shared: Arc<RelayCore>,
@@ -2229,6 +2271,7 @@ impl Subscriber {
         let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
             (sample.sampled_at, sample.measured_at)
         });
+        batch.publisher_incarnation = self.incarnation;
         batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
@@ -2308,6 +2351,7 @@ impl Subscriber {
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
+                publisher_incarnation: self.incarnation,
             };
             self.due.push_back((batch, sample.measured_at));
         }

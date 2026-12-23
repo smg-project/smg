@@ -49,6 +49,7 @@ fn snapshot_chunk() -> common::KvEventBatch {
             unknown_before: 0,
         }),
         load: None,
+        publisher_incarnation: 0,
     }
 }
 
@@ -224,6 +225,10 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
         .subscribe_kv_events_with_load_records(5)
         .await
         .unwrap();
+    client
+        .subscribe_kv_events_with_load_records_at(5, 42)
+        .await
+        .unwrap();
     client.subscribe_load_records().await.unwrap();
     let requests = seen.lock().unwrap().clone();
     assert_eq!(
@@ -234,18 +239,28 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
                 load_records_before_first_batch: false,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             },
             common::SubscribeKvEventsRequest {
                 start_sequence_number: 5,
                 load_records_before_first_batch: true,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
+            },
+            common::SubscribeKvEventsRequest {
+                start_sequence_number: 5,
+                load_records_before_first_batch: true,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 42,
             },
             common::SubscribeKvEventsRequest {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             },
         ]
     );
@@ -258,15 +273,32 @@ fn flat_store_fields_and_content_hashes_only_wire_round_trip() {
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: true,
+        publisher_incarnation: 0xdead_beef_cafe_babe,
     };
     let decoded_opt_in =
         common::SubscribeKvEventsRequest::decode(opt_in.encode_to_vec().as_slice())
             .expect("SubscribeKvEventsRequest decodes");
     assert_eq!(decoded_opt_in, opt_in);
-    assert!(
-        !common::SubscribeKvEventsRequest::decode(&[][..])
-            .expect("empty request decodes")
-            .content_hashes_only
+    let empty_req =
+        common::SubscribeKvEventsRequest::decode(&[][..]).expect("empty request decodes");
+    assert!(!empty_req.content_hashes_only);
+    assert_eq!(empty_req.publisher_incarnation, 0);
+
+    let batch = common::KvEventBatch {
+        sequence_number: 11,
+        publisher_incarnation: 0x0123_4567_89ab_cdef,
+        ..Default::default()
+    };
+    assert_eq!(
+        common::KvEventBatch::decode(batch.encode_to_vec().as_slice())
+            .expect("KvEventBatch decodes"),
+        batch
+    );
+    assert_eq!(
+        common::KvEventBatch::decode(&[][..])
+            .expect("empty batch decodes")
+            .publisher_incarnation,
+        0
     );
 
     let hashes_only = common::KvBlocksStored {
