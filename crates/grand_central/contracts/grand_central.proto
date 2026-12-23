@@ -1120,6 +1120,8 @@ message WatchWorkersRequest {
   // as it applies, and ends it UNAVAILABLE where it is no longer synced.
   // After a same-term restart from another or unverified take (or rollback),
   // any resume under that reused term is treated as another run's (no wait).
+  // A stream open across any restart of the log answers SnapshotRequired at
+  // its next read, held or not, even at a position the new history holds.
   // A leader whose first take found no row in its store holds that
   // SnapshotRequired back where the position is another run's, the stream
   // open and silent, until its list is proven: a row stands, none is
@@ -1166,8 +1168,9 @@ message WorkerEvent {
     WorkerRow relabelled = 8;
     NeedsSummary needs = 9;
     // The tail cannot resume after the requested seq (the position gone, or
-    // held under another term), or the watcher fell behind what the log
-    // retains: the stream ends and the watcher reconnects with resume_seq 0.
+    // held under another term), the replica restored from a snapshot while
+    // the stream was open, or the watcher fell behind what the log retains:
+    // the stream ends and the watcher reconnects with resume_seq 0.
     // The event carries no position of its own: seq and term are 0.
     SnapshotRequired snapshot_required = 10;
     // The answer of a RegisterWorker that states more than one rank
