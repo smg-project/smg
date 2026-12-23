@@ -2,6 +2,22 @@ use rustc_hash::FxHashMap;
 
 use super::*;
 
+impl ChainBlockMap {
+    pub(crate) fn twin_bucket_counts(&self) -> (usize, usize) {
+        let Some(buckets) = self.twins.as_ref() else {
+            return (0, 0);
+        };
+        let (mut one, mut many) = (0, 0);
+        for bucket in buckets.values() {
+            match bucket {
+                Bucket::One(..) => one += 1,
+                Bucket::Many(..) => many += 1,
+            }
+        }
+        (one, many)
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -62,7 +78,7 @@ fn matches_a_hash_map_under_random_operations() {
                 let keys: Vec<SequenceHash> =
                     (0..(rng.next() % 60)).map(|_| key(&mut rng)).collect();
                 let first = at(rng.next());
-                table.insert_run(keys.iter().copied(), first, |_, _| {});
+                table.insert_run(keys.iter().copied(), first, |_, _, _| {});
                 for (index, k) in keys.iter().enumerate() {
                     model.insert(
                         *k,
@@ -146,7 +162,7 @@ fn empty_map_answers_without_slots() {
     table.remove_all(&[SequenceHash(1), SequenceHash(2)], |_| {
         panic!("nothing to remove")
     });
-    table.insert_run(std::iter::empty(), at(0), |_, _| {});
+    table.insert_run(std::iter::empty(), at(0), |_, _, _| {});
     assert!(table.is_empty());
     assert!(table.insert(SequenceHash(1), at(1)).is_none());
     assert_eq!(table.capacity(), MIN_SLOTS);
@@ -331,8 +347,10 @@ fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
     map.insert_run(
         keys.iter().copied(),
         BlockRef { run: 7, offset: 0 },
-        |o, n| {
-            moved.push((o, n));
+        |_, o, n| {
+            if let Some(o) = o {
+                moved.push((o, n));
+            }
         },
     );
     assert!(moved.is_empty());
@@ -342,8 +360,10 @@ fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
     map.insert_run(
         keys.iter().copied(),
         BlockRef { run: 7, offset: 0 },
-        |o, n| {
-            moved.push((o, n));
+        |_, o, n| {
+            if let Some(o) = o {
+                moved.push((o, n));
+            }
         },
     );
     assert!(moved.is_empty());
@@ -352,7 +372,11 @@ fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
     map.insert_run(
         keys[..12].iter().copied(),
         BlockRef { run: 9, offset: 10 },
-        |o, n| moved.push((o, n)),
+        |_, o, n| {
+            if let Some(o) = o {
+                moved.push((o, n));
+            }
+        },
     );
     assert_eq!(moved.len(), 12);
     assert_eq!(map.len(), 96);
@@ -440,7 +464,7 @@ fn remove_all_and_insert_run_keep_len_exact_on_callback_unwind() {
                     run: base_run + 1,
                     offset: 0,
                 },
-                |_, _| panic!("stop insert_run"),
+                |_, old, _| assert!(old.is_none(), "stop insert_run"),
             );
         }));
         assert!(result.is_err());
@@ -510,23 +534,32 @@ fn mixed_zero_key_all_operations_grow_and_clear() {
     assert_eq!(map.remove(k0), None);
 
     let k1 = SequenceHash(map.key(101));
-    let mut moved = Vec::new();
+    let mut placed = Vec::new();
     let run_first = BlockRef { run: 42, offset: 5 };
-    map.insert_run([k0, k1, k0].into_iter(), run_first, |old, new| {
-        moved.push((old, new));
+    map.insert_run([k0, k1, k0].into_iter(), run_first, |idx, old, new| {
+        placed.push((idx, old, new));
     });
     assert_eq!(
-        moved,
-        vec![(
-            BlockRef { run: 42, offset: 5 },
-            BlockRef { run: 42, offset: 7 }
-        )]
+        placed,
+        vec![
+            (0, None, BlockRef { run: 42, offset: 5 }),
+            (1, None, BlockRef { run: 42, offset: 6 }),
+            (
+                2,
+                Some(BlockRef { run: 42, offset: 5 }),
+                BlockRef { run: 42, offset: 7 }
+            ),
+        ]
     );
-    moved.clear();
+    let mut moved = Vec::new();
     map.insert_run(
         [k0, k1].into_iter(),
         BlockRef { run: 42, offset: 7 },
-        |old, new| moved.push((old, new)),
+        |_, old, new| {
+            if let Some(old) = old {
+                moved.push((old, new));
+            }
+        },
     );
     assert_eq!(
         moved,
@@ -539,7 +572,11 @@ fn mixed_zero_key_all_operations_grow_and_clear() {
     map.insert_run(
         [k1].into_iter(),
         BlockRef { run: 42, offset: 8 },
-        |old, new| moved.push((old, new)),
+        |_, old, new| {
+            if let Some(old) = old {
+                moved.push((old, new));
+            }
+        },
     );
     assert!(moved.is_empty());
     assert_eq!(map.get(k0), Some(BlockRef { run: 42, offset: 7 }));
@@ -757,7 +794,7 @@ fn compact_to_wide_exact_boundaries_with_zero_and_wraparound() {
             run: MAX_COMPACT_RUN,
             offset: 4_092,
         },
-        |_, _| panic!("fresh compact run must not report moves"),
+        |_, old, _| assert!(old.is_none(), "fresh compact run must not report moves"),
     );
     assert!(matches!(fit_run_map.vals, Vals::Compact(_)));
     assert_eq!(
@@ -791,7 +828,11 @@ fn compact_to_wide_exact_boundaries_with_zero_and_wraparound() {
             run: 8,
             offset: 4_094,
         },
-        |old, new| moved.push((old, new)),
+        |_, old, new| {
+            if let Some(old) = old {
+                moved.push((old, new));
+            }
+        },
     );
     assert!(matches!(run_map.vals, Vals::Wide(_)));
     assert_eq!(
@@ -836,21 +877,31 @@ fn wide_mode_batches_cover_prefetch_zero_moves_and_drain() {
         offset: 4_090,
     };
     let mut moved = Vec::new();
-    map.insert_run(keys.iter().copied(), first, |o, n| moved.push((o, n)));
+    map.insert_run(keys.iter().copied(), first, |_, o, n| {
+        if let Some(o) = o {
+            moved.push((o, n));
+        }
+    });
     assert!(matches!(map.vals, Vals::Wide(_)));
     assert!(moved.is_empty());
     assert_eq!(map.len(), 32);
     assert_table_invariants(&map);
 
-    map.insert_run(keys.iter().copied(), first, |o, n| moved.push((o, n)));
+    map.insert_run(keys.iter().copied(), first, |_, o, n| {
+        if let Some(o) = o {
+            moved.push((o, n));
+        }
+    });
     assert!(moved.is_empty());
 
     let next_first = BlockRef {
         run: MAX_COMPACT_RUN + 6,
         offset: 5_000,
     };
-    map.insert_run(keys[..16].iter().copied(), next_first, |o, n| {
-        moved.push((o, n));
+    map.insert_run(keys[..16].iter().copied(), next_first, |_, o, n| {
+        if let Some(o) = o {
+            moved.push((o, n));
+        }
     });
     assert_eq!(moved.len(), 16);
     assert_eq!(
@@ -995,23 +1046,23 @@ fn randomized_compact_wide_and_zero_matches_fxhashmap() {
                     } else {
                         at(rng.next())
                     };
-                    let mut got_moved = Vec::new();
-                    table.insert_run(keys.iter().copied(), first, |old, new| {
-                        got_moved.push((old, new));
+                    let mut got_placed = Vec::new();
+                    table.insert_run(keys.iter().copied(), first, |idx, old, new| {
+                        got_placed.push((idx, old, new));
                     });
-                    let mut exp_moved = Vec::new();
+                    let mut exp_placed = Vec::new();
                     for (idx, &k) in keys.iter().enumerate() {
                         let v = BlockRef {
                             run: first.run,
                             offset: first.offset + idx as u32,
                         };
-                        if let Some(old) = model.insert(k, v) {
-                            if old != v {
-                                exp_moved.push((old, v));
-                            }
+                        match model.insert(k, v) {
+                            None => exp_placed.push((idx, None, v)),
+                            Some(old) if old != v => exp_placed.push((idx, Some(old), v)),
+                            Some(_) => {}
                         }
                     }
-                    assert_eq!(got_moved, exp_moved, "step {step}");
+                    assert_eq!(got_placed, exp_placed, "step {step}");
                 }
                 _ => {
                     let k = draw_key(&mut rng);
@@ -1078,4 +1129,353 @@ fn sequential_keys_spread_across_home_slots() {
             assert_eq!(map.get(SequenceHash(key)), Some(at(key)));
         }
     }
+}
+
+#[test]
+fn twin_buckets_handle_one_many_splits_downgrades_and_dead_entries() {
+    use std::cell::{Cell, RefCell};
+
+    let key = TwinKey {
+        pos: 3,
+        content: 0xDEAD_BEEF,
+        engine: 0x1001,
+    };
+    let p1 = BlockRef { run: 10, offset: 1 };
+    let p1_split = BlockRef { run: 20, offset: 0 };
+    let p2 = BlockRef { run: 11, offset: 1 };
+    let p2_split = BlockRef { run: 21, offset: 0 };
+    let p3 = BlockRef { run: 12, offset: 1 };
+    let unaliased = BlockRef { run: 13, offset: 1 };
+
+    let mut map = ChainBlockMap::default();
+    let forwards: RefCell<FxHashMap<BlockRef, Option<BlockRef>>> =
+        RefCell::new(FxHashMap::default());
+    let ref_calls = Cell::new(0usize);
+    let resolve_ref = |r: BlockRef| {
+        let calls = ref_calls.get() + 1;
+        assert!(calls < 100, "unexpected resolve_ref loop");
+        ref_calls.set(calls);
+        *forwards.borrow().get(&r).unwrap_or(&Some(r))
+    };
+
+    assert!(map.release_name(p1, |_| panic!("unused"), |_| panic!("unused")));
+    map.add_twin(p1, |_| None, |_| panic!("unused"));
+    assert!(!map.has_twins());
+
+    // Direct hits on Bucket::One: count 1 -> 2 -> 3 -> 2 -> 1 -> empty with zero resolve_ref calls.
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    assert!(map.has_twins());
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    assert!(!map.release_name(p1, |_| None, |_| panic!("unused")));
+    assert!(!map.release_name(p1, |_| Some((p1, key)), |_| panic!("no ref resolve")));
+    assert!(!map.release_name(p1, |_| Some((p1, key)), |_| panic!("no ref resolve")));
+    assert!(map.has_twins());
+    assert!(!map.release_name(p1, |_| Some((p1, key)), |_| panic!("no ref resolve")));
+    assert!(!map.has_twins());
+    assert!(map.release_name(p1, |_| panic!("unused"), |_| panic!("unused")));
+
+    // Bucket::One split refresh on add_twin and release_name.
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    forwards.borrow_mut().insert(p1, Some(p1_split));
+    ref_calls.set(0);
+    map.add_twin(p1, |_| Some((p1_split, key)), resolve_ref);
+    assert_eq!(ref_calls.get(), 1);
+    map.add_twin(
+        p1_split,
+        |_| Some((p1_split, key)),
+        |_| panic!("already refreshed"),
+    );
+    let p1_split2 = BlockRef { run: 30, offset: 0 };
+    forwards.borrow_mut().insert(p1_split, Some(p1_split2));
+    ref_calls.set(0);
+    assert!(!map.release_name(p1_split, |_| Some((p1_split2, key)), resolve_ref));
+    assert_eq!(ref_calls.get(), 1);
+    assert!(!map.release_name(
+        p1_split2,
+        |_| Some((p1_split2, key)),
+        |_| panic!("already refreshed"),
+    ));
+    assert!(!map.release_name(
+        p1_split2,
+        |_| Some((p1_split2, key)),
+        |_| panic!("already refreshed"),
+    ));
+    assert!(!map.has_twins());
+
+    // Bucket::One dead-entry pruning on add_twin and release_name.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    forwards.borrow_mut().insert(p1, None);
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p2
+    ));
+    forwards.borrow_mut().insert(p2, None);
+    assert!(map.release_name(unaliased, |_| Some((unaliased, key)), resolve_ref));
+    assert!(!map.has_twins());
+
+    // Upgrade One -> Many (2, then 3 colliding places), direct hits, count 1->2->3->2->1, downgrade.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    map.add_twin(p3, |_| Some((p3, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::Many(v)) if v.len() == 3
+    ));
+    map.add_twin(p2, |_| Some((p2, key)), |_| panic!("direct Many hit"));
+    map.add_twin(p2, |_| Some((p2, key)), |_| panic!("direct Many hit"));
+    assert!(!map.release_name(p2, |_| Some((p2, key)), |_| panic!("direct Many hit")));
+    assert!(!map.release_name(p2, |_| Some((p2, key)), |_| panic!("direct Many hit")));
+    assert!(!map.release_name(p3, |_| Some((p3, key)), |_| panic!("direct Many hit")));
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::Many(v)) if v.len() == 2
+    ));
+
+    // Many split refresh on add_twin and release_name, then downgrade to One.
+    forwards.borrow_mut().insert(p1, Some(p1_split));
+    forwards.borrow_mut().insert(p2, Some(p2_split));
+    map.add_twin(p1, |_| Some((p1_split, key)), resolve_ref);
+    assert!(!map.release_name(p1_split, |_| Some((p1_split, key)), |_| panic!("direct")));
+    assert!(!map.release_name(p1_split, |_| Some((p1_split, key)), |_| panic!("direct")));
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p2_split
+    ));
+    assert!(!map.release_name(p2_split, |_| Some((p2_split, key)), |_| panic!("direct")));
+    assert!(!map.has_twins());
+
+    // Many dead-entry pruning: partial dead -> downgrade to One; all dead -> empty/replaced.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    forwards.borrow_mut().insert(p1, None);
+    forwards.borrow_mut().insert(p2, Some(p2_split));
+    map.add_twin(p2, |_| Some((p2_split, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 2)) if *r == p2_split
+    ));
+    map.add_twin(p3, |_| Some((p3, key)), resolve_ref);
+    forwards.borrow_mut().insert(p2_split, None);
+    assert!(map.release_name(unaliased, |_| Some((unaliased, key)), resolve_ref));
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p3
+    ));
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::Many(v)) if v.len() == 2
+    ));
+    forwards.borrow_mut().insert(p3, None);
+    forwards.borrow_mut().insert(p1, None);
+    assert!(map.release_name(unaliased, |_| Some((unaliased, key)), resolve_ref));
+    assert!(!map.has_twins());
+
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    forwards.borrow_mut().insert(p1, None);
+    forwards.borrow_mut().insert(p2, None);
+    map.add_twin(p3, |_| Some((p3, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p3
+    ));
+
+    // Many refresh followed by post-refresh `edit(_, false)` returning `Some(true)` (emptied).
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    forwards.borrow_mut().insert(p3, None);
+    forwards.borrow_mut().insert(p1, Some(p1_split));
+    assert!(!map.release_name(p1, |_| Some((p1_split, key)), resolve_ref));
+    assert!(!map.has_twins());
+}
+
+#[test]
+fn twin_buckets_retry_concurrent_splits_and_drop_dead_targets() {
+    use std::cell::Cell;
+
+    let key = TwinKey {
+        pos: 5,
+        content: 0xCAFE,
+        engine: 0x2002,
+    };
+    let r0 = BlockRef { run: 1, offset: 2 };
+    let r1 = BlockRef { run: 2, offset: 1 };
+    let r2 = BlockRef { run: 3, offset: 0 };
+    let other = BlockRef { run: 9, offset: 0 };
+
+    // Concurrent split during add_twin: stored r0 -> r2 while canonical was r1 -> r2.
+    let mut map = ChainBlockMap::default();
+    map.add_twin(r0, |_| Some((r0, key)), |_| panic!("unused"));
+    let step = Cell::new(0usize);
+    map.add_twin(
+        r1,
+        |_| Some((r1, key)),
+        |r| {
+            let n = step.get();
+            step.set(n + 1);
+            match (n, r) {
+                (0, x) if x == r0 => Some(r2),
+                (1, x) if x == r1 => Some(r2),
+                _ => panic!("unexpected resolve_ref({r:?}) at step {n}"),
+            }
+        },
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 2)) if *r == r2
+    ));
+
+    // Concurrent split during release_name: stored r2 -> r3 while canonical was r1 -> r3.
+    let r3 = BlockRef { run: 4, offset: 0 };
+    step.set(0);
+    let released = map.release_name(
+        r1,
+        |_| Some((r1, key)),
+        |r| {
+            let n = step.get();
+            step.set(n + 1);
+            match (n, r) {
+                (0, x) if x == r2 => Some(r3),
+                (1, x) if x == r1 => Some(r3),
+                _ => panic!("unexpected resolve_ref({r:?}) at step {n}"),
+            }
+        },
+    );
+    assert!(!released);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == r3
+    ));
+
+    // Target dies during add_twin / release_name collision resolution.
+    map.add_twin(
+        other,
+        |_| Some((other, key)),
+        |r| if r == r3 { Some(r3) } else { None },
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == r3
+    ));
+    assert!(!map.release_name(
+        other,
+        |_| Some((other, key)),
+        |r| if r == r3 { Some(r3) } else { None },
+    ));
+    assert!(map.has_twins());
+}
+
+#[test]
+fn unaliased_evictions_never_resolve_unrelated_twins() {
+    use std::cell::Cell;
+
+    const TWINS: u32 = 64;
+    const EVICTIONS: u32 = 128;
+
+    let mut map = ChainBlockMap::default();
+    let ref_calls = Cell::new(0usize);
+    let resolve_ref = |r: BlockRef| {
+        ref_calls.set(ref_calls.get() + 1);
+        Some(r)
+    };
+
+    for i in 0..TWINS {
+        let place = BlockRef {
+            run: 100 + i,
+            offset: i,
+        };
+        let key = TwinKey {
+            pos: i,
+            content: u64::from(i) ^ 0x1111_2222,
+            engine: u64::from(i) ^ 0x3333_4444,
+        };
+        map.add_twin(place, |_| Some((place, key)), resolve_ref);
+    }
+    assert_eq!(ref_calls.get(), 0);
+    assert!(map.has_twins());
+
+    let place_calls = Cell::new(0usize);
+    for i in 0..EVICTIONS {
+        let raw = BlockRef {
+            run: 1000 + i,
+            offset: 0,
+        };
+        let canonical = BlockRef {
+            run: 2000 + i,
+            offset: 0,
+        };
+        let key = TwinKey {
+            pos: TWINS + i,
+            content: u64::from(i) ^ 0x9999_AAAA,
+            engine: u64::from(i) ^ 0x5555_6666,
+        };
+        let got = map.release_name(
+            raw,
+            |_| {
+                place_calls.set(place_calls.get() + 1);
+                Some((canonical, key))
+            },
+            resolve_ref,
+        );
+        assert!(got);
+    }
+    assert_eq!(place_calls.get(), EVICTIONS as usize);
+    assert_eq!(
+        ref_calls.get(),
+        0,
+        "unaliased evictions must never scan unrelated twin buckets"
+    );
+    assert!(map.has_twins());
+}
+
+#[test]
+fn distinct_engine_keys_with_same_pos_and_content_avoid_resolves() {
+    use std::cell::Cell;
+
+    const CHAINS: u32 = 32;
+    let mut map = ChainBlockMap::default();
+    let ref_calls = Cell::new(0usize);
+    let resolve_ref = |r: BlockRef| {
+        ref_calls.set(ref_calls.get() + 1);
+        Some(r)
+    };
+
+    for i in 0..CHAINS {
+        let place = BlockRef {
+            run: 10 + i,
+            offset: 1,
+        };
+        let key = TwinKey {
+            pos: 1,
+            content: 0xDEAD_BEEF,
+            engine: 0xA000 + u64::from(i),
+        };
+        map.add_twin(place, |_| Some((place, key)), resolve_ref);
+    }
+    assert_eq!(ref_calls.get(), 0);
+    assert_eq!(map.twin_bucket_counts(), (CHAINS as usize, 0));
+
+    for i in 0..CHAINS {
+        let place = BlockRef {
+            run: 10 + i,
+            offset: 1,
+        };
+        let key = TwinKey {
+            pos: 1,
+            content: 0xDEAD_BEEF,
+            engine: 0xA000 + u64::from(i),
+        };
+        assert!(!map.release_name(place, |_| Some((place, key)), resolve_ref));
+    }
+    assert_eq!(ref_calls.get(), 0);
+    assert!(!map.has_twins());
+    assert_eq!(map.twin_bucket_counts(), (0, 0));
 }

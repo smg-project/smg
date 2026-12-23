@@ -2432,3 +2432,46 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+fn image_block(hash: i64, parent: i64, id: &str) -> KvCacheEvent {
+    use crate::common_proto::{kv_block_extra_key::Key, KvBlockExtraKey, KvMultimodalKey};
+    let mut stored = stored_width(hash, 4, &[7, 7, 7, 7], Some(parent));
+    let key = Some(Key::Multimodal(KvMultimodalKey {
+        identifier: id.into(),
+        offset: 0,
+    }));
+    stored.blocks[0].extra_keys.push(KvBlockExtraKey { key });
+    store_event(stored)
+}
+
+#[test]
+fn two_images_behind_the_same_tokens_reach_the_index_as_a_twin() {
+    let idx = KvIndex::chain();
+    let w1 = idx.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let t = store_event(stored_event(1, &TOKENS));
+    let ev = [t, image_block(2, 1, "a"), image_block(3, 1, "b")];
+    apply_events(&ev, w1, &idx, &mut wb);
+    assert_eq!(idx.chain.stats().engine_conflicts, 1);
+    assert_eq!((idx.current_size(), wb.blocks.len()), (2, 3));
+}
+
+#[test]
+fn the_turn_after_an_image_block_lands_in_its_own_chain() {
+    let idx = KvIndex::chain();
+    let w1 = idx.intern_worker("http://w1:8000").unwrap();
+    let w2 = idx.intern_worker("http://w2:8000").unwrap();
+    let (mut wb1, mut wb2) = (WorkerIndexState::default(), WorkerIndexState::default());
+    let t = store_event(stored_event(1, &TOKENS));
+    apply_events(std::slice::from_ref(&t), w2, &idx, &mut wb2);
+    let mut other = stored_event(10, &SECOND);
+    other.blocks.push(block(11, &[60, 61, 62, 63]));
+    let follow = store_event(stored_width(4, 4, &THIRD, Some(2)));
+    let mut ev = vec![t, image_block(2, 1, "a"), image_block(3, 1, "b")];
+    ev.extend([remove_event(removed_event(3)), store_event(other), follow]);
+    apply_events(&ev, w1, &idx, &mut wb1);
+    let unstored = compute_request_content_hashes(&[SECOND, THIRD].concat(), 4);
+    let held = compute_request_content_hashes(&[TOKENS, [7, 7, 7, 7], THIRD].concat(), 4);
+    assert_eq!(overlap(&idx, w1, &unstored), 1);
+    assert_eq!(overlap(&idx, w1, &held), 3);
+}

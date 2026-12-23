@@ -442,8 +442,8 @@ struct ReincarnatedSuffix {
     unrelated: Vec<StoredBlock>,
 }
 
-/// Splits a run, frees its suffix while a twin engine hash still points at the old offset in the
-/// prefix, and stores an unrelated chain to reuse the freed suffix slot at a higher generation.
+/// Splits a run, frees its suffix, reincarnates the freed suffix slot at a higher generation,
+/// and injects a stale pre-split ref into `map` pointing at the forwarded offset in the prefix.
 fn reincarnated_suffix_fixture() -> Result<ReincarnatedSuffix, Box<dyn std::error::Error>> {
     let index = ChainIndex::new();
     let worker = index.intern_worker("w")?;
@@ -451,20 +451,9 @@ fn reincarnated_suffix_fixture() -> Result<ReincarnatedSuffix, Box<dyn std::erro
 
     let original = blocks_of(&chain_contents(1, 4));
     index.apply_stored(worker, &original, None, &mut map)?;
-
-    // Twin engine hashes share the tail's content so `map` retains an entry into the prefix even
-    // after the original tail hashes are evicted and the suffix run is recycled.
-    let twins = [
-        StoredBlock {
-            seq_hash: SequenceHash(original[2].seq_hash.0 ^ 1),
-            content_hash: original[2].content_hash,
-        },
-        StoredBlock {
-            seq_hash: SequenceHash(original[3].seq_hash.0 ^ 1),
-            content_hash: original[3].content_hash,
-        },
-    ];
-    index.apply_stored(worker, &twins, Some(original[1].seq_hash), &mut map)?;
+    let stale_ref = map
+        .get(original[2].seq_hash)
+        .ok_or("tail block mapped before split")?;
 
     index.apply_removed(worker, &[original[1].seq_hash], &mut map);
     assert_eq!(index.stats().splits_by_hole, 1);
@@ -482,16 +471,19 @@ fn reincarnated_suffix_fixture() -> Result<ReincarnatedSuffix, Box<dyn std::erro
     index.apply_stored(worker, &unrelated, None, &mut map)?;
     assert_eq!(index.stats().runs_free, 0);
     assert_eq!(index.stats().runs_live, 2);
+
+    let stale_key = SequenceHash(original[2].seq_hash.0 ^ 1);
+    map.insert(stale_key, stale_ref);
     assert!(
-        map.contains_key(twins[0].seq_hash),
-        "stale twin hash must remain in `map` after suffix reincarnation"
+        map.contains_key(stale_key),
+        "stale forwarded hash must remain in `map` after suffix reincarnation"
     );
 
     Ok(ReincarnatedSuffix {
         index,
         worker,
         map,
-        stale_twin: twins[0].seq_hash,
+        stale_twin: stale_key,
         unrelated,
     })
 }

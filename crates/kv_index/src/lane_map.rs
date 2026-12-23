@@ -5,6 +5,10 @@
 //! `(run, offset)` into `u32` (widening to `BlockRef` past compact bounds), linear probing,
 //! doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
 
+use std::collections::hash_map::Entry;
+
+use rustc_hash::FxHashMap;
+
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
 /// Where one of a worker's blocks lives: the run and the offset of the block within it.
@@ -12,6 +16,60 @@ use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 pub struct BlockRef {
     pub run: u32,
     pub offset: u32,
+}
+
+/// Split- and append-invariant bucket key for a worker's twinned places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TwinKey {
+    pub(crate) pos: u32,
+    pub(crate) content: u64,
+    pub(crate) engine: u64,
+}
+
+enum Bucket {
+    One(BlockRef, u32),
+    Many(Vec<(BlockRef, u32)>),
+}
+
+impl Bucket {
+    fn edit(&mut self, target: BlockRef, add: bool) -> Option<bool> {
+        match self {
+            Self::One(p, c) if *p == target => {
+                *c = if add { *c + 1 } else { *c - 1 };
+                Some(*c == 0)
+            }
+            Self::One(..) => None,
+            Self::Many(v) => {
+                let i = v.iter().position(|(p, _)| *p == target)?;
+                if add {
+                    v[i].1 += 1;
+                } else if v[i].1 > 1 {
+                    v[i].1 -= 1;
+                } else {
+                    v.swap_remove(i);
+                    if v.len() == 1 {
+                        *self = Self::One(v[0].0, v[0].1);
+                    }
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn refresh(&mut self, resolve_ref: &impl Fn(BlockRef) -> Option<BlockRef>) -> bool {
+        let step = |p: &mut BlockRef| resolve_ref(*p).inspect(|&r| *p = r).is_some();
+        match self {
+            Self::One(p, _) => step(p),
+            Self::Many(v) => {
+                v.retain_mut(|(p, _)| step(p));
+                if v.len() == 1 {
+                    *self = Self::One(v[0].0, v[0].1);
+                    return true;
+                }
+                !v.is_empty()
+            }
+        }
+    }
 }
 
 const MIN_SLOTS: usize = 16;
@@ -78,6 +136,8 @@ pub struct ChainBlockMap {
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
+    /// `None` while every held place has one engine hash (no heap allocation on the common path).
+    twins: Option<Box<FxHashMap<TwinKey, Bucket>>>,
 }
 
 impl Default for ChainBlockMap {
@@ -89,6 +149,7 @@ impl Default for ChainBlockMap {
             len: 0,
             shift: 64,
             key_xor: keyed::drawn_word(),
+            twins: None,
         }
     }
 }
@@ -121,6 +182,98 @@ impl ChainBlockMap {
     /// Slots allocated (12 bytes compact, 16 bytes wide).
     pub fn capacity(&self) -> usize {
         self.keys.len()
+    }
+
+    #[inline]
+    pub(crate) fn has_twins(&self) -> bool {
+        self.twins.is_some()
+    }
+
+    /// Count an extra engine hash for `at`.
+    pub(crate) fn add_twin(
+        &mut self,
+        at: BlockRef,
+        resolve_place: impl Fn(BlockRef) -> Option<(BlockRef, TwinKey)>,
+        resolve_ref: impl Fn(BlockRef) -> Option<BlockRef>,
+    ) {
+        let Some((mut canonical, key)) = resolve_place(at) else {
+            return;
+        };
+        let buckets = self.twins.get_or_insert_with(Box::default);
+        let Entry::Occupied(mut entry) = buckets.entry(key) else {
+            buckets.insert(key, Bucket::One(canonical, 1));
+            return;
+        };
+        let bucket = entry.get_mut();
+        loop {
+            if bucket.edit(canonical, true).is_some() {
+                return;
+            }
+            if !bucket.refresh(&resolve_ref) {
+                *bucket = Bucket::One(canonical, 1);
+                return;
+            }
+            if bucket.edit(canonical, true).is_some() {
+                return;
+            }
+            let Some(after) = resolve_ref(canonical) else {
+                return;
+            };
+            if after == canonical {
+                match bucket {
+                    Bucket::One(p, c) => *bucket = Bucket::Many(vec![(*p, *c), (canonical, 1)]),
+                    Bucket::Many(v) => v.push((canonical, 1)),
+                }
+                return;
+            }
+            canonical = after;
+        }
+    }
+
+    /// Drop one engine hash for `at`; returns `true` when it was the place's last name.
+    pub(crate) fn release_name(
+        &mut self,
+        at: BlockRef,
+        resolve_place: impl Fn(BlockRef) -> Option<(BlockRef, TwinKey)>,
+        resolve_ref: impl Fn(BlockRef) -> Option<BlockRef>,
+    ) -> bool {
+        let Some(buckets) = self.twins.as_mut() else {
+            return true;
+        };
+        let Some((mut canonical, key)) = resolve_place(at) else {
+            return false;
+        };
+        let Entry::Occupied(mut entry) = buckets.entry(key) else {
+            return true;
+        };
+        let last = loop {
+            let bucket = entry.get_mut();
+            let taken = match bucket.edit(canonical, false) {
+                Some(empty) => Some(empty),
+                None if !bucket.refresh(&resolve_ref) => {
+                    entry.remove();
+                    break true;
+                }
+                None => bucket.edit(canonical, false),
+            };
+            if let Some(empty) = taken {
+                if empty {
+                    entry.remove();
+                }
+                break false;
+            }
+            let Some(after) = resolve_ref(canonical) else {
+                break false;
+            };
+            if after == canonical {
+                break true;
+            }
+            canonical = after;
+        };
+        if buckets.is_empty() {
+            self.twins = None;
+        }
+        last
     }
 
     #[inline]
@@ -386,12 +539,12 @@ impl ChainBlockMap {
     }
 
     /// A changed `BlockRef` need not be a move (a split forwards places), so the caller filters
-    /// with `forwards_to`.
+    /// with `forwards_to`; `on_moved` sees `(index, old, new)` for absent and moved keys.
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash>,
         first: BlockRef,
-        on_moved: impl FnMut(BlockRef, BlockRef),
+        on_moved: impl FnMut(usize, Option<BlockRef>, BlockRef),
     ) {
         let count = keys.len();
         if count == 0 {
@@ -415,7 +568,7 @@ impl ChainBlockMap {
         (zero, len, s, xor): State<'_>,
         mut ahead: impl ExactSizeIterator<Item = SequenceHash>,
         base: V,
-        mut on_moved: impl FnMut(BlockRef, BlockRef),
+        mut on_moved: impl FnMut(usize, Option<BlockRef>, BlockRef),
     ) {
         let count = ahead.len();
         let v = &mut vals[..k.len()];
@@ -437,13 +590,15 @@ impl ChainBlockMap {
             if mixed == 0 {
                 let at = val.unpack();
                 guard.len += usize::from(zero.is_none());
-                if let Some(old) = zero.replace(at).filter(|&o| o != at) {
-                    on_moved(old, at);
+                let old = zero.replace(at);
+                if old != Some(at) {
+                    on_moved(index, old, at);
                 }
-            } else if let Some(old) =
-                Self::put(k, v, s, mixed, val, &mut guard.len).filter(|&o| o != val)
-            {
-                on_moved(old.unpack(), val.unpack());
+            } else {
+                let old = Self::put(k, v, s, mixed, val, &mut guard.len);
+                if old != Some(val) {
+                    on_moved(index, old.map(V::unpack), val.unpack());
+                }
             }
         }
     }

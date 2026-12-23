@@ -41,16 +41,14 @@
 //! same content by other hashes (`engine_conflicts` in the stats) is matched by content too; its
 //! own hashes key its lane map.
 //!
-//! The index assumes one engine hash per worker per (parent, content) position. A second name
-//! for a position the worker holds (a twin) is filed onto that position and counted, not stored
-//! twice: the worker still scores the position, but once the first name is removed the position
-//! goes with it while the second name is still in the lane map, and a store under that name cuts
-//! the run at the parent and goes on after it (`store_in_run`). The reference indexer keeps a
-//! position until its last name goes, so under twins the index holds at most what the reference
-//! holds and never scores a worker above it (the exactness suite's twins test). The normalizer
-//! guarantees one name per position for vLLM, whose hash is the chain hash, so the count stays
-//! zero in the gateway. A lane-map slot carries its key, so a probe is settled in the map with
-//! no read into the index per block.
+//! An engine may name one place of a worker (same content under same parent) by multiple engine
+//! hashes: a twin (e.g. when extra keys such as multimodal identifiers fold into the block hash
+//! while the content hash covers tokens and namespace alone). The extra name is filed onto the
+//! place and counted, not stored twice; `ChainBlockMap` keeps every name and its extra-name
+//! counts in `(position, content, first engine hash)` buckets of canonical `BlockRef`s. The place
+//! leaves the index with its last name, matching the reference indexer, so no lane-map entry
+//! outlives its place. When each place has one name, the twin table is never allocated. A
+//! lane-map slot carries its key, so a probe is settled in the map with no index read per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
@@ -147,6 +145,7 @@ enum Hop {
     Gone,
 }
 
+use crate::lane_map::TwinKey;
 pub use crate::lane_map::{BlockRef, ChainBlockMap};
 
 /// Memory and shape counters, as the replay harness reports them and the gateway exports them.
@@ -307,6 +306,7 @@ struct Placed {
     start: usize,
     count: usize,
     conflicts: usize,
+    held: usize,
 }
 
 enum InlineTwo<T: Copy> {
@@ -657,6 +657,9 @@ impl ChainIndex {
             {
                 return Hop::Gone;
             }
+            if at.offset < window.len {
+                return Hop::Here(generation);
+            }
             let hop = self.arena.forwards_find(window.forwards, at.offset);
             if !run.confirm(version) {
                 continue;
@@ -684,6 +687,37 @@ impl ChainIndex {
                     expected = Some(generation);
                 }
                 Hop::Here(generation) => return Some((at, generation)),
+                Hop::Gone => return None,
+            }
+        }
+    }
+
+    fn resolve_place(&self, mut at: BlockRef) -> Option<(BlockRef, TwinKey)> {
+        let mut expected = None;
+        loop {
+            if at.run == GONE || is_root(at.run) {
+                return None;
+            }
+            let (run, writer) = self.slab.run_and_writer(at.run);
+            let (w, ver) = run.snapshot_full(writer);
+            if expected.is_some_and(|g| g != (ver >> 32) as u32) || w.len == 0 {
+                return None;
+            }
+            if at.offset < w.len {
+                let idx = w.base + at.offset;
+                let key = TwinKey {
+                    pos: run.start.load(Ordering::Relaxed) + at.offset,
+                    content: self.arena.word(w.block + idx).load(Ordering::Relaxed),
+                    engine: self.arena.word(w.engine + idx).load(Ordering::Relaxed),
+                };
+                if run.confirm(ver) {
+                    return Some((at, key));
+                }
+                continue;
+            }
+            match self.hop(at, expected) {
+                Hop::Next(next, g) => (at, expected) = (next, Some(g)),
+                Hop::Here(_) => {}
                 Hop::Gone => return None,
             }
         }
@@ -1313,6 +1347,7 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
     ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
+        let mut twinned: Vec<BlockRef> = Vec::new();
         for placed in pending {
             let first = BlockRef {
                 run: placed.run,
@@ -1326,15 +1361,26 @@ impl ChainIndex {
             map.insert_run(
                 range.iter().map(|stored| stored.seq_hash),
                 first,
-                |old, new| {
-                    if !self.forwards_to(old, new) {
-                        moved.push(old);
+                |index, old, new| {
+                    if old.is_some_and(|old| self.forwards_to(old, new)) {
+                        return;
+                    }
+                    moved.extend(old);
+                    if index < placed.held {
+                        twinned.push(new);
                     }
                 },
             );
         }
+        // Record new names before releasing moved ones so a swap keeps every place held.
+        if !twinned.is_empty() {
+            self.names_added(map, &twinned);
+        }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
+            if map.has_twins() {
+                self.retain_last_names(map, &mut moved);
+            }
             if self.apply_removals(worker, moved) {
                 self.apply_cleared(worker, map);
                 return true;
@@ -1459,6 +1505,7 @@ impl ChainIndex {
                                 start: block_start,
                                 count: remaining.len(),
                                 conflicts: 0,
+                                held: 0,
                             });
                             self.credit(worker, remaining.len());
                             self.distinct_add(worker, remaining.len());
@@ -1487,6 +1534,7 @@ impl ChainIndex {
                         start: block_start,
                         count: matched,
                         conflicts,
+                        held: matched,
                     });
                     if matched == remaining.len() {
                         return Walk::Done;
@@ -1706,6 +1754,7 @@ impl ChainIndex {
             start: block_start,
             count: matched,
             conflicts,
+            held: reach.min(held) - offset,
         });
         if matched == remaining.len() {
             self.cap_prefix_holders(run_id, run, meta, run.partials.load(Ordering::Relaxed));
@@ -1798,6 +1847,7 @@ impl ChainIndex {
             start: block_start,
             count: remaining.len(),
             conflicts: 0,
+            held: 0,
         });
         self.credit(worker, remaining.len());
         self.distinct_add(worker, remaining.len());
@@ -1860,13 +1910,41 @@ impl ChainIndex {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn names_added(&self, map: &mut ChainBlockMap, twinned: &[BlockRef]) {
+        for &at in twinned {
+            map.add_twin(at, |r| self.resolve_place(r), |r| Some(self.resolve(r)?.0));
+        }
+    }
+
+    /// A place is removed through the ref of its last name released. Stale refs sort first, so
+    /// that is its canonical ref where the batch has one, which shares a visit with the other
+    /// refs of its run, and else its stale ref of the highest run, whatever the batch order.
+    #[cold]
+    #[inline(never)]
+    fn retain_last_names(&self, map: &mut ChainBlockMap, refs: &mut Vec<BlockRef>) {
+        refs.sort_by_cached_key(|&at| (!self.is_stale_ref(at), at.run));
+        let p = |r| self.resolve_place(r);
+        let f = |r| Some(self.resolve(r)?.0);
+        refs.retain(|&at| map.release_name(at, p, f));
+    }
+
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
         let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
         map.remove_all(hashes, |at| refs.push(at));
+        if map.has_twins() {
+            self.retain_last_names(map, &mut refs);
+        }
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
         }
+    }
+
+    #[inline]
+    fn is_stale_ref(&self, at: BlockRef) -> bool {
+        at.run != GONE && !is_root(at.run) && at.offset as usize >= self.slab.run(at.run).len()
     }
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
@@ -1947,7 +2025,7 @@ impl ChainIndex {
         }
         let forwards = writer.forwards.load(Ordering::Relaxed);
         if forwards != NONE {
-            reforward(&self.arena, forwards, offsets, work);
+            reforward(&self.arena, (forwards, run.len() as u32), offsets, work);
         }
         if offsets.is_empty() {
             return false;
@@ -2248,9 +2326,10 @@ impl ChainIndex {
 
 #[cold]
 #[inline(never)]
-fn reforward(arena: &WordArena, forwards: u32, offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
+fn reforward(a: &WordArena, (f, len): (u32, u32), offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
     let mut forwarded: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
-    offsets.retain(|&offset| match arena.forwards_find(forwards, offset) {
+    let find = |o| if o < len { None } else { a.forwards_find(f, o) };
+    offsets.retain(|&offset| match find(offset) {
         Some((next, generation)) => {
             if next.run != GONE {
                 forwarded
