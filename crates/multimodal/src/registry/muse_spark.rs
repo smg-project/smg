@@ -169,6 +169,7 @@ impl MuseSparkSpec {
         groups: usize,
         temporal_patch_size: usize,
         sample_fps: f64,
+        frame_count: Option<usize>,
     ) -> Vec<f64> {
         let step = temporal_patch_size.max(1);
         let mut stamps: Vec<f64> = match sampling.filter(|sampling| {
@@ -183,9 +184,16 @@ impl MuseSparkSpec {
                 .take(groups)
                 .map(|&index| index as f64 / sampling.source_fps)
                 .collect(),
-            None => (0..groups)
-                .map(|group| (group * step) as f64 / sample_fps)
-                .collect(),
+            None => {
+                let last = frame_count.and_then(|count| count.checked_sub(1));
+                (0..groups)
+                    .map(|group| {
+                        let frame = group * step;
+                        let frame = last.map_or(frame, |last| frame.min(last));
+                        frame as f64 / sample_fps
+                    })
+                    .collect()
+            }
         };
         while stamps.len() < groups {
             stamps.push(stamps.last().copied().unwrap_or(0.0));
@@ -256,13 +264,19 @@ impl MuseSparkSpec {
                         field: "video_grid_thw".to_string(),
                     });
                 }
+                let item_fps = media
+                    .get(item)
+                    .and_then(|info| info.video_sample_fps)
+                    .filter(|fps| fps.is_finite() && *fps > 0.0)
+                    .unwrap_or(sample_fps);
                 let stamps = Self::group_timestamps(
                     media
                         .get(item)
                         .and_then(|info| info.video_sampling.as_ref()),
                     groups,
                     temporal,
-                    sample_fps,
+                    item_fps,
+                    media.get(item).and_then(|info| info.video_frame_count),
                 );
                 let mut tokens = vec![start];
                 let mut ranges = Vec::with_capacity(groups);
@@ -462,6 +476,46 @@ impl ModelProcessorSpec for MuseSparkSpec {
         }
     }
 
+    fn video_timestamps(
+        &self,
+        _metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        let counts = Self::token_counts(preprocessed)?;
+        let temporal = preprocessor_config
+            .temporal_patch_size
+            .unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE)
+            .max(1);
+        let default_fps = preprocessor_config
+            .get_extra::<f64>("fps")
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .unwrap_or(DEFAULT_VIDEO_FPS);
+        let mut timestamps = Vec::with_capacity(counts.len());
+        for item in 0..counts.len() {
+            let [groups, _, _] = Self::video_grid(preprocessed, item)?;
+            if groups == 0 {
+                return Err(ModelRegistryError::InvalidPreprocessedField {
+                    field: "video_grid_thw".to_string(),
+                });
+            }
+            let info = media.get(item);
+            let sample_fps = info
+                .and_then(|info| info.video_sample_fps)
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+                .unwrap_or(default_fps);
+            timestamps.push(Some(Self::group_timestamps(
+                info.and_then(|info| info.video_sampling.as_ref()),
+                groups,
+                temporal,
+                sample_fps,
+                info.and_then(|info| info.video_frame_count),
+            )));
+        }
+        Ok(Some(timestamps))
+    }
+
     fn default_video_sample_fps(&self) -> Option<f64> {
         Some(DEFAULT_VIDEO_FPS)
     }
@@ -592,6 +646,7 @@ mod tests {
                 source_fps,
                 frame_indices,
             }),
+            ..MediaItemInfo::default()
         }]
     }
 
@@ -1138,5 +1193,42 @@ mod tests {
             Err(other) => panic!("unexpected error: {other}"),
             Ok(_) => panic!("a disagreeing samples_per_token must be refused"),
         }
+    }
+
+    #[test]
+    fn muse_spark_video_timestamps_follow_sampled_groups() {
+        let tokenizer = tokenizer();
+        let config = config();
+        let spec = MuseSparkSpec;
+        let pre = PreProcessorConfig::default();
+        let batch = test_preprocessed_with_tokens(&[ImageSize::new(32, 32)], &[8]).with_extra(
+            "video_grid_thw",
+            ModelSpecificValue::int_2d(vec![2, 4, 4], 1, 3),
+        );
+        let media = [MediaItemInfo {
+            video_sampling: Some(VideoSamplingInfo {
+                source_fps: 20.0,
+                frame_indices: vec![0, 10, 20, 30],
+            }),
+            ..MediaItemInfo::default()
+        }];
+
+        let timestamps = spec
+            .video_timestamps(&metadata(&tokenizer, &config), &batch, &media, &pre)
+            .unwrap()
+            .expect("Muse Spark emits per-group video timestamps");
+        assert_eq!(timestamps, vec![Some(vec![0.0, 1.0])]);
+
+        // Rate-resampled fallback clip uses clip's effective video_sample_fps.
+        let resampled = [MediaItemInfo {
+            video_sampling: None,
+            video_sample_fps: Some(4.0),
+            video_frame_count: Some(4),
+        }];
+        assert_eq!(
+            spec.video_timestamps(&metadata(&tokenizer, &config), &batch, &resampled, &pre)
+                .unwrap(),
+            Some(vec![Some(vec![0.0, 0.5])])
+        );
     }
 }
