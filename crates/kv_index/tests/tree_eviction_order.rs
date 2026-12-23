@@ -18,9 +18,8 @@ use kv_index::{
 static TOKEN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 static STRING_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 
-// `Tree::match_prefix_with_counts` touches the leaf on 1 of every 7 non-empty lookups on a
-// thread (`TOUCH_SAMPLE_PERIOD`), so 7 hits in a row on one thread touch it once.
-const STRING_MATCH_SAMPLE_PERIOD: usize = 7;
+// `Tree::match_prefix_with_counts` samples a leaf touch every 7-8 non-empty lookups on a thread.
+const STRING_MATCH_SAMPLE_PERIOD: usize = 8;
 const STRING_NODE_WEIGHT: usize = 1024;
 
 fn tenant(name: &str) -> TenantId {

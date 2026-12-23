@@ -132,17 +132,17 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
-    own: impl Fn(&str) -> Option<&'a str>,
+    own: Option<(u8, &'a str)>,
 ) -> ShownHeaders<'a> {
     let mut bad = [0u64; 4];
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
-        let value = match own(name) {
-            Some(text) => text,
-            None => std::str::from_utf8(kept.read(name, &read)?)
+        let value = match own {
+            Some((from, text)) if from == at => text,
+            _ => std::str::from_utf8(kept.read(name, &read)?)
                 .ok()
                 .or_else(|| {
                     bad[usize::from(at >> 6)] |= 1 << (at & 63);
@@ -179,6 +179,7 @@ impl<'a> ShownHeaders<'a> {
 }
 
 impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
+    #[inline(always)]
     fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
         let mut found = found.into_iter();
         let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
@@ -355,6 +356,14 @@ impl<'a> PlaceRequest<'a> {
         let block = kept.take();
         kept.set(block.clone());
         block
+    }
+
+    #[cfg(feature = "follower")]
+    #[inline]
+    pub(super) fn keep_refusal_block(&self, block: Option<RefusalBlock>) {
+        if let (Some(kept), Some(block)) = (self.refusal_block_kept, block) {
+            kept.set(Some(block));
+        }
     }
 
     #[inline]

@@ -255,11 +255,11 @@ fn get_epoch() -> u64 {
 /// Ceiling on restored snapshot epochs adopted into `EPOCH_COUNTER`, leaving headroom for local stamps.
 const MAX_ADOPTED_EPOCH: u64 = u64::MAX / 4;
 
-/// Prime period (<= 8) so alternating lookups cannot alias out of sampled touches.
-const TOUCH_SAMPLE_PERIOD: u8 = 7;
+/// Min non-empty lookups skipped per thread between sampled touches (+0/+1 jitter gives gaps 7..=8).
+const TOUCH_SAMPLE_MIN_SKIP: u8 = 6;
 
 thread_local! {
-    static LOOKUP_SAMPLE_COUNTER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static LOOKUP_SAMPLE_STATE: std::cell::Cell<(u8, u64)> = const { std::cell::Cell::new((0, 1)) };
 }
 
 struct Node {
@@ -1154,8 +1154,19 @@ impl Tree {
 
     /// `enter` runs only on sampled non-empty lookups and must return a `MutationGuard` on this tree.
     fn touch_sampled<'a>(node: &Node, t: &TenantKey, enter: impl FnOnce() -> MutationGuard<'a>) {
-        let tick = |c: &std::cell::Cell<u8>| c.replace((c.get() + 1) % TOUCH_SAMPLE_PERIOD);
-        if t.as_ref() == "empty" || LOOKUP_SAMPLE_COUNTER.with(tick) != 0 {
+        let hit = |s: &std::cell::Cell<(u8, u64)>| {
+            let (rem, mut rng) = s.get();
+            if rem > 0 {
+                s.set((rem - 1, rng));
+                return false;
+            }
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            s.set((TOUCH_SAMPLE_MIN_SKIP + (rng >> 63) as u8, rng));
+            true
+        };
+        if t.as_ref() == "empty" || !LOOKUP_SAMPLE_STATE.with(hit) {
             return;
         }
         let _mutation = enter();
@@ -1246,7 +1257,7 @@ impl Tree {
 
         let curr = prev;
 
-        if !curr.tenant_last_access_time.contains_key(&tenant_id) {
+        if matched_chars == 0 || !curr.tenant_last_access_time.contains_key(&tenant_id) {
             return take_chars(text, matched_chars);
         }
         #[cfg(test)]

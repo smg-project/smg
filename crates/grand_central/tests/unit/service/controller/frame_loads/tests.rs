@@ -1,8 +1,27 @@
-use std::time::Duration;
+use std::{
+    mem,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
 
-use tokio::task::JoinSet;
+use parking_lot::Mutex;
+use smg_worker::{
+    load::port::{LoadSink, PollMode, PolledMember, PolledRanks},
+    worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse},
+};
+use tokio::{sync::Notify, task::JoinSet, time::Instant as TokioInstant};
 
 use super::*;
+use crate::{
+    document::spec::{AppliedSpec, Needs},
+    engine::{
+        framework::{Scorer, TieBand},
+        view::{Candidate, LoadRow, RequestFacts, Role, WorkerId},
+    },
+    load::{ReportSignals, SignalColumn},
+    store::WorkerPatch,
+    tracking::lease::Signal,
+};
 
 /// A channel nobody publishes on, with an empty snapshot: a case's
 /// deciders read no load report.
@@ -159,9 +178,7 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
             .next()
             .expect("count");
         assert!(
-            !count
-                .pass(&crate::engine::view::RequestFacts::default())
-                .holds_any(),
+            !count.pass(&RequestFacts::default()).holds_any(),
             "tell must not precreate rows before first dispatch"
         );
     });
@@ -369,4 +386,3144 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
         1,
         "complete multi-rank report must enable completion deduction at oldest rank sample"
     );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ToldEvent {
+    worker: WorkerId,
+    dp_rank: u16,
+    row: LoadRow,
+    sampled_at_micros: u64,
+    held_signal: Option<(f64, u64)>,
+    unnamed: bool,
+}
+
+#[derive(Debug, Default)]
+struct KeeperInbox {
+    events: Mutex<Vec<ToldEvent>>,
+    notify: Notify,
+    panic_on: AtomicU64,
+    panicker_ok: AtomicUsize,
+}
+
+impl KeeperInbox {
+    async fn wait_for_len(&self, want: usize) -> Vec<ToldEvent> {
+        let deadline = TokioInstant::now() + Duration::from_secs(1);
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.events.lock();
+                if guard.len() >= want {
+                    return mem::take(&mut *guard);
+                }
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    let got = self.events.lock().len();
+                    panic!("timed out waiting for {want} told load reports (got {got})")
+                });
+        }
+    }
+
+    fn take(&self) -> Vec<ToldEvent> {
+        mem::take(&mut *self.events.lock())
+    }
+}
+
+#[derive(Debug)]
+struct TestKeeper {
+    name: &'static str,
+    inbox: Arc<KeeperInbox>,
+    column: Option<SignalColumn>,
+    panics: bool,
+}
+
+impl Lifecycle for TestKeeper {
+    fn keeps_loads(&self) -> bool {
+        true
+    }
+
+    fn on_signal(&self, signal: &Signal<'_>) {
+        let Signal::Load {
+            worker,
+            dp_rank,
+            row,
+            sampled_at_micros,
+            signals,
+        } = *signal
+        else {
+            return;
+        };
+        if self.panics {
+            assert_ne!(
+                worker.0,
+                self.inbox.panic_on.load(Ordering::Relaxed),
+                "intentional keeper panic on load report"
+            );
+            self.inbox.panicker_ok.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let held_signal = self
+            .column
+            .as_ref()
+            .and_then(|col| col.told(signals))
+            .map(|cell| (cell.value, cell.sampled_at_micros));
+        self.inbox.events.lock().push(ToldEvent {
+            worker,
+            dp_rank,
+            row,
+            sampled_at_micros,
+            held_signal,
+            unnamed: signals == ReportSignals::NONE,
+        });
+        self.inbox.notify.notify_waiters();
+    }
+}
+
+impl Scorer for TestKeeper {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(0.0);
+        TieBand::NORMALIZED
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            signal_cells: self.column.is_some(),
+            ..Needs::default()
+        }
+    }
+}
+
+fn keeper_spec(
+    generation: u64,
+    inbox: Arc<KeeperInbox>,
+    with_signal: bool,
+    with_panicker: bool,
+) -> AppliedSpec {
+    use crate::{
+        document::spec::{AcrossRanks, PolicySpec, SignalSpec},
+        stages::StageRegistry,
+    };
+
+    let mut catalog = StageRegistry::builtin();
+    let obs_inbox = Arc::clone(&inbox);
+    if with_signal {
+        catalog
+            .scorer_with("keeper", move |build| {
+                Ok(Box::new(TestKeeper {
+                    name: "keeper",
+                    inbox: Arc::clone(&obs_inbox),
+                    column: Some(build.signal_column("held")?),
+                    panics: false,
+                }))
+            })
+            .expect("free scorer name");
+    } else {
+        catalog
+            .scorer("keeper", move || {
+                Box::new(TestKeeper {
+                    name: "keeper",
+                    inbox: Arc::clone(&obs_inbox),
+                    column: None,
+                    panics: false,
+                })
+            })
+            .expect("free scorer name");
+    }
+    if with_panicker {
+        catalog
+            .scorer("panicker", move || {
+                Box::new(TestKeeper {
+                    name: "panicker",
+                    inbox: Arc::clone(&inbox),
+                    column: None,
+                    panics: true,
+                })
+            })
+            .expect("free scorer name");
+    }
+    let scores = if with_panicker {
+        r#"["panicker", "keeper"]"#
+    } else {
+        r#"["keeper"]"#
+    };
+    let raw = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": {generation},
+            "profiles": {{ "p": {{ "score": {scores}, "pick": "best" }} }},
+            "bindings": [{{ "profile": "p" }}]
+        }}"#
+    );
+    let mut doc: PolicySpec = serde_json::from_str(&raw).expect("valid policy json");
+    if with_signal {
+        doc.signals.insert(
+            "held".into(),
+            SignalSpec {
+                unit: "tokens".into(),
+                max_age_ms: None,
+                across_ranks: AcrossRanks::default(),
+            },
+        );
+    }
+    AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid keeper spec")
+}
+
+fn load_report(
+    sampled_at: Instant,
+    waiting_tokens: i32,
+    gen_rate: f64,
+    dp_rank: i32,
+    held_tokens: Option<f64>,
+) -> WorkerLoadResponse {
+    use smg_worker::worker::{NamedValue, SchedulerLoadSnapshot};
+
+    let values = held_tokens
+        .map(|value| {
+            vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value,
+                age_ms: None,
+            }]
+        })
+        .unwrap_or_default();
+    WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(sampled_at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank,
+            num_running_reqs: 1,
+            num_waiting_reqs: 2,
+            num_waiting_uncached_tokens: waiting_tokens,
+            gen_throughput: gen_rate,
+            sampled_at: Some(sampled_at),
+            values,
+            ..SchedulerLoadSnapshot::default()
+        }],
+        ..WorkerLoadResponse::default()
+    }
+}
+
+fn register_worker(
+    store: &Arc<MemoryStore>,
+    objects: &Arc<Objects<Members>>,
+    url: &str,
+    role: Role,
+    dp_rank: u16,
+    dp_size: u16,
+    incarnation: u64,
+) -> WorkerId {
+    use crate::{
+        engine::view::WireModes, service::controller::decision_slots::tests::written_ready,
+        store::WorkerFacts,
+    };
+
+    written_ready(
+        store,
+        objects,
+        WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            incarnation,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec!["m".to_owned()],
+            dp_rank,
+            dp_size,
+            ..WorkerFacts::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn keeps_loads_stage_receives_reports_updates_and_named_signals_on_controller() {
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let inbox = Arc::new(KeeperInbox::default());
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), true, false))
+        .expect("apply keeper spec");
+
+    let w0 = register_worker(&store, &objects, "http://k0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://k1:8000", Role::Prefill, 1, 2, 1);
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://k0:8000".to_owned(),
+            load_report(t0, 400, 1200.0, 0, Some(77.0)),
+        ),
+        (
+            "http://k1:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(1), 900, 1200.0, 1, Some(33.0)),
+        ),
+    ]);
+    tx.send_replace(Arc::clone(&s1));
+    let mut got = inbox.wait_for_len(2).await;
+    got.sort_by_key(|ev| ev.worker);
+    assert_eq!(got.len(), 2);
+    let ev0 = got.iter().find(|e| e.worker == w0).expect("w0 report");
+    assert_eq!(ev0.dp_rank, 0);
+    assert_eq!(ev0.row.waiting_uncached_tokens, 400);
+    assert_eq!(ev0.row.live_rate, 1200);
+    assert_eq!(ev0.row.report_age_ms, 0);
+    assert_eq!(ev0.sampled_at_micros, store.micros(t0));
+    assert_eq!(ev0.held_signal, Some((77.0, store.micros(t0))));
+    assert!(!ev0.unnamed);
+
+    let ev1 = got.iter().find(|e| e.worker == w1).expect("w1 report");
+    assert_eq!(ev1.dp_rank, 1);
+    assert_eq!(ev1.row.waiting_uncached_tokens, 900);
+    assert_eq!(ev1.row.live_rate, 0);
+    assert_eq!(
+        ev1.sampled_at_micros,
+        store.micros(t0 + Duration::from_millis(1))
+    );
+    assert_eq!(
+        ev1.held_signal,
+        Some((33.0, store.micros(t0 + Duration::from_millis(1))))
+    );
+
+    // Re-publishing identical samples must not duplicate delivery; updating w0 alone delivers w0.
+    tx.send_replace(Arc::clone(&s1));
+    let t1 = t0 + Duration::from_millis(10);
+    let s2 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://k0:8000".to_owned(),
+            load_report(t1, 888, 1500.0, 0, Some(99.0)),
+        ),
+        (
+            "http://k1:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(1), 900, 1200.0, 1, Some(33.0)),
+        ),
+    ]);
+    tx.send_replace(s2);
+    let updated = inbox.wait_for_len(1).await;
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].worker, w0);
+    assert_eq!(updated[0].row.waiting_uncached_tokens, 888);
+    assert_eq!(updated[0].held_signal, Some((99.0, store.micros(t1))));
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
+}
+
+#[tokio::test]
+async fn keeps_loads_stage_tracks_worker_additions_replacements_and_removals() {
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let inbox = Arc::new(KeeperInbox::default());
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), false, false))
+        .expect("apply keeper spec");
+
+    let w0 = register_worker(&store, &objects, "http://m0:8000", Role::Single, 0, 1, 1);
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://m0:8000".to_owned(),
+            load_report(t0, 111, 500.0, 0, None),
+        ),
+        (
+            "http://m1:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(1), 222, 500.0, 0, None),
+        ),
+    ]);
+    let (tx, rx) = watch::channel(Arc::clone(&s1));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+
+    let initial = inbox.wait_for_len(1).await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].worker, w0);
+    assert!(initial[0].unnamed);
+
+    // Adding w1 delivers its report from the standing snapshot without a new load publication.
+    let w1 = register_worker(&store, &objects, "http://m1:8000", Role::Single, 0, 1, 1);
+    let added = inbox.wait_for_len(1).await;
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].worker, w1);
+    assert_eq!(added[0].row.waiting_uncached_tokens, 222);
+
+    // Replacing w0 with a new incarnation mints a new id and delivers its report.
+    let w0_replaced = register_worker(&store, &objects, "http://m0:8000", Role::Single, 0, 1, 2);
+    assert_ne!(w0_replaced, w0);
+    let replaced = inbox.wait_for_len(1).await;
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].worker, w0_replaced);
+
+    // Patching w0_replaced in place rebuilds its worker object and re-delivers its report.
+    let rev0 = objects
+        .read_row(w0_replaced)
+        .expect("w0_replaced row")
+        .revision;
+    assert!(objects
+        .patch(&store, w0_replaced, WorkerPatch::default(), rev0)
+        .is_some());
+    let patched = inbox.wait_for_len(1).await;
+    assert_eq!(patched.len(), 1);
+    assert_eq!(patched[0].worker, w0_replaced);
+
+    // Removing w1 stops future reports for w1, and churn does not break live delivery.
+    let rev1 = objects.read_row(w1).expect("w1 row").revision;
+    assert!(objects.remove(&store, w1, rev1).is_some());
+    for i in 0..16u16 {
+        let url = format!("http://churn-{i}:8000");
+        let id = register_worker(&store, &objects, &url, Role::Single, 0, 1, 1);
+        let rev = objects.read_row(id).expect("churn row").revision;
+        assert!(objects.remove(&store, id, rev).is_some());
+    }
+    let t1 = t0 + Duration::from_millis(20);
+    let s2 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://m0:8000".to_owned(),
+            load_report(t1, 333, 500.0, 0, None),
+        ),
+        (
+            "http://m1:8000".to_owned(),
+            load_report(t1, 444, 500.0, 0, None),
+        ),
+    ]);
+    tx.send_replace(s2);
+    let after_remove = inbox.wait_for_len(1).await;
+    assert_eq!(after_remove.len(), 1);
+    assert_eq!(after_remove[0].worker, w0_replaced);
+    assert_eq!(after_remove[0].row.waiting_uncached_tokens, 333);
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
+}
+
+#[tokio::test]
+async fn keeps_loads_stage_receives_reports_across_spec_reloads() {
+    use crate::{document::spec::PolicySpec, service::controller::decision_slots::tests::holder};
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let mut doc1 = PolicySpec::preset("random").expect("random preset");
+    doc1.generation = 1;
+    store
+        .apply(AppliedSpec::validate(&doc1).expect("valid random"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://r0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://r1:8000", Role::Single, 0, 1, 1);
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://r0:8000".to_owned(),
+            load_report(t0, 10, 500.0, 0, None),
+        ),
+        (
+            "http://r1:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(1), 20, 500.0, 0, None),
+        ),
+    ]);
+    tx.send_replace(s1);
+    tokio::task::yield_now().await;
+
+    // Reload from keeps_loads=false to keeps_loads=true delivers the standing snapshot immediately.
+    let inbox2 = Arc::new(KeeperInbox::default());
+    store
+        .apply(keeper_spec(2, Arc::clone(&inbox2), false, false))
+        .expect("apply gen 2");
+    let mut got2 = inbox2.wait_for_len(2).await;
+    got2.sort_by_key(|ev| ev.worker);
+    assert_eq!(
+        got2.iter()
+            .map(|e| (e.worker, e.row.waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        {
+            let mut want = vec![(w0, 10), (w1, 20)];
+            want.sort_by_key(|(w, _)| *w);
+            want
+        }
+    );
+
+    // Reload from keeps_loads=true to a new keeps_loads=true stage re-delivers to the new stage.
+    let inbox3 = Arc::new(KeeperInbox::default());
+    store
+        .apply(keeper_spec(3, Arc::clone(&inbox3), false, false))
+        .expect("apply gen 3");
+    let got3 = inbox3.wait_for_len(2).await;
+    assert_eq!(got3.len(), 2);
+
+    let t1 = t0 + Duration::from_millis(10);
+    let s2 = LoadSnapshot::from_loads_for_test(vec![(
+        "http://r0:8000".to_owned(),
+        load_report(t1, 55, 500.0, 0, None),
+    )]);
+    tx.send_replace(s2);
+    let next3 = inbox3.wait_for_len(1).await;
+    assert_eq!(next3[0].worker, w0);
+    assert_eq!(next3[0].row.waiting_uncached_tokens, 55);
+    assert!(
+        inbox2.take().is_empty(),
+        "retired gen 2 stage hears no more"
+    );
+
+    // Reload back to keeps_loads=false stops deliveries.
+    let mut doc4 = PolicySpec::preset("random").expect("random preset");
+    doc4.generation = 4;
+    store
+        .apply(AppliedSpec::validate(&doc4).expect("valid gen 4"))
+        .expect("apply gen 4");
+    let t2 = t1 + Duration::from_millis(10);
+    tx.send_replace(LoadSnapshot::from_loads_for_test(vec![(
+        "http://r0:8000".to_owned(),
+        load_report(t2, 99, 500.0, 0, None),
+    )]));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        inbox3.take().is_empty(),
+        "retired gen 3 stage hears no more"
+    );
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
+}
+
+#[tokio::test]
+async fn keeps_loads_stage_panic_is_isolated_and_counted_as_upkeep_fault() {
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let inbox = Arc::new(KeeperInbox::default());
+    let w0 = register_worker(&store, &objects, "http://p0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://p1:8000", Role::Single, 0, 1, 1);
+    inbox.panic_on.store(w0.0, Ordering::Relaxed);
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), false, true))
+        .expect("apply keeper spec with panicker");
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://p0:8000".to_owned(),
+            load_report(t0, 100, 500.0, 0, None),
+        ),
+        (
+            "http://p1:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(1), 200, 500.0, 0, None),
+        ),
+    ]);
+    tx.send_replace(Arc::clone(&s1));
+    let got = inbox.wait_for_len(2).await;
+    assert_eq!(got.len(), 2, "stage behind panicking stage hears both");
+    assert!(got.iter().any(|ev| ev.worker == w0));
+    assert!(got.iter().any(|ev| ev.worker == w1));
+    assert_eq!(inbox.panicker_ok.load(Ordering::Relaxed), 1);
+    assert_eq!(store.with_snapshot(|w| w.applied().faults().upkeep), 1);
+
+    // Same sample does not re-trigger the panic; a newer sample for w0 triggers once more.
+    tx.send_replace(s1);
+    let t1 = t0 + Duration::from_millis(10);
+    tx.send_replace(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://p0:8000".to_owned(),
+            load_report(t1, 300, 500.0, 0, None),
+        ),
+        (
+            "http://p1:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(1), 200, 500.0, 0, None),
+        ),
+    ]));
+    let got2 = inbox.wait_for_len(1).await;
+    assert_eq!(got2[0].worker, w0);
+    assert_eq!(got2[0].row.waiting_uncached_tokens, 300);
+    assert_eq!(store.with_snapshot(|w| w.applied().faults().upkeep), 2);
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine survived panics");
+}
+
+struct SilentSink;
+impl LoadSink for SilentSink {
+    fn record(&self, _: &Arc<dyn Worker>, _: i32, _: &WorkerLoadResponse, _: Instant, _: Instant) {}
+    fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+        PollMode::Suppressed
+    }
+    fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+        PolledRanks::default()
+    }
+    fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+        Vec::new()
+    }
+    fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+    fn forget(&self, _: &Arc<dyn Worker>) {}
+    fn reset(&self) {}
+}
+
+struct WaitingSample(i32);
+impl LoadRecord for WaitingSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_uncached_tokens: self.0,
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        0
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn keeps_loads_applies_incremental_deltas_bounds_churn_and_skips_stock_specs() {
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    use crate::{document::spec::PolicySpec, service::controller::decision_slots::tests::holder};
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let mut stock = PolicySpec::preset("random").expect("random preset");
+    stock.generation = 1;
+    store
+        .apply(AppliedSpec::validate(&stock).expect("valid random"))
+        .expect("apply stock");
+    let mut ids = Vec::new();
+    for i in 0..4u16 {
+        ids.push(register_worker(
+            &store,
+            &objects,
+            &format!("http://inc-{i}:8000"),
+            Role::Single,
+            0,
+            1,
+            1,
+        ));
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let gens = store.generations();
+    let mut told = ToldLoads::default();
+    let t0 = Instant::now();
+    for &id in &ids {
+        let w = objects.object_of(id).expect("worker");
+        monitor.apply_pushed_load(&w, 0, &WaitingSample(10), t0);
+    }
+    monitor.flush_pushed_for_test();
+    told.tell_keepers(
+        (&store, &objects, &gens),
+        &monitor.load_snapshot(),
+        Vec::new(),
+        false,
+    );
+    assert_eq!(told.generation, 0, "stock spec tracks zero keeper state");
+    assert!(told.delivered.is_empty());
+    assert!(told.events.is_none());
+
+    let inbox = Arc::new(KeeperInbox::default());
+    store
+        .apply(keeper_spec(2, Arc::clone(&inbox), false, false))
+        .expect("apply keeper gen 2");
+    told.tell_keepers(
+        (&store, &objects, &gens),
+        &monitor.load_snapshot(),
+        Vec::new(),
+        false,
+    );
+    assert_eq!(inbox.take().len(), 4);
+    assert_eq!(told.delivered.len(), 4);
+
+    // Single-worker incremental delta delivers only worker 0.
+    let t1 = t0 + Duration::from_millis(10);
+    let w0 = objects.object_of(ids[0]).expect("w0");
+    monitor.apply_pushed_load(&w0, 0, &WaitingSample(25), t1);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    assert!(snap.changed_since(told.cursor).is_some());
+    told.tell_keepers((&store, &objects, &gens), &snap, Vec::new(), false);
+    let delta = inbox.take();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].worker, ids[0]);
+    assert_eq!(delta[0].row.waiting_uncached_tokens, 25);
+
+    // Churn 80 temporary workers and verify ToldLoads stays bounded by live workers.
+    for i in 0..80u16 {
+        let id = register_worker(
+            &store,
+            &objects,
+            &format!("http://tmp-{i}:8000"),
+            Role::Single,
+            0,
+            1,
+            1,
+        );
+        let rev = objects.read_row(id).expect("tmp row").revision;
+        assert!(objects.remove(&store, id, rev).is_some());
+    }
+    let t2 = t1 + Duration::from_millis(10);
+    // Outrun DELTA_HISTORY (8) to exercise the fallback full scan.
+    for step in 0..10u64 {
+        let w = objects.object_of(ids[1]).expect("w1");
+        monitor.apply_pushed_load(
+            &w,
+            0,
+            &WaitingSample(30 + step as i32),
+            t2 + Duration::from_millis(step),
+        );
+        monitor.flush_pushed_for_test();
+    }
+    let snap = monitor.load_snapshot();
+    assert!(snap.changed_since(told.cursor).is_none());
+    told.tell_keepers((&store, &objects, &gens), &snap, Vec::new(), false);
+    let after = inbox.take();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].worker, ids[1]);
+    assert_eq!(after[0].row.waiting_uncached_tokens, 39);
+    assert_eq!(told.delivered.len(), 4);
+}
+
+#[tokio::test]
+async fn keeps_loads_checks_worker_incarnation_and_delivers_retained_busy_reports() {
+    use smg_worker::{
+        load::monitor::poll_group_once_for_test,
+        worker::{
+            ConnectionMode, LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerGroupKey,
+            WorkerType,
+        },
+    };
+
+    use crate::{
+        engine::view::WireModes,
+        service::controller::decision_slots::tests::{holder, written_ready},
+        store::WorkerFacts,
+        worker_host::load_monitor,
+    };
+
+    struct BusySample(i32);
+    impl LoadRecord for BusySample {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: self.0,
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            0
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let inbox1 = Arc::new(KeeperInbox::default());
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox1), false, false))
+        .expect("apply keeper gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://rep:8000", Role::Single, 0, 1, 1);
+    let w0_obj = objects.object_of(w0).expect("w0 handle");
+    let probe = register_worker(&store, &objects, "http://probe:8000", Role::Single, 0, 1, 1);
+    let probe_obj = objects.object_of(probe).expect("probe handle");
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(
+            "http://rep:8000".to_owned(),
+            load_report(t0, 500, 100.0, 0, None),
+        )],
+        |_| Some(Arc::clone(&w0_obj)),
+    );
+    tx.send_replace(s1);
+    let first = inbox1.wait_for_len(1).await;
+    assert_eq!(first[0].worker, w0);
+    assert_eq!(first[0].row.waiting_uncached_tokens, 500);
+
+    // Replace w0 at the same URL; the predecessor's report must NOT be delivered to w0_new.
+    let w0_new = register_worker(&store, &objects, "http://rep:8000", Role::Single, 0, 1, 2);
+    assert_ne!(w0_new, w0);
+    let w0_new_obj = objects.object_of(w0_new).expect("w0_new handle");
+
+    let t1 = t0 + Duration::from_millis(10);
+    let s2 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://rep:8000".to_owned(),
+                load_report(t0, 500, 100.0, 0, None),
+            ),
+            (
+                "http://probe:8000".to_owned(),
+                load_report(t1, 111, 100.0, 0, None),
+            ),
+        ],
+        |url| {
+            if url == "http://rep:8000" {
+                Some(Arc::clone(&w0_obj))
+            } else {
+                Some(Arc::clone(&probe_obj))
+            }
+        },
+    );
+    tx.send_replace(s2);
+    let mut seen = Vec::new();
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    while !seen.iter().any(|ev: &ToldEvent| ev.worker == probe) {
+        let batch = tokio::time::timeout_at(deadline, inbox1.wait_for_len(1))
+            .await
+            .expect("probe report delivered");
+        seen.extend(batch);
+    }
+    assert!(
+        !seen.iter().any(|ev| ev.worker == w0_new),
+        "replacement worker must not receive predecessor load report: {seen:?}"
+    );
+
+    // Once w0_new publishes its own report, keepers receive it.
+    let t2 = t1 + Duration::from_millis(10);
+    let s3 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(
+            "http://rep:8000".to_owned(),
+            load_report(t2, 777, 100.0, 0, None),
+        )],
+        |_| Some(Arc::clone(&w0_new_obj)),
+    );
+    tx.send_replace(s3);
+    let own = inbox1.wait_for_len(1).await;
+    assert_eq!(own[0].worker, w0_new);
+    assert_eq!(own[0].row.waiting_uncached_tokens, 777);
+
+    // Retained busy report after a failed poll must still be delivered to a fresh keeper.
+    let busy_url = "grpc://127.0.0.1:1";
+    let w_busy = written_ready(
+        &store,
+        &objects,
+        WorkerFacts {
+            key: busy_url.to_owned(),
+            engine: busy_url.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            models: vec!["busy-model".to_owned()],
+            dp_rank: 0,
+            dp_size: 1,
+            ..WorkerFacts::default()
+        },
+    );
+    let w_busy_obj = objects.object_of(w_busy).expect("busy handle");
+    let interval = Duration::from_secs(1);
+    let monitor = load_monitor(&objects, interval);
+    monitor.apply_pushed_load(&w_busy_obj, 0, &BusySample(42), t2);
+    monitor.flush_pushed_for_test();
+    let group = WorkerGroupKey {
+        model_id: "busy-model".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    poll_group_once_for_test(&monitor, &group, interval, t2 + 2 * interval).await;
+    let retained = monitor.load_snapshot();
+    assert!(
+        retained.report(busy_url).is_none(),
+        "failed poll clears live report"
+    );
+    assert!(
+        retained.report_or_kept_for_worker(&w_busy_obj).is_some(),
+        "busy report stays retained for scoring"
+    );
+
+    let inbox2 = Arc::new(KeeperInbox::default());
+    tx.send_replace(retained);
+    store
+        .apply(keeper_spec(2, Arc::clone(&inbox2), false, false))
+        .expect("apply keeper gen 2");
+    let got_busy = inbox2.wait_for_len(1).await;
+    assert_eq!(got_busy[0].worker, w_busy);
+    assert_eq!(got_busy[0].row.waiting_uncached_tokens, 42);
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
+}
+
+#[tokio::test]
+async fn kept_loads_fence_refuses_stale_keep_isolates_reads_by_generation_and_clears_on_reload() {
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+    };
+
+    let least_and_keeper = |generation: u64, inbox: Arc<KeeperInbox>| {
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .scorer("keeper", move || {
+                Box::new(TestKeeper {
+                    name: "keeper",
+                    inbox: Arc::clone(&inbox),
+                    column: None,
+                    panics: false,
+                })
+            })
+            .expect("free scorer name");
+        let raw = format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "generation": {generation},
+                "profiles": {{ "p": {{
+                    "score": [{{ "least-load": {{ "weight": 8 }} }}, "keeper"],
+                    "pick": "best"
+                }} }},
+                "bindings": [{{ "profile": "p" }}]
+            }}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&raw).expect("valid policy json");
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid least-load + keeper spec")
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let w0 = register_worker(&store, &objects, "http://f0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://f1:8000", Role::Single, 0, 1, 1);
+    let w2 = register_worker(&store, &objects, "http://f2:8000", Role::Single, 0, 1, 1);
+    // Give w1 high local in-flight load so without a kept load snapshot least-load never picks w1.
+    let w1_obj = objects.object_of(w1).expect("w1 handle");
+    for _ in 0..10 {
+        w1_obj.increment_load();
+    }
+
+    let decide_on = |world: &StoreSnapshot, req_id: u8| {
+        let req = Checked::new(frame_for("m", req_id, u64::from(req_id))).expect("checked frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let (decision, _) =
+            frame_decision::decide(&store, world, &objects, &taken, &mut frames, &empty, &own)
+                .expect("decision succeeds");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    let inbox1 = Arc::new(KeeperInbox::default());
+    store
+        .apply(least_and_keeper(1, Arc::clone(&inbox1)))
+        .expect("apply gen 1");
+    let snap_gen1 = store.snapshot();
+
+    let inbox2 = Arc::new(KeeperInbox::default());
+    store
+        .apply(least_and_keeper(2, Arc::clone(&inbox2)))
+        .expect("apply gen 2");
+    let snap_gen2 = store.snapshot();
+
+    let w1_idle_snapshot = |at: Instant| {
+        LoadSnapshot::from_loads_for_test(vec![
+            (
+                "http://f0:8000".to_owned(),
+                load_report(at, 900_000, 10.0, 0, None),
+            ),
+            (
+                "http://f1:8000".to_owned(),
+                load_report(at, 0, 10.0, 0, None),
+            ),
+            (
+                "http://f2:8000".to_owned(),
+                load_report(at, 900_000, 10.0, 0, None),
+            ),
+        ])
+    };
+
+    // Stale generation keep must be refused.
+    let t0 = Instant::now();
+    let s1 = w1_idle_snapshot(t0);
+    snap_gen1
+        .front()
+        .keep_loads_if_reads(&s1, objects.list_revision());
+    assert_ne!(
+        decide_on(&snap_gen2, 1),
+        w1,
+        "stale keep from retired generation 1 must not populate kept snapshot"
+    );
+    assert_ne!(
+        decide_on(&snap_gen1, 2),
+        w1,
+        "retired generation 1 sees no kept snapshot after refused keep"
+    );
+
+    // Deliver s2 exclusively to generation 2's keepers and keep it under generation 2.
+    let s2 = w1_idle_snapshot(t0 + Duration::from_millis(10));
+    let (tx, rx) = watch::channel(Arc::clone(&s2));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    let got2 = inbox2.wait_for_len(3).await;
+    assert_eq!(got2.len(), 3);
+    assert!(
+        inbox1.take().is_empty(),
+        "gen 1 keeper never heard gen 2's snapshot"
+    );
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+    drop(tx);
+
+    assert_eq!(
+        decide_on(&snap_gen2, 3),
+        w1,
+        "generation 2 decision reads snapshot kept after telling generation 2's keepers"
+    );
+    assert_ne!(
+        decide_on(&snap_gen1, 4),
+        w1,
+        "in-flight decision on older generation 1 StoreSnapshot must not read generation 2's kept snapshot"
+    );
+
+    // Reloading true -> false clears the kept snapshot.
+    let mut doc3 = PolicySpec::preset("least_load").expect("least_load preset");
+    doc3.generation = 3;
+    store
+        .apply(AppliedSpec::validate(&doc3).expect("valid gen 3"))
+        .expect("apply gen 3");
+    assert_ne!(
+        decide_on(&snap_gen2, 5),
+        w1,
+        "true -> false reload must clear kept snapshot"
+    );
+    let _ = (w0, w2);
+}
+
+#[tokio::test]
+async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keeper() {
+    use std::sync::{atomic::AtomicBool, Condvar, Mutex as StdMutex};
+
+    use crate::{
+        document::spec::PolicySpec, service::controller::decision_slots::tests::holder,
+        stages::StageRegistry, store::memory::seam, tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct Gate {
+        swapped: (StdMutex<bool>, Condvar),
+        proceed: (StdMutex<bool>, Condvar),
+        deferred: Arc<Notify>,
+        deferred_seen: AtomicBool,
+        membership_done: AtomicBool,
+        load_before_membership: AtomicBool,
+        inbox: Arc<KeeperInbox>,
+    }
+
+    #[derive(Debug)]
+    struct GatedKeeper(Arc<Gate>);
+
+    impl Lifecycle for GatedKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if matches!(change, Membership::Snapshot(_)) {
+                self.0.membership_done.store(true, Ordering::Release);
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            if let Signal::Load {
+                worker,
+                dp_rank,
+                row,
+                sampled_at_micros,
+                signals,
+            } = *signal
+            {
+                if !self.0.membership_done.load(Ordering::Acquire) {
+                    self.0.load_before_membership.store(true, Ordering::Release);
+                }
+                self.0.inbox.events.lock().push(ToldEvent {
+                    worker,
+                    dp_rank,
+                    row,
+                    sampled_at_micros,
+                    held_signal: None,
+                    unnamed: signals == ReportSignals::NONE,
+                });
+                self.0.inbox.notify.notify_waiters();
+            }
+        }
+    }
+
+    impl Scorer for GatedKeeper {
+        fn name(&self) -> &'static str {
+            "gated-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let mut doc1 = PolicySpec::preset("random").expect("random preset");
+    doc1.generation = 1;
+    store
+        .apply(AppliedSpec::validate(&doc1).expect("valid gen 1"))
+        .expect("apply gen 1");
+    let w0 = register_worker(&store, &objects, "http://g0:8000", Role::Single, 0, 1, 1);
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_for_test(vec![(
+        "http://g0:8000".to_owned(),
+        load_report(t0, 100, 100.0, 0, None),
+    )]);
+    let (tx, rx) = watch::channel(s1);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let gate = Arc::new(Gate {
+        swapped: (StdMutex::new(false), Condvar::new()),
+        proceed: (StdMutex::new(false), Condvar::new()),
+        deferred: Arc::new(Notify::new()),
+        deferred_seen: AtomicBool::new(false),
+        membership_done: AtomicBool::new(false),
+        load_before_membership: AtomicBool::new(false),
+        inbox: Arc::new(KeeperInbox::default()),
+    });
+    let mut catalog = StageRegistry::builtin();
+    let g_ref = Arc::clone(&gate);
+    catalog
+        .scorer("gated-keeper", move || {
+            Box::new(GatedKeeper(Arc::clone(&g_ref)))
+        })
+        .expect("free name");
+    let doc2: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 2,
+            "profiles": { "p": { "score": ["gated-keeper"], "pick": "best" } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid gen 2 json");
+    let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("valid gen 2");
+
+    let g_defer = Arc::clone(&gate);
+    on_deferred_for_gen(&store, move || {
+        g_defer.deferred_seen.store(true, Ordering::Release);
+        g_defer.deferred.notify_waiters();
+    });
+
+    let apply_store = Arc::clone(&store);
+    let g_swap = Arc::clone(&gate);
+    let applier = std::thread::spawn(move || {
+        seam::on_swapped(move || {
+            {
+                let mut swapped = g_swap.swapped.0.lock().expect("swapped lock");
+                *swapped = true;
+                g_swap.swapped.1.notify_all();
+            }
+            let guard = g_swap.proceed.0.lock().expect("proceed lock");
+            let (_guard, timed_out) = g_swap
+                .proceed
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(2), |ready| !*ready)
+                .expect("proceed wait");
+            assert!(
+                !timed_out.timed_out(),
+                "timed out waiting to release swapped handshake"
+            );
+        });
+        apply_store.apply(spec2).expect("apply gen 2");
+    });
+
+    {
+        let guard = gate.swapped.0.lock().expect("swapped lock");
+        let (_guard, timed_out) = gate
+            .swapped
+            .1
+            .wait_timeout_while(guard, Duration::from_secs(2), |seen| !*seen)
+            .expect("swapped wait");
+        assert!(
+            !timed_out.timed_out(),
+            "timed out waiting for world swap between store/memory.rs:686 and :689"
+        );
+    }
+
+    let s2 = LoadSnapshot::from_loads_for_test(vec![(
+        "http://g0:8000".to_owned(),
+        load_report(t0 + Duration::from_millis(10), 654, 100.0, 0, None),
+    )]);
+    let deferred_wait = gate.deferred.notified();
+    let premature_wait = gate.inbox.notify.notified();
+    tx.send_replace(s2);
+    let waited = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            () = deferred_wait => {}
+            () = premature_wait => {}
+        }
+    })
+    .await;
+
+    {
+        let mut proceed = gate.proceed.0.lock().expect("proceed lock");
+        *proceed = true;
+        gate.proceed.1.notify_all();
+    }
+    applier.join().expect("apply thread joined");
+    assert!(
+        waited.is_ok(),
+        "timed out waiting for s2 pass at swap window"
+    );
+    assert!(
+        !gate.load_before_membership.load(Ordering::Acquire),
+        "newly installed keeper received Signal::Load before initial membership notification finished"
+    );
+    assert!(
+        gate.deferred_seen.load(Ordering::Acquire),
+        "s2 delivery must be deferred while generations < 2 between world swap and tell_built_new"
+    );
+
+    let got = gate.inbox.wait_for_len(1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let extra = gate.inbox.take();
+    assert!(
+        gate.membership_done.load(Ordering::Acquire),
+        "initial membership snapshot must run before replay"
+    );
+    assert!(
+        !gate.load_before_membership.load(Ordering::Acquire),
+        "newly installed keeper received Signal::Load before initial membership notification finished"
+    );
+    assert_eq!(got.len(), 1, "expected exactly one replay: {got:?}");
+    assert!(
+        extra.is_empty(),
+        "expected no duplicate replay after initial delivery: {extra:?}"
+    );
+    assert_eq!(got[0].worker, w0);
+    assert_eq!(got[0].row.waiting_uncached_tokens, 654);
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+}
+
+#[tokio::test]
+async fn keeps_loads_batch_never_delivers_after_membership_removed() {
+    use std::sync::{atomic::AtomicBool, Condvar, Mutex as StdMutex};
+
+    use crate::{
+        document::spec::PolicySpec, service::controller::decision_slots::tests::holder,
+        stages::StageRegistry, tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct RaceState {
+        store: Arc<MemoryStore>,
+        objects: Arc<Objects<Members>>,
+        pair: Mutex<Option<(WorkerId, WorkerId)>>,
+        triggered: AtomicBool,
+        remover: Mutex<Option<std::thread::JoinHandle<()>>>,
+        removed_cv: (StdMutex<bool>, Condvar),
+        log: Mutex<Vec<(WorkerId, &'static str)>>,
+        inbox: Arc<KeeperInbox>,
+    }
+
+    #[derive(Debug)]
+    struct RemovingKeeper(Arc<RaceState>);
+
+    impl Lifecycle for RemovingKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if let Membership::Removed(id) = *change {
+                self.0.log.lock().push((id, "removed"));
+                let mut done = self.0.removed_cv.0.lock().expect("removed lock");
+                *done = true;
+                self.0.removed_cv.1.notify_all();
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            let Signal::Load {
+                worker,
+                dp_rank,
+                row,
+                sampled_at_micros,
+                signals,
+            } = *signal
+            else {
+                return;
+            };
+            self.0.log.lock().push((worker, "load"));
+            if !self.0.triggered.swap(true, Ordering::AcqRel) {
+                if let Some((a, b)) = *self.0.pair.lock() {
+                    let other = if worker == a { b } else { a };
+                    let store = Arc::clone(&self.0.store);
+                    let objects = Arc::clone(&self.0.objects);
+                    let rev = objects.read_row(other).expect("other row").revision;
+                    let handle = std::thread::spawn(move || {
+                        assert!(objects.remove(&store, other, rev).is_some());
+                    });
+                    *self.0.remover.lock() = Some(handle);
+                    // Wait until leave(other) has been published to store.world (never deadlocks).
+                    let start = Instant::now();
+                    while self.0.store.with_snapshot(|w| w.lists(other))
+                        && start.elapsed() < Duration::from_secs(1)
+                    {
+                        std::thread::yield_now();
+                    }
+                    // Give unsynchronized membership removal time to complete before returning.
+                    let guard = self.0.removed_cv.0.lock().expect("removed lock");
+                    let _ = self
+                        .0
+                        .removed_cv
+                        .1
+                        .wait_timeout_while(guard, Duration::from_millis(30), |done| !*done)
+                        .expect("removed wait");
+                }
+            }
+            self.0.inbox.events.lock().push(ToldEvent {
+                worker,
+                dp_rank,
+                row,
+                sampled_at_micros,
+                held_signal: None,
+                unnamed: signals == ReportSignals::NONE,
+            });
+            self.0.inbox.notify.notify_waiters();
+        }
+    }
+
+    impl Scorer for RemovingKeeper {
+        fn name(&self) -> &'static str {
+            "removing-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let state = Arc::new(RaceState {
+        store: Arc::clone(&store),
+        objects: Arc::clone(&objects),
+        pair: Mutex::new(None),
+        triggered: AtomicBool::new(false),
+        remover: Mutex::new(None),
+        removed_cv: (StdMutex::new(false), Condvar::new()),
+        log: Mutex::new(Vec::new()),
+        inbox: Arc::new(KeeperInbox::default()),
+    });
+    let mut catalog = StageRegistry::builtin();
+    let s_ref = Arc::clone(&state);
+    catalog
+        .scorer("removing-keeper", move || {
+            Box::new(RemovingKeeper(Arc::clone(&s_ref)))
+        })
+        .expect("free name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "score": ["removing-keeper"], "pick": "best" } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://rm0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://rm1:8000", Role::Single, 0, 1, 1);
+    *state.pair.lock() = Some((w0, w1));
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let t0 = Instant::now();
+    tx.send_replace(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://rm0:8000".to_owned(),
+            load_report(t0, 100, 100.0, 0, None),
+        ),
+        (
+            "http://rm1:8000".to_owned(),
+            load_report(t0, 200, 100.0, 0, None),
+        ),
+    ]));
+    let first_batch = state.inbox.wait_for_len(1).await;
+    let first = first_batch[0].worker;
+    let first_url = if first == w0 {
+        "http://rm0:8000"
+    } else {
+        "http://rm1:8000"
+    };
+    if let Some(handle) = state.remover.lock().take() {
+        handle.join().expect("remover thread finished");
+    }
+
+    // Deliver one more report to prove the first batch finished and tell_engine stayed live.
+    tx.send_replace(LoadSnapshot::from_loads_for_test(vec![(
+        first_url.to_owned(),
+        load_report(t0 + Duration::from_millis(10), 300, 100.0, 0, None),
+    )]));
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    loop {
+        let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
+            .await
+            .expect("follow-up report delivered");
+        if evs.iter().any(|ev| ev.row.waiting_uncached_tokens == 300) {
+            break;
+        }
+    }
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+
+    let log = state.log.lock().clone();
+    let mut removed = std::collections::HashSet::new();
+    for &(id, kind) in &log {
+        if kind == "removed" {
+            removed.insert(id);
+        } else if kind == "load" {
+            assert!(
+                !removed.contains(&id),
+                "keeper received Signal::Load for {id:?} after Membership::Removed: {log:?}"
+            );
+        }
+    }
+    assert!(!removed.is_empty(), "removal must have occurred: {log:?}");
+}
+
+type BeforeTellHook = Box<dyn FnOnce() + Send>;
+type DeferredHook = Box<dyn FnOnce() + Send>;
+
+static BEFORE_TELL: Mutex<Vec<(WorkerId, BeforeTellHook)>> = Mutex::new(Vec::new());
+static DEFERRED_HOOKS: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
+static BEFORE_DRAIN: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
+
+fn on_before_tell_load(id: WorkerId, hook: impl FnOnce() + Send + 'static) {
+    BEFORE_TELL.lock().push((id, Box::new(hook)));
+}
+
+pub(super) fn before_tell_load(id: WorkerId) {
+    let hook = {
+        let mut hooks = BEFORE_TELL.lock();
+        hooks
+            .iter()
+            .position(|(target, _)| *target == id)
+            .map(|idx| hooks.swap_remove(idx).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn on_deferred_for_gen(store: &MemoryStore, hook: impl FnOnce() + Send + 'static) {
+    let key = std::ptr::from_ref(store).addr();
+    DEFERRED_HOOKS.lock().push((key, Box::new(hook)));
+}
+
+pub(super) fn deferred_for_gen(store: &MemoryStore) {
+    let key = std::ptr::from_ref(store).addr();
+    let hook = {
+        let mut hooks = DEFERRED_HOOKS.lock();
+        hooks
+            .iter()
+            .position(|(target, _)| *target == key)
+            .map(|idx| hooks.swap_remove(idx).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn on_before_drain_events(store: &MemoryStore, hook: impl FnOnce() + Send + 'static) {
+    let key = std::ptr::from_ref(store).addr();
+    BEFORE_DRAIN.lock().push((key, Box::new(hook)));
+}
+
+pub(super) fn before_drain_events(store: &MemoryStore) {
+    let key = std::ptr::from_ref(store).addr();
+    let hook = {
+        let mut hooks = BEFORE_DRAIN.lock();
+        hooks
+            .iter()
+            .position(|(target, _)| *target == key)
+            .map(|idx| hooks.remove(idx).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_removal() {
+    use std::sync::atomic::AtomicBool;
+
+    use tokio::sync::oneshot;
+
+    use crate::{
+        document::spec::PolicySpec, service::controller::decision_slots::tests::holder,
+        stages::StageRegistry, tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct State {
+        store: Arc<MemoryStore>,
+        objects: Arc<Objects<Members>>,
+        workers: Mutex<Option<[(WorkerId, u64); 2]>>,
+        triggered: AtomicBool,
+        remover: Mutex<Option<std::thread::JoinHandle<()>>>,
+        read_tx: Mutex<Option<oneshot::Sender<Option<WorkerId>>>>,
+        log: Mutex<Vec<(WorkerId, &'static str)>>,
+        inbox: Arc<KeeperInbox>,
+    }
+
+    #[derive(Debug)]
+    struct ReadRowKeeper(Arc<State>);
+
+    impl Lifecycle for ReadRowKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if let Membership::Removed(id) = *change {
+                self.0.log.lock().push((id, "removed"));
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            let Signal::Load {
+                worker,
+                dp_rank,
+                row,
+                sampled_at_micros,
+                signals,
+            } = *signal
+            else {
+                return;
+            };
+            self.0.log.lock().push((worker, "load"));
+            if !self.0.triggered.swap(true, Ordering::AcqRel) {
+                if let Some([(a, a_rev), (b, b_rev)]) = *self.0.workers.lock() {
+                    let (other, other_rev) = if worker == a { (b, b_rev) } else { (a, a_rev) };
+                    let store = Arc::clone(&self.0.store);
+                    let objects = Arc::clone(&self.0.objects);
+                    let handle = std::thread::spawn(move || {
+                        assert!(objects.remove(&store, other, other_rev).is_some());
+                    });
+                    *self.0.remover.lock() = Some(handle);
+                    let start = Instant::now();
+                    while self.0.store.with_snapshot(|w| w.lists(other))
+                        && start.elapsed() < Duration::from_secs(1)
+                    {
+                        std::thread::yield_now();
+                    }
+                    // Remover now holds `turn` (or has already released it after enqueueing).
+                    let seen = self.0.objects.read_row(worker).map(|r| r.id);
+                    if let Some(tx) = self.0.read_tx.lock().take() {
+                        let _ = tx.send(seen);
+                    }
+                }
+            }
+            self.0.inbox.events.lock().push(ToldEvent {
+                worker,
+                dp_rank,
+                row,
+                sampled_at_micros,
+                held_signal: None,
+                unnamed: signals == ReportSignals::NONE,
+            });
+            self.0.inbox.notify.notify_waiters();
+        }
+    }
+
+    impl Scorer for ReadRowKeeper {
+        fn name(&self) -> &'static str {
+            "read-row-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (read_tx, read_rx) = oneshot::channel();
+    let state = Arc::new(State {
+        store: Arc::clone(&store),
+        objects: Arc::clone(&objects),
+        workers: Mutex::new(None),
+        triggered: AtomicBool::new(false),
+        remover: Mutex::new(None),
+        read_tx: Mutex::new(Some(read_tx)),
+        log: Mutex::new(Vec::new()),
+        inbox: Arc::new(KeeperInbox::default()),
+    });
+    let mut catalog = StageRegistry::builtin();
+    let s_ref = Arc::clone(&state);
+    catalog
+        .scorer("read-row-keeper", move || {
+            Box::new(ReadRowKeeper(Arc::clone(&s_ref)))
+        })
+        .expect("free name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "score": ["read-row-keeper"], "pick": "best" } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://dl0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://dl1:8000", Role::Single, 0, 1, 1);
+    let r0 = objects.read_row(w0).expect("w0 row").revision;
+    let r1 = objects.read_row(w1).expect("w1 row").revision;
+    *state.workers.lock() = Some([(w0, r0), (w1, r1)]);
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let t0 = Instant::now();
+    tx.send_replace(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://dl0:8000".to_owned(),
+            load_report(t0, 100, 100.0, 0, None),
+        ),
+        (
+            "http://dl1:8000".to_owned(),
+            load_report(t0, 200, 100.0, 0, None),
+        ),
+    ]));
+
+    let read_id = tokio::time::timeout(Duration::from_millis(500), read_rx)
+        .await
+        .expect(
+            "keeper on_signal calling Objects::read_row deadlocked with concurrent Objects::remove",
+        )
+        .expect("read_row result sent");
+    let first = read_id.expect("standing worker row readable inside on_signal");
+    let first_url = if first == w0 {
+        "http://dl0:8000"
+    } else {
+        "http://dl1:8000"
+    };
+
+    if let Some(handle) = state.remover.lock().take() {
+        handle.join().expect("remover thread finished");
+    }
+
+    tx.send_replace(LoadSnapshot::from_loads_for_test(vec![(
+        first_url.to_owned(),
+        load_report(t0 + Duration::from_millis(10), 333, 100.0, 0, None),
+    )]));
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    loop {
+        let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
+            .await
+            .expect("follow-up report delivered");
+        if evs.iter().any(|ev| ev.row.waiting_uncached_tokens == 333) {
+            break;
+        }
+    }
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+
+    let log = state.log.lock().clone();
+    let mut removed = std::collections::HashSet::new();
+    for &(id, kind) in &log {
+        if kind == "removed" {
+            removed.insert(id);
+        } else if kind == "load" {
+            assert!(
+                !removed.contains(&id),
+                "keeper received Signal::Load for {id:?} after Membership::Removed: {log:?}"
+            );
+        }
+    }
+    assert!(!removed.is_empty(), "removal must have occurred: {log:?}");
+}
+
+#[tokio::test]
+async fn keeps_loads_in_place_resize_never_delivers_old_object_after_membership_resized() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::WireModes,
+        service::controller::decision_slots::tests::holder,
+        stages::StageRegistry,
+        store::{MembershipChange, Registrant, WorkerFacts},
+        tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct ResizeState {
+        log: Mutex<Vec<(WorkerId, &'static str, u32)>>,
+        inbox: Arc<KeeperInbox>,
+    }
+
+    #[derive(Debug)]
+    struct ResizeKeeper(Arc<ResizeState>);
+
+    impl Lifecycle for ResizeKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if let Membership::Resized(id) = *change {
+                self.0.log.lock().push((id, "resized", 0));
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            if let Signal::Load {
+                worker,
+                dp_rank,
+                row,
+                sampled_at_micros,
+                signals,
+            } = *signal
+            {
+                self.0
+                    .log
+                    .lock()
+                    .push((worker, "load", row.waiting_uncached_tokens));
+                self.0.inbox.events.lock().push(ToldEvent {
+                    worker,
+                    dp_rank,
+                    row,
+                    sampled_at_micros,
+                    held_signal: None,
+                    unnamed: signals == ReportSignals::NONE,
+                });
+                self.0.inbox.notify.notify_waiters();
+            }
+        }
+    }
+
+    impl Scorer for ResizeKeeper {
+        fn name(&self) -> &'static str {
+            "resize-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let state = Arc::new(ResizeState {
+        log: Mutex::new(Vec::new()),
+        inbox: Arc::new(KeeperInbox::default()),
+    });
+    let mut catalog = StageRegistry::builtin();
+    let s_ref = Arc::clone(&state);
+    catalog
+        .scorer("resize-keeper", move || {
+            Box::new(ResizeKeeper(Arc::clone(&s_ref)))
+        })
+        .expect("free name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "score": ["resize-keeper"], "pick": "best" } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://rs0:8000", Role::Single, 0, 2, 1);
+    let probe = register_worker(
+        &store,
+        &objects,
+        "http://rs-probe:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+    let w0_old = objects.object_of(w0).expect("w0 old handle");
+    let probe_obj = objects.object_of(probe).expect("probe handle");
+
+    // Resize w0 in place between `row_standing` and `tell_load` while `deliver_worker` holds `w0_old`.
+    let resize_store = Arc::clone(&store);
+    let resize_objects = Arc::clone(&objects);
+    on_before_tell_load(w0, move || {
+        let change = resize_objects.upsert(
+            &resize_store,
+            WorkerFacts {
+                key: "http://rs0:8000".to_owned(),
+                engine: "http://rs0:8000".to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::HTTP,
+                models: vec!["m".to_owned()],
+                dp_rank: 0,
+                dp_size: 4,
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        );
+        assert_eq!(change, Some(MembershipChange::Resized { id: w0 }));
+    });
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://rs0:8000".to_owned(),
+                load_report(t0, 321, 100.0, 0, None),
+            ),
+            (
+                "http://rs-probe:8000".to_owned(),
+                load_report(t0, 111, 100.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://rs0:8000" => Some(Arc::clone(&w0_old)),
+            "http://rs-probe:8000" => Some(Arc::clone(&probe_obj)),
+            _ => None,
+        },
+    );
+    tx.send_replace(s1);
+
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    loop {
+        let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
+            .await
+            .expect("probe report delivered");
+        if evs.iter().any(|ev| ev.worker == probe) {
+            break;
+        }
+    }
+
+    let log = state.log.lock().clone();
+    let resized_at = log
+        .iter()
+        .position(|&(id, kind, _)| id == w0 && kind == "resized")
+        .expect("Membership::Resized must have been delivered");
+    let stale_after = log[resized_at + 1..]
+        .iter()
+        .any(|&(id, kind, tokens)| id == w0 && kind == "load" && tokens == 321);
+    assert!(
+        !stale_after,
+        "old worker object report (321) must not be delivered after Membership::Resized: {log:?}"
+    );
+
+    // Once the resized object publishes its own report, keepers receive it.
+    let w0_new = objects.object_of(w0).expect("w0 new handle");
+    assert!(!Arc::ptr_eq(&w0_old, &w0_new));
+    let s2 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(
+            "http://rs0:8000".to_owned(),
+            load_report(t0 + Duration::from_millis(10), 654, 100.0, 0, None),
+        )],
+        |_| Some(Arc::clone(&w0_new)),
+    );
+    tx.send_replace(s2);
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    loop {
+        let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
+            .await
+            .expect("new resized worker report delivered");
+        if evs
+            .iter()
+            .any(|ev| ev.worker == w0 && ev.row.waiting_uncached_tokens == 654)
+        {
+            break;
+        }
+    }
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_list_revision() {
+    use std::{collections::BTreeMap, sync::mpsc};
+
+    use tokio::sync::oneshot;
+
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://lr0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://lr1:8000", Role::Single, 0, 1, 1);
+    let w2 = register_worker(&store, &objects, "http://lr2:8000", Role::Single, 0, 1, 1);
+
+    let a_obj = objects.object_of(w0).expect("w0 A handle");
+    let w1_obj = objects.object_of(w1).expect("w1 handle");
+    let w2_obj = objects.object_of(w2).expect("w2 handle");
+    // High in-flight load on w0 and w2 ensures least-load picks w1 when no kept snapshot is read.
+    for _ in 0..10 {
+        a_obj.increment_load();
+        w2_obj.increment_load();
+    }
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let decide_once = |store: &Arc<MemoryStore>, objects: &Arc<Objects<Members>>, req_id: u8| {
+        let world = store.snapshot();
+        let req = Checked::new(frame_for("m", req_id, u64::from(req_id))).expect("checked frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let (decision, _) =
+            frame_decision::decide(store, &world, objects, &taken, &mut frames, &empty, &own)
+                .expect("decision succeeds");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    let (pinned_tx, pinned_rx) = oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let d_store = Arc::clone(&store);
+    let d_objects = Arc::clone(&objects);
+    let in_flight = tokio::task::spawn_blocking(move || {
+        frame_decision::tests::on_pinned_generation(move || {
+            let _ = pinned_tx.send(());
+            resume_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("resume signal");
+        });
+        decide_once(&d_store, &d_objects, 1)
+    });
+
+    pinned_rx.await.expect("decision pinned worker list A");
+
+    // Replace A with B in place while the decision is paused between pinning A and reading kept loads.
+    let w0_rev = objects.read_row(w0).expect("w0 row").revision;
+    let mut labels = BTreeMap::new();
+    labels.insert("gen".to_owned(), "b".to_owned());
+    assert!(objects
+        .patch(
+            &store,
+            w0,
+            WorkerPatch {
+                labels: Some(labels),
+                ..WorkerPatch::default()
+            },
+            w0_rev,
+        )
+        .is_some());
+    let b_obj = objects.object_of(w0).expect("w0 B handle");
+    assert!(!Arc::ptr_eq(&a_obj, &b_obj));
+
+    // Publish an A-sourced idle report for w0 alongside busy reports for w1 and w2.
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://lr0:8000".to_owned(),
+                load_report(t0, 0, 10.0, 0, None),
+            ),
+            (
+                "http://lr1:8000".to_owned(),
+                load_report(t0, 900_000, 10.0, 0, None),
+            ),
+            (
+                "http://lr2:8000".to_owned(),
+                load_report(t0, 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://lr0:8000" => Some(Arc::clone(&a_obj)),
+            "http://lr1:8000" => Some(Arc::clone(&w1_obj)),
+            "http://lr2:8000" => Some(Arc::clone(&w2_obj)),
+            _ => None,
+        },
+    );
+    tx.send_replace(s1);
+
+    let mut seen = Vec::new();
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    while !(seen.iter().any(|ev: &ToldEvent| ev.worker == w1)
+        && seen.iter().any(|ev: &ToldEvent| ev.worker == w2))
+    {
+        let batch = tokio::time::timeout_at(deadline, inbox.wait_for_len(1))
+            .await
+            .expect("w1 and w2 reports delivered");
+        seen.extend(batch);
+    }
+    // Give `keep_loads_if_reads` a moment to complete after the last `on_signal` in the batch.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !seen.iter().any(|ev| ev.worker == w0),
+        "keeper must not have received A-sourced report for replaced worker B: {seen:?}"
+    );
+
+    resume_tx.send(()).expect("resume in-flight decision");
+    let picked = in_flight.await.expect("in-flight decision finished");
+    assert_ne!(
+        picked, w0,
+        "in-flight decision pinning worker A must not score A's untold report after A->B replacement"
+    );
+
+    // Once B's own idle report is delivered at the current list revision, decisions route to w0.
+    let s2 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://lr0:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 0, 10.0, 0, None),
+            ),
+            (
+                "http://lr1:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 900_000, 10.0, 0, None),
+            ),
+            (
+                "http://lr2:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://lr0:8000" => Some(Arc::clone(&b_obj)),
+            "http://lr1:8000" => Some(Arc::clone(&w1_obj)),
+            "http://lr2:8000" => Some(Arc::clone(&w2_obj)),
+            _ => None,
+        },
+    );
+    tx.send_replace(s2);
+    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    loop {
+        let evs = tokio::time::timeout_at(deadline, inbox.wait_for_len(1))
+            .await
+            .expect("B's own report delivered");
+        if evs.iter().any(|ev| ev.worker == w0) {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        decide_once(&store, &objects, 2),
+        w0,
+        "decision at current list revision reads B's delivered report"
+    );
+
+    // Removing an unrelated worker advances list revision and re-tags the kept snapshot.
+    let w2_rev = objects.read_row(w2).expect("w2 row").revision;
+    assert!(objects.remove(&store, w2, w2_rev).is_some());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        decide_once(&store, &objects, 3),
+        w0,
+        "decision after unrelated removal still reads re-tagged kept snapshot"
+    );
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+}
+
+#[tokio::test]
+async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snapshot() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://br0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://br1:8000", Role::Single, 0, 1, 1);
+    let w0_obj = objects.object_of(w0).expect("w0 handle");
+    for _ in 0..10 {
+        w0_obj.increment_load();
+    }
+
+    let t0 = Instant::now();
+    let s0 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://br0:8000".to_owned(),
+            load_report(t0, 900_000, 10.0, 0, None),
+        ),
+        (
+            "http://br1:8000".to_owned(),
+            load_report(t0, 0, 100.0, 0, None),
+        ),
+    ]);
+    let (tx, rx) = watch::channel(s0);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), inbox.wait_for_len(2))
+        .await
+        .expect("initial snapshot delivered");
+
+    let decide_once = |store: &Arc<MemoryStore>, objects: &Arc<Objects<Members>>, req_id: u8| {
+        let world = store.snapshot();
+        let req = Checked::new(frame_for("m", req_id, u64::from(req_id))).expect("checked frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let (decision, _) =
+            frame_decision::decide(store, &world, objects, &taken, &mut frames, &empty, &own)
+                .expect("decision succeeds");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    assert_eq!(decide_once(&store, &objects, 1), w1);
+
+    let burst_hits = Arc::new(AtomicUsize::new(0));
+    let burst7_id = Arc::new(Mutex::new(None));
+    let t1 = t0 + Duration::from_millis(10);
+    let mut loads = vec![
+        (
+            "http://br0:8000".to_owned(),
+            load_report(t1, 0, 100.0, 0, None),
+        ),
+        (
+            "http://br1:8000".to_owned(),
+            load_report(t1, 900_000, 10.0, 0, None),
+        ),
+    ];
+    for i in 0..8 {
+        let url = format!("http://burst-{i}:8000");
+        loads.push((url.clone(), load_report(t1, 900_000, 10.0, 0, None)));
+        let h_store = Arc::clone(&store);
+        let h_objects = Arc::clone(&objects);
+        let h_hits = Arc::clone(&burst_hits);
+        let h_burst7 = Arc::clone(&burst7_id);
+        on_before_drain_events(&store, move || {
+            let id = register_worker(&h_store, &h_objects, &url, Role::Single, 0, 1, 1);
+            if i == 7 {
+                *h_burst7.lock() = Some(id);
+            }
+            h_hits.fetch_add(1, Ordering::Release);
+        });
+    }
+
+    tx.send_replace(LoadSnapshot::from_loads_for_test(loads));
+
+    let burst_deadline = TokioInstant::now() + Duration::from_secs(2);
+    while burst_hits.load(Ordering::Acquire) < 8 && TokioInstant::now() < burst_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        burst_hits.load(Ordering::Acquire),
+        8,
+        "all 8 passes must observe a concurrent list revision move before drain_events"
+    );
+
+    let keep_deadline = TokioInstant::now() + Duration::from_millis(300);
+    while decide_once(&store, &objects, 2) != w0 && TokioInstant::now() < keep_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        decide_once(&store, &objects, 2),
+        w0,
+        "tell_engine must retry after 8-pass revision burst and keep snapshot without waiting for next load publication"
+    );
+
+    let burst7 = burst7_id.lock().expect("burst-7 registered");
+    assert!(
+        inbox.events.lock().iter().any(|ev| ev.worker == burst7),
+        "retry full scan must deliver load report for burst-7 whose event was drained on pass 8"
+    );
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+}
+
+#[test]
+fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undelivered_snapshot() {
+    use smg_worker::UNKNOWN_MODEL_ID;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::WireModes,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+        store::{MembershipChange, Registrant, WorkerFacts},
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://out0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://out1:8000", Role::Single, 0, 1, 1);
+    let a_obj = objects.object_of(w0).expect("w0 A handle");
+    let w1_obj = objects.object_of(w1).expect("w1 handle");
+    let w0_obj_id = objects.object(w0).expect("w0 object id");
+    // High in-flight load on w0 ensures least-load picks w1 when no kept snapshot is read.
+    for _ in 0..10 {
+        a_obj.increment_load();
+    }
+
+    let old_world = store.snapshot();
+    let before_replace = objects.registry().global_generation();
+    assert!(
+        !before_replace.is_cut(),
+        "wildcard fleet must start uncut so the decision exercises the outgoing fallback"
+    );
+    let rev_before = objects.list_revision();
+    assert_eq!(rev_before & 1, 0, "quiescent list_revision must be even");
+
+    let (mut told, gens) = (ToldLoads::default(), store.generations());
+
+    let decide_wildcard = |world: &StoreSnapshot, req_id: u8| {
+        let req = Checked::new(frame_for(UNKNOWN_MODEL_ID, req_id, u64::from(req_id)))
+            .expect("checked wildcard frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let (decision, _) =
+            frame_decision::decide(&store, world, &objects, &taken, &mut frames, &empty, &own)
+                .expect("wildcard decision succeeds");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    // Pause same-URL incarnation replacement right after `held.leave(w0)` on `self.unstage`.
+    let staged_guard = objects.lock_staged_for_test();
+    let r_store = Arc::clone(&store);
+    let r_objects = Arc::clone(&objects);
+    let replace = std::thread::spawn(move || {
+        r_objects.upsert(
+            &r_store,
+            WorkerFacts {
+                key: "http://out0:8000".to_owned(),
+                engine: "http://out0:8000".to_owned(),
+                incarnation: 2,
+                role: Role::Single,
+                wire_modes: WireModes::HTTP,
+                models: vec!["m".to_owned()],
+                dp_rank: 0,
+                dp_size: 1,
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+    });
+
+    let leave_deadline = Instant::now() + Duration::from_secs(5);
+    while objects.standing(&w0_obj_id).is_some() {
+        assert!(
+            Instant::now() < leave_deadline,
+            "replacement writer did not leave outgoing row in time"
+        );
+        std::thread::yield_now();
+    }
+    assert!(objects.row_standing_revision(&a_obj).is_none());
+    assert!(
+        Arc::ptr_eq(&objects.registry().global_generation(), &before_replace),
+        "registry fleet publication must still be paused on staged lock"
+    );
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://out0:8000".to_owned(),
+                load_report(t0, 0, 10.0, 0, None),
+            ),
+            (
+                "http://out1:8000".to_owned(),
+                load_report(t0, 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://out0:8000" => Some(Arc::clone(&a_obj)),
+            "http://out1:8000" => Some(Arc::clone(&w1_obj)),
+            _ => None,
+        },
+    );
+    let kept = told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), false);
+    assert!(
+        !kept,
+        "tell_keepers must request a retry while replacement holds list_revision odd"
+    );
+
+    let picked = decide_wildcard(&old_world, 1);
+    assert_eq!(
+        objects.unstated(),
+        0,
+        "wildcard fleet cut must resolve the outgoing worker through outgoing fallback"
+    );
+    assert!(
+        !inbox.events.lock().iter().any(|ev| ev.worker == w0),
+        "keeper must not have received w0's report after held.leave"
+    );
+    assert_ne!(
+        picked, w0,
+        "wildcard decision holding old world with outgoing worker must not score untold load snapshot"
+    );
+    assert_ne!(
+        objects.list_revision() & 1,
+        0,
+        "list_revision must remain odd from held.leave through registry publication"
+    );
+
+    drop(staged_guard);
+    let w_new = match replace.join().expect("replace writer") {
+        Some(MembershipChange::Replaced { old, new }) => {
+            assert_eq!(old, w0);
+            new
+        }
+        other => panic!("expected replacement, got {other:?}"),
+    };
+    let rev_after = objects.list_revision();
+    assert_eq!(rev_after & 1, 0, "list_revision must return even after put");
+    assert!(rev_after > rev_before, "list_revision must advance");
+
+    let new_row = objects.read_row(w_new).expect("replacement row");
+    objects.connect_row(&store, w_new, new_row.revision);
+    let b_obj = objects.object_of(w_new).expect("replacement B handle");
+    let s2 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://out0:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 0, 10.0, 0, None),
+            ),
+            (
+                "http://out1:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://out0:8000" => Some(Arc::clone(&b_obj)),
+            "http://out1:8000" => Some(Arc::clone(&w1_obj)),
+            _ => None,
+        },
+    );
+    let kept_after = told.tell_keepers((&store, &objects, &gens), &s2, Vec::new(), true);
+    assert!(
+        kept_after,
+        "tell_keepers must keep snapshot after replacement finishes"
+    );
+    {
+        let events = inbox.events.lock();
+        assert!(
+            events.iter().any(|ev| ev.worker == w_new),
+            "replacement B report must reach keeper"
+        );
+        assert!(
+            !events.iter().any(|ev| ev.worker == w0),
+            "outgoing w0 must never reach keeper"
+        );
+    }
+    let current_world = store.snapshot();
+    assert_eq!(
+        decide_wildcard(&current_world, 2),
+        w_new,
+        "wildcard decision after replacement reads B's delivered load report"
+    );
+}
+
+#[test]
+fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes() {
+    use std::sync::mpsc;
+
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let leader_store = Arc::new(MemoryStore::new());
+    let leader = holder(&leader_store);
+    let w0 = register_worker(
+        &leader_store,
+        &leader,
+        "http://rec0:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+    let _w1 = register_worker(
+        &leader_store,
+        &leader,
+        "http://rec1:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+
+    let standby_store = Arc::new(MemoryStore::new());
+    let standby = holder(&standby_store);
+    assert!(standby.restore_from(&standby_store, leader.checkpoint(&leader_store)));
+
+    let w0_rev = leader.read_row(w0).expect("leader w0").revision;
+    assert!(leader.remove(&leader_store, w0, w0_rev).is_some());
+    let cut = leader.checkpoint(&leader_store);
+
+    let before = standby.registry().global_generation();
+    let w0_obj_id = standby.object(w0).expect("standby w0 object id");
+    let rev_before = standby.list_revision();
+    assert_eq!(rev_before & 1, 0);
+
+    let (ended_tx, ended_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (after_end_tx, after_end_rx) = mpsc::channel::<()>();
+    let s_store = Arc::clone(&standby_store);
+    let s_objects = Arc::clone(&standby);
+    let restore = std::thread::spawn(move || {
+        let _end_hook = Objects::<Members>::on_after_end_for_test(move |id| {
+            if id == w0 {
+                let _ = ended_tx.send(());
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume after staged lock");
+            }
+        });
+        let _staged_hook = Objects::<Members>::on_before_reconcile_staged_for_test(move || {
+            let _ = after_end_tx.send(());
+        });
+        s_objects.restore_from(&s_store, cut)
+    });
+
+    ended_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconcile ended w0");
+    assert_ne!(
+        standby.list_revision() & 1,
+        0,
+        "list_revision must stay odd while nested end(w0) guard is live"
+    );
+    let staged_guard = standby.lock_staged_for_test();
+    resume_tx.send(()).expect("resume reconcile past end(w0)");
+
+    after_end_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconcile returned from end(w0)");
+    assert!(standby.standing(&w0_obj_id).is_none());
+    assert!(
+        Arc::ptr_eq(&standby.registry().global_generation(), &before),
+        "batched reconcile must still defer fleet publication until MembershipBatch drops"
+    );
+    assert_ne!(
+        standby.list_revision() & 1,
+        0,
+        "list_revision must remain odd after end(w0) returns until batched fleet publication finishes"
+    );
+
+    drop(staged_guard);
+    assert!(restore.join().expect("restore thread"));
+    let rev_after = standby.list_revision();
+    assert_eq!(rev_after & 1, 0);
+    assert!(rev_after > rev_before);
+}
+
+#[test]
+fn keeps_loads_deliver_retry_between_store_write_and_list_bump_keeps_no_snapshot() {
+    use std::sync::mpsc;
+
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+        store::MembershipChange,
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://win0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://win1:8000", Role::Single, 0, 1, 1);
+    let w0_obj = objects.object_of(w0).expect("w0 handle");
+    let w1_obj = objects.object_of(w1).expect("w1 handle");
+    let w0_rev = objects.read_row(w0).expect("w0 row").revision;
+    for _ in 0..10 {
+        w0_obj.increment_load();
+    }
+
+    let old_world = store.snapshot();
+    let rev_before = objects.list_revision();
+    assert_eq!(rev_before & 1, 0);
+
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let r_store = Arc::clone(&store);
+    let r_objects = Arc::clone(&objects);
+    let remove = std::thread::spawn(move || {
+        let _hook = Objects::<Members>::on_after_store_leave_for_test(move |id| {
+            if id == w0 {
+                let _ = paused_tx.send(());
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume remove before end");
+            }
+        });
+        r_objects.remove(&r_store, w0, w0_rev)
+    });
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remove paused between store write and ListBump");
+    assert_eq!(
+        objects.list_revision(),
+        rev_before,
+        "ListBump must not have opened before end(w0)"
+    );
+    assert!(objects.row_standing_revision(&w0_obj).is_some());
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://win0:8000".to_owned(),
+                load_report(t0, 0, 10.0, 0, None),
+            ),
+            (
+                "http://win1:8000".to_owned(),
+                load_report(t0, 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://win0:8000" => Some(Arc::clone(&w0_obj)),
+            "http://win1:8000" => Some(Arc::clone(&w1_obj)),
+            _ => None,
+        },
+    );
+    let (mut told, gens) = (ToldLoads::default(), store.generations());
+    let kept = told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), false);
+    assert!(
+        !kept,
+        "Deliver::Retry must prevent keeping snapshot between store write and ListBump"
+    );
+    assert!(
+        !inbox.events.lock().iter().any(|ev| ev.worker == w0),
+        "removed worker w0 must not be delivered after store write"
+    );
+
+    let req = Checked::new(frame_for("m", 1, 1)).expect("checked frame");
+    let now = Instant::now();
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let empty = Arc::new(LoadSnapshot::default());
+    let (decision, _) = frame_decision::decide(
+        &store,
+        &old_world,
+        &objects,
+        &taken,
+        &mut frames,
+        &empty,
+        &own,
+    )
+    .expect("decision succeeds");
+    let picked = decision
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_ne!(
+        picked, w0,
+        "decision pinned before store write must read no kept snapshot"
+    );
+
+    resume_tx.send(()).expect("resume remove");
+    assert_eq!(
+        remove.join().expect("remove thread"),
+        Some(MembershipChange::Removed { id: w0 })
+    );
+    let rev_after = objects.list_revision();
+    assert_eq!(rev_after & 1, 0);
+    assert!(rev_after > rev_before);
+    assert!(told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), true));
+}
+
+#[tokio::test]
+async fn keeps_loads_retry_finishes_delivering_unaffected_workers_before_yielding() {
+    use std::sync::mpsc;
+
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    use crate::{service::controller::decision_slots::tests::holder, store::MembershipChange};
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), false, false))
+        .expect("apply gen 1");
+
+    let _w0 = register_worker(&store, &objects, "http://ret0:8000", Role::Single, 0, 1, 1);
+    let _w1 = register_worker(&store, &objects, "http://ret1:8000", Role::Single, 0, 1, 1);
+    let all = objects.registry().get_all();
+    assert_eq!(all.len(), 2);
+    let (failing_obj, unaffected_obj) = (Arc::clone(&all[0]), Arc::clone(&all[1]));
+    let failing = objects
+        .row_standing_revision(&failing_obj)
+        .expect("failing standing")
+        .row;
+    let unaffected = objects
+        .row_standing_revision(&unaffected_obj)
+        .expect("unaffected standing")
+        .row;
+    let failing_rev = objects.read_row(failing).expect("failing row").revision;
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let gens = store.generations();
+    let mut told_inc = ToldLoads::default();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&failing_obj, 0, &WaitingSample(10), t0);
+    monitor.apply_pushed_load(&unaffected_obj, 0, &WaitingSample(10), t0);
+    monitor.flush_pushed_for_test();
+    assert!(told_inc.tell_keepers(
+        (&store, &objects, &gens),
+        &monitor.load_snapshot(),
+        Vec::new(),
+        false,
+    ));
+    let _ = inbox.take();
+
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let r_store = Arc::clone(&store);
+    let r_objects = Arc::clone(&objects);
+    let remove = std::thread::spawn(move || {
+        let _hook = Objects::<Members>::on_after_store_leave_for_test(move |id| {
+            if id == failing {
+                let _ = paused_tx.send(());
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume remove before end");
+            }
+        });
+        r_objects.remove(&r_store, failing, failing_rev)
+    });
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remove paused between store write and ListBump");
+
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&failing_obj, 0, &WaitingSample(111), t1);
+    monitor.apply_pushed_load(&unaffected_obj, 0, &WaitingSample(222), t1);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    assert!(snap.changed_since(told_inc.cursor).is_some());
+
+    let cursor_before = told_inc.cursor;
+    let kept_inc = told_inc.tell_keepers(
+        (&store, &objects, &gens),
+        &snap,
+        vec![Arc::clone(&failing_obj), Arc::clone(&unaffected_obj)],
+        false,
+    );
+    assert!(
+        !kept_inc,
+        "incremental pass must still request retry when failing worker rejects revalidation"
+    );
+    assert_eq!(
+        told_inc.cursor, cursor_before,
+        "cursor must not advance when retry is needed"
+    );
+    let inc_events = inbox.take();
+    assert!(
+        !inc_events.iter().any(|ev| ev.worker == failing),
+        "failing worker must not be delivered"
+    );
+    assert!(
+        inc_events
+            .iter()
+            .any(|ev| ev.worker == unaffected && ev.row.waiting_uncached_tokens == 222),
+        "incremental pass must finish delivering unaffected worker before returning false"
+    );
+
+    let mut told_full = ToldLoads::default();
+    let kept_full = told_full.tell_keepers((&store, &objects, &gens), &snap, Vec::new(), true);
+    assert!(
+        !kept_full,
+        "full-scan pass must still request retry when failing worker rejects revalidation"
+    );
+    let full_events = inbox.take();
+    assert!(
+        !full_events.iter().any(|ev| ev.worker == failing),
+        "failing worker must not be delivered in full scan"
+    );
+    assert!(
+        full_events
+            .iter()
+            .any(|ev| ev.worker == unaffected && ev.row.waiting_uncached_tokens == 222),
+        "full-scan pass must finish delivering unaffected worker before returning false"
+    );
+
+    resume_tx.send(()).expect("resume remove");
+    assert_eq!(
+        remove.join().expect("remove thread"),
+        Some(MembershipChange::Removed { id: failing })
+    );
+}
+
+#[tokio::test]
+async fn keeps_loads_delivers_equal_sent_by_buffered_burst_via_revision() {
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), false, false))
+        .expect("apply gen 1");
+
+    let id = register_worker(&store, &objects, "http://burst:8000", Role::Single, 0, 1, 1);
+    let w = objects.object_of(id).expect("worker");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let gens = store.generations();
+    let mut told = ToldLoads::default();
+    let t0 = Instant::now();
+
+    monitor.apply_pushed_load_sent_by(
+        &w,
+        0,
+        &WaitingSample(10),
+        t0 + Duration::from_millis(20),
+        t0,
+    );
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    assert!(told.tell_keepers((&store, &objects, &gens), &snap1, Vec::new(), false));
+    let first = inbox.take();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].worker, id);
+    assert_eq!(first[0].row.waiting_uncached_tokens, 10);
+
+    monitor.apply_pushed_load_sent_by(
+        &w,
+        0,
+        &WaitingSample(25),
+        t0 + Duration::from_millis(80),
+        t0,
+    );
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let (_, at1, _) = snap1
+        .report_or_kept_fresh_for_worker(&w)
+        .expect("first report");
+    let (_, at2, _) = snap2
+        .report_or_kept_fresh_for_worker(&w)
+        .expect("second report");
+    let (_, rev1, _) = snap1.update_with_revision_for(&w).expect("first revision");
+    let (_, rev2, _) = snap2.update_with_revision_for(&w).expect("second revision");
+    assert_eq!(at1, at2, "equal sent_by must anchor sampled_at");
+    assert_ne!(rev1, rev2, "distinct burst push must advance revision");
+    assert!(snap2.changed_since(told.cursor).is_some());
+
+    assert!(told.tell_keepers((&store, &objects, &gens), &snap2, Vec::new(), false));
+    let second = inbox.take();
+    assert_eq!(
+        second.len(),
+        1,
+        "equal-sent_by buffered burst update must not be deduplicated"
+    );
+    assert_eq!(second[0].worker, id);
+    assert_eq!(second[0].row.waiting_uncached_tokens, 25);
 }

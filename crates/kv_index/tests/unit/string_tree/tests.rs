@@ -5811,6 +5811,8 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
 
+const TOUCH_SAMPLE_MAX_GAP: u8 = TOUCH_SAMPLE_MIN_SKIP + 2;
+
 #[test]
 fn paused_iter_entries_drops_evicted_subtrees() {
     let tree = Tree::new();
@@ -6212,7 +6214,7 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
                 }
                 TouchMode::SampledMatch | TouchMode::MatchAndInsertSkip => {
                     let touch = |text: &str, node: &NodeRef, prev_ts: u64| {
-                        for _ in 0..TOUCH_SAMPLE_PERIOD {
+                        for _ in 0..TOUCH_SAMPLE_MAX_GAP {
                             if matches!(mode, TouchMode::SampledMatch) {
                                 let _ = tree.match_prefix_with_counts(text);
                             } else {
@@ -6261,7 +6263,7 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
 
     let ts_other = *leaf.tenant_last_access_time.get("T").unwrap();
     let mut touched_other = false;
-    for _ in 0..TOUCH_SAMPLE_PERIOD {
+    for _ in 0..TOUCH_SAMPLE_MAX_GAP {
         let _ = probe.match_and_insert_with("abcd", |_| Some("U"));
         let now = *leaf.tenant_last_access_time.get("T").unwrap();
         if now > ts_other {
@@ -6272,7 +6274,7 @@ fn snapshot_concurrent_lookup_touches_preserve_lru_eviction_order() {
     assert!(touched_other, "hit_other must still touch matched tenant");
 
     let mut touched_partial = false;
-    for i in 0..TOUCH_SAMPLE_PERIOD {
+    for i in 0..TOUCH_SAMPLE_MAX_GAP {
         let partial_tree = Tree::new();
         partial_tree.insert_text("abcd", "T");
         let node = Arc::clone(partial_tree.root.children.get(&'a').unwrap().value());
@@ -6301,7 +6303,7 @@ fn delayed_sampled_touch_preserves_newer_lru_timestamp() {
 
     let mut entered = false;
     let mut ts_after_update = 0;
-    for _ in 0..TOUCH_SAMPLE_PERIOD {
+    for _ in 0..TOUCH_SAMPLE_MAX_GAP {
         Tree::touch_sampled(&na, &t_key, || {
             entered = true;
             tree.insert_text("b", "T");
@@ -6388,32 +6390,65 @@ fn capture_remote_tree_aborts_early_when_mutations_started_moves() {
 #[test]
 fn sampled_lookup_refreshes_while_alternating_with_same_tenant_match_and_insert() {
     let t = tenant("T");
-    let cadence_tree = Tree::new();
-    cadence_tree.insert_text("a", "T");
-    let na = Arc::clone(cadence_tree.root.children.get(&'a').unwrap().value());
-    let mut prev = *na.tenant_last_access_time.get("T").unwrap();
-    let mut touches = 0usize;
-    for _ in 0..(2 * usize::from(TOUCH_SAMPLE_PERIOD)) {
-        let _ = cadence_tree.match_prefix_with_counts("a");
-        let now = *na.tenant_last_access_time.get("T").unwrap();
-        if now > prev {
-            touches += 1;
-            prev = now;
+    thread::spawn(|| {
+        let cadence_tree = Tree::new();
+        cadence_tree.insert_text("a", "T");
+        let na = Arc::clone(cadence_tree.root.children.get(&'a').unwrap().value());
+        let mut prev = *na.tenant_last_access_time.get("T").unwrap();
+        let mut touch_indices = Vec::new();
+        for idx in 0..64usize {
+            let _ = cadence_tree.match_prefix_with_counts("a");
+            let now = *na.tenant_last_access_time.get("T").unwrap();
+            if now > prev {
+                touch_indices.push(idx);
+                prev = now;
+            }
         }
-    }
-    assert_eq!(
-        touches, 2,
-        "expected exactly 1 sampled touch per {TOUCH_SAMPLE_PERIOD} lookups"
-    );
+        assert!(touch_indices.len() >= 8);
+        let gaps: Vec<usize> = touch_indices.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.iter().all(|&g| g == 7 || g == 8),
+            "unexpected touch gaps: {gaps:?}"
+        );
+        assert!(gaps.contains(&7) && gaps.contains(&8), "gaps={gaps:?}");
+    })
+    .join()
+    .unwrap();
 
-    for phase in 0..TOUCH_SAMPLE_PERIOD {
-        LOOKUP_SAMPLE_COUNTER.with(|c| c.set(phase));
+    for cycle in [7usize, 8usize] {
+        thread::spawn(move || {
+            let tree = Tree::new();
+            tree.insert_text("a", "T");
+            tree.insert_text("b", "T");
+            tree.insert_text("c", "T");
+            for _ in 0..8 {
+                let _ = tree.match_prefix_with_counts("c");
+                for _ in 0..(cycle - 1) {
+                    let _ = tree.match_prefix_with_counts("a");
+                }
+            }
+            tree.evict_by_tenant(&tenant("T"), 2 * (1 + NODE_WEIGHT));
+            assert_eq!(
+                tree.prefix_match_tenant("a", "T"),
+                "a",
+                "hot `a` was evicted in {cycle}-lookup cycle"
+            );
+            assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+            assert_eq!(tree.prefix_match_tenant("c", "T"), "c");
+            assert_tenant_counts_match(&tree);
+        })
+        .join()
+        .unwrap();
+    }
+
+    for phase in 0..TOUCH_SAMPLE_MAX_GAP {
+        LOOKUP_SAMPLE_STATE.with(|s| s.set((phase, 1)));
         let tree = Tree::new();
         tree.insert_text("a", "T");
         tree.insert_text("b", "T");
         tree.insert_text("c", "T");
 
-        for _ in 0..TOUCH_SAMPLE_PERIOD {
+        for _ in 0..(3 * usize::from(TOUCH_SAMPLE_MAX_GAP)) {
             let _ = tree.match_prefix_with_counts("a");
             let _ = tree.match_and_insert("c", "T");
         }
@@ -6429,14 +6464,14 @@ fn sampled_lookup_refreshes_while_alternating_with_same_tenant_match_and_insert(
         assert_tenant_counts_match(&tree);
     }
 
-    for phase in 0..TOUCH_SAMPLE_PERIOD {
-        LOOKUP_SAMPLE_COUNTER.with(|c| c.set(phase));
+    for phase in 0..TOUCH_SAMPLE_MAX_GAP {
+        LOOKUP_SAMPLE_STATE.with(|s| s.set((phase, 1)));
         let tree = Tree::new();
         tree.insert_text("a", "T");
         tree.insert_text("b", "T");
         tree.insert_text("c", "T");
 
-        for _ in 0..TOUCH_SAMPLE_PERIOD {
+        for _ in 0..(3 * usize::from(TOUCH_SAMPLE_MAX_GAP)) {
             let _ = tree.match_prefix_with_counts("a");
             let _ = tree.match_prefix_with_counts("c");
         }
@@ -6453,16 +6488,16 @@ fn sampled_lookup_refreshes_while_alternating_with_same_tenant_match_and_insert(
         let tree = Tree::new();
         tree.insert_text("a", "T");
         tree.insert_text("b", "T");
-        let before = LOOKUP_SAMPLE_COUNTER.with(std::cell::Cell::get);
+        let before = LOOKUP_SAMPLE_STATE.with(std::cell::Cell::get);
         let _ = empty.match_prefix_with_counts("a");
         assert_eq!(
-            LOOKUP_SAMPLE_COUNTER.with(std::cell::Cell::get),
+            LOOKUP_SAMPLE_STATE.with(std::cell::Cell::get),
             before,
-            "synthetic empty miss must not advance LOOKUP_SAMPLE_COUNTER"
+            "synthetic empty miss must not advance LOOKUP_SAMPLE_STATE"
         );
         for _ in 0..2 {
             let _ = empty.match_prefix_with_counts("a");
-            for _ in 0..(TOUCH_SAMPLE_PERIOD - 1) {
+            for _ in 0..(TOUCH_SAMPLE_MAX_GAP - 1) {
                 let _ = tree.match_prefix_with_counts("a");
             }
         }
@@ -6538,7 +6573,7 @@ fn zero_char_misses_on_populated_tree_do_not_consume_lru_samples() {
             tree.insert_text("a", "T");
             tree.insert_text("b", "T");
 
-            let before = LOOKUP_SAMPLE_COUNTER.with(std::cell::Cell::get);
+            let before = LOOKUP_SAMPLE_STATE.with(std::cell::Cell::get);
             let miss = if fused {
                 tree.match_and_insert_with("z", |_| None)
             } else {
@@ -6546,9 +6581,9 @@ fn zero_char_misses_on_populated_tree_do_not_consume_lru_samples() {
             };
             assert_eq!(miss.matched_char_count, 0);
             assert_eq!(
-                LOOKUP_SAMPLE_COUNTER.with(std::cell::Cell::get),
+                LOOKUP_SAMPLE_STATE.with(std::cell::Cell::get),
                 before,
-                "zero-char miss on populated tree must not advance LOOKUP_SAMPLE_COUNTER"
+                "zero-char miss on populated tree must not advance LOOKUP_SAMPLE_STATE"
             );
 
             for _ in 0..2 {
@@ -6557,7 +6592,7 @@ fn zero_char_misses_on_populated_tree_do_not_consume_lru_samples() {
                 } else {
                     let _ = tree.match_prefix_with_counts("z");
                 }
-                for _ in 0..(TOUCH_SAMPLE_PERIOD - 1) {
+                for _ in 0..(TOUCH_SAMPLE_MAX_GAP - 1) {
                     if fused {
                         let _ = tree.match_and_insert_with("a", |_| None);
                     } else {
@@ -6580,11 +6615,11 @@ fn zero_char_misses_on_populated_tree_do_not_consume_lru_samples() {
         let t = tenant("T");
         tree.insert_text("a", "T");
         tree.insert_text("b", "T");
-        let before = LOOKUP_SAMPLE_COUNTER.with(std::cell::Cell::get);
+        let before = LOOKUP_SAMPLE_STATE.with(std::cell::Cell::get);
         let miss = tree.match_and_insert_with("z", |_| Some("U"));
         assert_eq!(miss.matched_char_count, 0);
-        assert_eq!(LOOKUP_SAMPLE_COUNTER.with(std::cell::Cell::get), before);
-        for _ in 0..(TOUCH_SAMPLE_PERIOD - 1) {
+        assert_eq!(LOOKUP_SAMPLE_STATE.with(std::cell::Cell::get), before);
+        for _ in 0..(TOUCH_SAMPLE_MAX_GAP - 1) {
             let _ = tree.match_prefix_with_counts("a");
         }
         let _ = tree.match_and_insert_with("y", |_| Some("U"));
@@ -6641,7 +6676,7 @@ fn single_namespace_epochs_preserve_snapshot_merge_lookup_and_eviction_invariant
         &[("a", "T", ordinary_base), ("b", "T", ordinary_base + 1)],
     ));
     assert!(EPOCH_COUNTER.load(Ordering::Relaxed) > ordinary_base + 1);
-    for _ in 0..(2 * TOUCH_SAMPLE_PERIOD) {
+    for _ in 0..(2 * TOUCH_SAMPLE_MAX_GAP) {
         let _ = restored.match_prefix_with_counts("b");
     }
     assert_eq!(read_ts(&restored, 'a', "T"), ordinary_base);
@@ -6656,7 +6691,7 @@ fn single_namespace_epochs_preserve_snapshot_merge_lookup_and_eviction_invariant
         &[("T", older_base)],
         &[("a", "T", older_base), ("b", "T", older_base + 1)],
     ));
-    for _ in 0..TOUCH_SAMPLE_PERIOD {
+    for _ in 0..TOUCH_SAMPLE_MAX_GAP {
         let _ = older_hit.match_prefix_with_counts("a");
     }
     assert_eq!(read_ts(&older_hit, 'b', "T"), older_base + 1);
@@ -6707,7 +6742,7 @@ fn single_namespace_epochs_preserve_snapshot_merge_lookup_and_eviction_invariant
         &[("a", "T", cap_base), ("b", "T", cap_base + 1)],
     ));
     assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < cap_base);
-    for _ in 0..(2 * TOUCH_SAMPLE_PERIOD) {
+    for _ in 0..(2 * TOUCH_SAMPLE_MAX_GAP) {
         let _ = capped.match_prefix_with_counts("b");
     }
     assert_eq!(read_ts(&capped, 'a', "T"), cap_base);
@@ -6807,11 +6842,18 @@ fn prefix_match_tenant_missing_tenant_miss_does_not_register_mutation() {
     let tree = Tree::new();
     tree.insert_text("a", "T");
     let before = tree.quiesce.mutations_started.load(Ordering::Acquire);
+    let root_ts_before = *tree.root.tenant_last_access_time.get("T").unwrap();
     assert_eq!(tree.prefix_match_tenant("a", "U"), "");
     assert_eq!(tree.prefix_match_tenant("", "U"), "");
+    assert_eq!(tree.prefix_match_tenant("b", "T"), "");
+    assert_eq!(tree.prefix_match_tenant("", "T"), "");
     assert_eq!(
         tree.quiesce.mutations_started.load(Ordering::Acquire),
         before
+    );
+    assert_eq!(
+        *tree.root.tenant_last_access_time.get("T").unwrap(),
+        root_ts_before
     );
     let captured =
         Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, before)));

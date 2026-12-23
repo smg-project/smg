@@ -3,6 +3,12 @@ use openai_protocol::worker::GrammarStart;
 use super::*;
 use crate::routers::grpc::regular::symphony::testing::{assign, constraint, *};
 
+/// A chat request's `auto` tag request, under the profile its own model name selects.
+fn auto_chat(request: ChatCompletionRequest) -> AutoRequest {
+    let provider = ProviderProfile::for_model(&request.model);
+    AutoRequest::Chat(Arc::new(request), provider)
+}
+
 /// A tag the worker's grammar backend has no spelling of counts as a tag the table does not
 /// have: a registry table's request goes out as before, whatever it asked (the older registry
 /// decides a forced call or an answer, `auto` asks for no constraint); the response template's
@@ -1816,7 +1822,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
         labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
         flags: Names::default(),
         by_alias: None,
-        request: AutoRequest::Chat(Arc::new(request(json!({"tools": tools()})))),
+        request: auto_chat(request(json!({"tools": tools()}))),
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
@@ -1893,7 +1899,7 @@ fn the_selected_workers_policy_decides_once() {
         labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
         flags: Names::default(),
         by_alias: None,
-        request: AutoRequest::Chat(Arc::new(request(json!({"tools": tools()})))),
+        request: auto_chat(request(json!({"tools": tools()}))),
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
@@ -2052,7 +2058,7 @@ fn the_selected_workers_policy_decides_once() {
             labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
             flags: Names::default(),
             by_alias: None,
-            request: AutoRequest::Chat(Arc::new(request(json!({})))),
+            request: auto_chat(request(json!({}))),
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
@@ -2205,7 +2211,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             labels: names.labels.clone(),
             flags: Names::default(),
             by_alias: None,
-            request: AutoRequest::Chat(Arc::new(chat.clone())),
+            request: auto_chat(chat.clone()),
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
@@ -2230,7 +2236,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
     for auto_tag in &tags {
         let built = |start| {
             let constraint = match &auto_tag.request {
-                AutoRequest::Chat(_) => auto_constraint(
+                AutoRequest::Chat(..) => auto_constraint(
                     &names,
                     Asks::Chat(&chat),
                     &chat.callable_tools(),
@@ -2280,7 +2286,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
         labels: names.labels,
         flags: Names::default(),
         by_alias: None,
-        request: AutoRequest::Chat(Arc::new(request(json!({})))),
+        request: auto_chat(request(json!({}))),
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
