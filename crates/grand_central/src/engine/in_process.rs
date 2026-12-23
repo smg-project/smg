@@ -1222,6 +1222,9 @@ impl InProcess {
             self.hears(document.spec.engine(), word, |engine, now| {
                 self.word_caught(|| engine.membership_heard_at(word, now));
             });
+            if matches!(rev, RevisionChange::Snapshot(_)) {
+                self.keeper_dispatch.clear_revisions();
+            }
         }
     }
 

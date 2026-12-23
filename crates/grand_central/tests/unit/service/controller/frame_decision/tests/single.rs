@@ -1060,7 +1060,7 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
     let shaped = |held: bool, rest: &str, fallback: &str| {
         let admissions = r#""admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
-            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+            "scheduler": { "retry_after_s": { "min": 1, "max": 2 },
               "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }] } } },"#;
         let admissions = if held { admissions } else { "" };
         let text = format!(

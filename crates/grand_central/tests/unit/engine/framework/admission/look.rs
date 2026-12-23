@@ -28,12 +28,23 @@ use crate::{
 
 thread_local! {
     static AT_THE_LOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static AT_THE_REOPEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn run_the_look_step() {
     if let Some(mut step) = AT_THE_LOOK.with(RefCell::take) {
         step();
     }
+}
+
+pub(crate) fn run_the_reopen_step() {
+    if let Some(step) = AT_THE_REOPEN.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_reopen(step: impl FnOnce() + 'static) {
+    AT_THE_REOPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
@@ -613,4 +624,81 @@ fn lacking_checked_reports_turns_out_and_pd_turn_release_retries() {
     );
     open.load_limits.unbook(FIRST);
     assert_eq!(open.load_limits.put_out_at(0, false, None), PutOut::None);
+}
+
+#[test]
+fn a_concurrent_first_report_filling_a_rule_stops_preemption() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mixed = load_limit(
+        &[
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ],
+        4.0,
+        Some(&tally),
+    );
+    let local = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        putting_out(),
+        |_| vec![mixed, local],
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&LoadSnapshot::default(), start);
+    let sent = start + Duration::from_secs(1);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    room.send(&tally, 0, victim.tokens, sent);
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let reported_at = sent + Duration::from_secs(1);
+    let mut full = one_rank_load_reqs_only(0, 0.0, 0.0);
+    full.loads[0].num_running_reqs = 4;
+    full.sampled_at = Some(reported_at);
+    let snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), full)]);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            room.admitted.reported(&snapshot, &room.clock, reported_at);
+            mark.set(true);
+        });
+    });
+    assert_eq!(
+        room.load_limits.put_out(0, None),
+        None,
+        "a concurrent first report filling the mixed rule must prevent preemption"
+    );
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(fired.get(), "the concurrent report must run inside reopens");
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "the victim stayed listed"
+    );
 }

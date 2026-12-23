@@ -1603,24 +1603,6 @@ fn a_listed_pair_answers_for_a_lack_on_its_decodes_pool() {
     drop(fitted);
 }
 
-#[test]
-fn under_count_only_the_word_lists_no_request() {
-    let load_limits =
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    let batch = document.admissions.get_mut("batch");
-    let scheduler = batch.expect("the admission").scheduler.as_mut();
-    let scheduler = scheduler.expect("a scheduler");
-    scheduler.mode = serde_json::from_value(json!("count-only")).expect("a mode");
-    let engine = hosted(&document);
-    let members = PublishedList::new(pool(2));
-    let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-    let (placed, wait) = engine.preemptible(|| engine.place(&request));
-    placed.expect("every request is placed");
-    assert!(wait.is_none());
-    assert_eq!(counted_out(engine), None);
-}
-
 #[cfg(feature = "follower")]
 #[test]
 fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
@@ -5190,7 +5172,6 @@ fn sizing_only_guard_add_recheck_does_not_rearm_parked_turns_out_pd_head() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -5227,7 +5208,6 @@ fn sizing_only_guard_add_recheck_does_not_rearm_parked_turns_out_pd_head() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -5517,7 +5497,6 @@ fn listed_primary_guard_drop_rearms_parked_turns_out_head_without_prior_restate(
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -5632,7 +5611,6 @@ fn routine_sweep_does_not_replay_pre_park_in_flight_guard_drop() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -5767,7 +5745,6 @@ fn clearing_report_only_load_queued_overload_does_not_rearm_parked_turns_out_pd_
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -5929,7 +5906,6 @@ fn listed_guard_ahead_drop_restoring_unsent_unit_does_not_rearm_parked_turns_out
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6054,7 +6030,6 @@ fn listed_guard_drop_on_pinned_worker_does_not_signal_release_on_wide_worker_roo
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6088,7 +6063,6 @@ fn listed_guard_drop_on_pinned_worker_does_not_signal_release_on_wide_worker_roo
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6242,7 +6216,6 @@ fn deferred_in_flight_crossing_inside_restate_does_not_rearm_parked_turns_out_he
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6387,7 +6360,6 @@ fn listed_guard_drop_after_worker_registry_replace_rearms_parked_turns_out_head(
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6546,7 +6518,6 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6578,7 +6549,6 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
                     "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6732,7 +6702,6 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6764,7 +6733,6 @@ fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head(
                     "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -6935,7 +6903,6 @@ fn in_flight_guard_added_with_missing_counter_does_not_leak_live_guards() {
                     "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -7034,7 +7001,6 @@ fn listed_primary_guard_drop_on_not_ready_worker_with_status_panic_does_not_evic
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -7162,7 +7128,6 @@ fn first_fit_reopen_half_spec() -> PolicySpec {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -7433,7 +7398,6 @@ fn fifo_waiter_wakes_when_idle_worker_joins_fresh_list_beside_not_ready_drop() {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -7634,14 +7598,13 @@ fn ready_member_uncounted_on_second_rule_freed_sized_room_never_owes_put_out_loo
                         {
                             "limit": 10,
                             "metrics": [
-                                { "name": "load.running" },
+                                { "name": "load.resident_tokens" },
                                 { "name": "sent.requests" }
                             ]
                         }
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -7694,15 +7657,20 @@ fn ready_member_uncounted_on_second_rule_freed_sized_room_never_owes_put_out_loo
         engine.place(&ask).map(Placement::kept)
     };
 
-    // Staff the list at unheld priority 0, then report only w1 so w0 stays Ready but uncounted
-    // on rule 1 (missing load.running).
+    // Staff the list at unheld priority 0, then report w0 without resident_tokens so w0 stays Ready
+    // but uncounted on rule 1 while w1 is counted.
     drop(place(Some(1), 0).expect("initial unheld placement staffs the list"));
     let sampled = Instant::now();
+    let mut w0_load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    w0_load.loads[0].num_resident_tokens = None;
+    w0_load.sampled_at = Some(sampled);
     let mut w1_load = one_rank_load_reqs_only(0, 0.0, 0.0);
-    w1_load.loads[0].num_running_reqs = 0;
+    w1_load.loads[0].num_resident_tokens = Some(0);
     w1_load.sampled_at = Some(sampled);
-    let loads =
-        LoadSnapshot::from_loads_for_test(vec![(single.workers()[1].url().to_owned(), w1_load)]);
+    let loads = LoadSnapshot::from_loads_for_test(vec![
+        (single.workers()[0].url().to_owned(), w0_load),
+        (single.workers()[1].url().to_owned(), w1_load),
+    ]);
     engine.admitted_loads(&loads, sampled);
 
     let (v0, wait_v0) = engine.preemptible(|| place(Some(0), -100));
@@ -7793,7 +7761,6 @@ fn run_restate_deferral_with_request_metrics_case(crossing_in_flight: bool) {
                         ]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [
                             {
@@ -8006,7 +7973,6 @@ fn unchanged_equal_size_dispatch_with_request_metrics_does_not_rearm_turns_out_h
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -8136,14 +8102,13 @@ fn request_room_publication_on_uncounted_member_never_owes_put_out_look() {
                         {
                             "limit": 10,
                             "metrics": [
-                                { "name": "load.running" },
+                                { "name": "load.resident_tokens" },
                                 { "name": "sent.requests" }
                             ]
                         }
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -8198,11 +8163,16 @@ fn request_room_publication_on_uncounted_member_never_owes_put_out_look() {
 
     drop(place(Some(1), 0).expect("staffs list"));
     let sampled = Instant::now();
+    let mut w0_load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    w0_load.loads[0].num_resident_tokens = None;
+    w0_load.sampled_at = Some(sampled);
     let mut w1_load = one_rank_load_reqs_only(0, 0.0, 0.0);
-    w1_load.loads[0].num_running_reqs = 0;
+    w1_load.loads[0].num_resident_tokens = Some(0);
     w1_load.sampled_at = Some(sampled);
-    let loads =
-        LoadSnapshot::from_loads_for_test(vec![(single.workers()[1].url().to_owned(), w1_load)]);
+    let loads = LoadSnapshot::from_loads_for_test(vec![
+        (single.workers()[0].url().to_owned(), w0_load),
+        (single.workers()[1].url().to_owned(), w1_load),
+    ]);
     engine.admitted_loads(&loads, sampled);
 
     let (v0, wait_v0) = engine.preemptible(|| place(Some(0), -100));
@@ -8266,14 +8236,13 @@ fn publish_request_room_on_uncounted_member_never_owes_put_out_look() {
                         {
                             "limit": 10,
                             "metrics": [
-                                { "name": "load.running" },
+                                { "name": "load.resident_tokens" },
                                 { "name": "sent.requests" }
                             ]
                         }
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -8333,10 +8302,14 @@ fn publish_request_room_on_uncounted_member_never_owes_put_out_look() {
     let mut s0 = place_b(Some(0), 0, 50).expect("non-overloaded send on uncounted w0");
     s0.sent(Side::Single);
     let sampled = Instant::now();
+    let mut r0 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    r0.loads[0].num_resident_tokens = None;
+    r0.sampled_at = Some(sampled);
     let mut r1 = one_rank_load_reqs_only(0, 0.0, 0.0);
-    r1.loads[0].num_running_reqs = 0;
+    r1.loads[0].num_resident_tokens = Some(0);
     r1.sampled_at = Some(sampled);
     let loads_b = LoadSnapshot::from_loads_for_test(vec![
+        (single_b.workers()[0].url().to_owned(), r0),
         (single_b.workers()[1].url().to_owned(), r1.clone()),
         (single_b.workers()[2].url().to_owned(), r1.clone()),
         (single_b.workers()[3].url().to_owned(), r1),
@@ -8432,7 +8405,6 @@ fn aged_promoted_head_preserves_request_terms_at_whole_ceiling_and_skips_send_si
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -8542,7 +8514,6 @@ fn partial_load_panic_on_joining_worker_does_not_wake_fifo_waiter() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         { "priority": -1, "size": 8, "timeout_ms": 10000 }
@@ -8724,7 +8695,6 @@ fn wake_deferred_orders_promotes_turns_out_head_after_unobservable_refresh_relea
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -8843,7 +8813,6 @@ fn routine_sweep_does_not_replay_post_park_sent_end_on_overloaded_worker() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -8977,7 +8946,6 @@ fn routine_sweep_does_not_replay_pre_park_sent_end_from_prev_on() {
                         }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [
                             {
@@ -9157,7 +9125,6 @@ fn aged_pd_refile_defers_open_prefill_scan(reported: bool) {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -9189,7 +9156,6 @@ fn aged_pd_refile_defers_open_prefill_scan(reported: bool) {
                     "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 10000 }]
                 }
@@ -9392,7 +9358,6 @@ fn unrelated_prefill_restate_does_not_consume_aged_decode_only_eviction() {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {
@@ -9519,7 +9484,6 @@ fn first_fit_put_out_spec(single: Value) -> PolicySpec {
             "adm_a": {
                 "load_limits": { "single": single },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {

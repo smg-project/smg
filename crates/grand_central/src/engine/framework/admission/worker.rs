@@ -436,7 +436,9 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY
+                    | uncounted_bit(at)
+                    | if rule.reads_report() { UNREPORTED } else { 0 };
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -1367,7 +1369,11 @@ impl Since {
         let mut was = read;
         let l = &*self.load_limits;
         let en = l.enforced_queue_pools() & (1 << self.pool) != 0;
-        let queue_over = if en { l.queue_rules & OVER_MASK } else { 0 };
+        let queue_over = if en {
+            l.queue_rules & OVER_MASK
+        } else {
+            OVER_MASK
+        };
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);

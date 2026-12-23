@@ -52,7 +52,6 @@ pub(super) fn granting_at(
     let written = serde_json::json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 8,
             "queues": queues,
@@ -914,4 +913,119 @@ fn an_out_of_range_single_dispatch_ends_cleanly_without_perturbing_credit() {
             "release_end={release_end}: ending an out-of-range dispatch must not free w0's real credit"
         );
     }
+}
+
+#[test]
+fn a_remembered_offer_pins_its_room_across_republication_and_sweep_so_late_dispatch_remains_preemptible(
+) {
+    use crate::tracking::lease::REMEMBERED_FOR;
+
+    let bed = bed_of(crossed_at_two(true));
+    let (store, objects) = &bed;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let retained = || {
+        store.with_snapshot(|world| {
+            world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("an admission is on")
+                .retained_rooms()
+        })
+    };
+    let room_number = || {
+        store.with_snapshot(|world| {
+            world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("an admission is on")
+                .published_room(0, BOOKED)
+                .map(|room| room.number())
+        })
+    };
+
+    let revived = leased(&bed, 1);
+    let original_room = room_number().expect("room created on lease");
+    let sides = store.sides(GATEWAY, revived.id).expect("single on file");
+    let primary = sides.record.target_at(0).expect("primary target").0;
+    let alternate = sides.record.target_at(1).expect("alternate target").0;
+    assert_ne!(primary, alternate, "pick names a distinct alternate worker");
+
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1, "single lease expires");
+
+    stand(objects, store, alternate, WorkerStatus::NotReady);
+    objects.publish_again();
+    pass(store);
+    assert_eq!(
+        retained(),
+        (1, 1, 1),
+        "remembered offer must pin its room across membership republication and sweep"
+    );
+    assert_eq!(
+        room_number(),
+        Some(original_room),
+        "original room must remain published while remembered offer exists"
+    );
+
+    let probe = leased(&bed, 2);
+    assert_eq!(probe.booked, primary, "probe restaffs primary worker");
+    send(&bed, &hand, &probe);
+    completed(store, &hand, &a_completed(probe.id.0, probe.booked)).expect("probe completes");
+    pass(store);
+    assert_eq!(
+        room_number(),
+        Some(original_room),
+        "restaffing must reuse the pinned room"
+    );
+
+    let late = a_dispatched(revived.id.0);
+    lifecycle::dispatched(store, &hand, &late, after_ttl + Duration::from_secs(1))
+        .expect("late dispatch reads");
+    pass(store);
+    assert_eq!(
+        kept_outs(store),
+        1,
+        "revived lease must be listed after republication, sweep, and restaffing"
+    );
+
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    assert_eq!(
+        session.take_named(),
+        [revived.id.0],
+        "revived lease must remain preemptible after republication, sweep, and restaffing"
+    );
+    completed(store, &hand, &ended_with_no_byte(&revived)).expect("cancellation reads");
+    assert_eq!(counted_out(store), Some(1), "eviction counted");
+    assert_eq!(tries(store), [0, 1, 0], "put out once");
+    assert_eq!(
+        turned(store, OTHER),
+        [ticket],
+        "evicting the revived lease hands the turn to the arrival"
+    );
+
+    let after_turn = Instant::now() + Duration::from_secs(10);
+    store.with_snapshot(|world| world.applied().sweep(after_turn));
+
+    let aged = leased(&bed, 4);
+    let aged_sides = store.sides(GATEWAY, aged.id).expect("aged lease on file");
+    let t_aged = aged_sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(t_aged).len(), 1, "second lease expires");
+    objects.publish_again();
+    pass(store);
+    assert_eq!(
+        retained(),
+        (1, 1, 1),
+        "second remembered offer keeps room pinned until forgotten"
+    );
+
+    assert!(store.expire(t_aged + REMEMBERED_FOR).is_empty());
+    pass(store);
+    assert_eq!(
+        retained(),
+        (0, 0, 0),
+        "forgetting the remembered offer unpins the room for retirement"
+    );
 }

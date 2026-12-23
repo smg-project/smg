@@ -586,7 +586,7 @@ A placement made by a controller's answer asks that decode again over the link i
 
 ## A request an admission holds
 
-An admission under `mode: enforce` can make a request of a held band wait.
+An admission with a `scheduler` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
 A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.
@@ -640,7 +640,7 @@ An answer that comes behind its ask's wait is not taken: a pick's lease is given
 So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
-The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
+The first ask of a band that the host's own spec holds is kept behind the host's wait, while it is out.
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.

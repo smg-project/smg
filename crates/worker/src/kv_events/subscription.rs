@@ -82,6 +82,17 @@ pub trait PushedLoadSink: Send + Sync {
     /// A sink that forwards records to a monitor must forward this too, to clear prior width
     /// attestations when the load stream connects; one that drops them does nothing.
     fn stream_connected(&self, worker: &Arc<dyn Worker>);
+
+    /// A reconcile found that the registered worker needs no stream, whether it had one or not; a
+    /// sink that forwards records to a monitor withdraws its pushed loads here. Runs under the
+    /// collector's slot lock, which every worker's stream shares, so it must not block or call the
+    /// collector.
+    fn stream_retired(&self, _worker: &Arc<dyn Worker>) {}
+
+    #[doc(hidden)]
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, _expected_seq: Option<u64>) {
+        self.stream_retired(worker);
+    }
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -108,6 +119,14 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
 
     fn stream_connected(&self, worker: &Arc<dyn Worker>) {
         self.reset_pushed_verification(worker);
+    }
+
+    fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+        self.retire_pushed_loads(worker);
+    }
+
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, expected_seq: Option<u64>) {
+        self.retire_pushed_loads_if(worker, expected_seq);
     }
 }
 
@@ -344,23 +363,26 @@ async fn sleep_or_shutdown(
 ) -> bool {
     drain_contact(wake);
     tokio::select! {
+        biased;
+        _ = &mut *shutdown_rx => true,
         () = tokio::time::sleep(delay) => false,
         () = async {
             tokio::time::sleep(delay.min(RECONNECT_FLOOR)).await;
             woken(wake).await;
         } => false,
-        _ = &mut *shutdown_rx => true,
     }
 }
 
-async fn wait_resync(resync: Option<&mut ResyncWatch>) {
+async fn wait_resync(resync: Option<(&mut ResyncWatch, &parking_lot::Mutex<()>)>) {
     match resync {
-        Some(watch) => {
+        Some((watch, avail)) => {
             let applied = watch.applied;
             let _ = watch.changes.wait_for(|&rev| rev != applied).await;
             if *watch.changes.borrow() == applied {
                 std::future::pending::<()>().await;
             }
+            // Fence with enrollment's `avail` hold so the newcomer is in `sub.roster`.
+            drop(avail.lock());
         }
         None => std::future::pending().await,
     }
@@ -379,7 +401,7 @@ async fn subscribe_with_resync(
     dp_rank: Option<usize>,
     wake: Option<&Arc<tokio::sync::Notify>>,
     shutdown_rx: &mut oneshot::Receiver<()>,
-    resync: Option<&mut ResyncWatch>,
+    resync: Option<(&mut ResyncWatch, &parking_lot::Mutex<()>)>,
     deadline: Duration,
 ) -> Subscribed {
     let call = async {
@@ -740,9 +762,13 @@ impl Rounds {
         avail: &parking_lot::Mutex<()>,
         unavailable: bool,
     ) {
-        let val = f64::from(u8::from(unavailable));
         let _guard = avail.lock();
         let snap = roster.load();
+        Self::set_unavailable_locked(worker_url, &snap, unavailable);
+    }
+
+    fn set_unavailable_locked(worker_url: &str, snap: &EngineRoster, unavailable: bool) {
+        let val = f64::from(u8::from(unavailable));
         for (m, gauge) in snap.members() {
             let hit = match m.runtime_state() {
                 Some(s) if s.kv_event_totals().is_some_and(|t| t.events_subscribed) => {
@@ -854,8 +880,9 @@ impl Rounds {
     ) -> Round {
         let worker_url = sub.worker_url;
         let connected = tokio::select! {
-            connected = sub.worker.engine_connection() => connected,
+            biased;
             _ = &mut *shutdown_rx => return Round::Shutdown,
+            connected = sub.worker.engine_connection() => connected,
         };
         let backend_client = match connected {
             Ok(Some(client)) => client,
@@ -885,6 +912,7 @@ impl Rounds {
             Role::Loads => None,
         };
         if resync.as_ref().is_some_and(|watch| watch.resynced) {
+            drop(sub.avail.lock());
             sub.incarnation.store(0, Ordering::Relaxed);
             backoff.reset();
         }
@@ -909,7 +937,7 @@ impl Rounds {
             dp_rank,
             sub.wake,
             shutdown_rx,
-            resync.as_mut(),
+            resync.as_mut().map(|watch| (watch, sub.avail)),
             SUBSCRIBE_DEADLINE,
         )
         .await;
@@ -926,8 +954,15 @@ impl Rounds {
                 // Neither backoff nor liveness contact resets on connect: a stream that fails on
                 // its first message would retry at the initial delay; both wait for a delivered
                 // batch or record.
+                {
+                    let _g = sub.avail.lock();
+                    let snap = sub.roster.load();
+                    snap.mark_connected();
+                    if let Role::Index { .. } = sub.role {
+                        Self::set_unavailable_locked(worker_url, &snap, false);
+                    }
+                }
                 if let Role::Index { sink, id } = sub.role {
-                    Self::set_unavailable(worker_url, &sub.roster, sub.avail, false);
                     sink.reconnected(id);
                 }
                 if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
@@ -1130,7 +1165,7 @@ impl Rounds {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
-        roster.for_rank(dp_rank, |worker| {
+        roster.for_rank_connected(dp_rank, |worker| {
             liveness::on_contact(worker);
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
@@ -1165,13 +1200,13 @@ impl Rounds {
                     }
                     let roster = sub.roster.load();
                     if !roster.for_rank(i32::from(rank), liveness::on_contact) {
-                        liveness::on_contact(sub.worker);
+                        roster.visit_if_live(sub.worker, liveness::on_contact);
                     }
                 };
                 tokio::select! {
                     biased;
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
-                    () = wait_resync(resync) => StreamResult::ResyncRequested,
+                    () = wait_resync(resync.map(|watch| (watch, sub.avail))) => StreamResult::ResyncRequested,
                     result = Self::process_stream(
                         tracked, runtime.as_deref(), sub.worker_url, Arc::as_ref(sink), id, snapshot, on_batch, on_load,
                     ) => result,
@@ -1180,10 +1215,11 @@ impl Rounds {
             Role::Loads => {
                 let on_batch = |_: &KvEventBatch| applied = true;
                 tokio::select! {
+                    biased;
+                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                     result = Self::process_records(
                         tracked, runtime.as_deref(), sub.worker_url, on_batch, on_load,
                     ) => result,
-                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
             }
         };
