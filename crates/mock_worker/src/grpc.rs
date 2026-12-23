@@ -2145,6 +2145,7 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
         || last.running_requests != current.running_requests
         || last.waiting_requests != current.waiting_requests
         || last.waiting_uncached_tokens != current.waiting_uncached_tokens
+        || last.estimated_running_prefill_tokens != current.estimated_running_prefill_tokens
         || last.num_resident_tokens != current.num_resident_tokens
         || last.max_running_requests != current.max_running_requests
         || (last.token_usage - current.token_usage).abs() > 0.005
@@ -2244,6 +2245,10 @@ impl RankLoadSource {
             record.num_resident_tokens = snapshot
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
+        }
+        if matches!(self.wire, SchedulerWire::TokenSpeed) {
+            record.estimated_running_prefill_tokens =
+                fields.estimated_running_prefill_tokens.flatten();
         }
         if matches!(
             self.wire,

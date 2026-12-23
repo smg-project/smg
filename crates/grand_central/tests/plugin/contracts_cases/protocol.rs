@@ -31,7 +31,12 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "LoadRow",
             record: load_row_record(),
-            host_only: &["resident_counted", "queue_complete"],
+            host_only: &[
+                "resident_counted",
+                "queue_complete",
+                "running_prefill_tokens",
+                "running_prefill_reported",
+            ],
             wire_only: &[],
             wire: &[
                 ("running", Type::Uint32),

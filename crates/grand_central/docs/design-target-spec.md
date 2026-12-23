@@ -367,6 +367,7 @@ A metric's `name` is one of these:
 |---|---|---|
 | `load.queued` | The requests that wait in the worker's own queue. | Requests |
 | `load.running` | The requests that the worker runs now. | Requests |
+| `load.running_prefill_tokens` | The running prefill token-work that the worker estimates. | Tokens |
 | `load.waiting_uncached_tokens` | The prompt tokens that wait to be computed. | Tokens |
 | `load.resident_tokens` | The context tokens of every request that the worker serves. | Tokens |
 | `load.kv_usage_permille` | The worker's KV-cache use, in thousandths. | A share |

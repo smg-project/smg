@@ -27,6 +27,7 @@ pub(crate) struct Fields {
     /// A test can state that an optional figure is absent (`null`), even on a rank that counts it.
     pub(crate) num_resident_tokens: Option<Option<i64>>,
     pub(crate) active_token_usage: Option<Option<f64>>,
+    pub(crate) estimated_running_prefill_tokens: Option<Option<f64>>,
     pub(crate) values: Option<Arc<Vec<NamedValue>>>,
 }
 
@@ -86,6 +87,10 @@ impl Fields {
                 });
             }
             "active_token_usage" => self.active_token_usage = Some(read(key, value)?),
+            "estimated_running_prefill_tokens" => {
+                self.estimated_running_prefill_tokens =
+                    Some((!value.is_null()).then(|| count(key, value)).transpose()?);
+            }
             "values" => {
                 let items = value.as_array().ok_or("values: expected an array")?;
                 self.values = Some(Arc::new(
@@ -375,7 +380,8 @@ mod tests {
             "num_waiting_reqs": 4, "num_waiting_uncached_tokens": 25,
             "num_used_tokens": 0, "max_total_num_tokens": 250,
             "max_running_requests": 8, "num_resident_tokens": 5,
-            "token_usage": 0.75, "active_token_usage": 0.5
+            "token_usage": 0.75, "active_token_usage": 0.5,
+            "estimated_running_prefill_tokens": 12000.5
         });
         replace(worker, Some(body))
             .unwrap()
@@ -408,6 +414,7 @@ mod tests {
                 }
             );
             assert_eq!(fields.active_token_usage, Some(Some(0.5)));
+            assert_eq!(fields.estimated_running_prefill_tokens, Some(Some(12000.5)));
             assert_eq!(fields.into_values()[0].name, "from-flag");
         }
     }
@@ -511,6 +518,7 @@ mod tests {
             "max_total_num_tokens",
             "max_running_requests",
             "num_resident_tokens",
+            "estimated_running_prefill_tokens",
         ] {
             let refused = replace(worker, Some(json!({field: -1}))).expect_err(field);
             assert!(refused.contains(field), "{refused}");

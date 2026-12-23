@@ -272,8 +272,14 @@ fn decode_price_bounds_match_subtracting_kv_already_used_by_transfers() {
                     let excess = (f64::from(active) - base.max(reported * price)).max(0.0);
                     let extra = (missing * price - excess).max(missing * 1024.0);
                     let expected = (base.max(f64::from(active)) + 6024.0 + extra) as f32;
-                    let owed =
-                        ll.owed_row(&row, in_flight, sent, 1024.0, Some((active, pool_mean)));
+                    let owed = ll.owed_row(
+                        Role::Decode,
+                        &row,
+                        in_flight,
+                        sent,
+                        1024.0,
+                        Some((active, pool_mean)),
+                    );
                     assert_eq!(
                         owed.to_bits(),
                         expected.to_bits(),
@@ -299,7 +305,7 @@ fn decode_transfer_counts_once_while_waiting_and_running() {
             unsized_requests: 0,
         };
         assert_eq!(
-            ll.owed_row(&row, 0, sent, 1024.0, Some((33_792, 0))),
+            ll.owed_row(Role::Decode, &row, 0, sent, 1024.0, Some((33_792, 0))),
             expected + 256.0
         );
     }
@@ -427,6 +433,7 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
             ..Default::default()
         };
         ll.owed_row(
+            waiter.role,
             waiter.load.as_ref().unwrap(),
             waiter_facts.in_flight(&waiter),
             SentCredit::default(),
@@ -723,7 +730,14 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
     for mean in [512, 2_048] {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         let running_mean = mean as f32 * LeastLoad::running_work_share(pool[0].role);
-        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean, None);
+        let in_flight = ll.owed_row(
+            pool[0].role,
+            report,
+            2,
+            SentCredit::default(),
+            running_mean,
+            None,
+        );
         assert_eq!(in_flight, 2.0 * mean as f32);
         for _ in 0..2 {
             ll.on_dispatched(&unstated, &target_of(&pool[0]), Side::Single, 0);
@@ -741,7 +755,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             (0, 2)
         );
         assert_eq!(
-            ll.owed_row(report, 2, unstated_sent, running_mean, None),
+            ll.owed_row(pool[0].role, report, 2, unstated_sent, running_mean, None),
             in_flight
         );
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
@@ -752,7 +766,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             unsized_requests: stated_read.unsized_requests,
         };
         assert_eq!(
-            ll.owed_row(report, 2, stated_sent, running_mean, None),
+            ll.owed_row(pool[1].role, report, 2, stated_sent, running_mean, None),
             96.0
         );
     }
@@ -1629,6 +1643,8 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 running: draw(12) as u32,
                 queued: draw(4) as u32,
                 waiting_uncached_tokens: if draw(3) == 0 { 0 } else { draw(8_192) as u32 },
+                running_prefill_tokens: draw(65_536) as u32,
+                running_prefill_reported: draw(2) == 0,
                 active_kv_permille: draw(1_001) as u16,
                 live_rate: if kind < 4 {
                     0
@@ -1657,7 +1673,14 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                     tokens: sent.tokens,
                     unsized_requests: sent.unsized_requests,
                 };
-                let owed = ll.owed_row(report, row.in_flight, sent_credit, running_mean, None);
+                let owed = ll.owed_row(
+                    row.role,
+                    report,
+                    row.in_flight,
+                    sent_credit,
+                    running_mean,
+                    None,
+                );
                 let drain = if LeastLoad::uses_default_rate(row.role) {
                     ll.default_throughput
                 } else if report.live_rate > 0 {
@@ -2778,7 +2801,14 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     let r1 = candidates[1].load.as_ref().expect("d1 load");
     let expected_wait = ll.wait_of(
         r1,
-        ll.owed_row(r1, 2, SentCredit::default(), 1024.0, Some((35_000, 10_000))),
+        ll.owed_row(
+            Role::Decode,
+            r1,
+            2,
+            SentCredit::default(),
+            1024.0,
+            Some((35_000, 10_000)),
+        ),
         ll.default_throughput,
     );
     assert_eq!(
@@ -2836,11 +2866,11 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         tokens: 5_000,
         unsized_requests: 1,
     };
-    let owed = ll.owed_row(r1, 4, credit, 1024.0, Some((35_000, 10_000)));
+    let owed = ll.owed_row(Role::Decode, r1, 4, credit, 1024.0, Some((35_000, 10_000)));
     assert_eq!(owed, 51_024.0);
     let late = racing.credit.sent_now();
     assert_eq!(
-        ll.owed_row(r1, 4, late, 1024.0, Some((35_000, 10_000))),
+        ll.owed_row(Role::Decode, r1, 4, late, 1024.0, Some((35_000, 10_000))),
         42_048.0
     );
     assert_eq!(
@@ -2848,4 +2878,160 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         ll.wait_of(r1, owed, ll.default_throughput).to_bits(),
         "scoped pricing must include both sized and unsized sends exactly once"
     );
+}
+
+#[test]
+fn least_load_prefers_more_short_running_requests_over_one_running_elephant() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    for role in [Role::Single, Role::Prefill] {
+        let make = |position: u32, running: u32, prefill: u32| {
+            let mut c = candidate(position, running);
+            c.role = role;
+            c.load = Some(LoadRow {
+                running,
+                running_prefill_tokens: prefill,
+                running_prefill_reported: true,
+                ..LoadRow::default()
+            });
+            c
+        };
+        let elephant = make(0, 1, 100_000);
+        let mice = make(1, 2, 200);
+        let mut pair_scores = [0.0f32; 2];
+        ll.score(
+            &RequestFacts::default(),
+            &[elephant, mice],
+            &kept(2),
+            &mut pair_scores,
+        );
+        assert_eq!(pair_scores, [0.0, 1.0], "{role:?}: pair shortcut");
+
+        let medium = make(2, 1, 50_000);
+        let mut walk_scores = [0.0f32; 3];
+        ll.score(
+            &RequestFacts::default(),
+            &[elephant, mice, medium],
+            &kept(3),
+            &mut walk_scores,
+        );
+        assert!(
+            walk_scores[1] > walk_scores[2] && walk_scores[2] > walk_scores[0],
+            "{role:?}: {walk_scores:?}"
+        );
+
+        let mut front_scores = [0.0f32; 2];
+        ll.score_front(
+            &RequestFacts::default(),
+            &[elephant, mice, medium],
+            &kept(3),
+            &[0, 1],
+            &mut front_scores,
+        );
+        assert_eq!(front_scores, [0.0, 1.0], "{role:?}: score_front");
+    }
+
+    let make_decode = |position: u32, running: u32| {
+        let mut c = candidate(position, running);
+        c.role = Role::Decode;
+        c.load = Some(LoadRow {
+            running,
+            running_prefill_tokens: 0,
+            running_prefill_reported: true,
+            ..LoadRow::default()
+        });
+        c
+    };
+    let mut decode_scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts::default(),
+        &[make_decode(0, 8), make_decode(1, 1)],
+        &kept(2),
+        &mut decode_scores,
+    );
+    assert_eq!(
+        decode_scores,
+        [0.0, 1.0],
+        "Decode must keep pricing running requests even when running_prefill_tokens is 0"
+    );
+}
+
+#[test]
+fn single_decode_requests_keep_cost_alongside_reported_running_prefill() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let make = |position: u32, role: Role, running: u32, prefill: u32, kv_permille: u16| {
+        let mut c = candidate(position, running);
+        c.role = role;
+        c.load = Some(LoadRow {
+            running,
+            running_prefill_tokens: prefill,
+            running_prefill_reported: true,
+            kv_usage_permille: kv_permille,
+            active_kv_permille: kv_permille,
+            ..LoadRow::default()
+        });
+        c
+    };
+
+    let decoding = make(0, Role::Single, 4, 0, 0);
+    let idle = make(1, Role::Single, 0, 0, 0);
+    let mut pair_scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts::default(),
+        &[decoding, idle],
+        &kept(2),
+        &mut pair_scores,
+    );
+    assert_eq!(
+        pair_scores,
+        [0.0, 1.0],
+        "Single worker running 4 decodes with running_prefill_tokens=0 must cost more than idle"
+    );
+
+    let heavier = make(2, Role::Single, 8, 0, 0);
+    let mut walk_scores = [0.0f32; 3];
+    ll.score(
+        &RequestFacts::default(),
+        &[decoding, idle, heavier],
+        &kept(3),
+        &mut walk_scores,
+    );
+    assert!(
+        walk_scores[1] > walk_scores[0] && walk_scores[0] > walk_scores[2],
+        "Single walk must order idle < 4 decodes < 8 decodes: {walk_scores:?}"
+    );
+
+    let mut front_scores = [0.0f32; 2];
+    ll.score_front(
+        &RequestFacts::default(),
+        &[decoding, idle, heavier],
+        &kept(3),
+        &[0, 1],
+        &mut front_scores,
+    );
+    assert_eq!(front_scores, [0.0, 1.0], "Single score_front");
+
+    let heavy_decode = make(0, Role::Single, 64, 0, 200);
+    let light_prefill = make(1, Role::Single, 0, 300, 0);
+    ll.score(
+        &RequestFacts::default(),
+        &[heavy_decode, light_prefill],
+        &kept(2),
+        &mut pair_scores,
+    );
+    assert_eq!(
+        pair_scores,
+        [0.0, 1.0],
+        "64 Single decodes must cost more than 300 prefill tokens"
+    );
+
+    // Disaggregated Prefill keeps plain replacement since every running request is prefilling.
+    let pf_many = make(0, Role::Prefill, 4, 100, 0);
+    let pf_one = make(1, Role::Prefill, 1, 200, 0);
+    ll.score(
+        &RequestFacts::default(),
+        &[pf_many, pf_one],
+        &kept(2),
+        &mut pair_scores,
+    );
+    assert_eq!(pair_scores, [1.0, 0.0], "Prefill keeps plain replacement");
 }

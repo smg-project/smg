@@ -152,10 +152,11 @@ pub(crate) fn all() -> Vec<Probe> {
     let outcome = Outcome::reported(0, TransportClass::Ok);
     vec![
         probe!("load", before [], LoadRow {
-            running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
+            running, queued, waiting_uncached_tokens, running_prefill_tokens,
+            running_prefill_reported, kv_usage_permille, active_kv_permille,
             live_rate, resident_tokens, resident_counted, report_age_ms, source, max_running,
             queue_complete,
-        } host [resident_counted, queue_complete], &load),
+        } host [resident_counted, queue_complete, running_prefill_tokens, running_prefill_reported], &load),
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,

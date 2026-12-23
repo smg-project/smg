@@ -216,6 +216,8 @@ pub fn load_row() -> &'static [&'static str] {
             running,
             queued,
             waiting_uncached_tokens,
+            running_prefill_tokens,
+            running_prefill_reported,
             kv_usage_permille,
             active_kv_permille,
             live_rate,

@@ -113,9 +113,10 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
+        let (report, sampled_at, revision, rank_fresh_at, prefill) = self.held(|| {
             let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
-            Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
+            let (u, rev, _) = newest.update_with_revision_for(&worker.1)?;
+            Some((r, at, rev, fresh, u.sample()?.running_prefill))
         })??;
         if !report_samples(report, sampled_at, revision, &mut worker.2.borrow_mut()) {
             return None;
@@ -125,6 +126,7 @@ impl InProcess {
             id,
             worker.0.as_ref(),
             (report, sampled_at, rank_fresh_at),
+            prefill.map(|p| p.tokens_at(sampled_at)),
             cells,
         )
     }
@@ -139,12 +141,13 @@ impl InProcess {
             Instant,
             Option<&[Option<Instant>]>,
         ),
+        prefill: Option<u32>,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
         self.held(move || {
             let spec = &worker.metadata().spec;
             let clock = &self.clock;
-            let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock);
+            let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock, prefill);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
                 stated_signals(
@@ -497,20 +500,21 @@ impl Loaded<'_, '_> {
         else {
             return true;
         };
-        let revision = newest
-            .update_with_revision_for(worker)
-            .map_or(0, |(_, rev, _)| rev);
+        let upd = newest.update_with_revision_for(worker);
+        let revision = upd.map_or(0, |(_, rev, _)| rev);
         if !report_samples(report, sampled_at, revision, told) {
             return true;
         }
         self.object
             .keeper_dispatch
             .dispatch_load(self.object, still_live, || {
+                let p = upd.and_then(|(u, _, _)| u.sample()?.running_prefill);
                 if let Some(signal) = self.object.build_report(
                     self.document,
                     id,
                     worker.as_ref(),
                     (report, sampled_at, rank_fresh_at),
+                    p.map(|p| p.tokens_at(sampled_at)),
                     cells,
                 ) {
                     self.document.spec.engine().tell_loads(|tell| {

@@ -513,3 +513,30 @@ fn preserved_queue_subtracts_queued_before_capping_running_deduction() {
         "preserved queue on sized decode must deduct running request past r.queued: {d_scores:?}"
     );
 }
+
+#[test]
+fn ended_request_behind_stale_running_prefill_report_frees_idle_single_worker() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut idle = row_with(0, Role::Single, 1, 0, 0);
+    let idle_load = idle.load.as_mut().expect("load");
+    idle_load.running_prefill_tokens = 100_000;
+    idle_load.running_prefill_reported = true;
+    let mut busy = row_with(1, Role::Single, 1, 0, 1);
+    let busy_load = busy.load.as_mut().expect("load");
+    busy_load.running_prefill_tokens = 1_000;
+    busy_load.running_prefill_reported = true;
+    end_on(&ll, &idle, 1);
+
+    let mut scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts::default(),
+        &[idle, busy],
+        &kept(2),
+        &mut scores,
+    );
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "all reported running requests ended must clear stale running_prefill_tokens"
+    );
+}

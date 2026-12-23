@@ -131,6 +131,7 @@ The value names of `used` are these, or `signal.<name>`:
 | `load.queued` |
 | `load.resident_tokens` |
 | `load.running` |
+| `load.running_prefill_tokens` |
 | `load.waiting_uncached_tokens` |
 | `request.max_output_tokens` |
 | `request.prompt_tokens` |

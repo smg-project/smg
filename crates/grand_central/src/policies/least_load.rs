@@ -232,6 +232,7 @@ impl LeastLoad {
     #[inline(always)]
     fn owed_row(
         &self,
+        role: Role,
         r: &LoadRow,
         in_flight: u32,
         sent: SentCredit,
@@ -253,9 +254,13 @@ impl LeastLoad {
         } else {
             (mean_reqs + u64::from(r.queued), sent.tokens)
         };
-        exact_tokens as f32
-            + mean_reqs as f32 * self.mean_prefill_tokens as f32
-            + r.running as f32 * running_mean
+        let pre = r.running_prefill_tokens as f32;
+        let running_work = match (r.running_prefill_reported, role) {
+            (true, Role::Single) => r.running as f32 * running_mean + pre,
+            (true, Role::Prefill) => pre,
+            _ => r.running as f32 * running_mean,
+        };
+        exact_tokens as f32 + mean_reqs as f32 * self.mean_prefill_tokens as f32 + running_work
     }
 
     #[inline(always)]
@@ -381,7 +386,7 @@ impl LeastLoad {
         } else {
             SentCredit::default()
         };
-        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+        Ok(self.owed_row(c.role, r, facts.in_flight(c), sent, mean, active))
     }
 
     #[cold]
@@ -408,17 +413,37 @@ impl LeastLoad {
         } else {
             (u64::from(ended.saturating_sub(r.queued)).min(cap) as u32, 0)
         };
+        let running = r.running.saturating_sub(drop_run);
+        let keep = u32::from(drop_run == 0 || running > 0);
         let less = LoadRow {
-            running: r.running.saturating_sub(drop_run),
+            running,
             queued: r.queued - drop_q,
+            running_prefill_tokens: r.running_prefill_tokens * keep,
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        Some(self.owed_row(&less, in_flight, sent, mean, None))
+        Some(self.owed_row(c.role, &less, in_flight, sent, mean, None))
+    }
+
+    #[inline(always)]
+    fn walk<const SUMS: bool, const KV: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        out: &mut [f32],
+        sends: &impl ReportedSends,
+        walked: &mut Walked,
+    ) {
+        if sends.is_empty() {
+            self.walk_rows::<SUMS, KV, false>(facts, candidates, rows, out, sends, walked);
+        } else {
+            self.walk_rows::<SUMS, KV, true>(facts, candidates, rows, out, sends, walked);
+        }
     }
 
     #[inline(never)]
-    fn walk<const SUMS: bool, const KV: bool>(
+    fn walk_rows<const SUMS: bool, const KV: bool, const HAS_SENDS: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -443,12 +468,18 @@ impl LeastLoad {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {
                 Some(report) => 'row: {
+                    let entry = HAS_SENDS.then(|| sends.entry_non_empty(c)).flatten();
+                    if !KV && c.role == Role::Single {
+                        let owed = self
+                            .owed_for(facts, (c, report), entry, single_mean, None)
+                            .unwrap_or_else(|o| o);
+                        break 'row self.wait_of(report, owed, self.default_throughput);
+                    }
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
                         prefill_mean
                     };
-                    let entry = sends.entry(c);
                     let price =
                         |active| self.owed_for(facts, (c, report), entry, running_mean, active);
                     let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
@@ -649,12 +680,13 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
+        let has_sends = !sends.is_empty();
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
             self.owed_for(
                 facts,
                 (c, r),
-                sends.entry(c),
+                has_sends.then(|| sends.entry_non_empty(c)).flatten(),
                 running_mean,
                 active_tokens.map(|tokens| (tokens, pool_mean)),
             )

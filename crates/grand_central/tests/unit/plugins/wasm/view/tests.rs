@@ -26,6 +26,8 @@ fn candidate_row() -> Candidate {
             running: 8,
             queued: 9,
             waiting_uncached_tokens: 10,
+            running_prefill_tokens: 0,
+            running_prefill_reported: false,
             kv_usage_permille: 11,
             active_kv_permille: 12,
             live_rate: 13,

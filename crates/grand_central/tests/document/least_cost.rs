@@ -298,10 +298,14 @@ fn each_load_term_reads_its_own_field_in_the_reports_units() {
             r.active_kv_permille = n as u16;
         }),
         ("load.resident_tokens", |r, n| r.resident_tokens = n),
+        ("load.running_prefill_tokens", |r, n| {
+            r.running_prefill_tokens = n;
+        }),
     ] {
         let make = |(position, n)| {
             let mut report = LoadRow::default();
             report.resident_counted = true;
+            report.running_prefill_reported = true;
             set(&mut report, n);
             row(position, 0, Some(report))
         };
@@ -901,5 +905,37 @@ fn a_cost_callback_can_score_another_slice() {
     assert_eq!(
         score_costs(&mut [], CostMargin::default(), |_| panic!("no positions")),
         TieBand(0.0)
+    );
+}
+
+#[test]
+fn least_cost_scores_running_prefill_tokens_and_handles_unreported() {
+    let make = |position: u32, in_flight: u32, reported: Option<u32>| {
+        let mut load = LoadRow::default();
+        load.running = 2;
+        if let Some(tokens) = reported {
+            load.running_prefill_tokens = tokens;
+            load.running_prefill_reported = true;
+        }
+        row(position, in_flight, Some(load))
+    };
+    let rows = [
+        make(0, 1, Some(100_000)),
+        make(1, 2, Some(200)),
+        make(2, 3, None),
+    ];
+    assert_eq!(
+        scores(
+            "terms: {load.running_prefill_tokens: 1}, unreported: {over-least: {request_cost: 500}}",
+            &rows
+        ),
+        [(2, 1.0), (3, (100_000.0 - 1_700.0) / 99_800.0), (1, 0.0)]
+    );
+    assert_eq!(
+        scores(
+            "terms: {load.running_prefill_tokens: 1}, unreported: missing-as-zero",
+            &rows
+        ),
+        [(3, 1.0), (2, 0.998), (1, 0.0)]
     );
 }

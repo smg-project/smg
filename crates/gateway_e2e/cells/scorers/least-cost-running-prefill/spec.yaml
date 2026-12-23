@@ -1,0 +1,26 @@
+# Cost is the running prefill token-work a worker reports.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.running_prefill_tokens: 1 }
+          unreported: missing-as-zero
+    pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*" }
+    profile: default

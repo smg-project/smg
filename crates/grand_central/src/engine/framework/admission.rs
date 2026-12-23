@@ -1859,7 +1859,8 @@ impl Held {
         {
             return Some(false);
         }
-        let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
+        let tokens = sample.running_prefill.map(|p| p.tokens_at(sampled_at));
+        let (mut row, at) = stated_report(report, sampled_at, self.role, clock, tokens);
         if sample.starting {
             self.samples.clear();
             row.source = SignalSource::None;

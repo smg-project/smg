@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::LoadSnapshot,
+    load::state::{LoadSnapshot, RunningPrefillDecay},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -142,6 +142,7 @@ pub struct Live<'a> {
     clock: &'a DecisionClock,
     verdicts: Option<&'a dyn WorkerVerdict>,
     role: Role,
+    now: Instant,
     now_micros: u64,
     loads: Option<&'a Arc<LoadSnapshot>>,
     counted_key: Option<&'a str>,
@@ -178,6 +179,7 @@ impl RowWords {
 #[cfg(test)]
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static REBASE_VISITS: Cell<u32> = const { Cell::new(0) };
 }
 
 impl<'a> Live<'a> {
@@ -251,6 +253,7 @@ impl<'a> Live<'a> {
             clock,
             verdicts: None,
             role: Role::Single,
+            now,
             now_micros: clock.micros(now),
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
@@ -357,7 +360,7 @@ impl<'a> Live<'a> {
     fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+            .is_some_and(|l| report_into(worker, l, self, row, None));
         self.stamp(row);
         reported
     }
@@ -431,11 +434,16 @@ impl<'a> Live<'a> {
                 }
             }
         } else {
-            for (row, state) in rows.iter_mut().zip(states) {
-                Self::state_as(state.as_ref(), row);
-                if AGED {
-                    self.stamp(row);
-                }
+            self.states_over_plain::<AGED>(rows, states);
+        }
+    }
+
+    #[inline(never)]
+    fn states_over_plain<const AGED: bool>(&self, r: &mut [Candidate], s: &[Arc<WorkerRuntime>]) {
+        for (row, state) in r.iter_mut().zip(s) {
+            Self::state_as(state.as_ref(), row);
+            if AGED {
+                self.stamp(row);
             }
         }
     }
@@ -460,7 +468,7 @@ impl<'a> Live<'a> {
     fn stamp(&self, row: &mut Candidate) {
         if let Some(load) = &mut row.load {
             let micros = self.now_micros.saturating_sub(row.load_sampled_at_micros);
-            load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
+            load.report_age_ms = (micros / 1_000).min(u64::from(u32::MAX)) as u32;
         }
     }
 }
@@ -497,8 +505,9 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 fn report_into(
     worker: &Arc<dyn Worker>,
     loads: &LoadSnapshot,
-    clock: &DecisionClock,
+    live: &Live<'_>,
     row: &mut Candidate,
+    decay: Option<&mut (DecaySlots, Vec<u32>, usize)>,
 ) -> bool {
     let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
         return false;
@@ -506,7 +515,20 @@ fn report_into(
     if row.role == Role::Decode {
         row.decode_slot = slot;
     }
-    let (load, sampled_at_micros) = stated_report(sample.load, sample.sampled_at, row.role, clock);
+    let prefill = sample.running_prefill.map(|p| {
+        if let (Some((out, at, len)), Some(d)) = (decay, p.decay()) {
+            if out.is_empty() {
+                *out = vec![None; *len].into();
+            }
+            if let Some(cell) = out.get_mut(row.position as usize) {
+                *cell = Some(d.clone());
+                at.push(row.position);
+            }
+        }
+        p.tokens_at(live.now)
+    });
+    let (r, at) = (sample.load, sample.sampled_at);
+    let (load, sampled_at_micros) = stated_report(r, at, row.role, live.clock, prefill);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = sample.publication;
@@ -534,8 +556,9 @@ pub(super) fn stated_report(
     sampled_at: Instant,
     role: Role,
     clock: &DecisionClock,
+    prefill: Option<u32>,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, report.source.into());
+    let (row, oldest) = sampled_row(report, role, sampled_at, report.source.into(), prefill);
     (row, clock.micros(oldest))
 }
 
@@ -585,6 +608,8 @@ struct Reported {
     snapshot: Weak<LoadSnapshot>,
     since_micros: u64,
     rows: Box<[Candidate]>,
+    prefill_decay: DecaySlots,
+    decaying: Box<[u32]>,
     all: bool,
     cells: SignalCells,
     /// The number these rows are known by ([`serial`]): what a thread's
@@ -603,6 +628,23 @@ impl Reported {
     #[inline]
     fn outlasts(&self, now_micros: u64) -> bool {
         now_micros <= self.since_micros
+    }
+
+    fn rebase(&self, rows: &mut [Candidate], now: Instant) {
+        for &at in &*self.decaying {
+            #[cfg(test)]
+            REBASE_VISITS.with(|v| v.set(v.get() + 1));
+            if let Some(row) = rows.get_mut(at as usize) {
+                rebase_at(Some(self), at as usize, row, now);
+            }
+        }
+    }
+}
+
+#[inline]
+fn rebase_at(rep: Option<&Reported>, at: usize, row: &mut Candidate, now: Instant) {
+    if let (Some(Some(p)), Some(l)) = (rep.and_then(|r| r.prefill_decay.get(at)), &mut row.load) {
+        l.running_prefill_tokens = p.tokens_at(now);
     }
 }
 
@@ -649,6 +691,7 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
         .collect()
 }
 
+type DecaySlots = Box<[Option<RunningPrefillDecay>]>;
 type Held = Guard<Option<Arc<Reported>>>;
 
 /// One list of worker objects as the engine reads it: records built once per membership, and the
@@ -1215,14 +1258,15 @@ impl PoolRecords {
     ) -> KeptPrep {
         debug_assert_eq!(workers.len(), self.fixed.len());
         let (held, converted);
+        let mut decay = None;
         let (source, serial, reported) = match live.loads {
             Some(loads) => {
                 held = self.reported.load();
-                let r = if let Some(r) = held.as_deref().filter(|r| r.is_of(loads)) {
+                let r = if let Some(r) = held.as_ref().filter(|r| r.is_of(loads)) {
                     r
                 } else {
                     converted = self.convert(workers, loads, live, &held, self.fixed.len() as u32);
-                    let Some(r) = converted.as_deref() else {
+                    let Some(r) = converted.as_ref() else {
                         let rows = kept.taken();
                         rows.clear();
                         rows.extend_from_slice(&self.fixed);
@@ -1230,6 +1274,7 @@ impl PoolRecords {
                     };
                     r
                 };
+                decay = (!r.decaying.is_empty()).then(|| Arc::clone(r));
                 (&*r.rows, r.serial, r.all)
             }
             None => (&*self.fixed, self.serial, self.fixed.is_empty()),
@@ -1240,12 +1285,14 @@ impl PoolRecords {
             sessions: live.row.sessions(),
         };
         if keep && kept.stands == of && kept.rows.len() == workers.len() {
+            kept.decay = decay;
             return KeptPrep::Standing(reported);
         }
         let rows = kept.taken();
         rows.clear();
         rows.extend_from_slice(source);
         kept.stands = if keep { of } else { Standing::default() };
+        kept.decay = decay;
         KeptPrep::Copied(reported)
     }
 
@@ -1259,7 +1306,8 @@ impl PoolRecords {
         prep: KeptPrep,
     ) -> (&'a mut [Candidate], bool) {
         if let KeptPrep::Standing(reported) = prep {
-            if live.rest && kept.rested && (live.loads.is_none() || !live.stamps()) {
+            let plain = kept.decay.is_none() && (live.loads.is_none() || !live.stamps());
+            if live.rest && kept.rested && plain {
                 return (kept.rows.as_mut_slice(), reported);
             }
         }
@@ -1314,6 +1362,9 @@ impl PoolRecords {
                     aged.then(|| live.stamp(r));
                 }),
             }
+        }
+        if let Some(r) = kept.decay.take() {
+            r.rebase(rows, live.now);
         }
         (rows.as_mut_slice(), reported)
     }
@@ -1492,6 +1543,7 @@ impl PoolRecords {
                 }));
             }
         }
+        reported.rebase(rows, live.now);
     }
 
     const HELD_PART: usize = 3;
@@ -1512,11 +1564,10 @@ impl PoolRecords {
         if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
             return self.write_over::<true, false>(workers, live, rows, stands);
         }
+        let held = live.loads.map(|_| self.reported.load());
+        let rep = held.as_deref().and_then(Option::as_deref);
         let source = match live.loads {
-            Some(loads) => self
-                .reported
-                .load()
-                .as_deref()
+            Some(loads) => rep
                 .filter(|reported| reported.is_of(loads))
                 .map(|reported| (reported.serial, reported.all)),
             None => Some((self.serial, self.fixed.is_empty())),
@@ -1551,6 +1602,7 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
+                    rebase_at(rep, at, row, live.now);
                 }
             }
             None => {
@@ -1563,6 +1615,7 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
+                    rebase_at(rep, at, row, live.now);
                 }
             }
         }
@@ -1602,13 +1655,14 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
+        let mut rec = (Box::default(), Vec::new(), self.fixed.len());
         let rows = self
             .fixed
             .iter()
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker, loads, live.clock, &mut row);
+                all &= report_into(worker, loads, live, &mut row, Some(&mut rec));
                 row
             })
             .collect();
@@ -1620,6 +1674,8 @@ impl PoolRecords {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
+            prefill_decay: rec.0,
+            decaying: rec.1.into(),
             all,
             cells,
             serial: serial(),
@@ -1877,6 +1933,8 @@ impl<'a> Singly<'a> {
                 *row = *reported;
                 self.live.object_as::<REST>(state, worker.as_ref(), row);
                 self.live.age(row);
+                let rep = self.held.as_deref().and_then(Option::as_deref);
+                rebase_at(rep, at, row, self.live.now);
             }
             None => {
                 *row = *fixed;
@@ -1961,6 +2019,7 @@ pub(crate) struct KeptRows {
     rows: Vec<Candidate>,
     stands: Standing,
     rested: bool,
+    decay: Option<Arc<Reported>>,
 }
 
 #[cfg(feature = "in-process")]
@@ -1975,6 +2034,7 @@ impl KeptRows {
     pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
         self.stands = Standing::default();
         self.rested = false;
+        self.decay = None;
         &mut self.rows
     }
 }

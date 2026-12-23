@@ -227,7 +227,7 @@ impl HasRoomRule {
             bound: (1.0 - headroom) * capacity,
             in_flight: coefficients.in_flight != 0.0,
             loads: terms.iter().any(|&(term, _)| term.reads_load()),
-            resident: coefficients.resident_tokens != 0.0,
+            resident: coefficients.names_optional_tokens(),
             waiting: coefficients.waiting_uncached_tokens != 0.0,
             kv_or_running: coefficients.names_kv_or_running(),
             terms: coefficients,

@@ -480,13 +480,13 @@ While the binding steers, an unbounded ring can [keep a session on its overloade
 
 - `candidate.in_flight` comes from the host.
 
-- The report gives `load.running`, `load.queued`, `load.waiting_uncached_tokens`, `load.kv_usage_permille`, `load.active_kv_permille` and `load.resident_tokens`.
+- The report gives `load.running`, `load.running_prefill_tokens`, `load.queued`, `load.waiting_uncached_tokens`, `load.kv_usage_permille`, `load.active_kv_permille` and `load.resident_tokens`.
 
 - `sent.requests` and `sent.tokens` come from the profile's count of sends.
 
 - A name written `signal.<name>` reads a signal the spec declares.
 
-- Resident tokens are present only when the report counts them.
+- Resident tokens and running prefill tokens are present only when the report states them.
 
 - Waiting tokens are missing when they read zero beside a queue: a report of a queue's depth alone carries no token count.
 

@@ -378,6 +378,10 @@ pub struct LoadRow {
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
+    /// Running prefill token-work estimated by the engine (`0` when unreported).
+    pub running_prefill_tokens: u32,
+    /// Whether the report states running prefill work; host-only.
+    pub running_prefill_reported: bool,
     /// KV-cache usage, in permille.
     pub kv_usage_permille: u16,
     /// The share of the KV cache the running requests hold, in permille.
@@ -869,7 +873,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 119 bytes, and the row is
+/// what every decision reads. Its fields take 123 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///

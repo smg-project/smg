@@ -36,10 +36,25 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let prefill = prefill_at(report, sampled_at, now);
+    let (mut row, oldest) = sampled_row(report, role, sampled_at, source, prefill);
     let age = now.saturating_duration_since(oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
     row
+}
+
+fn prefill_at(report: &WorkerLoadResponse, at: Instant, now: Instant) -> Option<u32> {
+    report.lists_every_rank().then_some(())?;
+    let mut sum = 0.0;
+    for r in &report.loads {
+        let w = r.estimated_running_prefill_tokens?;
+        (!r.verdict_excluded && w.is_finite() && w >= 0.0).then_some(())?;
+        let k = r.estimated_prefill_token_rate.unwrap_or(0.0);
+        let dt = now.saturating_duration_since(r.sampled_at.unwrap_or(at));
+        let drain = (w / k > 0.0 && w / k < 1e300).then_some(k * dt.as_secs_f64());
+        sum += (w - drain.unwrap_or(0.0)).max(0.0);
+    }
+    Some(sum.round().clamp(0.0, f64::from(u32::MAX)) as u32)
 }
 
 /// A decision sets the age later on its own clock.
@@ -48,6 +63,7 @@ pub(crate) fn sampled_row(
     role: Role,
     sampled_at: Instant,
     source: SignalSource,
+    running_prefill: Option<u32>,
 ) -> (LoadRow, Instant) {
     let mut oldest = None;
     let mut running: i64 = 0;
@@ -133,6 +149,8 @@ pub(crate) fn sampled_row(
         queued: narrow(queued),
         queue_complete: queue_complete && (queue_ordered || queue_distinct),
         waiting_uncached_tokens: narrow(uncached),
+        running_prefill_tokens: running_prefill.unwrap_or(0),
+        running_prefill_reported: running_prefill.is_some(),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
         live_rate: if live_rate.is_finite() && live_rate > 0.0 {
