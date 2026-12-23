@@ -455,14 +455,15 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
             ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
         })
     };
-    let fitted: Vec<_> = (0..2)
-        .map(|_| place(None, -100, None).expect("room"))
+    let fitted: Vec<_> = ["fill-a", "fill-b"]
+        .into_iter()
+        .map(|who| place(Some(who), -100, None).expect("room"))
         .collect();
     {
         let in_force = engine.in_force();
         let admitted = in_force.spec.engine().admitted();
         let limit = &admitted.expect("an admission is on").limits_of(0)[0];
-        for other in 1..=u64::try_from(TENANTS).expect("a count that fits") {
+        for other in 1..=u64::try_from(TENANTS - 2).expect("a count that fits") {
             let other = other.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             assert_eq!(limit.charge(other, 1, 0, |_| ()), Answer::Passed);
         }
