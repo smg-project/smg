@@ -32,17 +32,20 @@ pub use self::{
     mutants::Mutant,
     spec_change::SpecChange,
     step::{
-        AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
-        Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
-        Wait,
+        AtOnce, Cancel, Condition, Ending, FaultStep, Health, Kill, KillAtLease, LoadRate,
+        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendMethod, SendStep, StateLoad, Step,
+        TogetherSend, Until, UntilCount, Wait, WorkerCount,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, TokenizerSource, Wire, Worker},
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
-    bed, files,
+    bed,
+    expect::strip_route,
+    files,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
+    script::{open::LAST_EVENTS, CHAT},
     suite,
     written::{key_written, Written},
 };
@@ -316,7 +319,7 @@ fn is_cell(dir: &Path) -> Result<bool> {
 }
 
 fn normalized_path(path: Option<&str>) -> Option<String> {
-    let raw = path.unwrap_or(crate::script::CHAT);
+    let raw = path.unwrap_or(CHAT);
     raw.starts_with('/')
         .then(|| reqwest::Url::parse(&format!("http://localhost{raw}")).ok())
         .flatten()
@@ -375,7 +378,7 @@ pub(crate) fn media_item_count(path: Option<&str>, body: Option<&Value>) -> usiz
         return 0;
     };
     let is_messages = match normalized_path(path).as_deref() {
-        Some(crate::script::CHAT) => false,
+        Some(CHAT) => false,
         Some("/v1/messages") => true,
         _ => return 0,
     };
@@ -759,6 +762,14 @@ impl Cell {
                         "{}: no gateway is named `{of}`",
                         at()
                     ),
+                    Condition::Aborts(aborts) => {
+                        known(&aborts.worker).with_context(at)?;
+                        ensure!(
+                            !aborts.count.holds_of_all(),
+                            "{}: `until.aborts.count` holds of every number",
+                            at()
+                        );
+                    }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -766,6 +777,12 @@ impl Cell {
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Health(health) => known(&health.worker).with_context(at)?,
+                Step::Fault(fault) => {
+                    let worker = self.workers.iter().find(|w| w.name == fault.worker);
+                    let real = worker.is_some_and(Worker::is_realistic);
+                    let role = worker.map_or(Role::Single, Worker::role);
+                    fault.check(&known, real, role).with_context(at)?;
+                }
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
@@ -848,8 +865,7 @@ impl Cell {
                 if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
                     let at = || format!("step {} of the script", index + 1);
                     if has_encode
-                        && normalized_path(send.path.as_deref()).as_deref()
-                            == Some(crate::script::CHAT)
+                        && normalized_path(send.path.as_deref()).as_deref() == Some(CHAT)
                         && media_item_count(send.path.as_deref(), send.body.as_ref()) > 0
                     {
                         return Err(not_supported_yet(
@@ -979,6 +995,28 @@ impl Cell {
                         "{}: `attempts` holds of every count",
                         at()
                     );
+                    if let Some(stream) = answers.stream {
+                        let s = stream
+                            .with_context(|| format!("{}: `answers.stream` is null", at()))?;
+                        let any = s.events.is_some()
+                            || s.done.is_some()
+                            || s.usage.is_some()
+                            || s.error.is_some();
+                        ensure!(any, "{}: `answers.stream` names no field", at());
+                        let ok = !s.events.is_some_and(|b| b.holds_of_all());
+                        ensure!(ok, "{}: `answers.stream.events` holds of all", at());
+                        ensure!(
+                            send.body.as_ref().is_some_and(|b| b["stream"] == true),
+                            "{}: `answers.stream` asks for a stream (`body.stream: true`)",
+                            at()
+                        );
+                        let route = strip_route(send.path.as_deref().unwrap_or(CHAT));
+                        ensure!(
+                            LAST_EVENTS.iter().any(|&(r, _)| r == route),
+                            "{}: `answers.stream` does not support route `{route}`",
+                            at()
+                        );
+                    }
                     if answers.attempts.is_some() {
                         self.check_receipt_ids(of, "attempts", &at)?;
                     } else if answers.in_turn == Some(Some(true))

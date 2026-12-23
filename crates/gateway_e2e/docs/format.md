@@ -40,7 +40,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, `mark`, `join`, `leave`, `restart`, `replace`, `kill`, `pause`, `resume` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, `fault`, `mark`, `join`, `leave`, `restart`, `replace`, `kill`, `pause`, `resume` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -53,6 +53,7 @@ Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, 
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
 | `held` | `true`, on an open send to the gateway: the gateway holds the requests. The next step is an `until` of a metric that waits for them, or the cell is refused. | The step waits for the workers' count. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
+| `method` | `POST` or `GET`. A `GET` send takes neither `body` nor `prompt_tokens`. | `POST` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
@@ -119,6 +120,7 @@ The condition is one of `report_read`, a load report the gateway has read, `metr
 | `ended` | `{ of, count }`: how many requests of an open send have ended by themselves. Not supported yet. | |
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `ready` | A gateway's name, or `each`: the gateway's `/readiness` answers 200. Under `each`, every gateway answers 200 in one round of reads. | Not asked |
+| `aborts` | `{ worker, count }`: waits until the worker's `/admin/ops/all` reports an abort count matching `count` (a bound). | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
 A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
@@ -137,6 +139,9 @@ An `until` of `smg_worker_state` (`{ state: excluded, reason: not_ready }` or `{
 By its defaults a gateway probes a worker once a minute and reads it unhealthy at the third failed probe, well past an `until`'s ten seconds, so such a cell sets `--health-check-interval-secs` in `gateway.args`.
 A worker that a `restart` or a `replace` starts again answers as serving, and a killed worker takes no `health` step until one of them starts it.
 `health` under `controller` is not supported yet.
+
+**`fault`** arms or clears a request fault hook on a realistic mock worker via `POST /admin/fault/{worker}/fail`: `fault: { worker: bad, status: 503, count: 1 }`.
+Takes `worker` (required; must run with `--engine realistic` and be running), `status` (`0` alone to clear, `0` with positive `stall_ms` to stall and then serve, or `400..=599`), `count` (`>= 1`; omitted keeps the fault armed until cleared), `after_tokens` (cuts a stream after K tokens; needs `status` or `finish: error`; refused when positive on a `prefill` or `encode` worker, which has no output to cut and fails at once), `finish` (`error`), and `stall_ms` (positive when it is the only action).
 
 **`join`** starts a worker declared `joins: later` and registers it (via `POST /workers` on every gateway, or via the controller's discovery manifest under `controller`), waiting until every gateway lists it as healthy (and ready over gRPC): `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
@@ -217,7 +222,7 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `took_ms` | How long each answer took, in milliseconds. |
 | `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. A receipt counts for a request only when no other request could have caused it; another send's empty gRPC `body.rid` still owns the bare empty wire ID and the suffixed wire IDs SMG derives from it. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, or carry an empty gRPC `body.rid`. Fails in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a receipt of the run matches no request (such as an HTTP receipt with an unreadable `x-request-id` and no `body.rid`). |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
-| `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
+| `stream` | `{ events, done, usage, error }`: requires `body.stream: true` on a modeled SSE route (`/v1/chat/completions`, `/v1/completions`, `/generate`, or `/v1/messages`, ignoring query/fragment); checks each completed `text/event-stream` answer's SSE framing, JSON payloads, frame order (nothing after the terminal marker; only the terminal marker after a top-level error; no choice frame after finish or usage frames; valid `/v1/messages` stage and content-block order), non-terminal event count (`events`), terminal marker (`done`: `[DONE]` or `message_stop`), usage frame (`usage`), and mid-stream error event (`error`). |
 | `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. For an open send, a request still open at the script's end counts as ending after every answer recorded during the script. |
 | `still_open` | How many requests of an open send stand open at the script's end. Not supported yet. |
 

@@ -5838,6 +5838,9 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
     }
 }
 
+#[path = "internal_invariants.rs"]
+mod internal_invariants;
+
 #[test]
 fn test_evict_by_tenant_detaches_empty_nodes_and_radix_prefix_match_returns_none() {
     let tree = Tree::new();
@@ -7706,6 +7709,13 @@ fn test_evict_by_tenant_rescans_when_stale_pop_ancestor_was_dropped() {
     assert_tree_prefix_closed_and_non_empty(&tree);
 }
 
+struct DecOnDrop<'a>(&'a AtomicUsize);
+impl Drop for DecOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[test]
 fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
     let t: TenantId = Arc::from("T");
@@ -7714,67 +7724,57 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
 
     let local = Arc::new(Tree::new());
     local.insert_text("0", "T");
-    local.insert_text("1", "T");
+    local.insert_text("1", "U");
     local.insert_text("a", "T");
-    let remote = Arc::new(Tree::new());
-    remote.insert_text("a", "T");
-    remote.insert_text("ab", "T");
-
     let node_0 = Arc::clone(local.root.children.get(&'0').unwrap().value());
     let node_1 = Arc::clone(local.root.children.get(&'1').unwrap().value());
     let node_a = Arc::clone(local.root.children.get(&'a').unwrap().value());
+    let ts_1 = *node_1.tenant_last_access_time.get("U").unwrap();
+    let remote = Arc::new(Tree::new());
+    remote.insert_text("1", "U");
+    remote.insert_text("1z", "U");
+    remote.insert_text("ab", "T");
+
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
-        let guard_1 = node_1.text.write();
+        let guard_a = node_a.text.write();
         let evictor = scope.spawn(|| {
             let _flag = SetOnDrop(&done);
             local.evict_by_tenant(&t, 0);
         });
         wait_until_cleared(&done, &node_0, "T");
-        let child_x = Arc::new(Node {
-            children: new_children_map(),
-            text: RwLock::new(NodeText::new("x".to_string())),
-            tenant_last_access_time: new_tenant_map(),
-            parent: RwLock::new(Some(Arc::downgrade(&node_1))),
-            parent_ptr: AtomicUsize::new(Arc::as_ptr(&node_1) as usize),
-            last_tenant: RwLock::new(Some(t_key.clone())),
-            path_hash: AtomicU64::new(0),
-        });
-        child_x
-            .tenant_last_access_time
-            .insert(t_key.clone(), get_epoch());
-        node_1.children.insert('x', child_x);
-        local.add_tenant_chars(&t_key, unit);
-
-        let hold_t = local.tenant_char_count.get("T").expect("T count");
+        let gate_z = node_1.children.entry('z');
         let merger = scope.spawn(|| local.merge_tree(&remote));
         let parked = wait_until(|| {
-            matches!(
-                node_a.children.try_get(&'b'),
-                dashmap::try_result::TryResult::Locked
-            )
+            local.active_merges.load(Ordering::Acquire) == 1
+                && *node_1.tenant_last_access_time.get("U").unwrap() > ts_1
         });
-        assert!(parked, "merge_tree never parked on remainder graft");
-        drop(guard_1);
-        for _ in 0..10_000 {
-            thread::yield_now();
-        }
+        assert!(parked, "merge_tree never parked on unrelated gate branch");
+        drop(guard_a);
+        wait_until_or_done(
+            &done,
+            || local.quiesce.merge_drain_lock.is_locked_exclusive(),
+            "evictor did not wait for active merge before evicting a",
+        );
         let still_owned = node_a.tenant_last_access_time.contains_key("T");
         let still_attached = local.root.children.contains_key(&'a');
-        drop(hold_t);
+        drop(gate_z);
         merger.join().unwrap();
         evictor.join().unwrap();
         assert!(still_owned);
         assert!(still_attached);
     });
-    assert!(local.root.children.is_empty());
+    assert!(!local.root.children.contains_key(&'a'));
+    assert_eq!(local.prefix_match_tenant("1z", "U"), "1z");
     assert_eq!(local.tenant_char_size(&t), 0);
     assert_eq!(reachable_chars(&local, "T"), 0);
+    assert!(!local.quiesce.merge_drain_lock.is_locked_exclusive());
     assert_tree_prefix_closed_and_non_empty(&local);
 
     let gated = Tree::new();
     gated.insert_text("0", "T");
     gated.insert_text("a", "T");
+    gated.insert_text("zz", "T");
     let g_0 = Arc::clone(gated.root.children.get(&'0').unwrap().value());
     let g_a = Arc::clone(gated.root.children.get(&'a').unwrap().value());
     let g_done = AtomicBool::new(false);
@@ -7782,14 +7782,17 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
         let guard_a = g_a.text.write();
         let evictor = scope.spawn(|| {
             let _flag = SetOnDrop(&g_done);
-            gated.evict_tenant_by_size(0);
+            gated.evict_tenant_by_size(2 * unit);
         });
         wait_until_cleared(&g_done, &g_0, "T");
         gated.active_merges.fetch_add(1, Ordering::AcqRel);
+        let active_guard = DecOnDrop(&gated.active_merges);
         drop(guard_a);
-        for _ in 0..10_000 {
-            thread::yield_now();
-        }
+        wait_until_or_done(
+            &g_done,
+            || gated.quiesce.merge_drain_lock.is_locked_exclusive(),
+            "evictor did not enter merge drain on a",
+        );
         let child_b = Arc::new(Node {
             children: new_children_map(),
             text: RwLock::new(NodeText::new("b".to_string())),
@@ -7804,12 +7807,22 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
             .insert(t_key.clone(), get_epoch());
         gated.add_tenant_chars(&t_key, unit);
         g_a.children.insert('b', child_b);
-        gated.active_merges.fetch_sub(1, Ordering::Release);
+        drop(active_guard);
         evictor.join().unwrap();
     });
     assert_eq!(gated.prefix_match_tenant("ab", "T"), "ab");
+    assert!(!gated.root.children.contains_key(&'z'));
     assert_eq!(gated.tenant_char_size(&t), 2 * unit);
+    assert!(!gated.quiesce.merge_drain_lock.is_locked_exclusive());
     assert_tree_prefix_closed_and_non_empty(&gated);
+
+    let non_empty = Tree::new();
+    non_empty.insert_text("a", "T");
+    let ne_a = Arc::clone(non_empty.root.children.get(&'a').unwrap().value());
+    non_empty.active_merges.fetch_add(1, Ordering::AcqRel);
+    assert!(!non_empty.detach_if_empty(&non_empty.root, 'a', &ne_a));
+    assert!(!non_empty.quiesce.merge_drain_lock.is_locked_exclusive());
+    non_empty.active_merges.fetch_sub(1, Ordering::Release);
 
     for populate in [true, false] {
         let tree = Tree::new();
@@ -7818,16 +7831,19 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
         let removed = tree.remove_tenant_from_node(&n_a, &t);
         tree.sub_tenant_chars(&t, removed);
         assert!(n_a.is_empty());
-        tree.active_merges.fetch_add(1, Ordering::AcqRel);
         let d_done = AtomicBool::new(false);
         thread::scope(|scope| {
+            tree.active_merges.fetch_add(1, Ordering::AcqRel);
+            let active_guard = DecOnDrop(&tree.active_merges);
             let detacher = scope.spawn(|| {
                 let _flag = SetOnDrop(&d_done);
                 tree.detach_empty_ancestors(&n_a);
             });
-            for _ in 0..10_000 {
-                thread::yield_now();
-            }
+            wait_until_or_done(
+                &d_done,
+                || tree.quiesce.merge_drain_lock.is_locked_exclusive(),
+                "detacher did not enter merge drain",
+            );
             let held = tree.root.children.contains_key(&'a') && !d_done.load(Ordering::Acquire);
             if populate {
                 let child_b = Arc::new(Node {
@@ -7845,10 +7861,11 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
                 tree.add_tenant_chars(&t_key, unit);
                 n_a.children.insert('b', child_b);
             }
-            tree.active_merges.fetch_sub(1, Ordering::Release);
+            drop(active_guard);
             detacher.join().unwrap();
             assert!(held);
         });
+        assert!(!tree.quiesce.merge_drain_lock.is_locked_exclusive());
         assert_eq!(tree.root.children.contains_key(&'a'), populate);
         if populate {
             assert_eq!(tree.tenant_char_size(&t), unit);
@@ -7858,7 +7875,90 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
         }
     }
 
-    for round in 0..64usize {
+    let fair = Tree::new();
+    fair.insert_text("a", "T");
+    let remote_u = Tree::new();
+    remote_u.insert_text("z", "U");
+    let f_done = AtomicBool::new(false);
+    let m2_done = AtomicBool::new(false);
+    let m2_cloned = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        fair.active_merges.fetch_add(1, Ordering::AcqRel);
+        let active_guard = DecOnDrop(&fair.active_merges);
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&f_done);
+            fair.evict_by_tenant(&t, 0);
+        });
+        wait_until_or_done(
+            &f_done,
+            || fair.quiesce.merge_drain_lock.is_locked_exclusive(),
+            "evictor did not publish merge drain waiter",
+        );
+        let flag = Arc::clone(&m2_cloned);
+        let merge2 = scope.spawn(|| {
+            let _flag = SetOnDrop(&m2_done);
+            MERGE_AFTER_CLONE_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || flag.store(true, Ordering::Release)));
+            });
+            fair.merge_tree(&remote_u);
+        });
+        wait_until_or_done(
+            &m2_done,
+            || m2_cloned.load(Ordering::Acquire),
+            "second merge did not reach enter_mutation",
+        );
+        for _ in 0..256 {
+            thread::yield_now();
+        }
+        assert_eq!(fair.active_merges.load(Ordering::Acquire), 1);
+        assert!(!m2_done.load(Ordering::Acquire));
+        drop(active_guard);
+        evictor.join().unwrap();
+        merge2.join().unwrap();
+    });
+    assert!(!fair.quiesce.merge_drain_lock.is_locked_exclusive());
+    assert_eq!(fair.tenant_char_size(&t), 0);
+    assert_eq!(fair.prefix_match_tenant("z", "U"), "z");
+    fair.insert_text("ok", "U");
+    assert_eq!(fair.prefix_match_tenant("ok", "U"), "ok");
+    assert_tree_prefix_closed_and_non_empty(&fair);
+
+    let overlap = Tree::new();
+    let r1 = Tree::new();
+    r1.insert_text("u1", "U");
+    let r2 = Tree::new();
+    r2.insert_text("u2", "U");
+    let stop_merges = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let m1 = scope.spawn(|| {
+            while !stop_merges.load(Ordering::Acquire) {
+                overlap.merge_tree(&r1);
+            }
+        });
+        let m2 = scope.spawn(|| {
+            while !stop_merges.load(Ordering::Acquire) {
+                overlap.merge_tree(&r2);
+            }
+        });
+        {
+            let _stop = SetOnDrop(&stop_merges);
+            for i in 0..32usize {
+                overlap.insert_text("a", "T");
+                overlap.insert_text("ab", "T");
+                match i % 3 {
+                    0 => overlap.evict_by_tenant(&t, 0),
+                    1 => overlap.evict_tenant_by_size(2 * (2 + NODE_WEIGHT)),
+                    _ => overlap.remove_tenant_all(&t),
+                }
+            }
+        }
+        m1.join().unwrap();
+        m2.join().unwrap();
+    });
+    assert!(!overlap.quiesce.merge_drain_lock.is_locked_exclusive());
+    assert_tree_prefix_closed_and_non_empty(&overlap);
+
+    for round in 0..96usize {
         let local = Tree::new();
         local.insert_text("a", "T");
         let remote = Tree::new();
@@ -7866,12 +7966,9 @@ fn test_evict_waits_for_active_merge_and_does_not_strand_graft() {
         remote.insert_text("ab", "T");
         thread::scope(|scope| {
             scope.spawn(|| local.merge_tree(&remote));
-            scope.spawn(|| {
-                if round % 2 == 0 {
-                    local.evict_by_tenant(&t, 0);
-                } else {
-                    local.evict_tenant_by_size(unit);
-                }
+            scope.spawn(|| match round % 2 {
+                0 => local.evict_by_tenant(&t, 0),
+                _ => local.evict_tenant_by_size(unit),
             });
         });
         assert_tree_prefix_closed_and_non_empty(&local);
@@ -7910,12 +8007,9 @@ fn test_evict_tenant_by_size_retries_linked_parent_across_split() {
         drop(guard_c);
         wait_until_or_done(
             &done,
-            || node_ab.children.is_empty(),
-            "evictor never detached child c",
+            || node_ab.children.is_empty() && Arc::strong_count(&tree.root) >= 2,
+            "evictor never blocked in linked_parent on root entry",
         );
-        for _ in 0..10_000 {
-            thread::yield_now();
-        }
         let split_node = Arc::new(Node {
             children: new_children_map(),
             text: RwLock::new(NodeText::new("a".to_string())),
@@ -7969,14 +8063,20 @@ fn test_evict_tenant_by_size_retries_linked_parent_across_split() {
     split
         .tenant_last_access_time
         .insert(t_key.clone(), get_epoch());
+    let r_done = AtomicBool::new(false);
     let res = thread::scope(|scope| {
         let Entry::Occupied(mut entry) = direct.root.children.entry('a') else {
             panic!("expected 'a' edge");
         };
-        let reader = scope.spawn(|| Tree::linked_parent(&d_ab));
-        for _ in 0..10_000 {
-            thread::yield_now();
-        }
+        let reader = scope.spawn(|| {
+            let _flag = SetOnDrop(&r_done);
+            Tree::linked_parent(&d_ab)
+        });
+        wait_until_or_done(
+            &r_done,
+            || Arc::strong_count(&direct.root) >= 2,
+            "reader never blocked in linked_parent on root entry",
+        );
         split.children.insert('b', Arc::clone(&d_ab));
         let mut text = d_ab.text.write();
         *d_ab.parent.write() = Some(Arc::downgrade(&split));
@@ -7996,6 +8096,8 @@ fn test_evict_tenant_by_size_retries_linked_parent_across_split() {
 #[test]
 fn test_evict_by_tenant_drains_remaining_heap_after_final_pass_dropped_parent() {
     let t: TenantId = Arc::from("t1");
+    let t_key = intern_tenant("t1");
+    let t2_key = intern_tenant("t2");
     let unit = 1 + NODE_WEIGHT;
     let tree = Tree::new();
     let pairs = [('0', 'a'), ('1', 'b'), ('2', 'c'), ('3', 'd')];
@@ -8041,4 +8143,170 @@ fn test_evict_by_tenant_drains_remaining_heap_after_final_pass_dropped_parent() 
     assert_eq!(tree.tenant_char_size(&t), 0);
     assert_eq!(reachable_chars(&tree, "t1"), 0);
     assert_tree_prefix_closed_and_non_empty(&tree);
+
+    let gp_tree = Tree::new();
+    for &(gate, ch) in &[('0', 'a'), ('1', 'b'), ('2', 'c')] {
+        gp_tree.insert_text(&gate.to_string(), "t1");
+        gp_tree.insert_text(&ch.to_string(), "t1");
+        gp_tree.insert_text(&format!("{ch}x"), "t1");
+    }
+    gp_tree.insert_text("3", "t1");
+    gp_tree.insert_text("d", "t1");
+    gp_tree.insert_text("dx", "t1");
+    gp_tree.insert_text("dxy", "t1");
+    let mut gp_staged = Vec::new();
+    let mut gp_leaves = Vec::new();
+    for &(gate, ch) in &[('0', 'a'), ('1', 'b'), ('2', 'c')] {
+        let n_gate = Arc::clone(gp_tree.root.children.get(&gate).unwrap().value());
+        let n_parent = Arc::clone(gp_tree.root.children.get(&ch).unwrap().value());
+        let n_child = Arc::clone(n_parent.children.get(&'x').unwrap().value());
+        gp_staged.push((ch, n_gate, n_parent));
+        gp_leaves.push(n_child);
+    }
+    let n_gate_3 = Arc::clone(gp_tree.root.children.get(&'3').unwrap().value());
+    let n_d = Arc::clone(gp_tree.root.children.get(&'d').unwrap().value());
+    let n_dx = Arc::clone(n_d.children.get(&'x').unwrap().value());
+    let n_dxy = Arc::clone(n_dx.children.get(&'y').unwrap().value());
+    gp_leaves.push(Arc::clone(&n_dxy));
+
+    let gp_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let mut guards: Vec<_> = gp_leaves.iter().map(|c| Some(c.text.write())).collect();
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&gp_done);
+            gp_tree.evict_by_tenant(&t, 0);
+        });
+        for (idx, (ch, n_gate, n_parent)) in gp_staged.into_iter().enumerate() {
+            wait_until_cleared(&gp_done, &n_gate, "t1");
+            assert!(gp_leaves[idx]
+                .tenant_last_access_time
+                .remove("t1")
+                .is_some());
+            assert!(n_parent.children.remove(&'x').is_some());
+            assert!(n_parent.tenant_last_access_time.remove("t1").is_some());
+            assert!(gp_tree.root.children.remove(&ch).is_some());
+            gp_tree.sub_tenant_chars(&t, 2 * unit);
+            let weak_parent = Arc::downgrade(&n_parent);
+            drop(n_parent);
+            assert_eq!(weak_parent.strong_count(), 0);
+            guards[idx].take();
+        }
+        wait_until_cleared(&gp_done, &n_gate_3, "t1");
+        assert!(n_dxy.tenant_last_access_time.remove("t1").is_some());
+        assert!(n_dx.children.remove(&'y').is_some());
+        assert!(n_dx.tenant_last_access_time.remove("t1").is_some());
+        assert!(n_d.children.remove(&'x').is_some());
+        gp_tree.sub_tenant_chars(&t, 2 * unit);
+        let weak_dx = Arc::downgrade(&n_dx);
+        drop(n_dx);
+        assert_eq!(weak_dx.strong_count(), 0);
+        guards[3].take();
+        evictor.join().unwrap();
+    });
+    assert!(gp_tree.root.children.is_empty());
+    assert_eq!(gp_tree.tenant_char_size(&t), 0);
+    assert_eq!(reachable_chars(&gp_tree, "t1"), 0);
+    assert_tree_prefix_closed_and_non_empty(&gp_tree);
+
+    let split_drop = Tree::new();
+    split_drop.insert_text("0", "t1");
+    split_drop.insert_text("abc", "t1");
+    split_drop.insert_text("q", "t1");
+    split_drop.insert_text("", "t2");
+    let sd_0 = Arc::clone(split_drop.root.children.get(&'0').unwrap().value());
+    let sd_abc = Arc::clone(split_drop.root.children.get(&'a').unwrap().value());
+    let abc_ts = *sd_abc.tenant_last_access_time.get("t1").unwrap();
+    let split_a = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("a".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&split_drop.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&split_drop.root) as usize),
+        last_tenant: RwLock::new(Some(t2_key.clone())),
+        path_hash: AtomicU64::new(0),
+    });
+    split_a
+        .tenant_last_access_time
+        .insert(t_key.clone(), abc_ts);
+    split_a
+        .tenant_last_access_time
+        .insert(t2_key.clone(), get_epoch());
+    let split_b = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("b".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&split_a))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&split_a) as usize),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    let sd_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let mut guard_abc = sd_abc.text.write();
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&sd_done);
+            split_drop.evict_by_tenant(&t, unit);
+        });
+        wait_until_cleared(&sd_done, &sd_0, "t1");
+        *sd_abc.parent.write() = Some(Arc::downgrade(&split_b));
+        sd_abc
+            .parent_ptr
+            .store(Arc::as_ptr(&split_b) as usize, Ordering::Release);
+        *guard_abc = NodeText::new("c".to_string());
+        assert!(sd_abc.tenant_last_access_time.remove("t1").is_some());
+        split_drop.sub_tenant_chars(&t, 2);
+        split_drop.add_tenant_chars(&t2_key, unit);
+        split_drop.root.children.insert('a', Arc::clone(&split_a));
+        let weak_b = Arc::downgrade(&split_b);
+        drop(split_b);
+        assert_eq!(weak_b.strong_count(), 0);
+        drop(guard_abc);
+        evictor.join().unwrap();
+    });
+    assert!(!split_a.tenant_last_access_time.contains_key("t1"));
+    assert_eq!(split_drop.prefix_match_tenant("q", "t1"), "q");
+    assert_eq!(split_drop.tenant_char_size(&t), unit);
+    assert_tree_prefix_closed_and_non_empty(&split_drop);
+
+    let lp_none = Tree::new();
+    lp_none.insert_text("0", "t1");
+    lp_none.insert_text("g", "t1");
+    lp_none.insert_text("gp", "t1");
+    lp_none.insert_text("gpx", "t1");
+    lp_none.insert_text("gpxy", "t1");
+    lp_none.insert_text("q", "t1");
+    let ln_0 = Arc::clone(lp_none.root.children.get(&'0').unwrap().value());
+    let ln_g = Arc::clone(lp_none.root.children.get(&'g').unwrap().value());
+    let ln_gp = Arc::clone(ln_g.children.get(&'p').unwrap().value());
+    let ln_gpx = Arc::clone(ln_gp.children.get(&'x').unwrap().value());
+    let ln_gpxy = Arc::clone(ln_gpx.children.get(&'y').unwrap().value());
+    ln_gpx
+        .tenant_last_access_time
+        .insert(t2_key.clone(), get_epoch());
+    let ln_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let guard_y = ln_gpxy.text.write();
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&ln_done);
+            lp_none.evict_by_tenant(&t, unit);
+        });
+        wait_until_cleared(&ln_done, &ln_0, "t1");
+        assert!(ln_gpx.tenant_last_access_time.remove("t1").is_some());
+        assert!(ln_gp.children.remove(&'x').is_some());
+        assert!(ln_gp.tenant_last_access_time.remove("t1").is_some());
+        assert!(ln_g.children.remove(&'p').is_some());
+        lp_none.sub_tenant_chars(&t, 2 * unit);
+        let weak_gp = Arc::downgrade(&ln_gp);
+        drop(ln_gp);
+        assert_eq!(weak_gp.strong_count(), 0);
+        drop(guard_y);
+        evictor.join().unwrap();
+    });
+    assert!(!lp_none.root.children.contains_key(&'g'));
+    assert_eq!(lp_none.prefix_match_tenant("q", "t1"), "q");
+    assert_eq!(lp_none.tenant_char_size(&t), unit);
+    assert_eq!(
+        lp_none.tenant_char_size(&t),
+        reachable_chars(&lp_none, "t1")
+    );
 }
