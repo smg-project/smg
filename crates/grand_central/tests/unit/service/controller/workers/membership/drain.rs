@@ -2140,3 +2140,195 @@ async fn a_booking_handle_kept_across_a_replacement_marks_the_new_rows_drain() {
 
     runner.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_atomic_batch_replacement_of_a_draining_row_keeps_its_counters_owner() {
+    let (store, door) = door();
+    let door = Arc::new(door);
+    let term = Arc::new(AtomicU64::new(TERM));
+    let runner = DrainRunner::start(&door, &term);
+
+    let other_url = "grpc://10.0.0.6:8000";
+    let spec_a = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let spec_b = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(other_url)
+    };
+    let old_a = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec_a.clone(), Mode::Add))
+            .expect("registered old_a"),
+    );
+    let _old_b = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec_b.clone(), Mode::Add))
+            .expect("registered old_b"),
+    );
+    let kept = door
+        .objects
+        .count_of(WorkerId(old_a.id))
+        .expect("old_a count handle");
+
+    // Drain old_a, then rebuild it in place through put_beside's first/laid path.
+    door.deregister(&operator(), under(TERM), &drain_request(&old_a))
+        .expect("draining old_a");
+    let patch = proto::PatchWorkerRequest {
+        worker_id: old_a.id,
+        labels: [("tier".to_owned(), "gold".to_owned())].into(),
+        revision: old_a.revision,
+        ..Default::default()
+    };
+    door.patch(&operator(), under(TERM), &patch)
+        .expect("patched draining old_a");
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining)
+    );
+
+    // Replace both rows in one atomic-batch reconcile (OldLife::HandsOn via watch_from).
+    let (src_store, src_door) = super::door();
+    let snap_term = TERM + 1;
+    MemoryStore::set_term(src_store.as_ref(), snap_term);
+    src_door
+        .register(
+            &operator(),
+            under(snap_term),
+            &ask(spec_a.clone(), Mode::Add),
+        )
+        .expect("src new_a");
+    src_door
+        .register(
+            &operator(),
+            under(snap_term),
+            &ask(spec_b.clone(), Mode::Add),
+        )
+        .expect("src new_b");
+    let cut = src_door.objects.checkpoint(&src_store);
+    assert!(
+        door.objects.watch_from(&store, cut),
+        "watch_from lays the replacement snapshot"
+    );
+
+    let next_term = TERM + 2;
+    MemoryStore::set_term(store.as_ref(), next_term);
+    runner.set_term(next_term);
+    settle_task().await;
+
+    let new_a = door
+        .objects
+        .read_row_under(URL)
+        .expect("new_a stands under URL");
+    assert_ne!(new_a.id, WorkerId(old_a.id));
+    assert_ne!(new_a.status, WorkerStatus::Draining);
+
+    let drain_new_a = proto::DeregisterWorkerRequest {
+        worker_id: new_a.id.0,
+        revision: new_a.revision,
+        drain: true,
+    };
+    door.deregister(&operator(), under(next_term), &drain_new_a)
+        .expect("draining new_a");
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "idle drain on atomic-batch replacement waits its window"
+    );
+
+    kept.booked();
+    assert_eq!(
+        door.active_leases(new_a.id),
+        1,
+        "shared counter across atomic-batch replacement"
+    );
+    kept.freed();
+    assert_eq!(door.active_leases(new_a.id), 0);
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "a handle kept across an atomic-batch replacement marks the new row's drain"
+    );
+
+    // Converse: restore_from (OldLife::Ends) allocates a fresh registry id and unshared counter.
+    let before_restore = row_of(
+        &door
+            .register(
+                &operator(),
+                under(next_term),
+                &ask(spec_a.clone(), Mode::Add),
+            )
+            .expect("registered before_restore"),
+    );
+    let old_handle = door
+        .objects
+        .count_of(WorkerId(before_restore.id))
+        .expect("count handle before restore");
+    door.deregister(
+        &operator(),
+        under(next_term),
+        &drain_request(&before_restore),
+    )
+    .expect("draining before_restore");
+
+    let (src2_store, src2_door) = super::door();
+    let restore_term = TERM + 3;
+    MemoryStore::set_term(src2_store.as_ref(), restore_term);
+    src2_door
+        .register(&operator(), under(restore_term), &ask(spec_a, Mode::Add))
+        .expect("src2 end_a");
+    src2_door
+        .register(&operator(), under(restore_term), &ask(spec_b, Mode::Add))
+        .expect("src2 end_b");
+    let cut2 = src2_door.objects.checkpoint(&src2_store);
+    assert!(
+        door.objects.restore_from(&store, cut2),
+        "restore_from lays the snapshot with OldLife::Ends"
+    );
+
+    let final_term = TERM + 4;
+    MemoryStore::set_term(store.as_ref(), final_term);
+    runner.set_term(final_term);
+    settle_task().await;
+
+    let end_a = door
+        .objects
+        .read_row_under(URL)
+        .expect("end_a stands after restore");
+    assert_ne!(end_a.id, WorkerId(before_restore.id));
+    let drain_end_a = proto::DeregisterWorkerRequest {
+        worker_id: end_a.id.0,
+        revision: end_a.revision,
+        drain: true,
+    };
+    door.deregister(&operator(), under(final_term), &drain_end_a)
+        .expect("draining end_a");
+    settle_task().await;
+
+    old_handle.booked();
+    old_handle.freed();
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "an OldLife::Ends restore does not share its counter or registry id with the old handle"
+    );
+
+    let own = door
+        .objects
+        .count_of(end_a.id)
+        .expect("restored row's own count handle");
+    own.booked();
+    own.freed();
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "the restored row's own count handle carries its fresh registry id and marks its drain"
+    );
+
+    runner.stop().await;
+}
