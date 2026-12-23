@@ -2,6 +2,10 @@ use std::borrow::Cow;
 
 use super::super::*;
 
+fn rgb_4px_chunks() -> usize {
+    RGB_4PX_CHUNKS.with(std::cell::Cell::get)
+}
+
 const POLICIES: [TransparencyPolicy; 3] = [
     TransparencyPolicy::KeepAlpha,
     TransparencyPolicy::DropAlpha,
@@ -684,4 +688,172 @@ fn the_image_comparison_tells_a_10x0_image_from_a_0x0_one() {
     let none = image::DynamicImage::ImageRgb8(image::RgbImage::new(0, 0));
     assert_eq!(wide.as_bytes(), none.as_bytes(), "no bytes either way");
     assert_same_image(&wide, &none, "10x0 against 0x0");
+}
+
+#[test]
+fn rgb_packed_run_matches_palette_across_widths_tails_bounds_and_palettes() {
+    let make_colors = |live: usize| -> [[u8; 3]; 257] {
+        std::array::from_fn(|i| {
+            if i < live {
+                [
+                    (i.wrapping_mul(37) & 0xff) as u8,
+                    (!i & 0xff) as u8,
+                    ((i ^ 0x5A) & 0xff) as u8,
+                ]
+            } else {
+                [0xFF, 0xFF, 0xFF]
+            }
+        })
+    };
+
+    for (label, colors) in [("2-color", make_colors(2)), ("256-color", make_colors(256))] {
+        let packed = pack_rgb_palette(&colors);
+        // Widths 0..=70 cover tails 0..=3, threshold widths 3 vs 4, and end-of-buffer exact writes.
+        for width in 0..=70_usize {
+            let idxs: Vec<u8> = (0..width)
+                .map(|i| match i % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 255,
+                    _ => ((i * 29 + 7) & 0xff) as u8,
+                })
+                .collect();
+            let mut got = vec![0xA5_u8; width * 3];
+            let before = rgb_4px_chunks();
+            write_rgb_run(&mut got, &idxs, &colors, &packed);
+            let chunks = rgb_4px_chunks() - before;
+            assert_eq!(
+                chunks,
+                width / 4,
+                "{label} width={width}: 4-pixel chunk count must match width / 4"
+            );
+            let expected: Vec<u8> = idxs
+                .iter()
+                .flat_map(|&idx| colors[usize::from(idx)])
+                .collect();
+            assert_eq!(got, expected, "{label} width={width}: RGB bytes");
+        }
+
+        // Mismatched destination/indices lengths must panic loudly instead of silently clamping.
+        let mut short_dst = vec![0xA5_u8; 7 * 3];
+        let long_idxs: Vec<u8> = (0..19_u8).collect();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_rgb_run(&mut short_dst, &long_idxs, &colors, &packed);
+        }));
+        assert!(
+            unwound.is_err(),
+            "{label}: write_rgb_run must panic on mismatched dst/indices lengths"
+        );
+    }
+}
+
+#[test]
+fn rgb_pack_threshold_and_compose_offset_match_scalar_at_511_and_512_pixels() {
+    let table: Vec<u8> = (0..257_usize)
+        .flat_map(|i| {
+            [
+                (i.wrapping_mul(41) & 0xff) as u8,
+                (i.wrapping_mul(73).wrapping_add(13) & 0xff) as u8,
+                ((i ^ 0xA5) & 0xff) as u8,
+            ]
+        })
+        .collect();
+
+    // Threshold pin: 511 pixels stays on scalar (< 512); 512 enters packed 4-px road.
+    for count in [511_usize, 512] {
+        let idxs: Vec<u8> = (0..count).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let mut fast = vec![0xA5_u8; count * 3];
+        let mut slow = vec![0xA5_u8; count * 3];
+        fast[count * 2..].copy_from_slice(&idxs);
+        slow[count * 2..].copy_from_slice(&idxs);
+        let (mut fa, mut fb) = (vec![0x11_u8; 9], vec![0x22_u8; 15]);
+        let (mut sa, mut sb) = (vec![0x11_u8; 9], vec![0x22_u8; 15]);
+
+        let before = rgb_4px_chunks();
+        spread_indices_in_place_rgb(&table, &mut fast, [&mut fa, &mut fb]);
+        let chunks = rgb_4px_chunks() - before;
+        spread_indices_in_place::<3>(&table, &mut slow, [&mut sa, &mut sb]);
+
+        assert_eq!(fast, slow, "in-place spread count={count}");
+        assert_eq!((fa, fb), (sa, sb), "outside blank fill count={count}");
+        if count < 512 {
+            assert_eq!(chunks, 0, "count={count} must skip packed 4-px road");
+        } else {
+            assert!(chunks > 0, "count={count} must take packed 4-px road");
+        }
+    }
+
+    // Offset and right-clipped compose_indices_rgb at width=3 (0 4-px chunks) and width=4/17 (>=512 px).
+    for (screen_w, screen_h, left, top, w, rows, want_chunks) in [
+        (
+            10_usize, 180_usize, 2_usize, 3_usize, 3_usize, 171_usize, false,
+        ),
+        (10, 140, 2, 3, 4, 128, true),
+        (12, 40, 7, 2, 17, 32, true), // right-clipped: visible width = 5, frame width = 17
+        (20, 30, 1, 1, 17, 30, false), // 510 < 512: stays on scalar
+    ] {
+        let idxs: Vec<u8> = (0..w * rows).map(|i| ((i * 31 + 5) & 0xff) as u8).collect();
+        let place = FramePlace {
+            left,
+            top,
+            width: w,
+            rows,
+        };
+        let mut fast = vec![0xA5_u8; screen_w * screen_h * 3];
+        let mut slow = vec![0xA5_u8; screen_w * screen_h * 3];
+        let before = rgb_4px_chunks();
+        compose_indices_rgb(&table, &idxs, &mut fast, screen_w, place);
+        let chunks = rgb_4px_chunks() - before;
+        compose_indices::<3>(&table, &idxs, &mut slow, screen_w, place);
+        assert_eq!(
+            fast, slow,
+            "compose {screen_w}x{screen_h} frame {w}x{rows}@({left},{top})"
+        );
+        assert_eq!(
+            chunks > 0,
+            want_chunks,
+            "compose 4-px chunks mismatch for {w}x{rows} (got {chunks})"
+        );
+    }
+
+    // End-to-end encoded GIFs: 2-color palette with out-of-range indices & 256-color >=512-px frame.
+    for (name, bytes) in [
+        (
+            "2-color out-of-range 32x16",
+            encoded(
+                32,
+                16,
+                &palette(2),
+                &[frame(0, 0, 32, 16, &[0, 1, 2, 3, 255])],
+            ),
+        ),
+        (
+            "256-color 33x17 last-row end",
+            encoded(
+                33,
+                17,
+                &palette(255)
+                    .into_iter()
+                    .chain([9, 8, 7])
+                    .collect::<Vec<_>>(),
+                &[frame(0, 0, 33, 17, &(0..=u8::MAX).collect::<Vec<_>>())],
+            ),
+        ),
+    ] {
+        for policy in [
+            TransparencyPolicy::DropAlpha,
+            TransparencyPolicy::CompositeOverWhite,
+        ] {
+            let got = gif_by_palette_indices(&bytes, policy)
+                .expect("decode")
+                .expect("indexed");
+            let want = apply_transparency(
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Gif).expect("ref"),
+                &bytes,
+                policy,
+            );
+            assert_same_image(&got, &want, &format!("{name} {policy:?}"));
+        }
+    }
 }
