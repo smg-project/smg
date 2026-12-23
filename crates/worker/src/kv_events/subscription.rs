@@ -2562,7 +2562,17 @@ mod tests {
             ..stored_batch(&[(sequence_number as i64, 16)])
         };
         let script = Script::Sequence(vec![
-            Script::Stream(vec![Ok(chunk(6, 0, 2)), Ok(live(7)), Ok(live(8))]),
+            Script::Stream(vec![
+                Ok(KvEventBatch {
+                    publisher_incarnation: 77,
+                    ..chunk(6, 0, 2)
+                }),
+                Ok(KvEventBatch {
+                    publisher_incarnation: 88,
+                    ..live(7)
+                }),
+                Ok(live(8)),
+            ]),
             Script::Stream(vec![Ok(chunk(10, 0, 2)), Ok(chunk(11, 1, 2)), Ok(live(12))]),
         ]);
         let (worker, engine) = connected(script);
@@ -2620,7 +2630,13 @@ mod tests {
         let round2 = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         let calls = engine.calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1].0.start_sequence_number, 0);
+        assert_eq!(
+            (
+                calls[1].0.start_sequence_number,
+                calls[1].0.publisher_incarnation,
+            ),
+            (0, 77)
+        );
         assert!(matches!(round2, Round::Backoff));
         assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
         assert!(
