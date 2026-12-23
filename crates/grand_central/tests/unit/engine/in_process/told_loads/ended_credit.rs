@@ -2915,7 +2915,7 @@ async fn panicking_reacquired_worker_drop_in_tell_loads_is_contained_on_delta_an
         let snap2 = monitor.load_snapshot();
         let kept = engine.loads.newest();
         assert!(
-            kept.as_ref().is_some_and(|s| Arc::ptr_eq(s, &snap2)),
+            kept.as_ref().is_some_and(|s| Arc::ptr_eq(&s.1, &snap2)),
             "run_with must keep subsequent snapshots after contained drop panic (delta={delta_path}, indexed={indexed})"
         );
         let expected_sample = engine.clock.micros(

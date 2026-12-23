@@ -34,6 +34,9 @@ pub trait Lifecycle: Send + Sync {
     fn on_membership(&self, _change: &Membership<'_>) {}
 
     /// A signal about one worker: a load row, a health change or a gateway's veto.
+    ///
+    /// On a controller, `keeps_loads` callbacks run serially outside the holder's turn and store
+    /// locks: reading worker rows does not deadlock writes, though blocking delays later callbacks.
     fn on_signal(&self, _signal: &Signal<'_>) {}
 
     /// Read once at the engine's build; a host tells no load report to an engine none of whose

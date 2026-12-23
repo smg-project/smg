@@ -321,7 +321,7 @@ async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
     let kept = engine.loads.newest.load_full();
     let kept = kept.expect("and its newest snapshot");
-    assert!(Arc::ptr_eq(&kept, &newest), "the one its host published");
+    assert!(Arc::ptr_eq(&kept.1, &newest), "the one its host published");
     for seed in 0..256 {
         let _ = picked(&engine, &asks(seed, &members, None));
     }
