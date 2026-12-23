@@ -1274,3 +1274,74 @@ fn a_record_no_standing_worker_serves_leaves_without_a_removal() {
         "record leaves once no standing worker serves its model"
     );
 }
+
+#[test]
+fn a_load_source_panic_during_read_whole_leaves_membership_untouched() {
+    struct PanickingSource {
+        registry: Arc<Registry>,
+        words: Sender<WorkerEvent>,
+        panic_on: Mutex<Option<ObjectId>>,
+    }
+    impl Members for PanickingSource {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.words.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.registry.get_all_with_ids()
+        }
+
+        fn load_source(
+            &self,
+            id: &ObjectId,
+            _worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            assert!(
+                self.panic_on.lock().as_ref() != Some(id),
+                "load_source panic during read_whole"
+            );
+            None
+        }
+    }
+
+    let reg = registry(2);
+    let host = Arc::new(PanickingSource {
+        registry: Arc::clone(&reg),
+        words: broadcast::channel(4).0,
+        panic_on: Mutex::new(None),
+    });
+    let (engine, heard) = hearing(false);
+    engine.set_registry(handed(&host));
+    let mut members = started(&engine);
+    let _ = told_and_standing(&heard);
+
+    remove(&reg, 0);
+    register(&reg, 2);
+    register(&reg, 3);
+    *host.panic_on.lock() = Some(object(&reg, 2));
+    engine.members.owe_read();
+    engine.follow_registry(&mut members);
+
+    let follow = members.as_ref().expect("follow");
+    assert_eq!(engine.upkeep_faults(), 1);
+    assert_eq!(
+        told_and_standing(&heard),
+        (vec![], vec![]),
+        "a load_source panic in read_whole must not emit partial Left or Joined events"
+    );
+    assert_eq!(
+        held(follow),
+        sorted(vec![id(0), id(1)]),
+        "a load_source panic in read_whole must leave held workers untouched"
+    );
+
+    *host.panic_on.lock() = None;
+    engine.follow_registry(&mut members);
+    let (single, standing) = told_and_standing(&heard);
+    assert_eq!(
+        in_id_order(single),
+        in_id_order(vec![("left", id(0)), ("joined", id(2)), ("joined", id(3))])
+    );
+    assert_eq!(standing, sorted(vec![id(1), id(2), id(3)]));
+    assert_eq!(engine.upkeep_faults(), 1);
+}

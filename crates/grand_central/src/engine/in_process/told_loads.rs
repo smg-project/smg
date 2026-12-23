@@ -46,10 +46,8 @@ impl InProcess {
         let mut standing = None;
         let cursor = newest.cursor();
         if !follow.tell_all {
-            if let Some(urls) = newest
-                .changed_since(follow.told_cursor)
-                .and_then(|c| self.delta_objects(follow, c))
-            {
+            let delta = newest.changed_since(follow.told_cursor);
+            if let Some(urls) = delta.and_then(|c| self.delta_objects(follow, c)) {
                 let pending = mem::take(&mut follow.untold);
                 for object in pending.iter().chain(&urls) {
                     if !follow.untold.contains(object) {
@@ -108,8 +106,7 @@ impl InProcess {
         self.held(move || {
             let spec = &worker.0.metadata().spec;
             let clock = &self.clock;
-            let (row, sampled_at_micros) =
-                stated_report(report, sampled_at, stated_role(spec), clock);
+            let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
                 stated_signals(
@@ -123,7 +120,7 @@ impl InProcess {
             } else {
                 ReportSignals::NONE
             };
-            Signal::load(id, stated_rank(spec), row, sampled_at_micros).with_signals(signals)
+            Signal::load(id, stated_rank(spec), row, at).with_signals(signals)
         })
     }
 }

@@ -1126,14 +1126,12 @@ impl Members for Lends {
         _id: &ObjectId,
         worker: &Arc<dyn Worker>,
     ) -> Option<Option<Arc<dyn Worker>>> {
-        let found = self
-            .lent
+        self.lent
             .lock()
             .iter()
             .rev()
             .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
-            .and_then(|(_, canonical)| canonical.upgrade());
-        Some(found)
+            .map(|(_, canonical)| canonical.upgrade())
     }
 }
 
@@ -1206,6 +1204,125 @@ async fn a_worker_object_its_host_keeps_no_longer_than_a_call_is_still_told() {
         );
         task.abort();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_registered_or_replaced_after_startup_under_lends_is_still_told() {
+    let (engine, heard) = keeping("least_load", false);
+    let host = Arc::new(Lends {
+        registry: registry(1),
+        lent: Mutex::default(),
+        indexed: true,
+        standing_calls: AtomicUsize::new(0),
+    });
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    let (feed, channel) = sourced_monitor(&host.registry, &reports(&[1], 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 1)]);
+
+    let obj1 = host
+        .registry
+        .register(ready_worker(&url(1), MODEL))
+        .expect("worker 1 registered");
+    settle().await;
+    feed.send_replace(sourced_snapshot(&host.registry, &reports(&[1, 2], 0)));
+    settle().await;
+    assert_eq!(
+        steps_of(&engine, &told_since(&heard)),
+        [(id(1), 2)],
+        "a worker registered via events() after startup must be told"
+    );
+
+    assert!(host.registry.replace(&obj1, ready_worker(&url(1), MODEL)));
+    settle().await;
+    feed.send_replace(sourced_snapshot(&host.registry, &reports(&[1, 3], 0)));
+    settle().await;
+    assert_eq!(
+        steps_of(&engine, &told_since(&heard)),
+        [(id(1), 3)],
+        "a worker replaced via events() after startup must be told"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reacquisition_reconcile_asks_load_source_once() {
+    struct CountingLends {
+        registry: Arc<WorkerRegistry>,
+        events: broadcast::Sender<WorkerEvent>,
+        lent: Mutex<Vec<LentPair>>,
+        asks: AtomicUsize,
+    }
+
+    impl CountingLends {
+        fn lend(&self, worker: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+            let lent = counting_url_reads(Arc::clone(worker), Arc::new(AtomicUsize::new(0)));
+            self.lent
+                .lock()
+                .push((Arc::downgrade(&lent), Arc::downgrade(worker)));
+            lent
+        }
+    }
+
+    impl Members for CountingLends {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.events.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, worker)| (id, self.lend(&worker)))
+                .collect()
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            Some(self.registry.get(id).map(|worker| self.lend(&worker)))
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            self.asks.fetch_add(1, Ordering::Relaxed);
+            self.lent
+                .lock()
+                .iter()
+                .rev()
+                .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+                .map(|(_, canonical)| canonical.upgrade())
+        }
+    }
+
+    let (engine, heard) = keeping("least_load", false);
+    let workers = registry(1);
+    let obj0 = workers.get_id_by_url(&url(0)).expect("worker 0");
+    let host = Arc::new(CountingLends {
+        registry: Arc::clone(&workers),
+        events: broadcast::channel(4).0,
+        lent: Mutex::default(),
+        asks: AtomicUsize::new(0),
+    });
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    let (feed, channel) = sourced_monitor(&workers, &reports(&[1], 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 1)]);
+
+    host.asks.store(0, Ordering::Relaxed);
+    let replacement = ready_worker(&url(0), MODEL);
+    assert!(workers.replace(&obj0, Arc::clone(&replacement)));
+    feed.send_replace(sourced_snapshot(&workers, &reports(&[2], 0)));
+    settle().await;
+    assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 2)]);
+    assert_eq!(
+        host.asks.load(Ordering::Relaxed),
+        1,
+        "reconcile must reuse the load_source already resolved by joined_object"
+    );
+    task.abort();
 }
 
 #[tokio::test(start_paused = true)]
