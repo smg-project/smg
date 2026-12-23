@@ -7029,14 +7029,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_batchs_streams_tell_one_end_and_its_first_failure_stands() {
         let orders: [([&'static str; 2], &[usize], &str); 4] = [
-            (["13", "0"], &[0, 1], "completed ServerError 500"),
+            (
+                ["13", "0"],
+                &[0, 1],
+                "completed ServerError 500 in 2 out 24",
+            ),
             (
                 ["0", "13"],
                 &[0, 1],
-                "completed ServerError 500 in 1 out 12",
+                "completed ServerError 500 in 2 out 24",
             ),
             (["0", "0"], &[0, 1], "completed Ok 200 in 2 out 24"),
-            (["0", "0"], &[1], "completed Cancelled"),
+            (["0", "0"], &[1], "completed Cancelled in 1 out 12"),
         ];
         for (statuses, read, end_heard) in orders {
             let (heard, guard, end) = heard_request();
@@ -7098,7 +7102,11 @@ pub(crate) mod tests {
         drop((batch, guard));
         assert_eq!(
             heard_of(&heard),
-            ["issued", "dispatched Single", "completed ServerError 500"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 500 in 1 out 12"
+            ]
         );
     }
 

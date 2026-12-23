@@ -42,7 +42,7 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 
 6. Under `count-only` the engine counts what it would refuse, and refuses nothing.
 
-7. At a request's good end a limit of tokens settles: the answer's tokens and the prompt's true count, less the charge.
+7. At a request's end that states its counts, a limit of tokens settles: the answer's tokens and the prompt's true count, less the charge.
    The engine corrects each kind's budget by the counts of the worker's answer.
 
 ## What is new
@@ -83,7 +83,7 @@ No flag is new.
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | Each worker's: its capacity, against what it reports. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. A good end that states its counts can give a limit of tokens some back. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. An end that states its counts can give a limit of tokens some back. |
 | Counted over | Each worker of one model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
@@ -372,7 +372,7 @@ Its answers may hold 400,000 tokens.
   A route that reports none leaves a gateway's budget of tokens a budget of prompt tokens.
 
 - **Tokens at the end.**
-  At a good end that states its counts, a limit settles: the output's tokens and the prompt's true count, less its charge.
+  At an end that states its counts, a limit settles: the output's tokens and the prompt's true count, less its charge.
   It trues up only a request that it charged.
   It can give back, or leave a debt that the refill pays.
 
@@ -424,15 +424,16 @@ Its answers may hold 400,000 tokens.
 
 - **Which ends settle.**
   A pair settles at its decode's end.
-  A good end that states its output and no prompt takes the output, and the prompt's charge stands.
+  An end that states its output and no prompt takes the output, and the prompt's charge stands.
   A request with an item to encode settles at its pair's decode's end too.
 
 - **A controller settles the same ends.**
   A pair that it decides settles at its decode's `Completed` frame, and so does a request with an item to encode.
 
 - **Which ends keep the charge.**
-  An end that failed keeps it, and so does a request that is given up: what a failed attempt put out is never counted.
-  A pair whose decode is never sent is given up at its prefill's last word.
+  An end with no counts keeps it, and so does a request given up.
+  An unclean end carrying gathered counts settles by them.
+  A pair whose decode never went is given up at its prefill's last word.
 
 - **Such an end undoes an estimate.**
   No count confirmed the part that the decision charged as cached, so each limit moves it to its uncached budget.
@@ -490,8 +491,9 @@ Its answers may hold 400,000 tokens.
   So a long answer is paid for by its caller's next requests, never by the answer itself.
 
 - **An end that states no count keeps the charge.**
-  The decision's charge stands for a request whose client left, for a failed one, and for an answer with no usage.
-  A good end alone keeps an estimate too: any other end behind a pick moves it to the uncached budget.
+  The charge stands for an HTTP disconnect, a zero-token failure, or an answer without usage.
+  An unclean end with gathered counts, as on gRPC, settles them.
+  Without a prompt count it still moves any cached estimate to uncached.
 
 - **An end may state its output and no input.**
   A limit then takes the output alone, and all input budgets keep the decision's charge.
@@ -630,7 +632,7 @@ Each budget is the limit's whole amount: the controller's count reads no `share`
 Its validator still refuses `enforce` where an amount times a `share` written as a number is under 1, a limit that it could count whole.
 Each gateway under it would refuse that spec, and keep the one before it.
 
-**A good end trues the controller's count up**, by the counts that its `Completed` frame states.
+**A `Completed` frame with counts trues the controller's count up**, on clean and early ends alike.
 That end is a single request's, or the decode's of a pair or of a request with an item to encode.
 [The counter](#the-counter) names the ends that settle there and those that keep the charge.
 
@@ -739,7 +741,7 @@ A limit of tokens takes that end, as a stage that hears it does.
 
 | Road | What a worker's answer states |
 |---|---|
-| gRPC, a generation | The three counts, on every frame. The cached part counts once, as the prompt does: the greatest that a choice states. A pair's cached part is its prefill's. |
+| gRPC, a generation | The three counts, on every frame, including early disconnects and errors. The cached part is the greatest stated, or a pair's prefill hit. |
 | gRPC, embeddings and classify | The input alone. |
 | HTTP, an answer with usage | The input and the output, and the cached part where the worker writes it. A pair's answer is its decode's, whose cached part is the transfer: none is read. |
 | HTTP, a whole `/generate` answer | The input and the output. Its cached part is not read yet. |
@@ -764,6 +766,7 @@ Where such a client states `continuous_usage_stats`, the gateway does not send t
 
 No other road needs the ask: gRPC states the counts on every frame, and the responses, messages and `/generate` streams state theirs unasked.
 An HTTP stream whose client leaves states nothing, so an output budget charges nothing for it.
+A gRPC stream that disconnects or errors mid-stream reports the counts gathered so far.
 
 ## Count-only, and what an operator sees
 
@@ -834,7 +837,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
 | Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
 | A worker sends no usage frame when asked. | If a binding names an admission that limits tokens, the gateway requests usage on every HTTP chat or completions stream. Without usage, the original charge stands. |
-| A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
+| A client leaves its stream before the end. | On gRPC the gateway reports tokens gathered so far and settles the budgets. On HTTP no count is stated, so output is uncharged while other limits still apply. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | The leader fails before a standby copies a burst. | The new leader can admit that burst again. [Replication](guarantees.md#replication) copies spending periodically and can miss the last requests. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |

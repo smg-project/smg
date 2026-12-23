@@ -96,7 +96,7 @@ fn an_encode_request_is_trued_up_at_its_decodes_end() {
 }
 
 #[test]
-fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
+fn an_encode_requests_unclean_end_keeps_charge_without_counts_and_trues_up_with_counts() {
     let after = |ends: fn(Placement<'_>)| {
         let engine = admitting(by_turns(), sixty());
         let three = Three::of([2, 2, 1], |_, _| false);
@@ -107,6 +107,14 @@ fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
     let (spent, kept, _) = after(|mut placed| {
         placed.sent(Side::Prefill);
         placed.sent(Side::Decode);
+        let failed = Outcome::reported(500, TransportClass::ServerError);
+        placed.ended(Side::Decode, failed);
+    });
+    about(spent, 40.0);
+    assert_eq!(kept, 0, "an uncounted failed end takes the word untrued");
+    let (spent, kept, _) = after(|mut placed| {
+        placed.sent(Side::Prefill);
+        placed.sent(Side::Decode);
         let failed = Outcome {
             tokens_in: 10,
             tokens_out: 5,
@@ -114,8 +122,8 @@ fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
         };
         placed.ended(Side::Decode, failed);
     });
-    about(spent, 40.0);
-    assert_eq!(kept, 0, "a failed end takes the word untrued");
+    about(spent, 15.0);
+    assert_eq!(kept, 0, "a counted failed end trues up");
     let (spent, kept, _) = after(|_given_up| {});
     about(spent, 40.0);
     assert_eq!(kept, 0, "a release takes the word untrued");

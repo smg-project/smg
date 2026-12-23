@@ -35,7 +35,7 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
         tokens_cached,
     };
     let by_kind = limits.iter().any(Limit::counts_by_kind);
-    true_up(limits, by_kind, word, counts, || now);
+    true_up(limits, by_kind, word, counts, false, || now);
 }
 
 fn spent(limit: &Limit) -> [f64; 6] {
@@ -539,4 +539,42 @@ fn a_refund_before_the_charge_leaves_both_parts_subject_to_their_limits() {
             );
         }
     }
+}
+
+#[test]
+fn an_early_end_charges_output_and_moves_unconfirmed_cached_estimate_to_uncached() {
+    let limits = [by_kind(
+        (None, Some(1_000)),
+        [Some(300), Some(1_000), Some(500)],
+    )];
+    let word = estimated(&limits, 60, 40, MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
+    let counts = EndCounts {
+        tokens_in: 0,
+        tokens_out: 5,
+        tokens_cached: 0,
+    };
+    true_up(&limits, true, word, counts, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 65.0, 5.0, 60.0, 0.0, 60.0]);
+    assert_eq!(limits[0].read().told, Some([0, 0, 5]));
+
+    let word = estimated(&limits, 60, 40, MINUTE);
+    let counts = EndCounts {
+        tokens_in: 50,
+        tokens_out: 7,
+        tokens_cached: 30,
+    };
+    true_up(&limits, true, word, counts, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 122.0, 12.0, 80.0, 30.0, 110.0]);
+    assert_eq!(limits[0].read().told, Some([20, 30, 12]));
+
+    let _first = estimated(&limits, 60, 40, MINUTE);
+    let taking = Charged::again(&limits, 0, NOBODY, 60, false).holding(40);
+    let counts = EndCounts {
+        tokens_in: 10,
+        tokens_out: 8,
+        tokens_cached: 0,
+    };
+    true_up(&limits, true, taking, counts, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [3.0, 182.0, 20.0, 100.0, 70.0, 170.0]);
 }

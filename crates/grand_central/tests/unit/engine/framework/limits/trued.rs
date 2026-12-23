@@ -64,7 +64,7 @@ fn true_up(
         tokens_cached: 0,
     };
     let by_kind = limits.iter().any(Limit::counts_by_kind);
-    super::super::true_up(limits, by_kind, charged, counts, now);
+    super::super::true_up(limits, by_kind, charged, counts, false, now);
 }
 
 fn a_minute(tokens: u32) -> [Limit; 1] {

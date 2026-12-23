@@ -314,39 +314,36 @@ impl ProtoGenerateResponse {
         }
     }
 
-    pub(crate) fn complete_counts(&self) -> Option<(u32, u32, u32)> {
-        macro_rules! of_complete {
-            ($wire:ident, $response:expr) => {
-                match &$response.response {
-                    Some($wire::generate_response::Response::Complete(complete)) => Some((
-                        complete.prompt_tokens,
-                        complete.completion_tokens,
-                        complete.cached_tokens,
-                    )),
-                    Some($wire::generate_response::Response::Chunk(_)) | None => None,
+    pub(crate) fn frame_counts(&self) -> Option<FrameCounts> {
+        macro_rules! of_frame {
+            ($wire:ident, $r:expr, $idx:ident, $is_delta:expr) => {
+                match &$r.response {
+                    Some($wire::generate_response::Response::Complete(c)) => Some(FrameCounts {
+                        index: c.$idx,
+                        prompt: c.prompt_tokens,
+                        tokens: c.completion_tokens,
+                        chunk_reported: None,
+                        cached: c.cached_tokens,
+                        is_delta: $is_delta,
+                    }),
+                    Some($wire::generate_response::Response::Chunk(c)) => Some(FrameCounts {
+                        index: c.$idx,
+                        prompt: c.prompt_tokens,
+                        tokens: c.token_ids.len() as u32,
+                        chunk_reported: Some(c.completion_tokens),
+                        cached: c.cached_tokens,
+                        is_delta: $is_delta,
+                    }),
+                    None => None,
                 }
             };
         }
         match self {
-            Self::Sglang(response) => of_complete!(sglang, response),
-            Self::Vllm(response) => of_complete!(vllm, response),
-            Self::Trtllm(response) => of_complete!(trtllm, response),
-            Self::Mlx(response) => of_complete!(mlx, response),
-            Self::TokenSpeed(response) => of_complete!(tokenspeed, response),
-        }
-    }
-
-    /// A `Delta` stream's `Complete` restates the last chunk's tokens; a `Cumulative` stream's
-    /// `Complete` reports the output whole.
-    pub(crate) fn delta_tokens(&self) -> Option<u32> {
-        match self {
-            Self::Vllm(response) => match &response.response {
-                Some(vllm::generate_response::Response::Chunk(chunk)) => {
-                    Some(chunk.token_ids.len() as u32)
-                }
-                Some(vllm::generate_response::Response::Complete(_)) | None => None,
-            },
-            Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
+            Self::Sglang(r) => of_frame!(sglang, r, index, false),
+            Self::Vllm(r) => of_frame!(vllm, r, index, true),
+            Self::Trtllm(r) => of_frame!(trtllm, r, sequence_index, false),
+            Self::Mlx(r) => of_frame!(mlx, r, index, false),
+            Self::TokenSpeed(r) => of_frame!(tokenspeed, r, index, false),
         }
     }
 
@@ -732,7 +729,7 @@ pub enum ProtoStream {
 }
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
-/// client's leaving; a stream dropped before its end tells nothing.
+/// client's leaving; a stream dropped early still flushes counts gathered so far.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
@@ -740,13 +737,43 @@ pub struct ReportedStream {
     noted: Option<Arc<AtomicU32>>,
 }
 
+const MAX_REPORTED_CHOICES: usize = 4096;
+
+pub(crate) struct FrameCounts {
+    index: u32,
+    prompt: u32,
+    tokens: u32,
+    pub(crate) chunk_reported: Option<u32>,
+    cached: u32,
+    pub(crate) is_delta: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChoiceTokens {
+    chunk_tokens: Option<u32>,
+    chunk_reported: u32,
+    completed: Option<u32>,
+}
+
+impl ChoiceTokens {
+    #[inline(always)]
+    fn output(self, is_delta: bool) -> u32 {
+        match (is_delta, self.chunk_tokens, self.completed) {
+            (true, Some(n), _) | (true, None, Some(n)) | (false, _, Some(n)) => n,
+            (false, chunk, None) => chunk.unwrap_or(0).max(self.chunk_reported),
+            (true, None, None) => 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
-    tokens_out: u32,
     tokens_cached: u32,
-    by_chunks: bool,
+    choice0: ChoiceTokens,
+    extra_choices: Vec<ChoiceTokens>,
+    is_delta: bool,
     side: Side,
     ttft_stated: bool,
     ttft_from: Option<Instant>,
@@ -762,17 +789,39 @@ enum Side {
 
 impl CountedEnd {
     #[inline(always)]
-    fn count(&mut self, prompt: u32, output: u32) {
-        self.tokens_in = self.tokens_in.max(prompt);
-        if !self.by_chunks {
-            self.tokens_out = self.tokens_out.saturating_add(output);
+    fn choice_mut(&mut self, index: u32) -> Option<&mut ChoiceTokens> {
+        if index == 0 {
+            return Some(&mut self.choice0);
+        }
+        let slot = usize::try_from(index - 1)
+            .ok()
+            .filter(|&s| s < MAX_REPORTED_CHOICES - 1)?;
+        if self.extra_choices.len() <= slot {
+            self.extra_choices.resize(slot + 1, ChoiceTokens::default());
+        }
+        self.extra_choices.get_mut(slot)
+    }
+
+    #[inline(always)]
+    fn record_frame(&mut self, f: FrameCounts) {
+        self.is_delta = f.is_delta;
+        self.tokens_in = self.tokens_in.max(f.prompt);
+        if let Some(c) = self.choice_mut(f.index) {
+            if let Some(reported) = f.chunk_reported {
+                c.chunk_tokens = Some(c.chunk_tokens.unwrap_or(0).saturating_add(f.tokens));
+                c.chunk_reported = c.chunk_reported.max(reported);
+            } else {
+                c.completed = Some(c.completed.unwrap_or(0).saturating_add(f.tokens));
+            }
         }
     }
 
     #[inline(always)]
-    fn count_chunk(&mut self, delta: u32) {
-        self.by_chunks = true;
-        self.tokens_out = self.tokens_out.saturating_add(delta);
+    fn tokens_out(&self) -> u32 {
+        let first = self.choice0.output(self.is_delta);
+        self.extra_choices
+            .iter()
+            .fold(first, |sum, c| sum.saturating_add(c.output(self.is_delta)))
     }
 }
 
@@ -796,18 +845,18 @@ impl ReportedStream {
                         self.end.ttft_from = None;
                     }
                 }
-                if let Some((prompt, output, cached)) = response.complete_counts() {
-                    if self.end.side != Side::Single {
-                        return self.pair_side_counts(prompt, output, cached);
+                if let Some(f) = response.frame_counts() {
+                    if self.end.side == Side::Prefill {
+                        return self.note_prefill_cached(f.cached);
                     }
-                    self.end.tokens_cached = self.end.tokens_cached.max(cached);
-                    self.end.count(prompt, output);
-                } else if let Some(delta) = response.delta_tokens() {
-                    self.end.count_chunk(delta);
+                    if self.end.side == Side::Single {
+                        self.end.tokens_cached = self.end.tokens_cached.max(f.cached);
+                    }
+                    self.end.record_frame(f);
                 }
             }
-            Some(Err(status)) => self.ended(Some(status)),
-            None => self.ended(None),
+            Some(Err(status)) => self.ended(Some(Some(status))),
+            None => self.ended(Some(None)),
         }
     }
 
@@ -824,37 +873,41 @@ impl ReportedStream {
     }
 
     #[inline(always)]
-    fn ended(&mut self, failure: Option<&tonic::Status>) {
+    fn ended(&mut self, report: Option<Option<&tonic::Status>>) {
         if self.end.side != Side::Single {
-            return self.pair_side_ended(failure);
+            return self.pair_side_ended(report);
         }
-        self.tell(failure);
+        self.tell(report);
     }
 
     #[inline(always)]
-    fn tell(&mut self, failure: Option<&tonic::Status>) {
-        let counted = std::mem::take(&mut self.end);
-        let mut end = counted.handle;
+    fn tell(&mut self, report: Option<Option<&tonic::Status>>) {
+        let mut counted = std::mem::take(&mut self.end);
+        let mut end = std::mem::take(&mut counted.handle);
         let shared = self.among.take();
-        if failure.is_none() {
+        let tokens_out = counted.tokens_out();
+        if counted.tokens_in != 0 || tokens_out != 0 {
             // The cached part is held to the prompt this end states: an end that states no prompt
             // states none of it. A part of zero is stated by no call: nobody stated one.
             let cached = counted.tokens_cached.min(counted.tokens_in);
             match &shared {
                 Some(shared) => {
-                    shared.add_tokens(counted.tokens_in, counted.tokens_out);
+                    shared.add_tokens(counted.tokens_in, tokens_out);
                     if cached != 0 {
                         shared.add_cached_tokens(cached);
                     }
                 }
                 None => {
-                    end.add_tokens(counted.tokens_in, counted.tokens_out);
+                    end.add_tokens(counted.tokens_in, tokens_out);
                     if cached != 0 {
                         end.add_cached_tokens(cached);
                     }
                 }
             }
         }
+        let Some(failure) = report else {
+            return;
+        };
         if let Some(shared) = shared {
             end = shared.take(failure.is_some());
         }
@@ -867,10 +920,8 @@ impl ReportedStream {
     /// The prefill side notes the cached count at once, as its reader may stop at this frame and
     /// drop the stream unread.
     #[inline(never)]
-    fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
-        if self.end.side != Side::Prefill {
-            self.end.count(prompt, output);
-        } else if cached > self.end.tokens_cached {
+    fn note_prefill_cached(&mut self, cached: u32) {
+        if cached > self.end.tokens_cached {
             self.end.tokens_cached = cached;
             if let Some(noted) = &self.noted {
                 noted.store(cached, Ordering::Relaxed);
@@ -881,14 +932,22 @@ impl ReportedStream {
     /// The prefill side tells no end; the decode side takes up what the prefill side noted in their
     /// shared cell, since a pair's prefill is read ahead of its decode's end.
     #[inline(never)]
-    fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
+    fn pair_side_ended(&mut self, report: Option<Option<&tonic::Status>>) {
         if self.end.side == Side::Prefill {
             return;
         }
         if let Some(noted) = &self.noted {
             self.end.tokens_cached = noted.load(Ordering::Relaxed);
         }
-        self.tell(failure);
+        self.tell(report);
+    }
+}
+
+impl Drop for ReportedStream {
+    fn drop(&mut self) {
+        if self.end.side != Side::Prefill && (!self.end.handle.is_empty() || self.among.is_some()) {
+            self.ended(None);
+        }
     }
 }
 
@@ -1592,7 +1651,13 @@ impl ProtoStream {
     fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
         if let Some(reported) = self.reported() {
             let (tokens_in, tokens_out, tokens_cached) = counted();
-            (reported.end.tokens_in, reported.end.tokens_out) = (tokens_in, tokens_out);
+            reported.end.tokens_in = tokens_in;
+            reported.end.is_delta = false;
+            reported.end.choice0 = ChoiceTokens {
+                completed: Some(tokens_out),
+                ..Default::default()
+            };
+            reported.end.extra_choices.clear();
             if reported.end.side == Side::Single {
                 reported.end.tokens_cached = tokens_cached;
             }
@@ -1922,20 +1987,11 @@ impl ProtoStream {
                     request_id,
                 }))
             }
-            Self::Reported(reported) => {
-                let ReportedStream {
-                    inner,
-                    end,
-                    among,
-                    noted,
-                } = *reported;
-                let inner = inner.defer_abort_within(bound);
-                Self::Reported(Box::new(ReportedStream {
-                    inner,
-                    end,
-                    among,
-                    noted,
-                }))
+            Self::Reported(mut reported) => {
+                let empty = Self::Fanout(FanoutStream::new(Vec::new()));
+                let inner = std::mem::replace(&mut reported.inner, empty);
+                reported.inner = inner.defer_abort_within(bound);
+                Self::Reported(reported)
             }
         }
     }

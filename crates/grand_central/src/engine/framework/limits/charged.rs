@@ -161,12 +161,13 @@ pub(crate) struct EndCounts {
     pub(crate) tokens_cached: u32,
 }
 
-/// Settle the marked limits on success only; for failed or abandoned requests use [`untrued`].
+/// Settle the marked limits; set `unclean` for a failed or cancelled end carrying counts.
 pub(crate) fn true_up(
     limits: &[Limit],
     by_kind: bool,
     charged: Charged,
     counts: EndCounts,
+    unclean: bool,
     now: impl FnOnce() -> u64,
 ) {
     let stated = !charged.is(Again::Unsized) && counts.tokens_in != 0;
@@ -179,7 +180,10 @@ pub(crate) fn true_up(
     // Even at zero net change, a reported prompt can shift spend between input budgets
     // and limits by kind still count usage.
     if delta == 0.0 || (delta < 0.0 && charged.is(Again::Taking)) {
-        let read = by_kind && (counts.tokens_in != 0 || counts.tokens_out != 0);
+        let read = by_kind
+            && (counts.tokens_in != 0
+                || counts.tokens_out != 0
+                || (unclean && charged.cached() != 0));
         if !read {
             return;
         }
@@ -187,7 +191,7 @@ pub(crate) fn true_up(
     let now = now();
     if by_kind {
         let (marks, tenant, cached) = (charged.marks, charged.tenant, charged.cached());
-        let settled = stated.then_some(cached);
+        let settled = (stated || (unclean && cached != 0)).then_some(cached);
         true_up_by_kind(limits, marks, tenant, settled, delta, counts, now);
         return;
     }
