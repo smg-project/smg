@@ -957,3 +957,99 @@ fn delayed_old_policy_refusal_after_rate_cut_emits_fallback_delta() {
     assert_eq!(sample(&standby_pb, pb_at), sample(&new_pb[0], pb_at));
     assert!(judge(&[standby_pb], true, overflow, 1, pb_at, |_| ()).is_none());
 }
+
+#[test]
+fn delayed_old_policy_refill_after_rate_cut_emits_tenant_delta() {
+    type Refill = fn(&[Limit], u64);
+    let key = tenant(1);
+    let cases: [(&str, bool, Refill, Refill); 3] = [
+        (
+            "enforce refusal",
+            true,
+            |limits, k| assert!(judge(limits, true, k, 1, 500, |_| ()).is_some()),
+            |limits, k| assert!(judge(limits, true, k, 60_001, 2_000, |_| ()).is_some()),
+        ),
+        (
+            "charge refusal",
+            false,
+            |limits, k| {
+                assert_eq!(limits[0].charge(k, 1, 500, |_| ()), Answer::WouldRefuse);
+            },
+            |limits, k| {
+                assert_eq!(
+                    limits[0].charge(k, 60_001, 2_000, |_| ()),
+                    Answer::WouldRefuse
+                );
+            },
+        ),
+        (
+            "inspect",
+            true,
+            |limits, k| assert!(look_ahead(limits, k, 1, 500).is_some()),
+            |limits, k| assert!(look_ahead(limits, k, 60_001, 2_000).is_some()),
+        ),
+    ];
+    for (label, enforces, active_refill, old_refill) in cases {
+        let old = [Limit::new(RateLimitBy::Tenant, None, Some(60_000), 1.0).enforcing(enforces)];
+        let new = [Limit::new(RateLimitBy::Tenant, None, Some(1), 1.0).enforcing(enforces)];
+        if enforces {
+            assert!(judge(&old, true, key, 1, 0, |_| ()).is_none());
+        } else {
+            assert_eq!(old[0].charge(key, 1, 0, |_| ()), Answer::Passed);
+        }
+
+        new[0].succeed(&old[0]);
+        old[0].settle(0);
+
+        let Sampled::Whole((keys, spent, mask, base_at)) =
+            sample_delta(&new[0], 0, Track::Restart).expect("new-policy baseline")
+        else {
+            panic!("{label}: expected whole baseline");
+        };
+        assert_eq!(keys, [key]);
+        assert_eq!(spent, [1.0]);
+        assert_eq!(base_at, 0);
+
+        let standby = Limit::new(RateLimitBy::Tenant, None, Some(1), 1.0).enforcing(true);
+        assert!(
+            Replacement::prepare(&standby, &keys, &spent, mask, 0, 0, false)
+                .expect("baseline")
+                .install(&standby, 0)
+        );
+
+        active_refill(&new, key);
+        assert_eq!(
+            sample_delta(&new[0], 500, since(1, mask, base_at, &[])),
+            Some(Sampled::Unchanged),
+            "{label}: active limit refill must not mark dirty"
+        );
+
+        old_refill(&old, key);
+
+        let Sampled::Delta(base, (d_keys, d_spent, d_mask, at)) =
+            sample_delta(&new[0], SECOND, since(1, mask, base_at, &[])).expect("resync delta")
+        else {
+            panic!("{label}: delayed old-policy refill must emit a tenant delta, not Unchanged");
+        };
+        assert_eq!(base, 1);
+        assert_eq!(d_keys, [key]);
+        assert_eq!(d_spent, [0.0]);
+        assert!(
+            Replacement::prepare(&standby, &d_keys, &d_spent, d_mask, 0, at, true)
+                .expect("resync delta")
+                .install(&standby, at)
+        );
+        assert_eq!(standby.held(), 0);
+        assert_eq!(sample(&standby, at), sample(&new[0], at));
+        assert_eq!(
+            sample_delta(&new[0], 2 * SECOND, since(2, d_mask, at, &[])),
+            Some(Sampled::Unchanged)
+        );
+        assert!(judge(&[standby], true, key, 1, at, |_| ()).is_none());
+        if enforces {
+            assert!(judge(&new, true, key, 1, at, |_| ()).is_none());
+        } else {
+            assert_eq!(new[0].charge(key, 1, at, |_| ()), Answer::Passed);
+        }
+    }
+}

@@ -8,6 +8,7 @@ use tonic::{codec::Codec as _, metadata::AsciiMetadataValue, Request, Streaming}
 use tonic_prost::ProstCodec;
 
 use super::*;
+use crate::engine::framework::limits::{self, EndCounts};
 
 fn tenant(n: u64) -> u64 {
     n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -1047,4 +1048,139 @@ fn a_promoted_standby_enforces_fallback_budgets_replicated_over_live_deltas() {
     assert!(election::taken(&store, leader.term + 1, true));
     assert!(!passes(&store, 0, 0, t3));
     assert!(!passes(&store, overflow_b, 0, t3));
+}
+
+#[test]
+fn fallback_full_copy_preserves_fallback_dirty_marks_and_converges_with_delta_peer() {
+    let token_policy = r#"apiVersion: smg.policy/v1
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    rate_limits:
+      - { tokens_per_minute: 60, mode: enforce }
+bindings:
+  - { match: { model: "*" }, profile: turns, admission: batch }
+"#;
+    let mut leader = Leader::leading();
+    let source = source_with(&leader, token_policy);
+    let (store_a, follower_a) = delta_standby();
+    let (store_b, follower_b) = delta_standby();
+
+    let mut feed_a = delta_feed(&source, &leader, START);
+    let mut feed_b = delta_feed(&source, &leader, START);
+    feed_a.rate_limit_fallbacks = true;
+    feed_b.rate_limit_fallbacks = true;
+    let base_a = batch(feed_a.look(leader.at));
+    follower_a.apply(&base_a, leader.at).expect("A baseline");
+    let base_b = batch(feed_b.look(leader.at));
+    follower_b.apply(&base_b, leader.at).expect("B baseline");
+    feed_b.deltas = Some((0, Vec::new()));
+
+    let t1 = leader.at + BEAT;
+    let _ = leader.elector.tick(t1);
+    assert!(passes(&leader.store, 0, 50, t1));
+    let delta1 = batch(feed_a.look(t1));
+    let c1 = copies(&delta1)[0];
+    assert_ne!(c1.base_seq, 0);
+    assert!(c1.tenant_fingerprints.is_empty());
+    assert_eq!(c1.spent, vec![50.0, 0.0]);
+    follower_a.apply(&delta1, t1).expect("A delta 1");
+
+    leader.store.with_snapshot(|world| {
+        let admitted = world
+            .spec()
+            .engine()
+            .admitted()
+            .expect("a limited admission");
+        let limits = admitted.limits_of(0);
+        let charge = Charged::first(limits, 0, 1, 0, 50);
+        assert!(charge.any());
+        let now = world.front().clock().micros(t1);
+        limits::true_up(
+            limits,
+            false,
+            charge,
+            EndCounts {
+                tokens_in: 10,
+                tokens_out: 0,
+                tokens_cached: 0,
+            },
+            || now,
+        );
+    });
+
+    let fallback_b = batch(feed_b.look(t1));
+    let fb = copies(&fallback_b)[0];
+    assert_eq!(fb.source_seq, c1.source_seq);
+    assert_eq!(fb.base_seq, 0);
+    assert_eq!(fb.spent, vec![10.0, 0.0]);
+    follower_b.apply(&fallback_b, t1).expect("B fallback copy");
+
+    assert!(passes(&leader.store, 0, 40, t1));
+
+    let t2 = leader.at + 2 * BEAT;
+    let _ = leader.elector.tick(t2);
+    let delta2_a = batch(feed_a.look(t2));
+    let c2_a = copies(&delta2_a);
+    assert_eq!(
+        c2_a.len(),
+        1,
+        "fallback writes around Sample::full must emit a delta on the next beat"
+    );
+    assert_eq!(c2_a[0].base_seq, c1.source_seq);
+    assert!(c2_a[0].tenant_fingerprints.is_empty());
+    follower_a.apply(&delta2_a, t2).expect("A delta 2");
+
+    let delta2_b = batch(feed_b.look(t2));
+    let c2_b = copies(&delta2_b);
+    assert_eq!(
+        c2_b.len(),
+        1,
+        "second feed must receive the converging fallback delta"
+    );
+    assert_eq!(c2_b[0].base_seq, fb.source_seq);
+    assert!(c2_b[0].tenant_fingerprints.is_empty());
+    follower_b.apply(&delta2_b, t2).expect("B delta 2");
+
+    let sample_store = |store: &MemoryStore| {
+        store.with_snapshot(|world| {
+            let limit = world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("admitted")
+                .rate_limits()
+                .next()
+                .expect("tenant limit")
+                .2;
+            spending::sample(limit, world.front().clock().micros(t2))
+        })
+    };
+    let (keys_l, spent_l, mask_l, _) = sample_store(&leader.store).expect("sample leader");
+    let (keys_a, spent_a, mask_a, _) = sample_store(&store_a).expect("sample A");
+    let (keys_b, spent_b, mask_b, _) = sample_store(&store_b).expect("sample B");
+    assert_eq!((&keys_a, mask_a), (&keys_l, mask_l));
+    assert_eq!((&keys_b, mask_b), (&keys_l, mask_l));
+    assert_eq!(spent_l.len(), 2);
+    assert!(
+        (spent_l[0] - 49.0).abs() < 1e-9,
+        "leader spent: {spent_l:?}"
+    );
+    assert_eq!(spent_a.len(), 2);
+    assert_eq!(spent_b.len(), 2);
+    assert!(
+        (spent_a[0] - 49.0).abs() < 1e-9,
+        "peer A spent diverged: {spent_a:?}"
+    );
+    assert!(
+        (spent_b[0] - 49.0).abs() < 1e-9,
+        "peer B spent diverged: {spent_b:?}"
+    );
+    assert_eq!((spent_a[1], spent_b[1]), (0.0, 0.0));
+    assert!(election::taken(&store_b, leader.term + 1, true));
+    assert!(!passes(&store_b, 0, 12, t2));
+    assert!(passes(&store_b, 0, 10, t2));
 }

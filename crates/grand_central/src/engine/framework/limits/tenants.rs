@@ -12,8 +12,8 @@ use super::Charged;
 #[cfg(any(doc, feature = "controller"))]
 use super::Limit;
 use super::{
-    tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
-    Told, Wait, Whole, EVERY, TENANTS,
+    is_superseded, tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed,
+    Size, Superseded, TakingAlone, Told, Wait, Whole, EVERY, TENANTS,
 };
 #[cfg(feature = "controller")]
 use super::{DIRTY, TIME};
@@ -50,6 +50,22 @@ fn mark<const N: usize>(tenant: u64, counter: &mut Counter<N>, dirty: &mut Dirty
 }
 #[cfg(not(feature = "controller"))]
 fn mark<const N: usize>(_: u64, _: &mut Counter<N>, _: &mut Dirty) {}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn mark_fallback<const N: usize>(counter: &mut Counter<N>) {
+    counter.refilled_at |= DIRTY;
+}
+#[cfg(not(feature = "controller"))]
+fn mark_fallback<const N: usize>(_: &mut Counter<N>) {}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn clear_dirty(dirty: &mut Dirty) {
+    *dirty = None;
+}
+#[cfg(not(feature = "controller"))]
+fn clear_dirty(_: &mut Dirty) {}
 
 #[derive(Debug, Default)]
 #[repr(align(128))]
@@ -104,9 +120,14 @@ impl<const N: usize> Tenants<N> {
         &self,
         (slot, budget): (usize, &Budget),
         (tokens, now): (impl Size, u64),
+        superseded: &Superseded,
     ) -> (Answer, Option<LimitAmount>, u8) {
         let (c, j, _) = &mut *self.fallbacks[slot].lock();
+        let before = c.refilled_at;
         let room = c.charge(budget, tokens, now);
+        if room || (c.refilled_at != before && is_superseded(superseded)) {
+            mark_fallback(c);
+        }
         match j.count(room, || c.lacks(budget, tokens)) {
             None => ([Answer::NoTenant, Answer::PastBound][slot], None, 1 << slot),
             lacked => (Answer::WouldRefuse, lacked, 1 << slot),
@@ -121,9 +142,10 @@ impl<const N: usize> Tenants<N> {
         (budget, default): (&Budget, &Budget),
         tokens: impl Size,
         now: u64,
+        superseded: &Superseded,
     ) -> (Answer, Option<LimitAmount>, u8) {
         if tenant == 0 {
-            return self.charge_fallback((0, default), (tokens, now));
+            return self.charge_fallback((0, default), (tokens, now), superseded);
         }
         let mut shard = self.shard(tenant).0.lock();
         let Counted {
@@ -137,15 +159,16 @@ impl<const N: usize> Tenants<N> {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let out = self.charge_fallback((1, default), (tokens, now));
+                    let out = self.charge_fallback((1, default), (tokens, now), superseded);
                     *past_bound |= out.0 == Answer::PastBound;
                     return out;
                 }
                 free.insert(Counter::default())
             }
         };
+        let before = counter.refilled_at;
         let room = counter.charge(budget, tokens, now);
-        if room {
+        if room || (counter.refilled_at != before && is_superseded(superseded)) {
             mark(tenant, counter, dirty);
         }
         match judged.count(room, || counter.lacks(budget, tokens)) {
@@ -165,13 +188,17 @@ impl<const N: usize> Tenants<N> {
         &self,
         (slot, budget): (usize, &Budget),
         (ask, longest): (Ask<S>, &mut Wait),
+        superseded: &Superseded,
         rest: impl FnOnce(&mut Wait) -> Passed<W>,
     ) -> (Passed<W>, u8) {
         let (c, j, _) = &mut *self.fallbacks[slot].lock();
-        c.refill(budget, ask.now);
+        let refilled = c.refill(budget, ask.now);
         let wait = c.wait(budget, ask.tokens);
         *longest = (*longest).max(wait);
         let passed = j.settle(c, budget, ask.tokens, wait, rest(longest));
+        if passed.is_ok() || (refilled && is_superseded(superseded)) {
+            mark_fallback(c);
+        }
         let cause = u8::from(passed.is_ok() || wait != Wait::None) << slot;
         (passed, cause)
     }
@@ -182,10 +209,11 @@ impl<const N: usize> Tenants<N> {
         (budget, default): (&Budget, &Budget),
         ask: Ask<S>,
         longest: &mut Wait,
+        superseded: &Superseded,
         rest: impl FnOnce(&mut Wait) -> Passed<W>,
     ) -> (Passed<W>, u8) {
         if ask.tenant == 0 {
-            return self.enforce_fallback((0, default), (ask, longest), rest);
+            return self.enforce_fallback((0, default), (ask, longest), superseded, rest);
         }
         let mut shard = self.shard(ask.tenant).0.lock();
         let Counted {
@@ -198,19 +226,19 @@ impl<const N: usize> Tenants<N> {
         match counters.entry(ask.tenant) {
             Entry::Occupied(held) => {
                 let counter = held.into_mut();
-                counter.refill(budget, ask.now);
+                let refilled = counter.refill(budget, ask.now);
                 let wait = counter.wait(budget, ask.tokens);
                 *longest = (*longest).max(wait);
                 let passed = rest(longest);
                 let passed = judged.settle(counter, budget, ask.tokens, wait, passed);
-                if passed.is_ok() {
+                if passed.is_ok() || (refilled && is_superseded(superseded)) {
                     mark(ask.tenant, counter, dirty);
                 }
                 (passed, 0)
             }
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let out = self.enforce_fallback((1, default), (ask, longest), rest);
+                    let out = self.enforce_fallback((1, default), (ask, longest), superseded, rest);
                     *past_bound |= out.0.is_ok();
                     return out;
                 }
@@ -238,6 +266,7 @@ impl<const N: usize> Tenants<N> {
             tell(told, end);
         }
         c.true_up(budget, end, now);
+        mark_fallback(c);
     }
 
     /// A word made again ([`Charged::again`]) cannot say whether the tenant's own slot saw the
@@ -301,8 +330,10 @@ impl<const N: usize> Tenants<N> {
             Entry::Vacant(_) if !Counter::<N>::taken_from_by(end) => return,
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let fb = &self.fallbacks[1];
-                    return fb.lock().0.true_up(default, TakingAlone(end), now);
+                    let c = &mut self.fallbacks[1].lock().0;
+                    c.true_up(default, TakingAlone(end), now);
+                    mark_fallback(c);
+                    return;
                 }
                 free.insert(Counter::default())
             }
@@ -315,11 +346,14 @@ impl<const N: usize> Tenants<N> {
         &self,
         (budget, default): (&Budget, &Budget),
         ask: Ask<impl Size>,
+        superseded: &Superseded,
         read: F,
     ) -> R {
         let fallback = |slot: usize, read: F| {
             let (counter, judged, _) = &mut *self.fallbacks[slot].lock();
-            counter.refill(default, ask.now);
+            if counter.refill(default, ask.now) && is_superseded(superseded) {
+                mark_fallback(counter);
+            }
             read(default, counter, judged, 1 << slot)
         };
         if ask.tenant == 0 {
@@ -327,11 +361,16 @@ impl<const N: usize> Tenants<N> {
         }
         let mut shard = self.shard(ask.tenant).0.lock();
         let Counted {
-            counters, judged, ..
+            counters,
+            judged,
+            dirty,
+            ..
         } = &mut *shard;
         match counters.get_mut(&ask.tenant) {
             Some(counter) => {
-                counter.refill(budget, ask.now);
+                if counter.refill(budget, ask.now) && is_superseded(superseded) {
+                    mark(ask.tenant, counter, dirty);
+                }
                 read(budget, counter, judged, 0)
             }
             None if self.held.load(Relaxed) >= TENANTS => {
@@ -344,16 +383,28 @@ impl<const N: usize> Tenants<N> {
 
     /// Return places under the shard's lock so a concurrent install cannot replace `held` before
     /// the debit.
-    pub(super) fn sweep<'a>(&self, budget: impl Fn(u64) -> &'a Budget, now: u64) {
+    pub(super) fn sweep<'a>(
+        &self,
+        budget: impl Fn(u64) -> &'a Budget,
+        now: u64,
+        superseded: &Superseded,
+    ) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();
             let s = &mut *shard;
             let (counters, dirty) = (&mut s.counters, &mut s.dirty);
             let held = counters.len();
+            let mark_refill = is_superseded(superseded);
             counters.retain(|&t, c| {
-                !c.filled(budget(t), now) || {
+                let before = c.refilled_at;
+                if c.filled(budget(t), now) {
                     mark(t, c, dirty);
                     false
+                } else {
+                    if mark_refill && c.refilled_at != before {
+                        clear_dirty(dirty);
+                    }
+                    true
                 }
             });
             let dropped = held - counters.len();
@@ -365,7 +416,10 @@ impl<const N: usize> Tenants<N> {
             }
         }
         for slot in &self.fallbacks {
-            slot.lock().0.refill(budget(0), now);
+            let c = &mut slot.lock().0;
+            if c.refill(budget(0), now) && is_superseded(superseded) {
+                mark_fallback(c);
+            }
         }
     }
 
@@ -415,7 +469,14 @@ impl<const N: usize> Tenants<N> {
             rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
         }
         rows.sort_unstable_by_key(|&(key, _)| key);
-        Some((rows, blocked, self.fallbacks.each_ref().map(|s| s.lock().0)))
+        let fallbacks = self.fallbacks.each_ref().map(|s| {
+            let c = &mut s.lock().0;
+            if track {
+                c.refilled_at &= TIME;
+            }
+            *c
+        });
+        Some((rows, blocked, fallbacks))
     }
 
     #[cfg(feature = "controller")]
@@ -481,8 +542,14 @@ impl<const N: usize> Tenants<N> {
             }
             list.shrink_to(256);
         }
-        let fallbacks = self.fallbacks.each_ref().map(|s| s.lock().0);
-        if rows.is_empty() && blocked == last_mask {
+        let mut fb_dirty = false;
+        let fallbacks = self.fallbacks.each_ref().map(|s| {
+            let c = &mut s.lock().0;
+            fb_dirty |= c.refilled_at & DIRTY != 0;
+            c.refilled_at &= TIME;
+            *c
+        });
+        if rows.is_empty() && blocked == last_mask && !fb_dirty {
             return Drained::Unchanged(fallbacks);
         }
         rows.sort_unstable_by_key(|&(key, _)| key);
