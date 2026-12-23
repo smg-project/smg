@@ -94,6 +94,7 @@ use crate::{
 };
 
 mod arena;
+mod free_tables;
 mod pair;
 mod slab;
 #[cfg(test)]
@@ -180,6 +181,13 @@ pub struct ChainIndexStats {
 enum SplitCause {
     Hole,
     MidRunStore,
+}
+
+#[derive(Clone, Copy)]
+struct SplitTables {
+    children: u32,
+    table: u32,
+    forwards: u32,
 }
 
 #[derive(Default)]
@@ -1036,12 +1044,18 @@ impl ChainIndex {
         if at == 0 || at >= run.len() {
             return;
         }
-        if self.split_locked(run_id, meta, at).is_ok() {
+        if self.split_locked(run_id, meta, at, false).is_ok() {
             self.splits_prefix_holders.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
+    fn split_locked(
+        &self,
+        run_id: u32,
+        _meta: &mut RunMeta,
+        at: usize,
+        split: bool,
+    ) -> Result<u32, AtCap> {
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let len = run.len();
         debug_assert!(at > 0 && at < len, "split inside the run: 0 < {at} < {len}");
@@ -1059,9 +1073,6 @@ impl ChainIndex {
             .collect();
         let words = self.coverage_words();
         let suffix_held = !coverage_is_empty(coverage, words) || !beyond.is_empty();
-        // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
-        // before anything changes, so a split that could not be recorded is not made.
-        let grown_forwards = self.forwards_room(writer).ok_or(AtCap)?;
         run.begin_update();
         writer.wait_inflight();
         let start = run.start();
@@ -1081,16 +1092,20 @@ impl ChainIndex {
                 ));
             }
         }
-        let suffix_id = if !suffix_held && moved.is_empty() {
+        let (suffix_id, grown_forwards) = if !suffix_held && moved.is_empty() {
+            let Some(grown_forwards) = self.forwards_room(writer, split) else {
+                run.end_update();
+                return Err(AtCap);
+            };
             run.len.store(at as u32, Ordering::Relaxed);
             run.end_update();
-            GONE
+            (GONE, grown_forwards)
         } else {
             let suffix_partials = self.arena.partials_from(&beyond);
-            let suffix_children = suffix_partials.and_then(|_| self.arena.table_from(&moved));
-            let table = suffix_children.and_then(|_| self.arena.table_for(kept.len() + 1));
-            let suffix_id = match (suffix_partials, suffix_children, table) {
-                (Some(partials), Some(children), Some(_)) => self.slab.alloc_with(
+            let tables = suffix_partials
+                .and_then(|_| self.alloc_split_tables(writer, kept.len() + 1, &moved, split));
+            let suffix_id = match (suffix_partials, &tables) {
+                (Some(partials), Some(tables)) => self.slab.alloc_with(
                     start + at,
                     run_id,
                     Window {
@@ -1098,7 +1113,7 @@ impl ChainIndex {
                         base: base + at as u32,
                         engine,
                         len: (len - at) as u32,
-                        children,
+                        children: tables.children,
                         partials,
                         forwards: NONE,
                     },
@@ -1109,11 +1124,13 @@ impl ChainIndex {
                 ),
                 _ => None,
             };
-            let (Some(suffix_id), Some(table)) = (suffix_id, table) else {
+            let (Some(suffix_id), Some(tables)) = (suffix_id, tables) else {
                 self.arena.free_partials(suffix_partials.unwrap_or(NONE));
-                self.arena.free_table(suffix_children.unwrap_or(NONE));
-                self.arena.free_table(table.unwrap_or(NONE));
-                self.arena.free_table(grown_forwards);
+                if let Some(tables) = tables {
+                    self.arena.free_table(tables.children);
+                    self.arena.free_table(tables.table);
+                    self.arena.free_table(tables.forwards);
+                }
                 run.end_update();
                 return Err(AtCap);
             };
@@ -1130,13 +1147,13 @@ impl ChainIndex {
                 suffix.generation(),
             ));
             for &(key, child, generation) in &kept {
-                self.arena.table_put(table, key, child, generation);
+                self.arena.table_put(tables.table, key, child, generation);
             }
             run.len.store(at as u32, Ordering::Relaxed);
-            run.children.store(table, Ordering::Relaxed);
+            run.children.store(tables.table, Ordering::Relaxed);
             run.end_update();
             self.arena.free_table(children);
-            suffix_id
+            (suffix_id, tables.forwards)
         };
         // Done after the truncation so no reader sees a bit for the whole old run.
         for (worker, cutoff) in partials {
@@ -1162,18 +1179,64 @@ impl ChainIndex {
         Ok(suffix_id)
     }
 
+    fn alloc_split_tables(
+        &self,
+        writer: &RunWriter,
+        kept_entries: usize,
+        moved: &[(u64, u32, u32)],
+        split: bool,
+    ) -> Option<SplitTables> {
+        let fwd = writer.forwards.load(Ordering::Relaxed);
+        let fwd_slots = if fwd == NONE {
+            0
+        } else {
+            self.arena.table_slots(fwd) * 4
+        };
+        let mut order = [
+            (fwd_slots, 2u8),
+            (self.arena.table_slots_for(moved.len()), 1u8),
+            (self.arena.table_slots_for(kept_entries), 0u8),
+        ];
+        // Allocate largest first so a smaller table never carves a donor a larger one needs.
+        order.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out = SplitTables {
+            children: NONE,
+            table: NONE,
+            forwards: NONE,
+        };
+        for (_, kind) in order {
+            let got = match kind {
+                0 => self.arena.table_for(kept_entries, split),
+                1 => self.arena.table_from_with(moved, split),
+                _ => self.forwards_room(writer, split),
+            };
+            let Some(id) = got else {
+                self.arena.free_table(out.children);
+                self.arena.free_table(out.table);
+                self.arena.free_table(out.forwards);
+                return None;
+            };
+            match kind {
+                0 => out.table = id,
+                1 => out.children = id,
+                _ => out.forwards = id,
+            }
+        }
+        Some(out)
+    }
+
     /// `NONE` where its table has a free slot, else a grown copy for `add_forward` to publish;
     /// `None` where the arena is at its end.
-    fn forwards_room(&self, writer: &RunWriter) -> Option<u32> {
+    fn forwards_room(&self, writer: &RunWriter, split: bool) -> Option<u32> {
         let table = writer.forwards.load(Ordering::Relaxed);
         if table == NONE {
-            return self.arena.alloc_forwards(MIN_TABLE_SLOTS);
+            return self.arena.alloc_forwards(MIN_TABLE_SLOTS, split);
         }
         let (slots, count) = self.arena.forwards_shape(table);
         if count < slots {
             return Some(NONE);
         }
-        self.arena.forwards_grown(table)
+        self.arena.forwards_grown(table, split)
     }
 
     fn add_forward(
@@ -1658,7 +1721,7 @@ impl ChainIndex {
         let current = self.holding_of(state, worker);
         let held = current.held(len);
         if held < offset {
-            let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
+            let Ok(suffix) = self.split_locked(run_id, meta, offset, true) else {
                 return InRun::AtCap;
             };
             self.count_split(SplitCause::MidRunStore);
@@ -1983,7 +2046,7 @@ impl ChainIndex {
         for (low, high) in ranges.into_iter().rev() {
             let mut end = high + 1;
             if end < held {
-                if self.split_locked(run_id, meta, end).is_ok() {
+                if self.split_locked(run_id, meta, end, false).is_ok() {
                     self.count_split(SplitCause::Hole);
                     known = None;
                 } else {

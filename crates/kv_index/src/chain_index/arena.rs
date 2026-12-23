@@ -29,6 +29,9 @@ pub(super) fn slots_for(needed: usize) -> usize {
     slots
 }
 
+/// Stops splitting larger freed tables once `used()` reaches three chunks below the arena cap.
+pub(super) const SPLIT_BUMP_LIMIT: u64 = ((WORD_DIR - 3) * WORD_CHUNK) as u64;
+
 /// An allocation never crosses a chunk, so any array is one slice.
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
@@ -38,7 +41,7 @@ pub(super) struct WordArena {
     pub(super) cap_words: usize,
     /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
     pub(super) free_arrays: Vec<SegQueue<u32>>,
-    pub(super) free_tables: Vec<SegQueue<u32>>,
+    pub(super) free_tables: free_tables::FreeTables,
     pub(super) free_partials: Vec<SegQueue<u32>>,
     #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
@@ -53,7 +56,7 @@ impl WordArena {
             next: AtomicU64::new(1),
             cap_words: WORD_CHUNK,
             free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
-            free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
+            free_tables: free_tables::FreeTables::new(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
@@ -150,12 +153,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (class_capacity(class) + 1))
             .sum();
-        let tables: usize = self
-            .free_tables
-            .iter()
-            .enumerate()
-            .map(|(class, list)| list.len() * (2 + 2 * (MIN_TABLE_SLOTS << class)))
-            .sum();
+        let tables = self.free_tables.free_words();
         let partials: usize = self
             .free_partials
             .iter()
@@ -218,12 +216,20 @@ impl WordArena {
         }
     }
 
-    pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
+    #[inline(always)]
+    fn take_table(&self, slots: usize, split: bool) -> Option<u32> {
         let class = table_class(slots);
-        let table = match Self::freed(&self.free_tables[class]) {
-            Some(table) => table,
-            None => self.bump(2 + 2 * slots)?,
-        };
+        self.free_tables
+            .take(class, || split && self.used() < SPLIT_BUMP_LIMIT)
+            .or_else(|| self.bump(2 + 2 * slots))
+    }
+
+    pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
+        self.alloc_table_with(slots, true)
+    }
+
+    pub(super) fn alloc_table_with(&self, slots: usize, split: bool) -> Option<u32> {
+        let table = self.take_table(slots, split)?;
         for word in self.words(table + 2, 2 * slots) {
             word.store(0, Ordering::Relaxed);
         }
@@ -237,7 +243,7 @@ impl WordArena {
             return;
         }
         let slots = self.table_slots(table);
-        self.free_tables[table_class(slots)].push(table);
+        self.free_tables.push(table_class(slots), table);
     }
 
     #[inline]
@@ -438,26 +444,34 @@ impl WordArena {
 
     /// For the largest table, whose tombstones no growth will ever take.
     pub(super) fn table_compacted(&self, table: u32) -> Option<u32> {
-        let compacted = self.alloc_table(self.table_slots(table))?;
+        let compacted = self.alloc_table_with(self.table_slots(table), false)?;
         for (head, run, generation) in self.table_entries(table) {
             self.table_put(compacted, head, run, generation);
         }
         Some(compacted)
     }
 
+    pub(super) fn table_slots_for(&self, entries: usize) -> usize {
+        slots_for(entries + 1).min(self.largest_table_slots())
+    }
+
     pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
+        self.table_from_with(entries, false)
+    }
+
+    pub(super) fn table_from_with(&self, entries: &[(u64, u32, u32)], split: bool) -> Option<u32> {
         if entries.is_empty() {
             return Some(NONE);
         }
-        let table = self.table_for(entries.len())?;
+        let table = self.table_for(entries.len(), split)?;
         for &(key, run, generation) in entries {
             self.table_put(table, key, run, generation);
         }
         Some(table)
     }
 
-    pub(super) fn table_for(&self, entries: usize) -> Option<u32> {
-        self.alloc_table(slots_for(entries + 1).min(self.largest_table_slots()))
+    pub(super) fn table_for(&self, entries: usize, split: bool) -> Option<u32> {
+        self.alloc_table_with(self.table_slots_for(entries), split)
     }
 
     pub(super) fn table_dead(&self, table: u32) -> usize {
@@ -574,12 +588,8 @@ impl WordArena {
     // Forwards records are appended under the run's lock and read without it: `count` is published
     // by release after the record. Same word count as a child table, so the two share free lists.
 
-    pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
-        let class = table_class(slots);
-        let table = match Self::freed(&self.free_tables[class]) {
-            Some(table) => table,
-            None => self.bump(2 + 2 * slots)?,
-        };
+    pub(super) fn alloc_forwards(&self, slots: usize, split: bool) -> Option<u32> {
+        let table = self.take_table(slots, split)?;
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
         Some(table)
@@ -650,13 +660,13 @@ impl WordArena {
         true
     }
 
-    pub(super) fn forwards_grown(&self, table: u32) -> Option<u32> {
+    pub(super) fn forwards_grown(&self, table: u32, split: bool) -> Option<u32> {
         let records = self.forward_records(table);
         let mut slots = MIN_TABLE_SLOTS;
         while slots < 2 * (records.len() + 1) {
             slots *= 2;
         }
-        let grown = self.alloc_forwards(slots)?;
+        let grown = self.alloc_forwards(slots, split)?;
         for (at, suffix, generation) in records {
             self.forwards_push(grown, at, suffix, generation);
         }
