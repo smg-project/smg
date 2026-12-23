@@ -3253,7 +3253,6 @@ mod tests {
             raw
         };
 
-        // Extremes (same and opposite signs, zero, +/-1) across both vector and tail positions.
         let extremes = [
             (i16::MIN, i16::MIN),
             (i16::MAX, i16::MAX),
@@ -3272,16 +3271,20 @@ mod tests {
         decode_pcm16_stereo_chunk(&ext_raw, &mut ext_out);
         assert_f32_bits_eq(&ext_out, &pcm16_stereo_scalar_ref(&ext_raw), "extremes");
 
-        // Block-boundary lengths (0, vector 7/8/9, 32-frame stage 31/32/33/63/64/65, 255..513)
-        // plus truncated trailing byte counts (1, 2, 3).
-        for frames in [
-            0_usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 264, 511, 512,
-            513,
-        ] {
+        let mut lengths = Vec::new();
+        for full_blocks in 0_usize..=2 {
+            for rem_vecs in 0_usize..=3 {
+                for tail in [0_usize, 1, 7] {
+                    lengths.push(full_blocks * 32 + rem_vecs * 8 + tail);
+                }
+            }
+        }
+        lengths.extend_from_slice(&[255, 256, 257, 264, 511, 512, 513]);
+        for frames in lengths {
             let pairs: Vec<(i16, i16)> = (0..frames)
                 .map(|i| {
                     if i < extremes.len() {
-                        extremes[i]
+                        extremes[(i + frames) % extremes.len()]
                     } else {
                         (next_i16(), next_i16())
                     }
@@ -3327,8 +3330,6 @@ mod tests {
             }
         };
 
-        // Long clip (513 frames: sixteen 32-frame stages + 1 tail) then short clips into the
-        // same cleared output Vec, verifying both in-place Vec reuse and dispatch road count.
         let long_raw = make_raw(513, 1_234);
         let mut reused_out = Vec::with_capacity(513);
         let ptr_before = reused_out.as_ptr();
@@ -3354,13 +3355,50 @@ mod tests {
                 ptr_before,
                 "reused Vec must not reallocate for frames={frames}"
             );
-            assert_eq!(reused_out.capacity(), cap_before);
+            assert_eq!(
+                reused_out.capacity(),
+                cap_before,
+                "reused cap frames={frames}"
+            );
             assert_f32_bits_eq(
                 &reused_out,
                 &pcm16_stereo_scalar_ref(&raw),
                 &format!("reused short {frames}"),
             );
         }
+
+        // Appending to a non-empty output preserves earlier samples with and without spare capacity.
+        let append_raw = make_raw(53, -7_777);
+        let append_expected = pcm16_stereo_scalar_ref(&append_raw);
+        let prefix = [-0.75_f32, 0.25, 0.5];
+        for (cap, label) in [
+            (prefix.len(), "append_grow_block"),
+            (prefix.len() + 32, "append_grow_rem"),
+            (prefix.len() + 64, "append_spare"),
+        ] {
+            let mut out = Vec::with_capacity(cap);
+            out.extend_from_slice(&prefix);
+            let p0 = out.as_ptr();
+            decode_pcm16_stereo_chunk(&append_raw, &mut out);
+            calls += 1;
+            if cap >= prefix.len() + 53 {
+                assert_eq!(out.as_ptr(), p0, "{label}: spare capacity must not realloc");
+            }
+            assert_f32_bits_eq(&out[..prefix.len()], &prefix, &format!("{label} prefix"));
+            assert_f32_bits_eq(&out[prefix.len()..], &append_expected, label);
+        }
+
+        let unres_raw = make_raw(1_000, 77);
+        let mut unres_out = Vec::new();
+        decode_pcm16_stereo_chunk(&unres_raw, &mut unres_out);
+        calls += 1;
+        assert_eq!(unres_out.capacity(), 1_000, "upfront reserve capacity");
+        assert_f32_bits_eq(
+            &unres_out,
+            &pcm16_stereo_scalar_ref(&unres_raw),
+            "unreserved 1000",
+        );
+
         let c1 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
         assert_eq!(
             c1 - c0,
