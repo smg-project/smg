@@ -1,6 +1,5 @@
 use super::{
-    hands_to, CursorHit, DecodeClasses, DeferredPlan, EncodeClasses, EncodeMember, EncoderClasses,
-    EncoderOpen, OverloadedCursor,
+    hands_to, DecodeClasses, DeferredPlan, EncodeClasses, EncodeMember, EncoderClasses, EncoderOpen,
 };
 use crate::{
     engine::EncoderFacts,
@@ -1232,9 +1231,10 @@ fn admits_matched_deferred_probes_only_matched_class_under_alternating_places() 
     );
     assert_eq!(
         classes.deferred_setup_writes(),
-        1,
-        "prefill reachability indexes only target_a, skipping all {PAIRS} unrelated dense classes"
+        0,
+        "single reachable class target_a stays in single_run with 0 setup writes"
     );
+    assert_eq!(classes.deferred_setup_probes(), 0);
     assert!(!classes.note_over_match(target_a));
     let tail_asks = Cell::new(0u32);
     assert!(
@@ -1529,26 +1529,317 @@ fn prefill_reachability_skips_unrelated_classes_even_before_open_encoder() {
 }
 
 #[test]
-fn overloaded_cursor_accepts_non_decreasing_targets() {
-    let overloaded = [1, 5, 9];
-    let mut cursor = OverloadedCursor::new(&overloaded).expect("non-empty");
-    assert!(matches!(cursor.find(0), CursorHit::Missing));
-    assert!(matches!(cursor.find(1), CursorHit::Found(0)));
-    assert!(matches!(cursor.find(1), CursorHit::Found(0)));
-    assert!(matches!(cursor.find(5), CursorHit::Found(1)));
-    assert!(matches!(cursor.find(6), CursorHit::Missing));
-    assert!(matches!(cursor.find(9), CursorHit::Found(2)));
-    assert!(matches!(cursor.find(10), CursorHit::PastEnd));
+fn late_eligibility_gap_keeps_contiguous_prefix_without_rescanning_earlier_records() {
+    use std::cell::Cell;
+
+    use crate::engine::view::{Candidate, Role, WorkerId};
+
+    const UNRELATED: u32 = 64;
+    let push_offer = |tag: &str| EncodeOffer {
+        handoff: EncodeHandoff::Push,
+        producer: true,
+        connector: Some(tag.to_owned()),
+        ..EncodeOffer::default()
+    };
+    let take_offer = |tag: &str| EncodeOffer {
+        handoff: EncodeHandoff::Push,
+        consumer: true,
+        connector: Some(tag.to_owned()),
+        ..EncodeOffer::default()
+    };
+    let encoder = |at: u32, overloaded: bool| {
+        let mut row = Candidate::ready(at, WorkerId(u64::from(at) + 1), Role::Encode);
+        row.health.overloaded = overloaded;
+        row
+    };
+    let classify = |row: &Candidate, can_record: bool| {
+        if !row.health.overloaded {
+            EncoderOpen::Open
+        } else if can_record {
+            EncoderOpen::OverloadedDeferred(1)
+        } else {
+            EncoderOpen::Rejected
+        }
+    };
+
+    // N deferred class-B encoders followed by an excluded class-A and an open class-A.
+    let mut enc_offers: Vec<EncodeOffer> = (0..UNRELATED).map(|_| push_offer("b")).collect();
+    enc_offers.push(push_offer("a"));
+    enc_offers.push(push_offer("a"));
+    let prefill_offers = [take_offer("a")];
+    let derived = EncodeClasses::derive(
+        enc_offers.iter().map(|o| EncodeMember::of("r", o)),
+        prefill_offers.iter().map(|o| EncodeMember::of("r", o)),
+    );
+    let facts: Vec<EncoderFacts> = derived.encoder_facts(&enc_offers);
+    let encoders: Vec<Candidate> = (0..UNRELATED + 2)
+        .map(|at| encoder(at, at <= UNRELATED))
+        .collect();
+    let mut places: Vec<u32> = (0..UNRELATED).collect();
+    places.push(UNRELATED + 1);
+
+    let mut state = EncoderClasses::default();
+    state.read(
+        &encoders,
+        &facts,
+        Some(&places),
+        DeferredPlan::for_pass(Some(&derived), derived.prefills(), None, encoders.len()),
+        |_, _, _| true,
+        classify,
+    );
+    assert_eq!(
+        state.deferred_setup_probes(),
+        0,
+        "late exclusion must keep the contiguous prefix without rescanning {UNRELATED} earlier records"
+    );
+    assert_eq!(state.deferred_setup_writes(), 0);
+
+    // Prefix has [over A, N x over B], then excluded A, then post-gap [over A, over D, open C].
+    let mut diag_offers = Vec::with_capacity((UNRELATED + 5) as usize);
+    diag_offers.push(push_offer("a"));
+    for _ in 0..UNRELATED {
+        diag_offers.push(push_offer("b"));
+    }
+    diag_offers.push(push_offer("a"));
+    diag_offers.push(push_offer("a"));
+    diag_offers.push(push_offer("d"));
+    diag_offers.push(push_offer("c"));
+    let diag_prefills = [take_offer("a"), take_offer("d")];
+    let diag_derived = EncodeClasses::derive(
+        diag_offers.iter().map(|o| EncodeMember::of("r", o)),
+        diag_prefills.iter().map(|o| EncodeMember::of("r", o)),
+    );
+    let diag_facts: Vec<EncoderFacts> = diag_derived.encoder_facts(&diag_offers);
+    let class_a = diag_facts[0].class;
+    let class_d = diag_facts[(UNRELATED + 3) as usize].class;
+    let open_c = UNRELATED + 4;
+    let diag_encoders: Vec<Candidate> = (0..=open_c).map(|at| encoder(at, at != open_c)).collect();
+    let mut diag_places: Vec<u32> = (0..=UNRELATED).collect();
+    diag_places.extend([UNRELATED + 2, UNRELATED + 3, open_c]);
+
+    state.read(
+        &diag_encoders,
+        &diag_facts,
+        Some(&diag_places),
+        DeferredPlan::for_pass(
+            Some(&diag_derived),
+            diag_derived.prefills(),
+            None,
+            diag_encoders.len(),
+        ),
+        |_, _, _| true,
+        classify,
+    );
+    assert_eq!(
+        state.deferred_setup_probes(),
+        0,
+        "late exclusion before diagnosis must not rescan {UNRELATED} prefix records"
+    );
+    assert_eq!(
+        state.deferred_setup_writes(),
+        1,
+        "only the second post-gap reachable class writes to dense_heads"
+    );
+    assert!(!state.note_over_match(class_a));
+    assert!(!state.note_over_match(class_d));
+    let seen = Cell::new(0u32);
+    assert!(
+        state.admits_matched_deferred(&diag_encoders, Some(&diag_derived), true, |row, _| {
+            seen.set(seen.get() + 1);
+            row.position == UNRELATED + 3
+        })
+    );
+    assert_eq!(seen.get(), 3);
+    assert_eq!(
+        state.deferred_visits(),
+        3,
+        "prefix position 0 plus post-gap A and D resolve in 3 visits without touching {UNRELATED} B records"
+    );
+}
+
+#[test]
+fn no_derivation_repeated_prefill_classes_do_not_collapse_to_all() {
+    use crate::engine::view::{Candidate, Role, WorkerId};
+
+    const OVER: u32 = 64;
+    let encoders: Vec<Candidate> = (0..=OVER)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(u64::from(at) + 1), Role::Encode);
+            row.health.overloaded = at < OVER;
+            row
+        })
+        .collect();
+    let classify = |row: &Candidate, can_record: bool| {
+        if !row.health.overloaded {
+            EncoderOpen::Open
+        } else if can_record {
+            EncoderOpen::OverloadedDeferred(1)
+        } else {
+            EncoderOpen::Rejected
+        }
+    };
+
+    let dense_facts: Vec<EncoderFacts> = (0..=OVER)
+        .map(|at| EncoderFacts {
+            class: if at == OVER { 1 } else { 2 },
+            handoff: EncodeHandoff::Push,
+            references: false,
+        })
+        .collect();
+    let mut state = EncoderClasses::default();
+    state.read(
+        &encoders,
+        &dense_facts,
+        None,
+        DeferredPlan::for_pass(None, &[1, 1, 1], None, encoders.len()),
+        |_, _, _| true,
+        classify,
+    );
+    assert_eq!(
+        state.deferred_setup_writes(),
+        0,
+        "no-derivation [1, 1, 1] must not collapse to All and index unrelated dense class 2"
+    );
+
+    let sparse_facts: Vec<EncoderFacts> = (0..=OVER)
+        .map(|at| EncoderFacts {
+            class: if at == OVER { 1 } else { u32::MAX },
+            handoff: EncodeHandoff::Push,
+            references: false,
+        })
+        .collect();
+    state.read(
+        &encoders,
+        &sparse_facts,
+        None,
+        DeferredPlan::for_pass(None, &[1, 1, 1], None, encoders.len()),
+        |_, _, _| true,
+        classify,
+    );
+    assert_eq!(
+        state.deferred_setup_writes(),
+        0,
+        "no-derivation [1, 1, 1] must not collapse to All and link unrelated sparse class u32::MAX"
+    );
+
+    let multi_dense_facts: Vec<EncoderFacts> = (0..=OVER)
+        .map(|at| EncoderFacts {
+            class: if at == OVER { 1 } else { 4 + (at % 2) },
+            handoff: EncodeHandoff::Push,
+            references: false,
+        })
+        .collect();
+    state.read(
+        &encoders,
+        &multi_dense_facts,
+        None,
+        DeferredPlan::for_pass(None, &[1, 2, 3, 1, 2, 3], None, encoders.len()),
+        |_, _, _| true,
+        classify,
+    );
+    assert_eq!(
+        state.deferred_setup_writes(),
+        0,
+        "no-derivation 3+ distinct dense prefill classes must skip unrelated overloaded classes"
+    );
+
+    let all_open_encoders = [
+        Candidate::ready(0, WorkerId(1), Role::Encode),
+        Candidate::ready(1, WorkerId(2), Role::Encode),
+        Candidate::ready(2, WorkerId(3), Role::Encode),
+    ];
+    let all_open_facts = [
+        EncoderFacts {
+            class: 1,
+            handoff: EncodeHandoff::Push,
+            references: false,
+        },
+        EncoderFacts {
+            class: 200,
+            handoff: EncodeHandoff::Push,
+            references: false,
+        },
+        EncoderFacts {
+            class: u32::MAX,
+            handoff: EncodeHandoff::Push,
+            references: false,
+        },
+    ];
+    let mut open_state = EncoderClasses::default();
+    open_state.read(
+        &all_open_encoders,
+        &all_open_facts,
+        None,
+        DeferredPlan::none(),
+        |_, _, _| true,
+        |_, _| EncoderOpen::Open,
+    );
+    for case in [
+        &[][..],
+        &[0][..],
+        &[1, 0][..],
+        &[1, 1, 1][..],
+        &[1, 200, 1][..],
+        &[1, 200, u32::MAX][..],
+        &[1, 2, 200][..],
+    ] {
+        let plan = DeferredPlan::for_pass(None, case, None, all_open_encoders.len());
+        assert_eq!(
+            plan.all_open(&open_state),
+            Some(open_state.every_open(case)),
+            "all_open must match every_open for {case:?}"
+        );
+    }
+    let many_sparse = [
+        u32::MAX - 4,
+        u32::MAX - 3,
+        u32::MAX - 2,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+    let overflow_plan = DeferredPlan::for_pass(None, &many_sparse, None, all_open_encoders.len());
+    assert_eq!(overflow_plan.all_open(&open_state), None);
 }
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "non-decreasing")]
-fn overloaded_cursor_panics_on_descending_target() {
-    let overloaded = [1, 5, 9];
-    let mut cursor = OverloadedCursor::new(&overloaded).expect("non-empty");
-    assert!(matches!(cursor.find(9), CursorHit::Found(2)));
-    let _ = cursor.find(5);
+#[should_panic(expected = "EncodePool::classes")]
+fn read_debug_asserts_same_derivation_contract_with_facts() {
+    use crate::engine::view::{Candidate, Role, WorkerId};
+
+    let offers = [
+        EncodeOffer {
+            handoff: EncodeHandoff::Push,
+            producer: true,
+            connector: Some("a".to_owned()),
+            ..EncodeOffer::default()
+        },
+        EncodeOffer {
+            handoff: EncodeHandoff::Push,
+            producer: true,
+            connector: Some("b".to_owned()),
+            ..EncodeOffer::default()
+        },
+    ];
+    let derived = EncodeClasses::derive(
+        offers.iter().map(|o| EncodeMember::of("r", o)),
+        std::iter::empty(),
+    );
+    let mut facts: Vec<EncoderFacts> = derived.encoder_facts(&offers);
+    facts[1].class = 1;
+    let encoders = [
+        Candidate::ready(0, WorkerId(1), Role::Encode),
+        Candidate::ready(1, WorkerId(2), Role::Encode),
+    ];
+    let mut state = EncoderClasses::default();
+    state.read(
+        &encoders,
+        &facts,
+        None,
+        DeferredPlan::for_pass(Some(&derived), &[1], None, encoders.len()),
+        |_, _, _| true,
+        |_, _| EncoderOpen::Open,
+    );
 }
 
 impl EncoderClasses {
@@ -1574,5 +1865,9 @@ impl EncoderClasses {
 
     pub(in crate::engine::framework) fn deferred_setup_writes(&self) -> usize {
         self.deferred_setup_writes
+    }
+
+    pub(in crate::engine::framework) fn deferred_setup_probes(&self) -> usize {
+        self.deferred_setup_probes
     }
 }

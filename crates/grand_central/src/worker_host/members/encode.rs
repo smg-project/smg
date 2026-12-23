@@ -19,6 +19,17 @@ impl EncodeColumns {
         prefill_classes: Box<[u32]>,
         classes: EncodeClasses,
     ) -> Self {
+        debug_assert!(
+            classes.classes() == 0
+                || (classes.encoders().len() == facts.len()
+                    && classes
+                        .encoders()
+                        .iter()
+                        .zip(facts.iter())
+                        .all(|(&c, of)| c == of.class)
+                    && classes.prefills() == &*prefill_classes),
+            "EncodeColumns::new requires facts and prefill_classes from the same EncodeClasses"
+        );
         let prepared_input = facts
             .iter()
             .any(|of| of.handoff == EncodeHandoff::PreparedInput);

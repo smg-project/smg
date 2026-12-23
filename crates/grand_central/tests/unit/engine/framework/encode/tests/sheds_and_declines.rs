@@ -3877,6 +3877,55 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
         "unreachable sparse encoders preceding the open encoder must perform 0 setup writes"
     );
 
+    let mut sparse_three = make_same_class();
+    sparse_three.facts = sparse.facts.clone();
+    sparse_three.prefills = (0..3).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+    sparse_three.prefill_classes = vec![1, 1, 1];
+    let decision = sparse_three.decide_in(&scoped_row_wise, &mut scratch);
+    let (picked_prefill, picked_decode) = pair_of(&decision);
+    assert!(picked_prefill < 3 && picked_decode == 0);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "no-derivation [1, 1, 1] sparse placement must perform 0 setup writes"
+    );
+
+    let mut open_last_no_classes = make_same_class();
+    open_last_no_classes.encoders = sparse_open_last.encoders.clone();
+    open_last_no_classes.facts = (0..=OVER)
+        .map(|at| pushing(if at == OVER { 1 } else { 2 }))
+        .collect();
+    open_last_no_classes.prefills = (0..OVER).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+    open_last_no_classes.prefill_classes = vec![1; OVER as usize];
+    let decision = open_last_no_classes.decide_in(&scoped_row_wise, &mut scratch);
+    let (picked_prefill, picked_decode) = pair_of(&decision);
+    assert!(picked_prefill < OVER && picked_decode == 0);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "no-derivation open_last with repeated class-1 prefills must perform 0 setup writes"
+    );
+
+    let mut open_last_same_no_classes = make_same_class();
+    open_last_same_no_classes.encoders = sparse_open_last.encoders.clone();
+    open_last_same_no_classes.facts = vec![pushing(1); (OVER + 1) as usize];
+    open_last_same_no_classes.prefills = (0..OVER).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+    open_last_same_no_classes.prefill_classes = vec![1; OVER as usize];
+    let decision = open_last_same_no_classes.decide_in(&scoped_row_wise, &mut scratch);
+    let (picked_prefill, picked_decode) = pair_of(&decision);
+    assert!(picked_prefill < OVER && picked_decode == 0);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "no-derivation open_last_same_class must perform 0 setup writes"
+    );
+
     let derive_with_prefills = |enc_tags: &[String], prefill_tags: &[String]| {
         let enc_offers: Vec<EncodeOffer> = enc_tags
             .iter()
@@ -3953,15 +4002,15 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     needs_widen.prefill_classes = vec![2];
     let mut needs_widen_derived = same_class_derived;
     needs_widen_derived.prefill_classes = vec![2];
-    for (bed_label, bed, has_classes) in [
-        ("classes=None", &needs_widen, false),
-        ("classes=Some", &needs_widen_derived, true),
+    for (bed_label, bed) in [
+        ("classes=None", &needs_widen),
+        ("classes=Some", &needs_widen_derived),
     ] {
-        for (label, eng, scoped_rw) in [
-            ("scoped row-wise", &scoped_row_wise, true),
-            ("scoped built-in", &scoped_built_in, false),
-            ("scoped non-row-wise", &scoped_non_row_wise, false),
-            ("unscoped row-wise", &unscoped_row_wise, false),
+        for (label, eng) in [
+            ("scoped row-wise", &scoped_row_wise),
+            ("scoped built-in", &scoped_built_in),
+            ("scoped non-row-wise", &scoped_non_row_wise),
+            ("unscoped row-wise", &unscoped_row_wise),
         ] {
             let mut fresh = Scratch::new();
             let decision = bed.decide_in(eng, &mut fresh);
@@ -3972,15 +4021,109 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
             );
             let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
             assert_eq!(enc_classes.deferred_visits(), 0);
-            if has_classes || !scoped_rw {
-                assert_eq!(
-                    enc_classes.deferred_setup_writes(),
-                    0,
-                    "{label} ({bed_label}) must perform 0 deferred setup writes"
-                );
-            }
+            assert_eq!(
+                enc_classes.deferred_setup_writes(),
+                0,
+                "{label} ({bed_label}) must perform 0 deferred setup writes"
+            );
+            assert_eq!(
+                enc_classes.deferred_setup_probes(),
+                0,
+                "{label} ({bed_label}) must perform 0 deferred setup probes"
+            );
         }
     }
+
+    // Derived gapped placement beds pin the in-tree host path after an intervening open encoder
+    // and after a late excluded class-A encoder behind N deferred class-B encoders.
+    let gap_enc_tags: Vec<String> = ["a", "b", "a", "a"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let (gap_derived, gap_facts, gap_prefills) =
+        derive_with_prefills(&gap_enc_tags, &["a".to_owned()]);
+    let mut gapped_open = Bed::new();
+    gapped_open.encoders = vec![
+        overloaded(row(0, Role::Encode, 0, 0)),
+        row(1, Role::Encode, 0, 0),
+        overloaded(row(2, Role::Encode, 0, 0)),
+        row(3, Role::Encode, 0, 0),
+    ];
+    gapped_open.facts = gap_facts;
+    gapped_open.classes = Some(gap_derived);
+    gapped_open.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    gapped_open.prefill_classes = gap_prefills;
+    gapped_open.decodes = vec![row(0, Role::Decode, 1, 0)];
+    let decision = gapped_open.decide_in(&scoped_row_wise, &mut scratch);
+    assert_eq!(pair_of(&decision), (0, 0));
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
+    assert_eq!(enc_classes.deferred_setup_probes(), 0);
+
+    let mut late_tags: Vec<String> = (0..OVER).map(|_| "b".to_owned()).collect();
+    late_tags.push("a".to_owned());
+    late_tags.push("a".to_owned());
+    let (late_derived, late_facts, late_prefills) =
+        derive_with_prefills(&late_tags, &["a".to_owned()]);
+    let mut late_bed = Bed::new();
+    late_bed.encoders = (0..OVER + 2)
+        .map(|at| {
+            let base = row(at, Role::Encode, 0, 0);
+            if at <= OVER {
+                overloaded(base)
+            } else {
+                base
+            }
+        })
+        .collect();
+    late_bed.facts = late_facts;
+    late_bed.classes = Some(late_derived);
+    late_bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    late_bed.prefill_classes = late_prefills;
+    late_bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+    let mut late_places: Vec<u32> = (0..OVER).collect();
+    late_places.push(OVER + 1);
+    let (late_req, late_pool) = late_bed.asked();
+    let late_pools = PairPools::of(&late_bed.prefills, &late_bed.decodes);
+    let late_encode = EncodePool {
+        encoders: &late_bed.encoders,
+        facts: &late_bed.facts,
+        prefill_classes: &late_bed.prefill_classes,
+        classes: late_bed.classes.as_ref(),
+        ..EncodePool::default()
+    };
+    let late_items = EncodeItems {
+        keys: &late_bed.keys,
+        ..EncodeItems::default()
+    };
+    let late_cx = Constraints::default();
+    let late_enc_cx = Constraints {
+        places: Some(&late_places),
+        ..Constraints::default()
+    };
+    let mut late_placed = EncodePlaced::new();
+    let decision = scoped_row_wise.decide_encode_pair(
+        &late_req,
+        &late_pool,
+        late_pools,
+        late_encode,
+        late_items,
+        &late_cx,
+        &late_cx,
+        &late_enc_cx,
+        &mut scratch,
+        &mut late_placed,
+    );
+    assert_eq!(pair_of(&decision), (0, 0));
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_probes(),
+        0,
+        "late exclusion behind {OVER} deferred class-B encoders must perform 0 setup probes"
+    );
 
     plugin.opens.store(0, Ordering::Relaxed);
     plugin.fail_from.store(1, Ordering::Relaxed);

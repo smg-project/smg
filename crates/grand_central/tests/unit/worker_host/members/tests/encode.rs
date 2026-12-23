@@ -532,3 +532,22 @@ fn encode_columns_prepared_input_tracks_membership_and_is_derived_once() {
         ));
     }
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "EncodeColumns::new")]
+fn encode_columns_debug_asserts_same_derivation_contract() {
+    use crate::{
+        engine::{EncodeClasses, EncodeMember},
+        worker_host::members::EncodeColumns,
+    };
+
+    let offers = [push(Role::Encode, "a"), push(Role::Encode, "b")];
+    let classes = EncodeClasses::derive(
+        offers.iter().map(|o| EncodeMember::of("one", o)),
+        std::iter::empty(),
+    );
+    let mut facts: Vec<EncoderFacts> = classes.encoder_facts(&offers);
+    facts[1].class = 1;
+    let _ = EncodeColumns::new(facts.into_boxed_slice(), Box::new([]), classes);
+}

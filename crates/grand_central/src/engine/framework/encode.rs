@@ -868,22 +868,22 @@ impl Engine {
             && !built_in
             && scoped_pair()
             && profile.hard_filters().all(|f| f.row_wise());
+        let deferred_plan = if needs && row_wise_deferred {
+            DeferredPlan::for_pass(
+                encode.classes,
+                encode.prefill_classes,
+                cx.places,
+                encode.encoders.len(),
+            )
+        } else {
+            DeferredPlan::none()
+        };
         if needs {
-            let deferred = if row_wise_deferred {
-                DeferredPlan::for_pass(
-                    encode.classes,
-                    encode.prefill_classes,
-                    cx.places,
-                    encode.encoders.len(),
-                )
-            } else {
-                DeferredPlan::none()
-            };
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
-                deferred,
+                deferred_plan,
                 |at, row, of| wanted.takes(at, row, of),
                 classify,
             );
@@ -936,7 +936,11 @@ impl Engine {
         let encoders = &side.encoders;
         let class_of = |at: usize| encode.prefill_classes.get(at).copied().unwrap_or(0);
         let (mut any_pair, mut any_served, mut any_vision) = (false, false, false);
-        let every_open = || encoders.every_open(encode.prefill_classes);
+        let every_open = || {
+            deferred_plan
+                .all_open(encoders)
+                .unwrap_or_else(|| encoders.every_open(encode.prefill_classes))
+        };
         let ahead = (needs && !images).then(&every_open);
         let (decodes, prefills): (&[Candidate], &[Candidate]) = match ahead {
             Some(true) => (&[], &[]),
