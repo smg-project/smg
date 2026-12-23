@@ -544,8 +544,7 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
 With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.
@@ -668,8 +667,9 @@ An overload refusal under `has-capacity` uses the refusing profile's block.
 
 The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions and reached profiles the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
-A controller rejects a spec that sets a block on a bound admission or reached profile.
+On bound admissions and reached profiles both the gateway and the standalone controller reject `x-smg-*`, `x-request-id`, `request-id`, `traceparent`, `tracestate` and `access-control-*` headers, and the gateway strips them from remote answers.
+The standalone controller accepts `refusal` blocks and sends them on `Decision.refusal`.
+Older controllers omit that field and the gateway falls back to default status and headers.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
 It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
@@ -861,7 +861,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
 - The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
-  On eviction the gateway returns 503 before sending headers or ends the body without a data frame if headers have gone out.
+  On eviction before the first data frame, the gateway holds the 200 head back and answers 503 `policy_preempted`.
 
 - A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
   If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.

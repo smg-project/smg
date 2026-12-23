@@ -1923,6 +1923,7 @@ fn store_in_run_classifies_already_held_prefix_and_newly_held_suffix() {
                 2,
                 &mixed[1..7],
                 1,
+                None,
                 &mut pending,
             ),
             InRun::Done
@@ -1966,6 +1967,7 @@ fn store_in_run_classifies_already_held_prefix_and_newly_held_suffix() {
                 2,
                 &promoted_twins[1..5],
                 1,
+                None,
                 &mut full_pending,
             ),
             InRun::Done
@@ -1994,6 +1996,7 @@ fn store_in_run_classifies_already_held_prefix_and_newly_held_suffix() {
                 0,
                 &blocks[..2],
                 0,
+                None,
                 &mut same_pending,
             ),
             InRun::Done
@@ -2232,6 +2235,217 @@ fn replaying_duplicate_keys_compares_against_pre_batch_positions() {
         .apply_stored(w4, &mid_dup, Some(SequenceHash(30)), &mut map4)
         .expect("mid-run replay zero conflict");
     assert_eq!(index.stats().engine_conflicts, 4);
+}
+
+#[test]
+fn recycled_suffix_slot_does_not_hide_same_worker_engine_conflict() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let (ca, cb, cc) = (content(101, 0), content(101, 1), content(101, 2));
+    let blk = |h: u64, c: ContentHash| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: c,
+    };
+    let (a, b, c, t, u) = (blk(1, ca), blk(2, cb), blk(3, cc), blk(4, cc), blk(5, cc));
+
+    index
+        .apply_stored(w, &[a, b, c], None, &mut map)
+        .expect("store abc");
+    let r1 = map.get(a.seq_hash).expect("r1").run;
+    index
+        .apply_stored(w, &[t], Some(b.seq_hash), &mut map)
+        .expect("store twin t under b");
+    assert_eq!(index.stats().engine_conflicts, 1);
+    assert_eq!(map.get(t.seq_hash), Some(BlockRef { run: r1, offset: 2 }));
+
+    index.apply_removed(w, &[b.seq_hash], &mut map);
+    let (suffix_ref, old_gen) = index
+        .resolve(map.get(c.seq_hash).expect("c mapped"))
+        .expect("suffix live");
+    assert_ne!(suffix_ref.run, r1);
+    assert_eq!(suffix_ref.offset, 0);
+    assert!(index.forwards_to(BlockRef { run: r1, offset: 2 }, suffix_ref));
+
+    index.apply_removed(w, &[c.seq_hash], &mut map);
+    assert_eq!(index.stats().runs_free, 1);
+    assert_eq!(map.get(t.seq_hash), Some(BlockRef { run: r1, offset: 2 }));
+
+    index
+        .apply_stored(w, &[u], None, &mut map)
+        .expect("store u");
+    assert_eq!(map.get(u.seq_hash), Some(suffix_ref));
+    assert_eq!(index.slab.run(suffix_ref.run).generation(), old_gen + 1);
+    assert!(!index.forwards_to(BlockRef { run: r1, offset: 2 }, suffix_ref));
+
+    index
+        .apply_stored(w, &[t], None, &mut map)
+        .expect("store t");
+    assert_eq!(map.get(t.seq_hash), Some(suffix_ref));
+    assert_eq!(index.stats().engine_conflicts, 2);
+    assert_eq!(index.stats().moved_hashes, 1);
+    assert_eq!(index.worker_block_count(w), 2);
+    assert_eq!(scores(&index, &[cc]), vec![(w, 1)]);
+    assert_eq!(scores(&index, &[ca, cb, cc]), vec![(w, 1)]);
+}
+
+#[test]
+fn overlapping_extension_reuses_optimistic_match_when_version_holds() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..4096).map(|p| content(102, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+    index
+        .apply_stored(b, &blocks[..4095], None, &mut mb)
+        .expect("b prefix");
+    index
+        .apply_stored(b, &blocks, None, &mut mb)
+        .expect("b overlap 4095/4096");
+    assert_eq!(scores(&index, &chain), vec![(a, 4096), (b, 4096)]);
+    assert_eq!(index.worker_block_count(b), 4096);
+    assert_eq!(index.stats().engine_conflicts, 0);
+
+    let direct = ChainIndex::with_max_workers(8);
+    let da = direct.intern_worker("da").expect("da");
+    let db = direct.intern_worker("db").expect("db");
+    let (mut mda, mut mdb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let short: Vec<ContentHash> = (0..8).map(|p| content(103, p)).collect();
+    let sblocks = blocks_of(&short);
+    direct
+        .apply_stored(da, &sblocks, None, &mut mda)
+        .expect("da");
+    direct
+        .apply_stored(db, &sblocks[..4], None, &mut mdb)
+        .expect("db prefix");
+    let run_id = mda.get(sblocks[0].seq_hash).expect("run").run;
+    let (run, writer, coverage) = direct.slab.run_writer_and_coverage(run_id);
+    let (_, live_version) = run.snapshot();
+
+    let mut probe = sblocks[..6].to_vec();
+    for block in &mut probe[..4] {
+        block.content_hash = ContentHash(block.content_hash.0 ^ 1);
+    }
+    let mut pending = PendingRuns::Empty;
+    {
+        let mut meta = writer.meta.lock();
+        assert!(matches!(
+            direct.store_in_run(
+                db,
+                run_id,
+                run,
+                coverage,
+                &mut meta,
+                0,
+                &probe,
+                0,
+                Some((live_version, 4)),
+                &mut pending,
+            ),
+            InRun::Done
+        ));
+    }
+    let parts: Vec<_> = pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(parts, vec![(0, 0, 4, true), (4, 4, 2, false)]);
+    assert_eq!(scores(&direct, &short), vec![(da, 8), (db, 6)]);
+
+    let mut stale_pending = PendingRuns::Empty;
+    {
+        let mut meta = writer.meta.lock();
+        run.begin_update();
+        run.end_update();
+        let outcome = direct.store_in_run(
+            db,
+            run_id,
+            run,
+            coverage,
+            &mut meta,
+            0,
+            &probe,
+            0,
+            Some((live_version, 4)),
+            &mut stale_pending,
+        );
+        assert!(matches!(outcome, InRun::ContinueAt(rest, 0) if rest.len() == 6));
+    }
+    assert!(stale_pending.as_slice().is_empty());
+
+    let (_, pre_split_version) = run.snapshot();
+    let mut split_pending = PendingRuns::Empty;
+    {
+        let mut meta = writer.meta.lock();
+        assert!(matches!(
+            direct.split_locked(run_id, &mut meta, 2),
+            Ok(suffix_id) if suffix_id != GONE
+        ));
+        let outcome = direct.store_in_run(
+            db,
+            run_id,
+            run,
+            coverage,
+            &mut meta,
+            0,
+            &sblocks[..5],
+            0,
+            Some((pre_split_version, 4)),
+            &mut split_pending,
+        );
+        assert!(matches!(outcome, InRun::Continue(rest) if rest.len() == 3));
+    }
+    let split_parts: Vec<_> = split_pending
+        .as_slice()
+        .iter()
+        .map(|p| (p.offset, p.start, p.count, p.already_held))
+        .collect();
+    assert_eq!(split_parts, vec![(0, 0, 2, true)]);
+
+    let diverge = ChainIndex::with_max_workers(8);
+    let fa = diverge.intern_worker("fa").expect("fa");
+    let fb = diverge.intern_worker("fb").expect("fb");
+    let fc = diverge.intern_worker("fc").expect("fc");
+    let (mut mfa, mut mfb, mut mfc) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let trunk: Vec<ContentHash> = (0..4).map(|p| content(104, p)).collect();
+    let tblocks = blocks_of(&trunk);
+    diverge
+        .apply_stored(fa, &tblocks, None, &mut mfa)
+        .expect("fa");
+    diverge
+        .apply_stored(fb, &tblocks[..2], None, &mut mfb)
+        .expect("fb");
+    let alt = StoredBlock {
+        seq_hash: SequenceHash(999_001),
+        content_hash: content(105, 2),
+    };
+    diverge
+        .apply_stored(fc, &tblocks[..2], None, &mut mfc)
+        .expect("fc prefix");
+    diverge
+        .apply_stored(fc, &[alt], Some(tblocks[1].seq_hash), &mut mfc)
+        .expect("fc child");
+    let trunk_run = mfa.get(tblocks[0].seq_hash).expect("trunk").run;
+    let parent_ref = mfb.get(tblocks[1].seq_hash).expect("parent");
+    diverge.slab.writer(trunk_run).meta.lock().dead = true;
+    let mut div_pending = PendingRuns::Empty;
+    let div_outcome = diverge.store_walk_locked(
+        fb,
+        &[alt],
+        Some((tblocks[1].seq_hash, parent_ref)),
+        &mut mfb,
+        &mut div_pending,
+    );
+    diverge.slab.writer(trunk_run).meta.lock().dead = false;
+    assert!(matches!(div_outcome, Walk::Done));
+    assert_eq!(div_pending.as_slice().len(), 1);
 }
 
 /// Every fitting class packs `[used:20 | class:8 | refs:36]` into one header word without
@@ -4619,6 +4833,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
                 0,
                 &blocks,
                 0,
+                None,
                 &mut pending,
             ),
             InRun::Done
@@ -5239,3 +5454,6 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     expected_scores.sort_unstable();
     assert_eq!(scores(&index, &chain), expected_scores);
 }
+
+mod arena_and_slab_invariants;
+mod internal_invariants;

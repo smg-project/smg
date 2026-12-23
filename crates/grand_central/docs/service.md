@@ -75,7 +75,7 @@ Pass `--spec-file` on every start.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | The gateway scope: gateways' sessions, decisions and worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | The gateway scope: gateways' sessions, decisions, worker list and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | The control scope: worker registration, snapshots, explain, the spec's calls and a step-down, for operators. |
 | `--replication-listen` | `0.0.0.0:30102` | The replication scope: standby controllers. |
 | `--admin-listen` | `0.0.0.0:30103` | Probes and `/metrics`, over HTTP. |
@@ -960,6 +960,7 @@ It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
+| Gateway, Control | `FlushWorkerCache` | Purges controller sent-prefix trees and predictor records for named workers or every registered worker, optionally scoped to one model. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read and preview a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). Enforce, audit and rollback return `UNIMPLEMENTED`. |
@@ -1066,6 +1067,13 @@ The call takes no principal.
 
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`.
   No lease is issued for an encoder.
+
+- A custom `refusal` block on a rate limit, scheduler or `has-capacity` filter crosses on `Decision.refusal` beside a `Shed` or `Queue`.
+  Picks and default refusals omit the field.
+
+- The gateway checks the block's status (400 to 599) and header bounds.
+  A malformed block, or one on a pick, is dropped with a warning while keeping the decision.
+  Missing or dropped blocks use default status and headers, and gateway-reserved headers are stripped.
 
 - A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.

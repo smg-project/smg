@@ -729,7 +729,7 @@ The lists below take the rows in that order.
 - It also takes the load records on a worker's stream, and asks no load of a worker whose records are fresh.
 
 - Its decisions read those reports.
-  A spec that holds a stage that keeps reports is given none yet.
+  Under a spec that holds a stage that keeps reports, the controller's load task delivers new reports to those stages first, then keeps that snapshot for decisions.
 
 - The store holds no load row, and a report's fields depend on its reporter.
 
@@ -816,8 +816,7 @@ The lists below take the rows in that order.
 
 - A native stage that resolved a signal's column reads them.
 
-- In a standalone controller's decision that snapshot is the one its load monitor last published.
-  No snapshot is given under a spec that holds a stage that keeps reports.
+- In a standalone controller's decision that snapshot is the one its load monitor last published, or the snapshot kept after the controller's load task tells stages that keep reports.
 
 - No plugin contract carries them, and a standby does not follow them.
 

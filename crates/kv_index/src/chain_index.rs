@@ -267,7 +267,7 @@ enum Plan {
     Skip(usize),
     Descend(u32, u32),
     InsertAt(usize),
-    Lock,
+    Lock(usize),
 }
 
 enum Claim {
@@ -665,7 +665,7 @@ impl ChainIndex {
         let mut expected: Option<u32> = None;
         loop {
             if at == to {
-                return true;
+                return expected.is_none_or(|wanted| self.slab.run(at.run).generation() == wanted);
             }
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
@@ -1252,6 +1252,8 @@ impl ChainIndex {
     ) -> Walk {
         let mut pending = PendingRuns::Empty;
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
+        // Only `already_held: false` placements grow the worker's holdings and must reach the map;
+        // a restart drops held-only ones, whose partial move could force a split the retry avoids.
         let commit =
             !matches!(outcome, Walk::Restart) || pending.as_slice().iter().any(|p| !p.already_held);
         if commit && self.write_placements(worker, blocks, pending.as_slice(), map) {
@@ -1280,10 +1282,9 @@ impl ChainIndex {
         let (mut at, mut expected) = (old, None);
         loop {
             for p in by_run.get(&at.run).map_or(&[][..], InlineTwo::as_slice) {
-                if let Some(d) = at.offset.checked_sub(p.offset) {
-                    if (d as usize) < p.count {
-                        return map.get(blocks[p.start + d as usize].seq_hash) == Some(at);
-                    }
+                let d = at.offset.wrapping_sub(p.offset) as usize;
+                if d < p.count {
+                    return map.get(blocks[p.start + d].seq_hash) == Some(at);
                 }
             }
             let Hop::Next(next, generation) = self.hop(at, expected) else {
@@ -1303,8 +1304,7 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
     ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
-        let mut pre_batch = FxHashMap::default();
-        let mut conflicts = 0usize;
+        let (mut pre_batch, mut conflicts) = (FxHashMap::default(), 0usize);
         for placed in pending {
             let first = BlockRef {
                 run: placed.run,
@@ -1326,9 +1326,7 @@ impl ChainIndex {
                     }
                 },
             );
-            if placed.already_held {
-                conflicts += map.len() - before_len;
-            }
+            conflicts += usize::from(placed.already_held) * (map.len() - before_len);
         }
         if conflicts != 0 {
             self.engine_conflicts
@@ -1386,11 +1384,11 @@ impl ChainIndex {
             let block_start = blocks.len() - remaining.len();
             let plan = if force_lock {
                 force_lock = false;
-                Plan::Lock
+                Plan::Lock(0)
             } else if offset != len {
                 let held = self.held_in(coverage, &window, worker);
                 if held < offset {
-                    Plan::Lock
+                    Plan::Lock(0)
                 } else if held == offset {
                     let head = remaining[0].content_hash.0;
                     if offset != 0
@@ -1402,7 +1400,7 @@ impl ChainIndex {
                     {
                         self.plan_child(&window, offset, head)
                     } else {
-                        Plan::Lock
+                        Plan::Lock(0)
                     }
                 } else {
                     let data = window.block + window.base + offset as u32;
@@ -1413,7 +1411,7 @@ impl ChainIndex {
                     } else if matched == 0 && offset > 0 {
                         self.plan_child(&window, offset, remaining[0].content_hash.0)
                     } else {
-                        Plan::Lock
+                        Plan::Lock(matched)
                     }
                 }
             } else {
@@ -1500,7 +1498,7 @@ impl ChainIndex {
                     expected = generation;
                     offset = 0;
                 }
-                Plan::Lock => {
+                Plan::Lock(prematched) => {
                     let mut meta = writer.meta.lock();
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         return Walk::Restart;
@@ -1514,6 +1512,7 @@ impl ChainIndex {
                         offset,
                         remaining,
                         block_start,
+                        Some((version, prematched)),
                         pending,
                     ) {
                         InRun::Done => return Walk::Done,
@@ -1573,17 +1572,10 @@ impl ChainIndex {
         let (c_chunks, c_tail) = contents[..window].as_chunks::<4>();
         let mut matched = 0;
         for (r, c) in r_chunks.iter().zip(c_chunks) {
-            if r[0].content_hash.0 != c[0].load(Ordering::Relaxed) {
-                return matched;
-            }
-            if r[1].content_hash.0 != c[1].load(Ordering::Relaxed) {
-                return matched + 1;
-            }
-            if r[2].content_hash.0 != c[2].load(Ordering::Relaxed) {
-                return matched + 2;
-            }
-            if r[3].content_hash.0 != c[3].load(Ordering::Relaxed) {
-                return matched + 3;
+            for i in 0..4 {
+                if r[i].content_hash.0 != c[i].load(Ordering::Relaxed) {
+                    return matched + i;
+                }
             }
             matched += 4;
         }
@@ -1610,7 +1602,7 @@ impl ChainIndex {
 
     fn plan_child(&self, window: &ReadWindow, offset: usize, head: u64) -> Plan {
         if window.children == NONE {
-            return Plan::Lock;
+            return Plan::Lock(0);
         }
         match self
             .arena
@@ -1635,6 +1627,7 @@ impl ChainIndex {
         offset: usize,
         remaining: &'b [StoredBlock],
         block_start: usize,
+        optimistic: Option<(u64, usize)>,
         pending: &mut PendingRuns,
     ) -> InRun<'b> {
         let len = run.len();
@@ -1663,7 +1656,8 @@ impl ChainIndex {
         let data = run.block.load(Ordering::Relaxed) + base;
         let available = len - offset;
         let hashes = self.arena.words(data, available);
-        let matched = Self::match_run(hashes, remaining);
+        let skip = optimistic.map_or(0, |(v, m)| if run.confirm(v) { m } else { 0 });
+        let matched = skip + Self::match_run(&hashes[skip..], &remaining[skip..]);
         let reach = offset + matched;
         if reach > held {
             debug_assert!(!matches!(current, Holding::Full));
@@ -1676,12 +1670,12 @@ impl ChainIndex {
             self.distinct_add(worker, after - before);
         }
         let had = (held - offset).min(matched);
-        for (skip, count, already_held) in [(0, had, true), (had, matched - had, false)] {
+        for (at, count, already_held) in [(0, had, true), (had, matched - had, false)] {
             if count > 0 {
                 pending.push(Placed {
                     run: run_id,
-                    offset: (offset + skip) as u32,
-                    start: block_start + skip,
+                    offset: (offset + at) as u32,
+                    start: block_start + at,
                     count,
                     already_held,
                 });
