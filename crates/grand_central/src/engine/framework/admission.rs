@@ -2431,6 +2431,13 @@ impl Slots {
     }
 }
 
+#[derive(Default)]
+struct RestoreCursor {
+    slot: usize,
+    groups: Option<Vec<(usize, usize)>>,
+    group: usize,
+}
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -3623,26 +3630,44 @@ impl Admitted {
                 }
                 if let Some(first) = first {
                     pending.entry(first).or_default().push(*key);
-                    wanted.insert(*key, (held.reads_in_flight(), 0usize));
+                    wanted.insert(*key, (held.reads_in_flight(), RestoreCursor::default()));
                 }
             }
-            let next_loc = |key: Key, at: usize, pool: usize, cursor: &mut usize| {
-                let next = *cursor + 1;
+            let next_loc = |key: Key, at: usize, pool: usize, cursor: &mut RestoreCursor| {
+                let next = cursor.slot + 1;
                 if let Some(slot) = standing.get(&(at, pool, key)).and_then(|s| s.get(next)) {
-                    *cursor = next;
+                    cursor.slot = next;
                     return Some((at, pool, slot));
                 }
-                let loc = workers
-                    .get(&key)?
-                    .of
-                    .iter()
-                    .filter_map(|m| {
-                        let m_at = at_of(&m.load_limits).filter(|&a| (a, m.pool) > (at, pool))?;
-                        Some((m_at, m.pool, standing.get(&(m_at, m.pool, key))?.first()))
-                    })
-                    .min()?;
-                *cursor = 0;
-                Some(loc)
+                let groups = cursor.groups.get_or_insert_with(|| {
+                    let Some(of) = workers
+                        .get(&key)
+                        .map(|held| held.of.as_slice())
+                        .filter(|of| of.len() > 1)
+                    else {
+                        return Vec::new();
+                    };
+                    let mut rest = Vec::with_capacity(of.len() - 1);
+                    for m in of {
+                        #[cfg(test)]
+                        tests::staff_panics::note_restore_membership_probe();
+                        if let Some(m_at) =
+                            at_of(&m.load_limits).filter(|&a| (a, m.pool) > (at, pool))
+                        {
+                            rest.push((m_at, m.pool));
+                        }
+                    }
+                    rest.sort_unstable();
+                    rest
+                });
+                while let Some(&(next_at, next_pool)) = groups.get(cursor.group) {
+                    cursor.group += 1;
+                    if let Some(slots) = standing.get(&(next_at, next_pool, key)) {
+                        cursor.slot = 0;
+                        return Some((next_at, next_pool, slots.first()));
+                    }
+                }
+                None
             };
             let mut restorations = Vec::with_capacity(wanted.len());
             while let Some(((at, pool, slot), due)) = pending.pop_first() {

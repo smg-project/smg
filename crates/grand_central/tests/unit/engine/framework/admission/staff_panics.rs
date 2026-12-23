@@ -37,6 +37,7 @@ thread_local! {
     static RESTORE_CANDIDATE_STEP: RefCell<Option<RestoreListStep>> = const { RefCell::new(None) };
     static RESTORE_UPGRADE_STEP: RefCell<Option<RestoreListStep>> = const { RefCell::new(None) };
     static RESTORE_FALLBACK_READS: Cell<usize> = const { Cell::new(0) };
+    static RESTORE_MEMBERSHIP_PROBES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) struct WorkerReadHookGuard {
@@ -97,6 +98,14 @@ pub(in crate::engine::framework::admission) fn note_restore_fallback_slot_read()
 
 fn take_restore_fallback_slot_reads() -> usize {
     RESTORE_FALLBACK_READS.with(|count| count.replace(0))
+}
+
+pub(in crate::engine::framework::admission) fn note_restore_membership_probe() {
+    RESTORE_MEMBERSHIP_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+fn take_restore_membership_probes() -> usize {
+    RESTORE_MEMBERSHIP_PROBES.with(|count| count.replace(0))
 }
 
 pub(crate) fn on_worker_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
@@ -253,9 +262,25 @@ impl PanicFixture {
         ids: &[WorkerId],
         workers: &[Arc<dyn Worker>],
     ) -> Arc<[Arc<dyn Worker>]> {
+        self.staff_pool(limits, 0, ids, workers)
+    }
+
+    fn staff_pool(
+        &self,
+        limits: &Arc<LoadLimits>,
+        pool: usize,
+        ids: &[WorkerId],
+        workers: &[Arc<dyn Worker>],
+    ) -> Arc<[Arc<dyn Worker>]> {
         let list: Arc<[Arc<dyn Worker>]> = workers.iter().cloned().collect();
-        self.admitted
-            .staffed(limits, 0, (&list, ids, None), None, &self.clock, self.now);
+        self.admitted.staffed(
+            limits,
+            pool,
+            (&list, ids, None),
+            None,
+            &self.clock,
+            self.now,
+        );
         list
     }
 }
@@ -1327,11 +1352,15 @@ fn restore_defers_fallback_slots_until_upgrade_failure_and_advances_across_pools
     let s0 = f.staff(&f.sized_a, &ids, &make_set());
     let s1_workers = make_set();
     let _s1 = f.staff(&f.sized_a, &ids, &s1_workers);
+    // Staff pool 1 of `plain` after `sized_a` so `held.of` lists `(1, 0)` before `(0, 1)`.
+    let p_pool1_workers = make_set();
+    let p_pool1 = f.staff_pool(&f.plain, 1, &ids, &p_pool1_workers);
 
-    // Phase 1: R=4 displaced keys shared by L=5 live lists across two LoadLimits; P0 succeeds on
-    // the first upgrade and must read zero fallback slots.
+    // Phase 1: R=4 displaced keys shared by live lists across pools and LoadLimits; P0 succeeds on
+    // the first upgrade and must read zero fallback slots or membership probes.
     drop(f.staff(&f.sized_a, &ids, &make_set()));
     let _ = take_restore_fallback_slot_reads();
+    let _ = take_restore_membership_probes();
     let inspected = Arc::new(AtomicUsize::new(0));
     let inspected_cb = Arc::clone(&inspected);
     let _cand1 = on_restore_candidate(move |_| {
@@ -1350,6 +1379,7 @@ fn restore_defers_fallback_slots_until_upgrade_failure_and_advances_across_pools
     );
     drop(_cand1);
     let fallback_reads = take_restore_fallback_slot_reads();
+    let membership_probes = take_restore_membership_probes();
     assert_eq!(faults, 0);
     assert_eq!(
         inspected.load(SeqCst),
@@ -1360,6 +1390,10 @@ fn restore_defers_fallback_slots_until_upgrade_failure_and_advances_across_pools
         fallback_reads, 0,
         "restoration must not read fallback slots upfront when the first candidate succeeds"
     );
+    assert_eq!(
+        membership_probes, 0,
+        "restoration must not probe remaining memberships when the first candidate succeeds"
+    );
     {
         let kept = f.admitted.kept.lock();
         for (id, w) in ids.iter().zip(&p0_workers) {
@@ -1368,16 +1402,16 @@ fn restore_defers_fallback_slots_until_upgrade_failure_and_advances_across_pools
     }
     drop(deferred);
 
-    // Phase 2: expire P0, P1, P2 (Slots::Many on plain) and S0 (first slot of sized_a) before each
-    // upgrade so every key advances its cursor through plain and across into sized_a -> S1.
+    // Phase 2: expire P0, P1, P2 (all slots of plain pool 0) so every key advances from pool 0 to
+    // pool 1 of the same LoadLimits (`plain`), winning before the later model `sized_a`.
     drop(f.staff(&f.sized_a, &ids, &make_set()));
     let expiring = RefCell::new(vec![
         (Arc::downgrade(&p0), Some(p0)),
         (Arc::downgrade(&p1), Some(p1)),
         (Arc::downgrade(&p2), Some(p2)),
-        (Arc::downgrade(&s0), Some(s0)),
     ]);
     let _ = take_restore_fallback_slot_reads();
+    let _ = take_restore_membership_probes();
     inspected.store(0, SeqCst);
     let inspected_cb2 = Arc::clone(&inspected);
     let _cand2 = on_restore_candidate(move |_| {
@@ -1394,27 +1428,213 @@ fn restore_defers_fallback_slots_until_upgrade_failure_and_advances_across_pools
     let (deferred2, faults2) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
     drop((_cand2, _up2));
     let fallback_reads2 = take_restore_fallback_slot_reads();
+    let membership_probes2 = take_restore_membership_probes();
     assert_eq!(faults2, 0);
     assert_eq!(
         inspected.load(SeqCst),
-        5,
-        "cursor fallback must inspect only P0, P1, P2, S0, S1, never unrelated lists"
+        4,
+        "same-model pool fallback must inspect only P0, P1, P2, and plain pool 1"
     );
     assert_eq!(
-        fallback_reads2, 16,
-        "each of the 4 displaced keys should read one fallback slot per failed upgrade (4 x 4)"
+        fallback_reads2, 12,
+        "each of the 4 displaced keys should read one fallback slot per failed upgrade (4 x 3)"
+    );
+    assert_eq!(
+        membership_probes2, 12,
+        "each of the 4 displaced keys should scan its 3 memberships once on pool-0 exhaustion"
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        for (id, w) in ids.iter().zip(&p_pool1_workers) {
+            assert!(
+                kept.workers[&(*id, 0)].holds(w),
+                "pool 1 of the same LoadLimits must win before a later model"
+            );
+        }
+    }
+    drop(deferred2);
+
+    // Phase 3: expire plain pool 1 and S0 (first slot of sized_a) so every key advances across
+    // LoadLimits into sized_a -> S1.
+    drop(f.staff(&f.sized_a, &ids, &make_set()));
+    let expiring3 = RefCell::new(vec![
+        (Arc::downgrade(&p_pool1), Some(p_pool1)),
+        (Arc::downgrade(&s0), Some(s0)),
+    ]);
+    let _ = take_restore_fallback_slot_reads();
+    let _ = take_restore_membership_probes();
+    inspected.store(0, SeqCst);
+    let inspected_cb3 = Arc::clone(&inspected);
+    let _cand3 = on_restore_candidate(move |_| {
+        inspected_cb3.fetch_add(1, SeqCst);
+    });
+    let _up3 = on_restore_upgrade(move |list| {
+        for (weak, hold) in expiring3.borrow_mut().iter_mut() {
+            if list.ptr_eq(weak) {
+                drop(hold.take());
+                break;
+            }
+        }
+    });
+    let (deferred3, faults3) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(3));
+    drop((_cand3, _up3));
+    let fallback_reads3 = take_restore_fallback_slot_reads();
+    let membership_probes3 = take_restore_membership_probes();
+    assert_eq!(faults3, 0);
+    assert_eq!(
+        inspected.load(SeqCst),
+        3,
+        "cursor fallback must inspect only plain pool 1, S0, and S1, never unrelated lists"
+    );
+    assert_eq!(
+        fallback_reads3, 8,
+        "each of the 4 displaced keys should read one fallback slot per failed upgrade (4 x 2)"
+    );
+    assert_eq!(
+        membership_probes3, 8,
+        "each of the 4 displaced keys should scan its 2 remaining memberships once"
     );
     {
         let kept = f.admitted.kept.lock();
         for (id, w) in ids.iter().zip(&s1_workers) {
             assert!(
                 kept.workers[&(*id, 0)].holds(w),
-                "cursor must advance across exhausted plain slots into sized_a and restore from S1"
+                "cursor must advance from exhausted pool 1 into sized_a and restore from S1"
             );
         }
     }
-    drop(deferred2);
+    drop(deferred3);
     assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn restore_orders_remaining_membership_groups_once_across_64_expired_memberships() {
+    const GROUPS: usize = 64;
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "plain",
+        (i32::MIN, -1),
+        vec![queued_rule(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let limits: Vec<_> = (0..GROUPS)
+        .map(|i| {
+            admitted
+                .load_limits(0, &format!("group-{i}"))
+                .expect("group")
+        })
+        .collect();
+    let join_limits = admitted.load_limits(0, "group-join").expect("join");
+
+    let workers: Vec<Arc<dyn Worker>> = (0..GROUPS)
+        .map(|_| ready_worker("http://linear-probe:8000", MODEL))
+        .collect();
+    let id = worker_id(&*workers[0]);
+    let mut lists = vec![None; GROUPS];
+    // Staff in reverse order so `held.of` is unsorted relative to `(at, pool)`.
+    for i in (0..GROUPS).rev() {
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[i])]);
+        admitted.staffed(&limits[i], 0, (&list, &[id], None), None, &clock, now);
+        lists[i] = Some(list);
+    }
+
+    // Phase 1: fast path when the earliest group succeeds -> zero fallback reads or probes.
+    let displacer: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://linear-probe:8000", MODEL)]);
+    admitted.staffed(&limits[0], 0, (&displacer, &[id], None), None, &clock, now);
+    drop(displacer);
+    let _ = take_restore_fallback_slot_reads();
+    let _ = take_restore_membership_probes();
+    let (deferred1, faults1) = admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(faults1, 0);
+    assert_eq!(take_restore_fallback_slot_reads(), 0);
+    assert_eq!(
+        take_restore_membership_probes(),
+        0,
+        "first-group restoration must not probe or sort remaining memberships"
+    );
+    assert!(admitted.kept.lock().workers[&(id, 0)].holds(&workers[0]));
+    drop(deferred1);
+
+    // Phase 2: expire the first 63 of 64 single-list memberships during first placement.
+    let displacer2: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://linear-probe:8000", MODEL)]);
+    admitted.staffed(
+        &limits[0],
+        0,
+        (&displacer2, &[id], None),
+        None,
+        &clock,
+        now + Duration::from_secs(2),
+    );
+    drop(displacer2);
+    let expected_order: Vec<_> = lists
+        .iter()
+        .map(|list| Arc::downgrade(list.as_ref().expect("live list")))
+        .collect();
+    let expiring = RefCell::new(
+        lists[..GROUPS - 1]
+            .iter_mut()
+            .map(|list| {
+                let hold = list.take().expect("expiring list");
+                (Arc::downgrade(&hold), Some(hold))
+            })
+            .collect::<Vec<_>>(),
+    );
+    let visited = Rc::new(RefCell::new(Vec::new()));
+    let visited_cb = Rc::clone(&visited);
+    let _ = take_restore_fallback_slot_reads();
+    let _ = take_restore_membership_probes();
+    let _cand = on_restore_candidate(move |list| {
+        visited_cb.borrow_mut().push(list.clone());
+    });
+    let _up = on_restore_upgrade(move |list| {
+        for (weak, hold) in expiring.borrow_mut().iter_mut() {
+            if list.ptr_eq(weak) {
+                drop(hold.take());
+                break;
+            }
+        }
+    });
+    let joiner = ready_worker("http://linear-joiner:8000", MODEL);
+    let join_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&joiner)]);
+    let mut deferred2 = DeferredDrops::default();
+    let (_, faults2) = admitted.staffed_into(
+        &join_limits,
+        0,
+        (&join_list, &[worker_id(&*joiner)], None, true),
+        None,
+        (&clock, now + Duration::from_secs(3)),
+        &mut deferred2,
+    );
+    drop((_cand, _up));
+    let fallback_reads = take_restore_fallback_slot_reads();
+    let membership_probes = take_restore_membership_probes();
+    assert_eq!(faults2, 0);
+    assert_eq!(fallback_reads, GROUPS - 1);
+    assert_eq!(
+        membership_probes, GROUPS,
+        "exhausting 63 of 64 single-list memberships must probe memberships once (64), not O(M^2)"
+    );
+    let visited = visited.borrow();
+    assert_eq!(visited.len(), GROUPS);
+    for (got, want) in visited.iter().zip(&expected_order) {
+        assert!(
+            got.ptr_eq(want),
+            "fallback groups must be visited in ascending (at, pool) order"
+        );
+    }
+    assert!(
+        admitted.kept.lock().workers[&(id, 0)].holds(&workers[GROUPS - 1]),
+        "64th surviving membership must restore the displaced key"
+    );
+    drop(deferred2);
+    assert!(index_matches_bindings(&admitted));
+    drop(lists);
+    drop(join_list);
 }
 
 #[test]
