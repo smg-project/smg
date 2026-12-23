@@ -309,26 +309,9 @@ const PLANAR_MIX_MAX_CHANNELS: usize = 8;
 const S16_TO_F32_SCALE: f32 = 1.0 / 32_768.0;
 const S32_TO_F32_SCALE: f32 = 1.0 / 2_147_483_648.0;
 
-#[cfg(test)]
-mod symphonia_planar_test {
-    use std::cell::Cell;
-
-    thread_local! {
-        static DIRECT: Cell<usize> = const { Cell::new(0) };
-        static FALLBACK: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(super) fn record_direct() {
-        DIRECT.set(DIRECT.get() + 1);
-    }
-
-    pub(super) fn record_fallback() {
-        FALLBACK.set(FALLBACK.get() + 1);
-    }
-
-    pub(super) fn take() -> (usize, usize) {
-        (DIRECT.replace(0), FALLBACK.replace(0))
-    }
+#[inline(always)]
+fn plane_of_len<S: Sample>(buf: &AudioBuffer<S>, ch: usize, frames: usize) -> Option<&[S]> {
+    buf.plane(ch).filter(|p| p.len() == frames)
 }
 
 #[inline(always)]
@@ -339,25 +322,20 @@ fn append_planar_with<S: Sample>(
     mono: &mut Vec<f32>,
     to_f32: impl Fn(S) -> f32 + Copy,
 ) -> bool {
-    if frames == 0 {
-        return true;
-    }
-    if buf.num_planes() != channels || channels > PLANAR_MIX_MAX_CHANNELS {
+    if channels == 0 || buf.num_planes() != channels || channels > PLANAR_MIX_MAX_CHANNELS {
         return false;
     }
     match channels {
         1 => {
-            let Some(c0) = buf.plane(0).filter(|p| p.len() == frames) else {
+            let Some(c0) = plane_of_len(buf, 0, frames) else {
                 return false;
             };
             mono.extend(c0.iter().map(|&s| to_f32(s)));
             true
         }
         2 => {
-            let (Some(c0), Some(c1)) = (
-                buf.plane(0).filter(|p| p.len() == frames),
-                buf.plane(1).filter(|p| p.len() == frames),
-            ) else {
+            let (Some(c0), Some(c1)) = (plane_of_len(buf, 0, frames), plane_of_len(buf, 1, frames))
+            else {
                 return false;
             };
             mono.extend(
@@ -367,10 +345,10 @@ fn append_planar_with<S: Sample>(
             );
             true
         }
-        _ => {
+        3..=PLANAR_MIX_MAX_CHANNELS => {
             let mut planes: [&[S]; PLANAR_MIX_MAX_CHANNELS] = [&[]; PLANAR_MIX_MAX_CHANNELS];
             for (ch, slot) in planes[..channels].iter_mut().enumerate() {
-                let Some(plane) = buf.plane(ch).filter(|p| p.len() == frames) else {
+                let Some(plane) = plane_of_len(buf, ch, frames) else {
                     return false;
                 };
                 *slot = plane;
@@ -383,11 +361,14 @@ fn append_planar_with<S: Sample>(
             );
             true
         }
+        _ => false,
     }
 }
 
-/// Extracts mono `f32` samples directly from Symphonia's planar `F32`, `S32`, and `S16` buffers,
-/// falling back to `copy_to_slice_interleaved` + `mix_to_mono` for other formats or `> 8` channels.
+/// Caller must ensure `channels >= 1`, `interleaved_samples == audio_buf.samples_interleaved()`,
+/// `additional_samples == interleaved_samples / channels`, and `mono` has `additional_samples`
+/// reserved via `try_reserve`. Only `F32`, `S32`, and `S16` take the direct road (exact
+/// power-of-two scale without `i24` clamping or unsigned `-1.0` bias).
 fn append_symphonia_mono(
     audio_buf: &GenericAudioBufferRef<'_>,
     channels: usize,
@@ -400,7 +381,7 @@ fn append_symphonia_mono(
         GenericAudioBufferRef::F32(buf) => {
             if channels == 1 {
                 if buf.num_planes() == 1 {
-                    if let Some(c0) = buf.plane(0).filter(|p| p.len() == additional_samples) {
+                    if let Some(c0) = plane_of_len(buf, 0, additional_samples) {
                         mono.extend_from_slice(c0);
                         true
                     } else {
@@ -427,11 +408,11 @@ fn append_symphonia_mono(
     };
     if direct {
         #[cfg(test)]
-        symphonia_planar_test::record_direct();
+        tests::symphonia_planar_test::record_direct();
         return;
     }
     #[cfg(test)]
-    symphonia_planar_test::record_fallback();
+    tests::symphonia_planar_test::record_fallback();
     if channels == 1 {
         let start = mono.len();
         mono.resize(start + additional_samples, 0.0);
