@@ -1435,15 +1435,15 @@ impl Engine {
         self.shared.prefix_cache
     }
 
-    pub(crate) fn kv_incarnation(&self) -> u64 {
-        self.shared.kv_incarnation.load(Ordering::Acquire)
-    }
-
     /// Subscribing to the live channel before snapshotting the replay buffer leaves no batch
     /// between the two; the gateway dedups any overlap by `sequence_number`.
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
+        self.subscribe_kv_checked(start_seq).0
+    }
+
+    pub(crate) fn subscribe_kv_checked(&self, start_seq: u64) -> (KvEventStream, u64, bool) {
         let live_rx = self.shared.kv_tx.subscribe();
-        let (replay, min_generation) = {
+        let (replay, min_generation, inc, unreplayed) = {
             let buf = self
                 .shared
                 .kv_replay
@@ -1451,16 +1451,19 @@ impl Engine {
                 .unwrap_or_else(|p| p.into_inner());
             let first = buf.partition_point(|b| b.sequence_number <= start_seq);
             let mut items: Vec<_> = buf.range(first..).cloned().collect();
+            let inc = self.shared.kv_incarnation.load(Ordering::Acquire);
             // Emit seq 0 until a restarted rank publishes so resumes clear stale blocks.
             if self.shared.faults.restart_notice.load(Ordering::Relaxed) {
                 items.push(Arc::new(common::KvEventBatch {
                     timestamp: unix_seconds(),
                     dp_rank: Some(self.shared.dp_rank),
-                    publisher_incarnation: self.kv_incarnation(),
+                    publisher_incarnation: inc,
                     ..Default::default()
                 }));
             }
-            (items, self.shared.faults.generation.load(Ordering::Relaxed))
+            let f = &self.shared.faults;
+            let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
+            (items, f.generation.load(Ordering::Relaxed), inc, unreplayed)
         };
         let replay_stream = stream::iter(
             replay
@@ -1477,7 +1480,8 @@ impl Engine {
                 }
             }
         });
-        self.until_cut(Box::pin(replay_stream.chain(live_stream)))
+        let stream = self.until_cut(Box::pin(replay_stream.chain(live_stream)));
+        (stream, inc, unreplayed)
     }
 
     pub(crate) fn until_cut(&self, events: KvEventStream) -> KvEventStream {
@@ -3224,6 +3228,12 @@ fn ewma(prev: f64, sample: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Engine {
+        fn kv_incarnation(&self) -> u64 {
+            self.shared.kv_incarnation.load(Ordering::Acquire)
+        }
+    }
 
     #[test]
     fn a_page_of_the_records_starts_at_its_cursor_however_many_are_held() {

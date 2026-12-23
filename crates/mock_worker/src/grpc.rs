@@ -1502,11 +1502,6 @@ impl MockScheduler {
                  and --grpc-kv-events true)",
             ));
         }
-        let req = request.publisher_incarnation;
-        if req != 0 && !ranks.iter().any(|(_, r)| r.engine.kv_incarnation() == req) {
-            let msg = format!("mock-worker: incarnation {req} stale; resubscribe from zero");
-            return Err(Status::out_of_range(msg));
-        }
         if ranks.len() > 1 && request.start_sequence_number != 0 {
             // One cursor names one rank's sequence; resuming every rank at it would silently skip
             // the other ranks' batches below it, so the relay refuses it and the gateway
@@ -1521,9 +1516,19 @@ impl MockScheduler {
             .iter()
             .map(|&(index, _)| RankLoadSource::of(self, index))
             .collect();
-        let streams = ranks
+        let req = request.publisher_incarnation;
+        let subs: Vec<_> = ranks
             .into_iter()
-            .map(|(_, rank)| rank.engine.subscribe_kv(request.start_sequence_number));
+            .map(|(_, r)| r.engine.subscribe_kv_checked(request.start_sequence_number))
+            .collect();
+        if req != 0
+            && (!subs.iter().any(|(_, inc, _)| *inc == req)
+                || (subs.len() > 1 && subs.iter().any(|(_, inc, u)| *inc != req && *u)))
+        {
+            let msg = format!("mock-worker: incarnation {req} stale; resubscribe from zero");
+            return Err(Status::out_of_range(msg));
+        }
+        let streams = subs.into_iter().map(|(stream, _, _)| stream);
         Ok(with_load_records(
             sources,
             request.load_records_before_first_batch,
@@ -5294,5 +5299,146 @@ mod tests {
             r1_notice.publisher_incarnation
         );
         assert!(r2_replayed.is_some());
+    }
+
+    #[tokio::test]
+    async fn three_rank_zero_replay_rejects_tagged_resume_after_restarted_sibling_clears() {
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 3,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    kv_replay_capacity: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_193,
+        );
+        let subscribe = |incarnation: u64| {
+            service.subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: true,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: incarnation,
+            }))
+        };
+        let run_on = |id: &str, rank: i32, base: u32| {
+            let mut req = generate_request(id, Some(rank), 2);
+            req.tokenized = Some(ts::TokenizedInput {
+                input_ids: (base..base + 64).collect(),
+                ..Default::default()
+            });
+            async {
+                let _frames: Vec<_> = service
+                    .generate(Request::new(req))
+                    .await
+                    .expect("accepted")
+                    .into_inner()
+                    .collect()
+                    .await;
+            }
+        };
+        async fn next_non_load(
+            stream: &mut KvEventStream,
+            wait: Duration,
+        ) -> Option<common::KvEventBatch> {
+            tokio::time::timeout(wait, async {
+                loop {
+                    let batch = stream.next().await?.ok()?;
+                    if !batch.load.as_ref().is_some_and(|load| load.load_only) {
+                        return Some(batch);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        let mut first = subscribe(0).await.expect("initial subscribe").into_inner();
+        run_on("z0-r1-a", 1, 100).await;
+        let r1_before = next_non_load(&mut first, Duration::from_secs(5))
+            .await
+            .expect("rank 1 initial batch");
+        assert_eq!(r1_before.dp_rank, Some(1));
+        let r1_inc = r1_before.publisher_incarnation;
+        assert_ne!(r1_inc, 0);
+
+        run_on("z0-r2-a", 2, 200).await;
+        let r2_before = next_non_load(&mut first, Duration::from_secs(5))
+            .await
+            .expect("rank 2 initial batch");
+        assert_eq!(r2_before.dp_rank, Some(2));
+        let r2_inc = r2_before.publisher_incarnation;
+        assert_ne!(r2_inc, 0);
+        drop(first);
+
+        service.ranks[1].engine.restart_publisher().await;
+
+        let mut before_clear = subscribe(r2_inc)
+            .await
+            .expect("restarted rank 1 still has pending notice before clear")
+            .into_inner();
+        let notice = next_non_load(&mut before_clear, Duration::from_secs(5))
+            .await
+            .expect("pending seq-0 notice from restarted rank 1");
+        assert_eq!((notice.dp_rank, notice.sequence_number), (Some(1), 0));
+        let r1_inc_new = notice.publisher_incarnation;
+        assert_ne!(r1_inc_new, 0);
+        assert_ne!(r1_inc_new, r1_inc);
+        drop(before_clear);
+
+        let mut r1_pub = service.ranks[1].engine.subscribe_published();
+        service.ranks[1].engine.reset();
+        let cleared = tokio::time::timeout(Duration::from_secs(5), r1_pub.next())
+            .await
+            .expect("rank 1 reset published in time")
+            .expect("published stream open");
+        assert!(
+            cleared
+                .batch
+                .events
+                .iter()
+                .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))),
+            "rank 1 reset must emit a Cleared batch"
+        );
+        drop(r1_pub);
+
+        let rejected = subscribe(r2_inc)
+            .await
+            .err()
+            .expect("tagged multi-rank resume must be rejected when restarted sibling lost notice and replay");
+        assert_eq!(rejected.code(), Code::OutOfRange);
+
+        let stale = subscribe(r1_inc)
+            .await
+            .err()
+            .expect("stale rank 1 incarnation must be rejected");
+        assert_eq!(stale.code(), Code::OutOfRange);
+
+        let own = subscribe(r1_inc_new).await.expect(
+            "restarted rank 1's own new incarnation remains valid when siblings did not restart",
+        );
+        drop(own);
+
+        let mut resynced = subscribe(0)
+            .await
+            .expect("untagged resync from zero must succeed")
+            .into_inner();
+        run_on("z0-r1-b", 1, 300).await;
+        let r1_after = next_non_load(&mut resynced, Duration::from_secs(5))
+            .await
+            .expect("rank 1 post-resync live batch");
+        assert_eq!(
+            (
+                r1_after.dp_rank,
+                r1_after.sequence_number,
+                r1_after.publisher_incarnation
+            ),
+            (Some(1), 2, r1_inc_new)
+        );
     }
 }

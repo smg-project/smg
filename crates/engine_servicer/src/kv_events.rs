@@ -1057,21 +1057,18 @@ impl PayloadDigest {
 }
 
 fn next_incarnation(previous: u64) -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-
+    use std::hash::BuildHasher;
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     loop {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(seq);
-        hasher.write_u64(previous);
-        let id = hasher.finish();
+        let id = RandomState::new().hash_one((seq, previous));
         if id != 0 && id != previous {
             return id;
         }
     }
 }
 
+#[derive(Default)]
 struct GlobalState {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
@@ -1082,20 +1079,6 @@ struct GlobalState {
     failed: Option<String>,
     subscribed: usize,
     snapshot_build: Weak<SnapshotBuild>,
-}
-
-impl GlobalState {
-    fn new() -> Self {
-        Self {
-            state: LiveState::default(),
-            generation: 0,
-            incarnation: next_incarnation(0),
-            counts: RelayCounts::default(),
-            failed: None,
-            subscribed: 0,
-            snapshot_build: Weak::new(),
-        }
-    }
 }
 
 /// Lock order is strictly `global` before `ranks[0] -> ranks[1] -> ... -> ranks[N - 1]`.
@@ -1223,7 +1206,10 @@ impl RelayCore {
             )))
         };
         Self {
-            global: CachePadded(parking_lot::Mutex::new(GlobalState::new())),
+            global: CachePadded(parking_lot::Mutex::new(GlobalState {
+                incarnation: next_incarnation(0),
+                ..Default::default()
+            })),
             ranks: (0..ranks).map(make).collect(),
             event_id: CachePadded(AtomicU64::new(0)),
         }
