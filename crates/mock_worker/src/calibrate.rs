@@ -22,6 +22,7 @@ pub const MIN_DECODE_TOKENS: u32 = 4;
 pub const MAX_DECODE_BATCH: usize = 4096;
 const DECODE_PROMPT_WORDS: usize = 16;
 const BURST_JOIN_WINDOW: Duration = Duration::from_millis(1);
+const HIGH_TOKENS_PER_EVENT_NOTE_THRESHOLD: f64 = 1.1;
 
 pub type DecodeBatches = Vec<usize>;
 
@@ -70,8 +71,13 @@ pub struct CalibrateConfig {
     /// Opt-in comma-separated concurrent batch sizes for the decode sweep (at least 2 distinct values in 1..=4096).
     #[arg(long, value_name = "B1,B2,...", value_parser = parse_decode_batches)]
     pub decode_batches: Option<DecodeBatches>,
-    /// Output tokens requested per decode sweep request (must be >= 4).
-    #[arg(long, default_value_t = DEFAULT_DECODE_TOKENS, value_parser = parse_decode_tokens)]
+    /// Output tokens requested per decode sweep request (must be >= 4; requires --decode-batches).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DECODE_TOKENS,
+        value_parser = parse_decode_tokens,
+        requires = "decode_batches"
+    )]
     pub decode_tokens: u32,
     #[arg(long)]
     pub kv_capacity_tokens: Option<u64>,
@@ -484,6 +490,7 @@ struct SseStream {
     first_token: Option<Instant>,
     bursts: Vec<(Instant, u64)>,
     finish_signal: Option<Instant>,
+    saw_stop: bool,
     completion_tokens: Option<u64>,
     usage: Option<(u32, u32)>,
     saw_done: bool,
@@ -565,6 +572,9 @@ impl SseStream {
                 !matches!(reason, "error" | "abort"),
                 "stream finished with {reason}"
             );
+            if reason == "stop" {
+                self.saw_stop = true;
+            }
             self.finish_signal.get_or_insert(at);
         }
         let delta = choice.and_then(|c| c.get("delta"));
@@ -636,6 +646,12 @@ impl SseStream {
                     return Ok(DecodeStreamSample {
                         bursts: Vec::new(),
                         completion_tokens: Some(1),
+                    });
+                }
+                c @ (None | Some(0)) if self.saw_stop => {
+                    return Ok(DecodeStreamSample {
+                        bursts: Vec::new(),
+                        completion_tokens: c,
                     });
                 }
                 _ => bail!("stream produced no tokens"),
@@ -794,6 +810,18 @@ async fn stream_decode(
     .map_err(|_| anyhow!("request timed out after {}s", timeout.as_secs()))?
 }
 
+fn high_tokens_per_event_ratio(samples: &[DecodeStreamSample]) -> Option<f64> {
+    samples.iter().find_map(|s| {
+        let tokens = s.completion_tokens?;
+        let events: u64 = s.bursts.iter().map(|b| b.visible_events).sum();
+        if events == 0 {
+            return None;
+        }
+        let ratio = tokens as f64 / events as f64;
+        (ratio > HIGH_TOKENS_PER_EVENT_NOTE_THRESHOLD).then_some(ratio)
+    })
+}
+
 fn chat_body(cfg: &CalibrateConfig, prompt: String, max_tokens: u32) -> Value {
     let mut body = json!({
         "model": cfg.model, "messages": [{"role": "user", "content": prompt}],
@@ -876,6 +904,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
             decode_failure = Some(reason);
         } else {
             let mut warned_decode_usage = false;
+            let mut warned_high_ratio = false;
             let mut skip_reasons = Vec::new();
             for &batch in batches {
                 let mut ys = Vec::new();
@@ -915,7 +944,18 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                         );
                     }
                     match decode_step_ms(&samples) {
-                        Ok(ms) => ys.push(ms),
+                        Ok(ms) => {
+                            if !warned_high_ratio {
+                                if let Some(ratio) = high_tokens_per_event_ratio(&samples) {
+                                    warned_high_ratio = true;
+                                    let _ = writeln!(
+                                        log,
+                                        "note: decode batch={batch} saw {ratio:.2} completion tokens per visible event (> {HIGH_TOKENS_PER_EVENT_NOTE_THRESHOLD}); step time assumes tokens are spread evenly over visible events, so an endpoint that hides tokens (for example reasoning) reads low"
+                                    );
+                                }
+                            }
+                            ys.push(ms);
+                        }
                         Err(reason) => last_skip = Some(reason),
                     }
                 }
@@ -1524,6 +1564,69 @@ mod tests {
         assert!(one.bursts.is_empty());
         assert_eq!(one.completion_tokens, Some(1));
         assert_eq!(decode_step_ms(&[one]), Err("completion_tokens below 2"));
+
+        let one_other = decode(&[
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .expect("count=1 keeps empty sample regardless of finish_reason");
+        assert!(one_other.bursts.is_empty());
+        assert_eq!(one_other.completion_tokens, Some(1));
+        assert_eq!(
+            decode_step_ms(&[one_other]),
+            Err("completion_tokens below 2")
+        );
+
+        let no_usage_stop = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .expect("stop with no usage yields untimable empty sample");
+        assert!(no_usage_stop.bursts.is_empty());
+        assert_eq!(no_usage_stop.completion_tokens, None);
+        assert_eq!(
+            decode_step_ms(&[no_usage_stop]),
+            Err("fewer than 2 timed bursts")
+        );
+
+        let zero_stop = decode(&[
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":0}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .expect("stop with completion_tokens=0 yields untimable empty sample");
+        assert!(zero_stop.bursts.is_empty());
+        assert_eq!(zero_stop.completion_tokens, Some(0));
+        assert_eq!(
+            decode_step_ms(&[zero_stop]),
+            Err("completion_tokens below 2")
+        );
+
+        let length_empty_err = decode(&[
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .unwrap_err();
+        assert!(
+            length_empty_err
+                .to_string()
+                .contains("stream produced no tokens"),
+            "{length_empty_err:#}"
+        );
+
+        let no_reason_err = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .unwrap_err();
+        assert!(
+            no_reason_err
+                .to_string()
+                .contains("stream produced no tokens"),
+            "{no_reason_err:#}"
+        );
     }
 
     #[tokio::test]
@@ -2281,24 +2384,28 @@ mod tests {
 
     #[tokio::test]
     async fn decode_sweep_stub_handles_scripted_steps_multi_token_chunks_and_no_usage() {
-        let scripted =
-            run_with_concurrent_sse_stub(
-                |body, _| {
-                    let asked =
-                        body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
-                    let usage = format!(
-                        "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
-                        prompt_word_count(body)
-                    );
-                    let step_for = |n: usize| Duration::from_millis(if n >= 2 { 60 } else { 15 });
-                    StubPlan::stream(asked, step_for, Some(usage))
-                },
-                |port| async move {
-                    run(&decode_cli(port, "1,2", "10", "2", "3"), &mut Vec::new()).await
-                },
-            )
-            .await
-            .expect("scripted decode sweep");
+        let (scripted, scripted_log) = run_with_concurrent_sse_stub(
+            |body, _| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let usage = format!(
+                    "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
+                    prompt_word_count(body)
+                );
+                let step_for = |n: usize| Duration::from_millis(if n >= 2 { 60 } else { 15 });
+                StubPlan::stream(asked, step_for, Some(usage))
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,2", "10", "2", "3"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let scripted = scripted.expect("scripted decode sweep");
+        assert!(
+            !scripted_log.contains("completion tokens per visible event"),
+            "1:1 stream should not trigger hidden-token ratio note: {scripted_log}"
+        );
         let rows = decode_table_from_fit(&scripted);
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
@@ -2309,6 +2416,38 @@ mod tests {
                 && rows[1].1 <= 150.0
                 && rows[1].1 - rows[0].1 >= 20.0,
             "{rows:?}"
+        );
+
+        let (ratio_fit, ratio_log) = run_with_concurrent_sse_stub(
+            |body, _| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(2) as usize;
+                let usage = format!(
+                    "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
+                    prompt_word_count(body)
+                );
+                let chunks = if asked == 64 { 48 } else { asked };
+                let step_for = |_: usize| Duration::from_millis(5);
+                StubPlan::stream(chunks, step_for, Some(usage))
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,2", "64", "1", "6"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let ratio_fit = ratio_fit.expect("64 tokens over 48 events succeeds");
+        assert!(ratio_fit.decode_failure.is_none());
+        assert_eq!(
+            ratio_log
+                .matches("completion tokens per visible event")
+                .count(),
+            1,
+            "expected exactly one hidden-token ratio note: {ratio_log}"
+        );
+        assert!(
+            ratio_log.contains("decode batch=1 saw 1.33") && ratio_log.contains("hides tokens"),
+            "{ratio_log}"
         );
 
         let multi =
@@ -2663,6 +2802,44 @@ mod tests {
                 && eos_rows[1].1 - eos_rows[0].1 >= 20.0,
             "{eos_rows:?}"
         );
+
+        let no_usage_eos_seq = Arc::new(AtomicUsize::new(0));
+        let no_usage_eos_srv = Arc::clone(&no_usage_eos_seq);
+        let (no_usage_eos, no_usage_eos_log) = run_with_concurrent_sse_stub(
+            move |body, _| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
+                if asked < 4 {
+                    return StubPlan::stream(asked, |_| Duration::ZERO, None);
+                }
+                let seq = no_usage_eos_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                if seq == 4 {
+                    return StubPlan::stream(0, |_| Duration::ZERO, None);
+                }
+                let step_for = |n: usize| Duration::from_millis(if n >= 2 { 60 } else { 15 });
+                StubPlan::stream(asked, step_for, None)
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,2", "8", "2", "21"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let no_usage_eos =
+            no_usage_eos.expect("no-usage EOS-only repeat keeps earlier good repeat of batch=2");
+        assert!(
+            no_usage_eos.decode_failure.is_none(),
+            "{:?}",
+            no_usage_eos.decode_failure
+        );
+        assert!(
+            no_usage_eos_log.contains("decode batch=2 step_ms=")
+                && no_usage_eos_log.contains("repeats=1/2")
+                && no_usage_eos_log.contains("fewer than 2 timed bursts"),
+            "{no_usage_eos_log}"
+        );
+        let no_usage_eos_rows = decode_table_from_fit(&no_usage_eos);
+        assert_eq!(no_usage_eos_rows.len(), 2);
     }
 
     fn parse_cli(endpoint: &str, extra: &[&str]) -> Result<CalibrateConfig, clap::Error> {
@@ -2748,6 +2925,9 @@ mod tests {
             &["--decode-batches", "1,4097"],
             &["--decode-batches", "1,18446744073709551615"],
             &["--decode-batches", ""],
+            &["--decode-tokens", "16"],
+            &["--decode-batches", "1,2", "--decode-tokens", "0"],
+            &["--decode-batches", "1,2", "--decode-tokens", "3"],
             &["--decode-tokens", "0"],
             &["--decode-tokens", "3"],
         ] {

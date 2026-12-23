@@ -1458,29 +1458,32 @@ reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
 
 With `--decode-batches <B1,B2,...>` (at least two distinct integers in
 `1..=4096`, requiring at least two distinct `--lengths`) and `--decode-tokens
-<N>` (default `64`, minimum `4`), `calibrate` also measures the decode step time
-against batch size and writes `decode_table_vs_batch_ms` (omitting
-`decode_fit_vs_utilisation_ms` when the table is written; without
-`--decode-batches`, the decode sweep does not run and output is unchanged).
-Point `--endpoint` directly at one idle engine: behind a router over `N`
-workers, the `b` streams split across engines so each decodes roughly `b / N`
-streams while the row is still labeled `b`, and a buffering proxy that delivers
-a stream in a few large bursts yields a coarse estimate (a single burst yields
-none). For each batch size `b`, `calibrate` runs up to `--repeats` waves of `b`
-concurrent streaming requests with unique 16-word prompts (no prefix hit) and
-`max_tokens` set to `--decode-tokens`, adding up to `repeats *
-sum(decode_batches)` requests in total. For each decode stream, a chunk carrying
-a visible event opens a timed burst `(time, visible_events)`. Later chunks that
-are ready at once join it without waiting, and a chunk that becomes ready after
-one scheduler yield joins it if less than 1 ms has passed since the burst's
-stamp. Grouping is best effort: chunked frames from one server write can still
-split into bursts microseconds apart, which shifts the estimate only when the
-first burst inside the window splits (the prefill sweep reads chunk by chunk
-with a fresh timestamp per chunk and no burst draining). Because the reader
-stamps when it can take a chunk rather than when the chunk reached the socket,
-time the client spends elsewhere (other streams of a large batch or a busy host)
-counts as arrival time; over a window this shifts only the two ends. Within each
-repeat, the
+<N>` (default `64`, minimum `4`; requires `--decode-batches`), `calibrate` also
+measures the decode step time against batch size and writes
+`decode_table_vs_batch_ms` (omitting `decode_fit_vs_utilisation_ms` when the
+table is written; without `--decode-batches`, the decode sweep does not run and
+output is unchanged). Point `--endpoint` directly at one idle engine: behind a
+router over `N` workers, the `b` streams split across engines so each decodes
+roughly `b / N` streams while the row is still labeled `b`, and a buffering
+proxy that delivers a stream in a few large bursts yields a coarse estimate (a
+single burst yields none). When a decode stream reports more than `1.1`
+completion tokens per visible event, `calibrate` prints one stderr note per run
+noting that the row assumes tokens are spread evenly over visible events, so an
+endpoint that hides tokens (for example reasoning) reads low. For each batch
+size `b`, `calibrate` runs up to `--repeats` waves of `b` concurrent streaming
+requests with unique 16-word prompts (no prefix hit) and `max_tokens` set to
+`--decode-tokens`, adding up to `repeats * sum(decode_batches)` requests in
+total. For each decode stream, a chunk carrying a visible event opens a timed
+burst `(time, visible_events)`. Later chunks that are ready at once join it
+without waiting, and a chunk that becomes ready after one scheduler yield joins
+it if less than 1 ms has passed since the burst's stamp. Grouping is best
+effort: chunked frames from one server write can still split into bursts
+microseconds apart, which shifts the estimate only when the first burst inside
+the window splits (the prefill sweep reads chunk by chunk with a fresh timestamp
+per chunk and no burst draining). Because the reader stamps when it can take a
+chunk rather than when the chunk reached the socket, time the client spends
+elsewhere (other streams of a large batch or a busy host) counts as arrival
+time; over a window this shifts only the two ends. Within each repeat, the
 overlap window is `[max(first_burst), min(last_burst)]`; each stream requires at
 least two bursts inside that window (and known `completion_tokens >= 2`) and
 computes its window mean `(last_inside - first_inside) / (later_inside_events *
