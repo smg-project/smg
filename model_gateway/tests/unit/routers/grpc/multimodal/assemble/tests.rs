@@ -122,6 +122,7 @@ pub(crate) fn single_image_intermediate() -> PrecomputedMultimodalIntermediate {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
@@ -352,6 +353,7 @@ fn two_image_intermediate() -> PrecomputedMultimodalIntermediate {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
@@ -431,6 +433,7 @@ fn one_image_intermediate(
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
@@ -583,6 +586,7 @@ fn assemble_tokenspeed_v41_layouts_stay_inline_when_shm_disabled() {
             "types".to_string(),
         ],
         encoder_input_key: Some("patches".to_string()),
+        video_timestamps: None,
     };
 
     let assembled = assemble_tokenspeed_with_options(
@@ -697,6 +701,7 @@ fn a_qwen3_vl_video_batch_assembles_with_its_own_sizes_key() {
         field_layouts: spec.encoder_field_layouts_for(Modality::Video),
         keep_on_cpu_keys: spec.keep_on_cpu_keys_for(Modality::Video),
         encoder_input_key: spec.encoder_input_key_for(Modality::Video),
+        video_timestamps: None,
     };
 
     validate_precomputed_batch(&intermediate)
@@ -805,6 +810,7 @@ fn assemble_tokenspeed_splits_video_items() {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
 
     let assembled = assemble_tokenspeed(&intermediate, None, false).unwrap();
@@ -887,6 +893,7 @@ fn one_video_intermediate(
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
@@ -1017,6 +1024,7 @@ fn nemotron_audio_reaches_vllm_with_native_lengths_and_prompt_bindings() {
             field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
             keep_on_cpu_keys: spec.keep_on_cpu_keys_for(Modality::Audio),
             encoder_input_key: spec.encoder_input_key_for(Modality::Audio),
+            video_timestamps: None,
         };
         validate_precomputed_batch(&intermediate).unwrap();
         let assembled = assemble_vllm(
@@ -1111,6 +1119,7 @@ fn assemble_tokenspeed_splits_audio_items_as_bfloat16_by_default() {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
 
     let assembled = assemble_tokenspeed(&intermediate, None, false).unwrap();
@@ -1165,6 +1174,7 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let video_batch = PrecomputedMultimodalIntermediate {
         preprocessed: one_item_inputs(),
@@ -1187,6 +1197,7 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let audio_batch = PrecomputedMultimodalIntermediate {
         preprocessed: one_item_inputs(),
@@ -1212,6 +1223,7 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let intermediate =
         MultimodalIntermediate::try_new(vec![image_batch, video_batch, audio_batch]).unwrap();
@@ -1905,6 +1917,7 @@ fn a_mixed_size_batch_is_refused_by_a_worker_that_normalizes_on_device() {
             ),
             keep_on_cpu_keys: vec![],
             encoder_input_key: None,
+            video_timestamps: None,
         }
     };
     let normalizes_on_device = VllmAssembly {
@@ -1987,6 +2000,7 @@ fn deepseek_v41_images_reach_a_worker_that_normalizes_on_device_as_bytes() {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let normalizes_on_device = VllmAssembly {
         encoder_dtype: "bfloat16".into(),
@@ -2052,4 +2066,176 @@ fn sglang_assembly_honors_worker_dtype_for_all_batches() {
             assert_eq!(batch.model_specific_tensors[grid].dtype, "uint32");
         }
     }
+}
+
+fn compact_video_intermediate(
+    grid_rows: &[[i64; 3]],
+    second_per_grid: Option<Vec<f32>>,
+    video_timestamps: Option<Vec<Option<Vec<f64>>>>,
+) -> PrecomputedMultimodalIntermediate {
+    let mut model_specific = HashMap::from([(
+        "video_grid_thw".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: grid_rows.iter().flat_map(|r| r.iter().copied()).collect(),
+            shape: vec![grid_rows.len(), 3],
+        },
+    )]);
+    if let Some(spg) = second_per_grid {
+        let len = spg.len();
+        model_specific.insert(
+            "video_second_per_grid".to_string(),
+            ModelSpecificValue::Tensor {
+                data: spg,
+                shape: vec![len],
+            },
+        );
+    }
+    let total_patches: usize = grid_rows
+        .iter()
+        .map(|r| (r[0].max(0) * r[1].max(0) * r[2].max(0)) as usize)
+        .sum();
+    let counts: Vec<usize> = grid_rows
+        .iter()
+        .map(|r| ((r[0].max(1) * r[1].max(1) * r[2].max(1)) as usize).max(1))
+        .collect();
+    let clips = (0..grid_rows.len())
+        .map(|i| {
+            Arc::new(VideoClip::new(
+                vec![image::DynamicImage::new_rgb8(1, 1)],
+                bytes::Bytes::from(format!("clip-{i}")),
+                llm_multimodal::VideoSource::InlineBytes,
+                format!("video-hash-{i}"),
+            ))
+        })
+        .collect();
+    let bindings = counts
+        .iter()
+        .enumerate()
+        .map(|(item_index, &length)| PromptBinding {
+            item_index,
+            prompt_ordinal: item_index,
+            structural: PlaceholderRange {
+                offset: 10 + item_index * 100,
+                length,
+            },
+            patches: vec![],
+        })
+        .collect();
+    let rows = total_patches.max(1);
+    PrecomputedMultimodalIntermediate {
+        preprocessed: PreprocessedEncoderInputs {
+            encoder_input: ArrayD::from_shape_vec(IxDyn(&[rows, 2]), vec![1.0; rows * 2])
+                .unwrap()
+                .into(),
+            feature_token_counts: counts,
+            item_sizes: vec![(1, 1); grid_rows.len()],
+            model_specific,
+        },
+        media: MediaBatch::Videos(clips),
+        bindings,
+        placeholder_token_id: Some(151656),
+        field_layouts: EncoderFieldLayouts::new(
+            FieldLayout::flat("patches_per_video"),
+            HashMap::from([("video_grid_thw".to_string(), FieldLayout::Batched)]),
+        ),
+        keep_on_cpu_keys: vec!["video_grid_thw".to_string()],
+        encoder_input_key: None,
+        video_timestamps,
+    }
+}
+
+#[test]
+fn sglang_compact_video_timestamps_and_legacy_timing_contract() {
+    let assemble = |batch, spec| {
+        assemble_sglang_compact_batches(
+            MultimodalIntermediate::try_new(vec![batch]).unwrap(),
+            "bfloat16",
+            spec,
+            &[],
+            1024 * 1024,
+            |_| Ok(()),
+        )
+    };
+
+    // Timestamped video forwards per-clip Option<Vec<f64>> and suppresses second_per_grid_ts.
+    let timestamps = vec![Some(vec![0.25, 1.25]), None, Some(vec![0.5, 1.5, 2.5])];
+    let compact = assemble(
+        compact_video_intermediate(
+            &[[2, 2, 2], [2, 2, 2], [3, 2, 2]],
+            Some(vec![1.0, 1.0, 1.0]),
+            Some(timestamps.clone()),
+        ),
+        "qwen3_vl",
+    )
+    .expect("timestamped video batch assembles");
+    assert_eq!(compact.batches[0].video_timestamps, Some(timestamps));
+    assert_eq!(compact.batches[0].second_per_grid_ts, None);
+
+    // Non-timestamped video keeps video_timestamps=None and preserves second_per_grid_ts.
+    let legacy = assemble(
+        compact_video_intermediate(&[[2, 2, 2]], Some(vec![1.0]), None),
+        "qwen_vl",
+    )
+    .expect("non-timestamped video batch assembles");
+    assert_eq!(legacy.batches[0].video_timestamps, None);
+    assert_eq!(
+        legacy.batches[0].second_per_grid_ts,
+        Some((vec![1.0], vec![1]))
+    );
+
+    for (name, grid, timestamps, expected_err) in [
+        (
+            "clip count mismatch",
+            vec![[2, 2, 2], [2, 2, 2]],
+            vec![Some(vec![0.0, 1.0])],
+            "does not match video_grid_thw count",
+        ),
+        (
+            "grid_t mismatch",
+            vec![[2, 2, 2]],
+            vec![Some(vec![0.0, 1.0, 2.0])],
+            "does not match grid_t",
+        ),
+        (
+            "non-positive grid_t",
+            vec![[0, 2, 2]],
+            vec![Some(vec![])],
+            "invalid video_grid_thw temporal size",
+        ),
+        (
+            "nan timestamp",
+            vec![[2, 2, 2]],
+            vec![Some(vec![0.0, f64::NAN])],
+            "non-finite value",
+        ),
+        (
+            "infinite timestamp",
+            vec![[2, 2, 2]],
+            vec![Some(vec![0.0, f64::INFINITY])],
+            "non-finite value",
+        ),
+    ] {
+        let err = assemble(
+            compact_video_intermediate(&grid, None, Some(timestamps)),
+            "qwen3_vl",
+        )
+        .expect_err(name);
+        assert!(err.to_string().contains(expected_err), "{name}: {err:#}");
+    }
+
+    let mut image = single_image_intermediate();
+    image.preprocessed.model_specific.insert(
+        "image_grid_thw".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: vec![1, 2, 2],
+            shape: vec![1, 3],
+        },
+    );
+    image.video_timestamps = Some(vec![Some(vec![0.0])]);
+    let err = assemble(image, "qwen3_vl").expect_err("non-video batch rejected");
+    assert!(
+        err.to_string()
+            .contains("non-video batch cannot carry video_timestamps"),
+        "{err:#}"
+    );
 }

@@ -14,7 +14,7 @@ use std::{
 };
 
 #[cfg(feature = "follower")]
-use crate::engine::decision::LimitAmount;
+use crate::engine::{decision::LimitAmount, RefusalBlock};
 #[cfg(feature = "in-process")]
 use crate::{
     engine::view::Session,
@@ -79,6 +79,7 @@ struct Linked<D> {
     link: Link,
     /// Zero where the answer stated none.
     would_refuse: i32,
+    refusal: Option<RefusalBlock>,
     session: u64,
     host: Option<D>,
     out: bool,
@@ -1007,14 +1008,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         asks: wire::Asks,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
     ) -> Result<Self, DecisionUnavailable> {
-        let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later)| {
-            beside(encode.as_ref(), &decided.decision).map(|()| (decided, later))
+        let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later, refusal)| {
+            beside(encode.as_ref(), &decided.decision).map(|()| (decided, later, refusal))
         });
         match read {
-            Ok((decided, later)) => Ok(Self::hold(
+            Ok((decided, later, refusal)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
+                    refusal,
                     session,
                     host: None,
                     out: false,
@@ -1042,6 +1044,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
         match &self.arm {
             Arm::Link(linked) => wire::limit_amount(linked.would_refuse),
+            Arm::Engine { .. } => None,
+        }
+    }
+
+    pub(crate) fn refusal_block(&self) -> Option<RefusalBlock> {
+        match &self.arm {
+            Arm::Link(linked) => linked.refusal.clone(),
             Arm::Engine { .. } => None,
         }
     }
@@ -1175,7 +1184,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 #[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
     NotSent,
-    Kept(Option<Decision>),
+    Kept(Option<(Decision, Option<RefusalBlock>)>),
     Lost,
     Picked(DecideOutcome),
 }
@@ -1201,8 +1210,8 @@ impl DecodeAnswer {
             Err(DecisionUnavailable::Late | DecisionUnavailable::Ended) => return Self::Lost,
         };
         match wire::decided_asking(&told, now, wire::Asks::DecodeOf(lease.0)) {
-            Ok((decided, _)) if decided.lease.is_some() => Self::Picked(decided),
-            Ok((decided, _)) => Self::Kept(Some(decided.decision)),
+            Ok((decided, _, _)) if decided.lease.is_some() => Self::Picked(decided),
+            Ok((decided, _, refusal)) => Self::Kept(Some((decided.decision, refusal))),
             Err(_) => {
                 let released = Said::Released(Some(Side::Decode), ReleaseReason::LateDecision);
                 link.queue_frame(wire::frame(lease, Side::Decode, released));

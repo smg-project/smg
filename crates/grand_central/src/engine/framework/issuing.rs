@@ -859,7 +859,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
+    fn membership_sessions(&self, change: &Membership<'_>) {
         match change {
             // The pins of a worker that left stand for the absence's time: its key may be
             // registered again.
@@ -872,7 +872,46 @@ impl Engine {
             Membership::Snapshot(workers) => self.sessions.returned_all(workers),
             _ => {}
         }
+    }
+
+    pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
+        self.membership_sessions(change);
         self.membership_stages_at(change, now);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn membership_non_keepers_heard_at(
+        &self,
+        change: &Membership<'_>,
+        now: &dyn Fn() -> u64,
+    ) {
+        self.membership_sessions(change);
+        for credit in &self.sent_credits {
+            credit.membership_at(change, now);
+        }
+        if let Some(admitted) = &self.admitted {
+            admitted.membership(change);
+        }
+        for (at, profile) in self.profiles.iter().enumerate() {
+            for (stage, w) in profile.scorers.iter().enumerate() {
+                if !self
+                    .keepers
+                    .contains(&StagePlace::Scorer { profile: at, stage })
+                {
+                    w.scorer.on_membership(change);
+                }
+            }
+            if !self.keepers.contains(&StagePlace::Picker { profile: at }) {
+                profile.picker.on_membership(change);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn membership_keepers(&self, change: &Membership<'_>) {
+        for keeper in &self.keepers {
+            keeper.stage(&self.profiles).on_membership(change);
+        }
     }
 }
 

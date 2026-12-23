@@ -9,6 +9,7 @@ import logging
 import math
 import mmap
 import os
+import struct
 import sys
 import threading
 import time
@@ -147,8 +148,50 @@ def _open_shm_mmap(name, nbytes):
         os.close(fd)
 
 
+def _validate_video_timestamps(raw_timestamps, grid_rows):
+    """Validate per-video temporal-group timestamps against ``video_grid_thw`` rows."""
+    if not isinstance(raw_timestamps, list) or len(raw_timestamps) != len(grid_rows):
+        raise ValueError("invalid Rust video_timestamps layout")
+    validated = []
+    for clip_timestamps, row in zip(raw_timestamps, grid_rows):
+        grid_t = int(row[0])
+        if grid_t <= 0:
+            raise ValueError("invalid Rust video_timestamps temporal length")
+        if clip_timestamps is None:
+            validated.append(None)
+            continue
+        if not isinstance(clip_timestamps, list) or len(clip_timestamps) != grid_t:
+            raise ValueError("invalid Rust video_timestamps temporal length")
+        normalized = []
+        for ts in clip_timestamps:
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                raise ValueError("invalid Rust video_timestamps value")
+            normalized.append(float(ts))
+        validated.append(normalized)
+    return validated
+
+
+def _update_hasher_video_timestamps(hasher, video_timestamps, *, present=False):
+    """Mix optional per-video float64 timestamps into an item identity digest."""
+    if not present and video_timestamps is None:
+        return
+    if video_timestamps is None:
+        hasher.update(b"vts-none\0")
+        return
+    packed = struct.pack(f"<{len(video_timestamps)}d", *video_timestamps)
+    hasher.update(b"vts\0")
+    hasher.update(len(packed).to_bytes(4, "little"))
+    hasher.update(packed)
+
+
 def _derive_item_key_from_rust_hash(
-    stable_ns, modality_name, rust_hash_hex, grid_row, second_per_grid=None
+    stable_ns,
+    modality_name,
+    rust_hash_hex,
+    grid_row,
+    second_per_grid=None,
+    video_timestamps=None,
+    video_timestamps_present=False,
 ):
     """Derive a deterministic 32-byte item key from Rust's raw-content BLAKE3 hash (<1 us)."""
     import torch
@@ -168,6 +211,7 @@ def _derive_item_key_from_rust_hash(
         hasher.update(spg_bytes)
     else:
         hasher.update(b"\x00\x00\x00\x00")
+    _update_hasher_video_timestamps(hasher, video_timestamps, present=video_timestamps_present)
     return hasher.digest()
 
 
@@ -206,7 +250,15 @@ def _build_stable_identity_namespace(encoder, processor_contract):
     return hashlib.sha256(payload).digest()
 
 
-def _hash_materialized_item(stable_ns, modality_name, pixel_slice, grid_row, second_per_grid=None):
+def _hash_materialized_item(
+    stable_ns,
+    modality_name,
+    pixel_slice,
+    grid_row,
+    second_per_grid=None,
+    video_timestamps=None,
+    video_timestamps_present=False,
+):
     """Compute a deterministic 32-byte content digest from preprocessed item features."""
     import torch
 
@@ -227,17 +279,27 @@ def _hash_materialized_item(stable_ns, modality_name, pixel_slice, grid_row, sec
         hasher.update(spg_bytes)
     else:
         hasher.update(b"\x00\x00\x00\x00")
+    _update_hasher_video_timestamps(hasher, video_timestamps, present=video_timestamps_present)
     hasher.update(memoryview(flat.view(torch.uint8).numpy()))
     return hasher.digest()
 
 
-def _hash_batch_items(stable_ns, modality, pixel, grid_rows, get_num_patches, spg_tensor=None):
+def _hash_batch_items(
+    stable_ns,
+    modality,
+    pixel,
+    grid_rows,
+    get_num_patches,
+    spg_tensor=None,
+    video_timestamps=None,
+):
     """Hash every item slice in a materialized batch; return None if shapes mismatch."""
     if pixel.ndim == 0:
         return None
     total_patches = int(pixel.shape[0])
     offset = 0
     keys = []
+    vts_present = video_timestamps is not None
     for row_idx, row in enumerate(grid_rows):
         patches = int(get_num_patches(row, modality))
         if patches <= 0 or offset + patches > total_patches:
@@ -249,9 +311,16 @@ def _hash_batch_items(stable_ns, modality, pixel, grid_rows, get_num_patches, sp
                 if len(spg_tensor) == len(grid_rows)
                 else spg_tensor
             )
+        item_ts = video_timestamps[row_idx] if vts_present else None
         keys.append(
             _hash_materialized_item(
-                stable_ns, modality.name, pixel[offset : offset + patches], row, item_spg
+                stable_ns,
+                modality.name,
+                pixel[offset : offset + patches],
+                row,
+                item_spg,
+                item_ts,
+                vts_present,
             )
         )
         offset += patches
@@ -341,10 +410,12 @@ class RustPreprocessorBridge:
         )
         need_legacy_keys = self.identity_sink is not None or self._item_cache_enabled
         pixels, grids, counts, items_per_req, second_per_grids, all_keys = [], [], [], [], [], []
+        video_timestamps_all = []
         pinned_embs = []
         pixel_item_indices = []
         has_cache_hit = False
         has_second_per_grid = None
+        has_video_timestamps = None
         all_keys_valid = True
         total_item_offset = 0
         sg = None
@@ -422,12 +493,21 @@ class RustPreprocessorBridge:
                     if grid.dtype != torch.int64 or grid.ndim != 2 or grid.shape[1] != 3:
                         raise ValueError("invalid Rust media grid")
                     spg_tensor = None
+                    batch_video_timestamps = None
+                    raw_video_timestamps = batch.get("video_timestamps")
                     if is_video:
                         batch_spg = batch.get("second_per_grid_ts")
                         batch_has_spg = batch_spg is not None
+                        batch_has_vts = raw_video_timestamps is not None
+                        if batch_has_spg and batch_has_vts:
+                            raise ValueError("conflicting Rust video timing metadata")
                         if has_second_per_grid is None:
                             has_second_per_grid = batch_has_spg
                         elif batch_has_spg != has_second_per_grid:
+                            raise ValueError("inconsistent Rust video timing metadata")
+                        if has_video_timestamps is None:
+                            has_video_timestamps = batch_has_vts
+                        elif batch_has_vts != has_video_timestamps:
                             raise ValueError("inconsistent Rust video timing metadata")
                         if batch_has_spg:
                             spg_shape = batch.get("second_per_grid_shape") or [len(batch_spg)]
@@ -435,6 +515,13 @@ class RustPreprocessorBridge:
                                 spg_shape
                             )
                             second_per_grids.append(spg_tensor)
+                        if batch_has_vts:
+                            batch_video_timestamps = _validate_video_timestamps(
+                                raw_video_timestamps, grid_rows
+                            )
+                            video_timestamps_all.extend(batch_video_timestamps)
+                    elif raw_video_timestamps is not None:
+                        raise ValueError("video_timestamps metadata is supported for videos only")
                     counts.extend(
                         self._batch_token_counts_from_lengths(
                             batch["placeholder_lengths"], grid, modality, is_video
@@ -450,6 +537,11 @@ class RustPreprocessorBridge:
                                     if len(spg_tensor) == len(grid_rows)
                                     else spg_tensor
                                 )
+                            item_ts = (
+                                batch_video_timestamps[row_idx]
+                                if batch_video_timestamps is not None
+                                else None
+                            )
                             req_keys.append(
                                 _derive_item_key_from_rust_hash(
                                     self.stable_identity_ns,
@@ -457,6 +549,8 @@ class RustPreprocessorBridge:
                                     rust_hash,
                                     row,
                                     item_spg,
+                                    item_ts,
+                                    batch_video_timestamps is not None,
                                 )
                             )
                     elif req_keys_valid and need_legacy_keys:
@@ -467,6 +561,7 @@ class RustPreprocessorBridge:
                             grid_rows,
                             get_patches,
                             spg_tensor,
+                            batch_video_timestamps,
                         )
                         if batch_keys is None:
                             req_keys_valid = False
@@ -523,6 +618,10 @@ class RustPreprocessorBridge:
                         has_second_per_grid = batch_has_spg
                     elif batch_has_spg != has_second_per_grid:
                         raise ValueError("inconsistent Rust video timing metadata")
+                    if has_video_timestamps is None:
+                        has_video_timestamps = False
+                    elif has_video_timestamps:
+                        raise ValueError("inconsistent Rust video timing metadata")
                     if batch_has_spg:
                         spg_tensor = _tensor(batch.model_specific_tensors["video_second_per_grid"])
                         second_per_grids.append(spg_tensor)
@@ -569,6 +668,8 @@ class RustPreprocessorBridge:
                 if len(second_per_grids) == 1
                 else torch.cat(second_per_grids, dim=0)
             )
+        if video_timestamps_all:
+            mm_inputs["video_timestamps"] = video_timestamps_all
         result = EncoderPreprocessResult(mm_inputs=mm_inputs, grid_thw=grid, token_counts=counts)
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
