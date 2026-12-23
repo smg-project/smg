@@ -1,7 +1,7 @@
 //! Never file a lease for a request a guard counts on that object: it would count twice.
 
 #[cfg(feature = "controller")]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
@@ -18,26 +18,49 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct IdleWake {
     pub(crate) armed: AtomicUsize,
+    pub(crate) uncounted: AtomicUsize,
+    pub(crate) rescan: AtomicBool,
+    pub(crate) booked: parking_lot::Mutex<rustc_hash::FxHashSet<WorkerId>>,
     pub(crate) wake: Notify,
+}
+
+#[cfg(feature = "controller")]
+impl IdleWake {
+    pub(crate) fn ask_rescan(&self) {
+        self.rescan.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
 }
 
 /// A lease retains its booking handle until it ends, so it frees the same count even after removal;
 /// a replacement that inherits the running state shares that count.
 pub(super) struct ObjectCount(
     pub(super) Arc<dyn Worker>,
+    #[cfg(feature = "controller")] WorkerId,
     #[cfg(feature = "controller")] Arc<IdleWake>,
 );
 
 impl HostCount for ObjectCount {
     fn booked(&self) {
         self.0.increment_load();
+        #[cfg(feature = "controller")]
+        if self.2.uncounted.load(Ordering::SeqCst) != 0
+            && self.0.status() == smg_worker::worker::WorkerStatus::Draining
+        {
+            let mut booked = self.2.booked.lock();
+            if self.2.uncounted.load(Ordering::Relaxed) != 0 && booked.insert(self.1) {
+                self.2.armed.fetch_add(1, Ordering::SeqCst);
+                drop(booked);
+                self.2.wake.notify_one();
+            }
+        }
     }
 
     fn freed(&self) {
         self.0.decrement_load();
         #[cfg(feature = "controller")]
-        if self.1.armed.load(Ordering::SeqCst) != 0 && self.0.load() == 0 {
-            self.1.wake.notify_one();
+        if self.2.armed.load(Ordering::SeqCst) != 0 && self.0.load() == 0 {
+            self.2.wake.notify_one();
         }
     }
 
@@ -55,11 +78,13 @@ impl HostCount for ObjectCount {
 impl<G: Generation> Objects<G> {
     #[cfg_attr(
         not(feature = "controller"),
-        expect(clippy::unused_self, reason = "controller passes its idle wake")
+        expect(clippy::unused_self, unused_variables, reason = "controller")
     )]
-    pub(super) fn host_count(&self, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
+    pub(super) fn host_count(&self, id: WorkerId, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
         Arc::new(ObjectCount(
             Arc::clone(object),
+            #[cfg(feature = "controller")]
+            id,
             #[cfg(feature = "controller")]
             Arc::clone(&self.idle),
         ))
@@ -75,11 +100,8 @@ impl<G: Generation> Objects<G> {
 
     #[cfg(feature = "controller")]
     pub(crate) fn load_of(&self, row: WorkerId) -> usize {
-        self.held
-            .read()
-            .objects
-            .get(&row)
-            .map_or(0, |(_, l)| l.count.0.load())
+        let h = self.held.read();
+        h.objects.get(&row).map_or(0, |(_, l)| l.count.0.load())
     }
 
     #[cfg(feature = "controller")]

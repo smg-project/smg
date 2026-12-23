@@ -406,7 +406,7 @@ impl<G: Generation> Objects<G> {
         #[cfg(feature = "in-process")]
         let stated = self.stated_of(&standing.remainder, object.as_ref());
         let laid = Laid {
-            count: self.host_count(&object),
+            count: self.host_count(row, &object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
             #[cfg(feature = "in-process")]

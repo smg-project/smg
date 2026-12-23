@@ -10,7 +10,14 @@ use smg_worker::worker::HealthCheckConfig;
 use tokio::{sync::watch, task::JoinSet, time};
 
 use super::*;
-use crate::{service::controller::replication::standby::Follower, tests::logs::CapturedLogs};
+use crate::{
+    service::{
+        controller::{hello_pages, replication::standby::Follower},
+        protocol::PAGED_FROM,
+    },
+    store::Hand,
+    tests::logs::CapturedLogs,
+};
 
 fn drain_request(row: &proto::WorkerRow) -> proto::DeregisterWorkerRequest {
     proto::DeregisterWorkerRequest {
@@ -823,6 +830,7 @@ fn active_leases_reads_authoritative_counter_during_object_rebuild() {
     let (holds, held) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     let observed = thread::scope(|scope| {
+        let release = release;
         let registry = door.objects.registry();
         let revision = before.revision();
         let obj_id_ref = &obj_id;
@@ -864,4 +872,435 @@ fn active_leases_reads_authoritative_counter_during_object_rebuild() {
         observed, 1,
         "active_leases must stay non-zero while an object rebuild stands between its two writes"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_drains_drops_role_watch_guard_before_leading_and_rearm() {
+    let (_store, door) = door();
+    let door = Arc::new(door);
+    let (led, led_rx) = watch::channel(Some(TERM));
+    let (stop, stopped) = watch::channel(false);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        if entered_rx.recv().is_ok() {
+            led.send_if_modified(|_| false);
+            let _ = done_tx.send(());
+        }
+    });
+    let checked = AtomicBool::new(false);
+    let leading = move || {
+        if !checked.swap(true, Ordering::SeqCst) {
+            entered_tx.send(()).expect("writer waits");
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+                "role watch read guard must not be held across leading() and rearm_drains()"
+            );
+        }
+        Ok(TERM)
+    };
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        door.run_drains(Principal::replica("controller-0"), leading, led_rx, stopped)
+            .await;
+    });
+    settle_task().await;
+    stop.send_replace(true);
+    let result = tasks.join_next().await.expect("drain task spawned");
+    writer.join().expect("writer thread finished");
+    result.expect("drain task ended without holding role watch guard");
+}
+
+#[tokio::test(start_paused = true)]
+async fn overtaken_replicated_drain_after_promotion_scan_is_rearmed_and_removed() {
+    let (leader_store, leader_log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    MemoryStore::set_term(leader_store.as_ref(), TERM);
+    let leader_objects = holder(&leader_store);
+    let leader_door = MembershipCalls::based(
+        Arc::clone(&leader_store),
+        Arc::clone(&leader_log),
+        0,
+        Arc::clone(&leader_objects),
+    );
+
+    let (standby_store, standby_log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let standby_objects = holder(&standby_store);
+    let follower = Follower::new(
+        Arc::clone(&standby_store),
+        Arc::clone(&standby_log),
+        Arc::clone(&standby_objects),
+    );
+    let standby_door = Arc::new(MembershipCalls::based(
+        Arc::clone(&standby_store),
+        Arc::clone(&standby_log),
+        0,
+        Arc::clone(&standby_objects),
+    ));
+
+    let row = row_of(
+        &leader_door
+            .register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
+            .expect("registered"),
+    );
+    leader_door
+        .deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+
+    let mut entries = Vec::new();
+    leader_log
+        .read(leader_log.first().expect("first"), 64, &mut entries)
+        .expect("log read");
+    let drain_entry = entries.pop().expect("drain entry");
+    for entry in entries {
+        let batch = proto::ReplicationBatch {
+            first_seq: entry.at.seq,
+            term: entry.at.term,
+            events: vec![super::super::worker_wire::replication(&entry)],
+            resync_required: false,
+            snapshot: None,
+            head_seq: entry.at.seq,
+            acquired_at_micros: 0,
+            acquired_by: String::new(),
+            acquired_term: 0,
+        };
+        follower
+            .apply(&batch, time::Instant::now().into_std())
+            .expect("standby applies prefix");
+    }
+    assert_eq!(
+        standby_objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Ready)
+    );
+
+    let term = Arc::new(AtomicU64::new(0));
+    let runner = DrainRunner::start(&standby_door, &term);
+    settle_task().await;
+
+    let adopting = standby_log
+        .adopt(drain_entry.at)
+        .expect("adopt before promotion");
+
+    MemoryStore::set_term(standby_store.as_ref(), TERM + 1);
+    runner.set_term(TERM + 1);
+    settle_task().await;
+    assert_eq!(
+        standby_objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Ready)
+    );
+
+    let Some(proto::replication_event::Event::Membership(told)) =
+        super::super::worker_wire::replication(&drain_entry).event
+    else {
+        panic!("expected membership event");
+    };
+    let (epoch, change, maybe_row) =
+        super::super::worker_wire::told_change(&told, time::Instant::now().into_std())
+            .expect("decoded membership event");
+    assert!(
+        standby_objects.follow_at(&standby_store, drain_entry.at, epoch, change, maybe_row),
+        "overtaken drain lands under the new leader term"
+    );
+    assert!(!adopting.landed(), "adoption was overtaken by promotion");
+    assert_eq!(
+        standby_objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining)
+    );
+    settle_task().await;
+
+    time::advance(super::super::DEFAULT_DRAIN_DEADLINE).await;
+    settle_task().await;
+    assert_eq!(
+        standby_objects.read_row_under(URL),
+        None,
+        "overtaken replicated drain must be re-armed and removed after promotion"
+    );
+
+    runner.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn promoted_standby_counts_hello_restored_leases_without_extending_deadline() {
+    let (leader_store, leader_log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    MemoryStore::set_term(leader_store.as_ref(), TERM);
+    let leader_objects = holder(&leader_store);
+    let leader_door = MembershipCalls::based(
+        Arc::clone(&leader_store),
+        Arc::clone(&leader_log),
+        0,
+        Arc::clone(&leader_objects),
+    );
+
+    let (standby_store, standby_log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let standby_objects = holder(&standby_store);
+    let follower = Follower::new(
+        Arc::clone(&standby_store),
+        Arc::clone(&standby_log),
+        Arc::clone(&standby_objects),
+    );
+    let standby_door = Arc::new(MembershipCalls::based(
+        Arc::clone(&standby_store),
+        Arc::clone(&standby_log),
+        0,
+        Arc::clone(&standby_objects),
+    ));
+
+    let finish_spec = proto::WorkerSpec {
+        drain_settle_secs: Some(10),
+        ..unchecked(URL)
+    };
+    let finish_row = row_of(
+        &leader_door
+            .register(&operator(), under(TERM), &ask(finish_spec, Mode::Add))
+            .expect("registered"),
+    );
+    let stalled_url = "grpc://10.0.0.6:8000";
+    let stalled_spec = proto::WorkerSpec {
+        drain_settle_secs: Some(5),
+        ..unchecked(stalled_url)
+    };
+    let stalled_row = row_of(
+        &leader_door
+            .register(&operator(), under(TERM), &ask(stalled_spec, Mode::Add))
+            .expect("registered"),
+    );
+    leader_door
+        .deregister(&operator(), under(TERM), &drain_request(&finish_row))
+        .expect("draining finish worker");
+    leader_door
+        .deregister(&operator(), under(TERM), &drain_request(&stalled_row))
+        .expect("draining stalled worker");
+
+    let mut entries = Vec::new();
+    leader_log
+        .read(leader_log.first().expect("first"), 64, &mut entries)
+        .expect("log read");
+    for entry in entries {
+        let batch = proto::ReplicationBatch {
+            first_seq: entry.at.seq,
+            term: entry.at.term,
+            events: vec![super::super::worker_wire::replication(&entry)],
+            resync_required: false,
+            snapshot: None,
+            head_seq: entry.at.seq,
+            acquired_at_micros: 0,
+            acquired_by: String::new(),
+            acquired_term: 0,
+        };
+        follower
+            .apply(&batch, time::Instant::now().into_std())
+            .expect("standby applies batch");
+    }
+
+    let term = Arc::new(AtomicU64::new(0));
+    let runner = DrainRunner::start(&standby_door, &term);
+    settle_task().await;
+
+    MemoryStore::set_term(standby_store.as_ref(), TERM + 1);
+    runner.set_term(TERM + 1);
+    settle_task().await;
+
+    time::advance(Duration::from_secs(2)).await;
+    settle_task().await;
+
+    let lease_finish = (TERM << LeaseId::MINTED_UNDER) | 1;
+    let lease_stalled = (TERM << LeaseId::MINTED_UNDER) | 2;
+    let assertion = |lease_id, worker_id| proto::LeaseAssertion {
+        lease: Some(proto::Lease {
+            id: lease_id,
+            kind: proto::LeaseKind::Credit as i32,
+            side: proto::Side::Single as i32,
+            term: TERM,
+            ..Default::default()
+        }),
+        worker_id,
+        dispatched: true,
+        ..Default::default()
+    };
+    let hello = proto::Hello {
+        lease_count: 2,
+        ..Default::default()
+    };
+    let mut pages = hello_pages::Pages::counted(&hello, PAGED_FROM)
+        .expect("valid hello")
+        .expect("paged hello");
+    pages
+        .page(&proto::HelloPage {
+            leases: vec![
+                assertion(lease_finish, finish_row.id),
+                assertion(lease_stalled, stalled_row.id),
+            ],
+            last: true,
+            ..Default::default()
+        })
+        .expect("valid page");
+    let listed = |id, rank| standby_objects.lists_rank(id, rank);
+    let hand = Hand::new(GatewayId(1));
+    let now = time::Instant::now().into_std();
+    let mut restored = 0;
+    for step in pages.steps() {
+        restored += hello_pages::restore(&standby_store, &hand, listed, step, now);
+    }
+    assert_eq!(restored, 2);
+    assert_eq!(standby_door.active_leases(WorkerId(finish_row.id)), 1);
+    assert_eq!(standby_door.active_leases(WorkerId(stalled_row.id)), 1);
+
+    time::advance(Duration::from_secs(1)).await;
+    complete_lease(
+        &standby_store,
+        WorkerId(finish_row.id),
+        LeaseId(lease_finish),
+    );
+    settle_task().await;
+    assert_eq!(
+        standby_objects.read_row_under(URL),
+        None,
+        "completing Hello-restored lease must remove draining worker immediately"
+    );
+
+    time::advance(Duration::from_secs(1)).await;
+    settle_task().await;
+    assert_eq!(
+        standby_objects
+            .read_row_under(stalled_url)
+            .map(|r| r.status),
+        Some(WorkerStatus::Draining)
+    );
+
+    time::advance(Duration::from_secs(1)).await;
+    settle_task().await;
+    assert_eq!(
+        standby_objects.read_row_under(stalled_url),
+        None,
+        "Hello-restored lease must not extend the original drain deadline"
+    );
+
+    runner.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_lease_completing_during_drain_publication_still_removes_immediately() {
+    let log = Arc::new(replication::Log::new(16).on_watched(|| {
+        let next = BEHIND.with(|held| held.borrow_mut().take());
+        if let Some(write) = next {
+            write();
+        }
+    }));
+    let store = Arc::new(MemoryStore::journaled(log.clone()));
+    MemoryStore::set_term(store.as_ref(), TERM);
+    let door = Arc::new(MembershipCalls::based(
+        Arc::clone(&store),
+        log,
+        0,
+        holder(&store),
+    ));
+    let term = Arc::new(AtomicU64::new(TERM));
+    let runner = DrainRunner::start(&door, &term);
+
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let id = WorkerId(row.id);
+    let lease = issue_lease(&store, id, 1, TERM);
+
+    let hook_store = Arc::clone(&store);
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_ran);
+    BEHIND.set(Some(Box::new(move || {
+        complete_lease(&hook_store, id, lease);
+        hook_flag.store(true, Ordering::SeqCst);
+    })));
+    door.deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+    assert!(hook_ran.load(Ordering::SeqCst), "journal release hook ran");
+    assert_eq!(door.active_leases(id), 0);
+
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "a busy drain whose last lease completed during publication must remove immediately"
+    );
+
+    runner.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn temporary_fence_closure_preserves_drain_deadline_and_counted_state() {
+    let (store, door) = door();
+    let door = Arc::new(door);
+    let term = Arc::new(AtomicU64::new(TERM));
+    let runner = DrainRunner::start(&door, &term);
+
+    let deadline_spec = proto::WorkerSpec {
+        drain_settle_secs: Some(10),
+        ..unchecked(URL)
+    };
+    let deadline_row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(deadline_spec, Mode::Add))
+            .expect("registered"),
+    );
+    let busy_url = "grpc://10.0.0.6:8000";
+    let busy_spec = proto::WorkerSpec {
+        drain_settle_secs: Some(10),
+        ..unchecked(busy_url)
+    };
+    let busy_row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(busy_spec, Mode::Add))
+            .expect("registered"),
+    );
+    let lease_b = issue_lease(&store, WorkerId(busy_row.id), 1, TERM);
+
+    door.deregister(&operator(), under(TERM), &drain_request(&deadline_row))
+        .expect("draining deadline worker");
+    door.deregister(&operator(), under(TERM), &drain_request(&busy_row))
+        .expect("draining busy worker");
+    settle_task().await;
+
+    time::advance(Duration::from_secs(4)).await;
+    settle_task().await;
+
+    runner.set_term(0);
+    settle_task().await;
+
+    complete_lease(&store, WorkerId(busy_row.id), lease_b);
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(busy_url).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "closed fence must block removal"
+    );
+
+    time::advance(Duration::from_secs(2)).await;
+    runner.set_term(TERM);
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(busy_url),
+        None,
+        "reopening the same term must preserve counted state and remove completed drain immediately"
+    );
+
+    time::advance(Duration::from_secs(3)).await;
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining)
+    );
+
+    time::advance(Duration::from_secs(1)).await;
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "reopening the same term must preserve the original drain deadline"
+    );
+
+    runner.stop().await;
 }
