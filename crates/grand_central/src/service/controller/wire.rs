@@ -25,6 +25,7 @@ use crate::{
             Constraints, HashKind, Header, Identity, MediaCounts, ModelFingerprint, Phase,
             RequestFacts, Session, WireModes, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
+        RefusalBlock,
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
@@ -561,6 +562,7 @@ pub(crate) enum Decided {
         /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
         would_refuse: Option<LimitAmount>,
+        refusal: Option<RefusalBlock>,
     },
     Frame(proto::DecideAnswer),
 }
@@ -579,11 +581,13 @@ pub(crate) fn decided(
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
     would_refuse: Option<LimitAmount>,
+    refusal: Option<&RefusalBlock>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
     if would_refuse.is_some() {
         decision.would_refuse = limit_amount(would_refuse).into();
     }
+    decision.refusal = refusal.map(|b| Box::new(refusal_block(b)));
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -679,6 +683,21 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         outcome: Some(outcome),
         trace: Some(decision.trace().wire()),
         would_refuse: proto::LimitAmount::Unspecified.into(),
+        refusal: None,
+    }
+}
+
+fn refusal_block(block: &RefusalBlock) -> proto::RefusalBlock {
+    let pair = |(k, v): &(http::HeaderName, http::HeaderValue)| {
+        Some(proto::RefusalHeader {
+            name: k.as_str().into(),
+            value: v.to_str().ok()?.into(),
+        })
+    };
+    let headers = block.headers().iter().filter_map(pair).collect();
+    proto::RefusalBlock {
+        status: u32::from(block.status().as_u16()),
+        headers,
     }
 }
 

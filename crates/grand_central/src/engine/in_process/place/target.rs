@@ -253,7 +253,7 @@ fn number_on(
         Ok(takers.map(|takers| {
             let headers = takers
                 .reads_headers()
-                .then(|| shown(spec, request.headers, |_| None));
+                .then(|| shown(spec, request.headers, None));
             let slice = headers.as_ref().map_or(&[][..], |h| h.as_slice());
             request.match_single(spec, takers, slice).0
         }))

@@ -220,7 +220,7 @@ The record writer and its tests are 3,354 more.
   a standby serves the snapshot's worker rows, spec status, plugins and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
 
 - The controller on the one engine and the worker crate's structures: a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists;
-  a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2)
+  the controller's load task delivers each new load report to stages that declare `Lifecycle::keeps_loads` before keeping that snapshot for decisions (section 10.2)
 
 - The controller finding its own workers: the start's private CAs and client identity reach discovered HTTP and `grpcs://` workers, while `RegisterWorker` rows dial without them
 

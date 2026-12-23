@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     future::{poll_fn, Future},
     pin::pin,
+    ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
@@ -16,18 +17,24 @@ use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     load::{
         port::{LoadSink, PollMode, PolledMember, PolledRanks},
-        state::{one_rank_load, LoadSnapshot},
+        state::{one_rank_load, LoadReceiver, LoadSnapshot},
     },
     model_card::ModelCard,
     registry::{event::WorkerEvent, WorkerId as ObjectId},
-    test_support::{no_health_check, ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
+    test_support::{
+        counting_url_reads, no_health_check, ready_worker, LoadReaders, WorkerMonitor,
+        WorkerRegistry,
+    },
     worker::{
         LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec,
         WorkerStatus, WorkerType,
     },
 };
 use tokio::{
-    sync::broadcast::{self, Receiver},
+    sync::{
+        broadcast::{self, Receiver},
+        watch,
+    },
     time::sleep,
 };
 
@@ -658,6 +665,16 @@ impl Members for Counted {
             ..FixedFacts::default()
         }
     }
+
+    fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+        self.asks.fetch_add(1, Ordering::Relaxed);
+        Members::id_by_url(&*self.registry, url)
+    }
+
+    fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+        self.asks.fetch_add(1, Ordering::Relaxed);
+        Members::worker(&*self.registry, id)
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1042,9 +1059,43 @@ fn a_document_with_no_stage_that_keeps_reports_reads_nothing_of_a_worker_for_a_t
     assert_eq!(read(&keeps), 3, "each worker's, for the stage that keeps");
 }
 
+fn sourced_snapshot(
+    registry: &WorkerRegistry,
+    loads: &HashMap<String, WorkerLoadResponse>,
+) -> Arc<LoadSnapshot> {
+    let rows = loads
+        .iter()
+        .map(|(url, load)| (url.clone(), load.clone()))
+        .collect();
+    LoadSnapshot::from_loads_with_sources_for_test(rows, |url| registry.get_by_url(url))
+}
+
+fn sourced_monitor(
+    registry: &WorkerRegistry,
+    loads: &HashMap<String, WorkerLoadResponse>,
+) -> (watch::Sender<Arc<LoadSnapshot>>, LoadReceiver) {
+    let (tx, mut rx) = watch::channel(sourced_snapshot(registry, loads));
+    rx.mark_unchanged();
+    (tx, rx)
+}
+
+type LentPair = (Weak<dyn Worker>, Weak<dyn Worker>);
+
 struct Lends {
     registry: Arc<WorkerRegistry>,
-    lent: Mutex<Vec<Weak<dyn Worker>>>,
+    lent: Mutex<Vec<LentPair>>,
+    indexed: bool,
+    standing_calls: AtomicUsize,
+}
+
+impl Lends {
+    fn lend(&self, worker: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+        let lent = counting_url_reads(Arc::clone(worker), Arc::new(AtomicUsize::new(0)));
+        self.lent
+            .lock()
+            .push((Arc::downgrade(&lent), Arc::downgrade(worker)));
+        lent
+    }
 }
 
 impl Members for Lends {
@@ -1053,43 +1104,883 @@ impl Members for Lends {
     }
 
     fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
-        let anew = |(id, worker): (ObjectId, Arc<dyn Worker>)| {
-            let lent = ready_worker(worker.url(), MODEL);
-            self.lent.lock().push(Arc::downgrade(&lent));
-            (id, lent)
-        };
+        self.standing_calls.fetch_add(1, Ordering::Relaxed);
         let standing = Members::standing(&*self.registry);
-        standing.into_iter().map(anew).collect()
+        standing
+            .into_iter()
+            .map(|(id, worker)| (id, self.lend(&worker)))
+            .collect()
     }
 
     fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
         FixedFacts::default()
     }
+
+    fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+        self.indexed
+            .then(|| self.registry.get(id).map(|worker| self.lend(&worker)))
+    }
+
+    fn load_source(
+        &self,
+        _id: &ObjectId,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<Option<Arc<dyn Worker>>> {
+        self.lent
+            .lock()
+            .iter()
+            .rev()
+            .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+            .map(|(_, canonical)| canonical.upgrade())
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_worker_object_its_host_keeps_no_longer_than_a_call_is_still_told() {
+    for indexed in [false, true] {
+        let (engine, heard) = keeping("least_load", false);
+        let host = Arc::new(Lends {
+            registry: registry(2),
+            lent: Mutex::default(),
+            indexed,
+            standing_calls: AtomicUsize::new(0),
+        });
+        engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+        let (feed, channel) = sourced_monitor(&host.registry, &reports(&[1, 2], 0));
+        engine.set_loads(channel);
+        let task = running(&engine).await;
+        let lent = std::mem::take(&mut *host.lent.lock());
+        let gone = lent.iter().all(|(worker, _)| worker.upgrade().is_none());
+        assert!(!lent.is_empty() && gone, "no object outlives its answer");
+        let told = steps_of(&engine, &told_since(&heard));
+        assert_eq!(told, [(id(0), 1), (id(1), 2)], "standing workers are told");
+        let standing_after_start = host.standing_calls.load(Ordering::Relaxed);
+        feed.send_replace(sourced_snapshot(&host.registry, &reports(&[3, 4], 0)));
+        settle().await;
+        let lent = std::mem::take(&mut *host.lent.lock());
+        let gone = lent.iter().all(|(worker, _)| worker.upgrade().is_none());
+        assert!(
+            !lent.is_empty() && gone,
+            "reacquired handles do not outlive the telling"
+        );
+        let told = steps_of(&engine, &told_since(&heard));
+        assert_eq!(
+            told,
+            [(id(0), 3), (id(1), 4)],
+            "temporary handles still standing receive later source-backed reports"
+        );
+        if indexed {
+            assert_eq!(
+                host.standing_calls.load(Ordering::Relaxed),
+                standing_after_start,
+                "indexed worker lookup avoids standing scans during tell_loads"
+            );
+        } else {
+            assert_eq!(
+                host.standing_calls.load(Ordering::Relaxed),
+                standing_after_start + 1,
+                "fallback scans standing once per snapshot across expired handles"
+            );
+        }
+        // Re-publishing the exact same sample instants must still be deduplicated.
+        feed.send_replace(sourced_snapshot(&host.registry, &reports(&[3, 4], 0)));
+        settle().await;
+        assert!(
+            told_since(&heard).is_empty(),
+            "unchanged samples are not delivered twice"
+        );
+        let removed = host
+            .registry
+            .get_id_by_url(&url(0))
+            .expect("worker 0 registered");
+        assert!(host.registry.remove(&removed).is_some());
+        feed.send_replace(sourced_snapshot(&host.registry, &reports(&[5, 6], 0)));
+        settle().await;
+        let told = steps_of(&engine, &told_since(&heard));
+        assert_eq!(
+            told,
+            [(id(1), 6)],
+            "a removed worker receives no report while the standing one still does"
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_registered_or_replaced_after_startup_under_lends_is_still_told() {
     let (engine, heard) = keeping("least_load", false);
     let host = Arc::new(Lends {
-        registry: registry(2),
+        registry: registry(1),
         lent: Mutex::default(),
+        indexed: true,
+        standing_calls: AtomicUsize::new(0),
     });
     engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
-    let (feed, channel) = monitor(&reports(&[1, 2], 0));
+    let (feed, channel) = sourced_monitor(&host.registry, &reports(&[1], 0));
     engine.set_loads(channel);
     let task = running(&engine).await;
-    let lent = std::mem::take(&mut *host.lent.lock());
-    let gone = lent.iter().all(|worker| worker.upgrade().is_none());
-    assert!(!lent.is_empty() && gone, "no object outlives its answer");
-    let told = steps_of(&engine, &told_since(&heard));
-    assert_eq!(told, [(id(0), 1), (id(1), 2)], "by what the follow read");
-    feed.publish(&reports(&[3, 4], 0));
+    assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 1)]);
+
+    let obj1 = host
+        .registry
+        .register(ready_worker(&url(1), MODEL))
+        .expect("worker 1 registered");
     settle().await;
-    let told = steps_of(&engine, &told_since(&heard));
+    feed.send_replace(sourced_snapshot(&host.registry, &reports(&[1, 2], 0)));
+    settle().await;
     assert_eq!(
-        told,
-        [(id(0), 3), (id(1), 4)],
-        "and at each snapshot behind"
+        steps_of(&engine, &told_since(&heard)),
+        [(id(1), 2)],
+        "a worker registered via events() after startup must be told"
+    );
+
+    assert!(host.registry.replace(&obj1, ready_worker(&url(1), MODEL)));
+    settle().await;
+    feed.send_replace(sourced_snapshot(&host.registry, &reports(&[1, 3], 0)));
+    settle().await;
+    assert_eq!(
+        steps_of(&engine, &told_since(&heard)),
+        [(id(1), 3)],
+        "a worker replaced via events() after startup must be told"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reacquisition_reconcile_asks_load_source_once() {
+    struct CountingLends {
+        registry: Arc<WorkerRegistry>,
+        events: broadcast::Sender<WorkerEvent>,
+        lent: Mutex<Vec<LentPair>>,
+        asks: AtomicUsize,
+    }
+
+    impl CountingLends {
+        fn lend(&self, worker: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+            let lent = counting_url_reads(Arc::clone(worker), Arc::new(AtomicUsize::new(0)));
+            self.lent
+                .lock()
+                .push((Arc::downgrade(&lent), Arc::downgrade(worker)));
+            lent
+        }
+    }
+
+    impl Members for CountingLends {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.events.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, worker)| (id, self.lend(&worker)))
+                .collect()
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            Some(self.registry.get(id).map(|worker| self.lend(&worker)))
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            self.asks.fetch_add(1, Ordering::Relaxed);
+            self.lent
+                .lock()
+                .iter()
+                .rev()
+                .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+                .map(|(_, canonical)| canonical.upgrade())
+        }
+    }
+
+    let (engine, heard) = keeping("least_load", false);
+    let workers = registry(1);
+    let obj0 = workers.get_id_by_url(&url(0)).expect("worker 0");
+    let host = Arc::new(CountingLends {
+        registry: Arc::clone(&workers),
+        events: broadcast::channel(4).0,
+        lent: Mutex::default(),
+        asks: AtomicUsize::new(0),
+    });
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    let (feed, channel) = sourced_monitor(&workers, &reports(&[1], 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 1)]);
+
+    host.asks.store(0, Ordering::Relaxed);
+    let replacement = ready_worker(&url(0), MODEL);
+    assert!(workers.replace(&obj0, Arc::clone(&replacement)));
+    feed.send_replace(sourced_snapshot(&workers, &reports(&[2], 0)));
+    settle().await;
+    assert_eq!(steps_of(&engine, &told_since(&heard)), [(id(0), 2)]);
+    assert_eq!(
+        host.asks.load(Ordering::Relaxed),
+        1,
+        "reconcile must reuse the load_source already resolved by joined_object"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_persistent_worker_wrapper_is_told_source_backed_reports_and_rejects_predecessor() {
+    type KeptWrap = (ObjectId, Arc<dyn Worker>, Arc<dyn Worker>);
+
+    struct PersistentWrap {
+        registry: Arc<WorkerRegistry>,
+        kept: Mutex<Vec<KeptWrap>>,
+        worker_calls: AtomicUsize,
+    }
+
+    impl PersistentWrap {
+        fn sync_from_registry(&self) {
+            let entries = Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, canonical)| {
+                    let wrapped =
+                        counting_url_reads(Arc::clone(&canonical), Arc::new(AtomicUsize::new(0)));
+                    (id, wrapped, canonical)
+                })
+                .collect();
+            *self.kept.lock() = entries;
+        }
+    }
+
+    impl Members for PersistentWrap {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            Members::events(&*self.registry)
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.kept
+                .lock()
+                .iter()
+                .map(|(id, wrapped, _)| (id.clone(), Arc::clone(wrapped)))
+                .collect()
+        }
+
+        fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+            Members::id_by_url(&*self.registry, url)
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            self.worker_calls.fetch_add(1, Ordering::Relaxed);
+            Some(
+                self.kept
+                    .lock()
+                    .iter()
+                    .find(|(standing_id, _, _)| standing_id == id)
+                    .map(|(_, wrapped, _)| Arc::clone(wrapped)),
+            )
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            let found = self
+                .kept
+                .lock()
+                .iter()
+                .find(|(_, wrapped, _)| Arc::ptr_eq(wrapped, worker))
+                .map(|(_, _, canonical)| Arc::clone(canonical));
+            found.map(Some)
+        }
+    }
+
+    let (engine, heard) = keeping("least_load", false);
+    let workers = registry(2);
+    let host = Arc::new(PersistentWrap {
+        registry: Arc::clone(&workers),
+        kept: Mutex::default(),
+        worker_calls: AtomicUsize::new(0),
+    });
+    host.sync_from_registry();
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    let (feed, channel) = sourced_monitor(&workers, &reports(&[1, 2], 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(
+        steps_of(&engine, &told_since(&heard)),
+        [(id(0), 1), (id(1), 2)],
+        "persistent wrappers whose weak handles still upgrade receive source-backed reports"
+    );
+    assert_eq!(
+        host.worker_calls.load(Ordering::Relaxed),
+        0,
+        "persistent wrappers upgrade directly without reacquiring"
+    );
+
+    // Replace worker 0 with a new registration; a snapshot still sourced by its predecessor must
+    // be rejected for worker 0 while worker 1 still gets its own update.
+    let stale_snap = sourced_snapshot(&workers, &reports(&[3, 4], 0));
+    let obj0 = workers.get_id_by_url(&url(0)).expect("worker 0");
+    let replacement = ready_worker(&url(0), MODEL);
+    assert!(workers.replace(&obj0, Arc::clone(&replacement)));
+    host.sync_from_registry();
+    feed.send_replace(stale_snap);
+    settle().await;
+    assert_eq!(
+        steps_of(&engine, &told_since(&heard)),
+        [(id(1), 4)],
+        "replacement wrapper must reject predecessor's source-backed sample"
+    );
+
+    // Once the replacement itself publishes, its wrapper receives the report.
+    feed.send_replace(sourced_snapshot(&workers, &reports(&[5, 4], 0)));
+    settle().await;
+    assert_eq!(
+        steps_of(&engine, &told_since(&heard)),
+        [(id(0), 5)],
+        "replacement wrapper receives its own source-backed sample"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reacquisition_reconciles_replaced_worker_policy_id_and_resets_sample_history() {
+    struct StatedLends {
+        registry: Arc<WorkerRegistry>,
+        events: broadcast::Sender<WorkerEvent>,
+        lent: Mutex<Vec<LentPair>>,
+        indexed: bool,
+    }
+
+    impl StatedLends {
+        fn lend(&self, worker: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+            let lent = counting_url_reads(Arc::clone(worker), Arc::new(AtomicUsize::new(0)));
+            self.lent
+                .lock()
+                .push((Arc::downgrade(&lent), Arc::downgrade(worker)));
+            lent
+        }
+    }
+
+    impl Members for StatedLends {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.events.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, worker)| (id, self.lend(&worker)))
+                .collect()
+        }
+
+        fn facts_of(&self, worker: &Arc<dyn Worker>) -> FixedFacts {
+            let id = match worker.metadata().spec.dp_rank {
+                Some(2) => WorkerId(202),
+                _ => WorkerId(101),
+            };
+            FixedFacts {
+                id: Some(id),
+                ..FixedFacts::default()
+            }
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            self.indexed
+                .then(|| self.registry.get(id).map(|worker| self.lend(&worker)))
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            self.lent
+                .lock()
+                .iter()
+                .rev()
+                .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+                .map(|(_, canonical)| canonical.upgrade())
+        }
+    }
+
+    let make_worker = |dp_rank: usize| -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(url(0));
+        spec.dp_rank = Some(dp_rank);
+        spec.dp_size = Some(4);
+        let w = Arc::new(
+            <BasicWorkerBuilder>::from_spec(spec)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    for indexed in [false, true] {
+        let (engine, heard) = keeping("least_load", false);
+        let workers = Arc::new(WorkerRegistry::new());
+        let first = make_worker(0);
+        let obj0 = workers.register(Arc::clone(&first)).expect("registered");
+        let host = Arc::new(StatedLends {
+            registry: Arc::clone(&workers),
+            events: broadcast::channel(4).0,
+            lent: Mutex::default(),
+            indexed,
+        });
+        engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+        let (feed, channel) = sourced_monitor(&workers, &reports(&[1], 0));
+        engine.set_loads(channel);
+        let task = running(&engine).await;
+        assert_eq!(
+            steps_of(&engine, &told_since(&heard)),
+            [(WorkerId(101), 1)],
+            "initial worker is told under its initial policy id"
+        );
+
+        // Replace in place under the same ObjectId without delivering Replaced; reacquisition must
+        // reject the predecessor's sample and deliver the replacement's sample under WorkerId(202).
+        let stale_snap = sourced_snapshot(&workers, &reports(&[2], 0));
+        let second = make_worker(2);
+        assert!(workers.replace(&obj0, Arc::clone(&second)));
+        feed.send_replace(stale_snap);
+        settle().await;
+        assert!(
+            told_since(&heard).is_empty(),
+            "reacquired replacement must reject its predecessor's source-backed sample"
+        );
+
+        feed.send_replace(sourced_snapshot(&workers, &reports(&[3], 0)));
+        settle().await;
+        let after = told_since(&heard);
+        assert_eq!(
+            steps_of(&engine, &after),
+            [(WorkerId(202), 3)],
+            "replacement report must be attributed to replacement policy id, not predecessor"
+        );
+        assert_eq!(after[0].dp_rank, 2);
+
+        // Replace again with the same policy id (WorkerId(202)) and publish the same sample
+        // timestamp (step 3): sample history must have been reset on replacement.
+        let third = make_worker(2);
+        assert!(workers.replace(&obj0, Arc::clone(&third)));
+        feed.send_replace(sourced_snapshot(&workers, &reports(&[3], 0)));
+        settle().await;
+        assert_eq!(
+            steps_of(&engine, &told_since(&heard)),
+            [(WorkerId(202), 3)],
+            "sample history must reset on replacement even when the policy id is unchanged"
+        );
+        assert!(
+            host.load_source(&obj0, &third).is_none(),
+            "unwrapped registry handle must fall back to itself"
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_lookup_panic_during_tell_loads_retries_at_next_upkeep() {
+    struct PanickingLends {
+        registry: Arc<WorkerRegistry>,
+        lent: Mutex<Vec<LentPair>>,
+        indexed: bool,
+        panic_object: ObjectId,
+        panics: AtomicBool,
+    }
+
+    impl PanickingLends {
+        fn lend(&self, worker: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+            let lent = counting_url_reads(Arc::clone(worker), Arc::new(AtomicUsize::new(0)));
+            self.lent
+                .lock()
+                .push((Arc::downgrade(&lent), Arc::downgrade(worker)));
+            lent
+        }
+    }
+
+    impl Members for PanickingLends {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            Members::events(&*self.registry)
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            assert!(
+                !(!self.indexed && self.panics.load(Ordering::Relaxed)),
+                "transient standing() lookup panic"
+            );
+            Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, worker)| (id, self.lend(&worker)))
+                .collect()
+        }
+
+        fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+            Members::id_by_url(&*self.registry, url)
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            self.indexed.then(|| {
+                assert!(
+                    !(*id == self.panic_object && self.panics.load(Ordering::Relaxed)),
+                    "transient worker() lookup panic"
+                );
+                self.registry.get(id).map(|worker| self.lend(&worker))
+            })
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            self.lent
+                .lock()
+                .iter()
+                .rev()
+                .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+                .map(|(_, canonical)| canonical.upgrade())
+        }
+    }
+
+    for indexed in [false, true] {
+        let (engine, heard) = keeping("least_load", false);
+        let workers = Arc::new(WorkerRegistry::new());
+        let w0 = ready_worker(&url(0), MODEL);
+        let w1 = ready_worker(&url(1), MODEL);
+        let obj0 = workers.register(Arc::clone(&w0)).expect("w0");
+        assert!(workers.register(Arc::clone(&w1)).is_some());
+        let host = Arc::new(PanickingLends {
+            registry: Arc::clone(&workers),
+            lent: Mutex::default(),
+            indexed,
+            panic_object: obj0,
+            panics: AtomicBool::new(false),
+        });
+        engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            Arc::clone(&workers),
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&w0, 0, &WaitingSample(10), t0);
+        monitor.apply_pushed_load(&w1, 0, &WaitingSample(11), t0);
+        monitor.flush_pushed_for_test();
+        engine.set_loads(monitor.subscribe());
+        let task = running(&engine).await;
+        let seen = |heard: &Heard| -> Vec<(WorkerId, u32)> {
+            let mut rows: Vec<_> = told_since(heard)
+                .into_iter()
+                .map(|t| (t.worker, t.row.waiting_uncached_tokens))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let mut expected_initial = [(id(0), 10), (id(1), 11)];
+        expected_initial.sort_unstable();
+        assert_eq!(seen(&heard), expected_initial);
+        assert_eq!(engine.upkeep_faults(), 0);
+
+        // Arm a transient lookup panic, publish worker 0 and worker 1, then an unrelated delta for
+        // worker 1 only while still panicking.
+        host.panics.store(true, Ordering::Relaxed);
+        let t1 = t0 + Duration::from_millis(10);
+        monitor.apply_pushed_load(&w0, 0, &WaitingSample(20), t1);
+        monitor.apply_pushed_load(&w1, 0, &WaitingSample(21), t1);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        assert_eq!(
+            engine.upkeep_faults(),
+            1,
+            "single fault recorded for snapshot (indexed={indexed})"
+        );
+        let during_fault = seen(&heard);
+        assert!(
+            !during_fault.iter().any(|&(w, _)| w == id(0)),
+            "panicking lookup must not deliver worker 0"
+        );
+
+        let t2 = t1 + Duration::from_millis(10);
+        monitor.apply_pushed_load(&w1, 0, &WaitingSample(31), t2);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        let _ = seen(&heard);
+
+        // Clear the panic with no new load publication: next upkeep must retry against the
+        // retained snapshot and deliver worker 0's missed update.
+        host.panics.store(false, Ordering::Relaxed);
+        sleep(Duration::from_secs(1)).await;
+        let recovered = seen(&heard);
+        assert!(
+            recovered.contains(&(id(0), 20)),
+            "next upkeep must retry against retained snapshot (indexed={indexed}), got {recovered:?}"
+        );
+
+        // Also verify direct recovery when no unrelated delta arrives before upkeep.
+        let faults_before = engine.upkeep_faults();
+        host.panics.store(true, Ordering::Relaxed);
+        let t3 = t2 + Duration::from_millis(10);
+        monitor.apply_pushed_load(&w0, 0, &WaitingSample(40), t3);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        assert_eq!(engine.upkeep_faults(), faults_before + 1);
+        assert!(seen(&heard).is_empty());
+
+        host.panics.store(false, Ordering::Relaxed);
+        sleep(Duration::from_secs(1)).await;
+        let direct = seen(&heard);
+        assert!(
+            direct.contains(&(id(0), 40)),
+            "direct upkeep retry must deliver worker 0's missed report (indexed={indexed}), got {direct:?}"
+        );
+
+        let w2 = ready_worker(&url(2), MODEL);
+        assert!(workers.register(Arc::clone(&w2)).is_some());
+        let t4 = t3 + Duration::from_millis(10);
+        monitor.apply_pushed_load(&w2, 0, &WaitingSample(50), t4);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        let joined = seen(&heard);
+        assert!(
+            joined.contains(&(id(2), 50)),
+            "post-startup join via events() must be told under PanickingLends (indexed={indexed}), got {joined:?}"
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_source_panic_during_lag_recovery_replays_retained_load_for_surviving_worker() {
+    struct LagPanickingSource {
+        registry: Arc<WorkerRegistry>,
+        events: broadcast::Sender<WorkerEvent>,
+        panics: AtomicBool,
+    }
+
+    impl Members for LagPanickingSource {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.events.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+        }
+
+        fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
+            FixedFacts {
+                id: Some(WorkerId(101)),
+                ..FixedFacts::default()
+            }
+        }
+
+        fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+            Members::id_by_url(&*self.registry, url)
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            Members::worker(&*self.registry, id)
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            _worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            assert!(
+                !self.panics.load(Ordering::Relaxed),
+                "transient load_source panic during lag recovery"
+            );
+            None
+        }
+    }
+
+    let (engine, heard) = keeping("least_load", false);
+    let workers = Arc::new(WorkerRegistry::new());
+    let w0 = ready_worker(&url(0), MODEL);
+    let w1 = ready_worker(&url(1), MODEL);
+    let obj0 = workers.register(Arc::clone(&w0)).expect("w0");
+    let obj1 = workers.register(Arc::clone(&w1)).expect("w1");
+    let (events, _) = broadcast::channel(1);
+    let host = Arc::new(LagPanickingSource {
+        registry: Arc::clone(&workers),
+        events: events.clone(),
+        panics: AtomicBool::new(false),
+    });
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&workers),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w0, 0, &WaitingSample(10), t0);
+    monitor.apply_pushed_load(&w1, 0, &WaitingSample(11), t0);
+    monitor.flush_pushed_for_test();
+    engine.set_loads(monitor.subscribe());
+    let task = running(&engine).await;
+    assert!(
+        told_since(&heard).is_empty(),
+        "shared policy id suppresses reports while both workers stand"
+    );
+    assert_eq!(engine.upkeep_faults(), 0);
+
+    assert!(workers.remove(&obj0).is_some());
+    host.panics.store(true, Ordering::Relaxed);
+    assert!(events
+        .send(WorkerEvent::Removed {
+            worker_id: obj0,
+            worker: Arc::clone(&w0),
+        })
+        .is_ok());
+    assert!(events
+        .send(WorkerEvent::StatusChanged {
+            worker_id: obj1,
+            worker: Arc::clone(&w1),
+            old_status: WorkerStatus::Ready,
+            new_status: WorkerStatus::Ready,
+        })
+        .is_ok());
+    settle().await;
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "lag recovery must catch the transient load_source panic"
+    );
+
+    host.panics.store(false, Ordering::Relaxed);
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w1, 0, &WaitingSample(42), t1);
+    monitor.flush_pushed_for_test();
+    settle().await;
+    assert!(
+        told_since(&heard).is_empty(),
+        "both registrations remain counted until the retried read succeeds"
+    );
+    assert_eq!(engine.upkeep_faults(), 1);
+
+    sleep(Duration::from_secs(1)).await;
+    let recovered: Vec<_> = told_since(&heard)
+        .into_iter()
+        .map(|t| (t.worker, t.row.waiting_uncached_tokens))
+        .collect();
+    assert_eq!(
+        recovered,
+        vec![(WorkerId(101), 42)],
+        "surviving worker must receive its retained load report without another publication"
+    );
+    assert_eq!(engine.upkeep_faults(), 1);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_its_host_let_go_is_told_no_report() {
+    struct SilentDrop {
+        words: broadcast::Sender<WorkerEvent>,
+        standing: Mutex<Vec<(ObjectId, Arc<dyn Worker>)>>,
+        indexed: bool,
+        standing_calls: AtomicUsize,
+    }
+    impl Members for SilentDrop {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.words.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            self.standing_calls.fetch_add(1, Ordering::Relaxed);
+            self.standing.lock().clone()
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            self.indexed.then(|| {
+                self.standing
+                    .lock()
+                    .iter()
+                    .find(|(standing_id, _)| standing_id == id)
+                    .map(|(_, worker)| Arc::clone(worker))
+            })
+        }
+    }
+    for indexed in [false, true] {
+        let (engine, heard) = keeping("least_load", false);
+        let w0 = ready_worker(&url(0), MODEL);
+        let w1 = ready_worker(&url(1), MODEL);
+        let weak0 = Arc::downgrade(&w0);
+        let host = Arc::new(SilentDrop {
+            words: broadcast::channel(4).0,
+            standing: Mutex::new(vec![(ObjectId::new(), w0), (ObjectId::new(), w1)]),
+            indexed,
+            standing_calls: AtomicUsize::new(0),
+        });
+        engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+        let (feed, channel) = monitor(&reports(&[1, 2], 0));
+        engine.set_loads(channel);
+        let task = running(&engine).await;
+        assert_eq!(
+            steps_of(&engine, &told_since(&heard)),
+            [(id(0), 1), (id(1), 2)]
+        );
+        let standing_after_start = host.standing_calls.load(Ordering::Relaxed);
+
+        host.standing.lock().remove(0);
+        assert!(
+            weak0.upgrade().is_none(),
+            "dropping from standing releases the worker handle"
+        );
+        feed.publish(&reports(&[3, 4], 0));
+        settle().await;
+        assert_eq!(
+            steps_of(&engine, &told_since(&heard)),
+            [(id(1), 4)],
+            "only the standing worker is told after the other is let go"
+        );
+        if indexed {
+            assert_eq!(
+                host.standing_calls.load(Ordering::Relaxed),
+                standing_after_start,
+                "indexed worker lookup avoids standing scans on dropped handle"
+            );
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_worker_is_told_under_its_new_role_and_dp_rank() {
+    let (engine, heard) = keeping("least_load", false);
+    let workers = registry(1);
+    engine.set_registry(Arc::clone(&workers) as Arc<dyn Members>);
+    let (feed, channel) = monitor(&reports(&[1], 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    let first = told_since(&heard);
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].dp_rank, first[0].row.live_rate), (0, 1_000));
+
+    let obj = workers.get_id_by_url(&url(0)).expect("worker 0");
+    let mut spec = WorkerSpec::new(url(0));
+    spec.dp_rank = Some(2);
+    spec.dp_size = Some(4);
+    let next = Arc::new(
+        <BasicWorkerBuilder>::from_spec(spec)
+            .worker_type(WorkerType::Prefill)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .build(),
+    );
+    next.set_status(WorkerStatus::Ready);
+    assert!(workers.replace(&obj, next));
+    feed.publish(&reports(&[2], 0));
+    settle().await;
+    let after = told_since(&heard);
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].dp_rank, after[0].row.live_rate),
+        (2, 0),
+        "told under the replacement's role and dp_rank"
     );
     task.abort();
 }
@@ -1279,14 +2170,23 @@ async fn tell_loads_applies_incremental_deltas_coalescing_gaps_and_new_joins() {
     monitor.apply_pushed_load(&workers[5], 0, &WaitingSample(55), t3);
     monitor.flush_pushed_for_test();
     engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
-    let mut seen_ids: Vec<_> = heard.told.lock().drain(..).map(|t| t.worker).collect();
-    seen_ids.sort_unstable();
-    let mut want_ids = vec![worker_id(&*replacement), worker_id(&*workers[5])];
-    want_ids.sort_unstable();
-    assert_eq!(seen_ids, want_ids);
+    let seen_ids: Vec<_> = heard.told.lock().drain(..).map(|t| t.worker).collect();
+    assert_eq!(
+        seen_ids,
+        vec![worker_id(&*workers[5])],
+        "replacement must not receive its predecessor's load sample"
+    );
+    let t3b = t3 + Duration::from_millis(5);
+    monitor.apply_pushed_load(&replacement, 0, &WaitingSample(44), t3b);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    let seen: Vec<_> = heard.told.lock().drain(..).collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].worker, worker_id(&*replacement));
+    assert_eq!(seen[0].row.waiting_uncached_tokens, 44);
     workers[4] = replacement;
 
-    let t4 = t3 + Duration::from_millis(10);
+    let t4 = t3b + Duration::from_millis(10);
     // Ten publishes outrun the worker crate's DELTA_HISTORY (8), forcing a full scan.
     for (idx, worker) in workers.iter().enumerate().take(10) {
         monitor.apply_pushed_load(worker, 0, &WaitingSample(100 + idx as i32), t4);
@@ -1312,6 +2212,12 @@ async fn a_worker_that_becomes_alone_under_its_id_is_told_at_the_next_unrelated_
         }
         fn facts_of(&self, _: &Arc<dyn Worker>) -> FixedFacts {
             FixedFacts::default()
+        }
+        fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+            Members::id_by_url(&*self.registry, url)
+        }
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            Members::worker(&*self.registry, id)
         }
     }
 

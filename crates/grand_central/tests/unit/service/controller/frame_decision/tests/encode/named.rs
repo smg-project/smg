@@ -1017,7 +1017,7 @@ fn answered_tls(
             .0
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed, None);
+    let answer = wire::decided(id, 1, &decision, None, placed, None, None);
     match decision.pick() {
         Some(_) => Ok((pairs_of(&decision), encoders_of(answer.encode.as_ref()))),
         None => Err(shed_of(&decision)),
