@@ -1,0 +1,171 @@
+shows: Under a smallest-first queue with aged waiting tickets, one aged large request goes first, up to three smaller requests interleave ahead of the next aged large request, and the second aged large request still goes before a fourth small request.
+
+workers:
+  # One decode pass every 200 ms: ahead (20 tokens) runs ~4 s (> 1.5 s threshold);
+  # each held request (10 tokens) runs ~2 s so turns stay cleanly separated.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "200", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Hold two large prompts first, then four small prompts; all six age past 1.5 s.
+  - send:
+      as: large1
+      open: true
+      held: true
+      headers: { x-cell-request: large1, x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: large2
+      open: true
+      held: true
+      headers: { x-cell-request: large2, x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  - send:
+      as: small1
+      open: true
+      held: true
+      headers: { x-cell-request: small, x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 3
+  - send:
+      as: small2
+      open: true
+      held: true
+      headers: { x-cell-request: small, x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 4
+  - send:
+      as: small3
+      open: true
+      held: true
+      headers: { x-cell-request: small, x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 5
+  - send:
+      as: small4
+      open: true
+      held: true
+      headers: { x-cell-request: small, x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 6
+  # Turn 1: aged large1 goes first.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: aged }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: large1 }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 1000
+  # Turns 2..4: three smaller requests interleave ahead of aged large2.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 3
+      within_ms: 20000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: small }
+        is: 3
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: aged }
+        is: 1
+      within_ms: 1000
+  # Turn 5: aged large2 advances ahead of the fourth small request.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: aged }
+        is: 2
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: large2 }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: small }
+        is: 3
+      within_ms: 1000
+  # Turn 6: final remaining request drains cleanly.
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: small }
+        is: 4
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+      within_ms: 5000
+
+expect:
+  - answers:
+      of: prime
+      status: 200
