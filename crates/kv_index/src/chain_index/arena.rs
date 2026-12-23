@@ -29,6 +29,9 @@ pub(super) fn slots_for(needed: usize) -> usize {
     slots
 }
 
+/// Class-0 stops preferring fresh bumps over larger free lists once the arena enters its last chunk.
+const CLASS_ZERO_BUMP_LIMIT: usize = (WORD_DIR - 1) * WORD_CHUNK;
+
 /// An allocation never crosses a chunk, so any array is one slice.
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
@@ -98,6 +101,10 @@ impl WordArena {
 
     /// `None`, with nothing taken, where the words would pass the 2^32 words of the arena.
     pub(super) fn bump(&self, count: usize) -> Option<u32> {
+        self.bump_below(count, WORD_DIR * WORD_CHUNK)
+    }
+
+    fn bump_below(&self, count: usize, limit: usize) -> Option<u32> {
         debug_assert!(0 < count && count <= WORD_CHUNK);
         loop {
             let current = self.next.load(Ordering::Relaxed);
@@ -106,7 +113,7 @@ impl WordArena {
                 start = ((start >> WORD_CHUNK_BITS) + 1) << WORD_CHUNK_BITS;
             }
             let end = start + count;
-            if end > WORD_DIR * WORD_CHUNK {
+            if end > limit {
                 return None;
             }
             if self
@@ -165,6 +172,29 @@ impl WordArena {
         arrays + self.free_pair_words() + tables + partials
     }
 
+    /// Recycled class `wanted..=wanted + ARRAY_FIT_SPAN` from `lists`, else `bump_words` fresh
+    /// words; class 0 keeps freed larger arrays for larger runs until the final chunk.
+    pub(super) fn take_or_bump(
+        &self,
+        lists: &[SegQueue<u32>],
+        wanted: usize,
+        bump_words: usize,
+    ) -> Option<(usize, u32)> {
+        let end = ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1);
+        let freed_in = |mut classes: std::ops::Range<usize>| {
+            classes.find_map(|class| Self::freed(&lists[class]).map(|start| (class, start)))
+        };
+        if wanted == 0 {
+            Self::freed(&lists[0])
+                .or_else(|| self.bump_below(bump_words, CLASS_ZERO_BUMP_LIMIT))
+                .map(|start| (0, start))
+                .or_else(|| freed_in(1..end))
+                .or_else(|| self.bump(bump_words).map(|start| (0, start)))
+        } else {
+            freed_in(wanted..end).or_else(|| self.bump(bump_words).map(|start| (wanted, start)))
+        }
+    }
+
     pub(super) fn alloc_array(
         &self,
         contents: impl ExactSizeIterator<Item = u64>,
@@ -172,22 +202,11 @@ impl WordArena {
     ) -> Option<u32> {
         let len = contents.len();
         let wanted = array_class(capacity.max(len).max(8));
-        let bump_words = class_capacity(wanted) + 1;
-        let (class, start) = if wanted == 0 {
-            // Keep 8-word runs out of larger free lists while the arena can still bump.
-            Self::freed(&self.free_arrays[0])
-                .or_else(|| self.bump(bump_words))
-                .map(|start| (0, start))
-                .or_else(|| {
-                    (1..=ARRAY_FIT_SPAN).find_map(|class| {
-                        Self::freed(&self.free_arrays[class]).map(|start| (class, start))
-                    })
-                })?
-        } else {
-            (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-                .find_map(|class| Self::freed(&self.free_arrays[class]).map(|start| (class, start)))
-                .or_else(|| self.bump(bump_words).map(|start| (wanted, start)))?
-        };
+        let (class, start) = self.take_or_bump(
+            &self.free_arrays[..ARRAY_CLASSES],
+            wanted,
+            class_capacity(wanted) + 1,
+        )?;
         let data = start + 1;
         for (slot, hash) in self.words(data, len).iter().zip(contents) {
             slot.store(hash, Ordering::Relaxed);
@@ -294,11 +313,15 @@ impl WordArena {
         if table == NONE {
             return Claim::Full;
         }
-        let slots = self.table_slots(table);
+        let header = self.word(table).load(Ordering::Relaxed);
+        let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
         if slots == 0 || !slots.is_power_of_two() {
             return Claim::Full;
         }
-        let at_load = self.table_at_load(table);
+        // From 8 slots up, claims stop at three-quarters live or seven-eighths claimed (tombstones
+        // count); past that the locked path rebuilds. Counts are read once, before the probe.
+        let at_load = slots >= 8
+            && ((self.table_live(table) + 1) * 4 > slots * 3 || (claimed + 1) * 8 > slots * 7);
         let words = self.words(table + 2, 2 * slots);
         let mask = slots - 1;
         let mut index = key as usize & mask;
@@ -421,21 +444,6 @@ impl WordArena {
     fn table_tombstone(&self, table: u32, run_word: &AtomicU64) -> u64 {
         run_word.store(TOMB, Ordering::Release);
         self.word(table + 1).fetch_sub(1, Ordering::Relaxed) - 1
-    }
-
-    /// `true` when `table_claim` cannot claim a fresh slot without rebuilding `table`
-    /// (`NONE`, full table, or from 8 slots up past three-quarters live or seven-eighths claimed).
-    #[inline]
-    pub(super) fn table_at_load(&self, table: u32) -> bool {
-        if table == NONE {
-            return true;
-        }
-        let header = self.word(table).load(Ordering::Relaxed);
-        let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
-        claimed >= slots
-            || (slots >= 8
-                && (self.table_live(table).saturating_add(1).saturating_mul(4) > slots * 3
-                    || (claimed + 1) * 8 > slots * 7))
     }
 
     pub(super) fn table_can_grow(&self, table: u32) -> bool {

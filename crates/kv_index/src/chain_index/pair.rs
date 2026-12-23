@@ -26,24 +26,8 @@ impl WordArena {
             };
             return Some((block, engine));
         }
-        let bump_words = 2 * class_capacity(wanted) + 1;
-        let (class, start) = if wanted == 0 {
-            // Keep 8-word runs out of larger free lists while the arena can still bump.
-            Self::freed(&self.free_pairs()[0])
-                .or_else(|| self.bump(bump_words))
-                .map(|start| (0, start))
-                .or_else(|| {
-                    (1..=ARRAY_FIT_SPAN).find_map(|class| {
-                        Self::freed(&self.free_pairs()[class]).map(|start| (class, start))
-                    })
-                })?
-        } else {
-            (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-                .find_map(|class| {
-                    Self::freed(&self.free_pairs()[class]).map(|start| (class, start))
-                })
-                .or_else(|| self.bump(bump_words).map(|start| (wanted, start)))?
-        };
+        let (class, start) =
+            self.take_or_bump(self.free_pairs(), wanted, 2 * class_capacity(wanted) + 1)?;
         let capacity = class_capacity(class);
         let block = start + 1;
         let engine = block + capacity as u32;
