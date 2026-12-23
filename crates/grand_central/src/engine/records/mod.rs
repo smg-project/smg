@@ -475,9 +475,9 @@ impl<'a> Live<'a> {
     }
 
     /// Writes `row`'s report age ([`Self::stamp`]) where the decision
-    /// stamps one ([`Self::stamps`]), asked once a record: for a record
-    /// copied from the list's rows of its snapshot by a draw or by
-    /// [`PoolRecords::read`] ([`Singly::write_as`]).
+    /// stamps one ([`Self::stamps`]), asked once a record: for a record a
+    /// draw writes ([`Singly::write_as`]) and for one [`PoolRecords::read`]
+    /// copies from the list's rows of its snapshot.
     #[inline]
     fn age(&self, row: &mut Candidate) {
         if self.stamps() {

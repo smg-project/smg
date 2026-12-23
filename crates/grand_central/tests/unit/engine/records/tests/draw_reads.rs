@@ -195,6 +195,28 @@ fn repeated_exhausted_draw_fallbacks_convert_once_and_reuse_reported_rows() {
         "fallback 1 should read drawn candidates plus one conversion, got {first_reads}"
     );
 
+    const NEXT_READY_AT: usize = 222;
+    for (ready_at, seeds) in [(READY_AT, 27..=30_u64), (NEXT_READY_AT, 31..=35_u64)] {
+        if ready_at != READY_AT {
+            workers[READY_AT].set_status(WorkerStatus::NotReady);
+            workers[ready_at].set_status(WorkerStatus::Ready);
+        }
+        for seed in seeds {
+            url_reads.store(0, Ordering::Relaxed);
+            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let mut facts = RequestFacts { seed, ..single() };
+            let got = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+            assert_eq!(picked(&got).0 as usize, ready_at, "front seed {seed}");
+            assert!(!got.trace().drew_first(), "front seed {seed}");
+            assert_eq!(
+                url_reads.load(Ordering::Relaxed),
+                0,
+                "front seed {seed}: unstamped fallback under unchanged snapshot must reuse held rows"
+            );
+            assert_eq!(pool.conversions(), 1, "front seed {seed}: converted once");
+        }
+    }
+
     for worker in &workers {
         worker.set_status(WorkerStatus::Ready);
     }
