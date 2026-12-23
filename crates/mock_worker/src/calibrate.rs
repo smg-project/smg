@@ -943,7 +943,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                                 warned_decode_usage = true;
                                 let _ = writeln!(
                                     log,
-                                    "note: endpoint returned no completion_tokens in decode stream; assuming one token per chunk"
+                                    "note: endpoint returned no completion_tokens in decode stream; assuming one token per visible event"
                                 );
                             }
                             if !warned_high_ratio {
@@ -1251,6 +1251,18 @@ mod tests {
         assert_eq!(
             decode_step_ms(&[decode_sample(&a, None), decode_sample(&b, None)]),
             Ok(50.0)
+        );
+
+        let every_20ms = |start: f64, n: usize| -> Vec<f64> {
+            (0..n).map(|i| start + 20.0 * i as f64).collect()
+        };
+        assert_eq!(
+            decode_step_ms(&[
+                decode_sample(&every_20ms(10.0, 10), Some(20)),
+                decode_sample(&every_20ms(0.0, 11), None),
+                decode_sample(&every_20ms(5.0, 11), None),
+            ]),
+            Ok(20.0)
         );
 
         assert_eq!(
