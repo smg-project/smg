@@ -156,7 +156,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::decode_member_tag,
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -990,6 +990,7 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
     /// Admission must claim against the engine's running window, not read `load_counter`: two
@@ -1032,6 +1033,7 @@ pub struct WorkerRuntime {
     contact_state: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
+    load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -1481,6 +1483,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_key: LoadKey::for_url(url),
             load_timeline_enabled: AtomicBool::new(false),
             load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
@@ -1512,6 +1515,7 @@ impl WorkerRuntime {
             contact_state: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
+            load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1531,6 +1535,12 @@ impl WorkerRuntime {
             kv_events: OnceLock::new(),
             liveness_guard: ArcSwapOption::empty(),
         }
+    }
+
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline(always)]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
     }
 
     pub fn note_admitted(&self) {
@@ -2109,11 +2119,33 @@ impl WorkerRuntime {
         self.pushed_loads.store(true, Ordering::Relaxed);
     }
 
+    /// Called only from `liveness::on_load_report_on`, under `liveness_lock` and after its
+    /// superseded check: the stall fences compare this seq under that lock, against accepted
+    /// pushed reports alone.
+    pub(crate) fn note_pushed_load_report(&self) {
+        self.load_record_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn load_record_seq(&self) -> u64 {
+        self.load_record_seq.load(Ordering::Acquire)
+    }
+
     /// The monitor that took this worker's load records stopped: the worker
     /// reads as one whose stream never pushed, until that stream's next
-    /// record ([`Self::note_load_record`]).
+    /// record ([`Self::note_load_record`]). Preserves `engine_stalled`.
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+    }
+
+    /// Clears `pushed_loads` and `engine_stalled` under `liveness_lock` if `expected_seq` matches.
+    pub(crate) fn retire_load_records(&self, expected_seq: Option<u64>) -> bool {
+        let _liveness = self.liveness_lock.lock();
+        if expected_seq.is_some_and(|seq| self.load_record_seq() != seq) {
+            return false;
+        }
+        self.pushed_loads.store(false, Ordering::Relaxed);
+        self.engine_stalled.store(false, Ordering::Relaxed);
+        true
     }
 
     pub fn pushes_load_records(&self) -> bool {
@@ -5432,6 +5464,30 @@ pub(crate) mod tests {
         assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
         runtime.pd_dequeue(p);
         assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn forget_load_records_preserves_engine_stalled_while_retire_clears_it() {
+        let runtime = WorkerRuntime::new("grpc://w:30002", WorkerStatus::Ready);
+        runtime.note_load_record();
+        runtime.note_engine_stall(true);
+        assert!(runtime.pushes_load_records());
+        assert!(runtime.engine_stalled());
+
+        runtime.forget_load_records();
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            runtime.engine_stalled(),
+            "forgetting load records on monitor stop must preserve engine_stalled"
+        );
+
+        runtime.note_load_record();
+        assert!(runtime.retire_load_records(None));
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            !runtime.engine_stalled(),
+            "retiring load records must clear engine_stalled"
+        );
     }
 
     #[test]
