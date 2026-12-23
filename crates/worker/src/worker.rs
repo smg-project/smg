@@ -2343,19 +2343,15 @@ impl WorkerLoadResponse {
         }
     }
 
-    /// Average token usage ratio across DP ranks. Returns 0.0 if empty.
+    /// Mean token usage over the current ranks that measured it: placeholder and
+    /// verdict-excluded ranks are skipped, and `0.0` stands for no such rank.
     pub fn effective_token_usage(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
         self.measured_kv_mean(|l| l.token_usage)
     }
 
-    /// Average non-evictable KV pressure, with the legacy fallback per rank.
+    /// Mean non-evictable KV pressure over the same measured ranks (skipping placeholder and
+    /// verdict-excluded ranks, `0.0` when none), with the legacy fallback per rank.
     pub fn effective_kv_pressure(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
         self.measured_kv_mean(|load| load.active_token_usage.unwrap_or(load.token_usage))
     }
 
