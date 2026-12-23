@@ -3370,10 +3370,11 @@ mod fast_tools {
         parse_tool_general(s, String::new(), empty_function(), 0)
     }
 
-    /// Direct `&str` parser for top-level `"tools"` (`Option<Arc<[Tool]>>`) inside a request object.
+    /// Reads top-level `"tools"` (`Option<Arc<[Tool]>>`), enforcing depth-128 from the root and
+    /// delegating first-key `$serde_json::private::` objects under `2 * rem` bytes to
+    /// `serde_json::Value`.
     ///
-    /// Stages 1–3 entry `parameters` objects/arrays on the stack, enforces depth-128 from the root,
-    /// delegates `$serde_json::private::` objects to `serde_json::Value`, and returns `None` on errors.
+    /// `None` covers errors and declined valid shapes, so callers must fall back to `serde_json`.
     #[inline(never)]
     pub(crate) fn parse_arc_tools_str(text: &str) -> Option<(Option<Arc<[Tool]>>, &str)> {
         let s = ws(text);
