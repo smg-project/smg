@@ -2309,6 +2309,11 @@ async fn an_atomic_batch_replacement_of_a_draining_row_keeps_its_counters_owner(
     settle_task().await;
 
     old_handle.booked();
+    assert_eq!(
+        door.active_leases(end_a.id),
+        0,
+        "the old handle's booking does not count on the restored row"
+    );
     old_handle.freed();
     settle_task().await;
     assert_eq!(
