@@ -26,20 +26,24 @@ use tokio::{
     time::{self, Instant},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{service::Routes, transport::Server};
+use tonic::{
+    service::Routes,
+    transport::{server::TcpIncoming, Identity, Server, ServerTlsConfig},
+};
 
 use super::{
     ending, framed, grpc, held, leads, not_leader, owner, quiet, settings, snapshot, welcome,
-    Frames, Served,
+    Authority, Frames, Served,
 };
 use crate::{
     service::{
-        client::Link,
+        client::{Link, ANSWER_WAIT},
+        controller::tls::install_crypto_provider,
         proto,
         protocol::{PRINCIPAL_ENTRY, WATCH_LEAD_LOST},
         worker_follower::{
-            part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings,
-            FAILED_COOLDOWN, FIRST_RETRY, MAX_RETRY, QUICK_FOR, QUICK_RETRY,
+            part_of, run, spawned, Cells, LinkKeeper, PemFile, Tls, Waits, WorkerFollowerSettings,
+            FAILED_COOLDOWN, FIRST_RETRY, MAX_RETRY, MULTI_DIAL_WAIT, QUICK_FOR, QUICK_RETRY,
         },
     },
     store::MemoryStore,
@@ -49,10 +53,19 @@ const LONG: Duration = Duration::from_secs(600);
 
 const LET_GO: Duration = Duration::from_secs(60);
 
+#[derive(Debug)]
+struct RetryEvent {
+    at: Instant,
+    address: String,
+    error: String,
+    skipped: Option<String>,
+}
+
 #[derive(Clone, Default)]
 struct Said {
     delay: Arc<AtomicU64>,
     skipped: Arc<Mutex<Vec<String>>>,
+    retries: Option<mpsc::UnboundedSender<RetryEvent>>,
 }
 
 impl Said {
@@ -76,29 +89,48 @@ impl tracing::Subscriber for Said {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        struct Fields<'a> {
-            delay: &'a AtomicU64,
-            skipped: &'a Mutex<Vec<String>>,
+        #[derive(Default)]
+        struct Fields {
+            address: String,
+            error: String,
+            delay: Option<String>,
+            skipped: Option<String>,
         }
 
-        impl tracing::field::Visit for Fields<'_> {
+        impl tracing::field::Visit for Fields {
             fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                if field.name() == "skipped" {
-                    self.skipped.lock().push(value.to_owned());
+                match field.name() {
+                    "address" => self.address = value.to_owned(),
+                    "skipped" => self.skipped = Some(value.to_owned()),
+                    _ => {}
                 }
             }
 
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-                if field.name() == "delay" {
-                    self.delay.store(spoken(&format!("{value:?}")) + 1, Relaxed);
+                match field.name() {
+                    "error" => self.error = format!("{value:?}"),
+                    "delay" => self.delay = Some(format!("{value:?}")),
+                    _ => {}
                 }
             }
         }
 
-        event.record(&mut Fields {
-            delay: &self.delay,
-            skipped: &self.skipped,
-        });
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if let Some(skipped) = &fields.skipped {
+            self.skipped.lock().push(skipped.clone());
+        }
+        if let Some(delay) = fields.delay {
+            self.delay.store(spoken(&delay) + 1, Relaxed);
+            if let Some(retries) = &self.retries {
+                let _ = retries.send(RetryEvent {
+                    at: Instant::now(),
+                    address: fields.address,
+                    error: fields.error,
+                    skipped: fields.skipped,
+                });
+            }
+        }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -174,7 +206,19 @@ struct Hearing {
 
 impl Hearing {
     fn start() -> Self {
-        let said = Said::default();
+        Self::with_said(Said::default())
+    }
+
+    fn recording_retries() -> (Self, mpsc::UnboundedReceiver<RetryEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let said = Said {
+            retries: Some(tx),
+            ..Said::default()
+        };
+        (Self::with_said(said), rx)
+    }
+
+    fn with_said(said: Said) -> Self {
         let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let heard = tracing::subscriber::set_default(said.clone());
         Self {
@@ -1003,4 +1047,155 @@ async fn a_failed_redirect_is_followed_again_after_the_cooldown_expires() {
     );
     settled(&keeper).await;
     keeper.stop().await;
+}
+
+async fn advance_to_retry(retries: &mut mpsc::UnboundedReceiver<RetryEvent>) -> RetryEvent {
+    for _ in 0..20 {
+        if let Ok(event) = retries.try_recv() {
+            return event;
+        }
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("dial did not time out within 10s of virtual time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let (server, server_key) = authority.issue("controller");
+    let server_tls = ServerTlsConfig::new().identity(Identity::from_pem(server, server_key));
+
+    let hung = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung_addr = hung.local_addr().unwrap();
+    let standby_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let standby_addr = standby_socket.local_addr().unwrap();
+    let standby_hits = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new().fallback({
+        let standby_hits = Arc::clone(&standby_hits);
+        move |request: HttpRequest| {
+            let standby_hits = Arc::clone(&standby_hits);
+            async move {
+                if request.uri().path().ends_with("/Leader") {
+                    return grpc([leads()], "0");
+                }
+                assert!(request.uri().path().ends_with("/Session"));
+                standby_hits.fetch_add(1, Relaxed);
+                grpc([not_leader(hung_addr)], "9")
+            }
+        }
+    });
+    let mut served = Served::new();
+    served.spawn(
+        Server::builder()
+            .tls_config(server_tls)
+            .unwrap()
+            .add_routes(Routes::from(routes))
+            .serve_with_incoming(TcpIncoming::from(standby_socket).with_nodelay(Some(true))),
+    );
+
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let (hearing, mut retries) = Hearing::recording_retries();
+    let dial = WorkerFollowerSettings::of(
+        format!("{hung_addr},{standby_addr}"),
+        Some(tls),
+        "gw".to_owned(),
+    );
+    let started = Instant::now();
+    let keeper = hearing.keeping(dial);
+
+    let _first = time::timeout(LONG, hung.accept()).await.unwrap().unwrap();
+    let first_retry = advance_to_retry(&mut retries).await;
+    assert_eq!(first_retry.address, hung_addr.to_string());
+    assert!(
+        first_retry
+            .error
+            .contains(&format!("no answer within {MULTI_DIAL_WAIT:?}: the dial")),
+        "first rotation pick with healthy standby uses MULTI_DIAL_WAIT: {first_retry:?}"
+    );
+    assert_eq!(
+        first_retry.at.duration_since(started),
+        MULTI_DIAL_WAIT,
+        "first dial times out at MULTI_DIAL_WAIT without real-time drift"
+    );
+
+    let deadline = first_retry.at + FAILED_COOLDOWN + QUICK_RETRY * 2;
+    let mut skips = 0usize;
+    let (second_at, _second) = loop {
+        tokio::select! {
+            biased;
+            event = retries.recv() => {
+                let event = event.expect("subscriber lives");
+                assert_eq!(event.address, standby_addr.to_string());
+                assert_eq!(
+                    event.skipped.as_deref(),
+                    Some(hung_addr.to_string().as_str()),
+                    "standby redirect to cooling hung leader must be skipped: {event:?}"
+                );
+                skips += 1;
+                assert!(
+                    skips <= 5,
+                    "the keeper never dials the hung leader again: {skips} skipped redirects"
+                );
+            }
+            accepted = hung.accept() => {
+                let (stream, _) = accepted.unwrap();
+                break (Instant::now(), stream);
+            }
+            () = time::sleep_until(deadline) => {
+                panic!(
+                    "rotation did not dial hung leader within {:?} of first retry ({skips} skipped redirects)",
+                    deadline.duration_since(first_retry.at)
+                );
+            }
+        }
+    };
+    while let Ok(event) = retries.try_recv() {
+        assert_eq!(event.address, standby_addr.to_string());
+        assert_eq!(
+            event.skipped.as_deref(),
+            Some(hung_addr.to_string().as_str()),
+            "standby redirect to cooling hung leader must be skipped: {event:?}"
+        );
+        skips += 1;
+        assert!(
+            skips <= 5,
+            "the keeper never dials the hung leader again: {skips} skipped redirects"
+        );
+    }
+    assert_eq!(
+        skips, 5,
+        "standby skips every redirect throughout the 5s cooldown with deterministic virtual time"
+    );
+    assert_eq!(standby_hits.load(Relaxed), 5);
+    assert_eq!(
+        second_at.duration_since(first_retry.at),
+        FIRST_RETRY * 3 + QUICK_RETRY * 4 + part_of("gw"),
+        "rotation returns to hung leader on the first wake after cooldown expires"
+    );
+
+    let second_retry = advance_to_retry(&mut retries).await;
+    keeper.stop().await;
+
+    assert_eq!(second_retry.address, hung_addr.to_string());
+    assert!(
+        second_retry
+            .error
+            .contains(&format!("no answer within {ANSWER_WAIT:?}: the dial")),
+        "next rotation pick after short-dial timeout uses ANSWER_WAIT even with healthy standby: {second_retry:?}"
+    );
+    assert_eq!(
+        second_retry.at.duration_since(second_at),
+        ANSWER_WAIT,
+        "upgraded rotation dial waits full ANSWER_WAIT"
+    );
 }
