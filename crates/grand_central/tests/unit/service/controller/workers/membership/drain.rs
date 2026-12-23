@@ -1937,6 +1937,65 @@ async fn an_automatic_removal_asks_the_fence_again_behind_its_locks() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_automatic_removal_asks_the_fence_under_the_stores_membership_lock() {
+    let (store, door) = door();
+    let door = Arc::new(door);
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let id = WorkerId(row.id);
+    let lease = issue_lease(&store, id, 1, TERM);
+    door.deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+    complete_lease(&store, id, lease);
+    assert_eq!(door.active_leases(id), 0);
+
+    let live = Arc::new(AtomicU64::new(TERM));
+    let now = time::Instant::now().into_std();
+    let by = Principal::replica("controller-0");
+    let next = thread::scope(|scope| {
+        let membership = store.lock_workers();
+        let sweeper = scope.spawn(|| door.sweep_drains(&by, &fenced(&live), now));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The removal is past the holder's locks and waits for the store's membership lock.
+        while !door.objects.leaving() {
+            assert!(
+                Instant::now() < deadline,
+                "the removal reaches the store's membership lock"
+            );
+            thread::yield_now();
+        }
+        // The lease is released while the log still leads the term.
+        live.store(0, Ordering::SeqCst);
+        drop(membership);
+        sweeper.join().expect("the sweep ends")
+    });
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "no removal is journaled behind a lease released during the wait for the membership lock"
+    );
+    assert!(
+        next.is_some(),
+        "a refusal inside the term keeps the drain and asks for another sweep"
+    );
+
+    live.store(TERM, Ordering::SeqCst);
+    door.sweep_drains(&by, &fenced(&live), now);
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "the kept drain removes the row once the lease is held again"
+    );
+}
+
 #[test]
 fn a_recovery_pass_that_read_an_older_term_spares_a_newer_terms_drains() {
     let (store, door) = door();

@@ -1452,6 +1452,8 @@ impl MemoryStore {
         vetoing
     }
 
+    /// `leads` is asked under the membership lock, after any wait for it, so nothing is journaled
+    /// behind a fence that closed meanwhile.
     pub(crate) fn follow_objects(
         &self,
         change: MembershipChange,
@@ -1459,6 +1461,7 @@ impl MemoryStore {
         seen: Option<u64>,
         before: Option<&mut WorkerRow>,
         term: Option<u64>,
+        leads: &dyn Fn() -> bool,
     ) -> bool {
         let workers = self.writing_under(term);
         let table = |id: WorkerId| workers.rows.get(&id);
@@ -1470,7 +1473,7 @@ impl MemoryStore {
             | MembershipChange::Removed { id } => table(id),
             MembershipChange::StatusChanged { .. } => return false,
         };
-        if over.map(Row::revision) != seen {
+        if over.map(Row::revision) != seen || !leads() {
             return false;
         }
         if let (Some(row), Some(over)) = (&mut row, over) {

@@ -147,7 +147,7 @@ impl<G: Generation> Objects<G> {
             if before.revision != revision {
                 return None;
             }
-            self.take_decided(store, &mut before, term)
+            self.take_decided(store, &mut before, term, &|| true)
         })();
         #[cfg(feature = "controller")]
         store.drain_keepers();
@@ -158,16 +158,16 @@ impl<G: Generation> Objects<G> {
         &self,
         store: &MemoryStore,
         (id, rev, term, before_deadline): (WorkerId, u64, u64, bool),
-        leads: impl FnOnce() -> bool,
+        leads: impl Fn() -> bool,
     ) -> Option<MembershipChange> {
         let out = (|| {
             let _turn = self.turn.lock();
             let mut b = self.row_before(id).filter(|b| b.revision == rev)?;
             let _booking = before_deadline.then(|| self.idle.booking.write());
-            if (before_deadline && self.load_of(id) != 0) || !leads() {
+            if before_deadline && self.load_of(id) != 0 {
                 return None;
             }
-            self.take_decided(store, &mut b, Some(term))
+            self.take_decided(store, &mut b, Some(term), &leads)
         })();
         store.drain_keepers();
         out
@@ -211,7 +211,7 @@ impl<G: Generation> Objects<G> {
         if next_life {
             self.leaving.fetch_add(1, Release);
         }
-        let told = store.follow_objects(change, Some(row.clone()), seen, before, term);
+        let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
             self.put(row, built, old);
         }
@@ -243,10 +243,11 @@ impl<G: Generation> Objects<G> {
         store: &MemoryStore,
         before: &mut WorkerRow,
         term: Option<u64>,
+        leads: &dyn Fn() -> bool,
     ) -> Option<MembershipChange> {
         let (id, seen) = (before.id, Some(before.revision));
         let change = MembershipChange::Removed { id };
-        let told = || store.follow_objects(change, None, seen, Some(before), term);
+        let told = || store.follow_objects(change, None, seen, Some(before), term, leads);
         let behind = || self.end(id);
         leave_whole(store, &self.leaving, id, told, behind).then_some(change)
     }
