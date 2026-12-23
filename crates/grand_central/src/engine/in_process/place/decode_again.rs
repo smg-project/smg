@@ -43,6 +43,7 @@ impl InProcess {
         decode: Option<&Arc<dyn Worker>>,
         named: Option<NonZeroU16>,
         counted: Option<u64>,
+        encode_overload: bool,
     ) -> Result<(Arc<dyn Worker>, Option<&'a str>), Unplaced> {
         // A linked guard must ask again over its link.
         let Some(&engine) = held.door() else {
@@ -125,7 +126,7 @@ impl InProcess {
                     let at = engine.clock.micros(now);
                     pair::commit_decode(own, &answer, (&first_dec, &first_lease), at);
                 }
-                request.note_decode(first, held.decision().trace().lifted);
+                request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((decode, made.key()))
             }
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),
