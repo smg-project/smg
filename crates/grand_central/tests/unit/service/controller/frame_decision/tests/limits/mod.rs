@@ -153,7 +153,8 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     assert!(decided(5, 60, 1).pick().is_some());
     let page = series_of(&store);
     assert_eq!(counts(&page), [3, 1], "a retry is not judged");
-    assert_eq!(counted(&page, 1, "no-tenant"), 4);
+    assert_eq!(counted(&page, 1, "no-tenant"), 2);
+    assert_eq!(counted(&page, 1, "would-refuse"), 2);
     assert_eq!(counted(&page, 1, "passed"), 0);
     let mut named = sized(frame_for(MODEL, 6, 6), 20, 0);
     let facts = named.facts.as_mut().expect("the case's frame has facts");
@@ -162,8 +163,8 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     let decision = served(&store, &objects, named, GATEWAY, (now, now), None);
     assert!(decision.pick().is_some());
     let page = series_of(&store);
-    let by_tenant = ["passed", "no-tenant"].map(|result| counted(&page, 1, result));
-    assert_eq!(by_tenant, [1, 4]);
+    let by_tenant = ["passed", "no-tenant", "would-refuse"].map(|result| counted(&page, 1, result));
+    assert_eq!(by_tenant, [1, 2, 2]);
 }
 
 /// The hint gives seconds until the budget has room. Zero here means no retry can fit the frame.
@@ -501,4 +502,46 @@ fn a_named_tenants_own_amounts_judge_its_frames_at_the_controller() {
     assert_eq!(lacking(&third), Some(LimitAmount::Requests));
     let hint = limited(&third).expect("team-b spent the limit's two requests");
     assert!((25..=30).contains(&hint), "{hint} seconds");
+}
+
+#[test]
+fn an_enforced_tenant_limit_refuses_no_tenant_frames_past_its_default_fallback_budget() {
+    use crate::document::TenantSpec;
+
+    let limits = json!([{
+        "requests_per_minute": 2,
+        "tokens_per_minute": 100,
+        "mode": "enforce",
+        "tenants": {
+            "team-a": { "requests_per_minute": 5, "tokens_per_minute": 500 }
+        }
+    }]);
+    let mut document = limiting(false, 1, 1.0, &limits);
+    document
+        .tenants
+        .insert("team-a".to_owned(), TenantSpec::default());
+    let store = store_serving(&document);
+    let objects = holder(&store);
+    for name in ["w0", "w1"] {
+        ready(&store, &objects, name, MODEL, Role::Single, WireModes::HTTP);
+    }
+    let now = Instant::now();
+    let decided = |id: u8, size: u32| {
+        let frame = sized(frame_for(MODEL, id, u64::from(id)), size, 0);
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        let _unfiled = take_unfiled();
+        decision
+    };
+    assert!(decided(1, 60).pick().is_some());
+    let over_tokens = decided(2, 60);
+    assert_eq!(lacking(&over_tokens), Some(LimitAmount::Tokens));
+    assert!(limited(&over_tokens).is_some_and(|hint| (10..=12).contains(&hint)));
+    assert!(decided(3, 40).pick().is_some());
+    let over_reqs = decided(4, 0);
+    assert_eq!(lacking(&over_reqs), Some(LimitAmount::Requests));
+    assert!(limited(&over_reqs).is_some_and(|hint| (25..=30).contains(&hint)));
+    let page = series_of(&store);
+    assert_eq!(counted(&page, 0, "no-tenant"), 2);
+    assert_eq!(counted(&page, 0, "refused"), 2);
+    assert_eq!(counted(&page, 0, "passed"), 0);
 }

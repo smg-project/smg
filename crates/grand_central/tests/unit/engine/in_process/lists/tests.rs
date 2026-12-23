@@ -21,7 +21,7 @@ use smg_worker::{
 };
 
 use super::*;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "follower")))]
 use crate::engine::view::WorkerId;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -597,10 +597,10 @@ fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
 fn places_made_of_another_list_answer_no_wrong_place() {
     let list: Arc<[Arc<dyn Worker>]> = (0..WALKED + 3).map(regular).collect();
     let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
-    let places = Places::of(&list);
+    let places = PoolMemberIndex::lazy(&list);
     for (place, worker) in list.iter().enumerate() {
-        assert_eq!(places.place_of(&list, worker), Some(place));
-        assert_eq!(places.place_of(&other, worker), None, "no wrong place");
+        assert_eq!(places.position_of(&list, worker), Some(place));
+        assert_eq!(places.position_of(&other, worker), None, "no wrong place");
     }
 
     let cell = ListCell::default();
@@ -618,6 +618,92 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[cfg(feature = "follower")]
+#[test]
+fn a_cell_resolves_workers_by_id_without_matching_another_list() {
+    use smg_worker::{registry::url_fingerprint, test_support::counting_url_reads};
+
+    use crate::engine::records::worker_id;
+
+    for url in ["", "http://worker-0:8000", "grpc://w1:8000@0"] {
+        assert_eq!(url_fingerprint(url), WorkerId::from_address(url).0);
+    }
+
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let list: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|i| counting_url_reads(regular(i), Arc::clone(&url_reads)))
+        .collect();
+    let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
+    let outsider = worker_id(regular(99).as_ref());
+    let index = PoolMemberIndex::from_workers(&list);
+    url_reads.store(0, Ordering::Relaxed);
+    let lent_list = PublishedList::with_facts(Arc::clone(&list), |_| FixedFacts::default())
+        .with_member_index(Some(Arc::clone(&index)));
+    assert!(Arc::ptr_eq(
+        lent_list.member_index().expect("member index lent"),
+        &index,
+    ));
+    assert!(Arc::ptr_eq(
+        lent_list
+            .lent()
+            .member_index()
+            .expect("lent list carries index"),
+        &index,
+    ));
+    for (at, worker) in list.iter().enumerate() {
+        let id = WorkerId::from_address(&format!("http://worker-{at}:8000"));
+        let found = lent_list
+            .lent()
+            .cell
+            .worker_by_id(&list, id)
+            .expect("listed worker resolved by id");
+        assert!(Arc::ptr_eq(found, worker));
+    }
+    assert!(lent_list
+        .lent()
+        .cell
+        .worker_by_id(&list, outsider)
+        .is_none());
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "pre-built member index resolves without reading worker URLs"
+    );
+
+    let stated = PublishedList::with_facts(Arc::clone(&list), |_| FixedFacts::default());
+    assert!(
+        stated.member_index().is_none(),
+        "stating list without lent index fills lazily"
+    );
+    let found = stated
+        .lent()
+        .cell
+        .worker_by_id(&list, worker_id(list[0].as_ref()))
+        .expect("lazy fallback resolves worker by id");
+    assert!(Arc::ptr_eq(found, &list[0]));
+
+    url_reads.store(0, Ordering::Relaxed);
+    let large: Arc<[Arc<dyn Worker>]> = (0..WALKED + 1)
+        .map(|i| counting_url_reads(regular(i), Arc::clone(&url_reads)))
+        .collect();
+    let large_cell = ListCell::default();
+    assert_eq!(large_cell.place_of(&large, &large[0]), Some(0));
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "place_of does not hash worker URLs into by_url_fingerprint"
+    );
+
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let empty_cell = ListCell::default();
+    assert!(empty_cell.worker_by_id(&empty, outsider).is_none());
+    assert!(empty_cell.member_index().is_none());
+
+    assert!(index
+        .worker_by_url_fingerprint(&other, WorkerId::from_address("http://worker-0:8000").0)
+        .is_none());
 }
 
 #[test]

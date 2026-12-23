@@ -554,7 +554,7 @@ gateway                                           controller (leader)
   A worker that a control call registered is gone until it is registered again.
   A synced standby that takes the lead holds the records and their statuses, and holds no watch.
 
-- A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
+- A controller that holds no document decides nothing: it has no source, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
   A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
@@ -633,7 +633,8 @@ The gateway can use its worker list to explain a refusal without deciding again.
 After a local decision finds no worker, the stage may ask the local engine again.
 
 The gateway pins requests for LoRA adapters or selected-token scores to the runtime that serves them.
-When a request with items names its worker, the gateway decides locally and keeps that worker.
+A request with items that names its worker states that number in its frame.
+A controller's `target-worker` shed is the answer: the number is not counted again as classic counts it.
 A retry selects just the pair, as a pair's retry does.
 With no items, the stage asks for the pair alone, even when the request names a worker.
 The gateway checks the pair against the route's rules.
@@ -837,7 +838,7 @@ Each item's encoder is read against the gateway's own word of its encoders the s
 Where that word or the classes of its prefills are of another length than their list, a request with items is not asked.
 The gateway's own engine declines it, as with no controller.
 An answer to one whose lists turned so across the wait is given up, whatever it says.
-No frame of an encode request states the number a request names its worker by: the gateway's own engine decides such a request.
+An encode request's frame states the number its request names its worker by, as a pair's frame does.
 The gateway reads why no answer came, ahead of the second half (`Asked::unavailable`): the link's own record of the cause.
 No series counts by it yet.
 Why an answer that picked was given up is said beside the second half's answer, to a host that asks (`Asked::place_saying`): its deadline passed, or no target of it held.

@@ -328,6 +328,25 @@ async fn a_start_under_an_address_the_validator_refuses_ends_in_its_words() {
 }
 
 #[tokio::test]
+async fn a_start_that_skipped_validation_still_refuses_zmq_beside_a_controller() {
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("controller:30100".to_owned()),
+        connection_mode: ConnectionMode::Zmq,
+        ..RouterConfig::default()
+    };
+    let refused = AppContext::from_config(config, 60, None, None)
+        .await
+        .expect_err("ZMQ under a controller is refused before building clients");
+    assert!(
+        refused.starts_with("Grand Central: ")
+            && refused.contains("ZMQ")
+            && refused.contains("connection_mode = zmq"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn a_start_that_skipped_validation_still_checks_the_controller_answer_wait() {
     for grand_central in [false, true] {
         let config = RouterConfig {

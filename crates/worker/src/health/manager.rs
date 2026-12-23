@@ -6,7 +6,7 @@ use std::{
     future::Future,
     ops::{Bound, ControlFlow},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::Poll,
     time::Duration,
 };
@@ -57,7 +57,7 @@ use crate::{
         event::{WorkerConnected, WorkerEvent, WorkerSignal},
         Generation, ProbeSnapshot, WorkerId, WorkerOrigin, WorkerRegistry,
     },
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     settings::UnhealthyRemovalScope,
     worker::{
         EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, GrpcPolicyRefusal,
@@ -406,9 +406,237 @@ struct ProbeCompletion {
     worker: Arc<dyn Worker>,
     expected_revision: u64,
     launched_status: WorkerStatus,
+    launched_at: tokio::time::Instant,
     probe_result: WorkerResult<()>,
     probe_contact: Option<(u64, u64)>,
     http2_downgraded: bool,
+}
+
+struct LivenessProbeGate {
+    worker: Weak<dyn Worker>,
+    revision: u64,
+    not_before: Option<tokio::time::Instant>,
+    queued: Option<tokio::time::Instant>,
+    dispatched: bool,
+}
+
+impl LivenessProbeGate {
+    fn for_worker(worker: &Arc<dyn Worker>, revision: u64) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            revision,
+            not_before: None,
+            queued: None,
+            dispatched: false,
+        }
+    }
+
+    fn matches(&self, worker: &Arc<dyn Worker>, revision: u64) -> bool {
+        self.revision == revision
+            && self
+                .worker
+                .upgrade()
+                .is_some_and(|current| Arc::ptr_eq(&current, worker))
+    }
+}
+
+fn ready_unreachable_probed(snapshot: &ProbeSnapshot, config: &WorkerManagerConfig) -> bool {
+    snapshot.worker.stall_reason() == Some(StallReason::Unreachable)
+        && snapshot.status == WorkerStatus::Ready
+        && matches!(
+            ProbeSlot::of_snapshot(
+                snapshot.worker.as_ref(),
+                snapshot.status,
+                snapshot.origin,
+                config,
+            ),
+            ProbeSlot::Probe(_)
+        )
+}
+
+fn timeout_gap(worker: &dyn Worker) -> Duration {
+    Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1))
+}
+
+struct ProbeDispatch<'a> {
+    next_check: &'a mut DeadlineSchedule,
+    in_flight: &'a mut HashSet<WorkerId>,
+    probes: &'a mut ProbeFutures,
+    liveness_gates: &'a mut LivenessProbeGates,
+}
+
+#[derive(Default)]
+struct LivenessProbeGates(FxHashMap<WorkerId, LivenessProbeGate>);
+
+impl LivenessProbeGates {
+    fn drop_stale(&mut self, worker_id: &WorkerId, worker: &Arc<dyn Worker>, revision: u64) {
+        if self
+            .0
+            .get(worker_id)
+            .is_some_and(|g| !g.matches(worker, revision))
+        {
+            self.0.remove(worker_id);
+        }
+    }
+
+    fn gate_for(
+        &mut self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+    ) -> &mut LivenessProbeGate {
+        let gate = self
+            .0
+            .entry(worker_id.clone())
+            .or_insert_with(|| LivenessProbeGate::for_worker(worker, revision));
+        if !gate.matches(worker, revision) {
+            *gate = LivenessProbeGate::for_worker(worker, revision);
+        }
+        gate
+    }
+
+    fn has_dispatched(
+        &self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+    ) -> bool {
+        self.0
+            .get(worker_id)
+            .is_some_and(|g| g.matches(worker, revision) && g.dispatched)
+    }
+
+    fn clear_queued(&mut self, worker_id: &WorkerId) {
+        if let Some(gate) = self.0.get_mut(worker_id) {
+            gate.queued = None;
+        }
+    }
+
+    /// Bring a `Ready` worker vetoed `Unreachable` forward for probing, bounded to one probe per
+    /// timeout window measured from actual probe dispatch.
+    fn probe_unreachable<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        worker_id: &WorkerId,
+        next_check: &mut DeadlineSchedule,
+        in_flight: &HashSet<WorkerId>,
+        config: &WorkerManagerConfig,
+    ) {
+        let Some(snapshot) = registry.snapshot_for_probe(worker_id) else {
+            self.0.remove(worker_id);
+            return;
+        };
+        self.drop_stale(worker_id, &snapshot.worker, snapshot.revision);
+        if !in_flight.contains(worker_id) {
+            self.probe_unreachable_snapshot(worker_id, &snapshot, next_check, config);
+        }
+    }
+
+    fn probe_unreachable_snapshot(
+        &mut self,
+        worker_id: &WorkerId,
+        snapshot: &ProbeSnapshot,
+        next_check: &mut DeadlineSchedule,
+        config: &WorkerManagerConfig,
+    ) {
+        if !ready_unreachable_probed(snapshot, config) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let due = self
+            .0
+            .get(worker_id)
+            .filter(|g| g.matches(&snapshot.worker, snapshot.revision))
+            .and_then(|g| g.not_before)
+            .filter(|&at| at > now)
+            .unwrap_or(now);
+        if next_check.bring_forward(worker_id.clone(), due) {
+            self.gate_for(worker_id, &snapshot.worker, snapshot.revision)
+                .queued = Some(due);
+        }
+    }
+
+    fn probe_unreachable_all<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        next_check: &mut DeadlineSchedule,
+        in_flight: &HashSet<WorkerId>,
+        config: &WorkerManagerConfig,
+    ) {
+        for d in registry.reconcile_snapshot() {
+            self.probe_unreachable(registry, &d.worker_id, next_check, in_flight, config);
+        }
+    }
+
+    fn on_launched(
+        &mut self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+        launched_status: WorkerStatus,
+        scheduled_due: Option<tokio::time::Instant>,
+        launched_at: tokio::time::Instant,
+    ) {
+        let gate = self.gate_for(worker_id, worker, revision);
+        gate.dispatched = true;
+        if std::mem::take(&mut gate.queued).is_some_and(|due| scheduled_due == Some(due))
+            && launched_status == WorkerStatus::Ready
+        {
+            gate.not_before = Some(deadline_after(launched_at, timeout_gap(worker.as_ref())));
+        } else if gate.not_before.is_some_and(|at| launched_at >= at) {
+            gate.not_before = None;
+        }
+    }
+
+    fn on_ready_probe<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        worker_id: &WorkerId,
+        probed: (&Arc<dyn Worker>, u64, tokio::time::Instant),
+        next_check: &mut DeadlineSchedule,
+        config: &WorkerManagerConfig,
+    ) {
+        let (worker, expected_revision, launched_at) = probed;
+        let Some(snapshot) = registry.snapshot_for_probe(worker_id) else {
+            self.0.remove(worker_id);
+            return;
+        };
+        self.drop_stale(worker_id, &snapshot.worker, snapshot.revision);
+        if snapshot.revision != expected_revision || !Arc::ptr_eq(&snapshot.worker, worker) {
+            self.probe_unreachable_snapshot(worker_id, &snapshot, next_check, config);
+            return;
+        }
+        if ready_unreachable_probed(&snapshot, config) {
+            let due = deadline_after(launched_at, timeout_gap(snapshot.worker.as_ref()));
+            let queued = next_check
+                .bring_forward(worker_id.clone(), due)
+                .then_some(due);
+            let gate = self.gate_for(worker_id, &snapshot.worker, snapshot.revision);
+            gate.not_before = Some(due);
+            gate.queued = queued;
+            gate.dispatched = true;
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some(gate) = self.0.get_mut(worker_id) {
+            if gate.queued.is_none() && gate.not_before.is_some_and(|at| now >= at) {
+                gate.not_before = None;
+            }
+        }
+    }
+
+    fn remove(&mut self, worker_id: &WorkerId) {
+        self.0.remove(worker_id);
+    }
+
+    fn retain_matching<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
+        self.0.retain(|worker_id, gate| {
+            gate.queued = None;
+            registry
+                .snapshot_for_probe(worker_id)
+                .is_some_and(|s| gate.matches(&s.worker, s.revision))
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -541,15 +769,16 @@ impl DeadlineSchedule {
         self.ordered.insert(DeadlineKey::Entry(deadline, worker_id));
     }
 
-    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) -> bool {
         if self
             .deadlines
             .get(&worker_id)
             .is_some_and(|&old| old <= deadline)
         {
-            return;
+            return false;
         }
         self.insert(worker_id, deadline);
+        true
     }
 
     fn remove(&mut self, worker_id: &WorkerId) {
@@ -840,18 +1069,23 @@ async fn run_health_loop<G: Generation>(
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let mut in_flight: HashSet<WorkerId> = HashSet::new();
     let mut pending_removals: HashMap<WorkerId, u64> = HashMap::new();
+    let mut liveness_gates = LivenessProbeGates::default();
 
     tell_liveness_of_all(&registry, sink.as_ref());
+    liveness_gates.probe_unreachable_all(&registry, &mut next_check, &in_flight, &config);
 
     loop {
         let now = tokio::time::Instant::now();
-        let removals = queue_due_probes(
+        let removals = queue_due_probes_with_gates(
             &registry,
             job_queue.is_some().then_some(&sink),
             &config,
-            &mut next_check,
-            &mut in_flight,
-            &mut probes,
+            &mut ProbeDispatch {
+                next_check: &mut next_check,
+                in_flight: &mut in_flight,
+                probes: &mut probes,
+                liveness_gates: &mut liveness_gates,
+            },
             now,
         );
         for removal in removals {
@@ -882,8 +1116,10 @@ async fn run_health_loop<G: Generation>(
                 let worker_id = completion.worker_id.clone();
                 let worker = Arc::clone(&completion.worker);
                 let expected_revision = completion.expected_revision;
+                let launched_at = completion.launched_at;
                 let probe_ok = completion.probe_result.is_ok();
                 in_flight.remove(&worker_id);
+                let mut recheck_ready = false;
                 match apply_probe_completion(
                     &registry,
                     sink.as_ref(),
@@ -903,11 +1139,15 @@ async fn run_health_loop<G: Generation>(
                         ) == ProbeSlot::Removal
                         {
                             next_check.remove(&worker_id);
+                            liveness_gates.remove(&worker_id);
                             if removal_queue.is_some() {
-                                pending_removals.insert(worker_id, expected_revision);
+                                pending_removals.insert(worker_id.clone(), expected_revision);
                             }
-                        } else if new != WorkerStatus::Failed {
-                            pending_removals.remove(&worker_id);
+                        } else {
+                            if new != WorkerStatus::Failed {
+                                pending_removals.remove(&worker_id);
+                            }
+                            recheck_ready = new == WorkerStatus::Ready;
                         }
                     }
                     ProbeAnswer::Stood(status)
@@ -929,10 +1169,29 @@ async fn run_health_loop<G: Generation>(
                                 worker.metadata().health_config.timeout_secs.max(1),
                             );
                             let due = deadline_after(tokio::time::Instant::now(), gap);
-                            next_check.bring_forward(worker_id, due);
+                            next_check.bring_forward(worker_id.clone(), due);
                         }
                     }
-                    ProbeAnswer::Stood(_) | ProbeAnswer::Stale => {}
+                    ProbeAnswer::Stood(WorkerStatus::Ready) => recheck_ready = true,
+                    ProbeAnswer::Stale => {
+                        liveness_gates.probe_unreachable(
+                            &registry,
+                            &worker_id,
+                            &mut next_check,
+                            &in_flight,
+                            &config,
+                        );
+                    }
+                    ProbeAnswer::Stood(_) => {}
+                }
+                if recheck_ready {
+                    liveness_gates.on_ready_probe(
+                        &registry,
+                        &worker_id,
+                        (&worker, expected_revision, launched_at),
+                        &mut next_check,
+                        &config,
+                    );
                 }
             }
             () = tokio::time::sleep_until(sleep_until) => {}
@@ -940,7 +1199,17 @@ async fn run_health_loop<G: Generation>(
             signal = signals.recv() => {
                 match signal {
                     Some(WorkerSignal::LivenessMoved { url }) => {
-                        apply_liveness_signal(&registry, sink.as_ref(), &url);
+                        if let Some(worker_id) =
+                            apply_liveness_signal(&registry, sink.as_ref(), &url)
+                        {
+                            liveness_gates.probe_unreachable(
+                                &registry,
+                                &worker_id,
+                                &mut next_check,
+                                &in_flight,
+                                &config,
+                            );
+                        }
                     }
                     Some(WorkerSignal::Connected(connected)) => {
                         apply_connect_signal_and_refresh(
@@ -958,11 +1227,21 @@ async fn run_health_loop<G: Generation>(
             }
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
+                let lagged = matches!(event, Err(broadcast::error::RecvError::Lagged(_)));
+                let promoted_ready = match &event {
+                    Ok(WorkerEvent::StatusChanged {
+                        worker_id,
+                        new_status: WorkerStatus::Ready,
+                        ..
+                    }) => Some(worker_id.clone()),
+                    _ => None,
+                };
                 match apply_registry_event(
                     event,
                     &registry,
                     &mut next_check,
                     &mut pending_removals,
+                    &mut liveness_gates,
                     &config,
                 ) {
                     ControlFlow::Break(()) => break,
@@ -979,6 +1258,23 @@ async fn run_health_loop<G: Generation>(
                         }
                     }
                     ControlFlow::Continue(None) => {}
+                }
+                if let Some(worker_id) = promoted_ready {
+                    liveness_gates.probe_unreachable(
+                        &registry,
+                        &worker_id,
+                        &mut next_check,
+                        &in_flight,
+                        &config,
+                    );
+                }
+                if lagged {
+                    liveness_gates.probe_unreachable_all(
+                        &registry,
+                        &mut next_check,
+                        &in_flight,
+                        &config,
+                    );
                 }
             }
             () = shutdown.notified() => {
@@ -997,6 +1293,7 @@ fn apply_registry_event<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut DeadlineSchedule,
     pending_removals: &mut HashMap<WorkerId, u64>,
+    liveness_gates: &mut LivenessProbeGates,
     config: &WorkerManagerConfig,
 ) -> ControlFlow<(), Option<RemovalCandidate>> {
     match event {
@@ -1030,10 +1327,24 @@ fn apply_registry_event<G: Generation>(
             }) = registry.snapshot_for_probe(&worker_id)
             else {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 pending_removals.remove(&worker_id);
                 return ControlFlow::Continue(None);
             };
+            liveness_gates.drop_stale(&worker_id, &worker, revision);
             let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+            if matches!(slot, ProbeSlot::Probe(_))
+                && next_check.contains_key(&worker_id)
+                && liveness_gates.has_dispatched(&worker_id, &worker, revision)
+            {
+                pending_removals.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            }
+            if matches!(slot, ProbeSlot::Probe(_)) {
+                liveness_gates.clear_queued(&worker_id);
+            } else {
+                liveness_gates.remove(&worker_id);
+            }
             schedule_at(
                 next_check,
                 worker_id.clone(),
@@ -1052,6 +1363,7 @@ fn apply_registry_event<G: Generation>(
         }
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
+            liveness_gates.remove(&worker_id);
             pending_removals.remove(&worker_id);
         }
         Ok(WorkerEvent::StatusChanged {
@@ -1101,6 +1413,7 @@ fn apply_registry_event<G: Generation>(
                 )
             });
             reconcile_from_registry(registry, next_check, config);
+            liveness_gates.retain_matching(registry);
         }
         Err(broadcast::error::RecvError::Closed) => {
             debug!("WorkerEvent channel closed; WorkerManager exiting");
@@ -1139,6 +1452,7 @@ fn reconcile_with_first_due<G: Generation>(
     next_check.clamp_after(tokio::time::Instant::now(), first_due);
 }
 
+#[cfg(test)]
 fn queue_due_probes<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     http2_sink: Option<&Arc<dyn HealthSink>>,
@@ -1148,6 +1462,34 @@ fn queue_due_probes<G: Generation>(
     probes: &mut ProbeFutures,
     now: tokio::time::Instant,
 ) -> Vec<RemovalCandidate> {
+    let mut liveness_gates = LivenessProbeGates::default();
+    queue_due_probes_with_gates(
+        registry,
+        http2_sink,
+        config,
+        &mut ProbeDispatch {
+            next_check,
+            in_flight,
+            probes,
+            liveness_gates: &mut liveness_gates,
+        },
+        now,
+    )
+}
+
+fn queue_due_probes_with_gates<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    http2_sink: Option<&Arc<dyn HealthSink>>,
+    config: &WorkerManagerConfig,
+    dispatch: &mut ProbeDispatch<'_>,
+    now: tokio::time::Instant,
+) -> Vec<RemovalCandidate> {
+    let ProbeDispatch {
+        next_check,
+        in_flight,
+        probes,
+        liveness_gates,
+    } = dispatch;
     let capacity = MAX_CONCURRENT_HEALTH_PROBES.saturating_sub(in_flight.len());
     if capacity == 0 {
         return Vec::new();
@@ -1165,6 +1507,7 @@ fn queue_due_probes<G: Generation>(
         }) = registry.snapshot_for_probe(&worker_id)
         else {
             next_check.remove(&worker_id);
+            liveness_gates.remove(&worker_id);
             continue;
         };
 
@@ -1173,10 +1516,12 @@ fn queue_due_probes<G: Generation>(
             ProbeSlot::Probe(interval) => interval,
             ProbeSlot::Unprobed => {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 continue;
             }
             ProbeSlot::Removal => {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 removals.push(RemovalCandidate {
                     worker_id: worker_id.clone(),
                     url: worker.base_url().to_string(),
@@ -1186,8 +1531,17 @@ fn queue_due_probes<G: Generation>(
             }
         };
 
+        let scheduled_due = next_check.deadlines.get(&worker_id).copied();
         next_check.insert(worker_id.clone(), deadline_after(now, interval));
         in_flight.insert(worker_id.clone());
+        liveness_gates.on_launched(
+            &worker_id,
+            &worker,
+            expected_revision,
+            launched_status,
+            scheduled_due,
+            now,
+        );
         let http2_sink = http2_sink
             .filter(|_| {
                 launched_status == WorkerStatus::Ready
@@ -1221,6 +1575,7 @@ fn queue_due_probes<G: Generation>(
                 worker,
                 expected_revision,
                 launched_status,
+                launched_at: now,
                 probe_result,
                 probe_contact,
                 http2_downgraded,
@@ -1243,6 +1598,7 @@ async fn apply_probe_completion<G: Generation>(
         worker,
         expected_revision,
         launched_status,
+        launched_at: _,
         probe_result,
         probe_contact,
         http2_downgraded,
@@ -1449,14 +1805,11 @@ fn apply_liveness_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     url: &str,
-) {
-    let Some(worker_id) = registry.get_id_by_url(url) else {
-        return;
-    };
-    let Some(worker) = registry.get(&worker_id) else {
-        return;
-    };
+) -> Option<WorkerId> {
+    let worker_id = registry.get_id_by_url(url)?;
+    let worker = registry.get(&worker_id)?;
     tell_liveness(sink, &worker_id, worker.as_ref());
+    Some(worker_id)
 }
 
 fn tell_liveness_of_all<G: Generation>(registry: &Arc<WorkerRegistry<G>>, sink: &dyn HealthSink) {
@@ -2562,27 +2915,34 @@ impl WorkerManager {
         let mut workers = worker_registry.get_all();
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let (mut loads, mut rank_count) = (Vec::new(), 0);
         for worker in workers {
             if model_id.is_some_and(|model| !worker.supports_model(model)) {
                 continue;
             }
-            let Some((report, sampled_at)) = snapshot.report(worker.url()) else {
+            let Some((report, sampled_at, _, rank_fresh_at)) =
+                snapshot.report_with_revision(worker.url())
+            else {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
             rank_count += usize::try_from(report.dp_rank_count)
                 .unwrap_or(0)
                 .max(report.loads.len());
-            let start = loads.len();
-            loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
-                worker: Some(worker.redacted_url().to_string()),
-                worker_type: Some(worker_type.clone()),
-                ..rank.clone()
-            }));
-            for row in &mut loads[start..] {
-                let from = row.sampled_at.unwrap_or(sampled_at);
+            for (i, rank) in report.loads.iter().enumerate() {
+                if rank.verdict_excluded {
+                    continue;
+                }
+                let mut row = SchedulerLoadSnapshot {
+                    worker: Some(worker.redacted_url().to_string()),
+                    worker_type: Some(worker_type.clone()),
+                    ..rank.clone()
+                };
+                let from = rank_fresh_at
+                    .and_then(|fresh| fresh.get(i).copied().flatten())
+                    .or(row.sampled_at)
+                    .unwrap_or(sampled_at);
                 row.rebase_prefill_work(from, now);
                 let elapsed_ns = now.saturating_duration_since(from).as_nanos();
                 let elapsed_ms = u32::try_from(elapsed_ns.div_ceil(1_000_000)).unwrap_or(u32::MAX);
@@ -2598,6 +2958,7 @@ impl WorkerManager {
                     *age = age.saturating_add(elapsed_ms);
                 }
                 row.sampled_at = Some(now);
+                loads.push(row);
             }
         }
 

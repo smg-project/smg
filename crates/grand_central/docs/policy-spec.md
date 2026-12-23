@@ -822,9 +822,14 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A ticket stands in no line where it was filed while the queue said another order, or ahead of a waiting one behind a controller's change of leader.
   While such a ticket is the queue's earliest, the ring gives no turn.
 
-- No ticket passes one that waited half of its queue's `timeout_ms`, rounded up to a whole millisecond.
-  Past that age the queue goes by arrival until that ticket leaves.
-  `starvation_threshold_ms` is optional under every order and only promotes ahead of higher bands.
+- Under `smallest-first`, after each aged or half-timeout turn at a queue's head, up to 3 smaller tickets may go before the next arrival-order turn.
+  Where a higher queue waits or arrives, only tickets that also reached `starvation_threshold_ms` may interleave ahead of it.
+
+- Under `first-fit`, `best-fit` and `tenant-fair`, no ticket passes one that waited half of its queue's `timeout_ms`, rounded up to a whole millisecond.
+  Past that age those orders go by arrival until that ticket leaves.
+
+- `starvation_threshold_ms` is optional under every order.
+  It promotes ahead of higher bands, and under `smallest-first` also starts the 1:3 interleaving inside the queue.
 
 - Except for a starved ticket, no lower queue goes where no ticket of the highest waiting queue fits.
   A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
@@ -883,7 +888,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
 - A limit states one amount at least, of the six.
-  A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
+  Under a limit by tenant, no-tenant requests share one default fallback budget, and tenants past 65,536 share another.
+  Named tenant overrides apply to neither fallback budget.
 
 - A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#kinds-of-tokens) says what each kind is.
 

@@ -80,7 +80,7 @@ use crate::{
             },
             overload,
             pair_index::{PdPairIndex, PdWire},
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
                 PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
@@ -105,9 +105,9 @@ use crate::{
             route_to_endpoint,
         },
         http::router::{
-            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
-            worker_answered, worker_body_too_large, BodyReadError, BodyTokens, RerankResponseSpec,
-            Router,
+            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry,
+            send_with_stale_conn_retry_if, stated_of_body, worker_answered, worker_body_too_large,
+            BodyReadError, BodyTokens, RerankResponseSpec, Router,
         },
         inference_pool::{pool_unsupported_mode, scope_of_extensions, scope_of_meta},
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
@@ -155,6 +155,10 @@ impl DecodeAhead {
 
     fn worker(&self) -> &dyn Worker {
         self.answer.worker().as_ref()
+    }
+
+    fn worker_arc(&self) -> &Arc<dyn Worker> {
+        self.answer.worker()
     }
 
     fn owed_behind_prefill(&self) -> bool {
@@ -1526,7 +1530,7 @@ impl PDRouter {
     }
 
     fn side_timed_out(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         worker: &dyn Worker,
         role: &'static str,
         what: &str,
@@ -1537,12 +1541,19 @@ impl PDRouter {
             "PD {what} timed out: {}",
             cause(e)
         );
-        Self::record_sequential_side(ledger, worker, role, StatusCode::GATEWAY_TIMEOUT);
+        if let Some(ledger) = ledger {
+            ledger.record_outcome(worker, StatusCode::GATEWAY_TIMEOUT.as_u16());
+        }
+        Metrics::record_worker_error(
+            role,
+            metrics_labels::CONNECTION_HTTP,
+            error_type_from_status(StatusCode::GATEWAY_TIMEOUT),
+        );
         request_timeout_response(format!("{what} timed out: {}", cause(e)))
     }
 
     fn side_failed_below_http(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         side: PdSide,
         phase: SidePhase,
         what: &str,
@@ -1558,7 +1569,14 @@ impl PDRouter {
             "PD {what} failed below HTTP: {}",
             cause(e)
         );
-        Self::record_sequential_side(ledger, worker, side.name(), StatusCode::BAD_GATEWAY);
+        if let Some(ledger) = ledger {
+            ledger.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
+        }
+        Metrics::record_worker_error(
+            side.name(),
+            metrics_labels::CONNECTION_HTTP,
+            error_type_from_status(StatusCode::BAD_GATEWAY),
+        );
         side.answer(phase, StatusCode::BAD_GATEWAY, cause(e))
     }
 
@@ -1568,7 +1586,7 @@ impl PDRouter {
         e: &reqwest::Error,
     ) -> Response {
         Self::side_failed_below_http(
-            ledger,
+            Some(ledger),
             PdSide::Prefill,
             SidePhase::Start,
             "Prefill request",
@@ -1583,7 +1601,7 @@ impl PDRouter {
         e: &reqwest::Error,
     ) -> Response {
         Self::side_failed_below_http(
-            ledger,
+            Some(ledger),
             PdSide::Prefill,
             SidePhase::Stream,
             "Prefill response",
@@ -1593,7 +1611,7 @@ impl PDRouter {
     }
 
     fn decode_transport_failed(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         decode: &dyn Worker,
         guard: &WorkerLoadGuard,
         e: &reqwest::Error,
@@ -2184,6 +2202,9 @@ impl PDRouter {
             },
             _ => decode,
         };
+        if !self.worker_registry.is_current_handle(decode.worker_arc()) {
+            return deregistered_decode_response(decode.worker());
+        }
         // The decode's rank is read here, behind the ask: a decode that
         // moved is sent the rank of the row it moved to.
         let decode_request = self.build_post_with_headers(
@@ -2195,10 +2216,32 @@ impl PDRouter {
         );
         let (decode, decode_guard) = decode.sent();
         decode_count.count();
-        let decode_response = match send_with_stale_conn_retry(decode_request).await {
+        let mut stale_on_retry = false;
+        let decode_response = match send_with_stale_conn_retry_if(decode_request, || {
+            let current = self.worker_registry.is_current_handle(&decode);
+            stale_on_retry = !current;
+            current
+        })
+        .await
+        {
             Ok(response) => response,
+            Err(e) if stale_on_retry => {
+                warn!(
+                    worker = Endpoint::redacted_str(decode.url()),
+                    "PD decode request failed below HTTP and its worker was replaced; \
+                     not resending: {}",
+                    cause(&e)
+                );
+                RequestEnd::of(&decode_guard)
+                    .report(StatusCode::SERVICE_UNAVAILABLE.as_u16(), || false);
+                return deregistered_decode_response(decode.as_ref());
+            }
             Err(e) => {
-                return Self::decode_transport_failed(ledger, decode.as_ref(), &decode_guard, &e);
+                let charge = self
+                    .worker_registry
+                    .is_current_handle(&decode)
+                    .then_some(ledger);
+                return Self::decode_transport_failed(charge, decode.as_ref(), &decode_guard, &e);
             }
         };
 
@@ -2292,7 +2335,7 @@ impl PDRouter {
                         Ok(response) => break Err(response),
                         Err(e) => {
                             return Self::decode_transport_failed(
-                                ledger,
+                                Some(ledger),
                                 decode.as_ref(),
                                 &decode_guard,
                                 &e,
@@ -2351,7 +2394,7 @@ impl PDRouter {
                         Ok(response) => response,
                         Err(e) => {
                             return Self::decode_transport_failed(
-                                ledger,
+                                Some(ledger),
                                 decode.as_ref(),
                                 &decode_guard,
                                 &e,
@@ -3872,7 +3915,7 @@ mod tests {
         let ledger = AttemptLedger::default();
 
         let response = PDRouter::side_failed_below_http(
-            &ledger,
+            Some(&ledger),
             PdSide::Prefill,
             SidePhase::Start,
             "prefill request",
@@ -3910,7 +3953,7 @@ mod tests {
         let ledger = AttemptLedger::default();
 
         let response = PDRouter::side_failed_below_http(
-            &ledger,
+            Some(&ledger),
             PdSide::Decode,
             SidePhase::Start,
             "decode request",
@@ -9812,7 +9855,7 @@ mod tests {
         spawn_recording_stub(healthy_answer(shape, side)).await.0
     }
 
-    fn healthy_answer(shape: Shape, side: PdSide) -> &'static str {
+    pub(super) fn healthy_answer(shape: Shape, side: PdSide) -> &'static str {
         match (shape, side) {
             (Shape::Sequential, PdSide::Prefill) => {
                 r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#
@@ -9851,7 +9894,7 @@ mod tests {
         }
     }
 
-    async fn chat_through(router: &PDRouter, streamed: bool) -> Response {
+    pub(super) async fn chat_through(router: &PDRouter, streamed: bool) -> Response {
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let request = serde_json::from_value(json!({
             "model": "m",
@@ -11002,14 +11045,14 @@ mod tests {
         assert_eq!(decode.load(), 0);
     }
 
-    struct HeldStub {
-        url: String,
-        hits: Arc<AtomicUsize>,
-        reached: Arc<tokio::sync::Notify>,
-        answers: Arc<tokio::sync::Notify>,
+    pub(super) struct HeldStub {
+        pub(super) url: String,
+        pub(super) hits: Arc<AtomicUsize>,
+        pub(super) reached: Arc<tokio::sync::Notify>,
+        pub(super) answers: Arc<tokio::sync::Notify>,
     }
 
-    async fn spawn_held_stub(reply: &'static str) -> HeldStub {
+    pub(super) async fn spawn_held_stub(reply: &'static str) -> HeldStub {
         let reply: Value = serde_json::from_str(reply).expect("a JSON reply");
         spawn_held_stub_with(move |_| reply.clone()).await
     }
@@ -12588,3 +12631,7 @@ mod holds;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/usage_frame.rs"]
 mod usage_frame;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/deregistered_decode.rs"]
+mod deregistered_decode;
