@@ -844,26 +844,11 @@ impl Engine {
                 }
             })
         };
-        let pair_scoped = || {
-            cfg!(any(feature = "wasm", feature = "controller"))
-                && super::pair_sides(entry, facts)
-                    .0
-                    .into_iter()
-                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()))
-        };
-        let row_wise_deferred = needs
-            && record_over
-            && !built_in
-            && pair_scoped()
-            && profile.hard_filters().all(|f| f.row_wise());
         if needs {
-            let deferred_prefills =
-                row_wise_deferred.then_some((encode.prefill_classes, cx.places));
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
-                deferred_prefills,
                 |at, row, of| wanted.takes(at, row, of),
                 classify,
             );
@@ -980,7 +965,12 @@ impl Engine {
         if !every_prefill {
             let whole = pools.prefills.len();
             let widens = lift && side.encoders.can_widen();
-            let track = widens && (row_wise_deferred || pair_scoped());
+            let track = widens
+                && cfg!(any(feature = "wasm", feature = "controller"))
+                && super::pair_sides(entry, facts)
+                    .0
+                    .into_iter()
+                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()));
             let deferred = track && side.encoders.has_deferred();
             side.prefill_places.clear();
             let visit = |at: u32| {
@@ -1128,7 +1118,7 @@ impl Engine {
                         || (side.encoders.has_deferred()
                             && side.encoders.admits_matched_deferred(
                                 encode.encoders,
-                                row_wise_deferred,
+                                profile.hard_filters().all(|f| f.row_wise()),
                                 open_tail,
                             ));
                     if admits {

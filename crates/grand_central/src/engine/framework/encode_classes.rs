@@ -2,8 +2,6 @@
 //! class's number is a name inside one derivation: never compare it across two, never keep it.
 
 use std::collections::hash_map::Entry;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
 
@@ -252,52 +250,39 @@ enum SparseState {
     Over { head: u32, tail: u32, queued: bool },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DeferredIndex {
-    #[default]
-    None,
-    Single(u32),
-    Multi,
-}
-
 #[derive(Debug, Default)]
 pub(super) struct EncoderClasses {
     open: ClassBits,
     member: ClassBits,
     over: ClassBits,
-    wanted: ClassBits,
     over_heads: Vec<(u32, u32)>,
     far_open: Vec<u32>,
     far_member: Vec<u32>,
     far_over: Vec<u32>,
-    far_wanted: Vec<u32>,
     far_states: FxHashMap<u32, SparseState>,
     opened: Vec<u32>,
     overloaded: Vec<u32>,
     over_classes: Vec<(u32, u32, u32)>,
     single_head: (u32, u32),
-    deferred_index: DeferredIndex,
+    deferred_indexed: bool,
     widens: bool,
     over_dense: bool,
     has_deferred: bool,
     #[cfg(test)]
-    deferred_visits: AtomicUsize,
+    deferred_visits: usize,
     #[cfg(test)]
     deferred_index_writes: usize,
 }
 
 impl EncoderClasses {
     /// Membership is read over every encoder even under `places`: it says what the model takes,
-    /// and a place only what this request may reach. `deferred_prefills` enables lazy chain
-    /// indexing only for unopen caller-allowed prefill classes when row-wise deferred diagnosis
-    /// may run.
+    /// and a place only what this request may reach.
     #[inline(always)]
     pub(super) fn read(
         &mut self,
         encoders: &[Candidate],
         facts: &[EncoderFacts],
         places: Option<&[u32]>,
-        deferred_prefills: Option<(&[u32], Option<&[u32]>)>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         classify: impl Fn(&Candidate, bool) -> EncoderOpen,
     ) -> bool {
@@ -313,15 +298,14 @@ impl EncoderClasses {
         self.overloaded.clear();
         self.over_classes.clear();
         self.single_head = (NO_NEXT, NO_NEXT);
-        self.deferred_index = DeferredIndex::None;
+        self.deferred_indexed = false;
         #[cfg(test)]
         {
-            *self.deferred_visits.get_mut() = 0;
+            self.deferred_visits = 0;
             self.deferred_index_writes = 0;
         }
         let word_cap = self.open.words().len();
         let (mut over_reset, mut over_only, mut has_deferred) = (false, 0u32, false);
-        let mut pending_prefills = deferred_prefills;
         let mut allowed = places.inspect(|p| super::places::debug_assert_ascending(p));
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
             let reached = allowed.as_mut().is_none_or(|rest| {
@@ -364,15 +348,6 @@ impl EncoderClasses {
                                 over_only -= 1;
                             }
                         }
-                        match self.deferred_index {
-                            DeferredIndex::Single(wanted) if wanted == of.class => {
-                                self.deferred_index = DeferredIndex::None;
-                            }
-                            DeferredIndex::Multi if self.wanted_has(of.class) => {
-                                self.deferred_index = DeferredIndex::None;
-                            }
-                            _ => {}
-                        }
                     }
                 } else if !was_open {
                     let skip = match state {
@@ -383,68 +358,23 @@ impl EncoderClasses {
                         }
                         EncoderOpen::Open | EncoderOpen::Rejected => continue,
                     };
-                    let idx = self.overloaded.len() as u32;
-                    debug_assert!(idx < NO_NEXT);
-                    if let Some((prefill_classes, prefill_places)) = pending_prefills.take() {
-                        self.init_deferred_index(width, word_cap, prefill_classes, prefill_places);
-                    }
+                    debug_assert!(self.overloaded.len() < NO_NEXT as usize);
                     if dense {
                         if !over_reset {
                             self.over.reset(width);
                             over_reset = true;
                         }
-                        let first_for_class = !self.over.has(of.class);
-                        if first_for_class {
+                        if !self.over.has(of.class) {
                             over_only += 1;
                             self.over.insert(of.class);
                         }
-                        match self.deferred_index {
-                            DeferredIndex::Single(wanted) if wanted == of.class => {
-                                self.push_single(idx);
-                            }
-                            DeferredIndex::Multi if self.wanted_has(of.class) => {
-                                self.push_multi_dense(word_cap, of.class, idx, first_for_class);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        let link_sparse = self.deferred_index == DeferredIndex::Multi
-                            && self.wanted_has(of.class);
-                        match self.far_states.entry(of.class) {
-                            Entry::Occupied(mut entry) => {
-                                if link_sparse {
-                                    if let SparseState::Over { head, tail, .. } = entry.get_mut() {
-                                        debug_assert_ne!(*head, NO_NEXT);
-                                        self.over_classes[*tail as usize].2 = idx;
-                                        *tail = idx;
-                                        #[cfg(test)]
-                                        {
-                                            self.deferred_index_writes += 1;
-                                        }
-                                    }
-                                }
-                            }
-                            Entry::Vacant(entry) => {
-                                let (head, tail) = if link_sparse {
-                                    #[cfg(test)]
-                                    {
-                                        self.deferred_index_writes += 1;
-                                    }
-                                    (idx, idx)
-                                } else {
-                                    (NO_NEXT, NO_NEXT)
-                                };
-                                entry.insert(SparseState::Over {
-                                    head,
-                                    tail,
-                                    queued: false,
-                                });
-                                over_only += 1;
-                            }
-                        }
-                        if self.deferred_index == DeferredIndex::Single(of.class) {
-                            self.push_single(idx);
-                        }
+                    } else if let Entry::Vacant(entry) = self.far_states.entry(of.class) {
+                        entry.insert(SparseState::Over {
+                            head: NO_NEXT,
+                            tail: NO_NEXT,
+                            queued: false,
+                        });
+                        over_only += 1;
                     }
                     has_deferred |= skip != VERIFIED;
                     self.overloaded.push(at);
@@ -462,112 +392,70 @@ impl EncoderClasses {
 
     #[cold]
     #[inline(never)]
-    fn init_deferred_index(
-        &mut self,
-        width: usize,
-        word_cap: usize,
-        prefill_classes: &[u32],
-        prefill_places: Option<&[u32]>,
-    ) {
-        let (open, far_states, wanted, far_wanted) = (
-            &self.open,
-            &self.far_states,
-            &mut self.wanted,
-            &mut self.far_wanted,
-        );
-        let mut single = 0u32;
-        let mut multi = false;
-        let mut record = |pc: u32| -> bool {
-            if pc == 0 {
-                return false;
-            }
-            let is_open = if (pc as usize / 64) < word_cap {
-                open.has(pc)
-            } else {
-                !far_states.is_empty() && matches!(far_states.get(&pc), Some(SparseState::Open))
-            };
-            if is_open {
-                return true;
-            }
-            if !multi {
-                if single == 0 || single == pc {
-                    single = pc;
-                    return false;
+    fn build_deferred_index(&mut self, word_cap: usize) {
+        self.deferred_indexed = true;
+        if let [single] = *self.far_over.as_slice() {
+            self.single_head = (NO_NEXT, NO_NEXT);
+            for idx in 0..self.over_classes.len() {
+                if self.over_classes[idx].0 != single {
+                    continue;
                 }
-                multi = true;
-                wanted.reset(width);
-                far_wanted.clear();
-                if !wanted.insert(single) {
-                    far_wanted.push(single);
+                let (head, tail) = &mut self.single_head;
+                link_over(&mut self.over_classes, head, tail, idx);
+                #[cfg(test)]
+                {
+                    self.deferred_index_writes += 1;
                 }
             }
-            if !wanted.insert(pc) {
-                far_wanted.push(pc);
-            }
-            false
-        };
-        let any_open = if let Some(stated) = prefill_places {
-            super::places::debug_assert_ascending(stated);
-            stated
-                .iter()
-                .copied()
-                .take_while(|&at| (at as usize) < prefill_classes.len())
-                .any(|at| record(prefill_classes[at as usize]))
-        } else {
-            prefill_classes.iter().copied().any(record)
-        };
-        if any_open || single == 0 {
-            self.deferred_index = DeferredIndex::None;
             return;
         }
-        if multi {
-            if !far_wanted.is_empty() {
-                far_wanted.sort_unstable();
-                far_wanted.dedup();
+        let mut has_dense = false;
+        for &matched in &self.far_over {
+            if (matched as usize / 64) < word_cap {
+                has_dense = true;
+            } else if let Some(SparseState::Over { head, tail, .. }) =
+                self.far_states.get_mut(&matched)
+            {
+                *head = NO_NEXT;
+                *tail = NO_NEXT;
             }
-            self.deferred_index = DeferredIndex::Multi;
-        } else {
-            self.deferred_index = DeferredIndex::Single(single);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn push_single(&mut self, idx: u32) {
-        if self.single_head.0 == NO_NEXT {
-            self.single_head = (idx, idx);
-        } else {
-            self.over_classes[self.single_head.1 as usize].2 = idx;
-            self.single_head.1 = idx;
+        if has_dense {
+            let over_cap = word_cap * 64;
+            if self.over_heads.len() < over_cap {
+                self.over_heads.resize(over_cap, (NO_NEXT, NO_NEXT));
+            }
+            for &matched in &self.far_over {
+                if (matched as usize / 64) < word_cap {
+                    self.over_heads[matched as usize] = (NO_NEXT, NO_NEXT);
+                }
+            }
         }
-        #[cfg(test)]
-        {
-            self.deferred_index_writes += 1;
+        for idx in 0..self.over_classes.len() {
+            let class = self.over_classes[idx].0;
+            if (class as usize / 64) < word_cap {
+                if !has_dense || self.open.has(class) || self.over.has(class) {
+                    continue;
+                }
+                let (head, tail) = &mut self.over_heads[class as usize];
+                link_over(&mut self.over_classes, head, tail, idx);
+                #[cfg(test)]
+                {
+                    self.deferred_index_writes += 1;
+                }
+            } else if let Some(SparseState::Over {
+                head,
+                tail,
+                queued: true,
+            }) = self.far_states.get_mut(&class)
+            {
+                link_over(&mut self.over_classes, head, tail, idx);
+                #[cfg(test)]
+                {
+                    self.deferred_index_writes += 1;
+                }
+            }
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn push_multi_dense(&mut self, word_cap: usize, class: u32, idx: u32, first_for_class: bool) {
-        let over_cap = word_cap * 64;
-        if self.over_heads.len() < over_cap {
-            self.over_heads.resize(over_cap, (NO_NEXT, NO_NEXT));
-        }
-        if first_for_class {
-            self.over_heads[class as usize] = (idx, idx);
-        } else {
-            let (_, tail) = &mut self.over_heads[class as usize];
-            self.over_classes[*tail as usize].2 = idx;
-            *tail = idx;
-        }
-        #[cfg(test)]
-        {
-            self.deferred_index_writes += 1;
-        }
-    }
-
-    fn wanted_has(&self, class: u32) -> bool {
-        holds(&self.wanted, &self.far_wanted, class)
     }
 
     /// `open_tail` runs deferred lifted hard-filter checks on recorded encoders.
@@ -581,7 +469,7 @@ impl EncoderClasses {
         self.widens = false;
         self.over_dense = false;
         self.has_deferred = false;
-        self.deferred_index = DeferredIndex::None;
+        self.deferred_indexed = false;
         self.single_head = (NO_NEXT, NO_NEXT);
         self.far_over.clear();
         for (at, (class, skip, _)) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
@@ -612,7 +500,7 @@ impl EncoderClasses {
         self.widens = false;
         self.over_dense = false;
         self.has_deferred = false;
-        self.deferred_index = DeferredIndex::None;
+        self.deferred_indexed = false;
         self.single_head = (NO_NEXT, NO_NEXT);
         self.far_over.clear();
         let (open_words, far_open) = (self.open.words(), &self.far_open);
@@ -685,6 +573,7 @@ impl EncoderClasses {
         };
         if matched {
             self.far_over.push(class);
+            self.deferred_indexed = false;
         }
         false
     }
@@ -692,13 +581,15 @@ impl EncoderClasses {
     #[cold]
     #[inline(never)]
     pub(super) fn admits_matched_deferred(
-        &self,
+        &mut self,
         encoders: &[Candidate],
         row_wise: bool,
         open_tail: impl Fn(&Candidate, u32) -> bool,
     ) -> bool {
         #[cfg(test)]
-        self.deferred_visits.store(0, Ordering::Relaxed);
+        {
+            self.deferred_visits = 0;
+        }
         if !self.has_deferred || self.far_over.is_empty() || self.over_classes.is_empty() {
             return false;
         }
@@ -709,30 +600,28 @@ impl EncoderClasses {
         };
         let word_cap = self.open.words().len();
         if row_wise {
+            if !self.deferred_indexed {
+                self.build_deferred_index(word_cap);
+            }
+            let single = self.far_over.len() == 1;
             for &class in &self.far_over {
-                let mut cur = match self.deferred_index {
-                    DeferredIndex::Single(wanted) if wanted == class => self.single_head.0,
-                    DeferredIndex::Multi => {
-                        if (class as usize / 64) < word_cap {
-                            if self.wanted.has(class) {
-                                self.over_heads
-                                    .get(class as usize)
-                                    .map_or(NO_NEXT, |&(head, _)| head)
-                            } else {
-                                NO_NEXT
-                            }
-                        } else {
-                            match self.far_states.get(&class) {
-                                Some(&SparseState::Over { head, .. }) => head,
-                                _ => NO_NEXT,
-                            }
-                        }
+                let mut cur = if single {
+                    self.single_head.0
+                } else if (class as usize / 64) < word_cap {
+                    self.over_heads
+                        .get(class as usize)
+                        .map_or(NO_NEXT, |&(head, _)| head)
+                } else {
+                    match self.far_states.get(&class) {
+                        Some(&SparseState::Over { head, .. }) => head,
+                        _ => NO_NEXT,
                     }
-                    _ => NO_NEXT,
                 };
                 while cur != NO_NEXT {
                     #[cfg(test)]
-                    self.deferred_visits.fetch_add(1, Ordering::Relaxed);
+                    {
+                        self.deferred_visits += 1;
+                    }
                     let idx = cur as usize;
                     let at = self.overloaded[idx];
                     let (recorded, skip, next) = self.over_classes[idx];
@@ -752,7 +641,9 @@ impl EncoderClasses {
                 continue;
             }
             #[cfg(test)]
-            self.deferred_visits.fetch_add(1, Ordering::Relaxed);
+            {
+                self.deferred_visits += 1;
+            }
             if admits(at, skip) {
                 let matched = if (class as usize / 64) < word_cap {
                     !self.over.has(class)
@@ -887,4 +778,16 @@ fn holds_in(words: &[u64], far: &[u32], class: u32) -> bool {
 #[inline(never)]
 fn far_holds(far: &[u32], class: u32) -> bool {
     far.binary_search(&class).is_ok()
+}
+
+fn link_over(over_classes: &mut [(u32, u32, u32)], head: &mut u32, tail: &mut u32, idx: usize) {
+    over_classes[idx].2 = NO_NEXT;
+    let idx = idx as u32;
+    if *head == NO_NEXT {
+        *head = idx;
+        *tail = idx;
+    } else {
+        over_classes[*tail as usize].2 = idx;
+        *tail = idx;
+    }
 }

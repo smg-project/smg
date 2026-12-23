@@ -3731,13 +3731,32 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     open_last.facts = (0..=OVER)
         .map(|at| pushing(if at == OVER { 1 } else { 2 }))
         .collect();
+    open_last.prefills = (0..OVER).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+    open_last.prefill_classes = vec![1; OVER as usize];
     let decision = open_last.decide_in(&scoped_row_wise, &mut scratch);
-    assert_eq!(pair_of(&decision), (0, 0));
+    let (picked_prefill, picked_decode) = pair_of(&decision);
+    assert!(picked_prefill < OVER && picked_decode == 0);
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(
         enc_classes.deferred_index_writes(),
         0,
         "overloaded unrelated encoders preceding the open class-1 encoder must perform 0 deferred index writes"
+    );
+    assert_eq!(enc_classes.over_heads_capacity(), 0);
+
+    let mut open_last_same_class = make_same_class();
+    open_last_same_class.encoders = open_last.encoders.clone();
+    open_last_same_class.facts = vec![pushing(1); (OVER + 1) as usize];
+    open_last_same_class.prefills = (0..OVER).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+    open_last_same_class.prefill_classes = vec![1; OVER as usize];
+    let decision = open_last_same_class.decide_in(&scoped_row_wise, &mut scratch);
+    let (picked_prefill, picked_decode) = pair_of(&decision);
+    assert!(picked_prefill < OVER && picked_decode == 0);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_index_writes(),
+        0,
+        "overloaded same-class encoders preceding the open class-1 encoder must perform 0 deferred index writes"
     );
     assert_eq!(enc_classes.over_heads_capacity(), 0);
 
@@ -3757,6 +3776,7 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     let mut needs_widen = make_same_class();
     needs_widen.prefill_classes = vec![2];
     for (label, eng) in [
+        ("scoped row-wise", &scoped_row_wise),
         ("scoped built-in", &scoped_built_in),
         ("scoped non-row-wise", &scoped_non_row_wise),
         ("unscoped row-wise", &unscoped_row_wise),
@@ -3848,5 +3868,21 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
         enc_classes.deferred_index_writes(),
         4,
         "multi-class diagnosis indexes only the 4 matched encoders, skipping all {OVER} unrelated overloaded classes"
+    );
+    let warmed_heads_cap = enc_classes.over_heads_capacity();
+    assert!(warmed_heads_cap > 0);
+
+    let decision = blocked_multi.decide_in(&scoped_row_wise, &mut fresh);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 1);
+    assert_eq!(enc_classes.deferred_index_writes(), 4);
+    assert_eq!(
+        enc_classes.over_heads_capacity(),
+        warmed_heads_cap,
+        "warmed multi-class fail-closed diagnosis must reuse over_heads capacity without reallocating"
     );
 }

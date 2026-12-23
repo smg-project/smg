@@ -2432,6 +2432,10 @@ fn an_epd_deferred_encoder_decision_allocates_nothing_when_widening_is_impossibl
         fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
             true
         }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
     }
 
     #[derive(Debug)]
@@ -2458,6 +2462,10 @@ fn an_epd_deferred_encoder_decision_allocates_nothing_when_widening_is_impossibl
     }
 
     let mut stages = StageRegistry::builtin();
+    assert!(
+        AlwaysKeep.row_wise(),
+        "AlwaysKeep must be row-wise so deferred indexing stays active in allocation_pins"
+    );
     stages
         .filter("always-keep", || Box::new(AlwaysKeep))
         .expect("free filter name");
@@ -2574,6 +2582,83 @@ fn an_epd_deferred_encoder_decision_allocates_nothing_when_widening_is_impossibl
     assert_eq!(
         allocations, 0,
         "scoped epd decision where widening is impossible must not allocate a deferred index"
+    );
+
+    let open_last_encoders: Vec<Candidate> = (0..=UNRELATED + 1)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(11_000 + u64::from(at)), Role::Encode);
+            row.ec_compatible = true;
+            row.vision = true;
+            row.health.overloaded = at < UNRELATED;
+            row
+        })
+        .collect();
+    let open_last_facts: Vec<EncoderFacts> = (0..=UNRELATED + 1)
+        .map(|at| {
+            let mut fact = EncoderFacts::default();
+            fact.class = if at < UNRELATED {
+                3
+            } else if at == UNRELATED {
+                1
+            } else {
+                2
+            };
+            fact.handoff = EncodeHandoff::Push;
+            fact
+        })
+        .collect();
+    let open_last_prefills: Vec<Candidate> = (0..UNRELATED)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(21_000 + u64::from(at)), Role::Prefill);
+            row.pair_class = 1;
+            row.ec_compatible = true;
+            row.vision = true;
+            row
+        })
+        .collect();
+    let open_last_classes: Vec<u32> = (0..UNRELATED).map(|at| (at % 2) + 1).collect();
+    let mut open_last_pools = PairPools::default();
+    open_last_pools.prefills = &open_last_prefills;
+    open_last_pools.decodes = &decodes;
+    let mut open_last_encode = EncodePool::default();
+    open_last_encode.encoders = &open_last_encoders;
+    open_last_encode.facts = &open_last_facts;
+    open_last_encode.prefill_classes = &open_last_classes;
+    let open_last_pool = pool(UNRELATED);
+    let mut open_last_scratch = Scratch::new();
+    assert!(unscoped
+        .decide_encode_pair(
+            &req,
+            &open_last_pool,
+            open_last_pools,
+            open_last_encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut open_last_scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+    let (decision, open_last_allocs) = allocations_during(|| {
+        scoped.decide_encode_pair(
+            &req,
+            &open_last_pool,
+            open_last_pools,
+            open_last_encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut open_last_scratch,
+            &mut placed,
+        )
+    });
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        open_last_allocs, 0,
+        "scoped row-wise open_last decision must not scan prefills or allocate deferred buffers during read"
     );
 
     let ((), repeated_allocs) = allocations_during(|| {
