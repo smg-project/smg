@@ -501,32 +501,14 @@ impl<G: Generation> Drop for AtomicMembershipBatch<'_, G> {
     }
 }
 
-struct MutationLockGuard<'a, G: Generation> {
+struct MutationLockGuard<'a> {
     guard: Option<MutexGuard<'a, ()>>,
-    registry: &'a WorkerRegistry<G>,
 }
 
-impl<G: Generation> Drop for MutationLockGuard<'_, G> {
+impl Drop for MutationLockGuard<'_> {
     fn drop(&mut self) {
         self.guard.take();
-        let depth = MUTATION_LOCK_DEPTH
-            .try_with(|d| {
-                let next = d.get().saturating_sub(1);
-                d.set(next);
-                next
-            })
-            .unwrap_or(0);
-        if depth == 0
-            && !IN_PROMOTION_FLUSH
-                .try_with(std::cell::Cell::get)
-                .unwrap_or(false)
-            && self
-                .registry
-                .has_pending_ready_promotions
-                .load(Ordering::Acquire)
-        {
-            self.registry.drain_ready_promotions_if_published();
-        }
+        let _ = MUTATION_LOCK_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -569,13 +551,10 @@ struct MutationLock<'a, G: Generation> {
 }
 
 impl<G: Generation> MutationLock<'_, G> {
-    fn lock(&self) -> MutationLockGuard<'_, G> {
+    fn lock(&self) -> MutationLockGuard<'_> {
         let guard = self.lock.lock();
         let _ = MUTATION_LOCK_DEPTH.try_with(|d| d.set(d.get() + 1));
-        MutationLockGuard {
-            guard: Some(guard),
-            registry: self.reap.registry,
-        }
+        MutationLockGuard { guard: Some(guard) }
     }
 
     fn release_if_unreserved(self, url: &str) {
@@ -2212,6 +2191,13 @@ impl<G: Generation> WorkerRegistry<G> {
             old_indexed_models,
         );
 
+        drop(_guard);
+        drop(lock);
+        drop(_write);
+        if !atomic {
+            self.drain_ready_promotions_if_published();
+        }
+
         true
     }
 
@@ -2260,13 +2246,11 @@ impl<G: Generation> WorkerRegistry<G> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
         let lock = self.mutation_lock_for(&worker_id);
         let _guard = lock.lock();
-        match self.workers.get(&worker_id) {
-            Some(standing) if Arc::ptr_eq(standing.value(), worker) => {
-                drop(standing);
-                Some(f())
-            }
-            Some(_) | None => None,
-        }
+        let current = self
+            .workers
+            .get(&worker_id)
+            .is_some_and(|standing| Arc::ptr_eq(standing.value(), worker));
+        current.then(f)
     }
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
@@ -2320,6 +2304,10 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             _ => None,
         };
+
+        drop(_guard);
+        drop(lock);
+        self.drain_ready_promotions_if_published();
 
         Some((result, transition))
     }
@@ -2557,6 +2545,8 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         drop(previous);
         self.publish_global_again(self.global_routing_update.lock());
+        drop(_write);
+        self.drain_ready_promotions_if_published();
     }
 
     fn model_value(model_id: &str, members: Arc<[Arc<dyn Worker>]>) -> Arc<G> {
@@ -2678,6 +2668,10 @@ impl<G: Generation> WorkerRegistry<G> {
             let held = self.get(worker_id);
             let holds = held.as_ref().map(condition);
             if holds != Some(true) {
+                drop(_guard);
+                drop(lock);
+                drop(_write);
+                self.drain_ready_promotions_if_published();
                 return None;
             }
         }
@@ -2688,6 +2682,10 @@ impl<G: Generation> WorkerRegistry<G> {
                     worker_id = %worker_id.as_str(),
                     "Aborting removal: worker origin changed before the lock was acquired"
                 );
+                drop(_guard);
+                drop(lock);
+                drop(_write);
+                self.drain_ready_promotions_if_published();
                 return None;
             }
         }
@@ -2771,10 +2769,18 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(_guard);
             if keep_reservation {
                 lock.release_if_unreserved(worker.url());
+            } else {
+                drop(lock);
             }
+            drop(_write);
+            self.drain_ready_promotions_if_published();
 
             Some(worker)
         } else {
+            drop(_guard);
+            drop(lock);
+            drop(_write);
+            self.drain_ready_promotions_if_published();
             None
         }
     }
@@ -3046,6 +3052,10 @@ impl<G: Generation> WorkerRegistry<G> {
 
         drop(_guard);
         drop(lock);
+        drop(_write);
+        if !atomic {
+            self.drain_ready_promotions_if_published();
+        }
         Some(worker_id)
     }
 
@@ -3638,6 +3648,17 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn drain_ready_promotions_if_published(&self) {
+        if !self.has_pending_ready_promotions.load(Ordering::Acquire)
+            || MUTATION_LOCK_DEPTH
+                .try_with(std::cell::Cell::get)
+                .unwrap_or(0)
+                > 0
+            || IN_PROMOTION_FLUSH
+                .try_with(std::cell::Cell::get)
+                .unwrap_or(false)
+        {
+            return;
+        }
         let update = self.global_routing_update.lock();
         if update.changed
             || update.atomic_batch
