@@ -3271,6 +3271,11 @@ impl WorkerRuntime {
         self.drained_at.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "workflow")]
+    pub(crate) fn set_drained_at(&self, revision: u64) {
+        self.drained_at.store(revision, Ordering::Release);
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }

@@ -285,3 +285,90 @@ fn write_guards_accepts_fresh_replacement_while_runtimeless_wrapper_is_installed
         .get(&id)
         .is_some_and(|held| std::ptr::addr_eq(Arc::as_ptr(&held), Arc::as_ptr(&next))));
 }
+
+#[tokio::test]
+async fn metadata_patch_preserves_drain_on_runtimeless_worker_with_health_check_disabled() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        test_support::{no_health_check, without_runtime_state},
+        worker::WorkerStatus,
+        workflow::RemoveFromWorkerRegistryStep,
+    };
+
+    use crate::workflow::steps::{
+        create_worker_removal_workflow_data, create_worker_update_workflow_data,
+        UpdateWorkerPropertiesStep,
+    };
+
+    let url = "http://worker-runtimeless-draining:8000";
+    let build = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let a0 = build();
+    let id = registry.register(Arc::clone(&a0)).expect("registers a0");
+    assert!(registry.replace(&id, build()));
+
+    let runtimeless = without_runtime_state(build());
+    assert!(registry.replace(&id, Arc::clone(&runtimeless)));
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::Draining),
+        Some((WorkerStatus::Ready, WorkerStatus::Draining))
+    );
+    assert_eq!(runtimeless.status(), WorkerStatus::Draining);
+
+    let app = app_context_for_tests(
+        RouterConfig::builder().build_unchecked(),
+        Arc::clone(&registry),
+    );
+    let patch: WorkerUpdateRequest =
+        serde_json::from_value(serde_json::json!({"priority": 7})).expect("PATCH");
+    let data = create_worker_update_workflow_data(
+        url.to_owned(),
+        patch,
+        Arc::clone(&app),
+        WorkerJobAsker::Api,
+    );
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    FindWorkerToUpdateStep
+        .execute(&mut ctx)
+        .await
+        .expect("find step");
+    UpdateWorkerPropertiesStep
+        .execute(&mut ctx)
+        .await
+        .expect("update step");
+
+    let updated = registry.get(&id).expect("updated worker");
+    assert_eq!(updated.priority(), 7);
+    assert_eq!(
+        updated.status(),
+        WorkerStatus::Draining,
+        "metadata PATCH with health checks disabled must not put a draining runtime-less worker back into service"
+    );
+    assert!(!updated.is_healthy());
+
+    let mut rm_data = create_worker_removal_workflow_data(
+        url.to_owned(),
+        Some(HashMap::from([(id.as_str().to_owned(), Some(2))])),
+        Arc::clone(&app),
+        WorkerJobAsker::Api,
+    );
+    rm_data.worker_urls = vec![url.to_owned()];
+    let mut rm_ctx = WorkflowContext::new(WorkflowInstanceId::new(), rm_data);
+    RemoveFromWorkerRegistryStep
+        .execute(&mut rm_ctx)
+        .await
+        .expect("in-flight removal pinned at revision 2 removes draining replacement");
+    assert!(
+        registry.get(&id).is_none(),
+        "draining replacement must stay removable by the in-flight pinned removal"
+    );
+}

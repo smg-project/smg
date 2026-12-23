@@ -6737,6 +6737,15 @@ impl<G: Generation> super::WorkerRegistry<G> {
         (reached_rx, resume_tx)
     }
 
+    pub(crate) fn arm_before_reap_lock_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().before_reap_lock = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
     pub(crate) fn arm_before_worker_insert_pause(
         &self,
     ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {

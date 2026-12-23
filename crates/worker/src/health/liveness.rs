@@ -703,16 +703,22 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
 pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<(u64, u64)>) {
     let state = worker.runtime_state();
     let Some(state_ref) = state.as_deref() else {
-        if let Some((seq, _)) = expected {
-            if worker.clear_unreachable_if_generation(seq) {
-                apply_stall(
-                    worker,
-                    None,
-                    (Some(StallReason::Unreachable), None),
-                    "probe",
-                    true,
-                );
+        match expected {
+            Some((seq, _)) => {
+                if worker.clear_unreachable_if_generation(seq) {
+                    apply_stall(
+                        worker,
+                        None,
+                        (Some(StallReason::Unreachable), None),
+                        "probe",
+                        true,
+                    );
+                }
             }
+            None if worker.transport_failure_generation().is_none() => {
+                clear_unreachable(worker, None, "probe", true);
+            }
+            None => {}
         }
         return;
     };
@@ -7866,5 +7872,156 @@ mod tests {
             50
         );
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
+    }
+
+    #[test]
+    fn passing_probe_clears_unreachable_on_runtimeless_worker_without_generation() {
+        use std::any::Any;
+
+        use async_trait::async_trait;
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{ConnectionMode, Worker},
+                error::WorkerResult,
+                metadata::WorkerMetadata,
+            },
+            worker::{WorkerStatus, WorkerType},
+        };
+
+        struct RuntimelessNoGenWorker {
+            inner: Arc<BasicWorker>,
+            stall: parking_lot::Mutex<Option<StallReason>>,
+        }
+
+        impl std::fmt::Debug for RuntimelessNoGenWorker {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("RuntimelessNoGenWorker").finish()
+            }
+        }
+
+        #[async_trait]
+        impl Worker for RuntimelessNoGenWorker {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn stall_reason(&self) -> Option<StallReason> {
+                *self.stall.lock()
+            }
+            fn set_stall(&self, reason: Option<StallReason>) -> bool {
+                let mut slot = self.stall.lock();
+                if *slot == reason {
+                    return false;
+                }
+                *slot = reason;
+                true
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.inner.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.inner.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.inner.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                Ok(None)
+            }
+        }
+
+        let inner = Arc::new(
+            BasicWorkerBuilder::new("http://runtimeless-no-gen:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        inner.set_status(WorkerStatus::Ready);
+        let worker: Arc<dyn Worker> = Arc::new(RuntimelessNoGenWorker {
+            inner,
+            stall: parking_lot::Mutex::new(None),
+        });
+        assert!(worker.runtime_state().is_none());
+        assert!(worker.transport_failure_generation().is_none());
+        assert!(contact_failure_seq(&worker).is_none());
+
+        on_transport_failure(&worker, "test");
+        assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+
+        on_probe_passed(&worker);
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "passing probe must clear Unreachable on runtime-less Worker keeping default transport_failure_generation()"
+        );
+
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        on_probe_passed(&worker);
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Wedged),
+            "passing probe must only clear Unreachable, not Wedged"
+        );
     }
 }

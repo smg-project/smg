@@ -2316,3 +2316,84 @@ fn readmit_circuit_breaker_does_not_skip_when_threshold_failure_holds_breaker_lo
         Some(true)
     );
 }
+
+#[test]
+fn clone_spanning_replace_captures_breaker_generation_and_runtime_coherently() {
+    use std::sync::mpsc as std_mpsc;
+
+    let url = "http://clone-span-replace:8000";
+    let cfg = CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..CircuitBreakerConfig::default()
+    };
+    let build = || {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(cfg.clone())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = crate::test_support::WorkerRegistry::new();
+    let predecessor = build();
+    let id = registry
+        .register(Arc::clone(&predecessor) as Arc<dyn Worker>)
+        .expect("register predecessor");
+    predecessor.record_circuit_breaker_outcome(false);
+    assert_eq!(predecessor.circuit_breaker_state(), CircuitState::Open);
+
+    let incoming = build();
+    assert_eq!(incoming.circuit_breaker_state(), CircuitState::Closed);
+
+    let (reached_tx, reached_rx) = std_mpsc::channel();
+    let (resume_tx, resume_rx) = std_mpsc::channel();
+
+    let cloned = thread::scope(|scope| {
+        let incoming_clone = Arc::clone(&incoming);
+        let cloner = scope.spawn(move || {
+            CLONE_AFTER_BREAKER_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    reached_tx.send(()).expect("clone reached after breaker");
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume clone after replace");
+                }));
+            });
+            (*incoming_clone).clone()
+        });
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clone paused after reading incoming breaker");
+
+        assert!(registry.replace(&id, Arc::clone(&incoming) as Arc<dyn Worker>));
+        assert_eq!(incoming.circuit_breaker_state(), CircuitState::Open);
+
+        resume_tx.send(()).expect("release clone");
+        cloner.join().expect("clone finished")
+    });
+
+    let summary = summary_of(&[Arc::clone(&incoming)]);
+    let before = summary.try_snapshot().expect("quiescent open summary");
+    assert_eq!(before.has_available(), None);
+    assert_eq!(before.count(PublishedRouting::Available), 0);
+
+    let cloned_state = cloned.routing_state();
+    assert_eq!(
+        cloned.circuit_breaker_state(),
+        CircuitState::Open,
+        "clone spanning replace must not retain the old closed breaker on the new runtime"
+    );
+    assert!(!cloned_state.can_execute);
+    assert!(!incoming.published_available());
+    assert!(!incoming.routing_state().can_execute);
+
+    let after = summary
+        .try_snapshot()
+        .expect("reading clone routing state must not invalidate live pool summary");
+    assert_eq!(after.has_available(), None);
+    assert_eq!(after.count(PublishedRouting::Available), 0);
+}

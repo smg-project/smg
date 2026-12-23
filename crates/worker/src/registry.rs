@@ -368,6 +368,10 @@ impl<G: Generation> MutationLock<'_, G> {
             .is_some_and(|current| Arc::ptr_eq(current.value(), &self.lock))
     }
 
+    fn disarm_reap(mut self) {
+        self.reap.reap = false;
+    }
+
     fn release_if_unreserved(self, url: &str) {
         let Self {
             lock,
@@ -431,6 +435,8 @@ struct TransitionTestHooks {
     after_leave_prepare: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_replace_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    before_reap_lock: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
@@ -1816,6 +1822,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // Release the verdict while `old_worker` is still the current handle and before the swap,
         // or a flag carried onto a different model set leaks its counter.
         let entering = Some(Arc::clone(&new_worker));
+        let old_status = old_worker.status();
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
@@ -1854,6 +1861,16 @@ impl<G: Generation> WorkerRegistry<G> {
             let set_status = |status| {
                 self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
             };
+            if !inherited && old_status == WorkerStatus::Draining {
+                set_status(WorkerStatus::Draining);
+                #[cfg(feature = "workflow")]
+                if let Some(state) = new_worker.runtime_state() {
+                    let drained_at = old_worker
+                        .runtime_state()
+                        .map_or(current_revision, |old_rt| old_rt.drained_at());
+                    state.set_drained_at(drained_at);
+                }
+            }
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
@@ -2553,11 +2570,18 @@ impl<G: Generation> WorkerRegistry<G> {
                 indexed_models,
             );
 
-            // Keep the lock mapped through secondary index cleanup and event publication so a
-            // same-id mesh re-import serializes behind teardown before reaping.
+            // Keep the lock mapped through teardown so same-id mesh re-imports serialize behind it,
+            // then detach non-reserved locks before unlocking so stale revision-0 callers see
+            // `!lock.is_current()` even if the same ID is reimported at revision 0.
+            if !keep_reservation {
+                self.worker_mutation_locks
+                    .remove_if(worker_id, |_, current| Arc::ptr_eq(current, &lock.lock));
+            }
             drop(revision_floor);
             if keep_reservation {
                 lock.release_if_unreserved(worker.url());
+            } else {
+                lock.disarm_reap();
             }
 
             Some(worker)
@@ -2587,6 +2611,8 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn reap_lock_of_missing(&self, worker_id: &WorkerId, lock_ptr: *const parking_lot::Mutex<u64>) {
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.before_reap_lock);
         if self.workers.contains_key(worker_id) {
             return;
         }

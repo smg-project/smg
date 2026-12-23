@@ -23,10 +23,26 @@ use crate::{
 std::thread_local! {
     pub(crate) static LIVENESS_GUARD_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static HANDOFF_BEFORE_PUBLISH_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static CLONE_AFTER_BREAKER_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn fire_liveness_guard_hook() {
     if let Some(hook) = LIVENESS_GUARD_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+pub(super) fn fire_handoff_before_publish_lock_hook() {
+    if let Some(hook) = HANDOFF_BEFORE_PUBLISH_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+pub(super) fn fire_clone_after_breaker_hook() {
+    if let Some(hook) = CLONE_AFTER_BREAKER_HOOK.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
 }
@@ -4009,5 +4025,78 @@ fn concurrent_handoffs_cannot_publish_closed_breaker_under_open_breaker_id() {
     assert!(
         observed_r_then_d,
         "expected R-then-D publish_lock handoff ordering"
+    );
+}
+
+#[test]
+fn handoff_retries_when_source_switches_runtime_before_publish_lock() {
+    use std::sync::mpsc;
+
+    let cfg = CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..CircuitBreakerConfig::default()
+    };
+    let build = |url: &str| {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .health_config(no_health_check())
+                .circuit_breaker_config(cfg.clone())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let c = build("http://handoff-retry-c:8000");
+    let r = build("http://handoff-retry-r:8000");
+    let d = build("http://handoff-retry-d:8000");
+    let rt_c = c.runtime_state().expect("C runtime");
+    let rt_r_old = r.runtime_state().expect("R old runtime");
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let d_ref = Arc::clone(&d);
+        let r_ref = Arc::clone(&r);
+        let handoff = scope.spawn(move || {
+            HANDOFF_BEFORE_PUBLISH_LOCK_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    reached_tx.send(()).expect("notify reached");
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume handoff");
+                }));
+            });
+            assert!(d_ref.inherit_shared_state_from(r_ref.as_ref()));
+        });
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("D reaches R's old publish lock");
+
+        assert!(r.inherit_shared_state_from(c.as_ref()));
+        assert!(Arc::ptr_eq(&r.runtime.load(), &rt_c));
+        assert!(r.published_available());
+
+        resume_tx.send(()).expect("release D");
+        handoff.join().expect("D handoff finished");
+    });
+
+    assert!(
+        Arc::ptr_eq(&d.runtime.load(), &rt_c),
+        "D must retry onto R's new runtime instead of pairing C's breaker with R's old runtime"
+    );
+    assert!(!Arc::ptr_eq(&d.runtime.load(), &rt_r_old));
+
+    d.record_circuit_breaker_outcome(false);
+    assert_eq!(r.circuit_breaker_state(), CircuitState::Open);
+    assert!(
+        !r.published_available(),
+        "opening C's shared breaker via D must invalidate R's published fast path"
+    );
+    assert!(
+        !r.routing_state().can_execute,
+        "R must observe its shared breaker as open after D trips it"
     );
 }

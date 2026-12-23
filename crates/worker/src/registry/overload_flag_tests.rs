@@ -1748,6 +1748,38 @@ fn detached_lock_cannot_mutate_or_read_stale_floor_of_reimported_mesh_worker() {
         "stale transition on detached lock must not promote reimported NotReady mesh worker"
     );
 
+    let url0 = "http://127.0.0.1:9770";
+    let worker_id_str0 = "mesh-reimport-detached-lock-0-to-0";
+    let import0 = |version: u64, health: bool| RemoteWorkerState {
+        worker_id: worker_id_str0.to_string(),
+        model_id: "m".to_string(),
+        url: url0.to_string(),
+        health,
+        version,
+        spec: Vec::new(),
+    };
+    registry.on_remote_worker_state(&import0(1, false));
+    let id0 = WorkerId::from_string(worker_id_str0.to_string());
+    assert_eq!(registry.get(&id0).expect("w0").revision(), 0);
+    let outcome0 = registry.with_another_write_before_the_lock(
+        |reg| reg.apply_if_revision(&id0, 0, |_| ((), Some(WorkerStatus::Ready))),
+        |reg| {
+            assert!(reg.remove(&id0).is_some());
+            reg.on_remote_worker_state(&import0(2, false));
+        },
+    );
+    assert!(
+        outcome0.is_none(),
+        "delayed revision-0 transition on detached lock must be rejected for 0-to-0 reimported worker"
+    );
+    let reimported0 = registry.get(&id0).expect("reimported 0-to-0 mesh worker");
+    assert_eq!(reimported0.revision(), 0);
+    assert_eq!(
+        reimported0.status(),
+        WorkerStatus::NotReady,
+        "stale revision-0 transition must not promote reimported NotReady mesh worker"
+    );
+
     let url2 = "http://127.0.0.1:9772";
     let worker_id_str2 = "mesh-reimport-detached-lock-2";
     let import2 = |version: u64, health: bool| RemoteWorkerState {
@@ -1937,5 +1969,172 @@ fn reregistering_reserved_zmq_parent_raises_revision_and_rejects_predecessor_sig
             assert!(registry.remove(&rank_id).is_some());
         }
         assert!(registry.worker_mutation_locks.is_empty());
+    }
+}
+
+#[cfg(feature = "workflow")]
+#[test]
+fn failed_remove_if_cleanup_preserves_reserved_zmq_parent_floor() {
+    use std::{collections::HashMap, thread, time::Duration};
+
+    use crate::{
+        health::port::HealthSink, identity::basic::ZmqRankDiscovery, test_support::ScriptedAnswers,
+    };
+
+    let registry = WorkerRegistry::new();
+    let base_url = "ipc:///tmp/zmq-reap-race.ipc";
+    let report = HashMap::from([
+        ("max_num_seqs".to_owned(), "8".to_owned()),
+        ("attn_dp_size".to_owned(), "2".to_owned()),
+    ]);
+    let parent: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(base_url)
+            .connection_mode(ConnectionMode::Zmq)
+            .engine_connection(ScriptedAnswers::reporting_zmq_ranks(2))
+            .labels(report.clone())
+            .discovered_labels(report)
+            .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake)
+            .build(),
+    );
+    let id = registry
+        .register(Arc::clone(&parent))
+        .expect("registers parent");
+    assert_eq!(parent.revision(), 0);
+
+    let (reached_rx, resume_tx) = registry.arm_before_reap_lock_pause();
+    let ranks = thread::scope(|scope| {
+        let failed_remove = scope.spawn(|| registry.remove_if(&id, |_| false));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failed remove_if reaches lock cleanup");
+
+        let ranks = registry
+            .expand_connected_zmq_ranks(&id, 0, &parent)
+            .expect("expands ranks while cleanup is paused");
+        assert_eq!(ranks.len(), 2);
+
+        resume_tx.send(()).expect("resumes lock cleanup");
+        assert!(failed_remove.join().expect("cleanup finished").is_none());
+        ranks
+    });
+
+    assert!(
+        registry.worker_mutation_locks.contains_key(&id),
+        "cleanup must preserve the floor-1 lock for the reserved ZMQ parent"
+    );
+    let fresh: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(base_url)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    assert_eq!(registry.register(Arc::clone(&fresh)), Some(id.clone()));
+    assert_eq!(
+        fresh.revision(),
+        1,
+        "re-registered reserved parent must advance past predecessor revision 0"
+    );
+    assert!(
+        registry.connected(&id, 0).is_none(),
+        "stale predecessor revision-0 handshake must be rejected after re-registration"
+    );
+    assert_eq!(fresh.status(), WorkerStatus::Pending);
+
+    assert!(registry.remove(&id).is_some());
+    for (rank_id, _) in ranks {
+        assert!(registry.remove(&rank_id).is_some());
+    }
+    assert!(registry.worker_mutation_locks.is_empty());
+}
+
+#[cfg(feature = "workflow")]
+#[tokio::test]
+async fn reregistering_runtimeless_zmq_wrapper_propagates_floor_to_connect_driver() {
+    use std::{collections::HashMap, time::Duration};
+
+    use crate::{
+        health::port::HealthSink,
+        identity::basic::ZmqRankDiscovery,
+        registry::event::WorkerSignal,
+        test_support::{without_runtime_state, CountingConnector, ScriptedAnswers},
+    };
+
+    let registry = WorkerRegistry::new();
+    let base_url = "ipc:///tmp/zmq-runtimeless-reregister.ipc";
+    let report = HashMap::from([
+        ("max_num_seqs".to_owned(), "8".to_owned()),
+        ("attn_dp_size".to_owned(), "2".to_owned()),
+    ]);
+    let parent: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(base_url)
+            .connection_mode(ConnectionMode::Zmq)
+            .engine_connection(ScriptedAnswers::reporting_zmq_ranks(2))
+            .labels(report.clone())
+            .discovered_labels(report)
+            .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake)
+            .build(),
+    );
+    let id = registry
+        .register(Arc::clone(&parent))
+        .expect("registers parent");
+    let ranks = registry
+        .expand_connected_zmq_ranks(&id, 0, &parent)
+        .expect("expands ranks");
+    assert_eq!(ranks.len(), 2);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let inner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(base_url)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .engine_connector(Arc::new(CountingConnector::default()))
+            .connect_signal_tx(tx)
+            .build(),
+    );
+    let wrapped = without_runtime_state(Arc::clone(&inner));
+    assert_eq!(registry.register(Arc::clone(&wrapped)), Some(id.clone()));
+    assert!(wrapped.runtime_state().is_none());
+    assert_eq!(wrapped.revision(), 0);
+    assert_eq!(wrapped.status(), WorkerStatus::Pending);
+
+    // Trigger the inner ZMQ handshake driver and collect its WorkerConnected signal.
+    let _ = wrapped.engine_connection().await;
+    let signal = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("handshake signal arrives")
+        .expect("channel stays open");
+    let connected = match signal {
+        WorkerSignal::Connected(connected) => connected,
+        other @ WorkerSignal::LivenessMoved { .. } => {
+            panic!("expected Connected signal, got {other:?}")
+        }
+    };
+    assert_eq!(
+        connected.revision, 1,
+        "re-registered runtime-less ZMQ wrapper must propagate floor 1 to its handshake driver"
+    );
+    assert!(
+        registry.connected(&id, 0).is_none(),
+        "stale predecessor revision-0 handshake must still be rejected"
+    );
+    assert_eq!(
+        registry.connected(&id, connected.revision),
+        Some((WorkerStatus::Pending, WorkerStatus::Ready)),
+        "wrapper's own handshake signal at assigned floor must promote it from Pending to Ready"
+    );
+    assert_eq!(wrapped.status(), WorkerStatus::Ready);
+
+    wrapped.signal_connected();
+    let direct = match rx.try_recv().expect("direct signal_connected sent") {
+        WorkerSignal::Connected(connected) => connected,
+        other @ WorkerSignal::LivenessMoved { .. } => {
+            panic!("expected Connected signal, got {other:?}")
+        }
+    };
+    assert_eq!(direct.revision, 1);
+
+    assert!(registry.remove(&id).is_some());
+    for (rank_id, _) in ranks {
+        assert!(registry.remove(&rank_id).is_some());
     }
 }

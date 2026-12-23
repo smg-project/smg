@@ -1046,6 +1046,14 @@ impl Worker for UnobservableWorker {
         self.inner.set_status(status);
     }
 
+    fn raise_revision_to(&self, floor: u64) {
+        self.inner.raise_revision_to(floor);
+    }
+
+    fn signal_connected(&self) {
+        self.inner.signal_connected();
+    }
+
     fn is_overloaded(&self) -> bool {
         if let Some(reads) = &self.overload_reads {
             reads.fetch_add(1, Ordering::Relaxed);
