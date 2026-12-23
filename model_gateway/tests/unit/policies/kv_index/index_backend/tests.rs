@@ -16,6 +16,54 @@ fn chain(contents: &[&[u32]]) -> Vec<StoredBlock> {
         .collect()
 }
 
+fn next_draw(state: &mut u64, n: u32) -> u32 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((u128::from(z) * u128::from(n)) >> 64) as u32
+}
+
+fn assert_zero_alloc(f: impl FnOnce()) {
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+        assert_eq!(bytes_allocated_during(f), 0);
+    }
+    #[cfg(not(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    )))]
+    drop(f);
+}
+
+fn store(idx: &KvIndex, w: u32, blocks: &[StoredBlock]) {
+    idx.apply_stored(w, blocks, None, &mut WorkerBlocks::default())
+        .unwrap();
+}
+
+fn synth_chain(len: u32, salt: u32) -> (Vec<StoredBlock>, Vec<u64>) {
+    let hashes: Vec<ContentHash> = (0..len)
+        .map(|i| compute_content_hash(&[i + salt, i.wrapping_mul(31), i ^ 0x55aa]))
+        .collect();
+    let seqs = request_prefix_hashes(&hashes);
+    let blocks = hashes
+        .iter()
+        .zip(seqs)
+        .map(|(&content_hash, seq_hash)| StoredBlock {
+            seq_hash,
+            content_hash,
+        })
+        .collect();
+    (blocks, hashes.iter().map(|h| h.0).collect())
+}
+
 fn backends() -> Vec<KvIndex> {
     vec![KvIndex::chain(), KvIndex::reference()]
 }
@@ -318,33 +366,15 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
         .iter()
         .all(|&(w, d)| shard1_only.contains(&w) && d == expected_map[&w]));
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1_lo);
-            }),
-            0
-        );
-        assert_eq!(
-            bytes_allocated_during(|| {
-                index.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut kept);
-            }),
-            0
-        );
-        assert_eq!(
-            bytes_allocated_during(|| {
-                index.deepest_into(&request, 4, &shard1_mask, 4, &mut |_| 0, &mut single_shard);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1_lo);
+    });
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut kept);
+    });
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &shard1_mask, 4, &mut |_| 0, &mut single_shard);
+    });
 
     let reused_before = index.numbers_reused();
     let last = ids.pop().unwrap();
@@ -455,27 +485,12 @@ fn multi_shard_group_capped_deepest_matches_reference() {
     }
     assert_ne!(cap6_lo, cap6_hi);
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1);
-            }),
-            0
-        );
-        assert_eq!(
-            bytes_allocated_during(|| {
-                chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1);
+    });
+    assert_zero_alloc(|| {
+        chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
+    });
 
     let mut draw_checked = false;
     let mut probe = Vec::with_capacity(6);
@@ -596,14 +611,27 @@ fn chain_backend_lazy_shards_and_active_mask_roll_back_failed_intern() {
 
 #[test]
 fn multi_shard_deepest_into_respects_second_mask_word() {
-    let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+    use kv_index::GroupKind;
+
+    let blocks = chain(&[
+        &[1, 2, 3, 4],
+        &[5, 6, 7, 8],
+        &[9, 10, 11, 12],
+        &[13, 14, 15, 16],
+    ]);
     let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let pairs: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
     let index = KvIndex::chain();
     let mut ids = Vec::with_capacity(513);
     for at in 0..513usize {
         ids.push(index.intern_worker(&format!("grpc://w2-{at}")).unwrap());
     }
     assert!(ids.contains(&0));
+    assert!(ids.contains(&1));
+    assert!(ids.contains(&2));
     assert!(ids.contains(&64));
     assert!(ids.contains(&128));
 
@@ -616,17 +644,52 @@ fn multi_shard_deepest_into_respects_second_mask_word() {
 
     let mut kept = Vec::new();
     for grouped in [false, true] {
-        if grouped {
+        let extra: &[u32] = if grouped {
             index.groups().get_or_create(0);
+            for w in [1u32, 2] {
+                let mut held = WorkerBlocks::default();
+                index.apply_stored(w, &blocks, None, &mut held).unwrap();
+                let view = index.groups().get_or_create(w);
+                view.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+                view.main_stored(None, &pairs);
+                view.group_stored(1, &[blocks[0].seq_hash]);
+                view.group_removed(1, &[blocks[0].seq_hash]);
+            }
+            &[1, 2]
+        } else {
+            &[]
+        };
+
+        let mask_with = |base: &[u32]| {
+            let mut list = base.to_vec();
+            list.extend_from_slice(extra);
+            naming(&list)
+        };
+
+        index.deepest_into(
+            &request,
+            4,
+            &mask_with(&[64, 128]),
+            1,
+            &mut |_| 0,
+            &mut kept,
+        );
+        assert_eq!(kept, vec![(64, 3)], "grouped {grouped}");
+        if grouped {
+            assert_eq!(DEEPEST_STATS.get().rounds, 3);
         }
-        index.deepest_into(&request, 4, &naming(&[64, 128]), 1, &mut |_| 0, &mut kept);
-        assert_eq!(kept, vec![(64, 3)], "grouped {grouped}");
 
-        index.deepest_into(&request, 4, &naming(&[0, 128]), 1, &mut |_| 0, &mut kept);
+        index.deepest_into(&request, 4, &mask_with(&[0, 128]), 1, &mut |_| 0, &mut kept);
         assert_eq!(kept, vec![(128, 2)], "grouped {grouped}");
+        if grouped {
+            assert_eq!(DEEPEST_STATS.get().rounds, 3);
+        }
 
-        index.deepest_into(&request, 4, &naming(&[64]), 1, &mut |_| 0, &mut kept);
+        index.deepest_into(&request, 4, &mask_with(&[64]), 1, &mut |_| 0, &mut kept);
         assert_eq!(kept, vec![(64, 3)], "grouped {grouped}");
+        if grouped {
+            assert_eq!(DEEPEST_STATS.get().rounds, 3);
+        }
     }
 }
 
@@ -810,21 +873,9 @@ fn multi_shard_deepest_into_1024_uses_per_shard_deepest_and_exact_tie_weights() 
     assert_eq!(kept.capacity(), 1);
     assert_eq!(kept[0].1, 3);
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut kept);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut kept);
+    });
 
     let mut weighted: Vec<u32> = (0..10u32).collect();
     weighted.extend(128..228u32);
@@ -844,14 +895,7 @@ fn multi_shard_deepest_into_1024_uses_per_shard_deepest_and_exact_tie_weights() 
     assert_eq!(w_args, vec![10, 100, 110]);
 
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next_below = |n: u32| -> u32 {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((u128::from(z) * u128::from(n)) >> 64) as u32
-    };
+    let mut next_below = |n: u32| next_draw(&mut state, n);
     let mut shard0_wins = 0usize;
     for _ in 0..11_000 {
         index.deepest_into(&request, 4, &weighted_mask, 1, &mut next_below, &mut kept);
@@ -897,21 +941,9 @@ fn multi_shard_deepest_into_1024_uses_per_shard_deepest_and_exact_tie_weights() 
     assert_eq!(cap64.capacity(), 64);
     assert_eq!(uniq64.len(), 64);
     assert!(cap64.iter().all(|&(w, d)| w < 1024 && d == 3));
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                index.deepest_into(&request, 4, &all_mask, 64, &mut next_below, &mut cap64);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &all_mask, 64, &mut next_below, &mut cap64);
+    });
 }
 
 #[test]
@@ -927,15 +959,6 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         &[21, 22, 23, 24],
     ]);
     let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
-
-    let next_draw = |state: &mut u64, n: u32| -> u32 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((u128::from(z) * u128::from(n)) >> 64) as u32
-    };
 
     let idx = KvIndex::chain();
     for at in 0..16usize {
@@ -959,7 +982,7 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         },
         &mut kept,
     );
-    assert_eq!(args_a, vec![2, 2]);
+    assert_eq!(args_a, vec![2]);
     let (mut state, mut s0_wins) = (1u64, 0usize);
     for _ in 0..2_000 {
         idx.deepest_into(
@@ -1031,7 +1054,7 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         },
         &mut cap4,
     );
-    assert_eq!(args_mix, vec![3, 2, 4]);
+    assert_eq!(args_mix, vec![4]);
     let mut mix_s0 = 0usize;
     for _ in 0..2_000 {
         mixed.deepest_into(
@@ -1244,15 +1267,6 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         .collect();
     let seqs: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
 
-    let next_draw = |state: &mut u64, n: u32| -> u32 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((u128::from(z) * u128::from(n)) >> 64) as u32
-    };
-
     let mixed = KvIndex::chain();
     let mut all_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
     for at in 0..CHAIN_INDEX_MAX_WORKERS {
@@ -1306,21 +1320,9 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     assert_ne!(kept[0].0, 0);
     assert_eq!(kept[0].1, 2);
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                mixed.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut kept);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        mixed.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut kept);
+    });
 
     v0.group_stored(1, &seqs[1..2]);
     let mut tie_args = Vec::new();
@@ -1419,21 +1421,9 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     assert_eq!(kept.capacity(), 1);
     assert_eq!(kept[0].1, 3);
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut kept);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut kept);
+    });
 
     for id in 10..128u32 {
         all_grouped
@@ -1561,9 +1551,7 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     for at in 0..CHAIN_INDEX_MAX_WORKERS {
         let id = tiered.intern_worker(&format!("grpc://tg-{at}")).unwrap();
         let depth = if at < 10 { 3 } else { 1 };
-        tiered
-            .apply_stored(id, &blocks[..depth], None, &mut WorkerBlocks::default())
-            .unwrap();
+        store(&tiered, id, &blocks[..depth]);
         let v = tiered.groups().get_or_create(id);
         v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
         v.main_stored(None, &pairs[..depth]);
@@ -1578,24 +1566,14 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     assert_eq!(t_out[0].1, 2);
     assert_eq!(tier_stats.cap_visits, 10);
     assert_eq!(tier_stats.prefix_hashes, 3);
-    assert!(
-        tier_stats.peak_done <= 1,
-        "peak_done={}",
-        tier_stats.peak_done
-    );
-    assert!(
-        tier_stats.peak_pool <= SHARDS + 1,
-        "peak_pool={}",
-        tier_stats.peak_pool
-    );
+    assert!(tier_stats.peak_done <= 1 && tier_stats.peak_pool <= SHARDS + 1);
     assert!(tier_stats.peak_p <= 1, "peak_p={}", tier_stats.peak_p);
 
     let adv = KvIndex::chain();
     let mut adv_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
     for at in 0..CHAIN_INDEX_MAX_WORKERS {
         let id = adv.intern_worker(&format!("grpc://adv-{at}")).unwrap();
-        adv.apply_stored(id, &blocks, None, &mut WorkerBlocks::default())
-            .unwrap();
+        store(&adv, id, &blocks);
         let v = adv.groups().get_or_create(id);
         v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
         v.main_stored(None, &pairs);
@@ -1628,12 +1606,7 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     );
     assert_eq!(adv_stats.prefix_hashes, 3);
     assert_eq!(adv_stats.peak_done, 0);
-    assert!(
-        adv_stats.peak_pool <= SHARDS,
-        "peak_pool={}",
-        adv_stats.peak_pool
-    );
-    assert_eq!(adv_stats.peak_p, 1);
+    assert!(adv_stats.peak_pool <= SHARDS && adv_stats.peak_p == 1);
 
     let mut all_shrunk = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
     all_grouped.deepest_into(
@@ -1649,30 +1622,16 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     assert_eq!(uniq_shrunk.len(), CHAIN_INDEX_MAX_WORKERS);
     assert!(all_shrunk.iter().all(|&(_, d)| d == 1));
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut lo);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut lo);
+    });
 
     let cap2_idx = KvIndex::chain();
     let mut cap2_ids = Vec::with_capacity(110);
     for at in 0..110usize {
         let id = cap2_idx.intern_worker(&format!("grpc://c2-{at}")).unwrap();
         let depth = if at < 10 { 3 } else { 2 };
-        cap2_idx
-            .apply_stored(id, &blocks[..depth], None, &mut WorkerBlocks::default())
-            .unwrap();
+        store(&cap2_idx, id, &blocks[..depth]);
         if at < 10 {
             let v = cap2_idx.groups().get_or_create(id);
             v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
@@ -1820,31 +1779,12 @@ fn deepest_into_cap2_unshrunk_winner_with_1023_shrunk_bounds_walks_and_samples_u
     assert_eq!(hi, vec![(0, 4), (1023, 1)]);
     assert_eq!(hi.capacity(), 2);
 
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    {
-        use crate::routers::grpc::testing::bytes_allocated_during;
-
-        assert_eq!(
-            bytes_allocated_during(|| {
-                index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo);
-            }),
-            0
-        );
-    }
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo);
+    });
 
     let mut state = 0x517c_c1b7_2722_0a95u64;
-    let mut next_below = |n: u32| -> u32 {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((u128::from(z) * u128::from(n)) >> 64) as u32
-    };
+    let mut next_below = |n: u32| next_draw(&mut state, n);
     let (mut s0_wins, mut s7_wins) = (0usize, 0usize);
     for _ in 0..4_092 {
         index.deepest_into(&request, 4, &all_mask, 2, &mut next_below, &mut lo);
@@ -1863,4 +1803,180 @@ fn deepest_into_cap2_unshrunk_winner_with_1023_shrunk_bounds_walks_and_samples_u
         (424..=600).contains(&s7_wins),
         "shard 7 shrunk won {s7_wins}/4092 (expected ~512)"
     );
+}
+
+#[test]
+fn multi_shard_deepest_into_mid_draw_store_keeps_sampled_shard_weight() {
+    let blocks = chain(&[
+        &[1, 2, 3, 4],
+        &[5, 6, 7, 8],
+        &[9, 10, 11, 12],
+        &[13, 14, 15, 16],
+    ]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let w8 = SHARD_WORKERS as u32;
+
+    let whole = KvIndex::chain();
+    for at in 0..10usize {
+        whole.intern_worker(&format!("grpc://mdw-{at}")).unwrap();
+    }
+    for w in [0u32, 1, w8] {
+        store(&whole, w, &blocks[..2]);
+    }
+    let (mut stored_newcomer, mut args, mut kept) = (false, Vec::new(), Vec::with_capacity(1));
+    whole.deepest_into(
+        &request,
+        4,
+        &naming(&[0, 1, 2, w8]),
+        1,
+        &mut |n| {
+            args.push(n);
+            if !stored_newcomer {
+                stored_newcomer = true;
+                store(&whole, 2, &blocks[..2]);
+            }
+            0
+        },
+        &mut kept,
+    );
+    assert!(stored_newcomer);
+    assert_eq!(args, vec![2, 3]);
+    assert_eq!(kept, vec![(0, 2)]);
+
+    let partial = KvIndex::chain();
+    for at in 0..10usize {
+        partial.intern_worker(&format!("grpc://mdp-{at}")).unwrap();
+    }
+    store(&partial, 0, &blocks);
+    for w in [1u32, 2, w8] {
+        store(&partial, w, &blocks[..2]);
+    }
+    let (mut stored_partial, mut partial_args) = (false, Vec::new());
+    partial.deepest_into(
+        &request,
+        4,
+        &naming(&[1, 2, 3, w8]),
+        1,
+        &mut |n| {
+            partial_args.push(n);
+            if !stored_partial {
+                stored_partial = true;
+                store(&partial, 3, &blocks[..2]);
+            }
+            0
+        },
+        &mut kept,
+    );
+    assert!(stored_partial);
+    assert_eq!(partial_args, vec![2, 3]);
+    assert_eq!(kept.len(), 1);
+    assert!(matches!(kept[0], (1 | 2, 2)));
+}
+
+#[test]
+fn multi_shard_grouped_round2_increasing_depths_uses_min_heap_without_rescan() {
+    use kv_index::GroupKind;
+
+    let (blocks, request) = synth_chain(1025, 0);
+    let pairs: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+    let index = KvIndex::chain();
+    let ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| {
+            let id = index.intern_worker(&format!("grpc://mh-{at}")).unwrap();
+            let depth = if id < SHARD_WORKERS as u32 {
+                1025
+            } else {
+                1024
+            };
+            store(&index, id, &blocks[..depth]);
+            let view = index.groups().get_or_create(id);
+            view.learn(1, Some(GroupKind::State), 0);
+            view.main_stored(None, &pairs[..depth]);
+            view.group_stored(1, &[blocks[id as usize].seq_hash]);
+            id
+        })
+        .collect();
+
+    let mask = naming(&ids);
+    let mut kept = Vec::with_capacity(64);
+    index.deepest_into(&request, 4, &mask, 64, &mut |_| 0, &mut kept);
+    let stats = DEEPEST_STATS.get();
+    assert_eq!(stats.rounds, 3);
+    assert!(stats.peak_done <= 64, "peak_done={}", stats.peak_done);
+    assert!(
+        stats.done_pops <= CHAIN_INDEX_MAX_WORKERS,
+        "done_pops={}",
+        stats.done_pops
+    );
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        (960..1024u32).map(|id| (id, id + 1)).collect::<Vec<_>>()
+    );
+    assert_zero_alloc(|| {
+        index.deepest_into(&request, 4, &mask, 64, &mut |_| 0, &mut kept);
+    });
+}
+
+#[test]
+fn probe_mode_deepest_into_handles_ascending_depths_and_mixed_ties() {
+    let (blocks, request) = synth_chain(140, 7000);
+    let index = KvIndex::chain();
+    let ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| index.intern_worker(&format!("grpc://pm-{at}")).unwrap())
+        .collect();
+    let s0: Vec<u32> = ids.iter().copied().filter(|&id| id < 128).collect();
+    assert_eq!(s0.len(), 128);
+    for &id in &s0 {
+        store(&index, id, &blocks[..(id as usize + 1)]);
+    }
+    let s0_mask = naming(&s0);
+    let (mut kept, mut args) = (Vec::with_capacity(64), Vec::new());
+    index.deepest_into(
+        &request,
+        4,
+        &s0_mask,
+        64,
+        &mut |n| {
+            args.push(n);
+            0
+        },
+        &mut kept,
+    );
+    assert!(args.is_empty(), "distinct depths need no draw: {args:?}");
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        (64..128u32).map(|id| (id, id + 1)).collect::<Vec<_>>()
+    );
+
+    let tied = KvIndex::chain();
+    for at in 0..20usize {
+        tied.intern_worker(&format!("grpc://pt-{at}")).unwrap();
+    }
+    for (w, d) in [(0u32, 20usize), (7, 15), (128, 10)]
+        .into_iter()
+        .chain((1..=6u32).map(|w| (w, 10)))
+    {
+        store(&tied, w, &blocks[..d]);
+    }
+    let (mut tie_args, mut tie_out) = (Vec::new(), Vec::with_capacity(4));
+    tied.deepest_into(
+        &request,
+        4,
+        &naming(&[1, 2, 3, 4, 5, 6, 7, 128]),
+        4,
+        &mut |n| {
+            tie_args.push(n);
+            0
+        },
+        &mut tie_out,
+    );
+    assert_eq!(tie_args[0], 6);
+    assert_eq!(tie_out.len(), 4);
+    assert!(tie_out.contains(&(7, 15)));
+    assert_eq!(tie_out.iter().filter(|x| x.1 == 10).count(), 3);
 }

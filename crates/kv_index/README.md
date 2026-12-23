@@ -207,8 +207,9 @@ All figures below were measured on 10 pinned physical cores and sized against a 
   (`2a8743669abd9c5e1cc27d5fabc6b9c54f9b10e4`). `read_tail` was re-measured on `316751731`
   (`3167517311af29e2848602ee9233c4819542a324`, after `#13660` split `Run` and `RunWriter` into
   parallel arrays with identical `48 B/run` slab size).
-- **Production defaults:** `model_gateway` and `smg-grand-central` currently use **1 shard,
-  `max_workers = 1024`**.
+- **Production defaults:** `model_gateway` builds up to **8 shards of `max_workers = 128`** on
+  demand (`1,024` workers total; `<= 8` workers stay on shard 0), while `smg-grand-central`'s
+  controller uses **1 shard, `max_workers = 1024`**.
 
 ### Throughput and tail latency
 
@@ -572,7 +573,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_lookup_seconds{index}` | Prefix-lookup latency per index |
 | `smg_kv_index_blocks{worker}` | Indexed blocks held per worker |
 | `smg_kv_index_memberships` | Total worker-block memberships per model |
-| `smg_kv_index_entries` | Distinct entries (blocks on a chain) per model |
+| `smg_kv_index_entries` | Distinct entries (blocks on a chain) per index shard, summed across shards (content held on two shards counts twice on standalone gateways) |
 | `smg_kv_index_runs_live` | Live runs in `ChainIndex` |
 | `smg_kv_index_blocks_live` | Distinct live blocks in `ChainIndex` |
 | `smg_kv_index_arena_bytes` | Bytes `WordArena` has handed out (hash arrays, child tables, and free lists included) |
@@ -580,7 +581,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_arena_chunk_bytes` | Whole `8 MiB` chunks held from the allocator (retained once taken) |
 | `smg_kv_index_slab_bytes` | Bytes `RunSlab` holds from the allocator |
 | `smg_kv_index_moved_hashes` | Cumulative stores that moved a held engine hash to another place in `ChainIndex` |
-| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block |
+| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one their `ChainIndex` shard held, summed across shards (cross-shard disagreements are not counted) |
 | `smg_kv_index_cap_refusals` | Stores declined because a run's child table or hash array would outgrow an arena chunk, or the arena or run slab is at its end |
 
 #### Event stream and liveness

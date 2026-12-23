@@ -49,6 +49,8 @@ impl ChainIndex {
         below: impl FnMut(u32) -> u32,
         kept: &mut Vec<(u32, u32)>,
     ) -> usize {
+        // Sentinel for single-walk cut-tie count: draws only in finish, first arg is exact count.
+        let probe = kept.as_slice() == [(u32::MAX, u32::MAX)];
         kept.clear();
         let Some(first) = content_hashes.first() else {
             return 0;
@@ -68,6 +70,7 @@ impl ChainIndex {
             cut: 0,
             coming: 1,
             seen: 0,
+            probe,
         };
         let walked = self.walk_from(entry, content_hashes, hash_of, false, &mut deepest);
         deepest.finish();
@@ -361,6 +364,14 @@ impl Group {
         self.ones = [0; MAX_WORDS];
     }
 
+    fn add_one(&mut self, worker: u32) {
+        let (i, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
+        let w = self.words[i] & 0u64.wrapping_sub(u64::from(self.mask & (1 << i) != 0));
+        let add = u32::from(w & bit == 0);
+        (self.mask, self.words[i], self.count) = (self.mask | (1 << i), w | bit, self.count + add);
+        self.ones[i] += add as u8;
+    }
+
     #[inline]
     fn take_from(&mut self, index: usize, nth: u32) -> u32 {
         let word = self.words[index];
@@ -469,9 +480,18 @@ struct Deepest<'a, B> {
     cut: u8,
     coming: u8,
     seen: u32,
+    probe: bool,
 }
 
 impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
+    fn prune_probe(&mut self) {
+        let (n, k) = (self.cap - 1, &mut *self.kept);
+        let d = k.select_nth_unstable_by(n, |a, b| b.1.cmp(&a.1)).1 .1;
+        let c = &mut self.groups[self.cut as usize];
+        (c.score, c.count, c.mask, c.ones) = (d, 0, 0, [0; MAX_WORDS]);
+        k.retain(|&(w, s)| ((s == d).then(|| c.add_one(w)), s > d).1);
+    }
+
     fn floor(&self) -> (u32, u32) {
         let least = self.kept.iter().map(|kept| kept.1).min().unwrap_or(0);
         let holders = self.kept.iter().filter(|kept| kept.1 == least).count();
@@ -486,6 +506,16 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
     }
 
     fn push(&mut self, worker: u32, score: u32) {
+        if self.probe {
+            let c = &mut self.groups[self.cut as usize];
+            if c.count != 0 && score <= c.score {
+                let _ = (score == c.score).then(|| c.add_one(worker));
+            } else {
+                self.kept.push((worker, score));
+                let _ = (self.kept.len() >= self.cap.saturating_mul(2)).then(|| self.prune_probe());
+            }
+            return;
+        }
         if self.kept.len() < self.cap {
             self.kept.push((worker, score));
             if self.kept.len() == self.cap {
@@ -528,12 +558,15 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             return;
         }
         let score = self.groups[coming].score;
+        let cut = &self.groups[self.cut as usize];
+        if self.probe && cut.count != 0 && score < cut.score {
+            return self.groups[coming].clear();
+        }
         debug_assert!(
-            self.groups[self.cut as usize].count == 0
-                || self.groups[self.cut as usize].score < score,
+            self.probe || cut.count == 0 || cut.score < score,
             "the scores of whole words come ascending"
         );
-        let (mut above, mut level) = (0usize, false);
+        let (mut above, mut level) = (0usize, self.probe && cut.count != 0 && score == cut.score);
         for kept in self.kept.iter() {
             above += usize::from(kept.1 > score);
             level |= kept.1 == score;
@@ -564,6 +597,7 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
 
     fn finish(mut self) {
         self.settle();
+        let _ = (self.probe && self.kept.len() >= self.cap).then(|| self.prune_probe());
         let cut_idx = self.cut as usize;
         let count = self.groups[cut_idx].count;
         if count == 0 {

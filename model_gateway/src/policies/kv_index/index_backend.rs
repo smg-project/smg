@@ -1,11 +1,7 @@
 use std::{
-    cell::Cell,
     collections::BTreeSet,
     fmt,
-    sync::{
-        atomic::{fence, AtomicU8, Ordering},
-        Arc,
-    },
+    sync::{atomic, Arc},
 };
 
 use kv_index::{
@@ -31,9 +27,10 @@ const _: () = assert!(SHARDS == 8 && SHARD_WORKERS == 128);
 // from a capped depth scans fewer checkpoints and can drop a holder.
 const DONE: u32 = 1 << 31;
 type Pairs = Vec<(u32, u32)>;
+type Done = std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>;
 thread_local! {
-    static BUF: Cell<([Pairs; 3], Vec<SequenceHash>)> =
-        const { Cell::new(([Vec::new(), Vec::new(), Vec::new()], Vec::new())) };
+    static BUF: std::cell::Cell<(Pairs, Pairs, Done, Vec<SequenceHash>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), Done::new(), Vec::new())) };
 }
 
 #[cfg(test)]
@@ -46,12 +43,13 @@ struct DeepestStats {
     peak_pool: usize,
     peak_done: usize,
     peak_p: usize,
+    done_pops: usize,
 }
 
 #[cfg(test)]
 thread_local! {
-    static DEEPEST_STATS: Cell<DeepestStats> = const {
-        Cell::new(DeepestStats {
+    static DEEPEST_STATS: std::cell::Cell<DeepestStats> = const {
+        std::cell::Cell::new(DeepestStats {
             rounds: 0,
             shard_candidates: 0,
             cap_visits: 0,
@@ -59,6 +57,7 @@ thread_local! {
             peak_pool: 0,
             peak_done: 0,
             peak_p: 0,
+            done_pops: 0,
         })
     };
 }
@@ -83,38 +82,36 @@ fn extend<T: Copy>(q: &mut Vec<SequenceHash>, h: &[T], d: u32, f: impl Fn(T) -> 
 
 fn take_bit(b: &mut [u64; 16], mut k: u32) -> u32 {
     for (i, w) in b.iter_mut().enumerate() {
-        let n = w.count_ones();
-        if k < n {
-            let mut x = *w;
-            (0..k).for_each(|_| x &= x - 1);
-            let bit = x.trailing_zeros();
+        let Some(rem) = k.checked_sub(w.count_ones()) else {
+            let bit = (0..k).fold(*w, |x, _| x & (x - 1)).trailing_zeros();
             return (*w &= !(1u64 << bit), (i * 64) as u32 + bit).1;
-        }
-        k -= n;
+        };
+        k = rem;
     }
     0
 }
 
-fn push_done(dn: &mut Pairs, bm: &mut [u64; 16], fl: &mut (u32, u32), cap: usize, w: u32, d: u32) {
+// Holders whose depth is final: min-heap `dn` keeps those above `fl.0`, `bm` the `fl.1` at it.
+// Once `fl.1 > 0`, `dn.len() + fl.1 >= cap`, so nothing below `fl.0` can place and `fl.0` is
+// the cut whenever fewer than `cap` candidates beat it.
+fn push_done(dn: &mut Done, bm: &mut [u64; 16], fl: &mut (u32, u32), cap: usize, w: u32, d: u32) {
     let (wi, bit) = ((w & !DONE) as usize / 64, 1u64 << (w % 64));
     if d == fl.0 && d > 0 {
         (bm[wi], fl.1) = (bm[wi] | bit, fl.1 + 1);
     } else if d > fl.0 && cap == 1 {
-        (*fl, *bm) = ((d, 1), [0; 16]);
-        bm[wi] = bit;
+        (*fl, *bm) = ((d, 1), std::array::from_fn(|i| bit * u64::from(i == wi)));
     } else if d > fl.0 {
-        dn.push((w, d));
+        dn.push(std::cmp::Reverse((d, w)));
         #[cfg(test)]
         note_stat(|st| st.peak_done = st.peak_done.max(dn.len()));
         if dn.len() == cap {
-            (*fl, *bm) = ((dn.iter().fold(!0, |a, x| a.min(x.1)), 0), [0; 16]);
-            dn.retain(|&(x, s)| {
-                let i = (x & !DONE) as usize / 64;
-                if s == fl.0 {
-                    (bm[i], fl.1) = (bm[i] | (1 << (x % 64)), fl.1 + 1);
-                }
-                s > fl.0
-            });
+            (*fl, *bm) = ((dn.peek().map_or(0, |r| r.0 .0), 0), [0; 16]);
+            while let Some(&std::cmp::Reverse((_, x))) = dn.peek().filter(|r| r.0 .0 == fl.0) {
+                let (_, j) = (dn.pop(), (x & !DONE) as usize);
+                #[cfg(test)]
+                note_stat(|st| st.done_pops += 1);
+                (bm[j / 64], fl.1) = (bm[j / 64] | (1 << (j % 64)), fl.1 + 1);
+            }
         }
     }
 }
@@ -130,12 +127,11 @@ pub enum KvIndex {
 type Slots = Box<[std::sync::OnceLock<ChainIndex>; SHARDS]>;
 // Intern/removal serialize under `live` (.1), mirroring shard registries. Shard 0 is eager; shards
 // 1..7 build under `live` before setting their `active` (.2) bit and clear it after last removal.
-struct Shards(Slots, Mutex<[u64; SHARDS * 2]>, AtomicU8);
+struct Shards(Slots, Mutex<[u64; SHARDS * 2]>, atomic::AtomicU8);
 
 impl Shards {
     fn at(&self, w: u32) -> Option<(&ChainIndex, u32)> {
-        let s = w as usize / SHARD_WORKERS;
-        Some((self.0.get(s)?.get()?, w % SHARD_WORKERS as u32))
+        Some((self.0.get(w as usize >> 7)?.get()?, w & 127))
     }
 
     fn live(&self) -> impl Iterator<Item = (usize, &ChainIndex)> {
@@ -144,7 +140,7 @@ impl Shards {
     }
 
     fn active(&self) -> impl Iterator<Item = (usize, &ChainIndex)> {
-        let (m, iter) = (self.2.load(Ordering::Acquire), self.live());
+        let (m, iter) = (self.2.load(atomic::Ordering::Acquire), self.live());
         iter.filter(move |&(s, i)| m & (1 << s) != 0 && !i.is_empty())
     }
 
@@ -152,16 +148,6 @@ impl Shards {
         for (s, i) in self.active() {
             i.score_into(h, |c| c.0, e, |l, d| f((s * SHARD_WORKERS) as u32 + l, d));
         }
-    }
-
-    fn count_at(&self, s: usize, h: &[u64], m: &[u64], cut: u32) -> u32 {
-        let mut c = 0u32;
-        if let Some(i) = self.0[s].get() {
-            let mut f =
-                |l: u32, d| c += u32::from(d == cut && (m[l as usize / 64] >> (l % 64)) & 1 != 0);
-            i.score_into(h, |x| *x, false, &mut f);
-        }
-        c
     }
 }
 
@@ -175,7 +161,7 @@ impl ChainBackend {
         let slots = Box::new([const { std::sync::OnceLock::new() }; SHARDS]);
         let _ = slots[0].set(ChainIndex::with_max_workers(SHARD_WORKERS));
         Self {
-            index: Shards(slots, Mutex::new([0u64; SHARDS * 2]), AtomicU8::new(0)),
+            index: Shards(slots, Mutex::new([0u64; SHARDS * 2]), 0.into()),
             groups: GroupViews::new(),
         }
     }
@@ -191,9 +177,10 @@ impl ChainBackend {
             .min_by_key(|&s| (c(s) >= SHARD_BAND, if c(s) < SHARD_BAND { s } else { c(s) }))
             .ok_or(WorkerIdExhausted)?;
         let idx = self.index.0[s].get_or_init(|| ChainIndex::with_max_workers(SHARD_WORKERS));
-        self.index.2.fetch_or(1u8 << s, Ordering::Release);
+        let rel = atomic::Ordering::Release;
+        self.index.2.fetch_or(1u8 << s, rel);
         let local = idx.intern_worker(worker).inspect_err(|_| {
-            (c(s) == 0).then(|| self.index.2.fetch_and(!(1u8 << s), Ordering::Release));
+            (c(s) == 0).then(|| self.index.2.fetch_and(!(1u8 << s), rel));
         })?;
         let dense = (s * SHARD_WORKERS) as u32 + local;
         (live[dense as usize / 64] |= 1u64 << (dense % 64), Ok(dense)).1
@@ -229,11 +216,11 @@ impl ChainBackend {
         if let Some((idx, local)) = self.index.at(worker) {
             let mut map = held.chain.unwrap_or_default();
             idx.apply_cleared(local, &mut map);
-            let (mut live, s) = (self.index.1.lock(), worker as usize / SHARD_WORKERS);
+            let (mut live, s) = (self.index.1.lock(), worker as usize >> 7);
             idx.remove_worker(local, map);
             live[worker as usize / 64] &= !(1u64 << (worker % 64));
-            (live[s * 2] | live[s * 2 + 1] == 0)
-                .then(|| self.index.2.fetch_and(!(1u8 << s), Ordering::Release));
+            let rel = atomic::Ordering::Release;
+            (live[s * 2] | live[s * 2 + 1] == 0).then(|| self.index.2.fetch_and(!(1 << s), rel));
         }
     }
 
@@ -274,12 +261,11 @@ impl ChainBackend {
     }
 
     fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
-        let mut out = BTreeSet::new();
-        for (s, i) in self.index.live() {
+        self.index.live().fold(BTreeSet::new(), |mut out, (s, i)| {
             let (off, b) = ((s * SHARD_WORKERS) as u32, i.debug_blocks());
             out.extend(b.into_iter().map(|(w, p, c, h)| (off + w, p, c, h)));
-        }
-        out
+            out
+        })
     }
 }
 
@@ -661,61 +647,55 @@ impl CacheIndex for KvIndex {
             }
         };
         let (h, bs) = (block_hashes, block_size as usize);
-        if chain.index.2.load(Ordering::Acquire) == 0 || cap == 0 || h.is_empty() {
+        if chain.index.2.load(atomic::Ordering::Acquire) == 0 || cap == 0 || h.is_empty() {
             return kept.clear();
         }
         #[cfg(test)]
         DEEPEST_STATS.set(DeepestStats::default());
-        let (mut u, mut bm, mut fl) = ([0u64; 16], [0u64; 16], (0u32, 0u32));
+        let (mut u, mut bm, mut fl, mut go, mut rd) = ([0u64; 16], [0u64; 16], (0, 0), true, 0u8);
         u[..within.len().min(16)].copy_from_slice(&within[..within.len().min(16)]);
-        let ([mut v, mut dn, mut p], mut q) = BUF.try_with(Cell::take).unwrap_or_default();
-        for round in 0..3u8 {
+        let (mut v, mut p, mut dn, mut q) = BUF.try_with(std::cell::Cell::take).unwrap_or_default();
+        while go && rd < 3 {
             #[cfg(test)]
             note_stat(|st| st.rounds += 1);
-            let (mut meta, ()) = ([(0u32, 0u32); SHARDS + 1], v.clear());
-            if round == 2 {
-                // Two capped draws mean the top tier is shrinking; stream remaining workers once
-                // under the group read lock, pruning raw depths below `fl.0`.
-                let table = self.groups().read();
-                for (s, idx) in chain.index.active() {
-                    if u[s * 2] | u[s * 2 + 1] != 0 {
-                        let off = (s * SHARD_WORKERS) as u32;
+            let (mut meta, (), (), ()) = ([(0, 0); SHARDS + 1], v.clear(), go = false, rd += 1);
+            // Two capped draws mean the top tier is shrinking; stream remaining workers once
+            // under the group read lock, pruning raw depths below `fl.0`.
+            let table = (rd == 3).then(|| self.groups().read());
+            for (s, idx) in chain.index.active() {
+                if u[s * 2] | u[s * 2 + 1] != 0 {
+                    let off = (s * SHARD_WORKERS) as u32;
+                    if let Some(table) = &table {
                         let mut visit = |l: u32, raw: u32| {
                             let (w, wi, bit) = (off + l, s * 2 + l as usize / 64, 1u64 << (l % 64));
-                            if u[wi] & bit == 0 || (u[wi] &= !bit, raw < fl.0).1 {
-                                return;
+                            if u[wi] & bit != 0 && !(u[wi] &= !bit, raw < fl.0).1 {
+                                let d = table.view(w).map_or(raw, |view| {
+                                    extend(&mut q, h, raw, ContentHash);
+                                    #[cfg(test)]
+                                    note_stat(|st| st.cap_visits += 1);
+                                    view.cap(&q, raw, bs).depth
+                                });
+                                push_done(&mut dn, &mut bm, &mut fl, cap, w, d);
                             }
-                            let d = table.view(w).map_or(raw, |view| {
-                                extend(&mut q, h, raw, ContentHash);
-                                #[cfg(test)]
-                                note_stat(|st| st.cap_visits += 1);
-                                view.cap(&q, raw, bs).depth
-                            });
-                            push_done(&mut dn, &mut bm, &mut fl, cap, w, d);
                         };
                         idx.score_into(h, |x| *x, false, &mut visit);
+                    } else {
+                        let (m, mut f) = (&u[s * 2..s * 2 + 2], 0);
+                        let mut spy = |k| ((f == 0).then(|| f = k), below(k)).1;
+                        p.push((u32::MAX, u32::MAX));
+                        idx.deepest_into(h, |x| *x, m, cap.min(128), &mut spy, &mut p);
+                        #[cfg(test)]
+                        note_stat(|st| {
+                            st.shard_candidates += p.len();
+                            st.peak_p = st.peak_p.max(p.len());
+                        });
+                        (f > 0).then(|| meta[s] = (p.iter().fold(!0, |a, x| a.min(x.1)), f));
+                        v.extend(p.drain(..).map(|(l, d)| (off + l, d)));
                     }
-                }
-            } else {
-                for (s, idx) in chain.index.active() {
-                    let (m, off) = (&u[s * 2..s * 2 + 2], (s * SHARD_WORKERS) as u32);
-                    let (mut first, n) = (0u32, cap.min(128) * usize::from(m[0] | m[1] != 0));
-                    let mut spy = |k| ((first == 0).then(|| first = k), below(k)).1;
-                    idx.deepest_into(h, |x| *x, m, n, &mut spy, &mut p);
-                    #[cfg(test)]
-                    note_stat(|st| {
-                        st.shard_candidates += p.len();
-                        st.peak_p = st.peak_p.max(p.len());
-                    });
-                    if p.len() == n && first > 0 {
-                        // `Deepest::push`'s first draw is <= `n + 1`; higher proves `finish`.
-                        let w = [u32::MAX, first][usize::from(first > n as u32 + 1)];
-                        meta[s] = (p.iter().map(|x| x.1).min().unwrap_or(0), w);
-                    }
-                    v.extend(p.drain(..).map(|(l, d)| (off + l, d)));
                 }
             }
-            let ((), ()) = (kept.clear(), v.extend_from_slice(&dn));
+            kept.clear();
+            v.extend(dn.iter().map(|&std::cmp::Reverse((d, w))| (w, d)));
             #[cfg(test)]
             note_stat(|st| {
                 st.peak_pool = st.peak_pool.max(v.len());
@@ -723,9 +703,8 @@ impl CacheIndex for KvIndex {
             });
             let ex = fl.1 * u32::from(v.iter().filter(|x| x.1 > fl.0).count() < cap);
             let mut cut = fl.0 * u32::from(ex > 0);
-            if ex == 0 && v.len() > cap {
-                cut = v.select_nth_unstable_by(cap - 1, |a, b| b.1.cmp(&a.1)).1 .1;
-            }
+            (ex == 0 && v.len() > cap)
+                .then(|| cut = v.select_nth_unstable_by(cap - 1, |a, b| b.1.cmp(&a.1)).1 .1);
             kept.extend(v.iter().copied().filter(|x| x.1 > cut));
             let (room, mut r, mut st) = (cap - kept.len(), [0u32; 9], [0usize; 9]);
             v.retain(|x| x.1 == cut && (r[(x.0 as usize >> 7).min(8)] += 1, true).1);
@@ -734,10 +713,7 @@ impl CacheIndex for KvIndex {
             let m = v.len() + ex as usize > room && !r.contains(&(v.len() as u32 + ex));
             for (s, &(d, n)) in meta.iter().enumerate() {
                 (st[s], pos, c[SHARDS]) = (pos, pos + r[s] as usize, r[SHARDS].max(ex));
-                if s < SHARDS && m && r[s] > 0 && cut == d {
-                    let g = |s| chain.index.count_at(s, h, &u[s * 2..], cut);
-                    c[s] = (if n < u32::MAX { n } else { g(s) }).max(r[s]);
-                }
+                (s < SHARDS && m && r[s] > 0 && n > 0 && cut == d).then(|| c[s] = n);
             }
             let mut tot: u32 = c.iter().sum();
             let mut draw = |n| if n < 2 { 0 } else { below(n).min(n - 1) };
@@ -755,24 +731,19 @@ impl CacheIndex for KvIndex {
                 });
                 (c[s], r[s], tot) = (c[s] - 1, r[s].saturating_sub(1), tot - 1);
             }
-            if round == 2 {
-                break;
-            }
-            // A view is made before the stores it caps: after this fence, a view behind
-            // any store a walk saw shows in `is_empty`, and the walks rerun capped.
-            fence(Ordering::Acquire);
-            let (full, mut hit) = (kept.len() == cap, false);
-            self.cap_in((h, bs, ContentHash), (&mut q, kept), |g| {
-                let (j, d) = (g.worker as usize, g.capped);
-                (hit, u[j / 64]) = (true, u[j / 64] & !(1 << (j % 64)));
-                push_done(&mut dn, &mut bm, &mut fl, cap, g.worker | DONE, d);
-            });
-            if !full || !hit {
-                break;
+            if rd < 3 {
+                // A view is made before the stores it caps: after this fence, a view behind
+                // any store a walk saw shows in `is_empty`, and the walks rerun capped.
+                let full = (atomic::fence(atomic::Ordering::Acquire), kept.len() == cap).1;
+                self.cap_in((h, bs, ContentHash), (&mut q, kept), |g| {
+                    let (j, d) = (g.worker as usize, g.capped);
+                    (go, u[j / 64]) = (full, u[j / 64] & !(1 << (j % 64)));
+                    push_done(&mut dn, &mut bm, &mut fl, cap, g.worker | DONE, d);
+                });
             }
         }
         kept.iter_mut().for_each(|x| x.0 &= !DONE);
-        let _ = BUF.try_with(|s| (dn.clear(), q.clear(), s.set(([v, dn, p], q))));
+        let _ = BUF.try_with(|s| (dn.clear(), q.clear(), s.set((v, p, dn, q))));
     }
 }
 
