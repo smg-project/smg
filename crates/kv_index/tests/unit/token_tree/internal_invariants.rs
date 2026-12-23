@@ -11,10 +11,13 @@ use dashmap::DashMap;
 use super::{
     super::{
         intern_tenant, page_key_of, NodeRef, TenantId, TokenId, TokenPageHasherBuilder,
-        TokenPageKey, TokenTree, NODE_SHARD_COUNT, PAGE_SIZE, ROOT_SHARD_COUNT,
+        TokenPageKey, TokenTree, NODE_SHARD_COUNT, PAGE_SIZE, PURGE_COLLECT_VISITS,
+        ROOT_SHARD_COUNT,
     },
     make_tokens,
 };
+
+const MAX_WAIT_YIELDS: usize = 5_000_000;
 
 struct AbortOnPanic<'a>(&'a AtomicBool);
 
@@ -27,6 +30,8 @@ impl Drop for AbortOnPanic<'_> {
 }
 
 fn count_children_shards(map: &DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>) -> usize {
+    // DashMap picks the shard from the top bits of `hash << 7`, and `TokenPageHasher` keeps a
+    // `u64` key as its hash, so `idx` lands in the 10 bits that address up to 1024 shards.
     let shift = usize::BITS - 17;
     let mut held = Vec::new();
     for idx in 0..1024_u64 {
@@ -112,13 +117,18 @@ fn run_entry_by_hash_across_tokens_lock(
 
         // Reaching 4 strong refs proves `path_from_root` cloned `leaf` after the initial
         // epoch/hash checks and tenant snapshot, and is now gated on `tokens_guard`.
-        while Arc::strong_count(&leaf) < 4
-            && !done.load(Ordering::Acquire)
-            && !aborted.load(Ordering::Acquire)
-        {
+        for _ in 0..MAX_WAIT_YIELDS {
+            if Arc::strong_count(&leaf) >= 4
+                || done.load(Ordering::Acquire)
+                || aborted.load(Ordering::Acquire)
+            {
+                break;
+            }
             thread::yield_now();
         }
-        let paused = !done.load(Ordering::Acquire) && !aborted.load(Ordering::Acquire);
+        let paused = Arc::strong_count(&leaf) >= 4
+            && !done.load(Ordering::Acquire)
+            && !aborted.load(Ordering::Acquire);
         if paused {
             mutate(&tree, &leaf);
         }
@@ -127,7 +137,7 @@ fn run_entry_by_hash_across_tokens_lock(
         let entry = handle.join().expect("entry_by_hash thread");
         assert!(
             paused,
-            "entry_by_hash returned before entering path_from_root"
+            "entry_by_hash did not pause in path_from_root within {MAX_WAIT_YIELDS} yields"
         );
         entry
     })
@@ -191,20 +201,28 @@ fn cleanup_keeps_node_recredited_before_parent_detach() {
         });
 
         // Upgrading `leaf.parent` raises `tree.root`'s refcount right before `page_key.read()`.
-        while Arc::strong_count(&tree.root) == root_refs
-            && !done.load(Ordering::Acquire)
-            && !aborted.load(Ordering::Acquire)
-        {
+        for _ in 0..MAX_WAIT_YIELDS {
+            if Arc::strong_count(&tree.root) > root_refs
+                || done.load(Ordering::Acquire)
+                || aborted.load(Ordering::Acquire)
+            {
+                break;
+            }
             thread::yield_now();
         }
-        let paused = !done.load(Ordering::Acquire) && !aborted.load(Ordering::Acquire);
+        let paused = Arc::strong_count(&tree.root) > root_refs
+            && !done.load(Ordering::Acquire)
+            && !aborted.load(Ordering::Acquire);
         if paused {
             leaf.touch_tenant(&intern_tenant("survivor"), 1, false);
         }
         drop(pk_guard);
 
         handle.join().expect("cleanup thread");
-        assert!(paused, "cleanup returned before blocking on leaf.page_key");
+        assert!(
+            paused,
+            "cleanup did not pause on leaf.page_key within {MAX_WAIT_YIELDS} yields"
+        );
     });
 
     let retained = tree
@@ -233,48 +251,11 @@ fn remove_tenant_all_skips_unrelated_subtrees_when_pruned_count_matches() {
     tree.insert_tokens(&other_parent_tokens, "other");
     tree.insert_tokens(&other_full_tokens, "other");
 
-    let other_parent_pk = page_key_of(&other_parent_tokens, PAGE_SIZE);
-    let other_child_pk = page_key_of(&other_full_tokens[PAGE_SIZE..], PAGE_SIZE);
-    let other_parent = tree
-        .root
-        .children
-        .get(&other_parent_pk)
-        .map(|entry| Arc::clone(entry.value()))
-        .expect("other parent");
-    let baseline_refs = Arc::strong_count(&other_parent);
     let target: TenantId = Arc::from("target");
-
-    let aborted = AtomicBool::new(false);
-    let done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let _abort = AbortOnPanic(&aborted);
-        let held = other_parent
-            .children
-            .get_mut(&other_child_pk)
-            .expect("other child");
-        let handle = scope.spawn(|| {
-            let _worker_abort = AbortOnPanic(&aborted);
-            tree.remove_tenant_all(&target);
-            done.store(true, Ordering::Release);
-        });
-
-        // A pruned purge never clones `other_parent`; a fallback full walk clones it onto its
-        // stack and blocks on `held` until we release the shard lock below.
-        while !done.load(Ordering::Acquire)
-            && !aborted.load(Ordering::Acquire)
-            && Arc::strong_count(&other_parent) == baseline_refs
-        {
-            thread::yield_now();
-        }
-        let completed_without_entering_other = done.load(Ordering::Acquire);
-        drop(held);
-
-        handle.join().expect("remove_tenant_all thread");
-        assert!(
-            completed_without_entering_other,
-            "pruned remove_tenant_all entered an unrelated tenant subtree"
-        );
-    });
+    PURGE_COLLECT_VISITS.with(|n| n.set(0));
+    tree.remove_tenant_all(&target);
+    // Only the pruned pass runs, popping the root and the target leaf.
+    assert_eq!(PURGE_COLLECT_VISITS.with(|n| n.get()), 2);
 
     assert_eq!(tree.tenant_token_size(&target), 0);
     assert!(!tree.get_tenant_token_counts().contains_key("target"));
