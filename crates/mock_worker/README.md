@@ -521,31 +521,33 @@ vLLM runs (`ZmqEventPublisher` in `vllm/distributed/kv_events.py`), so the
 servicers' relays (`crates/engine_servicer`, the Python servicer) can be
 exercised end to end without a GPU. It requires `--prefix-cache true`, rejects
 `--grpc-dp-size > 1` (each gRPC worker publishes its single rank alone), and
-supports two port layouts:
+supports two port layouts over flat publisher slot `i` (single-rank gRPC workers
+first, then ZMQ ranks via `Config::try_kv_zmq_for`):
 
 - **Stride-2 (default when `--kv-events-zmq-base-port` is passed alone):**
-  worker `i` (gRPC workers by port offset, then ZMQ ranks) publishes on
-  `base + 2i` (PUB) and answers replay on `base + 2i + 1` (ROUTER).
+  slot `i` publishes on `base + 2i` (PUB) and answers replay on `base + 2i + 1`
+  (ROUTER).
 - **Contiguous DP (`--kv-events-zmq-base-port <pub_base>` +
   `--kv-events-zmq-replay-base-port <replay_base>`):** matches
-  `engine_servicer::kv_events::rank_sources`. Flat publisher slot `i`
-  (single-rank gRPC workers first, then ZMQ ranks via `Config::try_kv_zmq_for`)
-  publishes on `pub_base + i` (PUB) and answers replay on `replay_base + i`
-  (ROUTER). Startup rejects `--prefix-cache false`,
-  `--grpc-dp-size > 1`, non-positive bases, `u16` overflow, or any overlap
-  between the PUB and replay port ranges for the configured slots. When
-  `--zmq-start-index` splits one DP group across sibling processes on the same
-  host, validation reserves slots `0..zmq_start_index` for the lower sibling
-  ranks sharing those base ports.
+  `engine_servicer::kv_events::rank_sources`; slot `i` publishes on
+  `pub_base + i` (PUB) and answers replay on `replay_base + i` (ROUTER).
+
+Validation for both layouts rejects `--prefix-cache false`, `--grpc-dp-size > 1`,
+zero bases, and `u16` port overflow across all configured slots; when
+`--zmq-start-index` splits one DP group across sibling processes on the same
+host, validation reserves slots `0..zmq_start_index` for the lower sibling ranks
+sharing those base ports. Contiguous DP additionally rejects any overlap between
+the PUB and replay port ranges (not checked with `--kv-events-replay false`,
+which binds no ROUTER).
 
 In-process Rust tests can bind sockets ahead of time (including race-free
 ephemeral sockets) with `kv_zmq::bind` or `kv_zmq::bind_ephemeral` returning
 an opaque `kv_zmq::BoundPublisher`, and drive publishing via `kv_zmq::run_on`
-or `kv_zmq::run_until` (which reject engines without prefix caching, outside
-`1..=8` cache groups, or multi-group engines on `Wire::Sglang`, and
-synchronously unbind both sockets on exit). `grpc::serve_on` and
-`zmq::serve_until` validate engine compatibility and pre-bind KV-event sockets
-before registering or sending READY.
+or `kv_zmq::run_until` (which reject engines without prefix caching, invalid
+cache-group configurations, or multi-group engines on `Wire::Sglang`, and
+synchronously unbind both sockets on exit). `grpc::serve_until`,
+`grpc::serve_with_listener_until`, and `zmq::serve_until` validate engine
+compatibility and pre-bind KV-event sockets before registering or sending READY.
 
 - PUB frames: `[topic, sequence as u64 big-endian, msgpack]`, the sequence
   counting from 0 per publisher (`--kv-events-topic`, empty by default as

@@ -32,7 +32,8 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_FALLBACKS, RATE_LIMIT_THROUGH,
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_DELTAS, RATE_LIMIT_FALLBACKS,
+    RATE_LIMIT_THROUGH,
 };
 use crate::{
     document::spec::AppliedSpec,
@@ -54,6 +55,7 @@ use crate::{
 pub(crate) enum Halt {
     Lost(Position),
     Unread(Refused),
+    DeltaBase { installed: u64, claimed: u64 },
 }
 
 const UNAPPLIED: Refused = Refused {
@@ -126,9 +128,15 @@ impl Follower {
     pub(crate) fn expect_copies(&self, enabled: bool) {
         let mut progress = self.spending.lock();
         if enabled {
-            progress.get_or_insert_with(Progress::default);
+            progress.get_or_insert_with(Progress::default).deltas = false;
         } else {
             *progress = None;
+        }
+    }
+
+    pub(crate) fn expect_deltas(&self, enabled: bool) {
+        if let Some(progress) = self.spending.lock().as_mut() {
+            progress.deltas = enabled;
         }
     }
 
@@ -313,9 +321,7 @@ impl Follower {
                     if !progress.can_install(&self.store, &self.log) {
                         return Err(Halt::Lost(at));
                     }
-                    let checked = progress
-                        .check(copy, at, batch.head_seq, &world, now)
-                        .map_err(Halt::Unread)?;
+                    let checked = progress.check(copy, at, batch.head_seq, &world, now)?;
                     self.withdraw_unless_complete(checked.after(), at.term, world.spec());
                     if !checked.land(progress, &adopting) {
                         return Err(Halt::Lost(at));
@@ -1111,6 +1117,19 @@ impl Ended {
         Self::waits(landed, why)
     }
 
+    fn delta_base(installed: u64, claimed: u64, landed: bool) -> Ended {
+        let why = if installed == 0 {
+            format!(
+                "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has no usable live delta base"
+            )
+        } else {
+            format!(
+                "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has seq {installed} installed"
+            )
+        };
+        Self::waits(landed, why)
+    }
+
     const fn leads(applied: bool) -> Self {
         Self {
             next: Next::Lease,
@@ -1172,6 +1191,8 @@ impl Standby {
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
+        let meta = request.metadata_mut();
+        meta.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
         self.follower.report_spending(place, request.metadata_mut());
         let opened = client.replicate(request);
         let mut batches = match timeout(self.quiet, opened).await {
@@ -1182,6 +1203,8 @@ impl Standby {
                         .get(RATE_LIMIT_COPIES)
                         .is_some_and(|value| value == "1"),
                 );
+                let m = opened.metadata().get(RATE_LIMIT_DELTAS);
+                self.follower.expect_deltas(m.is_some_and(|v| v == "1"));
                 opened.into_inner()
             }
             Ok(Err(status)) => return Ended::refused(&status, false),
@@ -1267,6 +1290,10 @@ impl Standby {
                         return self.lost(leader, at, landed || partly);
                     }
                     Err(Halt::Unread(refused)) => return sync.unread(refused, landed),
+                    Err(Halt::DeltaBase { installed, claimed }) => {
+                        self.lag.forget();
+                        return Ended::delta_base(installed, claimed, landed);
+                    }
                 }
                 if !landed {
                     let place = self.follower.place();

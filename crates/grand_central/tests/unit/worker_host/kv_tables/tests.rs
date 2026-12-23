@@ -293,8 +293,7 @@ impl Written for Writes<'_, '_> {
     }
 }
 
-/// A store under a parent the worker does not hold starts a chain of its own, as an engine's first
-/// stores behind lost history do.
+/// Places a store under a missing parent at the root so synthetic snapshots keep every held block.
 fn write(blocks: &mut impl Written, events: &[Event]) -> u64 {
     let mut parentless = 0;
     for event in events {

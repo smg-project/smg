@@ -380,7 +380,7 @@ impl Drop for StopOnDrop {
     }
 }
 
-async fn close_kv(kv: Option<(kv_zmq::KvZmqConfig, kv_zmq::BoundPublisher)>) {
+async fn close_kv(kv: Option<kv_zmq::Bound>) {
     if let Some((_, bound)) = kv {
         bound.close().await;
     }
@@ -531,8 +531,8 @@ pub async fn serve_until(
         clippy::disallowed_methods,
         reason = "publisher self-terminates when the engine's event channel closes"
     )]
-    if let (Some(e), Some((kv, b))) = (&engine, kv_bound) {
-        let _publisher = tokio::spawn(kv_zmq::run_logged(e.clone(), kv, b, pending()));
+    if let (Some(e), Some(kv)) = (&engine, kv_bound) {
+        let _publisher = tokio::spawn(kv_zmq::run_logged(e.clone(), kv, pending()));
     }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();

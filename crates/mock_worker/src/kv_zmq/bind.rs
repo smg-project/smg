@@ -11,12 +11,9 @@ pub struct BoundPublisher {
     pub(super) replay: Option<RouterSocket>,
 }
 
-fn advertised_endpoint(ep: &str) -> String {
-    if let Some(p) = ep.strip_prefix("tcp://0.0.0.0:") {
-        return format!("tcp://127.0.0.1:{p}");
-    }
-    ep.strip_prefix("tcp://[::]:")
-        .map_or_else(|| ep.to_string(), |p| format!("tcp://[::1]:{p}"))
+fn advertised(ep: &str) -> String {
+    ep.replace("tcp://0.0.0.0:", "tcp://127.0.0.1:")
+        .replace("tcp://[::]:", "tcp://[::1]:")
 }
 
 impl BoundPublisher {
@@ -33,8 +30,8 @@ impl BoundPublisher {
         KvEventsConfig {
             enable_kv_cache_events: true,
             publisher: "zmq".to_string(),
-            endpoint: advertised_endpoint(&self.endpoint),
-            replay_endpoint: self.replay_endpoint.as_deref().map(advertised_endpoint),
+            endpoint: advertised(&self.endpoint),
+            replay_endpoint: self.replay_endpoint.as_deref().map(advertised),
             buffer_steps: u32::try_from(cfg.buffer_steps.max(1)).unwrap_or(u32::MAX),
             hwm: 0,
             max_queue_size: 0,
@@ -57,32 +54,111 @@ pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
         Ok(b) => b.to_string(),
         Err(e) => return Err(format!("kv-events publisher failed to bind {ep}: {e}")),
     };
-    let mut out = BoundPublisher {
-        endpoint,
-        replay_endpoint: None,
-        publisher,
-        replay: None,
-    };
+    let (mut replay, mut replay_endpoint) = (None, None);
     if let Some(ep) = cfg.replay_endpoint() {
         let mut router = RouterSocket::new();
         match router.bind(&ep).await {
-            Ok(b) => (out.replay, out.replay_endpoint) = (Some(router), Some(b.to_string())),
+            Ok(b) => (replay, replay_endpoint) = (Some(router), Some(b.to_string())),
             Err(e) => {
-                out.close().await;
+                let _ = publisher.close().await;
                 return Err(format!("kv-events replay failed to bind {ep}: {e}"));
             }
         }
     }
-    Ok(out)
+    Ok(BoundPublisher {
+        endpoint,
+        replay_endpoint,
+        publisher,
+        replay,
+    })
 }
 
 /// Bind a PUB socket and optional replay ROUTER socket on `tcp://127.0.0.1:0`.
 pub async fn bind_ephemeral(replay: bool) -> Result<BoundPublisher, String> {
-    let mut cfg = KvZmqConfig::default();
-    if !replay {
-        cfg.replay_port = None;
+    bind(&KvZmqConfig {
+        replay_port: replay.then_some(0),
+        ..Default::default()
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(super) mod replay_stall {
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            LazyLock, Mutex,
+        },
+    };
+
+    use tokio::sync::Notify;
+
+    static EPOCH: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE: LazyLock<Mutex<HashMap<u16, u64>>> = LazyLock::new(Default::default);
+    static NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+    struct Guard {
+        port: u16,
+        epoch: u64,
     }
-    bind(&cfg).await
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.port) == Some(&self.epoch) {
+                map.remove(&self.port);
+            }
+        }
+    }
+
+    fn enter(port: u16) -> Guard {
+        let epoch = EPOCH.fetch_add(1, Ordering::Relaxed);
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port, epoch);
+        NOTIFY.notify_waiters();
+        Guard { port, epoch }
+    }
+
+    pub(super) fn active_epoch(port: u16) -> Option<u64> {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&port)
+            .copied()
+    }
+
+    pub(super) async fn wait_pending(port: u16) -> u64 {
+        loop {
+            let notified = NOTIFY.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(epoch) = active_epoch(port) {
+                return epoch;
+            }
+            notified.await;
+        }
+    }
+
+    pub(in crate::kv_zmq) async fn watch<F: std::future::Future>(
+        port: u16,
+        mut inner: std::pin::Pin<&mut F>,
+    ) -> F::Output {
+        if port == 0 {
+            return inner.await;
+        }
+        let mut guard: Option<Guard> = None;
+        std::future::poll_fn(|cx| {
+            let poll = inner.as_mut().poll(cx);
+            if poll.is_pending() && guard.is_none() {
+                guard = Some(enter(port));
+            }
+            poll
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -94,7 +170,7 @@ mod tests {
     use tokio::sync::mpsc;
     use zeromq::{
         prelude::{Socket, SocketRecv, SocketSend},
-        DealerSocket, ZmqMessage,
+        DealerSocket, SubSocket, ZmqMessage,
     };
 
     use super::*;
@@ -542,11 +618,20 @@ mod tests {
 
     #[tokio::test]
     async fn run_until_rejects_out_of_range_kv_cache_groups_on_vllm_wire_and_unbinds() {
+        let mamba = || KvCacheGroup {
+            kind: "mamba".to_string(),
+            sliding_window: 0,
+        };
         for count in [0usize, 9] {
             let pub_port = alloc_non_ephemeral_port(2);
             let replay_port = pub_port + 1;
+            let mut groups = Vec::with_capacity(count);
+            if count > 0 {
+                groups.push(KvCacheGroup::full_attention());
+                groups.resize_with(count, mamba);
+            }
             let engine = Engine::spawn(EngineParams {
-                kv_cache_groups: vec![KvCacheGroup::full_attention(); count],
+                kv_cache_groups: groups,
                 ..EngineParams::default()
             });
             let cfg = KvZmqConfig {
@@ -571,8 +656,10 @@ mod tests {
                 .expect("ROUTER port must be released immediately on InvalidInput");
         }
 
+        let mut eight = vec![KvCacheGroup::full_attention()];
+        eight.resize_with(8, mamba);
         let eight_groups = Engine::spawn(EngineParams {
-            kv_cache_groups: vec![KvCacheGroup::full_attention(); 8],
+            kv_cache_groups: eight,
             ..EngineParams::default()
         });
         let bound = bind_ephemeral(true).await.expect("ephemeral bind");
@@ -586,7 +673,76 @@ mod tests {
             std::future::ready(()),
         )
         .await
-        .expect("8 groups is allowed on vLLM wire");
+        .expect("8 valid groups is allowed on vLLM wire");
+    }
+
+    #[tokio::test]
+    async fn run_until_rejects_invalid_kv_cache_group_kinds_windows_and_layouts_and_unbinds() {
+        let group = |kind: &str, sliding_window: u32| KvCacheGroup {
+            kind: kind.to_string(),
+            sliding_window,
+        };
+        let invalid_cases = [
+            (vec![group("full_attntion", 0)], "unknown cache group kind"),
+            (vec![group("sliding_window", 0)], "invalid sliding_window"),
+            (vec![group("full_attention", 64)], "invalid sliding_window"),
+            (
+                vec![KvCacheGroup::full_attention(), group("mla_attention", 0)],
+                "2 main",
+            ),
+            (vec![group("mamba", 0)], "0 main"),
+        ];
+        for (groups, expected) in invalid_cases {
+            let pub_port = alloc_non_ephemeral_port(2);
+            let replay_port = pub_port + 1;
+            let engine = Engine::spawn(EngineParams {
+                kv_cache_groups: groups,
+                ..EngineParams::default()
+            });
+            let cfg = KvZmqConfig {
+                port: pub_port,
+                replay_port: Some(replay_port),
+                wire: Wire::Vllm,
+                ..KvZmqConfig::default()
+            };
+            let bound = bind(&cfg).await.expect("bind fixed ports");
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_until(engine, cfg, bound, std::future::pending()),
+            )
+            .await
+            .expect("invalid group check must return before timeout")
+            .expect_err("invalid cache groups must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(expected), "{err}");
+            std::net::TcpListener::bind(("127.0.0.1", pub_port))
+                .expect("PUB port must be released immediately on InvalidInput");
+            std::net::TcpListener::bind(("127.0.0.1", replay_port))
+                .expect("ROUTER port must be released immediately on InvalidInput");
+        }
+
+        let valid_cases = [
+            vec![group("sliding_window", 64)],
+            vec![group("mamba", 0), KvCacheGroup::full_attention()],
+        ];
+        for groups in valid_cases {
+            let engine = Engine::spawn(EngineParams {
+                kv_cache_groups: groups,
+                ..EngineParams::default()
+            });
+            let bound = bind_ephemeral(true).await.expect("ephemeral bind");
+            run_until(
+                engine,
+                KvZmqConfig {
+                    wire: Wire::Vllm,
+                    ..KvZmqConfig::default()
+                },
+                bound,
+                std::future::ready(()),
+            )
+            .await
+            .expect("valid cache-group layout must succeed on vLLM wire");
+        }
     }
 
     #[tokio::test]
@@ -649,28 +805,42 @@ mod tests {
             submit_and_wait(&engine, format!("s-{i}"), (base..base + 16).collect()).await;
             observed.next().await.expect("small batch published");
         }
+        let mut published_count = 251u64;
 
-        let replay_ep = format!("tcp://127.0.0.1:{replay_port}");
-        let mut probe = DealerSocket::new();
-        probe.connect(&replay_ep).await.expect("probe connects");
-        let mut tail_probe = ZmqMessage::from(Vec::new());
-        tail_probe.push_back(250u64.to_be_bytes().to_vec().into());
-        timeout(Duration::from_secs(5), async {
-            loop {
-                probe.send(tail_probe.clone()).await.expect("tail probe");
-                let reply = probe.recv().await.expect("tail reply");
-                if reply.get(2).map(|f| f.as_ref()) == Some(&250u64.to_be_bytes()[..]) {
-                    let end = probe.recv().await.expect("tail end");
-                    assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        let pub_ep = format!("tcp://127.0.0.1:{pub_port}");
+        let mut sub = SubSocket::new();
+        sub.subscribe("").await.expect("sub subscribes");
+        sub.connect(&pub_ep).await.expect("sub connects");
+
+        let mut last_seq = None;
+        for w in 0..200u32 {
+            let base = 300_000 + w * 16;
+            submit_and_wait(&engine, format!("warm-{w}"), (base..base + 16).collect()).await;
+            observed.next().await.expect("warm batch published");
+            let expected_seq = published_count;
+            published_count += 1;
+            while let Ok(Ok(msg)) = timeout(Duration::from_millis(25), sub.recv()).await {
+                let seq = u64::from_be_bytes(
+                    msg.get(1)
+                        .expect("seq frame")
+                        .as_ref()
+                        .try_into()
+                        .expect("8-byte seq"),
+                );
+                if seq == expected_seq {
+                    last_seq = Some(seq);
                     break;
                 }
-                assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
-                tokio::task::yield_now().await;
             }
-        })
-        .await
-        .expect("all 251 batches buffered");
+            if last_seq.is_some() {
+                break;
+            }
+        }
+        let last_seq = last_seq.expect("SUB socket must receive live frames before stall");
 
+        // Keep stalled as the sole ROUTER peer so zeromq's single-peer fast path only yields
+        // Poll::Pending when its 100,000-slot peer send queue is genuinely full.
+        let replay_ep = format!("tcp://127.0.0.1:{replay_port}");
         let mut stalled = DealerSocket::new();
         stalled.connect(&replay_ep).await.expect("stalled connects");
         let mut req0 = ZmqMessage::from(Vec::new());
@@ -681,36 +851,68 @@ mod tests {
             stalled.send(req0.clone()).await.expect("flood start=0");
         }
 
-        let mut end_req = ZmqMessage::from(Vec::new());
-        end_req.push_back(999u64.to_be_bytes().to_vec().into());
-        let mut blocked = false;
-        for _ in 0..100 {
+        let mut stalled_epoch = None;
+        for _ in 0..200 {
             for _ in 0..64 {
                 stalled.send(req1.clone()).await.expect("flood start=1");
             }
-            probe.send(end_req.clone()).await.expect("probe send");
-            if timeout(Duration::from_millis(100), probe.recv())
-                .await
-                .is_err()
+            if let Ok(ep) = timeout(
+                Duration::from_millis(50),
+                replay_stall::wait_pending(pub_port),
+            )
+            .await
             {
-                blocked = true;
+                stalled_epoch = Some(ep);
                 break;
             }
         }
-        assert!(blocked, "non-reading dealer must block router.send");
+        let stalled_epoch = stalled_epoch.expect("non-reading dealer must park router.send");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            replay_stall::active_epoch(pub_port),
+            Some(stalled_epoch),
+            "router.send must remain pending on full peer queue"
+        );
 
-        // Enqueue one more batch while router.send is blocked, then drop the engine.
-        submit_and_wait(&engine, "late".to_string(), (200_000..200_016).collect()).await;
-        observed.next().await.expect("late batch published");
+        // Live PUB delivery must continue with the exact next sequence while router.send is parked.
+        submit_and_wait(
+            &engine,
+            "live-during-stall".to_string(),
+            (200_000..200_016).collect(),
+        )
+        .await;
+        observed.next().await.expect("live batch published");
+        let live = timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("SUB must receive live batch during stalled replay")
+            .expect("SUB recv ok");
+        assert_eq!(live.len(), 3, "[topic, seq, payload]");
+        let live_seq = u64::from_be_bytes(
+            live.get(1)
+                .expect("live seq")
+                .as_ref()
+                .try_into()
+                .expect("8-byte seq"),
+        );
+        assert_eq!(live_seq, last_seq + 1);
+        let wire: WireBatch =
+            rmp_serde::from_slice(live.get(2).expect("live payload")).expect("live batch decodes");
+        assert!(!wire.events.is_empty());
+        assert_eq!(
+            replay_stall::active_epoch(pub_port),
+            Some(stalled_epoch),
+            "same router.send future must remain parked across live publication"
+        );
+
         drop((observed, engine));
-
         let (pub_free, replay_free) = timeout(Duration::from_secs(2), publisher)
             .await
             .expect("run_on must exit promptly when engine drops during stalled replay")
             .expect("publisher task ok");
         assert!(pub_free, "PUB port must be released before yielding");
         assert!(replay_free, "ROUTER port must be released before yielding");
-        drop((stalled, probe));
+        assert_eq!(replay_stall::active_epoch(pub_port), None);
+        drop((stalled, sub));
     }
 
     #[tokio::test]

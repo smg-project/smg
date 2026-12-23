@@ -54,7 +54,7 @@ use zeromq::{
 mod bind;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
 
-use crate::engine::{unix_seconds, Engine, EngineParams, Place, Published};
+use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 
 /// The engines' end-of-replay marker: `(-1).to_bytes(8, "big", signed=True)`.
 const END_SEQ: [u8; 8] = [0xff; 8];
@@ -122,41 +122,36 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
     }
 }
 
-pub(crate) async fn bind_checked(
-    p: &EngineParams,
-    cfg: Result<Option<KvZmqConfig>, String>,
-) -> Result<Option<(KvZmqConfig, BoundPublisher)>, String> {
+pub(crate) type Bound = (KvZmqConfig, BoundPublisher);
+type OptCfg = Result<Option<KvZmqConfig>, String>;
+
+pub(crate) async fn bind_checked(p: &EngineParams, cfg: OptCfg) -> Result<Option<Bound>, String> {
     let Some(c) = cfg? else { return Ok(None) };
-    check_compat(p.prefix_cache, p.kv_cache_groups.len(), &c).map_err(|e| e.to_string())?;
+    check_compat(p.prefix_cache, &p.kv_cache_groups, c.wire).map_err(|e| e.to_string())?;
     bind(&c).await.map(|b| Some((c, b)))
 }
 
-fn check_compat(prefix_cache: bool, g: usize, cfg: &KvZmqConfig) -> io::Result<()> {
-    let msg = match (prefix_cache, (1..=8).contains(&g), cfg.wire, g > 1) {
+fn check_compat(prefix_cache: bool, g: &[KvCacheGroup], wire: Wire) -> io::Result<()> {
+    let msg = match (prefix_cache, KvCacheGroup::validate(g), wire, g.len() > 1) {
         (false, _, _, _) => "KV-event publishing requires prefix caching".into(),
-        (_, false, _, _) => format!("KV-event publishing supports 1..=8 cache groups, got {g}"),
+        (_, Err(msg), _, _) => msg,
         (_, _, Wire::Sglang, true) => "SGLang KV-event wire supports a single cache group".into(),
         _ => return Ok(()),
     };
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
 
-pub(crate) async fn run_logged(
-    engine: Engine,
-    cfg: KvZmqConfig,
-    bound: BoundPublisher,
-    stop: impl Future<Output = ()>,
-) {
-    let _ = run_until(engine, cfg, bound, stop)
-        .await
-        .inspect_err(|e| tracing::error!("{e}"));
+pub(crate) async fn run_logged(e: Engine, (c, b): Bound, stop: impl Future<Output = ()>) {
+    if let Err(err) = run_until(e, c, b, stop).await {
+        tracing::error!("{err}");
+    }
 }
 
 /// Bind the sockets and publish the engine's events until its event channel
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        run_logged(engine, cfg, bound, std::future::pending()).await;
+        run_logged(engine, (cfg, bound), std::future::pending()).await;
     }
 }
 
@@ -173,9 +168,10 @@ pub async fn run_until(
     mut bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Err(err) = check_compat(engine.kv_enabled(), engine.kv_cache_groups(), &cfg) {
+    let (en, gs) = (engine.kv_enabled(), engine.kv_cache_groups_config());
+    if let Err(e) = check_compat(en, gs, cfg.wire) {
         bound.close().await;
-        return Err(err);
+        return Err(e);
     }
     let endpoint = bound.endpoint();
     tracing::info!(
@@ -219,13 +215,10 @@ async fn run(
             tracing::warn!("kv-events publish failed: {e}");
         }
     }
-    let mut pending = VecDeque::new();
     'outer: loop {
         tokio::select! {
             biased;
-            item = async {
-                match pending.pop_front() { Some(b) => Some(b), None => events.next().await }
-            } => {
+            item = events.next() => {
                 let Some(item) = item else { break };
                 if item.generation != generation {
                     generation = item.generation;
@@ -242,13 +235,23 @@ async fn run(
                 let Some(router) = replay.as_mut() else { continue };
                 'replies: for reply in state.replay(&request) {
                     let mut send = std::pin::pin!(router.send(reply));
+                    #[cfg(test)]
+                    let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
                     loop {
                         tokio::select! {
                             biased;
-                            ev = events.next() => match ev {
-                                Some(b) => pending.push_back(b),
-                                None => break 'outer,
-                            },
+                            ev = events.next() => {
+                                let Some(item) = ev else { break 'outer };
+                                if item.generation != generation {
+                                    generation = item.generation;
+                                    state.restart();
+                                }
+                                for message in state.released(&item) {
+                                    if let Err(e) = publisher.send(message).await {
+                                        tracing::warn!("kv-events publish failed: {e}");
+                                    }
+                                }
+                            }
                             res = &mut send => {
                                 let Err(e) = res else { break };
                                 tracing::warn!("kv-events replay send failed: {e}");

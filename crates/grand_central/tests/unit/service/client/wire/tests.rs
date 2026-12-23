@@ -630,6 +630,7 @@ fn told(decision: Decision, lease: Option<Leased>) -> proto::Decision {
         encode: None,
         minted: None,
         would_refuse: None,
+        refusal: None,
     }
     .frame();
     let Some(Answer::Decision(told)) = answer.answer else {
@@ -790,6 +791,7 @@ fn the_amount_a_counted_limit_lacked_crosses_beside_each_outcome() {
                 encode: None,
                 minted: None,
                 would_refuse: lacked,
+                refusal: None,
             }
             .frame();
             let Some(Answer::Decision(told)) = answer.answer else {
@@ -1085,7 +1087,7 @@ fn a_pair_requires_a_prefill_and_decode_under_one_id_and_span() {
 }
 
 fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutcome, Unread> {
-    decided_asking(told, now, Asks::Whole).map(|(decided, _)| decided)
+    decided_asking(told, now, Asks::Whole).map(|(decided, _, _)| decided)
 }
 
 #[test]
@@ -1106,11 +1108,11 @@ fn a_pick_under_the_prefills_lease_alone_is_read_behind_a_later_decode() {
     );
     let mut alone = whole.clone();
     alone.leases.pop();
-    let (read, later) = decided_asking(&alone, now, Asks::Later).expect("a pick");
+    let (read, later, _) = decided_asking(&alone, now, Asks::Later).expect("a pick");
     assert!(later && read.pair());
     let unread = decided_asking(&alone, now, Asks::Whole).expect_err("one lease of a pair");
     assert_eq!(unread.path, "leases");
-    let (read, later) = decided_asking(&whole, now, Asks::Later).expect("a pick");
+    let (read, later, _) = decided_asking(&whole, now, Asks::Later).expect("a pick");
     assert!(!later && read.pair(), "both sides were issued");
 }
 
@@ -1132,7 +1134,7 @@ fn a_decode_calls_pick_is_read_under_the_lease_its_call_named() {
     );
     let mut decode = whole.clone();
     decode.leases.remove(0);
-    let (read, later) = decided_asking(&decode, now, Asks::DecodeOf(17)).expect("a pick");
+    let (read, later, _) = decided_asking(&decode, now, Asks::DecodeOf(17)).expect("a pick");
     let side = read
         .lease
         .map(|leased| (leased.lease.id, leased.lease.side));
@@ -1517,4 +1519,317 @@ fn reports_preserve_each_side_class_and_release_reason() {
             );
         }
     }
+}
+
+#[test]
+fn a_refusal_block_round_trips_and_enforces_wire_bounds() {
+    use http::{HeaderName, HeaderValue, StatusCode};
+    use prost::Message as _;
+
+    use crate::{document::spec::RefusalSpec, engine::RefusalBlock, tests::logs::CapturedLogs};
+
+    let now = Instant::now();
+    let shed = Decision::Shed(Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: decision::ADMISSION_LIMIT,
+        retry_after_secs: 7,
+        wait_allowed: false,
+        amount: Some(decision::LimitAmount::Requests),
+        side: None,
+        trace: trace(Survivors::counted(0)),
+    });
+    let queue = Decision::Queue(Queue {
+        ticket: 42,
+        max_wait_micros: 10_000,
+        trace: Trace::default(),
+    });
+    let sample = RefusalBlock::from_parts(
+        StatusCode::from_u16(529).expect("valid status"),
+        vec![
+            (
+                HeaderName::from_static("x-busy"),
+                HeaderValue::from_static("budget"),
+            ),
+            (
+                HeaderName::from_static("x-empty"),
+                HeaderValue::from_static(""),
+            ),
+        ]
+        .into_boxed_slice(),
+    );
+
+    for outcome in [shed, queue] {
+        let bare_frame = Decided::Decision {
+            id: vec![7],
+            term: 3,
+            decision: outcome,
+            lease: None,
+            encode: None,
+            minted: None,
+            would_refuse: None,
+            refusal: None,
+        }
+        .frame();
+        let Some(Answer::Decision(bare)) = bare_frame.answer else {
+            panic!("expected decision");
+        };
+        assert_eq!(bare.refusal, None);
+        let (_, _, none) = decided_asking(&bare, now, Asks::Whole).expect("bare decodes");
+        assert_eq!(none, None);
+
+        let with_frame = Decided::Decision {
+            id: vec![7],
+            term: 3,
+            decision: outcome,
+            lease: None,
+            encode: None,
+            minted: None,
+            would_refuse: None,
+            refusal: Some(sample.clone()),
+        }
+        .frame();
+        let Some(Answer::Decision(with)) = with_frame.answer else {
+            panic!("expected decision");
+        };
+        assert!(with.encoded_len() > bare.encoded_len());
+        let (_, _, decoded) =
+            decided_asking(&with, now, Asks::Whole).expect("with refusal decodes");
+        assert_eq!(decoded, Some(sample.clone()));
+    }
+
+    let mut unsorted = told(shed, None);
+    unsorted.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 400,
+        headers: vec![
+            proto::RefusalHeader {
+                name: "x-zeta".to_owned(),
+                value: "2".to_owned(),
+            },
+            proto::RefusalHeader {
+                name: "x-alpha".to_owned(),
+                value: "1".to_owned(),
+            },
+        ],
+    }));
+    let (_, _, sorted) = decided_asking(&unsorted, now, Asks::Whole).expect("unsorted sorts");
+    let sorted = sorted.expect("a block");
+    assert_eq!(sorted.status().as_u16(), 400);
+    let pairs: Vec<(&str, &str)> = sorted
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_str().expect("ascii")))
+        .collect();
+    assert_eq!(pairs, [("x-alpha", "1"), ("x-zeta", "2")]);
+
+    let mut max_bounds = told(shed, None);
+    let exact_headers: Vec<_> = (0..RefusalSpec::MOST_HEADERS)
+        .map(|i| proto::RefusalHeader {
+            name: format!("x-h{i:02}"),
+            value: "v".repeat(RefusalSpec::MOST_BYTES / RefusalSpec::MOST_HEADERS - 5),
+        })
+        .collect();
+    max_bounds.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 599,
+        headers: exact_headers,
+    }));
+    let (_, _, at_cap) = decided_asking(&max_bounds, now, Asks::Whole).expect("at exact bounds");
+    assert_eq!(at_cap.expect("block").status().as_u16(), 599);
+
+    let mut pick_with_refusal = told(pick(1, false, Survivors::counted(1)), None);
+    pick_with_refusal.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 429,
+        headers: Vec::new(),
+    }));
+    let (decided, _, kept) = decided_asking(&pick_with_refusal, now, Asks::Whole)
+        .expect("pick with refusal degrades instead of Unread");
+    assert!(matches!(decided.decision, Decision::Pick(_)));
+    assert_eq!(kept, None);
+
+    let mut queue_with_bad_refusal = told(queue, None);
+    queue_with_bad_refusal.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 200,
+        headers: Vec::new(),
+    }));
+    let (decided, _, kept) = decided_asking(&queue_with_bad_refusal, now, Asks::Whole)
+        .expect("queue with malformed refusal keeps ticket");
+    assert!(matches!(decided.decision, Decision::Queue(q) if q.ticket == 42));
+    assert_eq!(kept, None);
+
+    let bad_statuses = [0, 199, 200, 399, 600, u32::MAX];
+    for status in bad_statuses {
+        let block = proto::RefusalBlock {
+            status,
+            headers: Vec::new(),
+        };
+        assert_eq!(
+            super::refusal_block(&block).expect_err("bad status").path,
+            "refusal.status",
+            "status {status}"
+        );
+        let mut msg = told(shed, None);
+        msg.refusal = Some(Box::new(block));
+        let (decided, _, kept) =
+            decided_asking(&msg, now, Asks::Whole).expect("bad status degrades to default refusal");
+        assert!(matches!(decided.decision, Decision::Shed(_)));
+        assert_eq!(kept, None);
+    }
+
+    let too_many = proto::RefusalBlock {
+        status: 429,
+        headers: (0..=RefusalSpec::MOST_HEADERS)
+            .map(|i| proto::RefusalHeader {
+                name: format!("x-h{i}"),
+                value: "1".to_owned(),
+            })
+            .collect(),
+    };
+    assert_eq!(
+        super::refusal_block(&too_many)
+            .expect_err("too many headers")
+            .path,
+        "refusal.headers"
+    );
+    let mut too_many_msg = told(shed, None);
+    too_many_msg.refusal = Some(Box::new(too_many));
+    let (decided, _, kept) =
+        decided_asking(&too_many_msg, now, Asks::Whole).expect("too many headers degrades");
+    assert!(matches!(decided.decision, Decision::Shed(_)));
+    assert_eq!(kept, None);
+
+    let too_large = proto::RefusalBlock {
+        status: 429,
+        headers: vec![proto::RefusalHeader {
+            name: "x-big".to_owned(),
+            value: "a".repeat(RefusalSpec::MOST_BYTES - 4),
+        }],
+    };
+    assert_eq!(
+        super::refusal_block(&too_large)
+            .expect_err("over byte cap")
+            .path,
+        "refusal.headers"
+    );
+    let mut too_large_msg = told(shed, None);
+    too_large_msg.refusal = Some(Box::new(too_large));
+    let (decided, _, kept) =
+        decided_asking(&too_large_msg, now, Asks::Whole).expect("over byte cap degrades");
+    assert!(matches!(decided.decision, Decision::Shed(_)));
+    assert_eq!(kept, None);
+
+    for bad_name in [
+        "",
+        "X-Upper",
+        "bad name",
+        "bad:name",
+        "retry-after",
+        "content-length",
+        "content-type",
+        "connection",
+        "transfer-encoding",
+    ] {
+        let block = proto::RefusalBlock {
+            status: 429,
+            headers: vec![proto::RefusalHeader {
+                name: bad_name.to_owned(),
+                value: "ok".to_owned(),
+            }],
+        };
+        assert_eq!(
+            super::refusal_block(&block)
+                .expect_err("bad header name")
+                .path,
+            "refusal.headers.name",
+            "name {bad_name:?}"
+        );
+        let mut msg = told(shed, None);
+        msg.refusal = Some(Box::new(block));
+        let (decided, _, kept) =
+            decided_asking(&msg, now, Asks::Whole).expect("bad header name degrades");
+        assert!(matches!(decided.decision, Decision::Shed(_)));
+        assert_eq!(kept, None);
+    }
+
+    let dup = proto::RefusalBlock {
+        status: 429,
+        headers: vec![
+            proto::RefusalHeader {
+                name: "x-dup".to_owned(),
+                value: "1".to_owned(),
+            },
+            proto::RefusalHeader {
+                name: "x-dup".to_owned(),
+                value: "2".to_owned(),
+            },
+        ],
+    };
+    assert_eq!(
+        super::refusal_block(&dup)
+            .expect_err("duplicate header")
+            .path,
+        "refusal.headers.name"
+    );
+    let mut dup_msg = told(shed, None);
+    dup_msg.refusal = Some(Box::new(dup));
+    let (decided, _, kept) =
+        decided_asking(&dup_msg, now, Asks::Whole).expect("duplicate header degrades");
+    assert!(matches!(decided.decision, Decision::Shed(_)));
+    assert_eq!(kept, None);
+
+    for bad_val in [" lead", "trail ", "\t", "bad\nval", "non-ascii-\u{00ff}"] {
+        let block = proto::RefusalBlock {
+            status: 429,
+            headers: vec![proto::RefusalHeader {
+                name: "x-val".to_owned(),
+                value: bad_val.to_owned(),
+            }],
+        };
+        assert_eq!(
+            super::refusal_block(&block)
+                .expect_err("bad header value")
+                .path,
+            "refusal.headers.value",
+            "value {bad_val:?}"
+        );
+        let mut msg = told(shed, None);
+        msg.refusal = Some(Box::new(block));
+        let (decided, _, kept) =
+            decided_asking(&msg, now, Asks::Whole).expect("bad header value degrades");
+        assert!(matches!(decided.decision, Decision::Shed(_)));
+        assert_eq!(kept, None);
+    }
+
+    let logs = CapturedLogs::start();
+    let t0 = now + Duration::from_secs(600);
+    let mut bad_shed = told(shed, None);
+    bad_shed.refusal = Some(Box::new(proto::RefusalBlock {
+        status: 200,
+        headers: Vec::new(),
+    }));
+    assert!(decided_asking(&bad_shed, t0, Asks::Whole).is_ok());
+    assert!(decided_asking(&bad_shed, t0 + Duration::from_secs(1), Asks::Whole).is_ok());
+    let first = logs.text();
+    assert_eq!(
+        first.matches(" WARN ").count(),
+        1,
+        "rate-limited warning emits once per window: {first}"
+    );
+    assert!(first.contains("refusal.status"), "{first}");
+    assert!(first.contains("status out of range"), "{first}");
+
+    assert!(decided_asking(
+        &pick_with_refusal,
+        t0 + Duration::from_secs(61),
+        Asks::Whole
+    )
+    .is_ok());
+    let second = logs.text();
+    assert_eq!(
+        second.matches(" WARN ").count(),
+        2,
+        "warning emits again after cooldown window: {second}"
+    );
+    assert!(
+        second.contains("only a shed or queue carries a refusal block"),
+        "{second}"
+    );
 }

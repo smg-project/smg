@@ -918,17 +918,15 @@ impl Config {
     }
 
     pub(crate) fn check_kv_zmq_ports(&self, min_slots: u64) -> Result<(), String> {
-        let Some(pub_base) = self.kv_events_zmq_base_port else {
-            return self.kv_events_zmq_replay_base_port.map_or(Ok(()), |_| {
-                Err("--kv-events-zmq-replay-base-port requires --kv-events-zmq-base-port".into())
-            });
-        };
         let replay = self.kv_events_zmq_replay_base_port;
+        let Some(pub_base) = self.kv_events_zmq_base_port else {
+            let e = "--kv-events-zmq-replay-base-port requires --kv-events-zmq-base-port";
+            return replay.map_or(Ok(()), |_| Err(e.into()));
+        };
         if !self.engine.prefix_cache {
             return Err("--kv-events-zmq-base-port needs --prefix-cache true".into());
         } else if self.grpc_dp_size > 1 {
-            let msg = "--grpc-dp-size above 1 does not publish over --kv-events-zmq-base-port";
-            return Err(format!("{msg} (a gRPC worker publishes its rank 0 alone)"));
+            return Err("--grpc-dp-size above 1 does not publish ZMQ KV events".into());
         } else if pub_base == 0 || replay == Some(0) {
             return Err("--kv-events-zmq-{base,replay-base}-port must be non-zero".into());
         }
@@ -941,18 +939,17 @@ impl Config {
             None => (ps + last * 2 + u64::from(self.kv_events_replay), None),
             Some(r) => (ps + last, self.kv_events_replay.then_some((r, r + last))),
         };
-        let ranges = || {
-            let r = rr.map(|(a, b)| format!(", --kv-events-zmq-replay-base-port {a}..={b}"));
-            let s = r.as_deref().unwrap_or("");
-            format!("--kv-events-zmq-base-port {ps}..={pe}{s}; {slots} slots")
+        let reason = if pe > max || rr.is_some_and(|(_, re)| re > max) {
+            "port overflows u16"
+        } else if rr.is_some_and(|(rs, re)| ps <= re && rs <= pe) {
+            "PUB/replay overlap"
+        } else {
+            return Ok(());
         };
-        if pe > max || rr.is_some_and(|(_, re)| re > max) {
-            return Err(format!("kv-events ZMQ port overflows u16 ({})", ranges()));
-        }
-        if rr.is_some_and(|(rs, re)| ps <= re && rs <= pe) {
-            return Err(format!("kv-events ZMQ PUB/replay overlap ({})", ranges()));
-        }
-        Ok(())
+        let r = rr.map(|(a, b)| format!(", --kv-events-zmq-replay-base-port {a}..={b}"));
+        let s = r.as_deref().unwrap_or("");
+        let b = format!("--kv-events-zmq-base-port {ps}..={pe}{s}; {slots} slots");
+        Err(format!("kv-events ZMQ {reason} ({b})"))
     }
 
     /// ZMQ KV-event publisher config for flat slot `index` (gRPC workers first, then ZMQ ranks).
@@ -964,8 +961,7 @@ impl Config {
         let (r, slot) = (self.kv_events_zmq_replay_base_port, u64::from(index));
         let port = (u64::from(base) + slot * (u64::from(r.is_none()) + 1)) as u16;
         let rp = r.map_or_else(|| u64::from(port) + 1, |rb| u64::from(rb) + slot) as u16;
-        let several_ranks =
-            index >= u32::from(self.grpc_count) && (dp_rank > 0 || self.zmq_count > 1);
+        let several_ranks = index >= self.grpc_count as u32 && (dp_rank > 0 || self.zmq_count > 1);
         Ok(Some(KvZmqConfig {
             host: self.host.clone(),
             port,
