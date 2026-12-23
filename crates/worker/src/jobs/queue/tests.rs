@@ -635,6 +635,7 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     queue.clear_cancel_mark(&id);
     Queue::end_mark(
         &statuses,
+        &queue.attempts.provisional_failures,
         &queue.attempts.failure_generations,
         &id,
         marks.remove(&id).is_some(),
@@ -1328,9 +1329,20 @@ async fn a_dropped_or_refused_blocked_create_retires_marks_and_releases_reservat
             true
         }
 
-        fn release_unsubmitted(&self, job: &Work, reservation: &Reservation) {
-            self.registry
-                .release_reservation_if_generation(job.key(), reservation, || {});
+        fn release_unsubmitted(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            before_release: &mut dyn FnMut(),
+        ) -> bool {
+            matches!(
+                self.registry.release_reservation_if_generation(
+                    job.key(),
+                    reservation,
+                    before_release,
+                ),
+                ReleaseReservationOutcome::Released
+            )
         }
     }
 
@@ -1431,7 +1443,6 @@ async fn a_dropped_or_refused_blocked_create_retires_marks_and_releases_reservat
         None,
         "refused blocked POST must release its unused reservation"
     );
-    let _ = ReleaseReservationOutcome::Released;
 }
 
 #[tokio::test]
@@ -1639,7 +1650,7 @@ async fn claim_records_retain_reservation_and_published_workers_past_completion_
     let unstarted = queue
         .claim_token_if_idle(&Work::Other("unstarted"))
         .expect("claim idle key");
-    assert!(queue.published_workers_for_claim(unstarted).is_empty());
+    assert!(queue.published_pins_for_claim(unstarted).is_empty());
     assert_eq!(queue.reservation_for_claim(unstarted), None);
 
     let res = registry.reserve_for_url(url);
@@ -1660,31 +1671,40 @@ async fn claim_records_retain_reservation_and_published_workers_past_completion_
     );
     assert_eq!(
         queue.reservation_for_claim(unstarted),
-        Some(res),
+        Some(res.clone()),
         "reservation stays correlated with the claim token past completion"
     );
-    assert_eq!(
-        queue
-            .published_workers_for_claim(unstarted)
-            .into_iter()
-            .collect::<FxHashSet<_>>(),
-        FxHashSet::from_iter([rank0.clone(), rank1.clone()]),
-        "published rank IDs stay keyed to the claim that registered them"
+    let pins = queue.published_pins_for_claim(unstarted);
+    let pins_again = queue.published_pins_for_claim(unstarted);
+    let pins_by_res = queue.published_pins_for_reservation(&res);
+    assert!(
+        pins.ptr_eq(&pins_again) && pins.ptr_eq(&pins_by_res),
+        "published pin reads must return the shared immutable snapshot handle without copying"
     );
+    assert_eq!(pins.len(), 2);
+    assert!(pins.contains_id(rank0.as_str()) && pins.contains_id(rank1.as_str()));
     queue.record_published_workers(unstarted, [rank0.clone(), rank1.clone()]);
+    let pins_after_dedup = queue.published_pins_for_claim(unstarted);
     assert_eq!(
-        queue.published_workers_for_claim(unstarted).len(),
+        pins_after_dedup.len(),
         2,
-        "hash-backed published_workers deduplicates repeated worker IDs"
+        "hash-backed published_pins deduplicates repeated worker IDs"
+    );
+    assert!(
+        pins.ptr_eq(&pins_after_dedup),
+        "re-recording existing IDs must not copy-on-write the shared snapshot"
     );
 
     // Pruning before TTL keeps the record; pruning past TTL removes it cleanly.
     let now = AttemptState::now_unix_secs();
     queue.attempts.prune_expired_claims(now + 100, 300);
     assert!(queue.reservation_for_claim(unstarted).is_some());
+    assert!(!queue.published_pins_for_reservation(&res).is_empty());
     queue.attempts.prune_expired_claims(now + 400, 300);
     assert_eq!(queue.reservation_for_claim(unstarted), None);
-    assert!(queue.published_workers_for_claim(unstarted).is_empty());
+    assert!(queue.published_pins_for_claim(unstarted).is_empty());
+    assert!(queue.published_pins_for_reservation(&res).is_empty());
+    assert!(!queue.attempts.reservation_claims.contains_key(&res));
 }
 
 #[tokio::test]
@@ -1751,4 +1771,179 @@ async fn active_registration_claim_tracks_mode_and_ignores_upsert_and_replace() 
         "queued ReplaceById claim must not be reported as a cancellable CreateOnly claim"
     );
     drop(script);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_cancelled_blocked_retry_suppresses_older_failure_before_unbinding() {
+    use std::sync::mpsc as std_mpsc;
+
+    use crate::{registry::ReleaseReservationOutcome, test_support::WorkerRegistry};
+
+    struct DropOrderHost {
+        registry: Arc<WorkerRegistry>,
+        first_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        release_first: Mutex<Option<oneshot::Sender<()>>>,
+        first_finished: Mutex<Option<std_mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for DropOrderHost {
+        type Job = Work;
+        const NAME: &'static str = "DropOrderHost";
+
+        fn mark_reservation(&self, job: &Work) -> Option<Reservation> {
+            self.registry.get_reservation_by_url(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Ok("done".to_string())
+        }
+
+        async fn execute_with_reservation(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+            _reservation_run: &ReservationRun<'_>,
+        ) -> Result<String, String> {
+            if matches!(job, Work::Other("first")) {
+                let (entered, release) = self.first_pause.lock().unwrap().take().unwrap();
+                let _ = entered.send(());
+                let _ = release.await;
+                return Err("late first failure after unbind".to_string());
+            }
+            Ok("done".to_string())
+        }
+
+        fn failed_with_reservation(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            keep_failure: &mut dyn FnMut(FailureRecordMode),
+        ) -> bool {
+            match self
+                .registry
+                .release_reservation_if_generation(job.key(), reservation, || {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                }) {
+                ReleaseReservationOutcome::Released => true,
+                ReleaseReservationOutcome::WorkerLive | ReleaseReservationOutcome::NotReserved => {
+                    keep_failure(FailureRecordMode::ReplaceOlderForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Rebound => {
+                    keep_failure(FailureRecordMode::KeepOtherIdsForUrl);
+                    true
+                }
+                ReleaseReservationOutcome::Superseded => false,
+            }
+        }
+
+        fn release_unsubmitted(
+            &self,
+            job: &Work,
+            reservation: &Reservation,
+            before_release: &mut dyn FnMut(),
+        ) -> bool {
+            let released = matches!(
+                self.registry.release_reservation_if_generation(
+                    job.key(),
+                    reservation,
+                    before_release,
+                ),
+                ReleaseReservationOutcome::Released
+            );
+            if let Some(tx) = self.release_first.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.first_finished.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("older attempt finishes during release_unsubmitted");
+            }
+            released
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (first_done_tx, first_done_rx) = std_mpsc::channel();
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(DropOrderHost {
+        registry: Arc::clone(&registry),
+        first_pause: Mutex::new(Some((entered_tx, release_rx))),
+        release_first: Mutex::new(Some(release_tx)),
+        first_finished: Mutex::new(Some(first_done_rx)),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 2,
+        },
+        Arc::downgrade(&host),
+    );
+
+    let url = Work::Other("first").key();
+    let first_res = registry.reserve_for_url(url);
+    let first_queue = Arc::clone(&queue);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test awaits the spawned job handle before returning"
+    )]
+    let first_task = tokio::spawn(async move {
+        let outcome = first_queue
+            .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+            .await;
+        let _ = first_done_tx.send(());
+        outcome
+    });
+    entered_rx.await.unwrap();
+
+    queue.status_map.remove(url);
+    let held = queue.tx.reserve().await.unwrap();
+    let retry_token = queue
+        .claim_token_if_idle(&Work::Other("retry"))
+        .expect("retry claims idle key");
+    let retry_res = registry.reserve_for_url(url);
+    assert_eq!(retry_res.id(), first_res.id());
+    assert!(retry_res.generation() > first_res.generation());
+
+    let mut retry_submit = Box::pin(queue.submit_claimed_with_reservation(
+        Work::Other("retry"),
+        retry_token,
+        retry_res.clone(),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), &mut retry_submit)
+            .await
+            .is_err()
+    );
+    queue.set_claim_cancel_mark(retry_token);
+
+    drop(retry_submit);
+    drop(held);
+    assert!(matches!(
+        first_task.await.unwrap(),
+        Err(JobOutcomeError::Failed(_))
+    ));
+    assert!(
+        queue.get_status(first_res.id().as_str()).is_none(),
+        "older attempt must not resurrect a cancelled retry's deleted ID between release and drop cleanup"
+    );
+    assert!(
+        !queue
+            .attempts
+            .failure_generations
+            .contains_key(first_res.id().as_str()),
+        "suppression tombstone must prune once all attempts finish"
+    );
+    assert!(
+        !queue
+            .attempts
+            .active_reservations
+            .contains_key(first_res.id().as_str()),
+        "active_reservations must be empty once all attempts finish"
+    );
 }
