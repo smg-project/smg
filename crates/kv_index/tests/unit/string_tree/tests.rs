@@ -5642,27 +5642,25 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let ts_before = *r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
-            Tree::maybe_touch_match(&r_b, &resolved);
             let _ = Tree::finish_match(&r_b, &resolved, slow, 2, 2);
             if *r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
             }
         }
-        assert!(updated, "live maybe_touch_match must advance timestamp");
+        assert!(updated, "live finish_match must advance timestamp");
 
         remote.evict_by_tenant(&t, 0);
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            Tree::maybe_touch_match(&r_b, &resolved);
             let _ = Tree::finish_match(&r_b, &resolved, slow, 2, 2);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(
             !r_b.tenant_last_access_time.contains_key("T"),
-            "maybe_touch_match must not recreate evicted membership on `b`"
+            "finish_match must not recreate evicted membership on `b`"
         );
 
         let local = Tree::new();
@@ -5794,7 +5792,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
 }
 
 #[test]
-fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
+fn finish_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
     let empty = Tree::new();
     for _ in 0..64 {
         assert_eq!(empty.match_prefix_with_counts("x").tenant.as_ref(), "empty");
@@ -5926,7 +5924,7 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
     other_tree.evict_tenant_by_size(0);
     assert!(bravo.tenant_last_access_time.is_empty());
     for _ in 0..256 {
-        Tree::maybe_touch_match(&bravo, &w1);
+        let _ = Tree::finish_match(&bravo, &w1, false, 5, 5);
     }
     assert!(bravo.tenant_last_access_time.is_empty());
 }
@@ -6185,9 +6183,15 @@ fn full_match_restarts_when_ancestor_is_evicted_and_split_during_select() {
 }
 
 #[test]
-fn nonempty_remainder_samples_before_select_so_split_parent_inherits_epoch() {
+fn match_and_insert_samples_before_select_so_split_parent_inherits_epoch() {
     let w1 = intern_tenant("w1");
-    for selected in [Some("w1"), Some("w2"), None] {
+    for (query, selected) in [
+        ("ac", Some("w1")),
+        ("ac", Some("w2")),
+        ("ac", None),
+        ("ab", Some("w2")),
+        ("ab", None),
+    ] {
         let mut sampled = false;
         for _ in 0..256 {
             let tree = Tree::new();
@@ -6197,7 +6201,7 @@ fn nonempty_remainder_samples_before_select_so_split_parent_inherits_epoch() {
             let z = path_nodes(&tree, "z").pop().expect("z");
             let z_ts = *z.tenant_last_access_time.get(&w1).expect("z");
 
-            tree.match_and_insert_with("ac", |_| {
+            tree.match_and_insert_with(query, |_| {
                 tree.insert_text("a", "w2");
                 selected
             });
@@ -6207,7 +6211,7 @@ fn nonempty_remainder_samples_before_select_so_split_parent_inherits_epoch() {
             let b_ts = *ab.tenant_last_access_time.get(&w1).expect("b");
             assert_eq!(
                 a_ts, b_ts,
-                "split parent `a` must match `b`'s epoch for selected={selected:?}"
+                "split parent `a` must match `b`'s epoch for query={query:?} selected={selected:?}"
             );
             if a_ts > z_ts && !sampled {
                 let (keep_nodes, expected) = if selected == Some("w1") {
@@ -6223,7 +6227,42 @@ fn nonempty_remainder_samples_before_select_so_split_parent_inherits_epoch() {
         }
         assert!(
             sampled,
-            "nonempty remainder must sample before select for selected={selected:?}"
+            "match_and_insert must sample before select for query={query:?} selected={selected:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_match_samples_before_select_so_eviction_in_select_keeps_matched_leaf() {
+    let w1 = intern_tenant("w1");
+    let w2 = intern_tenant("w2");
+    let one_leaf = 1 + NODE_WEIGHT;
+    for selected in [Some("w2"), None] {
+        let mut kept_matched_leaf = false;
+        for _ in 0..256 {
+            let tree = Tree::new();
+            tree.insert_text("a", "w1");
+            tree.insert_text("z", "w1");
+
+            tree.match_and_insert_with("a", |_| {
+                tree.evict_tenant_by_size(one_leaf);
+                selected
+            });
+
+            if tree.prefix_match_tenant("a", "w1") == "a" {
+                assert_eq!(tree.prefix_match_tenant("z", "w1"), "");
+                assert_eq!(tree.tenant_char_size(&w1), one_leaf);
+                if selected == Some("w2") {
+                    assert_eq!(tree.prefix_match_tenant("a", "w2"), "a");
+                    assert_eq!(tree.tenant_char_size(&w2), one_leaf);
+                }
+                kept_matched_leaf = true;
+                break;
+            }
+        }
+        assert!(
+            kept_matched_leaf,
+            "sampled exact match must refresh before select for selected={selected:?}"
         );
     }
 }

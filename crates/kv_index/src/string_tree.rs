@@ -921,7 +921,6 @@ impl Tree {
         let input_char_count = consumed_chars + remaining.chars().count();
 
         let (tenant, took_slow_path) = self.resolve_tenant_readonly(&curr);
-        Self::maybe_touch_match(&curr, &tenant);
         Self::finish_match(
             &curr,
             &tenant,
@@ -1065,23 +1064,13 @@ impl Tree {
             input_char_count,
         );
 
-        if !remaining.is_empty() {
-            Self::maybe_touch_match(match_curr, &matched_key);
-        }
-
         let Some(tenant) = select(&result) else {
-            if remaining.is_empty() {
-                Self::maybe_touch_match(match_curr, &matched_key);
-            }
             return result;
         };
         let _mutation = self.enter_mutation();
         let tenant_id = if matched_key.as_ref() == tenant {
             matched_key
         } else {
-            if remaining.is_empty() {
-                Self::maybe_touch_match(match_curr, &matched_key);
-            }
             intern_tenant(tenant)
         };
 
@@ -1160,26 +1149,6 @@ impl Tree {
         result
     }
 
-    /// Samples ~1 in 8 matches via a per-thread LCG; `get_mut` never resurrects evicted tenants.
-    fn maybe_touch_match(match_node: &NodeRef, tenant: &TenantKey) {
-        if tenant.as_ref() == "empty" {
-            return;
-        }
-        let sample = MATCH_SAMPLE_STATE.with(|state| {
-            let next = state
-                .get()
-                .wrapping_mul(747_796_405)
-                .wrapping_add(2_891_336_453);
-            state.set(next);
-            next
-        });
-        if sample >> 29 == 0 {
-            if let Some(mut ts) = match_node.tenant_last_access_time.get_mut(tenant) {
-                *ts = get_epoch();
-            }
-        }
-    }
-
     fn finish_match(
         match_node: &NodeRef,
         tenant: &TenantKey,
@@ -1189,6 +1158,23 @@ impl Tree {
     ) -> PrefixMatchResult {
         if took_slow_path {
             *match_node.last_tenant.write() = Some(TenantKey::clone(tenant));
+        }
+
+        // Sample ~1 in 8 matches via a per-thread LCG; `get_mut` never resurrects evicted tenants.
+        if tenant.as_ref() != "empty" {
+            let sample = MATCH_SAMPLE_STATE.with(|state| {
+                let next = state
+                    .get()
+                    .wrapping_mul(747_796_405)
+                    .wrapping_add(2_891_336_453);
+                state.set(next);
+                next
+            });
+            if sample >> 29 == 0 {
+                if let Some(mut entry) = match_node.tenant_last_access_time.get_mut(tenant) {
+                    *entry = get_epoch();
+                }
+            }
         }
 
         PrefixMatchResult {
