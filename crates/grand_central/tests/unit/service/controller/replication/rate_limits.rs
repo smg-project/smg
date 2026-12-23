@@ -70,11 +70,11 @@ pub(super) fn follows_from(
 }
 
 pub(super) fn redial(source: &Replication, leader: &Leader, follower: &Follower) -> Feed {
-    let place = follower.place();
+    let (place, take) = follower.place_with_take();
     let mut headers = MetadataMap::new();
     follower.report_spending(place, &mut headers);
     let report = headers.get_bin(RATE_LIMIT_THROUGH);
-    feed_from(source, leader, place, true, report)
+    feed_from_take(source, leader, place, take.as_ref(), true, report)
 }
 
 pub(super) fn standby() -> (Arc<MemoryStore>, Follower) {
@@ -134,9 +134,14 @@ pub(super) fn receive_baseline(
                 .expect("a part")
         })
         .expect("the whole snapshot");
-    follower
+    let at = cut.at;
+    let restored = follower
         .restore(cut, told.as_ref(), spending)
-        .map_err(Halt::Unread)
+        .map_err(Halt::Unread)?;
+    if restored {
+        follower.note_restored(at, &first);
+    }
+    Ok(restored)
 }
 
 #[test]
@@ -1557,6 +1562,8 @@ fn a_standby_that_takes_copies_stands_at_nothing_before_the_joins_sample() {
         last_applied_seq: place.seq,
         last_applied_term: place.term,
         rate_limit_copies: true,
+        last_applied_acquired_at_micros: take.stamp,
+        last_applied_acquired_by: take.holder.clone(),
         ..proto::ReplicaHello::default()
     };
     let _feed = Feed::join(&source, STANDBY, leader.term, take, &hello, leader.at);
@@ -2036,9 +2043,14 @@ fn receive_single_baseline(
                 .expect("a part")
         })
         .expect("the whole snapshot");
-    follower
+    let at = cut.at;
+    let restored = follower
         .restore(cut, told.as_ref(), spending)
-        .map_err(Halt::Unread)
+        .map_err(Halt::Unread)?;
+    if restored {
+        follower.note_restored(at, &first);
+    }
+    Ok(restored)
 }
 
 #[test]
