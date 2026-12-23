@@ -5,6 +5,7 @@
 #![expect(clippy::print_stdout, reason = "bench prints metrics and RESULT")]
 #![expect(clippy::print_stderr, reason = "bench prints failure diagnostics")]
 
+mod cli;
 mod corpus;
 mod numa;
 mod report;
@@ -13,7 +14,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fmt,
     hint::{black_box, spin_loop},
-    path::PathBuf,
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -24,7 +24,8 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use clap::{builder::RangedU64ValueParser, Parser, ValueEnum};
+use clap::Parser;
+use cli::{self_test_cli, Args, QueryMode};
 use corpus::{
     blk, load_smgmck01, resolve_trace_path, roundtrip_temp, scale_deadline_ns, self_test_loader,
     synthetic, truncate_corpus, validate_timed_corpus, Corpus, CorpusOp, OpKind, WorkerKey,
@@ -46,61 +47,6 @@ const MAX_W: usize = 1024;
 const AUTO_EXACTNESS_MAX_OPS: usize = 100_000;
 const MAX_EXACT_QUERIES: usize = 1024;
 const TAIL_EXACT_QUERIES: usize = 256;
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum QueryMode {
-    /// Score every shard on each lookup.
-    AllShards,
-    /// Score every shard on each lookup, starting with the lane's own shard.
-    LocalFirst,
-    /// Score only the lane's own shard (partial answers; misses workers on other shards).
-    ShardLocal,
-}
-
-impl QueryMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::AllShards => "all-shards",
-            Self::LocalFirst => "local-first",
-            Self::ShardLocal => "shard-local",
-        }
-    }
-}
-
-#[derive(Parser)]
-#[command(about = "NUMA-aware open-loop Mooncake replay on ShardedChainIndex")]
-struct Args {
-    /// Path to an SMGMCK01 v1 corpus (overrides SMG_MOONCAKE_TRACE; synthetic if unset).
-    #[arg(long)]
-    trace: Option<PathBuf>,
-    /// NUMA placement mode (refused under --bench if single-node pinning cannot be satisfied).
-    #[arg(long, value_enum, default_value = "numa-local")]
-    placement: Placement,
-    /// Lookup traversal across shards.
-    #[arg(long, value_enum, default_value = "all-shards")]
-    query_mode: QueryMode,
-    /// Number of index shards (1..=64).
-    #[arg(long, default_value_t = 1, value_parser = RangedU64ValueParser::<usize>::new().range(1..=64))]
-    shards: usize,
-    /// Total worker lanes (rounded down to a multiple of --shards; min --shards).
-    #[arg(long, value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
-    lanes: Option<usize>,
-    /// Offered rate in block ops/s (<= 0 runs uncapped; default paces --bench to corpus window).
-    #[arg(long, allow_hyphen_values = true)]
-    offered_rate: Option<f64>,
-    /// Limit replay to the first N corpus ops after validating the full corpus.
-    #[arg(long, value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
-    max_ops: Option<usize>,
-    /// Force full ReferenceIndexer block and lookup parity check (auto-enabled up to 100,000 ops).
-    #[arg(long)]
-    exactness: bool,
-    /// Run built-in self-tests and the synthetic smoke replay, ignoring SMG_MOONCAKE_TRACE.
-    #[arg(long, conflicts_with_all = ["bench", "trace"])]
-    self_test: bool,
-    /// Passed by cargo bench; without it runs self-tests and a short smoke pass with no RESULT.
-    #[arg(long, hide = true)]
-    bench: bool,
-}
 
 struct GateState {
     arrived: usize,
@@ -293,6 +239,7 @@ struct LaneOut {
     pinned: bool,
     pin_err: Option<String>,
     worker_ids: Vec<(usize, u32, WorkerKey)>,
+    lane_maps: Vec<ChainBlockMap>,
 }
 
 struct IssuerOut {
@@ -324,6 +271,8 @@ struct ReplayStats {
     pin_err: Option<String>,
     rev: BTreeMap<(usize, u32), WorkerKey>,
     ev_slots: BTreeMap<WorkerKey, u32>,
+    // Every worker's lane map: a lane that ends early must not free its maps before VmHWM is read.
+    lane_maps: Vec<ChainBlockMap>,
 }
 
 struct ExactnessSummary {
@@ -736,10 +685,10 @@ fn run_lane(job: LaneJob, env: &LaneEnv<'_>, gate: &Gate) -> Result<Option<LaneO
         cursor = end;
     }
     guard.armed = false;
-    let worker_ids = wmap
+    let (worker_ids, lane_maps) = wmap
         .into_iter()
-        .map(|(cw, (id, _))| (job.shard, id, cw))
-        .collect();
+        .map(|(cw, (id, map))| ((job.shard, id, cw), map))
+        .unzip();
     Ok(Some(LaneOut {
         lookup_ns,
         apply_ns,
@@ -750,6 +699,7 @@ fn run_lane(job: LaneJob, env: &LaneEnv<'_>, gate: &Gate) -> Result<Option<LaneO
         pinned,
         pin_err,
         worker_ids,
+        lane_maps,
     }))
 }
 
@@ -983,6 +933,7 @@ fn execute_replay(
         pin_err: build_pin_err,
         rev: BTreeMap::new(),
         ev_slots: schedule.ev_slots,
+        lane_maps: Vec::new(),
     };
     let steps = schedule.steps;
     let updates = schedule.updates;
@@ -1119,6 +1070,7 @@ fn execute_replay(
         stats
             .rev
             .extend(out.worker_ids.into_iter().map(|(s, id, cw)| ((s, id), cw)));
+        stats.lane_maps.extend(out.lane_maps);
     }
     Ok((idxs, stats))
 }
@@ -1229,6 +1181,13 @@ fn self_test_replay_semantics() -> Result<()> {
         ex2.matched_queries > 0,
         "2-lane exactness matched 0 queries"
     );
+    let kept2: usize = stats2.lane_maps.iter().map(ChainBlockMap::len).sum();
+    ensure!(
+        stats2.lane_maps.len() == stats2.rev.len() && kept2 == ex2.live_blocks,
+        "replay did not keep every lane map (maps={}, entries={kept2}, live={})",
+        stats2.lane_maps.len(),
+        ex2.live_blocks
+    );
     let empty_idx = [ShardedChainIndex::new(2, 256)];
     let mut r_check = ReferenceIndexer::new();
     for op in &syn.ops {
@@ -1274,8 +1233,10 @@ fn self_test_replay_semantics() -> Result<()> {
         "lookup parity accepted an all-miss index"
     );
 
-    // Rate-scaling tie: store at 10 ns and query at 11 ns in 1s corpus both scale to 5 ns.
+    // Rate-scaling tie: store at 10 ms and query 1 ns later in a 1 s corpus both scale to 5 ms.
+    // A miss query at 20 ms scales to 10 ms, so the replay paces two distinct deadlines.
     let tc0 = compute_content_hash(&[77, 0]);
+    let tc1 = compute_content_hash(&[77, 1]);
     let tseq = request_prefix_hashes(&[tc0]);
     let tw0 = WorkerKey {
         worker: 0,
@@ -1284,13 +1245,13 @@ fn self_test_replay_semantics() -> Result<()> {
     let tie_corpus = Corpus::from_parts(
         "tie",
         1_000_000_000,
-        vec![tc0],
+        vec![tc0, tc1],
         vec![blk(tseq[0].0, tc0.0)],
         Vec::new(),
         vec![
             CorpusOp {
                 id: 0,
-                deadline_ns: 10,
+                deadline_ns: 10_000_000,
                 worker: tw0,
                 kind: OpKind::Stored {
                     parent: None,
@@ -1300,9 +1261,15 @@ fn self_test_replay_semantics() -> Result<()> {
             },
             CorpusOp {
                 id: 1,
-                deadline_ns: 11,
+                deadline_ns: 10_000_001,
                 worker: tw0,
                 kind: OpKind::Query { start: 0, len: 1 },
+            },
+            CorpusOp {
+                id: 2,
+                deadline_ns: 20_000_000,
+                worker: tw0,
+                kind: OpKind::Query { start: 1, len: 1 },
             },
         ],
     )?;
@@ -1318,13 +1285,20 @@ fn self_test_replay_semantics() -> Result<()> {
     };
     let tie_sched = build_schedule(&tie_corpus, &cfg_tie)?;
     ensure!(
-        tie_sched.steps.len() == 1
-            && tie_sched.steps[0].target_ns == 5
+        tie_sched.steps.len() == 2
+            && tie_sched.steps[0].target_ns == 5_000_000
+            && tie_sched.steps[1].target_ns == 10_000_000
             && matches!(tie_sched.lane_ops[0][0].kind, OpKind::Query { .. })
             && matches!(tie_sched.lane_ops[0][1].kind, OpKind::Stored { .. }),
         "rate-scaled tie did not group and place query before store"
     );
     let (tie_idxs, tie_stats) = execute_replay(&tie_corpus, &cfg_tie)?;
+    ensure!(
+        tie_stats.issue_span_ns >= 10_000_000 && tie_stats.max_fin_ns >= 10_000_000,
+        "paced replay ran ahead of its 10 ms deadline (issue_span_ns={}, max_fin_ns={})",
+        tie_stats.issue_span_ns,
+        tie_stats.max_fin_ns
+    );
     ensure!(
         tie_stats.max_query_score == 0,
         "tied store ran before query on 1 lane (score={})",
@@ -1579,24 +1553,6 @@ fn self_test_replay_semantics() -> Result<()> {
         "unexpected removal-reset diagnostic: {rem_msg}"
     );
 
-    let parsed_st = Args::try_parse_from([
-        "mooncake_numa_replay",
-        "--placement",
-        "unpinned",
-        "--self-test",
-    ])
-    .context("--self-test CLI parsing failed")?;
-    ensure!(
-        parsed_st.self_test && parsed_st.placement == Placement::Unpinned,
-        "unexpected --self-test parsed args"
-    );
-    ensure!(
-        Args::try_parse_from(["mooncake_numa_replay", "--self-test", "--bench"]).is_err()
-            && Args::try_parse_from(["mooncake_numa_replay", "--self-test", "--trace", "x"])
-                .is_err(),
-        "--self-test must conflict with --bench and --trace"
-    );
-
     let gate_err = Gate::new(1);
     let aborted_err = AtomicBool::new(false);
     let issuer_err = run_issuer(None, true, &[], &[], &[], &aborted_err, &gate_err)
@@ -1766,6 +1722,7 @@ fn self_test_lane_latency_reservation() -> Result<()> {
 }
 
 fn run_self_tests() -> Result<()> {
+    self_test_cli()?;
     self_test_loader()?;
     self_test_numa_plan()?;
     self_test_report()?;

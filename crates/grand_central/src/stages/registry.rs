@@ -166,12 +166,14 @@ impl StageBuild<'_> {
 pub(crate) struct SentSlot {
     pub(crate) asked: Option<Arc<DispatchCredit>>,
     pub(crate) shared: Option<Arc<DispatchCredit>>,
+    pub(crate) touched: bool,
 }
 
 /// Profiles under one pair of settings share one count: the engine tells every count each send it
 /// counts, so two would be told the same sends.
 pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<DispatchCredit> {
-    let SentSlot { asked, shared } = slot;
+    slot.touched = true;
+    let SentSlot { asked, shared, .. } = slot;
     Arc::clone(asked.get_or_insert_with(|| {
         shared
             .clone()

@@ -207,6 +207,14 @@ impl RequestMaker for Made<'_, '_> {
         Some((ring?, places))
     }
 
+    fn canary_ring<'w>(
+        &'w self,
+        spec: &'w AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        Self::canary_ring(self, spec, canary)
+    }
+
     fn plain(&self) -> Option<Plain> {
         plain_of(self.request, self.missed, self.places)
     }
