@@ -798,12 +798,90 @@ mod tests {
             .expect("accepted");
         assert!(audio_info.single_h264_track);
 
-        for (label, first, second) in [
-            ("h264_then_hevc", *b"avc1", *b"hvc1"),
-            ("hevc_then_h264", *b"hvc1", *b"avc1"),
-            ("two_h264", *b"avc1", *b"avc1"),
+        let audio_first = wrap_moov(&[audio_trak(), video_trak(*b"avc1", 320, 240)]);
+        let audio_first_info = read(written(&audio_first).path())
+            .expect("readable")
+            .expect("accepted");
+        assert_eq!(
+            (audio_first_info.width, audio_first_info.height),
+            (320, 240)
+        );
+        assert!(audio_first_info.single_h264_track);
+
+        let hdlr_box = |kind: &[u8; 4]| {
+            let mut hdlr = vec![0u8; 4];
+            hdlr.extend_from_slice(kind);
+            hdlr.extend_from_slice(&[0u8; 13]);
+            boxed(*b"hdlr", &full(0, &hdlr))
+        };
+        let dual_hdlr_trak = boxed(
+            *b"trak",
+            &boxed(*b"mdia", &[hdlr_box(b"soun"), hdlr_box(b"vide")].concat()),
+        );
+        let dual_mdia_trak = boxed(
+            *b"trak",
+            &[
+                boxed(*b"mdia", &hdlr_box(b"soun")),
+                boxed(*b"mdia", &hdlr_box(b"vide")),
+            ]
+            .concat(),
+        );
+        let malformed_trak = boxed(*b"trak", b"bad");
+        let malformed_inner_box_trak = boxed(*b"trak", b"\x00\x00\x00\x04free");
+        let nested_trak = {
+            let mut t = video_trak(*b"avc1", 320, 240);
+            let inner = audio_trak();
+            let new_size = (t.len() + inner.len()) as u32;
+            t[0..4].copy_from_slice(&new_size.to_be_bytes());
+            t.extend_from_slice(&inner);
+            t
+        };
+
+        for (label, traks) in [
+            (
+                "h264_then_hevc",
+                vec![
+                    video_trak(*b"avc1", 320, 240),
+                    video_trak(*b"hvc1", 1920, 1080),
+                ],
+            ),
+            (
+                "hevc_then_h264",
+                vec![
+                    video_trak(*b"hvc1", 320, 240),
+                    video_trak(*b"avc1", 1920, 1080),
+                ],
+            ),
+            (
+                "two_h264",
+                vec![
+                    video_trak(*b"avc1", 320, 240),
+                    video_trak(*b"avc1", 1920, 1080),
+                ],
+            ),
+            (
+                "dual_hdlr_second",
+                vec![video_trak(*b"avc1", 320, 240), dual_hdlr_trak.clone()],
+            ),
+            (
+                "dual_hdlr_first",
+                vec![dual_hdlr_trak, video_trak(*b"avc1", 320, 240)],
+            ),
+            (
+                "dual_mdia_second",
+                vec![video_trak(*b"avc1", 320, 240), dual_mdia_trak],
+            ),
+            (
+                "malformed_second_trak",
+                vec![video_trak(*b"avc1", 320, 240), malformed_trak],
+            ),
+            (
+                "malformed_inner_box_second_trak",
+                vec![video_trak(*b"avc1", 320, 240), malformed_inner_box_trak],
+            ),
+            ("nested_trak", vec![nested_trak]),
         ] {
-            let bytes = wrap_moov(&[video_trak(first, 320, 240), video_trak(second, 1920, 1080)]);
+            let bytes = wrap_moov(&traks);
             let info = read(written(&bytes).path())
                 .expect("readable")
                 .expect("accepted");

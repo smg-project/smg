@@ -1616,6 +1616,89 @@ async fn a_container_size_mismatch_png_retry_drops_the_sizing_hint() {
     );
 }
 
+#[tokio::test]
+async fn ffprobe_finite_overflow_is_refused_end_to_end_without_entering_unselected_road() {
+    let json =
+        br#"{"streams":[{"width":64,"height":64,"duration":"1e19","avg_frame_rate":"30/1"}]}"#;
+    let stated = parse_ffprobe_video_info(json).expect("ffprobe parses");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("overflow.mkv");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    unselected_switch::PASSES.with(|passes| passes.set(0));
+    unselected_switch::REFUSAL.with(|switch| {
+        switch.set(Some(|| {
+            MediaConnectorError::VideoDecode("unselected road entered".to_string())
+        }));
+    });
+    let result = decode_video_with_ffmpeg(&path, 0, VideoFetchConfig::default(), None).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    unselected_switch::REFUSAL.with(|switch| switch.set(None));
+    let passes = unselected_switch::PASSES.with(std::cell::Cell::get);
+    assert_eq!(
+        passes, 0,
+        "overflowing duration*fps must not enter the unselected road"
+    );
+    let Err(err) = result else {
+        panic!("overflowing duration*fps must be refused");
+    };
+    assert!(
+        is_video_budget_error(&err),
+        "expected video budget error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("SMG_VIDEO_MAX_DECODE_PIXELS"),
+        "unexpected error message: {err}"
+    );
+}
+
+#[tokio::test]
+async fn probe_derived_metadata_never_carries_the_h264_sizing_hint() {
+    let stated = ProbedVideoInfo {
+        width: Some(640),
+        height: Some(360),
+        duration_seconds: Some(2.0),
+        source_fps: Some(30.0),
+        total_frames: Some(60),
+        container_frames: Some(60),
+    };
+    let direct = video_metadata_from(stated, false).expect("direct metadata");
+    assert!(!direct.from_container);
+    assert!(!direct.single_h264_track);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("probe_only.mkv");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    let probed = probe_video_metadata(&path).await.expect("probed metadata");
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    assert!(!probed.from_container);
+    assert!(
+        !probed.single_h264_track,
+        "ffprobe-derived metadata must never carry the single-track H.264 sizing hint"
+    );
+
+    let available = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    let want_base = adaptive_decoder_threads(available, 1, None).to_string();
+    let frame_args = FfmpegFrameArgs::resampled("fps=1".to_string(), VideoFetchConfig::default());
+    let selection = FrameSelection::new(30.0, 60, 60, vec![0, 59]);
+    let cmd = ffmpeg_ppm_decode_command(&path, &frame_args, 1024, 1, probed, Some(&selection));
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let pos = args
+        .iter()
+        .position(|a| a == "-threads")
+        .expect("-threads flag");
+    assert_eq!(
+        args[pos + 1],
+        want_base,
+        "probe-derived metadata must use base decoder threads on a small clip"
+    );
+}
+
 #[test]
 fn the_described_selection_covers_the_same_frames() {
     let cases = [
