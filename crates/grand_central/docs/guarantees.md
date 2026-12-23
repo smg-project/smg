@@ -355,6 +355,10 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Each position covers installed spending in the hello's term.
   Zero means the limit still needs its first copy.
 
+- A standby sending the request header `x-smg-rate-limit-fallbacks` set to `1` also receives fallback spending for each by-tenant limit.
+  When fallback spending is nonzero, the final page appends two rows with no fingerprint under the default budget: no-tenant then past-bound.
+  A standby without the header receives only the tenant rows.
+
 - With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
   Pointers earn no credit.
   Later samples preserve reported positions under that policy.
