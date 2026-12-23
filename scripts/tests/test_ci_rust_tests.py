@@ -744,7 +744,7 @@ class RunModeTests(unittest.TestCase):
             [
                 f"nextest run --no-fail-fast --test-threads=4 {first}",
                 f"test --no-fail-fast --doc {first}",
-                *(f"test --no-fail-fast {line}" for line in single),
+                *(f"test --no-fail-fast {line.replace(' :: ', ' -- ')}" for line in single),
             ],
         )
 

@@ -550,10 +550,27 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
         plan_numa_cpus(&remote_mem, 1, 3, false).is_ok(),
         "numa-local should still place on CPU-only-eligible node"
     );
-    let mixed_mem = vec![mk(0, vec![0, 1], true), mk(1, vec![2, 3], false)];
+    let mixed_mem = vec![mk(0, vec![0, 1], true), mk(1, vec![2, 3, 4], false)];
+    let ok_mixed_cpu = plan_numa_cpus(&mixed_mem, 2, 4, false)?;
     ensure!(
-        plan_numa_cpus(&mixed_mem, 2, 4, true).is_err(),
-        "numa-local-alloc must exclude memory-ineligible node 1"
+        ok_mixed_cpu.shard_cpus == vec![Some(0), Some(2)]
+            && ok_mixed_cpu.lane_cpus == vec![Some(0), Some(1), Some(2), Some(3)]
+            && ok_mixed_cpu.issuer_cpu == Some(4),
+        "numa-local must succeed on [2,3] when memory filtering is disabled"
+    );
+    let mixed_err = plan_numa_cpus(&mixed_mem, 2, 4, true)
+        .err()
+        .ok_or_else(|| anyhow!("numa-local-alloc must exclude memory-ineligible node 1"))?;
+    ensure!(
+        format!("{mixed_err:#}").contains("single memory-eligible NUMA nodes"),
+        "expected memory-eligibility error, got: {mixed_err:#}"
+    );
+    let ok_mixed_2x1 = plan_numa_cpus(&mixed_mem, 2, 2, true)?;
+    ensure!(
+        ok_mixed_2x1.shard_cpus == vec![Some(0), Some(1)]
+            && ok_mixed_2x1.lane_cpus == vec![Some(0), Some(1)]
+            && ok_mixed_2x1.issuer_cpu == Some(2),
+        "numa-local-alloc must skip ineligible node 1 and keep both shards on node 0"
     );
     let ok_mixed = plan_numa_cpus(&mixed_mem, 1, 2, true)?;
     ensure!(

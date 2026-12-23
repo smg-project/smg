@@ -309,6 +309,7 @@ fn load_smgmck01_reader<R: Read>(
     let mut ops = Vec::with_capacity(nops.min(1 << 20));
     let mut got = Totals::default();
     let mut prev_key: Option<(u64, bool, u64)> = None;
+    let mut max_wid: Option<u64> = None;
     for exp in 0..nops {
         let id = read_u32(r)?;
         let dl = read_u64(r)?;
@@ -326,6 +327,7 @@ fn load_smgmck01_reader<R: Read>(
             wid < logical_workers,
             "operation {exp} worker id {wid} out of bounds (logical_workers={logical_workers}) in {source}"
         );
+        max_wid = Some(max_wid.map_or(wid, |m| m.max(wid)));
         let is_event = k != 0;
         let key = (dl, is_event, wid);
         if let Some((prev_dl, prev_is_event, prev_wid)) = prev_key {
@@ -414,6 +416,15 @@ fn load_smgmck01_reader<R: Read>(
         got == want,
         "corpus header totals mismatch in {source}: header={want:?}, decoded={got:?}"
     );
+    if let Some(max_w) = max_wid {
+        let want_workers = max_w
+            .checked_add(1)
+            .with_context(|| format!("logical_workers overflow in {source}"))?;
+        ensure!(
+            logical_workers == want_workers,
+            "corpus header logical_workers mismatch in {source}: header={logical_workers}, expected={want_workers} (max_worker_id={max_w})"
+        );
+    }
     let block_ops = got.block_ops()?;
     Ok(Corpus {
         source,
@@ -824,6 +835,56 @@ pub(super) fn self_test_loader() -> Result<()> {
     ensure!(
         format!("{wid_err:#}").contains("logical_workers"),
         "expected logical_workers error, got: {wid_err:#}"
+    );
+
+    let wk6 = WorkerKey {
+        worker: 6,
+        dp_rank: 2,
+    };
+    let two_workers = Corpus::from_parts(
+        "tw",
+        100,
+        Vec::new(),
+        vec![blk(seqs[0].0, c0.0)],
+        Vec::new(),
+        vec![
+            op(
+                0,
+                0,
+                wk6,
+                OpKind::Stored {
+                    parent: None,
+                    start: 0,
+                    len: 1,
+                },
+            ),
+            op(1, 10, wk, OpKind::Cleared),
+        ],
+    )?;
+    let mut overstated_lw = Vec::new();
+    encode_smgmck01(&two_workers, &mut overstated_lw)?;
+    let tw_op1_wid_off = 120 + two_workers.source.len() + 8 + (8 + 16) + 8 + 8 + 59 + 12;
+    ensure!(
+        overstated_lw[48..56] == 8u64.to_le_bytes()
+            && overstated_lw[tw_op1_wid_off..tw_op1_wid_off + 8] == 7u64.to_le_bytes(),
+        "unexpected overstated logical_workers fixture offsets"
+    );
+    overstated_lw[tw_op1_wid_off..tw_op1_wid_off + 8].copy_from_slice(&6u64.to_le_bytes());
+    let lw_err = load_smgmck01_reader(&mut Cursor::new(&overstated_lw), "lw".into(), "lw".into())
+        .err()
+        .context("loader accepted overstated logical_workers header")?;
+    ensure!(
+        format!("{lw_err:#}").contains("logical_workers mismatch"),
+        "expected logical_workers mismatch error, got: {lw_err:#}"
+    );
+    let empty_corpus =
+        Corpus::from_parts("emp", 100, Vec::new(), Vec::new(), Vec::new(), Vec::new())?;
+    let mut empty_raw = Vec::new();
+    encode_smgmck01(&empty_corpus, &mut empty_raw)?;
+    let empty_dec = load_smgmck01_reader(&mut Cursor::new(&empty_raw), "emp".into(), "emp".into())?;
+    ensure!(
+        empty_dec.ops.is_empty(),
+        "empty corpus must still load cleanly"
     );
 
     let op0_off = nops_off + 8;

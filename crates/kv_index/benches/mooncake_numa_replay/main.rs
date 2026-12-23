@@ -7,11 +7,11 @@
 
 mod corpus;
 mod numa;
+mod report;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
-    fmt::Write as _,
+    env, fmt,
     hint::{black_box, spin_loop},
     path::PathBuf,
     process::ExitCode,
@@ -36,6 +36,10 @@ use kv_index::{
 use numa::{
     build_index, discover_numa_nodes, max_local_lps, pin, plan_numa_cpus, read_vm_hwm_mib,
     self_test_numa_plan, CpuPlan, Placement,
+};
+use report::{
+    compute_paced_metrics, format_result, format_summary, self_test_report, summarize_latencies,
+    ReportView,
 };
 
 const MAX_W: usize = 1024;
@@ -90,6 +94,9 @@ struct Args {
     /// Force ReferenceIndexer parity check (auto-enabled up to 100,000 ops).
     #[arg(long)]
     exactness: bool,
+    /// Run built-in self-tests and the synthetic smoke replay, ignoring SMG_MOONCAKE_TRACE.
+    #[arg(long, conflicts_with_all = ["bench", "trace"])]
+    self_test: bool,
     /// Passed by cargo bench; without it runs self-tests and a short smoke pass with no RESULT.
     #[arg(long, hide = true)]
     bench: bool,
@@ -251,13 +258,38 @@ struct Schedule {
     updates: Vec<(u32, u32)>,
 }
 
+enum EventFailure {
+    Store(ApplyError),
+    RemovalCleared,
+}
+
+impl fmt::Display for EventFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(err) => write!(f, "{err}"),
+            Self::RemovalCleared => {
+                f.write_str("removal hit index capacity cap and cleared worker cache")
+            }
+        }
+    }
+}
+
+fn check_removal_with(
+    map: &mut ChainBlockMap,
+    apply: impl FnOnce(&mut ChainBlockMap),
+) -> Option<EventFailure> {
+    let cap_before = map.capacity();
+    apply(map);
+    (cap_before > 0 && map.capacity() == 0).then_some(EventFailure::RemovalCleared)
+}
+
 struct LaneOut {
     lookup_ns: Vec<u64>,
     apply_ns: Vec<u64>,
     last_done_ns: Option<u64>,
     max_query_score: u32,
     rejected: usize,
-    first_err: Option<(u32, WorkerKey, ApplyError)>,
+    first_err: Option<(u32, WorkerKey, EventFailure)>,
     pinned: bool,
     worker_ids: Vec<(usize, u32, WorkerKey)>,
 }
@@ -280,7 +312,7 @@ struct ReplayStats {
     max_fin_ns: u64,
     max_query_score: u32,
     rejected: usize,
-    first_err: Option<(u32, WorkerKey, ApplyError)>,
+    first_err: Option<(u32, WorkerKey, EventFailure)>,
     all_pinned: bool,
     rev: BTreeMap<(usize, u32), WorkerKey>,
     ev_slots: BTreeMap<WorkerKey, u32>,
@@ -290,22 +322,6 @@ struct ExactnessSummary {
     live_blocks: usize,
     checked_queries: usize,
     matched_queries: usize,
-}
-
-#[derive(Clone, Copy)]
-struct LatencyPct {
-    p50: f64,
-    p99: f64,
-    p999: f64,
-}
-
-struct PacedMetrics {
-    offered: f64,
-    issue_span_ms: f64,
-    drain_ms: f64,
-    generator_valid: bool,
-    kept_up: bool,
-    sustained: bool,
 }
 
 fn elapsed_ns(start: Instant) -> u64 {
@@ -663,12 +679,19 @@ fn run_lane(job: LaneJob, env: &LaneEnv<'_>, gate: &Gate) -> Result<Option<LaneO
                     {
                         rejected += 1;
                         if first_err.is_none() {
-                            first_err = Some((op.op_id, op.worker, err));
+                            first_err = Some((op.op_id, op.worker, EventFailure::Store(err)));
                         }
                     }
                 }
                 OpKind::Removed { start: s, len: l } => {
-                    sh.apply_removed(*id, &env.corpus.removed_hashes[s..s + l], m);
+                    if let Some(err) = check_removal_with(m, |m| {
+                        sh.apply_removed(*id, &env.corpus.removed_hashes[s..s + l], m);
+                    }) {
+                        rejected += 1;
+                        if first_err.is_none() {
+                            first_err = Some((op.op_id, op.worker, err));
+                        }
+                    }
                 }
                 OpKind::Cleared => sh.apply_cleared(*id, m),
                 OpKind::Query { .. } => {}
@@ -1058,188 +1081,14 @@ fn execute_replay(
 fn check_rejected(stats: &ReplayStats) -> Result<()> {
     if let Some((op_id, wk, ref err)) = stats.first_err {
         bail!(
-            "rejected {} store event(s); first at op {op_id} worker=({},dp={}): {err}",
+            "rejected {} event(s); first at op {op_id} worker=({},dp={}): {err}",
             stats.rejected,
             wk.worker,
             wk.dp_rank
         );
     }
-    ensure!(
-        stats.rejected == 0,
-        "rejected {} store event(s)",
-        stats.rejected
-    );
+    ensure!(stats.rejected == 0, "rejected {} event(s)", stats.rejected);
     Ok(())
-}
-
-fn pct_us(samples: &[u64], num: usize, den: usize) -> Option<f64> {
-    if samples.is_empty() {
-        return None;
-    }
-    let i = samples
-        .len()
-        .saturating_mul(num)
-        .div_ceil(den)
-        .saturating_sub(1);
-    Some(samples[i] as f64 / 1e3)
-}
-
-fn summarize_latencies(samples: &[u64]) -> Option<LatencyPct> {
-    Some(LatencyPct {
-        p50: pct_us(samples, 50, 100)?,
-        p99: pct_us(samples, 99, 100)?,
-        p999: pct_us(samples, 999, 1000)?,
-    })
-}
-
-fn compute_paced_metrics(
-    block_ops: u64,
-    win_ns: u64,
-    issue_span_ns: u64,
-    max_fin_ns: u64,
-) -> PacedMetrics {
-    let offered = block_ops as f64 * 1e9 / win_ns as f64;
-    let drain_ms = max_fin_ns.saturating_sub(issue_span_ns) as f64 / 1e6;
-    let win = u128::from(win_ns);
-    let generator_valid = u128::from(issue_span_ns) <= (win * 101) / 100;
-    let kept_up = generator_valid && u128::from(max_fin_ns) <= (win * 110) / 100;
-    let sustained = generator_valid && u128::from(max_fin_ns.max(1)) * 99 <= win * 100;
-    PacedMetrics {
-        offered,
-        issue_span_ms: issue_span_ns as f64 / 1e6,
-        drain_ms,
-        generator_valid,
-        kept_up,
-        sustained,
-    }
-}
-
-struct ReportView<'a> {
-    source: &'a str,
-    result_source: &'a str,
-    numa_nodes: usize,
-    lanes: usize,
-    all_pinned: bool,
-    shards: usize,
-    placement: &'a str,
-    query_mode: &'a str,
-    achieved: f64,
-    paced: Option<&'a PacedMetrics>,
-    lookup: Option<LatencyPct>,
-    apply: Option<LatencyPct>,
-    hwm_mib: Option<f64>,
-    index_mib: f64,
-    exact: &'a str,
-}
-
-fn format_summary(v: &ReportView<'_>) -> String {
-    let mut line = String::with_capacity(320);
-    let hwm_col = v
-        .hwm_mib
-        .map_or_else(|| "-".to_owned(), |x| format!("{x:.1}"));
-    let (off_col, gv_col, ku_col, sus_col, issue_col, drain_col) = match v.paced {
-        Some(p) => (
-            format!("{:.2}M", p.offered / 1e6),
-            p.generator_valid.to_string(),
-            p.kept_up.to_string(),
-            p.sustained.to_string(),
-            format!("{:.2}", p.issue_span_ms),
-            format!("{:.2}", p.drain_ms),
-        ),
-        None => (
-            "uncapped".into(),
-            "na".into(),
-            "na".into(),
-            "na".into(),
-            "na".into(),
-            "na".into(),
-        ),
-    };
-    let _ = write!(
-        line,
-        "source={} numa_nodes={} lanes={} pin={} shards={} placement={} query_mode={} offered={off_col} achieved={:.2}M block_ops/s generator_valid={gv_col} kept_up={ku_col} sustained={sus_col} issue_ms={issue_col} drain_ms={drain_col}",
-        v.source,
-        v.numa_nodes,
-        v.lanes,
-        v.all_pinned,
-        v.shards,
-        v.placement,
-        v.query_mode,
-        v.achieved / 1e6,
-    );
-    if let Some(l) = v.lookup {
-        let _ = write!(
-            line,
-            " lookup_us(p50={:.2},p99={:.2},p99.9={:.2})",
-            l.p50, l.p99, l.p999
-        );
-    }
-    if let Some(a) = v.apply {
-        let _ = write!(
-            line,
-            " apply_us(p50={:.2},p99={:.2},p99.9={:.2})",
-            a.p50, a.p99, a.p999
-        );
-    }
-    let _ = write!(
-        line,
-        " vm_hwm_mib={hwm_col} index_mib={:.1} {}",
-        v.index_mib, v.exact
-    );
-    line
-}
-
-fn format_result(v: &ReportView<'_>) -> Option<String> {
-    let hwm = v.hwm_mib?;
-    let mut line = String::with_capacity(320);
-    if let Some(p) = v.paced {
-        let (metric, val, extra_apply) = match (v.lookup, v.apply) {
-            (Some(l), a) => ("mooncake_replay_lookup_p99_us", l.p99, a.map(|x| x.p99)),
-            (None, Some(a)) => ("mooncake_replay_apply_p99_us", a.p99, None),
-            (None, None) => return None,
-        };
-        let _ = write!(
-            line,
-            "RESULT metric={metric} value={val:.2} unit=us source={} shards={} lanes={} pin={} placement={} query_mode={} offered={:.0} achieved_block_ops_per_sec={:.0} generator_valid={} kept_up={} sustained={} issue_ms={:.2} drain_ms={:.2}",
-            v.result_source,
-            v.shards,
-            v.lanes,
-            v.all_pinned,
-            v.placement,
-            v.query_mode,
-            p.offered,
-            v.achieved,
-            p.generator_valid,
-            p.kept_up,
-            p.sustained,
-            p.issue_span_ms,
-            p.drain_ms,
-        );
-        if let Some(ap99) = extra_apply {
-            let _ = write!(line, " apply_p99_us={ap99:.2}");
-        }
-        let _ = write!(line, " vm_hwm_mib={hwm:.1}");
-    } else {
-        let _ = write!(
-            line,
-            "RESULT metric=mooncake_replay_block_ops_per_sec value={:.0} unit=block_ops_per_sec source={} shards={} lanes={} pin={} placement={} query_mode={} offered=uncapped",
-            v.achieved,
-            v.result_source,
-            v.shards,
-            v.lanes,
-            v.all_pinned,
-            v.placement,
-            v.query_mode,
-        );
-        if let Some(l) = v.lookup {
-            let _ = write!(line, " lookup_p99_us={:.2}", l.p99);
-        }
-        if let Some(a) = v.apply {
-            let _ = write!(line, " apply_p99_us={:.2}", a.p99);
-        }
-        let _ = write!(line, " vm_hwm_mib={hwm:.1}");
-    }
-    Some(line)
 }
 
 fn self_test_replay_semantics() -> Result<()> {
@@ -1550,51 +1399,7 @@ fn self_test_replay_semantics() -> Result<()> {
         ids: &lf_stats.ev_slots,
     })?;
 
-    // Paced verdict separation: 1.01x issue (generator_valid), 1.10x fin (kept_up), 99% sustained.
-    let pm_ok = compute_paced_metrics(1_000_000, 100_000_000, 100_000_000, 105_000_000);
-    ensure!(
-        pm_ok.generator_valid
-            && pm_ok.kept_up
-            && !pm_ok.sustained
-            && (pm_ok.drain_ms - 5.0).abs() < 1e-9,
-        "100ms issue / 105ms fin must be kept_up && !sustained with 5ms drain"
-    );
-    let pm_sus = compute_paced_metrics(1_000_000, 100_000_000, 100_000_000, 100_500_000);
-    ensure!(
-        pm_sus.generator_valid && pm_sus.kept_up && pm_sus.sustained,
-        "100ms issue / 100.5ms fin must be kept_up && sustained"
-    );
-    let pm_gen = compute_paced_metrics(1_000_000, 100_000_000, 102_000_000, 102_500_000);
-    ensure!(
-        !pm_gen.generator_valid
-            && !pm_gen.kept_up
-            && !pm_gen.sustained
-            && (pm_gen.drain_ms - 0.5).abs() < 1e-9,
-        "102ms issue / 102.5ms fin must fail generator_valid with 0.5ms drain"
-    );
-    let pm_slow = compute_paced_metrics(1_000_000, 100_000_000, 100_000_000, 111_000_000);
-    ensure!(
-        pm_slow.generator_valid && !pm_slow.kept_up && !pm_slow.sustained,
-        "111ms fin must fail kept_up"
-    );
-    let pm_early = compute_paced_metrics(1_000_000, 100_000_000, 80_000_000, 95_000_000);
-    ensure!(
-        (pm_early.drain_ms - 15.0).abs() < 1e-9,
-        "80ms issue / 95ms fin in 100ms window must report 15ms drain (got {})",
-        pm_early.drain_ms
-    );
-    let pm_eq = compute_paced_metrics(409, 99_000_000, 99_000_000, 100_000_000);
-    ensure!(
-        pm_eq.generator_valid && pm_eq.kept_up && pm_eq.sustained,
-        "exact 99% sustained boundary must pass"
-    );
-    let pm_below = compute_paced_metrics(409, 99_000_000, 99_000_000, 100_000_001);
-    ensure!(
-        pm_below.generator_valid && pm_below.kept_up && !pm_below.sustained,
-        "just below 99% sustained boundary must fail"
-    );
-
-    // Zero-work rejection and omitted empty-sample metrics.
+    // Zero-work rejection.
     let empty = Corpus::from_parts("empty", 100, Vec::new(), Vec::new(), Vec::new(), Vec::new())?;
     ensure!(
         validate_timed_corpus(&empty).is_err(),
@@ -1616,59 +1421,6 @@ fn self_test_replay_semantics() -> Result<()> {
     ensure!(
         validate_timed_corpus(&cleared_only).is_err(),
         "zero-block-op corpus must be rejected for timed trials"
-    );
-    ensure!(
-        pct_us(&[], 99, 100).is_none(),
-        "empty samples must not yield 0.0"
-    );
-    let ev_view = ReportView {
-        source: "ev",
-        result_source: "ev",
-        numa_nodes: 1,
-        lanes: 1,
-        all_pinned: false,
-        shards: 1,
-        placement: "unpinned",
-        query_mode: "all-shards",
-        achieved: 1e6,
-        paced: Some(&pm_sus),
-        lookup: None,
-        apply: Some(LatencyPct {
-            p50: 1.0,
-            p99: 2.0,
-            p999: 3.0,
-        }),
-        hwm_mib: Some(10.0),
-        index_mib: 1.0,
-        exact: "exactness ok",
-    };
-    let ev_sum = format_summary(&ev_view);
-    let ev_res = format_result(&ev_view).context("missing event-only RESULT")?;
-    ensure!(
-        !ev_sum.contains("lookup_us")
-            && ev_sum.contains("apply_us")
-            && ev_res.contains("metric=mooncake_replay_apply_p99_us")
-            && !ev_res.contains("lookup_p99_us"),
-        "event-only output leaked lookup metric: {ev_sum} | {ev_res}"
-    );
-    let q_view = ReportView {
-        paced: None,
-        lookup: Some(LatencyPct {
-            p50: 1.0,
-            p99: 2.0,
-            p999: 3.0,
-        }),
-        apply: None,
-        ..ev_view
-    };
-    let q_sum = format_summary(&q_view);
-    let q_res = format_result(&q_view).context("missing query-only RESULT")?;
-    ensure!(
-        q_sum.contains("lookup_us")
-            && !q_sum.contains("apply_us")
-            && q_res.contains("lookup_p99_us=")
-            && !q_res.contains("apply_p99_us"),
-        "query-only output leaked apply metric: {q_sum} | {q_res}"
     );
 
     let plan4 = CpuPlan::unpinned(1, 4);
@@ -1737,6 +1489,63 @@ fn self_test_replay_semantics() -> Result<()> {
         "unexpected rejected-event diagnostic: {msg}"
     );
 
+    let idx_rem = ShardedChainIndex::new(1, 8);
+    let w_rem = idx_rem.intern_worker_in(0, "w-rem")?;
+    let mut m_rem = ChainBlockMap::default();
+    ensure!(
+        check_removal_with(&mut m_rem, |m| idx_rem.apply_removed(w_rem, &[seqs[0]], m)).is_none(),
+        "empty-map removal must not report a capacity reset"
+    );
+    let rem_blks = [blk(seqs[0].0, c0.0), blk(seqs[1].0, c1.0)];
+    idx_rem.apply_stored(w_rem, &rem_blks, None, &mut m_rem)?;
+    ensure!(
+        check_removal_with(&mut m_rem, |m| {
+            idx_rem.apply_removed(w_rem, &[seqs[0], seqs[1]], m);
+        })
+        .is_none()
+            && m_rem.is_empty()
+            && m_rem.capacity() > 0,
+        "normal full removal must keep lane-map capacity without flagging reset"
+    );
+    idx_rem.apply_stored(w_rem, &rem_blks, None, &mut m_rem)?;
+    let rem_fail = check_removal_with(&mut m_rem, |m| idx_rem.apply_cleared(w_rem, m))
+        .context("removal capacity-reset fallback was not detected")?;
+    ensure!(
+        m_rem.capacity() == 0,
+        "fallback clear must reset lane-map capacity to 0"
+    );
+    let mut rem_stats = empty_stats;
+    rem_stats.rejected = 1;
+    rem_stats.first_err = Some((7, wk, rem_fail));
+    let rem_err = check_rejected(&rem_stats)
+        .err()
+        .context("expected rejected removal-reset error")?;
+    let rem_msg = format!("{rem_err:#}");
+    ensure!(
+        rem_msg.contains("op 7")
+            && rem_msg.contains("worker=(5,dp=1)")
+            && rem_msg.contains("cleared worker cache"),
+        "unexpected removal-reset diagnostic: {rem_msg}"
+    );
+
+    let parsed_st = Args::try_parse_from([
+        "mooncake_numa_replay",
+        "--placement",
+        "unpinned",
+        "--self-test",
+    ])
+    .context("--self-test CLI parsing failed")?;
+    ensure!(
+        parsed_st.self_test && parsed_st.placement == Placement::Unpinned,
+        "unexpected --self-test parsed args"
+    );
+    ensure!(
+        Args::try_parse_from(["mooncake_numa_replay", "--self-test", "--bench"]).is_err()
+            && Args::try_parse_from(["mooncake_numa_replay", "--self-test", "--trace", "x"])
+                .is_err(),
+        "--self-test must conflict with --bench and --trace"
+    );
+
     let gate_err = Gate::new(1);
     let aborted_err = AtomicBool::new(false);
     let issuer_err = run_issuer(None, true, &[], &[], &[], &aborted_err, &gate_err)
@@ -1754,6 +1563,7 @@ fn self_test_replay_semantics() -> Result<()> {
 fn run_self_tests() -> Result<()> {
     self_test_loader()?;
     self_test_numa_plan()?;
+    self_test_report()?;
     self_test_replay_semantics()?;
     Ok(())
 }
@@ -1761,7 +1571,11 @@ fn run_self_tests() -> Result<()> {
 fn run_bench() -> Result<()> {
     let args = Args::parse();
     let shards = args.shards;
-    let trace = resolve_trace_path(args.trace, env::var_os("SMG_MOONCAKE_TRACE"));
+    let trace = if args.self_test {
+        None
+    } else {
+        resolve_trace_path(args.trace, env::var_os("SMG_MOONCAKE_TRACE"))
+    };
     let mut corpus = match trace {
         Some(p) => load_smgmck01(&p)?,
         None if args.bench => synthetic(64, 16_384, 250_000_000),
