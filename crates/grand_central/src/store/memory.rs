@@ -12,16 +12,11 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
 use crate::engine::view::fingerprint;
-#[cfg(feature = "controller")]
-use crate::engine::{
-    explain::shadow::{ShadowCount, ShadowsRead},
-    framework::admission::Admitted,
-    sticky_sessions::SessionVerdict,
-    CacheIndexes,
-};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -41,6 +36,17 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
+};
+#[cfg(feature = "controller")]
+use crate::{
+    engine::{
+        explain::shadow::{ShadowCount, ShadowsRead},
+        framework::admission::Admitted,
+        in_process::RevisionChange,
+        sticky_sessions::SessionVerdict,
+        CacheIndexes,
+    },
+    stages::Lifecycle,
 };
 
 mod blocks;
@@ -80,6 +86,8 @@ pub struct MemoryStore {
     journal: Option<Arc<dyn Journal>>,
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
+    #[cfg(feature = "controller")]
+    generations: Arc<watch::Sender<u64>>,
 }
 
 /// The replicated rows at one position of the log, cut from a host's worker objects by their holder
@@ -148,6 +156,8 @@ impl MemoryStore {
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            generations: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -202,6 +212,10 @@ impl MemoryStore {
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
         self.leader_followed(term);
+        #[cfg(feature = "controller")]
+        if matches!(door, Door::Bare) {
+            self.drain_keepers();
+        }
         true
     }
 
@@ -221,6 +235,10 @@ impl MemoryStore {
             return false;
         };
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        if matches!(door, Door::Bare) {
+            self.drain_keepers();
+        }
         true
     }
 
@@ -319,6 +337,22 @@ impl MemoryStore {
             self.pins_follow(old, new);
         }
         self.swap_world(&workers);
+        #[cfg(feature = "controller")]
+        {
+            let revs = if self.world.load().spec().engine().keeps_loads() {
+                workers
+                    .rows
+                    .iter()
+                    .map(|(&id, row)| (id, row.revision()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Self::tell_members(&workers, |list| {
+                self.tell_engine_revised(list, RevisionChange::Snapshot(revs));
+            });
+        }
+        #[cfg(not(feature = "controller"))]
         Self::tell_members(&workers, |list| self.tell_engine(list));
         Some(ended)
     }
@@ -553,24 +587,49 @@ impl MemoryStore {
         match change {
             MembershipChange::Registered { .. } => {
                 #[cfg(feature = "controller")]
-                self.show_members(|writer| writer.join(change.id()));
+                {
+                    let id = change.id();
+                    self.show_members(|writer| writer.join(id));
+                    let rev = workers.rows.get(&id).map_or(0, Row::revision);
+                    self.tell_membership_revised(change, RevisionChange::Set(id, rev));
+                }
+                #[cfg(not(feature = "controller"))]
                 self.tell_membership(change);
             }
             MembershipChange::Replaced { old, new } => {
                 #[cfg(feature = "controller")]
-                self.show_members(|writer| writer.replace(old, new, now));
+                {
+                    self.show_members(|writer| writer.replace(old, new, now));
+                    let rev = workers.rows.get(&new).map_or(0, Row::revision);
+                    self.tell_membership_revised(change, RevisionChange::Replace { old, new, rev });
+                    self.tell_left_revised(new, &off, RevisionChange::None);
+                }
                 #[cfg(not(feature = "controller"))]
-                self.show_members(|writer| writer.leave(old, now));
-                self.tell_membership(change);
-                self.tell_left(new, &off);
+                {
+                    self.show_members(|writer| writer.leave(old, now));
+                    self.tell_membership(change);
+                    self.tell_left(new, &off);
+                }
             }
-            MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. } => {
-                self.tell_left(change.id(), &off);
-                self.tell_membership(change);
+            MembershipChange::Relabelled { id } | MembershipChange::Resized { id } => {
+                #[cfg(feature = "controller")]
+                {
+                    let rev = workers.rows.get(&id).map_or(0, Row::revision);
+                    self.tell_left_revised(id, &off, RevisionChange::Set(id, rev));
+                    self.tell_membership_revised(change, RevisionChange::Set(id, rev));
+                }
+                #[cfg(not(feature = "controller"))]
+                {
+                    self.tell_left(id, &off);
+                    self.tell_membership(change);
+                }
             }
             MembershipChange::StatusChanged { .. } => {}
             MembershipChange::Removed { id } => {
                 self.show_members(|writer| writer.leave(id, now));
+                #[cfg(feature = "controller")]
+                self.tell_membership_revised(change, RevisionChange::Remove(id));
+                #[cfg(not(feature = "controller"))]
                 self.tell_membership(change);
                 if let Some(facts) = gone {
                     ended = workers.file_gone(facts, id, now, self.pins_absence());
@@ -582,6 +641,10 @@ impl MemoryStore {
         }
         drop(workers);
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        if matches!(door, Door::Bare) {
+            self.drain_keepers();
+        }
         true
     }
 
@@ -604,18 +667,32 @@ impl MemoryStore {
     /// A number not above the current one is refused with [`StaleGeneration`]; takes the workers
     /// lock, then the load lock.
     pub fn apply(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        self.apply_at(None, spec, || true).map(drop)
+        self.apply_at(None, spec, || true, true).map(drop)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn apply_deferred(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
+        self.apply_at(None, spec, || true, false).map(drop)
     }
 
     /// `admit` is asked under both publication locks, after the last wait and before publication;
     /// where it refuses, nothing is published and the answer is `false`.
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn apply_admitted(
         &self,
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, StaleGeneration> {
-        self.apply_at(None, spec, admit)
+        self.apply_at(None, spec, admit, true)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn apply_admitted_deferred(
+        &self,
+        spec: AppliedSpec,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, StaleGeneration> {
+        self.apply_at(None, spec, admit, false)
     }
 
     /// A leader's generation from the replication stream: [`MemoryStore::apply`] with `at`, the
@@ -625,7 +702,16 @@ impl MemoryStore {
         at: Position,
         spec: AppliedSpec,
     ) -> Result<(), StaleGeneration> {
-        self.apply_at(Some(at), spec, || true).map(drop)
+        self.apply_at(Some(at), spec, || true, true).map(drop)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn follow_generation_deferred(
+        &self,
+        at: Position,
+        spec: AppliedSpec,
+    ) -> Result<(), StaleGeneration> {
+        self.apply_at(Some(at), spec, || true, false).map(drop)
     }
 
     /// Records a leader's generation event at `at` in the journal without applying it; the store's
@@ -643,11 +729,22 @@ impl MemoryStore {
         self.world.load().front().affinity().set_indexes(indexes);
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn generations(&self) -> watch::Receiver<u64> {
+        self.generations.subscribe()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drain_keepers(&self) {
+        self.world.load().applied().drain_keepers();
+    }
+
     fn apply_at(
         &self,
         at: Option<Position>,
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
+        drain: bool,
     ) -> Result<bool, StaleGeneration> {
         let generation = spec.generation();
         let before = {
@@ -675,7 +772,30 @@ impl MemoryStore {
             seam::turned();
             writer.replaced(self.world.swap(world));
             drop(loads);
+            #[cfg(test)]
+            seam::swapped();
             let shown = self.world.load();
+            #[cfg(feature = "controller")]
+            {
+                let revs = if shown.spec().engine().keeps_loads() {
+                    workers
+                        .rows
+                        .iter()
+                        .map(|(&id, row)| (id, row.revision()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Self::tell_members(&workers, |list| {
+                    shown.applied().tell_built_new_controller(
+                        list,
+                        revs,
+                        generation,
+                        Arc::clone(&self.generations),
+                    );
+                });
+            }
+            #[cfg(not(feature = "controller"))]
             Self::tell_members(&workers, |list| shown.applied().tell_built_new(list));
             if let Some(journal) = &self.journal {
                 journal.generation(at, generation);
@@ -683,6 +803,12 @@ impl MemoryStore {
             before
         };
         drop(before);
+        #[cfg(feature = "controller")]
+        if drain {
+            self.drain_keepers();
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = drain;
         Ok(true)
     }
 
@@ -730,19 +856,41 @@ impl MemoryStore {
         tell(&Membership::Snapshot(&members));
     }
 
+    #[cfg(not(feature = "controller"))]
     fn tell_engine(&self, word: &Membership<'_>) {
         self.world.load().applied().on_membership(word);
     }
 
+    #[cfg(feature = "controller")]
+    fn tell_engine_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
+        self.world.load().applied().on_membership_revised(word, rev);
+    }
+
+    #[cfg(not(feature = "controller"))]
     fn tell_membership(&self, change: MembershipChange) {
         if let Some(change) = change.as_lifecycle() {
             self.tell_engine(&change);
         }
     }
 
+    #[cfg(feature = "controller")]
+    fn tell_membership_revised(&self, change: MembershipChange, rev: RevisionChange) {
+        if let Some(change) = change.as_lifecycle() {
+            self.tell_engine_revised(&change, rev);
+        }
+    }
+
+    #[cfg(not(feature = "controller"))]
     fn tell_left(&self, id: WorkerId, models: &[String]) {
         if !models.is_empty() {
             self.tell_engine(&Membership::Left { id, models });
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn tell_left_revised(&self, id: WorkerId, models: &[String], rev: RevisionChange) {
+        if !models.is_empty() {
+            self.tell_engine_revised(&Membership::Left { id, models }, rev);
         }
     }
 
