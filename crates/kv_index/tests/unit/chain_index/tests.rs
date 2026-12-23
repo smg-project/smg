@@ -4875,3 +4875,5 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     expected_scores.sort_unstable();
     assert_eq!(scores(&index, &chain), expected_scores);
 }
+
+mod internal_invariants;

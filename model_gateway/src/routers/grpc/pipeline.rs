@@ -19,6 +19,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::{GenerateRequest, GenerateResponse},
     messages::CreateMessageRequest,
+    profile::ProviderProfile,
 };
 use smg_external_router::header_utils::insert_routed_worker_id;
 use smg_grand_central::tracking::Placed;
@@ -34,6 +35,7 @@ use super::{
     regular::{
         processor,
         stages::{
+            chat::ProfileContentRefusal,
             classify::ClassifyResponseProcessingStage,
             completion::{
                 CompletionPreparationStage, CompletionRequestBuildingStage,
@@ -76,12 +78,18 @@ use crate::{
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
-            snapshot::{RoutingPool, WorkerRegistry},
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
-        inference_pool::scope_of_meta,
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+            InferencePoolScope,
+        },
     },
 };
+
+/// A streaming Responses turn carries the original input indices, unlike a direct Chat call.
+pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
@@ -354,6 +362,77 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    /// Unsupported scopes never reach placement and must not reserve tenant quota.
+    pub(super) fn check_pool_support(&self, scope: &InferencePoolScope) -> Result<(), Response> {
+        if self.mode != Mode::Regular {
+            return Err(pool_unsupported_mode(format!(
+                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
+                self.mode.router_type()
+            )));
+        }
+        if scope.has_tls() {
+            return Err(backend_tls_unsupported(format!(
+                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check the admitted model only when a refusal or early reply would skip placement.
+    pub(super) fn check_inference_pool_scope(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(tenant_meta) else {
+            return Ok(());
+        };
+        self.check_pool_support(scope)?;
+        let snapshot = self
+            .worker_registry
+            .get_canonical_routing_snapshot(canonical_model_id);
+        let counts = snapshot.routing().inference_pool(scope.key());
+        if counts.is_none_or(|pool| pool.grpc() == 0) {
+            return Err(pool_unavailable(format!(
+                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_chat_validation_scope(
+        &self,
+        tenant: &TenantRequestMeta,
+        model: &str,
+        request: &ChatCompletionRequest,
+        components: &SharedComponents,
+    ) -> Result<(), Response> {
+        use llm_tokenizer::traits::MediaHandling;
+
+        if scope_of_meta(Some(tenant)).is_some() {
+            return self.check_inference_pool_scope(Some(tenant), model);
+        }
+        self.stages.worker_selection.check_chat_roles(
+            model,
+            helpers::middleware_request_id(Some(tenant)),
+            || {
+                // Prepared input lists media before rendering. Until the tokenizer loads,
+                // media may still need an encoder. Only a known text renderer rules it out.
+                let processes_media = self.prepared_input
+                    || components
+                        .tokenizer_registry
+                        .get(model)
+                        .is_none_or(|tokenizer| {
+                            tokenizer.renderer_capabilities().media_handling
+                                == MediaHandling::Preprocess
+                        });
+                processes_media
+                    && !super::multimodal::media_plan_chat(&request.messages, &request.other)
+                        .is_empty()
+            },
+        )
+    }
+
     fn stage_refusal(response: &Response) -> bool {
         let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
@@ -399,10 +478,36 @@ impl RequestPipeline {
             "CachePartition",
             cache_partition::refuse_unforwarded(&ctx.input.request_type)
         )?;
-        step!(
-            stages.preparation.name(),
-            stages.preparation.execute(ctx).await
-        )?;
+        // A changed profile can reject content that the canonical name alone accepted.
+        // Keep unrelated tokenizer errors and already-reported template refusals intact.
+        let prepared = stages.preparation.execute(ctx).await.or_else(|response| {
+            if response.status() != http::StatusCode::BAD_REQUEST
+                || response.extensions().get::<ReportedRefusal>().is_some()
+                || error::extract_error_code_from_response(&response) != "unsupported_content_part"
+            {
+                return Err(response);
+            }
+            if let (RequestType::Chat(request), Some(tenant)) = (
+                &ctx.input.request_type,
+                ctx.input.tenant_request_meta.as_ref(),
+            ) {
+                if scope_of_meta(Some(tenant)).is_some()
+                    || response
+                        .extensions()
+                        .get::<ProfileContentRefusal>()
+                        .is_some()
+                {
+                    self.check_chat_validation_scope(
+                        tenant,
+                        &ctx.input.model_id,
+                        request,
+                        &ctx.components,
+                    )?;
+                }
+            }
+            Err(response)
+        });
+        step!(stages.preparation.name(), prepared)?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
         step!(
             "WorkerSelection",
@@ -770,11 +875,24 @@ impl RequestPipeline {
     }
 
     pub(crate) fn record_request(&self, endpoint: &'static str, model: &str, streaming: bool) {
+        self.record_labeled_request(
+            endpoint,
+            self.worker_registry.metric_model_label(model),
+            streaming,
+        );
+    }
+
+    pub(super) fn record_labeled_request(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        streaming: bool,
+    ) {
         Metrics::record_router_request(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
             metrics_labels::CONNECTION_GRPC,
-            self.worker_registry.metric_model_label(model),
+            label,
             endpoint,
             bool_to_static_str(streaming),
         );
@@ -787,16 +905,30 @@ impl RequestPipeline {
         response: &Response,
     ) {
         if let Some(endpoint) = endpoint {
-            Metrics::record_router_error(
-                metrics_labels::ROUTER_GRPC,
-                self.backend_type,
-                metrics_labels::CONNECTION_GRPC,
-                self.worker_registry.metric_model_label(model),
+            self.record_labeled_error(
                 endpoint,
-                error_type_for_response(response),
-                error_reason_for_response(response),
+                self.worker_registry.metric_model_label(model),
+                response,
             );
         }
+    }
+
+    /// The label was bounded at admission. The last serving worker may have left since then.
+    pub(super) fn record_labeled_error(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        response: &Response,
+    ) {
+        Metrics::record_router_error(
+            metrics_labels::ROUTER_GRPC,
+            self.backend_type,
+            metrics_labels::CONNECTION_GRPC,
+            label,
+            endpoint,
+            error_type_for_response(response),
+            error_reason_for_response(response),
+        );
     }
 
     /// PD/EPD retries record `prefill` and `decode` labels, never `encode`.
@@ -825,11 +957,24 @@ impl RequestPipeline {
     }
 
     pub(crate) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+        self.record_labeled_duration(
+            endpoint,
+            self.worker_registry.metric_model_label(model),
+            start,
+        );
+    }
+
+    pub(super) fn record_labeled_duration(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        start: Instant,
+    ) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
             metrics_labels::CONNECTION_GRPC,
-            self.worker_registry.metric_model_label(model),
+            label,
             endpoint,
             start.elapsed(),
         );
@@ -940,23 +1085,26 @@ impl RequestPipeline {
     pub async fn execute_chat(
         &self,
         request: Arc<ChatCompletionRequest>,
-        message_index_map: Option<Arc<Vec<Option<usize>>>>,
+        responses_inputs: Option<ResponsesInputs>,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
         retry_config: Option<&RetryConfig>,
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+        // The outer Responses route counts the request once, not once per tool turn.
+        let metrics_endpoint = responses_inputs.is_none().then_some(ENDPOINT);
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
-                request, headers, model_id, components,
+                request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            ctx.input.message_index_map = message_index_map;
-            self.run(ctx, Some(ENDPOINT), retry_config)
+            ctx.input.message_index_map = responses_inputs.map(|inputs| inputs.0);
+            self.run(ctx, metrics_endpoint, retry_config)
         };
         match run.await {
             Ok(RunOutcome::Early(response)) => response,
@@ -967,8 +1115,14 @@ impl RequestPipeline {
                         Self::recorded_settlement(&dctx.response),
                     )
                     .await;
-                    self.record_duration(ENDPOINT, &dctx.model_id, start);
+                    if let Some(endpoint) = metrics_endpoint {
+                        self.record_duration(endpoint, &dctx.model_id, start);
+                    }
                     Self::routed_response(&dctx, json_response(&response))
+                }
+                Some(_) | None if metrics_endpoint.is_none() => {
+                    error!("Responses iteration produced no Chat response");
+                    error::internal_error("no_response_produced", "No Chat response produced")
                 }
                 Some(other) => self.wrong_response_type(
                     "execute_chat",
@@ -1328,19 +1482,21 @@ impl RequestPipeline {
 
     /// Runs one non-streaming chat iteration of the Responses tool loop and returns the chat
     /// response with any issued session header, or the error response to send.
+    #[expect(clippy::too_many_arguments)]
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,
         message_index_map: Option<Arc<Vec<Option<usize>>>>,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
     ) -> Result<(ChatCompletionResponse, Option<IssuedHeader>), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
-                request, headers, model_id, components,
+                request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
