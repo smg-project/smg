@@ -577,7 +577,7 @@ fn load_unheld(
 ) -> Result<std::sync::Arc<super::Plugin>, super::LoadError> {
     use std::time::{Duration, Instant};
 
-    const INIT_FRAME: Duration = Duration::from_millis(100);
+    const INIT_FRAME: Duration = Duration::from_micros(super::INIT_FRAME_MICROS as u64);
     const TRIES: u32 = 3;
 
     let mut loads = 0;
