@@ -1167,7 +1167,8 @@ mod tests {
         let n_fft = frontend.n_fft;
         let fft_bins = frontend.fft_bins;
         let n_mels = params.n_mels;
-        for &count in &[1usize, 7, 8, 9, 15, 16, 31, FRAMES_PER_CHUNK] {
+        let c = FRAMES_PER_CHUNK;
+        for &count in &[1usize, c / 4, c / 2 - 1, c / 2, c / 2 + 1, c - 1, c] {
             let mut frames = vec![Complex32::new(0.0, 0.0); count * n_fft];
             for k in 0..count {
                 for b in 0..fft_bins {
@@ -1412,6 +1413,7 @@ mod tests {
         let frontend = processor.frontend().unwrap();
         let n_mels = processor.params.n_mels;
         let quant = DmelQuant::from_params(&processor.params);
+        let c = FRAMES_PER_CHUNK;
 
         let one_frame_clip = DecodedAudio {
             samples: (0..100).map(|i| (i as f32 * 0.13).sin() * 0.35).collect(),
@@ -1432,7 +1434,18 @@ mod tests {
             .iter()
             .all(|&v| v.to_bits() == 0.0_f32.to_bits()));
 
-        for frames in [1_usize, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        for frames in [
+            1_usize,
+            c / 2 - 1,
+            c / 2,
+            c / 2 + 1,
+            c - 1,
+            c,
+            c + 1,
+            2 * c - 1,
+            2 * c,
+            2 * c + 1,
+        ] {
             let len = (frames - 1) * frontend.hop_length + 1;
             let clip = DecodedAudio {
                 samples: (0..len)
@@ -1451,61 +1464,169 @@ mod tests {
         }
 
         let tail_frames = 3_usize;
+        for (tag, cols_len, bins, count, mels, out_len) in [
+            (
+                "oversized",
+                frontend.fft_bins,
+                frontend.fft_bins,
+                tail_frames,
+                n_mels,
+                (tail_frames + 2) * n_mels,
+            ),
+            (
+                "undersized",
+                frontend.fft_bins,
+                frontend.fft_bins,
+                tail_frames,
+                n_mels,
+                (tail_frames - 1) * n_mels,
+            ),
+            (
+                "short_by_one",
+                frontend.fft_bins,
+                frontend.fft_bins,
+                tail_frames,
+                n_mels,
+                tail_frames * n_mels - 1,
+            ),
+            (
+                "over_chunk",
+                frontend.fft_bins,
+                frontend.fft_bins,
+                c + 1,
+                n_mels,
+                (c + 1) * n_mels,
+            ),
+            (
+                "short_cols",
+                frontend.fft_bins - 1,
+                frontend.fft_bins,
+                tail_frames,
+                n_mels,
+                tail_frames * n_mels,
+            ),
+            (
+                "zero_mels",
+                frontend.fft_bins,
+                frontend.fft_bins,
+                tail_frames,
+                0,
+                0,
+            ),
+        ] {
+            assert!(
+                !dmel_chunk_shapes_ok(cols_len, bins, count, mels, out_len),
+                "{tag} must be refused by dmel_chunk_shapes_ok"
+            );
+        }
+        for count in [0_usize, 1, tail_frames, c] {
+            assert!(
+                dmel_chunk_shapes_ok(
+                    frontend.fft_bins,
+                    frontend.fft_bins,
+                    count,
+                    n_mels,
+                    count * n_mels,
+                ),
+                "valid boundary count={count} must be accepted"
+            );
+        }
+
         let mut mag_cols = vec![ChunkFrames([1.0; FRAMES_PER_CHUNK]); frontend.fft_bins];
         for (tag, bad_count, bad_len) in [
             ("oversized", tail_frames, (tail_frames + 2) * n_mels),
             ("undersized", tail_frames, (tail_frames - 1) * n_mels),
-            (
-                "over_chunk",
-                FRAMES_PER_CHUNK + 1,
-                (FRAMES_PER_CHUNK + 1) * n_mels,
-            ),
+            ("over_chunk", c + 1, (c + 1) * n_mels),
         ] {
             let mut bad_out = vec![0.25_f32; bad_len];
-            dmel_from_mag_cols(
-                &mut mag_cols,
-                bad_count,
-                true,
-                &frontend.filters,
-                &frontend.bands,
-                frontend.fft_bins,
-                quant,
-                &mut bad_out,
-            );
-            assert!(
-                bad_out.iter().all(|&v| v.to_bits() == 0.25_f32.to_bits()),
-                "{tag} out_chunk must not be written"
-            );
+            if cfg!(debug_assertions) {
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dmel_from_mag_cols(
+                            &mut mag_cols,
+                            bad_count,
+                            true,
+                            &frontend.filters,
+                            &frontend.bands,
+                            frontend.fft_bins,
+                            quant,
+                            &mut bad_out,
+                        );
+                    }))
+                    .is_err(),
+                    "{tag} must panic in debug builds"
+                );
+            } else {
+                dmel_from_mag_cols(
+                    &mut mag_cols,
+                    bad_count,
+                    true,
+                    &frontend.filters,
+                    &frontend.bands,
+                    frontend.fft_bins,
+                    quant,
+                    &mut bad_out,
+                );
+                assert!(
+                    bad_out.iter().all(|&v| v.to_bits() == 0.25_f32.to_bits()),
+                    "{tag} out_chunk must not be written"
+                );
+            }
         }
 
-        let mut short_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins - 1];
-        let one_fft = vec![Complex32::new(0.0, 0.0); frontend.n_fft];
-        if cfg!(debug_assertions) {
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    fill_mag_cols_sub(
-                        &one_fft,
-                        &mut short_cols,
-                        0,
-                        frontend.n_fft,
-                        frontend.fft_bins,
-                    );
-                }))
-                .is_err(),
-                "short mag_cols must trigger fill_mag_cols_sub debug_assert"
-            );
-        } else {
+        let one_fft = vec![Complex32::new(0.25, -0.5); frontend.n_fft];
+        let mut full_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins];
+        assert!(
+            fill_mag_cols_sub(
+                &one_fft,
+                &mut full_cols,
+                0,
+                frontend.n_fft,
+                frontend.fft_bins
+            ),
+            "finite frame must return true to select banded path"
+        );
+        for (tag, bad_bin) in [("first_bin", 0_usize), ("last_bin", frontend.fft_bins - 1)] {
+            let mut bad_fft = one_fft.clone();
+            bad_fft[bad_bin] = Complex32::new(f32::INFINITY, 0.0);
             assert!(
                 !fill_mag_cols_sub(
+                    &bad_fft,
+                    &mut full_cols,
+                    0,
+                    frontend.n_fft,
+                    frontend.fft_bins
+                ),
+                "{tag} non-finite magnitude must return false"
+            );
+        }
+        let mut short_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins - 1];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fill_mag_cols_sub(
                     &one_fft,
                     &mut short_cols,
                     0,
                     frontend.n_fft,
                     frontend.fft_bins,
-                ),
-                "short mag_cols must refuse with false in release"
-            );
-        }
+                );
+            }))
+            .is_err(),
+            "short mag_cols must panic in fill_mag_cols_sub"
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fill_mag_cols_sub(
+                    &one_fft,
+                    &mut full_cols,
+                    c,
+                    frontend.n_fft,
+                    frontend.fft_bins,
+                );
+            }))
+            .is_err(),
+            "out-of-range k_start must panic in fill_mag_cols_sub"
+        );
 
         let mut valid_tail_out = vec![0.0_f32; tail_frames * n_mels];
         dmel_from_mag_cols(
@@ -1525,17 +1646,17 @@ mod tests {
             "dmel_from_mag_cols must zero padding lanes on tail chunk"
         );
 
-        // Full 64-frame (2*32) loud clip fills all 32 DmelScratch::mag_cols lanes before
+        // Full 2*c loud clip fills all FRAMES_PER_CHUNK DmelScratch::mag_cols lanes before
         // shorter clips in the same batch reuse DmelScratch.
         let long_loud = DecodedAudio {
-            samples: (0..64 * frontend.hop_length)
+            samples: (0..2 * c * frontend.hop_length)
                 .map(|i| (i as f32 * 0.037).sin() * 0.95)
                 .collect(),
             sample_rate: 16_000,
         };
         let alone_long = processor.preprocess_decoded(&long_loud).unwrap();
-        assert_eq!(alone_long.nrows(), 64);
-        for short_frames in [1_usize, 15, 17, 31] {
+        assert_eq!(alone_long.nrows(), 2 * c);
+        for short_frames in [1_usize, c / 2 - 1, c / 2 + 1, c - 1] {
             let short_quiet = DecodedAudio {
                 samples: (0..short_frames * frontend.hop_length)
                     .map(|i| (i as f32 * 0.019).cos() * 0.005)
@@ -1602,17 +1723,22 @@ mod tests {
         let hop = frontend.hop_length;
         let n_mels = processor.params.n_mels;
         let quant = DmelQuant::from_params(&processor.params);
+        let c = FRAMES_PER_CHUNK;
+        let q1 = c / 4 + 2;
+        let q2 = c / 2 + 2;
+        let q3 = 3 * c / 4 + 2;
+        let short_n = (c / 4).max(2);
 
         let cases: &[(&str, usize, usize)] = &[
-            ("q1_frame0_35", 35, 0),
-            ("q2_frame10_32", 32, 10),
-            ("q3_frame18_32", 32, 18),
-            ("q4_frame29_32", 32, 29),
-            ("q4_frame31_32", 32, 31),
-            ("chunk1_frame32_35", 35, 32),
-            ("tail_frame34_35", 35, 34),
-            ("short_frame0_7", 7, 0),
-            ("short_frame6_7", 7, 6),
+            ("q1_frame0", c + 3, 0),
+            ("q2_mid", c, q1),
+            ("q3_mid", c, q2),
+            ("q4_mid", c, q3),
+            ("q4_last", c, c - 1),
+            ("chunk1_start", c + 3, c),
+            ("tail_last", c + 3, c + 2),
+            ("short_first", short_n, 0),
+            ("short_last", short_n, short_n - 1),
         ];
         for &(label, frames, bad_frame) in cases {
             let len = frames * hop;
@@ -1647,7 +1773,7 @@ mod tests {
             }
         }
 
-        for &(count, bad_lane) in &[(32_usize, 0_usize), (32, 10), (32, 18), (32, 29), (3, 2)] {
+        for &(count, bad_lane) in &[(c, 0_usize), (c, q1), (c, q2), (c, q3), (3, 2)] {
             for bad_bin in [frontend.fft_bins - 5, frontend.fft_bins - 1] {
                 let mut frames = vec![Complex32::new(0.0, 0.0); count * frontend.n_fft];
                 for k in 0..count {
@@ -1722,7 +1848,8 @@ mod tests {
         };
         let quant = DmelQuant::from_params(&params);
         let floor_mag = (1e-10_f32).sqrt();
-        for &count in &[1usize, 5, 16, FRAMES_PER_CHUNK] {
+        let c = FRAMES_PER_CHUNK;
+        for &count in &[1usize, 5.min(c), c / 2, c] {
             let mut frames = vec![Complex32::new(0.0, 0.0); count * n_fft];
             for k in 0..count {
                 frames[k * n_fft] = Complex32::new(10.0, 0.0);
