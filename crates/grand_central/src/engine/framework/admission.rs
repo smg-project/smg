@@ -2169,28 +2169,53 @@ impl Held {
             {
                 cleared |= since.stabilize(!recheck && !reads_full);
             }
-            // Reconcile if load_panicked latched after the check above (in restated or recheck).
-            if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
-                record_panicked(&mut member.last_in_flight);
-                let late_cleared = since.stabilize(false);
-                let over = load.over.load(SeqCst);
-                cleared = late_cleared || (cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
-                let queue_rules = load_limits.queue_rules;
-                gained = gained
-                    && (0..entries.levels()).any(|level| {
-                        !has_room(was & queue_rules, level) && has_room(over & queue_rules, level)
-                    });
-                reads_full = load_limits
-                    .readings(load)
-                    .zip(&member.parts)
-                    .any(|((rule, _), part)| finite_in_flight(rule, part));
+            let mut panicked_reconciled = live_panicked;
+            let reconcile_late =
+                |cleared: &mut bool, gained: &mut bool, reads_full: &mut bool, last: &mut i64| {
+                    record_panicked(last);
+                    let late_cleared = since.stabilize(false);
+                    let over = load.over.load(SeqCst);
+                    *cleared =
+                        late_cleared || (*cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
+                    let queue_rules = load_limits.queue_rules;
+                    *gained = *gained
+                        && (0..entries.levels()).any(|level| {
+                            !has_room(was & queue_rules, level)
+                                && has_room(over & queue_rules, level)
+                        });
+                    *reads_full = load_limits
+                        .readings(load)
+                        .zip(&member.parts)
+                        .any(|((rule, _), part)| finite_in_flight(rule, part));
+                };
+            // Reconcile if load_panicked latched in restated, recheck, or sizing refresh.
+            if !panicked_reconciled && load.live_worker.is_some() && load.load_panicked.load(SeqCst)
+            {
+                reconcile_late(
+                    &mut cleared,
+                    &mut gained,
+                    &mut reads_full,
+                    &mut member.last_in_flight,
+                );
+                panicked_reconciled = true;
+            }
+            if let Some(sizing) = load_limits.sizing(pool) {
+                cleared |= sizing.refresh_slot(load_limits, since.sizing_slot.load(Acquire));
+                if !panicked_reconciled
+                    && load.live_worker.is_some()
+                    && load.load_panicked.load(SeqCst)
+                {
+                    reconcile_late(
+                        &mut cleared,
+                        &mut gained,
+                        &mut reads_full,
+                        &mut member.last_in_flight,
+                    );
+                }
             }
             if sized_pool && !reads_full && freed_sized_room {
                 let over = load.over.load(SeqCst) & load_limits.queue_rules;
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
-            }
-            if let Some(sizing) = load_limits.sizing(pool) {
-                cleared |= sizing.refresh_slot(load_limits, since.sizing_slot.load(Acquire));
             }
             if (cleared
                 || gained

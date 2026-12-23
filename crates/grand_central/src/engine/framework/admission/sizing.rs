@@ -19,8 +19,8 @@ const INF: f64 = f64::INFINITY;
 type Query = (usize, usize, Part, bool);
 type Pair = (f64, f64);
 type Leaf = (Pair, f64, f64);
-type Snap = (u64, bool, [Leaf; RULES]);
-type Read<'a> = (&'a WorkerLoad, u32, &'a Weak<Since>, bool);
+type Snap = (u64, [Leaf; RULES]);
+type Read<'a> = (&'a WorkerLoad, u32, &'a Weak<Since>);
 type Guard<'a> = MutexGuard<'a, Inner>;
 type Slot = (u32, u32, Weak<Since>, Option<Snap>);
 
@@ -296,24 +296,8 @@ impl Sizing {
             }
         }
     }
-    pub(super) fn refresh_open_unobservable(&self, lim: &LoadLimits) -> bool {
-        let mut g = self.inner.lock();
-        let slots: Vec<usize> = (0..g.members.len())
-            .filter(|&i| {
-                g.members[i].as_ref().is_some_and(|(_, u)| *u)
-                    && g.seq[i].3.as_ref().is_some_and(|s| s.1)
-            })
-            .collect();
-        let mut changed = false;
-        for s in slots {
-            let before = g.seq[s].3;
-            let _ = self.refresh(lim, &mut g, s);
-            changed |= g.seq[s].3 != before;
-        }
-        changed
-    }
-    fn read(&self, l: &LoadLimits, (w, t, sw, u): Read<'_>) -> ([Leaf; RULES], bool) {
-        let (mut vals, mut guards) = ([((0.0, 0.0), 0.0, 0.0); RULES], false);
+    fn read(&self, l: &LoadLimits, (w, t, sw): Read<'_>) -> [Leaf; RULES] {
+        let mut vals = [((0.0, 0.0), 0.0, 0.0); RULES];
         for (i, &at) in self.rule_at.iter().enumerate() {
             let ((r, st), (h, c)) = ((&l.rules[at], &w.stated[at]), w.stated[at].read());
             vals[i].2 = c;
@@ -328,18 +312,16 @@ impl Sizing {
                     (h, [a as f64, b as f64, d as f64])
                 }
             };
-            let (wi, mut inf) = (r.terms.in_flight, 0.0);
-            if wi != 0.0 {
-                inf = live_count(w.in_flight());
-                if u && inf > w.unsent_in_flight.load(SeqCst).max(0) as f64 {
-                    guards = true;
-                }
-            }
+            let inf = if r.terms.in_flight == 0.0 {
+                0.0
+            } else {
+                live_count(w.in_flight())
+            };
             vals[i] = (held, r.weighed_units([r0, t0, l0, inf]), c);
         }
-        (vals, guards)
+        vals
     }
-    fn put(&self, l: &LoadLimits, ts: &mut [SegTree], w: &WorkerLoad, s: usize, (ov, _, v): &Snap) {
+    fn put(&self, l: &LoadLimits, ts: &mut [SegTree], w: &WorkerLoad, s: usize, (ov, v): &Snap) {
         let n = self.rule_at.len();
         for lv in 0..l.hold.entries.levels() {
             let ok = has_room(ov & l.queue_rules, lv);
@@ -351,14 +333,14 @@ impl Sizing {
     }
     fn panics(w: &WorkerLoad, s: &Weak<Since>, was: bool) -> (bool, bool) {
         let p = !was && w.load_panicked.load(SeqCst);
-        (p, p && s.upgrade().is_some_and(|s| s.rejudged()))
+        (p, p && s.upgrade().is_some_and(|s| s.stabilize(false)))
     }
     fn refresh(&self, lim: &LoadLimits, g: &mut Guard<'_>, slot: usize) -> bool {
         let (levels, mut cl) = (lim.hold.entries.levels(), false);
         loop {
             let m = &mut **g;
             let cur = m.members.get(slot).and_then(Option::as_ref);
-            let Some((w, unobs)) = cur else { return cl };
+            let Some((w, _)) = cur else { return cl };
             let (turn, over) = (w.restating.load(SeqCst), w.over.load(SeqCst));
             if turn & 1 != 0 || !(0..levels).any(|lv| has_room(over & lim.queue_rules, lv)) {
                 if turn & 1 != 0 && !w.leave_to_restate(turn) {
@@ -375,16 +357,11 @@ impl Sizing {
                 }
                 continue;
             }
-            let (gen, sw, unobs) = (m.seq[slot].0, m.seq[slot].2.clone(), *unobs);
-            let ((vals, guards), p) = if self.reads_if {
+            let (gen, sw) = (m.seq[slot].0, m.seq[slot].2.clone());
+            let (vals, p) = if self.reads_if {
                 let (l, was) = (Arc::clone(w), w.load_panicked.load(SeqCst));
                 m.busy.push((slot, gen));
-                let f = || {
-                    (
-                        self.read(lim, (&l, turn, &sw, unobs)),
-                        Self::panics(&l, &sw, was),
-                    )
-                };
+                let f = || (self.read(lim, (&l, turn, &sw)), Self::panics(&l, &sw, was));
                 let (v, (p, c)) = MutexGuard::unlocked(g, f);
                 if let Some(i) = g.busy.iter().rposition(|&x| x == (slot, gen)) {
                     g.busy.swap_remove(i);
@@ -392,7 +369,7 @@ impl Sizing {
                 cl |= c;
                 (v, p)
             } else {
-                (self.read(lim, (w, turn, &sw, unobs)), false)
+                (self.read(lim, (w, turn, &sw)), false)
             };
             let m = &mut **g;
             let Some((w, _)) = m.members[slot].as_ref() else {
@@ -402,7 +379,7 @@ impl Sizing {
             if !ok || w.over.load(SeqCst) != over {
                 continue;
             }
-            let snap = (over, guards, vals);
+            let snap = (over, vals);
             self.put(lim, &mut m.trees, w, slot, &snap);
             m.seq[slot] = (gen.wrapping_add(1), turn, sw, Some(snap));
             return cl;

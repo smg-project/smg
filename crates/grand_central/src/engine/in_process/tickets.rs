@@ -92,9 +92,6 @@ pub(crate) trait Room {
     }
     fn end_unbook_hold(&self) {}
     fn mark_unobservable_stale(&self) {}
-    fn reconcile_unobservable(&self) -> bool {
-        false
-    }
     fn unbooking_closed(&self) -> bool {
         false
     }
@@ -161,10 +158,6 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn mark_unobservable_stale(&self) {
         (**self).mark_unobservable_stale();
-    }
-
-    fn reconcile_unobservable(&self) -> bool {
-        (**self).reconcile_unobservable()
     }
 
     fn unbooking_closed(&self) -> bool {
@@ -1232,7 +1225,7 @@ impl File {
             &mut self.turned,
             (order, &mut held.waiting),
             room,
-            passes,
+            (passes, false),
             now,
         );
         if order.is_empty() && Self::drop_empty_order(held, &mut self.spare_held, model) {
@@ -1245,14 +1238,14 @@ impl File {
         told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
-        passes: bool,
+        (passes, defer_sized): (bool, bool),
         now: Instant,
     ) {
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
         if passes && !unstaffed && !unlisted && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
-            if Self::starved::<true>(tickets, told, waiting, room, now) {
+            if Self::starved_for::<true>((tickets, told), waiting, (room, now, defer_sized), None) {
                 return;
             }
         }
@@ -1334,7 +1327,7 @@ impl File {
         room: &dyn Room,
         now: Instant,
     ) -> bool {
-        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now), None)
+        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now, false), None)
     }
 
     #[cold]
@@ -1342,12 +1335,15 @@ impl File {
     fn starved_for<const TURN: bool>(
         (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
         (order, waiting): (&mut Order, &mut u32),
-        (room, now): (&dyn Room, Instant),
+        (room, now, defer_sized): (&dyn Room, Instant, bool),
         arrival_band: Option<i32>,
     ) -> bool {
         let entries = room.entries();
         if TURN && entries.walks() {
-            Self::fits_ahead(tickets, turned, (order, waiting), room, now);
+            if Self::fits_ahead(tickets, turned, (order, waiting), (room, defer_sized), now) {
+                room.waits(!order.is_empty());
+                return true;
+            }
             return false;
         }
         let mut went = entries.ages();
@@ -1418,7 +1414,14 @@ impl File {
             });
         }
         if TURN && entries.every_turn() {
-            Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now, None);
+            Self::turns_ahead(
+                tickets,
+                turned,
+                (&mut *order, waiting),
+                (room, defer_sized),
+                now,
+                None,
+            );
             room.waits(!order.is_empty());
             return true;
         }
@@ -1505,7 +1508,7 @@ impl File {
                 let before = held.waiting;
                 let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
-                Self::starved_for::<false>(files, waiting, (room, now), Some(band));
+                Self::starved_for::<false>(files, waiting, (room, now, false), Some(band));
                 if held.waiting != before && !order.is_empty() {
                     self.turned.defer_order(order, &self.tickets);
                 }
@@ -1704,17 +1707,21 @@ impl File {
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
-        room: &dyn Room,
+        (room, defer_sized): (&dyn Room, bool),
         now: Instant,
-    ) {
+    ) -> bool {
         if room.entries().ages() {
             Self::starved::<false>(tickets, turned, (&mut *order, &mut *waiting), room, now);
         }
-        while let Some(&(_, id)) = order.first() {
+        while let Some(&(Reverse(band), id)) = order.first() {
             let Some(ticket) = tickets.get_mut(&id) else {
                 break;
             };
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
+                if defer_sized && room.entries().sizes(band) {
+                    turned.defer_order(order, tickets);
+                    return true;
+                }
                 break;
             }
             ticket.turn(now, TurnBooking::Room(room.number()));
@@ -1725,6 +1732,7 @@ impl File {
         if order.len() > 1 {
             Self::chosen(tickets, turned, (order, waiting), room, now);
         }
+        false
     }
 
     /// The caller gives no turn by arrival after this: it would retry a booking that failed here
@@ -1735,7 +1743,7 @@ impl File {
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
-        room: &dyn Room,
+        (room, defer_sized): (&dyn Room, bool),
         now: Instant,
         only: Option<i32>,
     ) {
@@ -1750,6 +1758,10 @@ impl File {
             let every = BandTerms::every_turn(by);
             if every && passed != Some(band) && held_back != Some(id) && !put_back(id) {
                 if order.len() > 1 {
+                    if defer_sized && entries.sizes(band) {
+                        turned.defer_order(order, tickets);
+                        return;
+                    }
                     let waiting = (&mut *order, &mut *waiting);
                     if Self::chosen(tickets, turned, waiting, room, now) {
                         passed = Some(band);
@@ -1782,6 +1794,10 @@ impl File {
                 continue;
             };
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
+                if defer_sized && entries.sizes(band) {
+                    turned.defer_order(order, tickets);
+                    return;
+                }
                 if every {
                     return;
                 }
@@ -1995,7 +2011,7 @@ impl File {
                 &mut self.tickets,
                 &mut self.turned,
                 waiting,
-                room,
+                (room, false),
                 now,
                 Some(band),
             );
@@ -2307,19 +2323,26 @@ impl File {
                     }
                     return;
                 }
+                let defer_sized = !refresh && rooms.needs_unobservable_refresh(&room);
                 Self::hand_owed_of(&room, |handed, passes| {
-                    Self::wake_order(tickets, told, (order, waiting), handed, passes, now);
+                    Self::wake_order(
+                        tickets,
+                        told,
+                        (order, waiting),
+                        handed,
+                        (passes, defer_sized),
+                        now,
+                    );
                 });
                 let passes = room.entries().passes();
-                Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
-                if !refresh
-                    && order.first().is_some_and(|&(Reverse(band), _)| {
-                        room.entries().sizes(band) && !room.measure(band).full()
-                    })
-                    && room.reconcile_unobservable()
-                {
-                    Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
-                }
+                Self::wake_order(
+                    tickets,
+                    told,
+                    (order, waiting),
+                    &room,
+                    (passes, defer_sized),
+                    now,
+                );
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }

@@ -1449,7 +1449,7 @@ fn deferred_recheck_panic_on_unbound_running_window_wakes_new_and_reactivated_fi
 fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() {
     use crate::engine::{records::WorkerVerdict, view::Role};
 
-    for (deferred, panic_call) in [(false, 2), (true, 2), (true, 4)] {
+    for (deferred, panic_call) in [(false, 2), (false, 4), (true, 2), (true, 4)] {
         let mut request_rule = live(0, 1000.0);
         request_rule.terms.in_flight = 100.0;
         request_rule.request_terms = super::super::RequestTerms {

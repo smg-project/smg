@@ -61,10 +61,6 @@ impl Room for LoadLimits {
         Self::mark_unobservable_stale(self);
     }
 
-    fn reconcile_unobservable(&self) -> bool {
-        Self::reconcile_unobservable(self)
-    }
-
     fn unbooking_closed(&self) -> bool {
         Self::unbooking_closed(self)
     }
