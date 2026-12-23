@@ -26,12 +26,32 @@ impl UrlRefusal {
     }
 }
 
+/// Host-level switches extending the URL door's fixed rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DoorSettings {
+    pub grpcs: bool,
+}
+
+impl DoorSettings {
+    #[must_use]
+    pub const fn with_grpcs(mut self, grpcs: bool) -> Self {
+        self.grpcs = grpcs;
+        self
+    }
+}
+
 /// Why the door refuses `url`, `None` when it takes it. The door takes an
 /// address that is not empty, starts with an allowed scheme, holds a host the
 /// URL library reads, and is one address to both of its readers
 /// (`read_two_ways`: the URL library a client dials by and this crate's own
 /// type every line names by), as written and without trailing HTTP slashes.
 pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
+    worker_url_refusal_under(url, DoorSettings::default())
+}
+
+/// [`worker_url_refusal`] evaluated under explicit `settings`.
+pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<UrlRefusal> {
     if url.is_empty() {
         return Some(UrlRefusal::new(url, "URL cannot be empty"));
     }
@@ -41,19 +61,13 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     // matches schemes case-sensitively, so a mixed-case scheme would be
     // rewritten downstream and diverge from the reservation key — the
     // same orphan failure as a schemeless URL.
-    const ALLOWED_SCHEMES: &[&str] = &["http", "https", "grpc", "ipc", "tcp"];
+    const ALLOWED_SCHEMES: &[&str] = &["http", "https", "grpc", "grpcs", "ipc", "tcp"];
     let scheme = url.split_once("://").map_or("", |(s, _)| s);
-    // A gRPC worker over TLS is refused by name, with the reason: the gRPC
-    // client's channel speaks plain HTTP/2 over TCP, and no build of it
-    // holds a root store to validate an engine's certificate against, so no
-    // `grpcs://` worker ever completed a handshake a host could trust; the
-    // refusal belongs here, at start-up, not at the first call.
-    if scheme == "grpcs" {
+    // Refuse grpcs:// by name when this host has not enabled TLS on its gRPC connector.
+    if scheme == "grpcs" && !settings.grpcs {
         return Some(UrlRefusal::new(
             named_in_a_refusal(url),
-            "grpcs:// workers are not supported: the gateway's gRPC channel speaks plain \
-             HTTP/2 and holds no certificate store to validate an engine's certificate"
-                .to_string(),
+            "grpcs:// workers are not supported without TLS configured on this host",
         ));
     }
     // A refusal names the address through the address type's masking: it
@@ -68,8 +82,12 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     // it when it is one (RFC 3986 scheme characters): the prefix before a
     // `://` further into a URL could be a userinfo, and is left out.
     if !ALLOWED_SCHEMES.contains(&scheme) {
-        let rule =
-            "URL must start with a lowercase http://, https://, grpc://, ipc://, or tcp:// scheme";
+        let rule = if settings.grpcs {
+            "URL must start with a lowercase http://, https://, grpc://, grpcs://, ipc://, \
+             or tcp:// scheme"
+        } else {
+            "URL must start with a lowercase http://, https://, grpc://, ipc://, or tcp:// scheme"
+        };
         let is_a_scheme = !scheme.is_empty()
             && scheme
                 .chars()
@@ -137,13 +155,15 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     None
 }
 
-fn refusal_reason(url: &str) -> Option<String> {
-    worker_url_refusal(url).map(|refusal| refusal.reason)
-}
-
 /// Why a worker address a discovery manifest lists is refused, `None` when it is accepted: the
 /// reason alone, which names no part of the address behind its scheme.
 pub fn listed_worker_url_refusal(url: &str) -> Option<String> {
+    listed_worker_url_refusal_under(url, DoorSettings::default())
+}
+
+/// [`listed_worker_url_refusal`] evaluated under explicit `settings`.
+pub fn listed_worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<String> {
+    let refusal_reason = |u: &str| worker_url_refusal_under(u, settings).map(|r| r.reason);
     match Scheme::split_from(url) {
         Some((scheme, rest)) => refusal_reason(&format!("{}{rest}", scheme.as_prefix())),
         None => {
@@ -231,4 +251,92 @@ fn read_two_ways(url: &str, dialled: &::url::Url) -> Option<&'static str> {
          reads as a userinfo, and joins its routes under the rest as a path; percent-encode \
          a '/', a '?', a '#' or a '\\' inside a userinfo",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WITH_GRPCS: DoorSettings = DoorSettings { grpcs: true };
+
+    #[test]
+    fn default_door_refuses_grpcs_with_masked_userinfo() {
+        let refusal = worker_url_refusal("grpcs://user:secret@worker:50051").expect("refused");
+        assert_eq!(refusal.named, "grpcs://***@worker:50051");
+        assert!(refusal
+            .reason
+            .contains("grpcs:// workers are not supported"));
+        assert!(!refusal.reason.contains("secret"));
+        let listed =
+            listed_worker_url_refusal("grpcs://user:secret@worker:50051").expect("refused");
+        assert!(listed.contains("grpcs:// workers are not supported"));
+        assert!(!listed.contains("secret"));
+    }
+
+    #[test]
+    fn door_with_grpcs_accepts_valid_grpcs_urls() {
+        let settings = DoorSettings::default().with_grpcs(true);
+        assert_eq!(settings, WITH_GRPCS);
+        for url in [
+            "grpcs://worker:50051",
+            "grpcs://127.0.0.1:50051",
+            "grpcs://[::1]:50051",
+            "grpcs://worker.ns.svc:8443/",
+        ] {
+            assert_eq!(worker_url_refusal_under(url, settings), None, "{url}");
+            assert_eq!(
+                listed_worker_url_refusal_under(url, settings),
+                None,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            listed_worker_url_refusal_under("GRPCS://worker:50051", settings),
+            None
+        );
+    }
+
+    #[test]
+    fn door_with_grpcs_still_enforces_other_rules() {
+        for (url, expected) in [
+            ("grpcs://", "URL must have a valid host"),
+            ("GRPCS://worker:50051", "scheme 'GRPCS://' is not allowed"),
+            ("grpcs://worker:50051@7", "a rank suffix"),
+        ] {
+            let refusal = worker_url_refusal_under(url, WITH_GRPCS).expect("refused");
+            assert!(
+                refusal.reason.contains(expected),
+                "{url}: {}",
+                refusal.reason
+            );
+        }
+    }
+
+    #[test]
+    fn default_door_refusal_and_scheme_list_reflect_tls_configuration() {
+        let refusal = worker_url_refusal("grpcs://worker:50051").expect("refused");
+        assert!(
+            refusal.reason.contains("without TLS configured"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            !refusal.reason.contains("holds no certificate store"),
+            "{}",
+            refusal.reason
+        );
+        let upper_default = worker_url_refusal("GRPCS://worker:50051").expect("refused");
+        assert!(
+            !upper_default.reason.contains("grpcs://"),
+            "{}",
+            upper_default.reason
+        );
+        let upper_tls =
+            worker_url_refusal_under("GRPCS://worker:50051", WITH_GRPCS).expect("refused");
+        assert!(
+            upper_tls.reason.contains("grpcs://"),
+            "{}",
+            upper_tls.reason
+        );
+    }
 }

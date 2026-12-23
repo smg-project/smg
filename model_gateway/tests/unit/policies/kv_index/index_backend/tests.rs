@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use kv_index::{compute_content_hash, request_prefix_hashes};
 
 use super::*;
@@ -504,7 +506,11 @@ fn multi_shard_group_capped_deepest_matches_reference() {
     let mut raw_scores = Vec::new();
     chain_idx.score_into(&contents, false, |w, d| raw_scores.push((w, d)));
     let mut caps = Vec::new();
-    chain_idx.cap_in((&contents, 4, |c| c), &mut raw_scores, |g| caps.push(g));
+    chain_idx.cap_in(
+        (&contents, 4, |c| c),
+        (&mut Vec::new(), &mut raw_scores),
+        |g| caps.push(g),
+    );
     assert_eq!(caps.len(), 8);
     assert_eq!(raw_scores.len(), expected_capped.len());
 }
@@ -953,7 +959,7 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         },
         &mut kept,
     );
-    assert_eq!(args_a, vec![2]);
+    assert_eq!(args_a, vec![2, 2]);
     let (mut state, mut s0_wins) = (1u64, 0usize);
     for _ in 0..2_000 {
         idx.deepest_into(
@@ -1025,7 +1031,7 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         },
         &mut cap4,
     );
-    assert_eq!(args_mix, vec![4]);
+    assert_eq!(args_mix, vec![3, 2, 4]);
     let mut mix_s0 = 0usize;
     for _ in 0..2_000 {
         mixed.deepest_into(
@@ -1220,7 +1226,7 @@ fn multi_shard_deepest_into_retries_when_group_view_appears_mid_walk() {
         &mut kept2,
     );
     assert!(injected);
-    assert_eq!(retry_args, vec![3, 4, 2, 3]);
+    assert_eq!(retry_args, vec![3, 4, 3]);
     assert_eq!(kept2.len(), 1);
     assert_eq!(kept2[0].1, 2);
     assert!(matches!(kept2[0].0, 1 | 2) || kept2[0].0 == w9);
@@ -1280,6 +1286,21 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         args,
         vec![128, 128, 128, 128, 128, 128, 128, 127, 128, 128, 128, 128, 128, 128, 128, 1023]
     );
+    let mixed_stats = DEEPEST_STATS.get();
+    assert_eq!(mixed_stats.shard_candidates, 2 * SHARDS);
+    assert_eq!(mixed_stats.cap_visits, 1);
+    assert_eq!(mixed_stats.prefix_hashes, 3);
+    assert!(
+        mixed_stats.peak_done <= 1,
+        "peak_done={}",
+        mixed_stats.peak_done
+    );
+    assert!(
+        mixed_stats.peak_pool <= SHARDS + 1,
+        "peak_pool={}",
+        mixed_stats.peak_pool
+    );
+    assert!(mixed_stats.peak_p <= 1, "peak_p={}", mixed_stats.peak_p);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept.capacity(), 1);
     assert_ne!(kept[0].0, 0);
@@ -1383,6 +1404,17 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         fast_args,
         vec![128, 128, 128, 128, 128, 128, 128, 128, 1024]
     );
+    let unshrunk_stats = DEEPEST_STATS.get();
+    assert_eq!(unshrunk_stats.shard_candidates, SHARDS);
+    assert_eq!(unshrunk_stats.cap_visits, 1);
+    assert_eq!(unshrunk_stats.prefix_hashes, 3);
+    assert_eq!(unshrunk_stats.peak_done, 0);
+    assert!(
+        unshrunk_stats.peak_pool <= SHARDS,
+        "peak_pool={}",
+        unshrunk_stats.peak_pool
+    );
+    assert_eq!(unshrunk_stats.peak_p, 1);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept.capacity(), 1);
     assert_eq!(kept[0].1, 3);
@@ -1458,6 +1490,26 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         },
         &mut lo,
     );
+    let shrunk_stats = DEEPEST_STATS.get();
+    assert!(shrunk_stats.rounds <= 3, "rounds={}", shrunk_stats.rounds);
+    assert!(
+        shrunk_stats.shard_candidates <= 2 * SHARDS,
+        "shard_candidates={}",
+        shrunk_stats.shard_candidates
+    );
+    assert_eq!(shrunk_stats.cap_visits, CHAIN_INDEX_MAX_WORKERS);
+    assert_eq!(shrunk_stats.prefix_hashes, 3);
+    assert!(
+        shrunk_stats.peak_done <= 1,
+        "peak_done={}",
+        shrunk_stats.peak_done
+    );
+    assert!(
+        shrunk_stats.peak_pool <= SHARDS + 1,
+        "peak_pool={}",
+        shrunk_stats.peak_pool
+    );
+    assert!(shrunk_stats.peak_p <= 1, "peak_p={}", shrunk_stats.peak_p);
     all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |n| n - 1, &mut hi);
     assert_eq!(
         shrunk_args.last().copied(),
@@ -1475,6 +1527,113 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     assert_eq!(hi.capacity(), 1);
     assert_eq!(hi[0].1, 1);
     assert_ne!(lo[0].0, hi[0].0);
+
+    let survivor = g_ids[CHAIN_INDEX_MAX_WORKERS - 1];
+    all_grouped
+        .groups()
+        .get(survivor)
+        .unwrap()
+        .group_stored(1, &seqs[1..]);
+    let mut found = Vec::with_capacity(1);
+    all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut found);
+    let surv_stats = DEEPEST_STATS.get();
+    assert_eq!(found, vec![(survivor, 3)]);
+    assert_eq!(surv_stats.prefix_hashes, 3);
+    assert!(
+        surv_stats.peak_done <= 1,
+        "peak_done={}",
+        surv_stats.peak_done
+    );
+    assert!(
+        surv_stats.peak_pool <= SHARDS + 1,
+        "peak_pool={}",
+        surv_stats.peak_pool
+    );
+    assert!(surv_stats.peak_p <= 1, "peak_p={}", surv_stats.peak_p);
+    all_grouped
+        .groups()
+        .get(survivor)
+        .unwrap()
+        .group_removed(1, &seqs[1..]);
+
+    let tiered = KvIndex::chain();
+    let mut t_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
+    for at in 0..CHAIN_INDEX_MAX_WORKERS {
+        let id = tiered.intern_worker(&format!("grpc://tg-{at}")).unwrap();
+        let depth = if at < 10 { 3 } else { 1 };
+        tiered
+            .apply_stored(id, &blocks[..depth], None, &mut WorkerBlocks::default())
+            .unwrap();
+        let v = tiered.groups().get_or_create(id);
+        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+        v.main_stored(None, &pairs[..depth]);
+        v.group_stored(1, if at < 10 { &seqs[..2] } else { &seqs[..1] });
+        t_ids.push(id);
+    }
+    let t_mask = naming(&t_ids);
+    let mut t_out = Vec::with_capacity(1);
+    tiered.deepest_into(&request, 4, &t_mask, 1, &mut |_| 0, &mut t_out);
+    let tier_stats = DEEPEST_STATS.get();
+    assert_eq!(t_out.len(), 1);
+    assert_eq!(t_out[0].1, 2);
+    assert_eq!(tier_stats.cap_visits, 10);
+    assert_eq!(tier_stats.prefix_hashes, 3);
+    assert!(
+        tier_stats.peak_done <= 1,
+        "peak_done={}",
+        tier_stats.peak_done
+    );
+    assert!(
+        tier_stats.peak_pool <= SHARDS + 1,
+        "peak_pool={}",
+        tier_stats.peak_pool
+    );
+    assert!(tier_stats.peak_p <= 1, "peak_p={}", tier_stats.peak_p);
+
+    let adv = KvIndex::chain();
+    let mut adv_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
+    for at in 0..CHAIN_INDEX_MAX_WORKERS {
+        let id = adv.intern_worker(&format!("grpc://adv-{at}")).unwrap();
+        adv.apply_stored(id, &blocks, None, &mut WorkerBlocks::default())
+            .unwrap();
+        let v = adv.groups().get_or_create(id);
+        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+        v.main_stored(None, &pairs);
+        if id == 0 {
+            v.group_stored(1, &seqs);
+        } else {
+            v.group_stored(1, &seqs[..1]);
+            v.group_removed(1, &seqs[..1]);
+        }
+        adv_ids.push(id);
+    }
+    let adv_mask = naming(&adv_ids);
+    let (mut adv_out, mut adv_draws) = (Vec::with_capacity(1), 0usize);
+    adv.deepest_into(
+        &request,
+        4,
+        &adv_mask,
+        1,
+        &mut |n| {
+            adv_draws += 1;
+            n - 1
+        },
+        &mut adv_out,
+    );
+    let adv_stats = DEEPEST_STATS.get();
+    assert_eq!(adv_out, vec![(0, 3)]);
+    assert!(
+        adv_draws <= 50,
+        "adversarial index-0 valid drew {adv_draws} times"
+    );
+    assert_eq!(adv_stats.prefix_hashes, 3);
+    assert_eq!(adv_stats.peak_done, 0);
+    assert!(
+        adv_stats.peak_pool <= SHARDS,
+        "peak_pool={}",
+        adv_stats.peak_pool
+    );
+    assert_eq!(adv_stats.peak_p, 1);
 
     let mut all_shrunk = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
     all_grouped.deepest_into(
@@ -1564,14 +1723,14 @@ fn deepest_into_keeps_already_capped_holder_when_state_checkpoint_advances_mid_r
     let w0 = index.intern_worker("grpc://state-0").unwrap();
     let w1 = index.intern_worker("grpc://state-1").unwrap();
     let w2 = index.intern_worker("grpc://state-2").unwrap();
-    index
-        .apply_stored(w0, &blocks, None, &mut WorkerBlocks::default())
-        .unwrap();
     for w in [w1, w2] {
         index
             .apply_stored(w, &blocks[..1], None, &mut WorkerBlocks::default())
             .unwrap();
     }
+    index
+        .apply_stored(w0, &blocks, None, &mut WorkerBlocks::default())
+        .unwrap();
     let v0 = index.groups().get_or_create(w0);
     v0.learn(1, Some(GroupKind::State), 0);
     v0.main_stored(None, &pairs);
@@ -1602,4 +1761,106 @@ fn deepest_into_keeps_already_capped_holder_when_state_checkpoint_advances_mid_r
     let mut after = Vec::with_capacity(1);
     index.deepest_into(&request, 4, &mask, 1, &mut |_| 0, &mut after);
     assert_eq!(after, vec![(w0, 3)]);
+}
+
+#[test]
+fn deepest_into_cap2_unshrunk_winner_with_1023_shrunk_bounds_walks_and_samples_uniformly() {
+    use kv_index::GroupKind;
+
+    let blocks = chain(&[
+        &[1, 2, 3, 4],
+        &[5, 6, 7, 8],
+        &[9, 10, 11, 12],
+        &[13, 14, 15, 16],
+    ]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let pairs: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+    let seqs: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
+
+    let index = KvIndex::chain();
+    let mut ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
+    for at in 0..CHAIN_INDEX_MAX_WORKERS {
+        let id = index.intern_worker(&format!("grpc://c2t-{at}")).unwrap();
+        let depth = if id == 0 { 4 } else { 3 };
+        index
+            .apply_stored(id, &blocks[..depth], None, &mut WorkerBlocks::default())
+            .unwrap();
+        let v = index.groups().get_or_create(id);
+        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+        v.main_stored(None, &pairs[..depth]);
+        v.group_stored(1, if id == 0 { &seqs } else { &seqs[..1] });
+        ids.push(id);
+    }
+    let all_mask = naming(&ids);
+
+    let (mut lo, mut hi) = (Vec::with_capacity(2), Vec::with_capacity(2));
+    index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo);
+    let stats = DEEPEST_STATS.get();
+    assert_eq!(lo, vec![(0, 4), (1, 1)]);
+    assert_eq!(lo.capacity(), 2);
+    assert!(stats.rounds <= 3, "rounds={}", stats.rounds);
+    assert!(
+        stats.shard_candidates <= 2 * SHARDS * 2,
+        "shard_candidates={}",
+        stats.shard_candidates
+    );
+    assert!(stats.peak_p <= 2, "peak_p={}", stats.peak_p);
+    assert!(stats.peak_done <= 2, "peak_done={}", stats.peak_done);
+    assert!(
+        stats.peak_pool <= SHARDS * 2 + 2,
+        "peak_pool={}",
+        stats.peak_pool
+    );
+    assert_eq!(stats.prefix_hashes, 4);
+
+    index.deepest_into(&request, 4, &all_mask, 2, &mut |n| n - 1, &mut hi);
+    assert_eq!(hi, vec![(0, 4), (1023, 1)]);
+    assert_eq!(hi.capacity(), 2);
+
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+
+        assert_eq!(
+            bytes_allocated_during(|| {
+                index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo);
+            }),
+            0
+        );
+    }
+
+    let mut state = 0x517c_c1b7_2722_0a95u64;
+    let mut next_below = |n: u32| -> u32 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((u128::from(z) * u128::from(n)) >> 64) as u32
+    };
+    let (mut s0_wins, mut s7_wins) = (0usize, 0usize);
+    for _ in 0..4_092 {
+        index.deepest_into(&request, 4, &all_mask, 2, &mut next_below, &mut lo);
+        assert_eq!(lo.len(), 2);
+        assert_eq!(lo[0], (0, 4));
+        let (w, d) = lo[1];
+        assert!(w > 0 && w < 1024 && d == 1);
+        s0_wins += usize::from(w < 128);
+        s7_wins += usize::from(w >= 896);
+    }
+    assert!(
+        (420..=596).contains(&s0_wins),
+        "shard 0 shrunk won {s0_wins}/4092 (expected ~508)"
+    );
+    assert!(
+        (424..=600).contains(&s7_wins),
+        "shard 7 shrunk won {s7_wins}/4092 (expected ~512)"
+    );
 }

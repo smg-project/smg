@@ -1,9 +1,12 @@
 //! `stated_facts` and `place_request` must use the same nonzero `wire_number` for each runtime and
 //! transport; zero means no pin.
 
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc,
+use std::{
+    borrow::Cow,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
 };
 
 use axum::http::{HeaderMap, HeaderName};
@@ -26,7 +29,7 @@ use super::placement::{PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
     config::RouterConfig,
     middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
-    policies::{CacheNamespace, PolicyRegistry},
+    policies::{keyed_prefill_tokens, CacheNamespace, PolicyRegistry},
     routers::grpc::multimodal,
     tenant::RouteRequestMeta,
 };
@@ -41,6 +44,7 @@ pub(crate) struct Callers {
 impl Callers {
     const TENANTS: u8 = 1;
     const SIZES: u8 = 4;
+    const OUTPUT_LIMIT: u8 = 8;
 
     pub(crate) fn from_config(config: &RouterConfig) -> Self {
         Self {
@@ -72,7 +76,8 @@ impl Callers {
         let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        (tenants | sizes, bands)
+        let output = u8::from(spec.reads_output_limit()) * Self::OUTPUT_LIMIT;
+        (tenants | sizes | output, bands)
     }
 
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
@@ -144,7 +149,7 @@ impl Callers {
     ) -> Option<Stated> {
         match self.asked.load(Ordering::Relaxed) {
             0 => Some(stated),
-            asked if asked & Self::SIZES != 0 => None,
+            asked if asked & (Self::SIZES | Self::OUTPUT_LIMIT) != 0 => None,
             asked => Some(Self::read(stated, asked, caller())),
         }
     }
@@ -215,6 +220,13 @@ impl PromptEntry for PlacementInputs<'_> {
         let (tokens, marker) =
             CacheNamespace::keyed_tokens(self.cache_namespace, self.tokens?, page);
         Some(TokenKey::of(tokens, marker))
+    }
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        let prefix = self.prefill_image_prefix?;
+        let (tokens, marker) =
+            keyed_prefill_tokens(self.cache_namespace, self.tokens?, prefix, page)?;
+        Some(TokenKey::of(Cow::Owned(tokens), marker))
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {
@@ -360,6 +372,7 @@ mod tests {
             rid_key: Some("session-7"),
             rid: Some("session-7_t2"),
             cache_namespace: Some(namespace),
+            prefill_image_prefix: None,
             candidate_filter: Some(&filter),
             tried: &engines,
             hold: None,
@@ -650,6 +663,97 @@ mod tests {
             ..PlacementInputs::default()
         };
         assert_eq!(key_of(&plain, 16), Some((tokens.clone(), 0)));
+        let plain_request = place_request(
+            MODEL,
+            WorkerLists::None,
+            &plain,
+            &[],
+            None,
+            Stated::nothing(),
+        );
+        let plain_entry = plain_request.prompt.entry.expect("entry");
+        let borrowed = plain_entry.token_key(16).expect("token key");
+        assert!(
+            matches!(borrowed.tokens, Cow::Borrowed(_)),
+            "text-only token key must borrow with zero allocation"
+        );
+        assert!(std::ptr::eq(borrowed.tokens.as_ptr(), tokens.as_ptr()));
+        assert!(
+            plain_entry.prefill_token_key(16).is_none(),
+            "text-only prompt must produce no prefill image override"
+        );
+
+        let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
+        let image_prefix: crate::policies::PrefillImagePrefix = vec![(4, marker)].into();
+        let with_image = PlacementInputs {
+            tokens: Some(&tokens),
+            prefill_image_prefix: Some(&image_prefix),
+            ..PlacementInputs::default()
+        };
+        let image_req = place_request(
+            MODEL,
+            WorkerLists::None,
+            &with_image,
+            &[],
+            None,
+            Stated::nothing(),
+        );
+        let image_entry = image_req.prompt.entry.expect("entry");
+        let decode_key = image_entry.token_key(16).expect("decode key");
+        assert!(matches!(decode_key.tokens, Cow::Borrowed(_)));
+        assert_eq!(decode_key.tokens.as_ref(), tokens.as_slice());
+        for page in [1, 16, 64] {
+            let prefill_key = image_entry.prefill_token_key(page).expect("prefill key");
+            assert_eq!(prefill_key.marker, 0);
+            let mut expected = tokens.clone();
+            expected[4..8].copy_from_slice(&marker);
+            assert_eq!(prefill_key.tokens.as_ref(), expected.as_slice());
+
+            let namespaced = PlacementInputs {
+                cache_namespace: Some(namespace),
+                ..with_image
+            };
+            let ns_req = place_request(
+                MODEL,
+                WorkerLists::None,
+                &namespaced,
+                &[],
+                None,
+                Stated::nothing(),
+            );
+            let ns_key = ns_req
+                .prompt
+                .entry
+                .expect("entry")
+                .prefill_token_key(page)
+                .expect("namespaced prefill key");
+            let ns_marker = CacheNamespace::token_marker_len(page);
+            assert_eq!(ns_key.marker, ns_marker);
+            assert_eq!(
+                ns_key.tokens.as_ref(),
+                namespace.prefixed_tokens(&expected, page).as_slice()
+            );
+        }
+
+        let oob: crate::policies::PrefillImagePrefix = vec![(tokens.len() - 2, marker)].into();
+        let oob_inputs = PlacementInputs {
+            tokens: Some(&tokens),
+            prefill_image_prefix: Some(&oob),
+            ..PlacementInputs::default()
+        };
+        assert!(place_request(
+            MODEL,
+            WorkerLists::None,
+            &oob_inputs,
+            &[],
+            None,
+            Stated::nothing()
+        )
+        .prompt
+        .entry
+        .expect("entry")
+        .prefill_token_key(16)
+        .is_none());
 
         let worded = PlacementInputs {
             text: Some("a prompt"),

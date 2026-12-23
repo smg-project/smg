@@ -733,12 +733,12 @@ The lists below take the rows in that order.
 
 - The store holds no load row, and a report's fields depend on its reporter.
 
-- A worker whose load call fails keeps its last report, where that report states a running or waiting request.
+- A worker whose load call fails keeps its last report, where that report states a running or waiting request sampled within the last 30 seconds.
   The report stays as old as its sample.
 
 - That report stands until the worker's load call answers again, a load record comes on its stream or the worker leaves.
 
-- It stands no further than the first load poll that finds the sample 30 seconds old.
+- It stands no further than the first load poll that finds the report or that work 30 seconds old.
   Past that poll the worker has no report.
 
 - Overload is a separate latched verdict.
@@ -1000,7 +1000,7 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
+- The host reads `view.routing_key` for every binding.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.

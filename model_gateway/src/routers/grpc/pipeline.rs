@@ -355,8 +355,10 @@ impl RequestPipeline {
     }
 
     fn stage_refusal(response: &Response) -> bool {
+        let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
-            || error::is_admission_refusal(error::extract_error_code_from_response(response))
+            || error::is_admission_refusal(code)
+            || code == placement::PREEMPTED_CODE
     }
 
     async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
@@ -423,7 +425,7 @@ impl RequestPipeline {
             acquire_clients(
                 workers,
                 &ctx.input.model_id,
-                self.worker_registry.overload_shed_enabled(),
+                stages.worker_selection.dispatch_shed(),
             )
             .await
         )?);
@@ -469,7 +471,7 @@ impl RequestPipeline {
                 acquire_clients(
                     workers,
                     &dctx.model_id,
-                    self.worker_registry.overload_shed_enabled(),
+                    self.stages.worker_selection.dispatch_shed(),
                 )
                 .await?,
             );
@@ -815,7 +817,7 @@ impl RequestPipeline {
         }
     }
 
-    fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+    pub(crate) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,

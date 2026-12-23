@@ -159,8 +159,11 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
         let mut document = spec(&format!(
             r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
         ));
-        let rule =
-            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
+        let rule = format!(r#"{{ "inflight_cap": 65535{sides} }}"#);
         document.set_rule(
             0,
             Some(serde_json::from_str(&rule).expect("a sessions rule")),
@@ -652,5 +655,69 @@ fn a_named_pair_profile_keeps_decode_load_limit_held_across_a_sweep_before_decod
             .zip(base_credits)
             .all(|(variant, base)| Arc::ptr_eq(variant, base)),
         "retained override shares the base generation's dispatch counters"
+    );
+}
+
+#[test]
+fn a_named_pair_profile_is_kept_when_only_a_load_limit_justifies_prefill_sent_timing() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "pick": "random",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let alt = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&alt), ("alt", Some("alt")));
+    let dec = engine
+        .place_overriding(&request, b"dec")
+        .expect("pair override dec places");
+    assert_eq!(labels(&dec), ("dec", Some("dec")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
     );
 }

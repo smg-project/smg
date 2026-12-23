@@ -60,8 +60,12 @@ TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
 (a run in progress refused with `success: false`, the trace file written at
 the stop). `Embed` answers on the vLLM and SGLang wires with a vector fixed by
-the input ids. The other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
-replay answers `GetTokenizer` where its recording holds the fetch). The
+the input ids. `GetTokenizer` streams a recorded fetch or `--tokenizer-bundle`
+(only production tokenizer files and `.tiktoken`/`.jinja`/`.model` suffixes),
+and otherwise returns `unimplemented` along with LoRA RPCs. `--advertised-tokenizer-path`
+overrides the path reported in `GetModelInfo` while keeping `--tokenizer` for
+worker-local tokenization (the start refuses it with `--grpc-wire trtllm`, whose
+`GetModelInfo` states no tokenizer path). The
 TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
 admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
 one width of each parallel kind, and its `Embed` answers `unimplemented`, as
@@ -285,7 +289,13 @@ mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
 handshake address, registers, takes `EngineCoreRequest`s and pushes
 `EngineCoreOutputs` with the engine's load as `scheduler_stats`; the admin API
-sees it as worker `zmq:<index>`. `--zmq-step-ms <ms>` has the ranks send an
+sees it as worker `zmq:<index>`. In its handshake ready response, each rank
+states its own engine limits (`max_model_len` from `--context-length`,
+`max_num_seqs` from `--max-running`, `block_size` from `--block-size`,
+`max_num_batched_tokens` from `--max-batched-tokens`, `kv_cache_size_tokens`
+from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
+`num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
+in both canned and realistic modes. `--zmq-step-ms <ms>` has the ranks send an
 engine's steps: one message per period carrying the next token of every
 running request (a request that produced faster than the period waits its
 turn, one output per step), instead of one message per token;
@@ -330,7 +340,16 @@ experiments against it transfer to engines:
   FCFS while budget and KV room remain. A queued request whose client has gone
   (its stream closed with no abort) leaves the queue at the next pass, without
   a prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
-  that contains prefill runs prefill only.
+  that contains prefill runs prefill only. Adding `--prefill-plan-ahead true`
+  (requires `--prefill-first true`) models an engine that plans its next pass
+  while the current one runs: it fixes the next pass whenever a prefill-only
+  pass is put together or prefill work (prompts still waiting or a running
+  chunked prefill) remains when a pass is put together. Prompts already waiting
+  then remain eligible for the following pass (or it runs as a decode pass if
+  none is waiting), so prompts arriving during that pass are admitted at
+  earliest on the pass after it unless the following pass would be empty; when
+  only decode passes run and nothing waits, or while idle, arrivals are
+  admitted as before.
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
   cached blocks sit in an LRU and are evicted head-first when an allocation
@@ -355,7 +374,13 @@ experiments against it transfer to engines:
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
   the KV utilisation `u` of the decoding requests; a pass lasts prefill plus
   decode (plus any restore from the shared KV tier, below), and the first
-  token of a prefill adds no decode time.
+  token of a prefill adds no decode time. Within a busy period each pass ends
+  at an absolute monotonic deadline advanced by its modelled duration, so the
+  time the mock spends stepping, delivering and waking does not add to the
+  model. The deadline restarts from the clock after idle periods, pauses,
+  cold-shape holds, or a lag past 50 ms (or past one pass after stepping)
+  without catching up, and any pass already at or past its deadline yields to
+  the runtime instead of sleeping.
   `--timing linear` is the simpler model: prefill at `--prefill-tps` tokens/s,
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
@@ -409,7 +434,7 @@ experiments against it transfer to engines:
 | `--max-batched-tokens` | 8192 | token budget per pass |
 | `--max-running` | 256 | sequences per pass |
 | `--kv-tokens` / `--kv-blocks` | 524288 tokens | KV pool capacity |
-| `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker under `--prefill-engine true` takes it |
+| `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear` or a calibration with `decode_table_vs_batch_ms`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker under `--prefill-engine true` takes it |
 | `--worker-pass-time-scale` | none | `worker=factor,...`: every pass of the named workers takes `factor` times the timing model's duration (0.001 to 1000; above 1 a slower engine, below 1 a faster one); the rates the worker reports follow, as a servicer measures them. Named and limited as `--worker-kv-tokens` |
 | `--global-l3-blocks` | 0 (off) | capacity of the process-wide shared KV tier, in blocks (above) |
 | `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier |
@@ -417,6 +442,7 @@ experiments against it transfer to engines:
 | `--prefix-cache` | true | prefix caching + KV events |
 | `--grpc-kv-events` | true | serve the gRPC subscription to KV-cache events; `false` refuses it as an engine without the call does, so a gateway hears no KV event from the process over gRPC, while the engines keep their prefix cache and the load records stay served (the ZMQ publishers are not touched) |
 | `--prefill-first` | false | SGLang-style prefill-only passes |
+| `--prefill-plan-ahead` | false | with `--prefill-first true`, fix the next pass whenever a prefill-only pass is put together or prefill work remains waiting when a pass is put together, so arrivals during that pass wait until the pass after (unless the following pass would be empty); requires `--prefill-first true` |
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
 | `--media-tokens-per-item` | 0 | prompt tokens each image, audio or video part in the content of a message of an HTTP chat or Messages request adds where the part stands among the words, in the prefill and the usage of a simulated or scripted answer (a canned answer keeps its one prompt token); set, the generate routes also take a body past 2 MiB; 0 reads the prompt by its text alone |
@@ -444,17 +470,42 @@ batched prefills (`prefill_pass_ms: {"intercept_ms", "ms_per_token"}`, from a
 concurrent sweep): a lone request costs its table value, a pass that prefills
 several requests costs the pass-total form and never less than the table
 value of its largest request; or, without a table, from the polynomial
-`prefill_fit_ms` / `prefill_ms` (`{"a","b","c"}` or `[a,b,c]`). Decode is
+`prefill_fit_ms` / `prefill_ms` (`{"a","b","c"}` or `[a,b,c]`). A prefill
+point table that repeats a token count fails the load. Decode comes
+either from an optional point table over the number of requests decoding
+together (`decode_table_vs_batch_ms: [[batch, ms], ...]`, at least two
+two-number pairs with distinct `batch >= 1` and `ms >= 0`, paired with a
+prefill point table; malformed entries fail loudly instead of being ignored),
+interpolated linearly by the same rule as prefill (the first value below the
+first point, linear between points, and the last segment's slope clamped to at
+least zero beyond the last point) — when present it replaces the utilisation
+polynomial and makes that polynomial optional (the `calibrate` binary does not
+yet write this key); or, without the table, from
 `decode_fit_vs_utilisation_ms` / `decode_ms` (`{"d","e","f"}` or `[d,e,f]`, ms
-over KV utilisation); capacity is `kv_capacity_tokens` or
+over KV utilisation). A pass whose total modelled time (prefill, decode and
+shared-tier restore combined) is zero still takes the scheduler's 1 ms floor
+while work remains, as with a zero-cost `--timing linear`. Capacity is
+`kv_capacity_tokens` or
 `kv_capacity_blocks` with `block_size`; `request_overhead_ms` shifts every
 event of a stream. Unknown keys are ignored, and `--block-size`,
 `--kv-tokens`/`--kv-blocks` and `--request-overhead-ms` given explicitly win
 over the file (a restricted pool is, for example, `--kv-blocks 12000
---block-size 16`); the decode fit's utilisation is still read against the
-file's `kv_capacity_tokens`, so a smaller pool changes how much fits, not
-how long a decode step takes. The defaults stay AISimulate's uncalibrated
+--block-size 16`); with a decode polynomial its utilisation is still read
+against the file's `kv_capacity_tokens` so a smaller pool changes how much
+fits, not how long a decode step takes, while a file with
+`decode_table_vs_batch_ms` does not read utilisation at all (`--worker-pass-time-scale`
+still multiplies every pass). The defaults stay AISimulate's uncalibrated
 baseline.
+
+Example calibration file with a decode batch table (illustrative round numbers):
+
+```json
+{
+  "prefill_table_ms": [[1, 20], [1024, 70], [4096, 100]],
+  "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
+  "kv_capacity_tokens": 524288
+}
+```
 
 Agreement with hardware is the caller's problem: AISimulate's published
 agreement for these polynomials (mean absolute percentage error 48.5% on TTFT,
@@ -1067,9 +1118,10 @@ what the engine says; the file replays later with no engine behind it.
   or through the admin API is not read on any wire, and neither are the
   server arguments set there on the wire of the recording. A replay
   answers `GetTokenizer` with the recorded chunks where the info file holds
-  a fetch of its wire, unless it was started with a `--tokenizer` path
-  other than the `--model` path: then, and with no fetch recorded, the call
-  is `unimplemented` as on any mock. The fetches a replay answers share the
+  a fetch of its wire, unless it was started with `--advertised-tokenizer-path`
+  or a `--tokenizer` path other than the `--model` path: in those cases, and
+  whenever no fetch is recorded, it streams `--tokenizer-bundle` if set, or
+  returns `unimplemented` as on any mock. The fetches a replay answers share the
   one copy of the recorded bundle it keeps; each holds one chunk beside it
   at a time.
 - One recording of text requests serves all three wires: the fields the

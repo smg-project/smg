@@ -30,7 +30,7 @@ use minijinja::{
     },
     syntax::SyntaxConfig,
     value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
-    Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
+    AutoEscape, Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -1146,7 +1146,7 @@ impl PreparedTools {
 
     /// How many `tojson` texts each top-level tool map keeps.
     #[cfg(test)]
-    fn kept_tojson_texts(&self) -> Vec<usize> {
+    pub(crate) fn kept_tojson_texts(&self) -> Vec<usize> {
         self.value
             .try_iter()
             .into_iter()
@@ -1421,8 +1421,14 @@ fn compact_json_len(tools: &[JsonValue]) -> usize {
 #[cfg(test)]
 thread_local! {
     static TOJSON_STORE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOJSON_HIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BUDGET_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIN_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn tojson_hit_calls() -> usize {
+    TOJSON_HIT_CALLS.with(std::cell::Cell::get)
 }
 
 /// Whole prepared tool sequence, caching `tojson` texts for `tools | tojson`.
@@ -1607,6 +1613,8 @@ impl TojsonCache {
             .iter()
             .find(|(args, _)| args.matches(indent, &separators, ensure_ascii, preserve_marks))
         {
+            #[cfg(test)]
+            TOJSON_HIT_CALLS.with(|c| c.set(c.get() + 1));
             return Ok(text.clone());
         }
         drop(texts);
@@ -3757,7 +3765,7 @@ fn build_environment_with_lowered(
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
     if was_lowered {
-        use minijinja::{AutoEscape, UndefinedBehavior};
+        use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
             .get_template("chat")
@@ -3857,20 +3865,7 @@ fn is_plain_string(value: &Value) -> bool {
 }
 
 fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
-    if chars.is_empty() {
-        return text;
-    }
-    let mut stack = ['\0'; 16];
-    let mut count = 0usize;
-    for ch in chars.chars() {
-        if count == stack.len() {
-            let owned: Vec<char> = chars.chars().collect();
-            return text.trim_matches(&owned[..]);
-        }
-        stack[count] = ch;
-        count += 1;
-    }
-    text.trim_matches(&stack[..count])
+    trim_method_chars(text, chars, "strip")
 }
 
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
@@ -3962,12 +3957,182 @@ fn python_join_filter(
     Ok(Value::from(text))
 }
 
+#[inline]
+fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    let apply = |pat: &[char]| match method {
+        "lstrip" => text.trim_start_matches(pat),
+        "rstrip" => text.trim_end_matches(pat),
+        _ => text.trim_matches(pat),
+    };
+    let mut stack = ['\0'; 16];
+    let mut count = 0usize;
+    for ch in chars.chars() {
+        if count == stack.len() {
+            let owned: Vec<char> = chars.chars().collect();
+            return apply(&owned);
+        }
+        stack[count] = ch;
+        count += 1;
+    }
+    apply(&stack[..count])
+}
+
+/// Splits from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
+fn split_from_first(
+    s: &str,
+    safe: bool,
+    after_first: Option<usize>,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let sep_len = finder.needle().len();
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
+    );
+    let wrap = |item: &str| {
+        if safe {
+            Value::from_safe_string(item.to_owned())
+        } else {
+            Value::from(item)
+        }
+    };
+    let mut rem = after_first;
+    let mut parts = Vec::with_capacity(rem.map_or(4, |r| r.saturating_add(2).min(16)));
+    parts.push(wrap(&s[..first]));
+    let mut pos = first + sep_len;
+    while rem != Some(0) {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        parts.push(wrap(&s[pos..pos + rel]));
+        pos += rel + sep_len;
+        if let Some(left) = &mut rem {
+            *left -= 1;
+        }
+    }
+    parts.push(wrap(&s[pos..]));
+    Value::from(parts)
+}
+
+/// Replaces from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
+fn replace_from_first(
+    s: &str,
+    new: &str,
+    after_first: usize,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let old_len = finder.needle().len();
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
+    );
+    let cap = if after_first == 0 {
+        s.len().saturating_sub(old_len).saturating_add(new.len())
+    } else {
+        s.len()
+    };
+    let mut out = String::with_capacity(cap);
+    out.push_str(&s[..first]);
+    out.push_str(new);
+    let mut pos = first + old_len;
+    let mut rem = after_first;
+    while rem > 0 {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        out.push_str(&s[pos..pos + rel]);
+        out.push_str(new);
+        pos += rel + old_len;
+        rem -= 1;
+    }
+    out.push_str(&s[pos..]);
+    Value::from(out)
+}
+
+#[inline]
+fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option<Value> {
+    let s = value.as_str()?;
+    if value.kind() != ValueKind::String {
+        return None;
+    }
+    match method {
+        "split" if matches!(args.len(), 1 | 2) => {
+            let sep = args[0].as_str().filter(|sep| !sep.is_empty())?;
+            let maxsplit = match args.get(1).filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => None,
+                Some(v) => Some(i64::try_from(v.clone()).ok()?),
+            };
+            let after_first = match maxsplit {
+                Some(0) => return Some(Value::from(vec![value.clone()])),
+                Some(n) if n > 0 => usize::try_from(n).ok().map(|n| n - 1),
+                _ => None,
+            };
+            let finder = memchr::memmem::Finder::new(sep.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(Value::from(vec![value.clone()])),
+                Some(first) => Some(split_from_first(
+                    s,
+                    value.is_safe(),
+                    after_first,
+                    first,
+                    &finder,
+                )),
+            }
+        }
+        "strip" | "lstrip" | "rstrip" if is_plain_string(value) && args.len() <= 1 => {
+            let trimmed = match args.first().filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => match method {
+                    "lstrip" => s.trim_start(),
+                    "rstrip" => s.trim_end(),
+                    _ => s.trim(),
+                },
+                Some(v) => trim_method_chars(s, v.as_str()?, method),
+            };
+            Some(if trimmed.len() == s.len() {
+                value.clone()
+            } else {
+                Value::from(trimmed)
+            })
+        }
+        "replace" if is_plain_string(value) && matches!(args.len(), 2 | 3) => {
+            let (old, new) = (args[0].as_str()?, args[1].as_str()?);
+            debug_assert!(!(PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(s)));
+            let count = match args.get(2).filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => -1i32,
+                Some(v) => i32::try_from(v.clone()).ok()?,
+            };
+            if count == 0 || old == new {
+                return Some(value.clone());
+            }
+            if old.is_empty() {
+                return None;
+            }
+            let after_first = usize::try_from(count).map_or(usize::MAX, |n| n - 1);
+            let finder = memchr::memmem::Finder::new(old.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(value.clone()),
+                Some(first) => Some(replace_from_first(s, new, after_first, first, &finder)),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn python_method_callback(
     state: &State,
     value: &Value,
     method: &str,
     args: &[Value],
 ) -> std::result::Result<Value, MinijinjaError> {
+    // Must precede try_fast_string_method so marked replace hits
+    // replace_preserving_marks.
     if method == "replace"
         && value.kind() == ValueKind::String
         && PRESERVE_MARKS.with(std::cell::Cell::get)
@@ -3986,6 +4151,9 @@ fn python_method_callback(
                 count,
             );
         }
+    }
+    if let Some(result) = try_fast_string_method(value, method, args) {
+        return Ok(result);
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
 }
@@ -4384,6 +4552,11 @@ fn python_formatter(
     state: &State,
     value: &Value,
 ) -> std::result::Result<(), MinijinjaError> {
+    if matches!(state.auto_escape(), AutoEscape::None) {
+        if let Some(s) = value.as_str() {
+            return out.write_str(s).map_err(MinijinjaError::from);
+        }
+    }
     if spelled_by_python(value) {
         write_python_repr(out, value).map_err(|_| repr_control_escape_error())
     } else {
@@ -4671,6 +4844,25 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// Linear-scan cap for pre-render message and content-part lookups; wider maps hash.
+const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
+
+#[inline]
+fn small_map_get<'a>(
+    map: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    crate::small_map::get(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
+#[inline]
+fn small_map_get_mut<'a>(
+    map: &'a mut serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a mut JsonValue> {
+    crate::small_map::get_mut(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
 /// The role of a chat message, found by walking its entries rather than by
 /// the map's lookup, which hashes the key: a message holds a handful of
 /// entries, the role first in the messages a router hands over, and the
@@ -4767,14 +4959,17 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
             others.push(message);
             continue;
         }
-        let text = match message.get("content") {
+        let text = match message
+            .as_object()
+            .and_then(|fields| small_map_get(fields, "content"))
+        {
             Some(serde_json::Value::String(text)) => text.clone(),
             Some(serde_json::Value::Array(parts)) => parts
                 .iter()
                 .filter_map(|part| match part {
                     serde_json::Value::String(text) => Some(text.as_str()),
                     serde_json::Value::Object(fields) => {
-                        fields.get("text").and_then(serde_json::Value::as_str)
+                        small_map_get(fields, "text").and_then(serde_json::Value::as_str)
                     }
                     _ => None,
                 })
@@ -5092,15 +5287,15 @@ pub(crate) fn continue_final_message(
 }
 
 /// Render the chat, and say whether the prompt continues the final message
-/// (see [`render_continuing_final_message`]). A vector the caller handed
-/// over, or one a rewrite of the messages built, goes to the template as
-/// objects that own their JSON ([`OwnedMessage`]); a borrowed slice is
-/// converted whole.
+/// (see [`render_continuing_final_message`]). An owned vector goes as
+/// [`OwnedMessage`] objects (or hashed maps above [`OWNED_MAP_LINEAR_MAX`]
+/// under [`WideOwnedMessage::Hashed`]); a borrowed slice is converted whole.
 fn render_chat_template(
     env: &Environment<'_>,
     messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    wide: WideOwnedMessage,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
         return render_continuing_final_message(env, &messages, params, output_len);
@@ -5111,7 +5306,10 @@ fn render_chat_template(
             let input_bytes = estimate_messages_bytes(&messages);
             render_values_sized(
                 env,
-                messages.into_iter().map(OwnedMessage::value).collect(),
+                messages
+                    .into_iter()
+                    .map(|m| OwnedMessage::value(m, wide))
+                    .collect(),
                 params,
                 output_len,
                 input_bytes,
@@ -5189,8 +5387,23 @@ fn render_messages<'a>(
     )
 }
 
-/// Maximum key count stored inline in [`OwnedMap`] before falling back to a hashed map.
+/// Maximum key count an [`OwnedMap`] keeps in a scanned slice. Wider maps,
+/// and wider owned messages under [`WideOwnedMessage::Hashed`], fall back to
+/// `Value::from_serialize` for hashed key lookup.
 const OWNED_MAP_LINEAR_MAX: usize = 16;
+
+/// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] reach the template: [`OwnedMessage`]
+/// skips unread fields but scans keys linearly, while `Value::from_serialize` hashes every field.
+/// `HuggingFaceTokenizer` and marked `TiktokenTokenizer` `_and_controls` pass `Lazy`, other
+/// Tiktoken entries `Hashed`, and `Renderer::KimiK25Tools` takes `Hashed` whatever it is passed;
+/// rewrites in `render_with_continuation` (and `TemplateInputs` on `Renderer::Jinja`) set `Lazy`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WideOwnedMessage {
+    /// Wrap the message lazily in [`OwnedMessage`].
+    Lazy,
+    /// Convert messages wider than [`OWNED_MAP_LINEAR_MAX`] with `Value::from_serialize`.
+    Hashed,
+}
 
 /// Compact JSON object preserving insertion order without hashing.
 struct OwnedMap(Box<[(Value, Value)]>);
@@ -5268,24 +5481,53 @@ fn json_to_value(json: &JsonValue) -> Value {
     }
 }
 
+/// Maximum field count of a message whose lazy value slots live inline in
+/// [`OwnedMessage`] (`[OnceLock<Value>; 2]`) rather than in its boxed slice.
+const OWNED_MESSAGE_INLINE_MAX: usize = 2;
+
 /// One chat message handed to the template as a map that owns its JSON and
 /// converts a field at its first read, so a message the caller hands over
 /// is not copied into a map of the template engine: a template reads two or
 /// three fields of a message and the rest is never converted. It reads as
 /// the converted map does: the same keys in the same order, the same values.
-struct OwnedMessage {
+struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     fields: serde_json::Map<String, JsonValue>,
-    values: Box<[OnceLock<Value>]>,
+    values: S,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNED_MESSAGE_INLINE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_BOXED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_HASHED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl OwnedMessage {
-    fn value(message: JsonValue) -> Value {
+    fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
+            JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                #[cfg(test)]
+                OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
+                Value::from_object(OwnedMessage::new(
+                    fields,
+                    [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+                ))
+            }
+            JsonValue::Object(fields)
+                if matches!(wide, WideOwnedMessage::Hashed)
+                    && fields.len() > OWNED_MAP_LINEAR_MAX =>
+            {
+                #[cfg(test)]
+                OWNED_MESSAGE_HASHED_CALLS.with(|c| c.set(c.get() + 1));
+                Value::from_serialize(&fields)
+            }
             JsonValue::Object(fields) => {
-                let values = iter::repeat_with(OnceLock::new)
+                #[cfg(test)]
+                OWNED_MESSAGE_BOXED_CALLS.with(|c| c.set(c.get() + 1));
+                let values: Box<[OnceLock<Value>]> = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
-                Value::from_object(Self { fields, values })
+                Value::from_object(Self::new(fields, values))
             }
             other => json_to_value(&other),
         }
@@ -5293,6 +5535,18 @@ impl OwnedMessage {
 
     fn convert(json: &JsonValue) -> Value {
         json_to_value(json)
+    }
+}
+
+impl<S: AsRef<[OnceLock<Value>]>> OwnedMessage<S> {
+    fn new(fields: serde_json::Map<String, JsonValue>, values: S) -> Self {
+        assert!(
+            values.as_ref().len() >= fields.len(),
+            "OwnedMessage slot storage ({}) shorter than fields ({})",
+            values.as_ref().len(),
+            fields.len()
+        );
+        Self { fields, values }
     }
 
     fn field(&self, key: &str) -> Option<Value> {
@@ -5302,20 +5556,20 @@ impl OwnedMessage {
             .enumerate()
             .find(|(_, (name, _))| name.as_str() == key)?;
         Some(
-            self.values[index]
-                .get_or_init(|| Self::convert(json))
+            self.values.as_ref()[index]
+                .get_or_init(|| OwnedMessage::convert(json))
                 .clone(),
         )
     }
 }
 
-impl std::fmt::Debug for OwnedMessage {
+impl<S> std::fmt::Debug for OwnedMessage<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&Value::from_serialize(&self.fields), f)
     }
 }
 
-impl Object for OwnedMessage {
+impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessage<S> {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
@@ -5337,11 +5591,11 @@ impl Object for OwnedMessage {
             Box::new(
                 this.fields
                     .iter()
-                    .zip(this.values.iter())
+                    .zip(this.values.as_ref()[..this.fields.len()].iter())
                     .map(|((name, json), cell)| {
                         (
                             Value::from(name.as_str()),
-                            cell.get_or_init(|| Self::convert(json)).clone(),
+                            cell.get_or_init(|| OwnedMessage::convert(json)).clone(),
                         )
                     }),
             )
@@ -5626,8 +5880,11 @@ pub(crate) fn string_content_as_text_parts(
 /// engine joins a result's text parts back into one string, so a string it
 /// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
-    match message.get("content") {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let tool = small_map_get(fields, "role").and_then(serde_json::Value::as_str) == Some("tool");
+    match small_map_get(fields, "content") {
         Some(serde_json::Value::String(_)) => !tool,
         Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
         _ => false,
@@ -5636,8 +5893,11 @@ fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
 
 /// Whether a content part is a text part with its text.
 fn is_text_part(part: &serde_json::Value) -> bool {
-    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
-        && part.get("text").is_some_and(serde_json::Value::is_string)
+    let Some(fields) = part.as_object() else {
+        return false;
+    };
+    small_map_get(fields, "type").and_then(serde_json::Value::as_str) == Some("text")
+        && small_map_get(fields, "text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
@@ -5649,14 +5909,19 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         if !needs_text_part_wrap(message) {
             continue;
         }
-        let Some(content) = message.get_mut("content") else {
+        let Some(content) = message
+            .as_object_mut()
+            .and_then(|fields| small_map_get_mut(fields, "content"))
+        else {
             continue;
         };
         *content = match content.take() {
             serde_json::Value::Array(parts) => serde_json::Value::String(
                 parts
                     .iter()
-                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .filter_map(|part| {
+                        small_map_get(part.as_object()?, "text").and_then(serde_json::Value::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
@@ -5696,8 +5961,14 @@ impl ChatTemplateProcessor {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        render_chat_template(&self.env, Cow::Borrowed(messages), params, &self.output_len)
-            .map(|(prompt, _)| prompt)
+        render_chat_template(
+            &self.env,
+            Cow::Borrowed(messages),
+            params,
+            &self.output_len,
+            WideOwnedMessage::Lazy,
+        )
+        .map(|(prompt, _)| prompt)
     }
 }
 
@@ -6260,21 +6531,22 @@ impl ChatTemplateState {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        self.apply_messages(Cow::Borrowed(messages), params)
+        self.apply_messages(Cow::Borrowed(messages), params, WideOwnedMessage::Lazy)
     }
 
-    /// [`Self::apply_with_continuation`] on messages the caller may hand
-    /// over: a vector it owns is shaped where it stands and goes to the
-    /// template as objects that own their JSON, so no message is copied; a
-    /// borrowed slice renders as [`Self::apply_with_continuation`] does.
+    /// [`Self::apply_with_continuation`] on messages the caller may hand over: an
+    /// owned vector is shaped in place and wrapped per [`WideOwnedMessage`]
+    /// (`Lazy` avoids copying unread fields; `Hashed` converts wide messages
+    /// whole); a borrowed slice renders as [`Self::apply_with_continuation`] does.
     pub(crate) fn apply_messages(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
         self.template_for(&params)
-            .render_with_continuation(messages, params, switch)
+            .render_with_continuation(messages, params, switch, wide)
     }
 
     /// The template a request renders through (see
@@ -6332,6 +6604,7 @@ impl ChatTemplateState {
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         switch: Option<bool>,
+        mut wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -6357,6 +6630,16 @@ impl ChatTemplateState {
             .marked
             .then(|| PreserveMarks(PRESERVE_MARKS.with(|f| f.replace(true))));
 
+        fn apply_message_rewrite(
+            messages: &mut Cow<'_, [JsonValue]>,
+            wide: &mut WideOwnedMessage,
+            rewrite: impl FnOnce(&mut Cow<'_, [JsonValue]>) -> bool,
+        ) {
+            if rewrite(messages) {
+                *wide = WideOwnedMessage::Lazy;
+            }
+        }
+
         // The serving engine hands an "openai"-format template every message's string content
         // as a one-item text part list (`_parse_chat_message_content`: a `str`
         // becomes `[{"type": "text", "text": ...}]`, and in that format the
@@ -6368,10 +6651,15 @@ impl ChatTemplateState {
         // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
         // borrowed ones are copied first, and only when one needs the rewrite.
-        if self.content_format == ChatTemplateContentFormat::OpenAI
-            && messages.iter().any(needs_text_part_wrap)
-        {
-            wrap_string_content_in_place(messages.to_mut());
+        if self.content_format == ChatTemplateContentFormat::OpenAI {
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if msgs.iter().any(needs_text_part_wrap) {
+                    wrap_string_content_in_place(msgs.to_mut());
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // A template without a `root` branch (the MiniMax templates before
@@ -6383,18 +6671,28 @@ impl ChatTemplateState {
         // Before the developer step, so a developer message merged next
         // comes after the root's text.
         if !self.root_role_supported {
-            if let Some(rewritten) = root_messages_as_system(&messages) {
-                messages = Cow::Owned(rewritten);
-            }
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if let Some(rewritten) = root_messages_as_system(msgs) {
+                    *msgs = Cow::Owned(rewritten);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // A template without a `developer` branch renders nothing for a
         // developer message; the engine's renderer hands such a template the message
         // as a system message, and so does this one (`tools` on it dropped).
         if !self.developer_role_supported {
-            if let Some(rewritten) = developer_messages_as_system(&messages) {
-                messages = Cow::Owned(rewritten);
-            }
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if let Some(rewritten) = developer_messages_as_system(msgs) {
+                    *msgs = Cow::Owned(rewritten);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // Apply the thinking preference under the template's own toggle key
@@ -6417,11 +6715,11 @@ impl ChatTemplateState {
                     thinking: None,
                     ..params
                 };
-                return render_chat_template(env, messages, params, &self.output_len);
+                return render_chat_template(env, messages, params, &self.output_len, wide);
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len)
+        render_chat_template(env, messages, params, &self.output_len, wide)
     }
 
     /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis

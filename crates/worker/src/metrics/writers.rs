@@ -982,6 +982,11 @@ impl Metrics {
     /// An `increment(0)` creates a series and leaves an existing one alone, so a worker added again
     /// keeps its counts.
     pub fn init_kv_event_series(worker_url: &str) {
+        Self::init_kv_event_counters(worker_url);
+        gauge!("smg_kv_event_degraded_ranks", "worker" => intern_string(worker_url)).set(0.0);
+    }
+
+    pub(crate) fn init_kv_event_counters(worker_url: &str) {
         let worker = intern_string(worker_url);
         for outcome in [
             "replay_requested",
@@ -1028,9 +1033,7 @@ impl Metrics {
             .increment(0);
         counter!("smg_kv_event_cap_refused_stores_total", "worker" => Arc::clone(&worker))
             .increment(0);
-        counter!("smg_kv_event_cap_refused_blocks_total", "worker" => Arc::clone(&worker))
-            .increment(0);
-        gauge!("smg_kv_event_degraded_ranks", "worker" => worker).set(0.0);
+        counter!("smg_kv_event_cap_refused_blocks_total", "worker" => worker).increment(0);
     }
 
     /// Record a KV event subscription failure: a failed task, or a row the
@@ -1070,6 +1073,10 @@ impl Metrics {
             "error" => error
         )
         .increment(1);
+    }
+
+    pub(crate) fn kv_events_unavailable_gauge(worker_url: &str) -> metrics::Gauge {
+        gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
     }
 
     /// Set whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a latched

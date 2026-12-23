@@ -4,14 +4,19 @@ impl ChainIndex {
     /// Scores every worker by how many leading blocks of the request it holds; with `early_exit`,
     /// scores 1 for each worker holding the first block.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
+        let Some(first) = content_hashes.first() else {
+            return OverlapScores::default();
+        };
+        let Some(entry) = self.head_entry(first.0) else {
+            return OverlapScores::default();
+        };
         let mut out = OverlapScores::default();
-        self.score_into(
+        self.walk_from(
+            entry,
             content_hashes,
             |content| content.0,
             early_exit,
-            |worker, score| {
-                out.scores.insert(worker, score);
-            },
+            &mut Scored(&mut out.scores),
         );
         out
     }
@@ -33,9 +38,8 @@ impl ChainIndex {
         }
     }
 
-    /// Of the score the cap cuts, as many workers as fit are drawn without replacement by `below`,
-    /// asked once per drawn slot for a value under the remaining tie count (`count`, `count - 1`,
-    /// …; at least two), and never called otherwise; an answer at or past it reads as the last.
+    /// Of the score the cap cuts, as many workers as fit are drawn by `below`, asked for a value
+    /// under its argument (at least two); an answer at or past it reads as the last.
     pub fn deepest_into<T>(
         &self,
         content_hashes: &[T],
@@ -63,6 +67,7 @@ impl ChainIndex {
             groups: [Group::NONE, Group::NONE],
             cut: 0,
             coming: 1,
+            seen: 0,
         };
         let walked = self.walk_from(entry, content_hashes, hash_of, false, &mut deepest);
         deepest.finish();
@@ -173,14 +178,17 @@ impl ChainIndex {
                 if matched == 0 {
                     break;
                 }
-                if position == 0 && early_exit {
-                    alive = held;
-                    for &entry in &partial[..partials] {
-                        let worker = entry as u32;
-                        alive[(worker / 64) as usize] |= 1u64 << (worker % 64);
+                if position == 0 {
+                    holders.reserve(&held[..words], partials);
+                    if early_exit {
+                        alive = held;
+                        for &entry in &partial[..partials] {
+                            let worker = entry as u32;
+                            alive[(worker / 64) as usize] |= 1u64 << (worker % 64);
+                        }
+                        emit(&alive[..words], 1, holders);
+                        return walked;
                     }
-                    emit(&alive[..words], 1, holders);
-                    return walked;
                 }
                 // A split cuts a run before it makes the holders that reach the cut whole, so the
                 // stretch may be the whole run.
@@ -235,8 +243,18 @@ impl ChainIndex {
 
 /// Every word of one score comes before the next score or the next single worker.
 trait Holders {
+    #[inline(always)]
+    fn reserve(&mut self, _held: &[u64], _partials: usize) {}
     fn word(&mut self, index: usize, word: u64, score: u32);
     fn one(&mut self, worker: u32, score: u32);
+    #[inline(always)]
+    fn words(&mut self, alive: &[u64], score: u32) {
+        for (index, &word) in alive.iter().enumerate() {
+            if word != 0 {
+                self.word(index, word, score);
+            }
+        }
+    }
 }
 
 struct Each<F>(F);
@@ -257,15 +275,66 @@ impl<F: FnMut(u32, u32)> Holders for Each<F> {
     }
 }
 
+/// Pre-sizes `find_matches`'s score map once from the first confirmed run's holders.
+struct Scored<'a>(&'a mut FxHashMap<u32, u32>);
+
+#[cold]
+#[inline(never)]
+fn reserve_first(scores: &mut FxHashMap<u32, u32>, held: &[u64], partials: usize) {
+    let mut total = partials;
+    for &word in held {
+        if word != 0 {
+            total += word.count_ones() as usize;
+        }
+    }
+    scores.reserve(total);
+}
+
+impl Holders for Scored<'_> {
+    #[inline]
+    fn reserve(&mut self, held: &[u64], partials: usize) {
+        let mut seen = partials;
+        for &word in held {
+            if word != 0 {
+                if seen != 0 || !word.is_power_of_two() {
+                    reserve_first(self.0, held, partials);
+                    return;
+                }
+                seen = 1;
+            }
+        }
+        if partials >= 4 {
+            reserve_first(self.0, &[], partials);
+        }
+    }
+
+    #[inline(never)]
+    fn word(&mut self, index: usize, word: u64, score: u32) {
+        Each(|worker, s| {
+            self.0.insert(worker, s);
+        })
+        .word(index, word, score);
+    }
+
+    #[inline(never)]
+    fn one(&mut self, worker: u32, score: u32) {
+        self.0.insert(worker, score);
+    }
+
+    #[inline]
+    fn words(&mut self, alive: &[u64], score: u32) {
+        Each(|worker, s| {
+            self.0.insert(worker, s);
+        })
+        .words(alive, score);
+    }
+}
+
 fn emit(alive: &[u64], score: u32, holders: &mut impl Holders) {
     if score == 0 {
         return;
     }
-    for (index, &word) in alive.iter().enumerate() {
-        if word != 0 {
-            holders.word(index, word, score);
-        }
-    }
+    holders.words(alive, score);
 }
 
 struct Group {
@@ -290,14 +359,6 @@ impl Group {
         self.count = 0;
         self.mask = 0;
         self.ones = [0; MAX_WORDS];
-    }
-
-    fn add_one(&mut self, worker: u32) {
-        let (i, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
-        let w = self.words[i] & 0u64.wrapping_sub(u64::from(self.mask & (1 << i) != 0));
-        (self.mask, self.words[i]) = (self.mask | (1 << i), w | bit);
-        let add = u32::from(w & bit == 0);
-        (self.ones[i], self.count) = (self.ones[i] + add as u8, self.count + add);
     }
 
     #[inline]
@@ -407,9 +468,16 @@ struct Deepest<'a, B> {
     groups: [Group; 2],
     cut: u8,
     coming: u8,
+    seen: u32,
 }
 
 impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
+    fn floor(&self) -> (u32, u32) {
+        let least = self.kept.iter().map(|kept| kept.1).min().unwrap_or(0);
+        let holders = self.kept.iter().filter(|kept| kept.1 == least).count();
+        (least, holders as u32)
+    }
+
     fn draw(&mut self, under: u32) -> u32 {
         if under < 2 {
             return 0;
@@ -418,20 +486,38 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
     }
 
     fn push(&mut self, worker: u32, score: u32) {
-        let cut = &mut self.groups[self.cut as usize];
-        if cut.count != 0 && score <= cut.score {
-            (score == cut.score).then(|| cut.add_one(worker));
+        if self.kept.len() < self.cap {
+            self.kept.push((worker, score));
+            if self.kept.len() == self.cap {
+                self.groups[self.cut as usize].clear();
+                self.seen = self.floor().1;
+            }
             return;
         }
-        self.kept.push((worker, score));
-        if self.kept.len() == self.cap {
-            let least = self.kept.iter().map(|kept| kept.1).min().unwrap_or(0);
-            cut.clear();
-            cut.score = least;
-            self.kept.retain(|&(w, s)| {
-                (s == least).then(|| cut.add_one(w));
-                s > least
-            });
+        let (least, holders) = self.floor();
+        if score < least {
+            return;
+        }
+        let gives = if score == least {
+            self.seen += 1;
+            let at = self.draw(self.seen);
+            if at >= holders {
+                return;
+            }
+            at
+        } else {
+            self.draw(holders)
+        };
+        let place = self
+            .kept
+            .iter_mut()
+            .filter(|kept| kept.1 == least)
+            .nth(gives as usize);
+        if let Some(place) = place {
+            *place = (worker, score);
+        }
+        if score > least && holders == 1 {
+            self.seen = self.floor().1;
         }
     }
 
@@ -442,15 +528,19 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             return;
         }
         let score = self.groups[coming].score;
-        let cut = &self.groups[self.cut as usize];
-        if cut.count != 0 && score < cut.score {
-            self.groups[coming].clear();
-            return;
-        }
-        let (mut above, mut level) = (0usize, cut.count != 0 && score == cut.score);
+        debug_assert!(
+            self.groups[self.cut as usize].count == 0
+                || self.groups[self.cut as usize].score < score,
+            "the scores of whole words come ascending"
+        );
+        let (mut above, mut level) = (0usize, false);
         for kept in self.kept.iter() {
             above += usize::from(kept.1 > score);
             level |= kept.1 == score;
+        }
+        if above >= self.cap {
+            self.groups[coming].clear();
+            return;
         }
         if !level && above + coming_count as usize >= self.cap {
             self.kept.retain(|kept| kept.1 > score);

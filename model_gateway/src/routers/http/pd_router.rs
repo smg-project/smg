@@ -925,6 +925,7 @@ impl PDRouter {
                     // where an engine stands the selection states the body's own id in its place.
                     rid: rid_key.as_deref(),
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried_before,
                     hold: None,
@@ -965,7 +966,7 @@ impl PDRouter {
             decode.redacted_url()
         );
 
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) =
             overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
                 .or_else(|| {
@@ -1167,6 +1168,7 @@ impl PDRouter {
                     rid_key: rid_key.as_deref(),
                     rid: own_id,
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
                     hold: None,
@@ -2550,6 +2552,10 @@ impl PDRouter {
         self.policy_registry.pair_needs_request_text()
     }
 
+    fn count_tokens_needs_request_text(&self) -> bool {
+        self.policies_need_request_text() || self.policy_registry.single_needs_prompt_size()
+    }
+
     fn count_tokens_routing_text(
         body: CountMessageTokensRequest,
         policies_need_text: bool,
@@ -3538,7 +3544,7 @@ impl RouterTrait for PDRouter {
         let mut hold = placement::RequestHold::default();
         let (placed, body) = loop {
             let (request_text, kept) =
-                Self::count_tokens_routing_text(body, self.policies_need_request_text());
+                Self::count_tokens_routing_text(body, self.count_tokens_needs_request_text());
             let selected = placement::select_single(
                 &self.worker_registry,
                 &self.policy_registry,
@@ -3552,6 +3558,7 @@ impl RouterTrait for PDRouter {
                     rid_key: None,
                     rid: None,
                     cache_namespace: None,
+                    prefill_image_prefix: None,
                     candidate_filter: None,
                     tried: &[],
                     hold: Some(&hold),
@@ -3587,6 +3594,7 @@ impl RouterTrait for PDRouter {
                         Some(placement::classify_miss(
                             miss,
                             prefills.as_slice(),
+                            prefills.summary(),
                             model_id,
                             false,
                         ))
@@ -3601,6 +3609,15 @@ impl RouterTrait for PDRouter {
                             model_id,
                             refusal,
                         ),
+                        Some(placement::MissVerdict::AllOverloaded(Some(block))) => {
+                            let mut resp = error::create_error(
+                                block.status(),
+                                "no_prefill_servers",
+                                "No available prefill servers to count tokens",
+                            );
+                            resp.headers_mut().extend(block.headers().iter().cloned());
+                            resp
+                        }
                         _ => error::service_unavailable(
                             "no_prefill_servers",
                             "No available prefill servers to count tokens",
@@ -3615,7 +3632,7 @@ impl RouterTrait for PDRouter {
         if let Some(response) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(
                 "PDRouter::route_messages_count_tokens",
@@ -6357,7 +6374,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_count_beside_quiet_sides_is_placed_with_no_text_under_either_kind() {
+    async fn a_count_beside_quiet_sides_reads_text_only_where_its_single_binding_sizes_prompts() {
         use smg_grand_central::document::AppliedSpec;
 
         use crate::{
@@ -6393,7 +6410,9 @@ mod tests {
             }))
             .expect("valid count_tokens request")
         };
-        for (kind, policies) in [("classic", classic), ("engine", engine)] {
+        for (kind, policies, count_reads_text) in
+            [("classic", classic, false), ("engine", engine, true)]
+        {
             for side in [Side::Prefill, Side::Decode] {
                 policies.set_side_policy(side, &PolicyConfig::RoundRobin);
             }
@@ -6401,9 +6420,17 @@ mod tests {
                 policy_registry: Arc::new(policies),
                 ..create_test_pd_router()
             };
-            let reads = router.policies_need_request_text();
+            assert!(
+                !router.policies_need_request_text(),
+                "{kind}: the two sides read no text"
+            );
+            let reads = router.count_tokens_needs_request_text();
             let (text, _) = PDRouter::count_tokens_routing_text(body(), reads);
-            assert!(text.is_none(), "{kind}: the two sides read no text");
+            assert_eq!(
+                text.is_some(),
+                count_reads_text,
+                "{kind}: count_tokens text rendering matches single cache-aware prompt_size need"
+            );
 
             let (busy_url, busy_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
             let (idle_url, idle_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
@@ -6428,6 +6455,190 @@ mod tests {
             });
             assert_eq!(arrived, [0, 1], "{kind}: the worker that holds less");
         }
+    }
+
+    #[tokio::test]
+    async fn a_count_behind_a_text_free_pair_honors_single_smallest_first_ordering() {
+        use std::{cell::Cell, time::Duration};
+
+        use smg_grand_central::{document::PolicySpec, engine::AdmissionResult};
+
+        use crate::{
+            config::types::RoutingKeyOverrideConfig, routers::common::placement::hold::engine_under,
+        };
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        async fn holding_count_stub() -> (
+            String,
+            Arc<parking_lot::Mutex<Vec<String>>>,
+            Arc<tokio::sync::Notify>,
+        ) {
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let let_go = Arc::new(tokio::sync::Notify::new());
+            let (recorded, gate) = (Arc::clone(&seen), Arc::clone(&let_go));
+            let answer = move |body: Bytes| {
+                let (recorded, gate) = (Arc::clone(&recorded), Arc::clone(&gate));
+                async move {
+                    let asked: Value = serde_json::from_slice(&body).expect("count request");
+                    let content = asked["messages"][0]["content"]
+                        .as_str()
+                        .expect("user message text")
+                        .to_owned();
+                    recorded.lock().push(content);
+                    gate.notified().await;
+                    (
+                        [(CONTENT_TYPE, "application/json")],
+                        r#"{"input_tokens":42}"#,
+                    )
+                }
+            };
+            let app =
+                axum::Router::new().route("/v1/messages/count_tokens", axum::routing::post(answer));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("stub serves");
+            });
+            (format!("http://{addr}"), seen, let_go)
+        }
+
+        async fn until<S: std::fmt::Debug>(
+            what: &str,
+            mut state: impl FnMut() -> S,
+            mut ready: impl FnMut(&S) -> bool,
+        ) {
+            let wait = async {
+                while !ready(&state()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .is_err()
+            {
+                panic!("timed out waiting for {what}: state={:?}", state());
+            }
+        }
+
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "tenants": { "*": { "max_priority": 100 } },
+            "profiles": { "default": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "gate": {
+                    "load_limits": {
+                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{
+                            "priority": 0,
+                            "size": 8,
+                            "timeout_ms": 60_000,
+                            "starvation_threshold_ms": 50_000,
+                            "order": "smallest-first"
+                        }]
+                    }
+                }
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" }
+                },
+                { "match": { "model": "*" }, "profile": "default", "admission": "gate" }
+            ]
+        }))
+        .expect("mixed pd-pair and smallest-first single spec");
+
+        let (prefill_url, seen, let_go) = holding_count_stub().await;
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = PDRouter {
+            policy_registry: Arc::new(policies),
+            ..create_test_pd_router()
+        };
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(create_test_worker(
+                prefill_url,
+                WorkerType::Prefill,
+                true,
+            )));
+        let engine = engine_under(&router.worker_registry, &spec);
+        router.policy_registry.set_engine(engine);
+        tokio::task::yield_now().await;
+
+        assert!(
+            !router.policies_need_request_text(),
+            "dual dispatch keeps pair text needs false"
+        );
+
+        let count = |content: &str| {
+            let router = &router;
+            let body: CountMessageTokensRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": content}],
+            }))
+            .expect("valid count_tokens request");
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            async move {
+                let response = router
+                    .route_messages_count_tokens(None, &tenant, body, UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+        let counted = || {
+            let (mut passed, mut held) = (0_u64, 0_u64);
+            engine.admission_counts(|c| match c.result {
+                AdmissionResult::Passed => passed += c.count,
+                AdmissionResult::Held => held += c.count,
+                _ => {}
+            });
+            (passed, held)
+        };
+        let at_worker = || seen.lock().len();
+        let large_prompt = "w".repeat(400);
+        let stage = Cell::new(0_u8);
+
+        let ahead = count("ahead");
+        let large = async {
+            until("ahead at worker", || stage.get(), |&s| s >= 1).await;
+            count(&large_prompt).await;
+        };
+        let small = async {
+            until("large held", || stage.get(), |&s| s >= 2).await;
+            count("small").await;
+        };
+        let steps = async {
+            until("ahead at worker", at_worker, |&n| n == 1).await;
+            stage.set(1);
+            until("large held", counted, |&c| c == (1, 1)).await;
+            stage.set(2);
+            until("small held", counted, |&c| c == (1, 2)).await;
+            let_go.notify_one();
+            until("second count at worker", at_worker, |&n| n == 2).await;
+            let_go.notify_one();
+            until("third count at worker", at_worker, |&n| n == 3).await;
+            let_go.notify_one();
+        };
+        tokio::join!(ahead, large, small, steps);
+
+        assert_eq!(
+            *seen.lock(),
+            vec!["ahead".to_owned(), "small".to_owned(), large_prompt]
+        );
     }
 
     #[tokio::test]
@@ -11935,44 +12146,68 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_for_a_role_that_is_down_is_marked_and_written_at_warn_within_the_allowance()
     {
+        use std::time::Duration;
+
         let errors = Arc::new(AtomicUsize::new(0));
         let refusal_lines = Arc::new(AtomicUsize::new(0));
         let _subscriber = test_subscriber(RefusalLineCounter {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let clock = placement::tests::refusal_log_clock();
         let router = create_test_pd_router();
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
+        let send = || {
+            let (router, tenant) = (&router, &tenant);
+            async move {
+                let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .expect("valid chat request");
+                let response = router
+                    .route_chat(None, tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    placement::NO_AVAILABLE_WORKERS_CODE
+                );
+                assert!(
+                    response.extensions().get::<ReportedRefusal>().is_some(),
+                    "the refusal is marked as reported, so the access log keeps quiet"
+                );
+            }
+        };
 
         let refusals = 5 * allowance;
         for _ in 0..refusals {
-            let chat: ChatCompletionRequest = serde_json::from_value(json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-            }))
-            .expect("valid chat request");
-            let response = router
-                .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
-                .await;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                error::extract_error_code_from_response(&response),
-                placement::NO_AVAILABLE_WORKERS_CODE
-            );
-            assert!(
-                response.extensions().get::<ReportedRefusal>().is_some(),
-                "the refusal is marked as reported, so the access log keeps quiet"
-            );
+            send().await;
         }
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance,
+            "{refusals} refusals inside one second write {allowance} lines"
+        );
+        clock.advance(placement::REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+        send().await;
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance,
+            "the allowance stays spent until the second ends"
+        );
+        clock.advance(Duration::from_millis(1));
+        send().await;
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance + 1,
+            "a new second opens a fresh allowance"
+        );
         assert_eq!(
             errors.load(Ordering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
-        );
-        assert!(
-            refusal_lines.load(Ordering::Relaxed) <= allowance,
-            "{refusals} refusals inside one second write at most {allowance} lines"
         );
     }
 
@@ -11984,6 +12219,7 @@ mod tests {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let _clock = placement::tests::refusal_log_clock();
         let router = pair_router_under(
             false,
             "http://127.0.0.1:9".to_string(),

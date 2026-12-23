@@ -33,7 +33,11 @@ impl<G: Generation> Objects<G> {
             (MembershipChange::Removed { id }, None) => {
                 let mut before = self.row_before(id);
                 let told = || store.follow_landed(at, epoch, change, None, before.as_mut());
-                leave_whole(store, &self.leaving, id, told, || self.end(id))
+                let landed = leave_whole(store, &self.leaving, id, told, || self.end(id));
+                if landed {
+                    self.resume_followed_overload_locked(store);
+                }
+                landed
             }
             (change, Some(mut row)) => {
                 let in_place = matches!(
@@ -70,13 +74,16 @@ impl<G: Generation> Objects<G> {
                     self.leaving.fetch_add(1, Release);
                 }
                 let landed = store.follow_landed(at, epoch, change, told, before.as_mut());
+                let resumed = landed && self.mark_followed_live();
                 if landed {
                     self.put(&row, built, old);
                 }
                 if next_life {
                     self.leaving.fetch_sub(1, Release);
                 }
-                if landed {
+                if resumed {
+                    self.reconcile_followed_overload(store, true);
+                } else if landed {
                     self.copy_status(store, row.id);
                 }
                 landed
@@ -94,12 +101,18 @@ impl<G: Generation> Objects<G> {
             ) => {
                 let models = store.journals().then(|| self.served_by(id)).flatten();
                 let landed = store.status_followed(at, epoch, id, from, (to, overloaded), models);
-                if landed {
+                if landed && !self.resume_followed_overload_locked(store) {
                     self.copy_status(store, id);
                 }
                 landed
             }
-            (change, None) => store.follow_landed(at, epoch, change, None, None),
+            (change, None) => {
+                let landed = store.follow_landed(at, epoch, change, None, None);
+                if landed {
+                    self.resume_followed_overload_locked(store);
+                }
+                landed
+            }
         }
     }
 
@@ -127,6 +140,7 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn watch_from(&self, store: &MemoryStore, mut cut: StoreCheckpoint) -> bool {
         let _turn = self.turn.lock();
+        self.follow_overload();
         for row in &mut cut.rows {
             self.keep_admitted(row);
         }

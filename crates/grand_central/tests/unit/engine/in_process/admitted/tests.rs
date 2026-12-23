@@ -49,6 +49,7 @@ mod ended;
 mod fleet;
 mod labels;
 mod limits;
+mod request_terms;
 mod sent_counts;
 mod shared;
 mod told;
@@ -322,7 +323,12 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let engine = hosted(&admitted);
     let prefills = side("prefill", WorkerType::Prefill, 8);
     let decodes = side("decode", WorkerType::Decode, 8);
-    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let published = [&prefills, &decodes].map(|list| {
+        PublishedList::with_summary(
+            Arc::clone(list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+        )
+    });
     let all: Vec<u32> = (0..8).collect();
     let classes = PartnerClasses::number(8, (0..8).map(|_| all.as_slice()));
     let written = || {
@@ -652,7 +658,9 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
         json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
@@ -706,7 +714,9 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
         || json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits());
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);

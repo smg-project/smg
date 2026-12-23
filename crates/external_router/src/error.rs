@@ -30,6 +30,7 @@ pub const HEADER_X_SMG_ERROR_CODE: &str = "X-SMG-Error-Code";
 pub const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 pub const HOLD_FULL_CODE: &str = "policy_hold_full";
 pub const HOLD_TIMEOUT_CODE: &str = "policy_hold_timeout";
+pub const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str = "worker_overload_protection_shed";
 
 /// Policy admission codes stay the same when a refusal block changes the status.
 pub fn is_admission_refusal(code: &str) -> bool {
@@ -41,6 +42,18 @@ pub fn is_admission_refusal(code: &str) -> bool {
 
 #[derive(Clone)]
 struct GatewayErrorCode(String);
+
+#[derive(Clone, Copy)]
+struct ClientFault;
+
+/// Marks a non-400 error response (such as 424 for an unknown MCP server label) as a client fault.
+pub fn mark_client_fault<B>(response: &mut Response<B>) {
+    response.extensions_mut().insert(ClientFault);
+}
+
+pub fn is_client_fault<B>(response: &Response<B>) -> bool {
+    response.extensions().get::<ClientFault>().is_some()
+}
 
 /// Attach the gateway error code to `response` as a local extension and, when it is a valid header
 /// value, as `X-SMG-Error-Code`.

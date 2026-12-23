@@ -12,6 +12,7 @@ fn shared() -> Shared {
             max_model_len: 8,
             matches_string_stops: false,
             processes_media: false,
+            reports_cache_hits: false,
         },
         false,
     )
@@ -161,7 +162,10 @@ impl RankLoads for TestState {
     fn rank_load_with_status(
         &self,
         _dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
+    ) -> Option<(
+        smg_grpc_client::common_proto::EngineLoad,
+        crate::load_report::Sample,
+    )> {
         None
     }
 

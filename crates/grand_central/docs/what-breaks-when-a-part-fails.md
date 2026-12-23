@@ -60,8 +60,11 @@ This table says what each section of this page means for such a gateway:
 - A gateway is not ready until its first worker list arrives from the controller, so a gateway started during an outage adds no capacity.
 - A gateway under a controller polls no worker's load, so its own engine decides with no load report.
 - The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
-- Such a gateway judges no worker overloaded, and runs no health check.
+- Such a gateway polls no load and runs no health check.
 - A worker's status there is the one that the controller's list last told.
+- While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's `overload.enabled` switch.
+- When the link ends, the gateway clears those copied overload flags so workers are not left shed through a controller outage.
+  It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 - So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
 - A request it decides by itself still tells the controller how it ended, while the link is open.
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
@@ -113,7 +116,9 @@ This table says what each section of this page means for such a gateway:
 - Its gateway then decides it by itself, and a [held request](#a-held-request) keeps waiting, as above.
 - With a worker registered for its model and none ready yet, the controller still refuses that request, as under a proven list.
 - A request for a model that still has no worker once the list is proven is refused then, at most 120 seconds after the controller becomes the leader.
-- The gateway answers it 503 with the code `no_available_workers` and a `Retry-After` header.
+- Where a gateway held workers for that model, a request held across the restart or arriving before reading the new list answers 503 with `no_available_workers` and `Retry-After`.
+- Under an `InferencePool` scope, it answers 503 `inference_pool_unavailable` with no `Retry-After` instead.
+- Where a gateway holds no worker for that model (never served, or after reading the new list), a request answers 404 `model_not_found` on most routes.
 - A request refused in this way was sent to no worker: a client that retries it does not run it twice.
 - A standby that copies the worker list avoids that wait: [The leader changes](#the-leader-changes) has its rules.
 - Without such a standby no setting shortens it.
@@ -229,12 +234,12 @@ A client's retry carries no mark, and counts as a second request.
 - A gateway that crashes reports no ends, so the controller still counts its requests in flight on their workers.
 - The controller notices a gateway whose host goes silent, closing no socket, within 10 seconds.
 - The controller pings a gateway after 5 seconds with no frame from it, and ends its session when no answer comes within 5 more.
-- A gateway gives its controller a name: the value of the environment variable `HOSTNAME`, a dash and the gateway's own port (`--port`).
+- A gateway gives its controller a name: under mutual TLS, its client certificate subject; otherwise the value of the environment variable `HOSTNAME`, a dash and the gateway's own port (`--port`).
 - The controller stops counting those requests 10 seconds after that stream of reports ended, unless a gateway connects again under that name within that time.
 - A gateway process that starts again under that name within that time has none of the old process's requests: at its first connection the controller stops counting those at once.
 - That time can run to 20 seconds where the controller has not yet closed an earlier stream of reports from that gateway.
 - A change of leader starts that time anew.
-- With no `HOSTNAME`, a gateway gets a new random name at each start, so the controller keeps counting the crashed process's requests for all of that time.
+- Without mutual TLS, with no `HOSTNAME`, a gateway gets a new random name at each start, so the controller keeps counting the crashed process's requests for all of that time.
   [Watch it](watch-it.md#under-a-controller) lists the other cases of a random name, and the log line that shows a gateway's name.
 - When the controller stops counting a gateway's requests, it also drops that gateway's held requests, and forgets which workers the gateway's own breakers shut out.
 

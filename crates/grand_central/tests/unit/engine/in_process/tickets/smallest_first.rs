@@ -8,10 +8,10 @@ const FITS: u32 = 8;
 fn entry(bands: (i32, i32), queue_order: QueueOrder) -> BandTerms {
     BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
-        reserved_share: 0.0,
+        limit_percent: 100,
         queue_order,
     }
 }
@@ -38,6 +38,7 @@ fn of_size(band: i32, seed: u64, tokens: u32) -> Asked<'static> {
     let part = Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     Asked {
         part,
@@ -164,7 +165,11 @@ fn a_tickets_size_is_its_tokens_left_to_prefill_where_its_part_states_them() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let left = |seed, tokens, uncached| Asked {
-        part: Part { tokens, uncached },
+        part: Part {
+            tokens,
+            uncached,
+            output: 0,
+        },
         ..asked(-100, seed)
     };
     let first = filed(&tickets, &spec, &large(-100, 1), now);
@@ -231,7 +236,11 @@ fn a_ticket_of_another_part_is_looked_at_behind_one_found_too_large() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let left = |seed, tokens, uncached| Asked {
-        part: Part { tokens, uncached },
+        part: Part {
+            tokens,
+            uncached,
+            output: 0,
+        },
         ..asked(-100, seed)
     };
     let long = filed(&tickets, &spec, &left(1, 8 * FITS, 1), now);
@@ -294,6 +303,7 @@ fn beyond_its_32_smallest_the_bands_earliest_ticket_is_tried() {
             let part = Part {
                 tokens: 8 * FITS,
                 uncached: 1,
+                output: 0,
             };
             let arrival = Asked {
                 part,
@@ -689,21 +699,188 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
     let first = filed(&tickets, &spec, &large(-100, 1), now + later);
     let second = filed(&tickets, &spec, &large(-100, 2), now);
     let small = filed(&tickets, &spec, &of_size(-100, 3, 2), now + later);
+    let ordered = |id| {
+        let file = tickets.file.lock();
+        file.tickets.get(&id).map(|ticket| ticket.ordered)
+    };
     let issued = |id| {
         let file = tickets.file.lock();
         file.tickets.get(&id).map(|ticket| ticket.issued)
     };
-    assert_eq!(issued(first), Some(now + later));
-    assert_eq!(issued(second), issued(first), "raised to the one ahead");
+    assert_eq!(ordered(first), Some(now + later));
+    assert_eq!(ordered(second), ordered(first), "raised to the one ahead");
+    assert_eq!(issued(second), Some(now), "original issue preserved");
+    tickets.give_up(first, &spec, now + later);
     let looked = looks(&spec);
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
-    for id in [first, second, small] {
-        assert_eq!(stands(&tickets, id), None, "both are starved together");
+    for id in [second, small] {
+        assert_eq!(
+            stands(&tickets, id),
+            None,
+            "head reached half timeout from its raised ordering instant"
+        );
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "none is starved");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "head has 498 ms of ordering age so small passes"
+    );
+}
+
+#[test]
+fn nobody_passes_a_ticket_that_waited_half_its_wait_with_no_threshold() {
+    let own = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 64,
+        queue_order: QueueOrder::SmallestFirst,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        entries: BandEntries::of([own]),
+        largest: Cell::new(FITS),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = filed(&tickets, &spec, &large(-100, 1), now);
+    let small = filed(&tickets, &spec, &of_size(-100, 2, 2), now);
+    let half = Duration::from_millis(500);
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + half);
+    assert_eq!(stands(&tickets, small), None, "at half timeout no passing");
+    assert_eq!(stands(&tickets, first), None, "head does not fit");
+
+    tickets.reported(&spec, now + half - Duration::from_millis(1));
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half timeout small passes even without starvation_threshold_ms"
+    );
+}
+
+#[test]
+fn a_turn_of_the_pass_that_leaves_a_ticket_not_filed_by_size_first_ends_it() {
+    let spec = smallest_first();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first_id = (2 << LeaseId::MINTED_UNDER) | 1;
+    let mid_id = (2 << LeaseId::MINTED_UNDER) | 5;
+    let first = filed(
+        &tickets,
+        &spec,
+        &Asked {
+            ticket: Some(first_id),
+            ..under_a_term(of_size(-100, 1, 2))
+        },
+        now,
+    );
+    let small_tail = filed(&tickets, &spec, &under_a_term(of_size(-100, 2, 3)), now);
+    let unfiled = filed(
+        &tickets,
+        &spec,
+        &Asked {
+            ticket: Some(mid_id),
+            ..under_a_term(of_size(-100, 3, 8))
+        },
+        now,
+    );
+    assert_eq!((first, unfiled), (first_id, mid_id));
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "smallest goes");
+    assert_eq!(
+        stands(&tickets, unfiled),
+        Some(Wait::Now),
+        "pass stops when unfiled ticket becomes first, so it goes by arrival"
+    );
+    assert_eq!(stands(&tickets, small_tail), None, "waits behind unfiled");
+}
+
+#[test]
+fn a_reversed_clock_keeps_original_start_for_starvation_and_wait() {
+    let upper = BandTerms {
+        bands: (-50, -50),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 64,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 100,
+    };
+    let lower = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 999,
+        queue_size: 64,
+        queue_order: QueueOrder::SmallestFirst,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        entries: BandEntries::of([upper, lower]),
+        largest: Cell::new(FITS),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let skew = Duration::from_millis(2);
+    let first = filed(&tickets, &spec, &large(-100, 1), now + skew);
+    let second = filed(&tickets, &spec, &of_size(-100, 2, 2), now);
+    tickets.give_up(first, &spec, now + skew);
+    let high = filed(
+        &tickets,
+        &spec,
+        &of_size(-50, 3, 2),
+        now + Duration::from_millis(10),
+    );
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + Duration::from_millis(999));
+    assert_eq!(
+        stands(&tickets, second),
+        Some(Wait::Now),
+        "999 ms threshold must fire before 1000 ms deadline despite 2 ms clock skew"
+    );
+    assert_eq!(stands(&tickets, high), None);
+
+    let spec = smallest_first();
+    spec.pool().sought.set((true, false));
+    let tickets = Tickets::default();
+    let first = filed(&tickets, &spec, &large(-100, 1), now + skew);
+    let second = filed(&tickets, &spec, &of_size(-100, 2, 2), now);
+    tickets.sought(second, spec.pool(), -100, now);
+    tickets.give_up(first, &spec, now + skew);
+    let waited = Duration::from_millis(300);
+    let at_turn = now + waited;
+    spec.pool().free.set(1);
+    tickets.reported(&spec, at_turn);
+    let passed = tickets.admit(
+        &Asked {
+            ticket: Some(second),
+            ..asked(-100, second)
+        },
+        spec.pool(),
+        &spec,
+        at_turn,
+    );
+    assert!(matches!(passed, Admitted::Passed { .. }));
+    assert_eq!(
+        spec.pool().carried.borrow().first().map(|c| c.waited),
+        Some(waited),
+        "smallest-first preemption wait budget uses original arrival"
+    );
 }

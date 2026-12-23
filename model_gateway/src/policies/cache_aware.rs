@@ -17,7 +17,7 @@ use arc_swap::ArcSwap;
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, ModelPlacements, ModelTrees, TenantId, TokenTree, Tree,
+    ContentHash, ModelPlacements, ModelTrees, SequenceHash, TenantId, TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -526,22 +526,10 @@ impl CacheAwarePolicy {
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
         if info.role == WorkerRole::Prefill {
-            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
-                let mut marked = tokens.to_vec();
-                for (offset, marker) in prefix.iter() {
-                    marked
-                        .get_mut(*offset..*offset + marker.len())?
-                        .copy_from_slice(marker);
-                }
-                Some(marked)
+            if let Ok(Some((marked, marker_len))) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                keyed_prefill_tokens(info.cache_namespace, tokens, prefix, page_size)
             }) {
-                return match info.cache_namespace {
-                    Some(namespace) => (
-                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
-                        CacheNamespace::token_marker_len(page_size),
-                    ),
-                    None => (Cow::Owned(marked), 0),
-                };
+                return (Cow::Owned(marked), marker_len);
             }
         }
         CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
@@ -962,15 +950,17 @@ struct OverlapCandidate {
     group_cap: Option<(u32, u32)>,
 }
 
+type ScoreScratch = (Vec<(u32, u32)>, Vec<SequenceHash>);
 thread_local! {
-    static OVERLAP_SCORES: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
+    static OVERLAP_SCORES: Cell<ScoreScratch> = const { Cell::new((Vec::new(), Vec::new())) };
 }
 
-struct ScoreBuf(Vec<(u32, u32)>);
+struct ScoreBuf(ScoreScratch);
 
 impl Drop for ScoreBuf {
     fn drop(&mut self) {
-        let _ = OVERLAP_SCORES.try_with(|s| (self.0.clear(), s.set(std::mem::take(&mut self.0))));
+        let (mut s, mut p) = std::mem::take(&mut self.0);
+        let _ = OVERLAP_SCORES.try_with(|c| (s.clear(), p.clear(), c.set((s, p))));
     }
 }
 
@@ -1287,6 +1277,31 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 }
 
 pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+pub(crate) fn keyed_prefill_tokens(
+    namespace: Option<CacheNamespace>,
+    tokens: &[u32],
+    prefix: &PrefillImagePrefix,
+    page_size: usize,
+) -> Option<(Vec<u32>, usize)> {
+    if prefix.is_empty() {
+        return None;
+    }
+    for (offset, marker) in prefix.iter() {
+        tokens.get(*offset..offset.checked_add(marker.len())?)?;
+    }
+    let (mut keyed, marker_len) = match namespace {
+        Some(namespace) => (
+            namespace.prefixed_tokens(tokens, page_size),
+            CacheNamespace::token_marker_len(page_size),
+        ),
+        None => (tokens.to_vec(), 0),
+    };
+    for (offset, marker) in prefix.iter() {
+        keyed[marker_len + *offset..marker_len + *offset + marker.len()].copy_from_slice(marker);
+    }
+    Some((keyed, marker_len))
+}
 
 tokio::task_local! {
     static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;
@@ -2560,22 +2575,22 @@ impl CacheAwarePolicy {
 
         let mut scores = ScoreBuf(OVERLAP_SCORES.try_with(Cell::take).unwrap_or_default());
         let started = Instant::now();
-        indexer.score_into(content_hashes, false, |w, s| scores.0.push((w, s)));
+        indexer.score_into(content_hashes, false, |w, s| scores.0 .0.push((w, s)));
         Metrics::record_kv_index_lookup(indexer.name(), started.elapsed().as_secs_f64());
-        if scores.0.is_empty() {
+        if scores.0 .0.is_empty() {
             return Vec::new();
         }
-        let (mut caps, h) = (Vec::new(), content_hashes);
-        indexer.cap_in((h, block_size, |c| c), &mut scores.0, |g| caps.push(g));
+        let (mut caps, h, bs, (s, p)) = (Vec::new(), content_hashes, block_size, &mut scores.0);
+        indexer.cap_in((h, bs, |c| c), (p, s), |g| caps.push(g));
         // The reuse count is read after both reads of the index by id: an id handed on since the
         // rows were read holds its new worker's blocks.
-        if scores.0.is_empty() || !table.rows().numbered(indexer) {
+        if s.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
         }
 
         let mut candidates = match gather {
-            Gather::TopGroup { cap } => Self::top_group(workers, table, &mut scores.0, cap, info),
-            Gather::All { cap } => Self::all_holders(workers, table, &scores.0, cap, info),
+            Gather::TopGroup { cap } => Self::top_group(workers, table, s, cap, info),
+            Gather::All { cap } => Self::all_holders(workers, table, s, cap, info),
         };
         for cap in &caps {
             let Some(idx) = table.candidate(cap.worker, workers) else {

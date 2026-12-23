@@ -35,7 +35,7 @@ A host's start has these steps.
    A host with no load monitor or no index says `None`.
    The call returns the engine, which lives as long as the process, and the engine's own task.
 2. **It spawns that task, once,** on a runtime of its choice, which needs its timer on.
-   The task does five things:
+   The task does six things:
 
    - it runs the upkeep once a second;
 
@@ -45,7 +45,9 @@ A host's start has these steps.
 
    - it tells each new load report to the policies that keep them;
 
-   - it fills the cells of the lists the host handed, ahead of their requests.
+   - it fills the cells of the lists the host handed, ahead of their requests;
+
+   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue.
 
 3. **It keeps an empty cell beside each published worker list**: a `ListCell` in its value of a membership generation.
    The cell is lent with the list as a `LentList`, with `facts` where the host knows a fact of its workers that their objects do not hold.
@@ -139,6 +141,8 @@ pub trait RequestMaker {
     fn session_counted_under(&self) -> SessionCountedUnder; // where a worker object counts its session key's requests
     fn loads(&self) -> Option<&Arc<LoadSnapshot>>;    // a request's snapshot of the host's own; without one the engine reads its own
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>; // the prompt's entry in the host's token tree or placement map, where the host lends one
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>>; // the prompt's prefill-side token tree entry and prefill predictor override when it differs from `token_key`
+    fn event_seed(&self) -> u64;                      // the token-block event seed used to hash `prefill_token_key` in the prefill predictor (`HashSeeds::PLAIN.event` by default)
     fn text_key(&self) -> Option<TextKey<'_>>;        // the entry of a prompt the host holds as text in its string tree, where the host lends one
     fn sends_to(&self, target: &Target) -> bool;      // whether its caller sends to this target of a pick: the prompt is stored for the first such
     fn sends_to_encoder(&self, position: u32) -> bool; // whether its caller sends to this encoder of an encode request's pick: the prompt is stored for no target behind one it does not
@@ -265,7 +269,7 @@ The start answers the task, and the host spawns it on a runtime of its choice: t
 The call is marked `#[must_use]`, with the reason that the task does nothing until it is spawned.
 So the compiler warns a caller that drops the whole answer.
 It does not warn a caller that keeps the engine and drops the task.
-That caller's engine keeps no load snapshot, runs no upkeep, tells no policy a load report and fills no cell ahead of a request.
+That caller's engine keeps no load snapshot, runs no upkeep, skips deferred order wakes, tells no policy a load report and fills no cell ahead of a request.
 By itself it tells the policies no worker either, with one exception: a later document put in force has the policies it builds new told the workers that stand (section 8.1, step 6).
 
 The start takes no worker lists.
@@ -273,7 +277,7 @@ Each request gives its own.
 The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
 
 The engine's background task does what a host did by hand.
-Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 2 lists:
+Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 lists:
 
 1. the upkeep, once a second;
 
@@ -283,7 +287,9 @@ Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 
 
 4. each new load report told to a policy that keeps a number of it;
 
-5. a model's cells filled ahead of its requests, for a host that handed its lists.
+5. a model's cells filled ahead of its requests, for a host that handed its lists;
+
+6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake).
 
 A host that builds another load monitor hands its channel again (`engine.set_loads`): a channel ends with its monitor.
 
@@ -445,6 +451,8 @@ Of a pair's target they are the sides that could not be sent to: a side that hel
 Where a target's prefill alone could not be sent to, the call's next decision keeps that target's decode under a picker that takes turns: the request takes one turn of the decode list.
 The decode is kept for the same decode profile and partner classes, while the decode profile's filters keep it.
 Where the key's claim finds a worker standing for it at its cap, the kept decode or another, the decode is placed again, with a turn of its own.
+Where every target lost its decode alone, the call's next decision keeps that prefill under a picker that takes turns: the request takes one turn of the prefill list.
+The prefill is kept for the same prefill profile, open classes and stated places, while the prefill profile's filters keep it.
 A worker the rule refuses is left out like one that is not ready.
 
 Behind the first decision of a single request or of a pair none of whose targets holds, whether the rule refused them or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later decisions are held to the workers it takes.
@@ -924,7 +932,7 @@ A picker that takes turns is one exception, and a scorer that orders by its rows
 Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision.
 A model whose first binding states a fact of the request has no one profile: its request is held by the word of its own binding's profile (section 5.6).
 Under a picker that takes turns, a rule that refuses a worker and takes another then costs its request one read of each worker it takes.
-Over a list every worker of which publishes its state available it costs none, where the rule takes a third of the list's workers or more.
+Over a list published with its routing summary every worker of which publishes its state available it costs none, regardless of how many workers the rule takes.
 The pick is made among them, still on the short path.
 A retry and a request that states a demand take the full path among them.
 Under a scorer that orders by its rows the request takes the full path among them too.
