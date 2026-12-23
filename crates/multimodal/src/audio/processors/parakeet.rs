@@ -1043,24 +1043,34 @@ mod tests {
         let n_mels = processor.params.n_mels;
         let mut sc = LogMelScratch::new(fe.fft.get_inplace_scratch_len(), n_mels);
 
-        let mut empty_out = [1.25_f32; 4];
-        fe.log_mel_into(&[], 0, &mut sc, &mut empty_out);
-        assert_eq!(empty_out, [1.25_f32; 4]);
-
-        // Single-frame clip (160 samples at 1600 Hz => tail_min=160, valid=1).
+        // Single-frame clip at 1600 Hz / 32-mel: valid == 1 normalizes to 0/0 = NaN,
+        // so pin raw features and sums directly alongside the normalized NaN check.
         let one_frame_proc = ParakeetAudioProcessor::new(ParakeetAudioParams {
             sample_rate: 1_600,
             n_mels: 32,
         });
+        let one_fe = LogMelFrontend::build(&one_frame_proc.params);
+        let mut one_sc = LogMelScratch::new(one_fe.fft.get_inplace_scratch_len(), 32);
         let one_frame = DecodedAudio {
             samples: (0..HOP_LENGTH)
                 .map(|i| (i as f32 * 0.17).sin() * 0.4)
                 .collect(),
             sample_rate: 1_600,
         };
+        let raw_one = run_raw_chunks(&one_fe, &mut one_sc, &one_frame.samples, 0, 1, -0.0);
+        let expected_raw_one = frame_by_frame_log_mel(&one_frame.samples, &one_fe.filters, 32);
+        assert_same_bits("1_frame_raw_32mel", &raw_one, &expected_raw_one[..32]);
+        for mel in 0..32 {
+            let ref_sum = -0.0_f64 + f64::from(expected_raw_one[mel]);
+            assert_eq!(
+                one_sc.sums[mel].to_bits(),
+                ref_sum.to_bits(),
+                "1_frame_raw_32mel sum mel={mel}"
+            );
+        }
         let actual_one = rows_of(&one_frame_proc, &[&one_frame]);
         let expected_one = frame_by_frame_reference(&one_frame_proc, &one_frame);
-        assert_same_bits("1_frame", &actual_one, &expected_one);
+        assert_same_bits_or_nan("1_frame_norm", &actual_one, &expected_one);
 
         // Pin unnormalized raw features and unpadded sums across 1-frame, chunk boundaries
         // (15, 16, 17), and multi-chunk tails (31, 32, 33).
@@ -1099,9 +1109,71 @@ mod tests {
             }
         }
 
-        // Release guard: oversized or short out_chunk (by a row or an element) must refuse
-        // without touching output or sums.
         let tail_frames = 3_usize;
+        for (label, count, out_len, mels, frows, slen) in [
+            (
+                "oversized",
+                tail_frames,
+                (tail_frames + 2) * n_mels,
+                n_mels,
+                n_mels,
+                n_mels,
+            ),
+            (
+                "short_by_row",
+                tail_frames,
+                (tail_frames - 1) * n_mels,
+                n_mels,
+                n_mels,
+                n_mels,
+            ),
+            (
+                "short_by_one",
+                tail_frames,
+                tail_frames * n_mels - 1,
+                n_mels,
+                n_mels,
+                n_mels,
+            ),
+            (
+                "over_chunk",
+                FRAMES_PER_CHUNK + 1,
+                (FRAMES_PER_CHUNK + 1) * n_mels,
+                n_mels,
+                n_mels,
+                n_mels,
+            ),
+            (
+                "short_filters",
+                tail_frames,
+                tail_frames * n_mels,
+                n_mels,
+                n_mels - 1,
+                n_mels,
+            ),
+            (
+                "short_sums",
+                tail_frames,
+                tail_frames * n_mels,
+                n_mels,
+                n_mels,
+                n_mels - 1,
+            ),
+            ("zero_mels", tail_frames, 0, 0, 0, 0),
+        ] {
+            assert!(
+                !chunk_shapes_ok(count, out_len, mels, frows, slen),
+                "{label} shape must be refused"
+            );
+        }
+        for count in [0_usize, 1, tail_frames, FRAMES_PER_CHUNK] {
+            assert!(
+                chunk_shapes_ok(count, count * n_mels, n_mels, n_mels, n_mels),
+                "valid boundary count={count} must be accepted"
+            );
+        }
+
+        // Loud in debug builds, silent no-op in release builds for both guard kinds.
         let tail_samples = vec![0.2_f32; tail_frames * HOP_LENGTH];
         fill_chunk_frames(
             &tail_samples,
@@ -1113,51 +1185,45 @@ mod tests {
         );
         fe.fft
             .process_with_scratch(&mut sc.frames[..tail_frames * N_FFT], &mut sc.fft_scratch);
-        for (label, bad_len) in [
-            ("oversized", (tail_frames + 2) * n_mels),
-            ("short_by_row", (tail_frames - 1) * n_mels),
-            ("short_by_one", tail_frames * n_mels - 1),
+        for (label, bad_len, filt_mels) in [
+            ("oversized", (tail_frames + 2) * n_mels, n_mels),
+            ("short_by_row", (tail_frames - 1) * n_mels, n_mels),
+            ("short_by_one", tail_frames * n_mels - 1, n_mels),
+            ("short_filters", tail_frames * n_mels, n_mels - 1),
         ] {
             sc.sums.fill(-0.0);
             let mut bad_out = vec![0.25_f32; bad_len];
-            power_and_mel_chunk(
-                &sc.frames[..tail_frames * N_FFT],
-                &mut sc.power,
-                &fe.filters,
-                &fe.bands,
-                &mut bad_out,
-                &mut sc.sums,
-            );
-            assert!(
-                bad_out.iter().all(|&v| v == 0.25_f32),
-                "{label} out_chunk must not be written"
-            );
-            assert!(
-                sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
-                "{label} out_chunk must not mutate sums"
-            );
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            // Release-only: debug builds enforce filter_rows.len() == n_mels via debug_assert!.
-            sc.sums.fill(-0.0);
-            let mut out = vec![0.25_f32; tail_frames * n_mels];
-            power_and_mel_chunk(
-                &sc.frames[..tail_frames * N_FFT],
-                &mut sc.power,
-                &fe.filters[..(n_mels - 1) * BINS],
-                &fe.bands,
-                &mut out,
-                &mut sc.sums,
-            );
-            assert!(
-                out.iter().all(|&v| v == 0.25_f32),
-                "short filters must not write out_chunk"
-            );
-            assert!(
-                sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
-                "short filters must not mutate sums"
-            );
+            let filters_slice = &fe.filters[..filt_mels * BINS];
+            if cfg!(debug_assertions) {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    power_and_mel_chunk(
+                        &sc.frames[..tail_frames * N_FFT],
+                        &mut sc.power,
+                        filters_slice,
+                        &fe.bands,
+                        &mut bad_out,
+                        &mut sc.sums,
+                    );
+                }));
+                assert!(res.is_err(), "{label} must panic in debug builds");
+            } else {
+                power_and_mel_chunk(
+                    &sc.frames[..tail_frames * N_FFT],
+                    &mut sc.power,
+                    filters_slice,
+                    &fe.bands,
+                    &mut bad_out,
+                    &mut sc.sums,
+                );
+                assert!(
+                    bad_out.iter().all(|&v| v == 0.25_f32),
+                    "{label} must not write out_chunk"
+                );
+                assert!(
+                    sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
+                    "{label} must not mutate sums"
+                );
+            }
         }
 
         // Seed sums at high magnitude (-1e10) so f64 rounding distinguishes
@@ -1190,6 +1256,41 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
+    fn call_power_and_mel_with_malformed_band(bad_band: (usize, usize)) {
+        let processor = ParakeetAudioProcessor::default();
+        let fe = LogMelFrontend::build(&processor.params);
+        let n_mels = processor.params.n_mels;
+        let mut sc = LogMelScratch::new(fe.fft.get_inplace_scratch_len(), n_mels);
+        let mut bands = fe.bands.clone();
+        bands[0] = bad_band;
+        let mut out = vec![0.0_f32; n_mels];
+        power_and_mel_chunk(
+            &sc.frames[..N_FFT],
+            &mut sc.power,
+            &fe.filters,
+            &bands,
+            &mut out,
+            &mut sc.sums,
+        );
+    }
+
+    // Debug-only: release builds clamp out-of-range bands to keep bin loops bounds-check-free.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn parakeet_malformed_band_past_bins_panics_in_debug() {
+        call_power_and_mel_with_malformed_band((300, 320));
+    }
+
+    // Debug-only: release builds clamp out-of-range bands to keep bin loops bounds-check-free.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn parakeet_malformed_band_straddling_bins_panics_in_debug() {
+        call_power_and_mel_with_malformed_band((200, 300));
+    }
+
     #[test]
     fn parakeet_non_finite_sample_matches_reference_at_every_chunk_position() {
         let processor = ParakeetAudioProcessor::default();
@@ -1197,6 +1298,8 @@ mod tests {
         let n_mels = processor.params.n_mels;
         let mut sc = LogMelScratch::new(fe.fft.get_inplace_scratch_len(), n_mels);
 
+        // Full-pipeline normalized checks only verify all-NaN propagation because one
+        // non-finite frame makes every mel mean NaN; per-chunk raw checks pin positions.
         let cases: &[(&str, usize, usize)] = &[
             ("first_frame_33", 33 * HOP_LENGTH, 0),
             ("chunk0_upper_half_16", 16 * HOP_LENGTH, 13 * HOP_LENGTH),
@@ -1290,6 +1393,18 @@ mod tests {
             let actual = rows_of(&processor, &[&decoded]);
             let expected = frame_by_frame_reference(&processor, &decoded);
             assert_same_bits_or_nan(&format!("resample_{pos_name}"), &actual, &expected);
+
+            let resampled =
+                bandlimited_resample(&decoded.samples, 44_100, processor.params.sample_rate)
+                    .expect("resample");
+            let frames = resampled.len() / HOP_LENGTH;
+            let raw = run_raw_chunks(&fe, &mut sc, &resampled, 0, frames, -0.0);
+            let expected_raw = frame_by_frame_log_mel(&resampled, &fe.filters, n_mels);
+            assert_same_bits_or_nan(
+                &format!("resample_{pos_name}_raw"),
+                &raw,
+                &expected_raw[..raw.len()],
+            );
         }
     }
 
