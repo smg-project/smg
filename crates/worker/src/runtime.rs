@@ -2591,7 +2591,7 @@ impl WorkerRuntime {
             self.load_timeline_enabled.store(true, Ordering::SeqCst);
             if timeline.entries.is_empty() {
                 let load = self.load_counter.load(Ordering::SeqCst);
-                timeline.record(Instant::now(), load);
+                timeline.record(tokio::time::Instant::now().into_std(), load);
             }
         }
     }
@@ -2624,7 +2624,7 @@ impl WorkerRuntime {
     #[cold]
     fn record_load_transition(&self) {
         let mut timeline = self.load_timeline.lock();
-        let at = Instant::now();
+        let at = tokio::time::Instant::now().into_std();
         let load = self.load_counter.load(Ordering::SeqCst);
         timeline.record(at, load);
     }
@@ -5529,5 +5529,22 @@ pub(crate) mod tests {
             None,
             "retired deferred worker must not enter peer index"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_timeline_follows_paused_tokio_clock() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let t0 = time::Instant::now().into_std();
+        runtime.enable_load_timeline();
+        time::advance(Duration::from_secs(5)).await;
+        let t1 = time::Instant::now().into_std();
+        runtime.increment_load();
+        assert_eq!(runtime.load_at_window(t0, t0), Some(0));
+        assert_eq!(
+            runtime.load_at_window(t0 + Duration::from_secs(2), t0 + Duration::from_secs(2)),
+            Some(0)
+        );
+        assert_eq!(runtime.load_at_window(t1, t1), Some(1));
+        assert_eq!(runtime.load_at_window(t0, t1), None);
     }
 }

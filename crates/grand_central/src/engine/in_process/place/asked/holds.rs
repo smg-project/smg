@@ -343,5 +343,5 @@ pub(super) fn encoders_hold<G: Generation>(
     if workers.is_empty() {
         return Some(Encoders::default());
     }
-    Some(Encoders::named(workers, one))
+    Some(Encoders::named(workers, one, placed.overload_lifted()))
 }

@@ -229,6 +229,7 @@ fn an_encode_request_with_no_key_is_decided_as_its_pair_and_takes_no_encoder() {
         let none = proto::EncodePlaced {
             encoders: Vec::new(),
             one: false,
+            overload_lifted: false,
         };
         assert_eq!(placed, Some(none), "{} encoders", encoders.len());
     }
@@ -960,4 +961,52 @@ fn an_encode_requests_items_go_by_the_encode_profile_of_the_binding_its_frame_fi
     };
     assert_eq!(asked(1024).len(), 3, "a long prompt's items take turns");
     assert_eq!(asked(1023).len(), 1, "a short prompt's items take one");
+}
+
+#[test]
+fn a_controller_encode_frame_sets_overload_lifted_beside_pair_liveness_lift() {
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::engine::decision::LiftedVeto;
+
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &StageRegistry::builtin()))
+        .expect("above the unbound start");
+    let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
+    let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
+    let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
+    let worker = |name| {
+        objects
+            .registry()
+            .get_by_url(&format!("http://{name}:8000"))
+            .expect("registered worker")
+    };
+    let (decode, encoder) = (worker("d0"), worker("e0"));
+    let now = Instant::now();
+
+    let cases = [
+        (true, true, LiftedVeto::Liveness, true),
+        (true, false, LiftedVeto::Liveness, false),
+        (false, true, LiftedVeto::Overload, true),
+        (false, false, LiftedVeto::None, false),
+    ];
+    for (n, (stalled, overloaded, want_lifted, want_encode_over)) in cases.into_iter().enumerate() {
+        decode.set_stall(stalled.then_some(StallReason::Wedged));
+        encoder.set_overloaded(overloaded);
+        let frame = encode_frame((n + 1) as u8, 1);
+        let (answer, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
+        assert_eq!(pairs_of(&answer), [(p, d)], "case {n}");
+        assert_eq!(encoders_of(placed.as_ref()), [e], "case {n}");
+        assert_eq!(answer.trace().lifted, want_lifted, "case {n}");
+        assert_eq!(
+            placed.as_ref().map(|p| p.overload_lifted),
+            Some(want_encode_over),
+            "case {n}"
+        );
+    }
 }
