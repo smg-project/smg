@@ -1754,3 +1754,191 @@ fn the_end_of_a_send_of_text_owed_under_no_lease_gives_back_what_it_counted() {
         assert_eq!(load_limits_of(engine), [(0.0, 16384.0, 2)]);
     });
 }
+
+#[test]
+fn caught_restoration_fault_is_counted_once_on_return_and_on_subsequent_unwind() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::Ordering::SeqCst,
+    };
+
+    use crate::engine::{
+        decision_engine::DecisionRefused, framework::admission::on_worker_runtime_state,
+        DecisionEngine, Unplaced,
+    };
+
+    struct PanicOnNoWindow {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnNoWindow {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("states no running window") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on warn_of_no_window");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let windowed = |endpoint: &str, model: &str| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(endpoint)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(model))
+            .label("max_running_requests", "4")
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    let load_limits = json!({ "single": [{
+        "limit": "load.max_running",
+        "metrics": [{ "name": "candidate.in_flight" }],
+    }] });
+    let document = admitting(stock("round_robin"), 1, load_limits);
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let stand = windowed("http://fault-guard-a:8000", MODEL);
+    let list_stand = PublishedList::new(Arc::from([Arc::clone(&stand)]));
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(list_stand.lent())))
+            .expect("seed standing worker"),
+    );
+
+    let temp = windowed("http://fault-guard-a:8000", MODEL);
+    let list_temp = PublishedList::new(Arc::from([Arc::clone(&temp)]));
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(list_temp.lent())))
+            .expect("replace standing worker"),
+    );
+
+    // Staff a NotReady worker without a window before displacing `stand` so `warn_of_no_window`
+    // stays unarmed until the sweep unwind check makes it Ready.
+    let no_window_sweep = ready_worker("http://fault-guard-sweep:8000", "model-sweep");
+    no_window_sweep.set_status(WorkerStatus::NotReady);
+    let list_sweep = PublishedList::new(Arc::from([Arc::clone(&no_window_sweep)]));
+    let req_sweep = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-sweep", WorkerLists::Single(list_sweep.lent()))
+    };
+    let _ = engine.place(&req_sweep);
+
+    drop(list_temp);
+    drop(temp);
+    assert_eq!(engine.upkeep_faults(), 0);
+
+    let target = Arc::as_ptr(&stand).cast::<()>() as usize;
+    let _hook = on_worker_runtime_state(move |w| {
+        if (w as *const dyn Worker).cast::<()>() as usize == target {
+            panic_any("injected restore runtime_state panic");
+        }
+    });
+
+    let make_sub = |armed: &Arc<AtomicBool>| {
+        let flag = Arc::clone(armed);
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || PanicOnNoWindow {
+                armed: Arc::clone(&flag),
+                buf: String::new(),
+            })
+            .finish()
+    };
+
+    // 1. Join (`load_limits_first` -> `staffed_into`) catches restore panic, then unwinds in
+    // `warn_of_no_window`: the caught restoration fault must still be counted once.
+    let no_window_join = ready_worker("http://fault-guard-join:8000", "model-join");
+    let list_join = PublishedList::new(Arc::from([no_window_join]));
+    let req_join = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-join", WorkerLists::Single(list_join.lent()))
+    };
+    let panic_warn = Arc::new(AtomicBool::new(true));
+    let join_res =
+        tracing::subscriber::with_default(make_sub(&panic_warn), || engine.place(&req_join));
+    assert_eq!(
+        join_res.unwrap_err(),
+        Unplaced::Refused(DecisionRefused::Faulted),
+        "warn_of_no_window subscriber panic must unwind staffed_into and fault placement"
+    );
+    assert!(
+        !panic_warn.load(SeqCst),
+        "subscriber must have fired on warn_of_no_window during join"
+    );
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "caught restoration fault must still be counted when staffed_into subsequently unwinds"
+    );
+    assert_eq!(engine.faults(), 1);
+
+    // 2. Sweep (`admitted_swept`) catches restore panic, then unwinds in `warn_of_no_window`:
+    // the caught restoration fault must still be counted once.
+    no_window_sweep.set_status(WorkerStatus::Ready);
+    panic_warn.store(true, SeqCst);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(make_sub(&panic_warn), || {
+            let _ = engine.admitted_swept(Instant::now() + Duration::from_secs(1));
+        });
+    }));
+    assert!(
+        unwound.is_err(),
+        "warn_of_no_window subscriber panic must unwind admitted_swept"
+    );
+    assert!(
+        !panic_warn.load(SeqCst),
+        "subscriber must have fired on warn_of_no_window during sweep"
+    );
+    assert_eq!(
+        engine.upkeep_faults(),
+        2,
+        "caught restoration fault must still be counted when admitted_swept subsequently unwinds"
+    );
+
+    // 3. Normal return on join counts exactly once (no double-count when guard drops).
+    let ok_join = windowed("http://fault-guard-ok:8000", "model-ok");
+    let list_ok = PublishedList::new(Arc::from([ok_join]));
+    let req_ok = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-ok", WorkerLists::Single(list_ok.lent()))
+    };
+    drop(engine.place(&req_ok).expect("normal join places"));
+    assert_eq!(
+        engine.upkeep_faults(),
+        3,
+        "normal join must count caught restoration fault exactly once"
+    );
+
+    // 4. Normal return on sweep counts once before guard drops and does not double-count on drop.
+    let guard = engine.admitted_swept(Instant::now() + Duration::from_secs(2));
+    assert_eq!(
+        engine.upkeep_faults(),
+        4,
+        "normal sweep must count caught restoration fault before guard drops"
+    );
+    drop(guard);
+    assert_eq!(
+        engine.upkeep_faults(),
+        4,
+        "dropping sweep guard after normal return must not double-count"
+    );
+
+    drop((list_stand, list_sweep, list_join, list_ok));
+}

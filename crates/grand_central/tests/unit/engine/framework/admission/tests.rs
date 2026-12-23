@@ -108,6 +108,13 @@ impl Admitted {
         .0
     }
 
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (super::DeferredDrops, u64) {
+        let mut deferred = super::DeferredDrops::default();
+        self.swept_into(clock, now, &mut deferred);
+        let faults = deferred.faults();
+        (deferred, faults)
+    }
+
     pub(crate) fn untold_counts(&self) -> usize {
         self.untold.len()
     }
@@ -3779,7 +3786,7 @@ fn unwind_during_staffed_does_not_publish_uncounted_rebound_membership() {
 }
 
 #[test]
-fn unwind_during_staffed_retains_dirty_key_when_replaced_object_stays_named() {
+fn unpublished_rebind_retains_dirty_key_when_replaced_object_stays_named() {
     let mut admitted = Admitted::new(1);
     admitted.admit(
         "live",

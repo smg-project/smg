@@ -1021,7 +1021,7 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     assert_eq!(
         reads.load(SeqCst),
         0,
-        "departed unobservable worker must be unindexed even when rebind_held panics"
+        "departed unobservable worker must be unindexed even when prepare_rebind panics"
     );
     assert!(
         !admitted

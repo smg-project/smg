@@ -1154,6 +1154,100 @@ fn bulk_restore_concurrent_expiry_falls_through_in_order() {
 }
 
 #[test]
+fn restore_visits_only_affected_lists_behind_unrelated_lists_and_on_expiry() {
+    let f = PanicFixture::new();
+    let mut unrelated = Vec::new();
+    for i in 0..3 {
+        let u = ready_worker(&format!("http://skip-unrel-{i}:8000"), MODEL);
+        let limits = if i == 0 { &f.plain } else { &f.sized_a };
+        unrelated.push(f.staff(limits, &[worker_id(&*u)], &[u]));
+    }
+
+    let x_a = ready_worker("http://skip-x:8000", MODEL);
+    let x_b = ready_worker("http://skip-x:8000", MODEL);
+    let x_c = ready_worker("http://skip-x:8000", MODEL);
+    let y_c = ready_worker("http://skip-y:8000", MODEL);
+    let id_x = worker_id(&*x_a);
+    let id_y = worker_id(&*y_c);
+
+    // Ordered lists: U0..U2, A=[X], U3, U4, B=[X], U5, C=[X, Y].
+    let list_a = f.staff(&f.sized_a, &[id_x], &[Arc::clone(&x_a)]);
+    for i in 3..5 {
+        let u = ready_worker(&format!("http://skip-unrel-{i}:8000"), MODEL);
+        unrelated.push(f.staff(&f.sized_a, &[worker_id(&*u)], &[u]));
+    }
+    let _list_b = f.staff(&f.sized_a, &[id_x], &[Arc::clone(&x_b)]);
+    let u5 = ready_worker("http://skip-unrel-5:8000", MODEL);
+    unrelated.push(f.staff(&f.sized_a, &[worker_id(&*u5)], &[u5]));
+    let _list_c = f.staff(
+        &f.sized_a,
+        &[id_x, id_y],
+        &[Arc::clone(&x_c), Arc::clone(&y_c)],
+    );
+
+    // Phase 1: restore Y alone behind 6 unrelated lists + A + B without expiry.
+    let y_temp = ready_worker("http://skip-y:8000", MODEL);
+    drop(f.staff(&f.sized_a, &[id_y], &[y_temp]));
+
+    let visits = Arc::new(AtomicUsize::new(0));
+    let visits_cb = Arc::clone(&visits);
+    let _hook1 = on_restore_upgrade(move |_| {
+        visits_cb.fetch_add(1, SeqCst);
+    });
+    let joiner = ready_worker("http://skip-joiner:8000", MODEL);
+    let join_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&joiner)]);
+    let mut deferred = DeferredDrops::default();
+    let (_, faults) = f.admitted.staffed_into(
+        &f.sized_b,
+        0,
+        (&join_list, &[worker_id(&*joiner)], None, true),
+        None,
+        (&f.clock, f.now + Duration::from_secs(1)),
+        &mut deferred,
+    );
+    drop(_hook1);
+    assert_eq!(faults, 0);
+    assert_eq!(
+        visits.load(SeqCst),
+        1,
+        "restoring one key must visit only its target list, never preceding unrelated lists"
+    );
+    assert!(f.admitted.kept.lock().workers[&(id_y, 0)].holds(&y_c));
+    drop(deferred);
+
+    // Phase 2: displace X and Y, expire A before upgrade, and verify only A, B, C are visited.
+    let x_temp = ready_worker("http://skip-x:8000", MODEL);
+    let y_temp2 = ready_worker("http://skip-y:8000", MODEL);
+    drop(f.staff(&f.sized_a, &[id_x, id_y], &[x_temp, y_temp2]));
+
+    let weak_a = Arc::downgrade(&list_a);
+    let hold_a = RefCell::new(Some(list_a));
+    visits.store(0, SeqCst);
+    let visits_cb2 = Arc::clone(&visits);
+    let _hook2 = on_restore_upgrade(move |list| {
+        visits_cb2.fetch_add(1, SeqCst);
+        if list.ptr_eq(&weak_a) {
+            drop(hold_a.borrow_mut().take());
+        }
+    });
+    let (deferred2, faults2) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
+    drop(_hook2);
+    assert_eq!(faults2, 0);
+    assert_eq!(
+        visits.load(SeqCst),
+        3,
+        "expiry fallback must follow only displaced key alternatives (A, B, C), never unrelated lists"
+    );
+    let kept = f.admitted.kept.lock();
+    assert!(kept.workers[&(id_x, 0)].holds(&x_b));
+    assert!(kept.workers[&(id_y, 0)].holds(&y_c));
+    drop(kept);
+    drop(deferred2);
+    assert!(index_matches_bindings(&f.admitted));
+    drop(unrelated);
+}
+
+#[test]
 fn join_and_sweep_do_not_pin_unbound_workers_from_live_lists() {
     let f = PanicFixture::new();
     let superseded = ready_worker("http://no-pin-a:8000", MODEL);

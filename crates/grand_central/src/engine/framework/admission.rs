@@ -3,7 +3,7 @@
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt, hint,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
@@ -2397,6 +2397,31 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 /// a list across reads: restoration pins an affected list's unbound peers, then drops the list.
 type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(Weak<dyn Worker>, Key)]>);
 
+enum Slots {
+    One(usize),
+    Two([usize; 2]),
+    Many(Vec<usize>),
+}
+
+impl Slots {
+    fn push(&mut self, slot: usize) {
+        match self {
+            Self::One(first) if *first != slot => *self = Self::Two([*first, slot]),
+            Self::Two([a, b]) if *b != slot => *self = Self::Many(vec![*a, *b, slot]),
+            Self::Many(all) if all.last() != Some(&slot) => all.push(slot),
+            _ => {}
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Two(pair) => pair,
+            Self::Many(all) => all,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -2503,6 +2528,10 @@ fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
 pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, DeferredPayloads);
 
 impl DeferredDrops {
+    pub(crate) fn faults(&self) -> u64 {
+        self.1.faults
+    }
+
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
@@ -3378,8 +3407,12 @@ impl Admitted {
     /// Once a second, refresh health and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
-        let mut deferred = DeferredDrops::default();
+    pub(crate) fn swept_into(
+        &self,
+        clock: &DecisionClock,
+        now: Instant,
+        deferred: &mut DeferredDrops,
+    ) {
         {
             let (w, p) = (&mut deferred.0, &mut deferred.1);
             let mut defer = LoadDefer::enter(p);
@@ -3389,7 +3422,6 @@ impl Admitted {
                 known.load_limits.sweep_put_out();
             }
         }
-        let faults = deferred.1.faults;
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -3397,7 +3429,6 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
-        (deferred, faults)
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -3531,7 +3562,7 @@ impl Admitted {
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
         if let Some(deferred) = deferred {
-            let mut standing = FxHashSet::default();
+            let mut standing: FxHashMap<(usize, usize, Key), Slots> = FxHashMap::default();
             let mut named = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
@@ -3541,9 +3572,12 @@ impl Admitted {
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let before = standing.len();
-                    for (_, keys) in lists.iter() {
+                    for (slot, (_, keys)) in lists.iter().enumerate() {
                         for (worker, key) in keys {
-                            standing.insert((at, pool, *key));
+                            standing
+                                .entry((at, pool, *key))
+                                .and_modify(|slots| slots.push(slot))
+                                .or_insert(Slots::One(slot));
                             named.insert(Weak::as_ptr(worker).cast());
                         }
                     }
@@ -3553,10 +3587,11 @@ impl Admitted {
             }
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let mut wanted = FxHashMap::default();
+            let mut pending: BTreeMap<(usize, usize, usize), Vec<Key>> = BTreeMap::new();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
-                    at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
+                    at.is_some_and(|at| standing.contains_key(&(at, member.pool, *key)))
                 };
                 let leave = held.leaving(stands);
                 if !leave.is_empty() {
@@ -3569,63 +3604,72 @@ impl Admitted {
                     member.since.gone();
                 }
                 if held.in_a_pool() && !named.contains(&held.object()) {
-                    wanted.insert(*key, held.reads_in_flight());
+                    let mut locs = Vec::new();
+                    for m in &held.of {
+                        let Some(at) = at_of(&m.load_limits) else {
+                            continue;
+                        };
+                        if let Some(slots) = standing.get(&(at, m.pool, *key)) {
+                            locs.extend(slots.as_slice().iter().map(|&s| (at, m.pool, s)));
+                        }
+                    }
+                    if locs.len() > 1 {
+                        locs.sort_unstable_by(|a, b| b.cmp(a));
+                    }
+                    if let Some(first) = locs.pop() {
+                        pending.entry(first).or_default().push(*key);
+                        wanted.insert(*key, (held.reads_in_flight(), locs));
+                    }
                 }
             }
             let mut restorations = Vec::with_capacity(wanted.len());
-            if !wanted.is_empty() {
-                let mut take = |(list_weak, keys): &Listed, wanted: &mut FxHashMap<Key, bool>| {
-                    if !keys.iter().any(|(_, k)| wanted.contains_key(k)) {
-                        return;
-                    }
-                    #[cfg(test)]
-                    tests::staff_panics::run_restore_upgrade_step(list_weak);
-                    let Some(list) = list_weak.upgrade() else {
-                        return;
-                    };
-                    let start = restorations.len();
-                    let mut all_held = keys.len() == list.len();
-                    for (worker, key) in keys {
-                        if let Some(needs) = wanted.remove(key) {
-                            if let Some(w) = worker.upgrade() {
-                                restorations.push((*key, w, needs));
-                            }
-                        } else if all_held {
-                            let ptr = Weak::as_ptr(worker).cast();
-                            all_held = workers.get(key).is_some_and(|h| h.object() == ptr);
+            while let Some(((at, pool, slot), due)) = pending.pop_first() {
+                if !due.iter().any(|k| wanted.contains_key(k)) {
+                    continue;
+                }
+                let (list_weak, keys) = &known[at].lists[pool][slot];
+                #[cfg(test)]
+                tests::staff_panics::run_restore_upgrade_step(list_weak);
+                let Some(list) = list_weak.upgrade() else {
+                    for key in due {
+                        if let Some(loc) = wanted.get_mut(&key).and_then(|(_, next)| next.pop()) {
+                            pending.entry(loc).or_default().push(key);
                         }
                     }
-                    if !all_held {
-                        let mut keep: FxHashSet<*const ()> = restorations[start..]
-                            .iter()
-                            .map(|(_, w, _)| object(w))
-                            .collect();
-                        for (worker, key) in keys {
-                            let ptr = Weak::as_ptr(worker).cast();
-                            if workers.get(key).is_some_and(|h| h.object() == ptr) {
-                                keep.insert(ptr);
-                            }
-                        }
-                        let unbound = list.iter().filter(|w| keep.insert(object(w))).cloned();
-                        deferred.extend(unbound);
-                    }
+                    continue;
                 };
-                for listed in known.iter().flat_map(|k| k.lists.iter().flatten()) {
-                    if wanted.is_empty() {
-                        break;
+                let start = restorations.len();
+                let mut all_held = keys.len() == list.len();
+                for (worker, key) in keys {
+                    if let Some((needs, _)) = wanted.remove(key) {
+                        if let Some(w) = worker.upgrade() {
+                            restorations.push((*key, w, needs));
+                        }
+                    } else if all_held {
+                        let ptr = Weak::as_ptr(worker).cast();
+                        all_held = workers.get(key).is_some_and(|h| h.object() == ptr);
                     }
-                    take(listed, &mut wanted);
+                }
+                if !all_held {
+                    let mut keep: FxHashSet<*const ()> = restorations[start..]
+                        .iter()
+                        .map(|(_, w, _)| object(w))
+                        .collect();
+                    for (worker, key) in keys {
+                        let ptr = Weak::as_ptr(worker).cast();
+                        if workers.get(key).is_some_and(|h| h.object() == ptr) {
+                            keep.insert(ptr);
+                        }
+                    }
+                    let unbound = list.iter().filter(|w| keep.insert(object(w))).cloned();
+                    deferred.extend(unbound);
                 }
             }
             let mut prepared = Vec::with_capacity(restorations.len());
             for (key, replacement, needs) in restorations {
-                match catch_unwind(AssertUnwindSafe(|| prepare_rebind(&replacement, needs))) {
-                    Ok(rebind) => prepared.push((key, rebind)),
-                    Err(payload) => {
-                        payloads.payloads.push(payload);
-                        payloads.faults += 1;
-                        deferred.push(replacement);
-                    }
+                match caught(|| prepare_rebind(&replacement, needs), payloads) {
+                    Some(rebind) => prepared.push((key, rebind)),
+                    None => deferred.push(replacement),
                 }
             }
             for (key, (incoming, runtime)) in prepared {
