@@ -12,12 +12,11 @@ pub struct BoundPublisher {
 }
 
 fn advertised_endpoint(ep: &str) -> String {
-    for (from, to) in [("0.0.0.0:", "127.0.0.1:"), ("[::]:", "[::1]:")] {
-        if let Some(port) = ep.strip_prefix("tcp://").and_then(|s| s.strip_prefix(from)) {
-            return format!("tcp://{to}{port}");
-        }
+    if let Some(p) = ep.strip_prefix("tcp://0.0.0.0:") {
+        return format!("tcp://127.0.0.1:{p}");
     }
-    ep.to_string()
+    ep.strip_prefix("tcp://[::]:")
+        .map_or_else(|| ep.to_string(), |p| format!("tcp://[::1]:{p}"))
 }
 
 impl BoundPublisher {
@@ -58,31 +57,31 @@ pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
         Ok(b) => b.to_string(),
         Err(e) => return Err(format!("kv-events publisher failed to bind {ep}: {e}")),
     };
-    let (mut replay, mut replay_endpoint) = (None, None);
+    let mut out = BoundPublisher {
+        endpoint,
+        replay_endpoint: None,
+        publisher,
+        replay: None,
+    };
     if let Some(ep) = cfg.replay_endpoint() {
         let mut router = RouterSocket::new();
         match router.bind(&ep).await {
-            Ok(b) => (replay, replay_endpoint) = (Some(router), Some(b.to_string())),
+            Ok(b) => (out.replay, out.replay_endpoint) = (Some(router), Some(b.to_string())),
             Err(e) => {
-                let _ = publisher.close().await;
+                out.close().await;
                 return Err(format!("kv-events replay failed to bind {ep}: {e}"));
             }
         }
     }
-    Ok(BoundPublisher {
-        endpoint,
-        replay_endpoint,
-        publisher,
-        replay,
-    })
+    Ok(out)
 }
 
 /// Bind a PUB socket and optional replay ROUTER socket on `tcp://127.0.0.1:0`.
 pub async fn bind_ephemeral(replay: bool) -> Result<BoundPublisher, String> {
-    let cfg = KvZmqConfig {
-        replay_port: replay.then_some(0),
-        ..Default::default()
-    };
+    let mut cfg = KvZmqConfig::default();
+    if !replay {
+        cfg.replay_port = None;
+    }
     bind(&cfg).await
 }
 
@@ -101,7 +100,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::{Engine, EngineParams, GenEvent, KvCacheGroup, NewRequest, TimingModel},
-        kv_zmq::{alloc_non_ephemeral_port, run_on, run_until, Wire, END_SEQ},
+        kv_zmq::{alloc_non_ephemeral_port, run_on, run_until, serve, Wire, END_SEQ},
     };
 
     #[tokio::test]
@@ -539,5 +538,221 @@ mod tests {
         .expect("run_on prefix-cache check returns before timeout")
         .expect_err("run_on rejects engine without prefix cache");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn run_until_rejects_out_of_range_kv_cache_groups_on_vllm_wire_and_unbinds() {
+        for count in [0usize, 9] {
+            let pub_port = alloc_non_ephemeral_port(2);
+            let replay_port = pub_port + 1;
+            let engine = Engine::spawn(EngineParams {
+                kv_cache_groups: vec![KvCacheGroup::full_attention(); count],
+                ..EngineParams::default()
+            });
+            let cfg = KvZmqConfig {
+                port: pub_port,
+                replay_port: Some(replay_port),
+                wire: Wire::Vllm,
+                ..KvZmqConfig::default()
+            };
+            let bound = bind(&cfg).await.expect("bind fixed ports");
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_until(engine, cfg, bound, std::future::pending()),
+            )
+            .await
+            .expect("group-count check must return before timeout")
+            .expect_err("out-of-range group count must fail on vLLM wire");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(&format!("got {count}")), "{err}");
+            std::net::TcpListener::bind(("127.0.0.1", pub_port))
+                .expect("PUB port must be released immediately on InvalidInput");
+            std::net::TcpListener::bind(("127.0.0.1", replay_port))
+                .expect("ROUTER port must be released immediately on InvalidInput");
+        }
+
+        let eight_groups = Engine::spawn(EngineParams {
+            kv_cache_groups: vec![KvCacheGroup::full_attention(); 8],
+            ..EngineParams::default()
+        });
+        let bound = bind_ephemeral(true).await.expect("ephemeral bind");
+        run_until(
+            eight_groups,
+            KvZmqConfig {
+                wire: Wire::Vllm,
+                ..KvZmqConfig::default()
+            },
+            bound,
+            std::future::ready(()),
+        )
+        .await
+        .expect("8 groups is allowed on vLLM wire");
+    }
+
+    #[tokio::test]
+    async fn run_on_exits_and_unbinds_when_engine_drops_during_stalled_replay() {
+        use tokio::time::timeout;
+
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let params = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let engine = Engine::spawn(params);
+        let mut observed = engine.subscribe_published();
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        let bound = bind(&cfg).await.expect("bind fixed ports");
+        let engine_for_pub = engine.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test drops engine and joins publisher task"
+        )]
+        let publisher = tokio::spawn(async move {
+            run_on(engine_for_pub, cfg, bound).await.expect("run_on ok");
+            (
+                std::net::TcpListener::bind(("127.0.0.1", pub_port)).is_ok(),
+                std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
+            )
+        });
+
+        async fn submit_and_wait(engine: &Engine, id: String, tokens: Vec<u32>) {
+            let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
+            engine.submit(NewRequest {
+                request_id: id,
+                prompt_token_ids: tokens,
+                max_new: 1,
+                choice: 0,
+                events: tx,
+            });
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+
+        // Batch 0 is large (~40 KB msgpack) to fill kernel TCP buffers quickly;
+        // batches 1..=250 are small so saturating zeromq's 100k peer send queue stays light.
+        submit_and_wait(&engine, "big".to_string(), (0..8_192).collect()).await;
+        observed.next().await.expect("big batch published");
+        for i in 1..=250u32 {
+            let base = 100_000 + i * 16;
+            submit_and_wait(&engine, format!("s-{i}"), (base..base + 16).collect()).await;
+            observed.next().await.expect("small batch published");
+        }
+
+        let replay_ep = format!("tcp://127.0.0.1:{replay_port}");
+        let mut probe = DealerSocket::new();
+        probe.connect(&replay_ep).await.expect("probe connects");
+        let mut tail_probe = ZmqMessage::from(Vec::new());
+        tail_probe.push_back(250u64.to_be_bytes().to_vec().into());
+        timeout(Duration::from_secs(5), async {
+            loop {
+                probe.send(tail_probe.clone()).await.expect("tail probe");
+                let reply = probe.recv().await.expect("tail reply");
+                if reply.get(2).map(|f| f.as_ref()) == Some(&250u64.to_be_bytes()[..]) {
+                    let end = probe.recv().await.expect("tail end");
+                    assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+                    break;
+                }
+                assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 251 batches buffered");
+
+        let mut stalled = DealerSocket::new();
+        stalled.connect(&replay_ep).await.expect("stalled connects");
+        let mut req0 = ZmqMessage::from(Vec::new());
+        req0.push_back(0u64.to_be_bytes().to_vec().into());
+        let mut req1 = ZmqMessage::from(Vec::new());
+        req1.push_back(1u64.to_be_bytes().to_vec().into());
+        for _ in 0..256 {
+            stalled.send(req0.clone()).await.expect("flood start=0");
+        }
+
+        let mut end_req = ZmqMessage::from(Vec::new());
+        end_req.push_back(999u64.to_be_bytes().to_vec().into());
+        let mut blocked = false;
+        for _ in 0..100 {
+            for _ in 0..64 {
+                stalled.send(req1.clone()).await.expect("flood start=1");
+            }
+            probe.send(end_req.clone()).await.expect("probe send");
+            if timeout(Duration::from_millis(100), probe.recv())
+                .await
+                .is_err()
+            {
+                blocked = true;
+                break;
+            }
+        }
+        assert!(blocked, "non-reading dealer must block router.send");
+
+        // Enqueue one more batch while router.send is blocked, then drop the engine.
+        submit_and_wait(&engine, "late".to_string(), (200_000..200_016).collect()).await;
+        observed.next().await.expect("late batch published");
+        drop((observed, engine));
+
+        let (pub_free, replay_free) = timeout(Duration::from_secs(2), publisher)
+            .await
+            .expect("run_on must exit promptly when engine drops during stalled replay")
+            .expect("publisher task ok");
+        assert!(pub_free, "PUB port must be released before yielding");
+        assert!(replay_free, "ROUTER port must be released before yielding");
+        drop((stalled, probe));
+    }
+
+    #[tokio::test]
+    async fn serve_binds_configured_ports_and_answers_replay_probe() {
+        use tokio::time::timeout;
+
+        let pub_port = alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let engine = Engine::spawn(EngineParams::default());
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "publisher ends once test drops engine"
+        )]
+        let publisher = tokio::spawn(serve(engine.clone(), cfg));
+
+        let endpoint = format!("tcp://127.0.0.1:{replay_port}");
+        let mut dealer = DealerSocket::new();
+        timeout(Duration::from_secs(2), async {
+            while dealer.connect(&endpoint).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dealer connects to serve replay port");
+        let mut request = ZmqMessage::from(Vec::new());
+        request.push_back(0u64.to_be_bytes().to_vec().into());
+        dealer.send(request).await.expect("probe request");
+        let reply = timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("probe reply before timeout")
+            .expect("probe reply ok");
+        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+
+        drop(engine);
+        timeout(Duration::from_secs(2), publisher)
+            .await
+            .expect("serve exits before timeout")
+            .expect("serve task ok");
     }
 }

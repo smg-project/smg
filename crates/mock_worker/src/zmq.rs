@@ -410,10 +410,8 @@ pub async fn serve_until(
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
         return;
     }
-    let kv_zmq = cfg.try_kv_zmq_for(
-        u32::from(cfg.grpc_count).saturating_add(engine_index),
-        i32::try_from(engine_index).unwrap_or(i32::MAX),
-    );
+    let idx = u32::from(cfg.grpc_count).saturating_add(engine_index);
+    let kv_zmq = cfg.try_kv_zmq_for(idx, i32::try_from(engine_index).unwrap_or(i32::MAX));
     let kv_bound = match kv_zmq::bind_checked(&params, kv_zmq).await {
         Ok(bound) => bound,
         Err(e) => return tracing::error!("zmq engine {engine_index}: {e}"),
@@ -533,10 +531,9 @@ pub async fn serve_until(
         clippy::disallowed_methods,
         reason = "publisher self-terminates when the engine's event channel closes"
     )]
-    let _publisher = engine
-        .as_ref()
-        .zip(kv_bound)
-        .map(|(e, (kv, b))| tokio::spawn(kv_zmq::run_logged(e.clone(), kv, b)));
+    if let (Some(e), Some((kv, b))) = (&engine, kv_bound) {
+        let _publisher = tokio::spawn(kv_zmq::run_logged(e.clone(), kv, b, pending()));
+    }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();
     // The frontend's aborts take their own lane to the writer so that only they drop a request's
@@ -2329,7 +2326,10 @@ mod tests {
             .expect("replay reply ok");
         assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
         let _ = stop_tx.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(2), rank).await;
+        tokio::time::timeout(Duration::from_secs(5), rank)
+            .await
+            .expect("rank exits within timeout")
+            .expect("rank did not panic");
     }
 
     #[tokio::test]

@@ -529,9 +529,9 @@ supports two port layouts:
 - **Contiguous DP (`--kv-events-zmq-base-port <pub_base>` +
   `--kv-events-zmq-replay-base-port <replay_base>`):** matches
   `engine_servicer::kv_events::rank_sources`. Flat publisher slot `i`
-  (single-rank gRPC workers first, then ZMQ ranks via `Config::try_kv_zmq_for`
-  / `Config::kv_zmq_for`) publishes on `pub_base + i` (PUB) and answers replay
-  on `replay_base + i` (ROUTER). Startup rejects `--prefix-cache false`,
+  (single-rank gRPC workers first, then ZMQ ranks via `Config::try_kv_zmq_for`)
+  publishes on `pub_base + i` (PUB) and answers replay on `replay_base + i`
+  (ROUTER). Startup rejects `--prefix-cache false`,
   `--grpc-dp-size > 1`, non-positive bases, `u16` overflow, or any overlap
   between the PUB and replay port ranges for the configured slots. When
   `--zmq-start-index` splits one DP group across sibling processes on the same
@@ -541,10 +541,11 @@ supports two port layouts:
 In-process Rust tests can bind sockets ahead of time (including race-free
 ephemeral sockets) with `kv_zmq::bind` or `kv_zmq::bind_ephemeral` returning
 an opaque `kv_zmq::BoundPublisher`, and drive publishing via `kv_zmq::run_on`
-or `kv_zmq::run_until` (which reject engines without prefix caching or
-multi-group engines on `Wire::Sglang`, and synchronously unbind both sockets on
-exit). `grpc::serve_on` and `zmq::serve_until` validate engine compatibility
-and pre-bind KV-event sockets before registering or sending READY.
+or `kv_zmq::run_until` (which reject engines without prefix caching, outside
+`1..=8` cache groups, or multi-group engines on `Wire::Sglang`, and
+synchronously unbind both sockets on exit). `grpc::serve_on` and
+`zmq::serve_until` validate engine compatibility and pre-bind KV-event sockets
+before registering or sending READY.
 
 - PUB frames: `[topic, sequence as u64 big-endian, msgpack]`, the sequence
   counting from 0 per publisher (`--kv-events-topic`, empty by default as

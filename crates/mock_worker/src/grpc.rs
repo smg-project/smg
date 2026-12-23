@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -266,7 +266,7 @@ async fn serve_on(
     }
     let kv_zmq = match addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port)) {
         Some(i) => cfg.try_kv_zmq_for(u32::from(i), 0),
-        None => cfg.check_kv_zmq_ports().map(|()| None),
+        None => cfg.check_kv_zmq_ports(1).map(|()| None),
     };
     // Bound before the worker joins the fleet and serves, as an engine's bootstrap server is up
     // when its health answers.
@@ -294,10 +294,12 @@ async fn serve_on(
     let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
-    let publisher = ranks
-        .first()
-        .zip(kv_bound)
-        .map(|(r, (kv, bound))| kv_zmq::run_logged(r.engine.clone(), kv, bound));
+    let (kv_stop, kv_stop_rx) = oneshot::channel();
+    let kv_task = ranks.first().zip(kv_bound).map(|(r, (kv, bound))| {
+        let stop = futures::FutureExt::map(kv_stop_rx, |_| ());
+        #[expect(clippy::disallowed_methods, reason = "joined before serve_on returns")]
+        tokio::spawn(kv_zmq::run_logged(r.engine.clone(), kv, bound, stop))
+    });
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -417,23 +419,21 @@ async fn serve_on(
     };
     let mut server = pin!(server);
     let sides = async {
-        let publisher = async {
-            match publisher {
-                Some(publisher) => publisher.await,
-                None => pending().await,
-            }
-        };
         let bootstrap = async {
             match bootstrap {
                 Some(bootstrap) => bootstrap.await,
                 None => pending().await,
             }
         };
-        tokio::join!(publisher, bootstrap);
+        bootstrap.await;
     };
     tokio::select! {
         () = &mut server => {}
         () = sides => server.await,
+    }
+    if let Some(task) = kv_task {
+        let _ = kv_stop.send(());
+        let _ = task.await;
     }
 }
 
@@ -2449,7 +2449,6 @@ fn profile_response(result: Result<String, String>) -> common::ProfileResponse {
 #[cfg(test)]
 mod tests {
     use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
-    use tokio::sync::oneshot;
     use tonic::{transport::Channel, Code};
     use tonic_health::pb::health_client::HealthClient;
     use ts::{
@@ -2802,13 +2801,16 @@ mod tests {
             clippy::disallowed_methods,
             reason = "test stops and joins the worker task"
         )]
-        let worker = tokio::spawn(serve_with_listener_until(
-            Arc::new(cfg),
-            listener,
-            async move {
+        let worker = tokio::spawn(async move {
+            serve_with_listener_until(Arc::new(cfg), listener, async move {
                 let _ = stopped.await;
-            },
-        ));
+            })
+            .await;
+            (
+                std::net::TcpListener::bind(("127.0.0.1", pub_port)).is_ok(),
+                std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
+            )
+        });
 
         let endpoint = format!("tcp://127.0.0.1:{replay_port}");
         let mut dealer = DealerSocket::new();
@@ -2829,10 +2831,16 @@ mod tests {
         assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
 
         let _ = stop.send(());
-        tokio::time::timeout(Duration::from_secs(5), worker)
+        let (pub_free, replay_free) = tokio::time::timeout(Duration::from_secs(5), worker)
             .await
             .expect("worker stops before timeout")
             .expect("worker task ok");
+        assert!(pub_free, "PUB port must unbind before serve_on returns");
+        assert!(
+            replay_free,
+            "ROUTER port must unbind before serve_on returns"
+        );
+        drop(dealer);
     }
 
     #[tokio::test]

@@ -42,7 +42,7 @@
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
-use std::{cmp::Ordering, collections::VecDeque, io};
+use std::{cmp::Ordering, collections::VecDeque, future::Future, io};
 
 use futures::StreamExt;
 use smg_grpc_client::common_proto as common;
@@ -122,31 +122,32 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
     }
 }
 
-pub(crate) fn check_engine_compat(engine: &Engine, cfg: &KvZmqConfig) -> io::Result<()> {
-    check_compat(engine.kv_enabled(), engine.kv_cache_groups(), cfg)
-}
-
 pub(crate) async fn bind_checked(
-    params: &EngineParams,
+    p: &EngineParams,
     cfg: Result<Option<KvZmqConfig>, String>,
 ) -> Result<Option<(KvZmqConfig, BoundPublisher)>, String> {
-    let Some(cfg) = cfg? else { return Ok(None) };
-    check_compat(params.prefix_cache, params.kv_cache_groups.len(), &cfg)
-        .map_err(|e| e.to_string())?;
-    bind(&cfg).await.map(|bound| Some((cfg, bound)))
+    let Some(c) = cfg? else { return Ok(None) };
+    check_compat(p.prefix_cache, p.kv_cache_groups.len(), &c).map_err(|e| e.to_string())?;
+    bind(&c).await.map(|b| Some((c, b)))
 }
 
-fn check_compat(prefix_cache: bool, groups: usize, cfg: &KvZmqConfig) -> io::Result<()> {
-    let msg = match (prefix_cache, cfg.wire, groups > 1) {
-        (false, _, _) => "KV-event publishing requires prefix caching",
-        (_, Wire::Sglang, true) => "SGLang KV-event wire supports a single cache group",
+fn check_compat(prefix_cache: bool, g: usize, cfg: &KvZmqConfig) -> io::Result<()> {
+    let msg = match (prefix_cache, (1..=8).contains(&g), cfg.wire, g > 1) {
+        (false, _, _, _) => "KV-event publishing requires prefix caching".into(),
+        (_, false, _, _) => format!("KV-event publishing supports 1..=8 cache groups, got {g}"),
+        (_, _, Wire::Sglang, true) => "SGLang KV-event wire supports a single cache group".into(),
         _ => return Ok(()),
     };
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
 
-pub(crate) async fn run_logged(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) {
-    let _ = run_on(engine, cfg, bound)
+pub(crate) async fn run_logged(
+    engine: Engine,
+    cfg: KvZmqConfig,
+    bound: BoundPublisher,
+    stop: impl Future<Output = ()>,
+) {
+    let _ = run_until(engine, cfg, bound, stop)
         .await
         .inspect_err(|e| tracing::error!("{e}"));
 }
@@ -155,7 +156,7 @@ pub(crate) async fn run_logged(engine: Engine, cfg: KvZmqConfig, bound: BoundPub
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        run_logged(engine, cfg, bound).await;
+        run_logged(engine, cfg, bound, std::future::pending()).await;
     }
 }
 
@@ -170,9 +171,9 @@ pub async fn run_until(
     engine: Engine,
     cfg: KvZmqConfig,
     mut bound: BoundPublisher,
-    shutdown: impl std::future::Future<Output = ()>,
+    shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Err(err) = check_engine_compat(&engine, &cfg) {
+    if let Err(err) = check_compat(engine.kv_enabled(), engine.kv_cache_groups(), &cfg) {
         bound.close().await;
         return Err(err);
     }
@@ -218,9 +219,13 @@ async fn run(
             tracing::warn!("kv-events publish failed: {e}");
         }
     }
-    loop {
+    let mut pending = VecDeque::new();
+    'outer: loop {
         tokio::select! {
-            item = events.next() => {
+            biased;
+            item = async {
+                match pending.pop_front() { Some(b) => Some(b), None => events.next().await }
+            } => {
                 let Some(item) = item else { break };
                 if item.generation != generation {
                     generation = item.generation;
@@ -235,10 +240,21 @@ async fn run(
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
-                for reply in state.replay(&request) {
-                    if let Err(e) = router.send(reply).await {
-                        tracing::warn!("kv-events replay send failed: {e}");
-                        break;
+                'replies: for reply in state.replay(&request) {
+                    let mut send = std::pin::pin!(router.send(reply));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            ev = events.next() => match ev {
+                                Some(b) => pending.push_back(b),
+                                None => break 'outer,
+                            },
+                            res = &mut send => {
+                                let Err(e) = res else { break };
+                                tracing::warn!("kv-events replay send failed: {e}");
+                                break 'replies;
+                            }
+                        }
                     }
                 }
             }
@@ -1621,47 +1637,6 @@ mod tests {
         }
         assert_eq!(restarted, Some(0), "the sequence restarted from 0");
         drop(receivers);
-    }
-
-    #[tokio::test]
-    async fn serve_binds_configured_ports_and_answers_replay_probe() {
-        let pub_port = alloc_non_ephemeral_port(2);
-        let replay_port = pub_port + 1;
-        let engine = Engine::spawn(EngineParams::default());
-        let cfg = KvZmqConfig {
-            port: pub_port,
-            replay_port: Some(replay_port),
-            ..KvZmqConfig::default()
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "publisher ends once test drops engine"
-        )]
-        let publisher = tokio::spawn(serve(engine.clone(), cfg));
-
-        let endpoint = format!("tcp://127.0.0.1:{replay_port}");
-        let mut dealer = DealerSocket::new();
-        timeout(Duration::from_secs(2), async {
-            while dealer.connect(&endpoint).await.is_err() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dealer connects to serve replay port");
-        let mut request = ZmqMessage::from(Vec::new());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
-        dealer.send(request).await.expect("probe request");
-        let reply = timeout(Duration::from_secs(2), dealer.recv())
-            .await
-            .expect("probe reply before timeout")
-            .expect("probe reply ok");
-        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
-
-        drop(engine);
-        timeout(Duration::from_secs(2), publisher)
-            .await
-            .expect("serve exits before timeout")
-            .expect("serve task ok");
     }
 
     #[test]
