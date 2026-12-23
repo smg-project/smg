@@ -97,12 +97,22 @@ impl Loads {
 
     #[inline(always)]
     pub(super) fn may_count_ended(&self, sent: u64) -> bool {
+        self.may_count_ended_at(sent, published_loads())
+    }
+
+    #[inline(always)]
+    pub(super) fn may_count_ended_at(&self, sent: u64, published: u64) -> bool {
         if sent == 0 {
             return false;
         }
         let seen = self.seen_published.load(Ordering::Acquire);
         let latest = self.latest_sample.load(Ordering::Acquire);
-        sent <= latest || seen != published_loads()
+        sent <= latest || seen != published
+    }
+
+    #[cfg(test)]
+    pub(super) fn seen_published(&self) -> u64 {
+        self.seen_published.load(Ordering::Acquire)
     }
 
     pub(super) fn with_latest<R>(&self, f: impl FnOnce(&LoadSnapshot) -> Option<R>) -> Option<R> {
@@ -247,9 +257,12 @@ impl InProcess {
         feed: Option<&mut LoadReceiver>,
     ) {
         let uses = self.uses_loads();
-        let tell = |newest: &_| {
+        let tell = |newest: &Arc<LoadSnapshot>| {
             if uses {
                 self.tell_loads(members, told, newest);
+            }
+            if let Some(at) = newest.latest_complete_at() {
+                self.advance_latest_sample(self.clock.micros(at));
             }
         };
         self.loads.keep(feed, tell);

@@ -146,7 +146,7 @@ impl InProcess {
         })
     }
 
-    fn advance_latest_sample(&self, s: u64) {
+    pub(super) fn advance_latest_sample(&self, s: u64) {
         if s > self.loads.latest_sample.load(Ordering::Relaxed) {
             self.loads.latest_sample.fetch_max(s, Ordering::Release);
         }

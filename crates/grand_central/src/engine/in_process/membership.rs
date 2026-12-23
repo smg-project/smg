@@ -4,7 +4,7 @@ use std::{
     future::pending,
     mem, ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock, Weak,
     },
 };
@@ -63,13 +63,29 @@ impl<G: Generation> Members for WorkerRegistry<G> {
     }
 }
 
-#[derive(Default)]
+enum Bound {
+    Ambiguous,
+    Registry(Weak<dyn Worker>),
+    Picked(Weak<dyn Worker>),
+}
+
 pub(super) struct Handed(
     OnceLock<Arc<dyn Members>>,
     AtomicBool,
-    RwLock<FxHashMap<WorkerId, Option<Weak<dyn Worker>>>>,
-    AtomicBool,
+    RwLock<FxHashMap<WorkerId, Bound>>,
+    AtomicU64,
 );
+
+impl Default for Handed {
+    fn default() -> Self {
+        Self(
+            OnceLock::new(),
+            AtomicBool::new(false),
+            RwLock::new(FxHashMap::default()),
+            AtomicU64::new(1),
+        )
+    }
+}
 
 impl Handed {
     pub(super) fn get(&self) -> Option<&Arc<dyn Members>> {
@@ -77,58 +93,45 @@ impl Handed {
     }
 
     #[inline(always)]
-    pub(super) fn forgot(&self) -> bool {
+    pub(super) fn epoch(&self) -> u64 {
         self.3.load(Ordering::Acquire)
     }
 
     pub(super) fn object_of(&self, id: WorkerId) -> Option<Arc<dyn Worker>> {
-        self.2.read().get(&id).and_then(|w| w.as_ref()?.upgrade())
+        match self.2.read().get(&id)? {
+            Bound::Ambiguous => None,
+            Bound::Registry(w) | Bound::Picked(w) => w.upgrade(),
+        }
     }
 
     pub(super) fn set_object(&self, id: WorkerId, worker: Weak<dyn Worker>) {
-        self.2.write().insert(id, Some(worker));
+        self.2.write().insert(id, Bound::Registry(worker));
     }
 
     pub(super) fn set_ambiguous(&self, id: WorkerId) {
-        self.2.write().insert(id, None);
+        self.2.write().insert(id, Bound::Ambiguous);
     }
 
     pub(super) fn remember(&self, id: WorkerId, worker: &Arc<dyn Worker>) {
-        if let Some(slot) = self.2.read().get(&id) {
-            if slot
-                .as_ref()
-                .is_none_or(|old| ptr::addr_eq(old.as_ptr(), Arc::as_ptr(worker)))
-            {
-                return;
-            }
-        }
-        let mut map = self.2.write();
-        if map.get(&id).is_some_and(Option::is_none) {
+        let keeps = |bound: &Bound| match bound {
+            Bound::Ambiguous => true,
+            Bound::Registry(old) => old.strong_count() > 0,
+            Bound::Picked(old) => ptr::addr_eq(old.as_ptr(), Arc::as_ptr(worker)),
+        };
+        if self.2.read().get(&id).is_some_and(keeps) {
             return;
         }
-        map.insert(id, Some(Arc::downgrade(worker)));
-    }
-
-    pub(super) fn remember_all(
-        &self,
-        entries: impl Iterator<Item = (WorkerId, Weak<dyn Worker>)>,
-    ) -> bool {
         let mut map = self.2.write();
-        if self.3.load(Ordering::Acquire) {
-            return false;
+        if map.get(&id).is_some_and(keeps) {
+            return;
         }
-        for (id, w) in entries {
-            if !map.get(&id).is_some_and(Option::is_none) {
-                map.insert(id, Some(w));
-            }
-        }
-        true
+        map.insert(id, Bound::Picked(Arc::downgrade(worker)));
     }
 
     pub(super) fn remove_object(&self, id: WorkerId) {
         let mut map = self.2.write();
-        self.3.store(true, Ordering::Release);
         map.remove(&id);
+        self.3.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn standing_ids(&self) -> Option<Vec<WorkerId>> {

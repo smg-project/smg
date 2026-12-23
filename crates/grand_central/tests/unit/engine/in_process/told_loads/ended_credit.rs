@@ -1101,6 +1101,8 @@ async fn tell_loads_uses_delta_snapshots_for_ended_credit_and_refreshes_on_reloa
 
 #[tokio::test]
 async fn manual_membership_without_registry_still_credits_completions() {
+    use std::sync::atomic::Ordering;
+
     let a = ready_worker("http://ended-manual-a:8000", MODEL);
     let b = ready_worker("http://ended-manual-b:8000", MODEL);
     let workers = vec![Arc::clone(&a), Arc::clone(&b)];
@@ -1132,7 +1134,13 @@ async fn manual_membership_without_registry_still_credits_completions() {
         &[(0, 1, 0, 0, t1), (1, 0, 1, 128, t1)],
     ));
     settle().await;
-    let _ = wait_next_micro(engine, engine.clock.micros(t1));
+    let t1_micros = engine.clock.micros(t1);
+    assert_eq!(
+        engine.loads.latest_sample.load(Ordering::Acquire),
+        t1_micros,
+        "manual-membership host must advance latest_sample when keeping a complete report"
+    );
+    let _ = wait_next_micro(engine, t1_micros);
     first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
 
     assert_eq!(
@@ -1144,10 +1152,16 @@ async fn manual_membership_without_registry_still_credits_completions() {
         a.url(),
         "manual-membership host without set_registry must still credit completions"
     );
-    // Steady-state sends after the kept publication must skip record_ended once no newer report exists.
-    let after_t1 = wait_next_micro(engine, engine.clock.micros(t1));
+    let after_t1 = wait_next_micro(engine, t1_micros);
+    let seen = engine.loads.seen_published();
     assert!(
-        !engine.may_count_ended(engine.clock.micros(after_t1)),
+        engine.loads.may_count_ended_at(t1_micros, seen),
+        "qualifying send at latest_sample must still check completion credit"
+    );
+    assert!(
+        !engine
+            .loads
+            .may_count_ended_at(engine.clock.micros(after_t1), seen),
         "manual-membership host must skip record_ended for sends newer than the latest complete report"
     );
     task.abort();
@@ -1408,7 +1422,7 @@ async fn direct_decision_guard_credits_after_reused_list_and_forget() {
     ]));
     let task = run_static(engine).await;
 
-    // Warm the reused ListCell past its first two decisions so PoolMembers::remembered reaches 2.
+    // Warm the reused ListCell so its remembered slot bit is set before forget.
     let maker = asks(11, &list, None);
     for _ in 0..3 {
         let now = Instant::now();
@@ -1426,13 +1440,24 @@ async fn direct_decision_guard_credits_after_reused_list_and_forget() {
     }
 
     // Forget `a`, re-join it, and verify a subsequent direct guard completion still credits it.
+    let epoch_before = engine.members.epoch();
     engine.forget(a.url());
+    assert!(engine.members.epoch() > epoch_before);
     engine.joined(a.url());
-    let d_at = Instant::now();
+    let d_at = wait_next_micro(engine, engine.clock.micros(Instant::now()));
     let mut guard = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &maker, d_at)
         .expect("post-forget decision");
     let picked = guard.take(0).expect("picked a");
     assert_eq!(picked.id, worker_id(a.as_ref()));
+    assert!(
+        list.lent()
+            .cell
+            .first_under(engine.document.load().applied)
+            .expect("cached pool members")
+            .remembered
+            .contains(engine.members.epoch(), picked.position as usize),
+        "remembered slot fast path must resume at the new removal epoch after forget"
+    );
     guard.dispatched(d_at);
 
     let t1 = wait_next_micro(engine, engine.clock.micros(d_at));
@@ -1462,4 +1487,377 @@ async fn direct_decision_guard_credits_after_reused_list_and_forget() {
         "direct guard completion after forget must still re-remember and credit the picked worker"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn delayed_decision_on_stale_list_does_not_overwrite_replacement_handle() {
+    use std::time::Duration;
+
+    use smg_worker::test_support::WorkerMonitor;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::{
+        engine::in_process::{membership::Members, task::tests::asks},
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+
+    let a_old = ready_worker("http://ended-stale-a:8000", MODEL);
+    let b = ready_worker("http://ended-stale-b:8000", MODEL);
+    let old_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_old), Arc::clone(&b)]));
+    let registry = Arc::new(WorkerRegistry::new());
+    let a_object = registry.register(Arc::clone(&a_old)).expect("reg a_old");
+    registry.register(Arc::clone(&b)).expect("reg b");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    engine.set_loads(monitor.subscribe());
+    let task = run_static(engine).await;
+
+    let margin = Duration::from_millis(20);
+    let t0 = Instant::now() + margin;
+    monitor.apply_pushed_load(&a_old, 0, &WaitingSample(0), t0);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(10_000), t0);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    // Warm `old_list` once so a second decision on it exercises stale-list remembering.
+    let old_maker = asks(13, &old_list, None);
+    let w_at = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    let mut warm = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker, w_at)
+        .expect("warm decision");
+    let warm_pick = warm.take(0).expect("warm pick");
+    warm.dispatched(w_at);
+    warm.completed(
+        &Outcome {
+            served: warm_pick.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        w_at,
+    );
+    drop(warm);
+
+    // Replace `a_old` at the same URL with `a_new`, keeping `old_list` alive.
+    let a_new = ready_worker("http://ended-stale-a:8000", MODEL);
+    assert!(registry.replace(&a_object, Arc::clone(&a_new)));
+    settle().await;
+    let new_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_new), Arc::clone(&b)]));
+    let only_a = [worker_id(b.as_ref())];
+    let only_b = [worker_id(a_old.as_ref())];
+    let mut new_maker = asks(14, &new_list, None);
+    new_maker.request.facts.tried = &only_a;
+
+    let t_rep = Instant::now() + margin;
+    monitor.apply_pushed_load(&a_new, 0, &WaitingSample(0), t_rep);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(10_000), t_rep);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    let d_at = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    let mut guard_a = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &new_maker, d_at)
+        .expect("replacement decision");
+    let picked_a = guard_a.take(0).expect("picked a_new");
+    assert_eq!(picked_a.id, worker_id(a_new.as_ref()));
+    guard_a.dispatched(d_at);
+
+    // Delayed second decision on `old_list` selects `b`; it must not clobber `a_new`.
+    let mut old_maker_b = asks(15, &old_list, None);
+    old_maker_b.request.facts.tried = &only_b;
+    let b_at = wait_next_micro(engine, engine.clock.micros(d_at));
+    let mut guard_b = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker_b, b_at)
+        .expect("stale decision");
+    let picked_b = guard_b.take(0).expect("picked b");
+    assert_eq!(picked_b.id, worker_id(b.as_ref()));
+    guard_b.dispatched(b_at);
+    guard_b.completed(
+        &Outcome {
+            served: picked_b.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        b_at,
+    );
+    drop(guard_b);
+
+    // Keep the covering report for `a_new` strictly unseen before direct-guard completion.
+    task.abort();
+    let t1 = wait_next_micro(engine, engine.clock.micros(b_at)) + margin;
+    monitor.apply_pushed_load(&a_new, 0, &WaitingSample(256), t1);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    let (pub_a, pub_a_at, _) = snap
+        .scored_coverage_for(a_new.as_ref())
+        .expect("a_new coverage");
+    let t2 = wait_next_micro(engine, engine.clock.micros(pub_a_at));
+    guard_a.completed(
+        &Outcome {
+            served: picked_a.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t2,
+    );
+    drop(guard_a);
+
+    let (credit_map, delay) = engine
+        .standing_spec()
+        .engine()
+        .counting_ended()
+        .next()
+        .expect("least_load counts ended");
+    let done = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&(worker_id(a_new.as_ref()), 0))
+        .map_or(0, |row| row.release_counting(0, pub_a, delay));
+    assert_eq!(
+        done, 1,
+        "delayed decision on stale list selecting b must not lose credit for replacement a_new"
+    );
+
+    // Even a stale decision selecting `a_old` itself must leave the live registry binding intact.
+    let mut old_maker_a = asks(16, &old_list, None);
+    old_maker_a.request.facts.tried = &only_a;
+    let stale_a_at = wait_next_micro(engine, engine.clock.micros(t2));
+    let mut stale_a =
+        DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker_a, stale_a_at)
+            .expect("stale a_old decision");
+    assert_eq!(
+        stale_a.take(0).expect("picked a_old").id,
+        worker_id(a_old.as_ref())
+    );
+    drop(stale_a);
+    let bound = engine
+        .members
+        .object_of(worker_id(a_new.as_ref()))
+        .expect("a_new remains bound");
+    assert!(
+        Arc::ptr_eq(&bound, &a_new),
+        "stale list pick must not replace live registry-owned worker binding"
+    );
+}
+
+#[tokio::test]
+async fn manual_host_preserves_completion_credit_across_non_counting_reload() {
+    use std::sync::atomic::Ordering;
+
+    let a = ready_worker("http://ended-reload-manual-a:8000", MODEL);
+    let b = ready_worker("http://ended-reload-manual-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 0))));
+    engine.joined(a.url());
+    engine.joined(b.url());
+    engine.set_loads(rx);
+    let task = run_static(engine).await;
+
+    let t0 = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 0, 0, 0, t0), (1, 0, 1, 128, t0)],
+    ));
+    settle().await;
+
+    let req = || PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    let _ = wait_next_micro(engine, engine.clock.micros(t0));
+    let mut first = engine.place(&req()).expect("initial least_load pick");
+    assert_eq!(first.worker.url(), a.url());
+    first.sent(Side::Single);
+
+    // Reload to least-cost (same send settings, non-counting), keep a covering report, then restore.
+    engine
+        .apply(least_cost_doc(2))
+        .expect("reload to least-cost");
+    let t1 = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    tx.send_replace(single_snap(
+        &workers,
+        &[(0, 1, 0, 0, t1), (1, 0, 1, 128, t1)],
+    ));
+    settle().await;
+    let kept_watermark = engine.loads.latest_sample.load(Ordering::Acquire);
+
+    engine
+        .apply(least_load_doc(3, None, 0))
+        .expect("restore least_load");
+    let _ = wait_next_micro(engine, engine.clock.micros(t1));
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    assert_eq!(
+        engine
+            .place(&req())
+            .expect("pick after restoring least_load")
+            .worker
+            .url(),
+        a.url(),
+        "manual host must preserve completion credit across non-counting policy reload"
+    );
+    assert!(
+        kept_watermark >= engine.clock.micros(t1),
+        "kept snapshot under non-counting policy must advance latest_sample watermark"
+    );
+    task.abort();
+}
+
+#[test]
+fn post_pick_workers_panic_does_not_escape_or_leak_lease() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use serde_json::json;
+
+    use crate::{
+        engine::{
+            decision_engine::{Request, RequestMaker},
+            in_process::LendsLists,
+            view::{Constraints, Phase},
+        },
+        stages::registry::StageRegistry,
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+
+    struct PanicAfterDecision<'a> {
+        request: Request<'a>,
+        list: &'a PublishedList,
+        decode: Option<(&'a PublishedList, &'a PartnerClasses)>,
+        made: AtomicBool,
+        workers_after_make: AtomicUsize,
+        panic_after: usize,
+    }
+
+    impl RequestMaker for PanicAfterDecision<'_> {
+        fn model(&self) -> &str {
+            self.request.facts.model
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.made.store(true, Ordering::Relaxed);
+            self.request
+        }
+    }
+
+    impl LendsLists for PanicAfterDecision<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            if self.made.load(Ordering::Relaxed)
+                && self.workers_after_make.fetch_add(1, Ordering::Relaxed) >= self.panic_after
+            {
+                panic!("post-pick workers lookup must not run after lease issuance");
+            }
+            match self.decode {
+                Some((decode, classes)) => WorkerLists::Pair(PairLists::of(
+                    self.list.lent(),
+                    decode.lent(),
+                    classes,
+                    &OpenPair,
+                )),
+                None => WorkerLists::Single(self.list.lent()),
+            }
+        }
+    }
+
+    let mut doc = PolicySpec::preset("least_load").expect("least_load preset");
+    doc.generation = 1;
+    let admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+        }
+    }))
+    .expect("admission");
+    doc.admissions.insert("one".to_owned(), admission);
+    doc.bindings[0].admission = Some("one".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid admitted spec");
+    let engine = InProcess::new(spec);
+
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    let a = ready_worker("http://ended-panic-a:8000", MODEL);
+    let list = PublishedList::new(Arc::from(vec![Arc::clone(&a)]));
+    let maker = PanicAfterDecision {
+        request: Request::of(b"r1", facts),
+        list: &list,
+        decode: None,
+        made: AtomicBool::new(false),
+        workers_after_make: AtomicUsize::new(0),
+        panic_after: 1,
+    };
+    let now = Instant::now();
+    let mut guard = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &maker, now)
+        .expect("single decision must not panic after lease issuance");
+    assert!(guard.take(0).is_some(), "first decision picks worker");
+    drop(guard);
+
+    let follow = PanicAfterDecision {
+        request: Request::of(b"r2", facts),
+        list: &list,
+        decode: None,
+        made: AtomicBool::new(false),
+        workers_after_make: AtomicUsize::new(0),
+        panic_after: 1,
+    };
+    let mut next = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &follow, now)
+        .expect("lease released cleanly");
+    assert!(
+        next.take(0).is_some(),
+        "released 1-slot lease must admit the next request"
+    );
+    drop(next);
+
+    // Pair prefill (`decide_at`) and deferred decode (`decode_decided`) must reuse decision lists.
+    let mut pair_doc = PolicySpec::pair_presets("least_load", "least_load").expect("pair preset");
+    pair_doc.generation = 1;
+    let pair_engine = InProcess::new(AppliedSpec::validate(&pair_doc).expect("valid pair spec"));
+    let prefill = ready_worker("http://ended-panic-prefill:8000", MODEL);
+    let decode = ready_worker("http://ended-panic-decode:8000", MODEL);
+    let prefill_list = PublishedList::new(Arc::from(vec![Arc::clone(&prefill)]));
+    let decode_list = PublishedList::new(Arc::from(vec![Arc::clone(&decode)]));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let mut prefill_req = Request::of(b"r3", facts);
+    prefill_req.facts.phase = Phase::Prefill;
+    prefill_req.constraints = Constraints {
+        decode_later: true,
+        ..Constraints::default()
+    };
+    let pair_maker = PanicAfterDecision {
+        request: prefill_req,
+        list: &prefill_list,
+        decode: Some((&decode_list, &classes)),
+        made: AtomicBool::new(false),
+        workers_after_make: AtomicUsize::new(0),
+        panic_after: 2,
+    };
+    let mut pair_guard =
+        DecisionGuard::decide_under(&pair_engine, GatewayId::LOCAL, &pair_maker, now)
+            .expect("prefill decision");
+    assert!(pair_guard.take(0).is_some());
+    pair_guard.dispatched(now);
+    let mut decode_req = Request::of(b"r3", facts);
+    decode_req.facts.phase = Phase::Decode;
+    let decode_maker = PanicAfterDecision {
+        request: decode_req,
+        list: &prefill_list,
+        decode: Some((&decode_list, &classes)),
+        made: AtomicBool::new(false),
+        workers_after_make: AtomicUsize::new(0),
+        panic_after: 1,
+    };
+    let decode_decision = pair_guard
+        .decide_decode_under(&decode_maker, now)
+        .expect("decode decision must not panic after lease issuance");
+    assert!(decode_decision.pick().is_some());
 }

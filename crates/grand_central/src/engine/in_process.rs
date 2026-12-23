@@ -97,7 +97,7 @@ use super::{
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
-    records::{worker_id, DecisionClock, PoolRecords},
+    records::{DecisionClock, PoolRecords},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -301,8 +301,64 @@ pub(crate) struct PoolMembers {
         [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS],
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
-    remembered: AtomicU8,
+    remembered: RememberedSlots,
     listed: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct RememberedSlots {
+    epoch: AtomicU64,
+    first: AtomicU64,
+    rest: OnceLock<Box<[AtomicU64]>>,
+    lock: Mutex<()>,
+}
+
+impl RememberedSlots {
+    #[inline(always)]
+    fn contains(&self, epoch: u64, pos: usize) -> bool {
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        if pos < 64 {
+            return (self.first.load(Ordering::Acquire) & (1u64 << pos)) != 0;
+        }
+        let Some(rest) = self.rest.get() else {
+            return false;
+        };
+        rest.get((pos - 64) >> 6)
+            .is_some_and(|word| (word.load(Ordering::Acquire) & (1u64 << (pos & 63))) != 0)
+    }
+
+    fn mark(&self, epoch: u64, pos: usize, len: usize) {
+        let _held = self.lock.lock();
+        let cur = self.epoch.load(Ordering::Relaxed);
+        if epoch < cur {
+            return;
+        }
+        if epoch > cur {
+            self.epoch.store(0, Ordering::Release);
+            self.first.store(0, Ordering::Relaxed);
+            if let Some(rest) = self.rest.get() {
+                for word in rest {
+                    word.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        if pos < 64 {
+            self.first.fetch_or(1u64 << pos, Ordering::Release);
+        } else if pos < len {
+            let rest = self.rest.get_or_init(|| {
+                (0..(len - 64).div_ceil(64))
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            rest[(pos - 64) >> 6].fetch_or(1u64 << (pos & 63), Ordering::Release);
+        }
+        if epoch > cur {
+            self.epoch.store(epoch, Ordering::Release);
+        }
+    }
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1373,7 +1429,7 @@ impl InProcess {
             load_limits: Default::default(),
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
-            remembered: AtomicU8::new(0),
+            remembered: RememberedSlots::default(),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
         }
     }
@@ -1794,7 +1850,6 @@ impl InProcess {
         let maker = &Handed(maker);
         let mut whole = None;
         let document = self.in_force();
-        let (counts_ended, applied) = (document.counts_ended, document.applied);
         let alone =
             self.under(&document)
                 .decide_into(maker, None, || maker.plain(), clock, &mut whole);
@@ -1809,94 +1864,68 @@ impl InProcess {
                     self.count_shed(shed.reason, shed.emptied_by);
                 }
                 match whole {
-                    Some((decided, later)) => {
-                        if counts_ended && decided.lease.is_some() {
-                            self.remember_picked(applied, maker, &decided);
-                        }
-                        Ok(Decided::Whole(decided, later))
-                    }
+                    Some((decided, later)) => Ok(Decided::Whole(decided, later)),
                     None => Err(DecisionRefused::Faulted),
                 }
             }
         }
     }
+}
 
+impl Loaded<'_, '_> {
     #[inline]
-    fn remember_picked(&self, applied: u64, maker: &impl LendsLists, decided: &DecideOutcome) {
+    fn remember_single(self, members: &PoolMembers, decided: &DecideOutcome) {
+        if !self.document.counts_ended || decided.lease.is_none() {
+            return;
+        }
         let Some(pick) = decided.decision.pick() else {
             return;
         };
-        match maker.workers() {
-            WorkerLists::Single(lent) => {
-                let cached = lent.cell.first_under(applied);
-                if cached.is_some_and(|m| {
-                    m.remembered.load(Ordering::Acquire) == 2 && !self.members.forgot()
-                }) {
-                    return;
-                }
-                self.remember_list_pick(
-                    lent,
-                    cached,
-                    pick.targets.as_slice().iter().map(|t| (t.position, t.id)),
-                );
+        let epoch = self.members.epoch();
+        for target in pick.targets.as_slice() {
+            let pos = target.position as usize;
+            if !members.remembered.contains(epoch, pos) {
+                self.remember_target(Some(members), members.workers(), epoch, pos, target.id);
             }
-            WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
-                let cached = lists.decode.cell.first_under(applied);
-                if cached.is_some_and(|m| {
-                    m.remembered.load(Ordering::Acquire) == 2 && !self.members.forgot()
-                }) {
-                    return;
-                }
-                self.remember_list_pick(
-                    lists.decode,
-                    cached,
-                    pick.targets
-                        .as_slice()
-                        .iter()
-                        .filter_map(|t| t.pair.map(|p| (p.decode_position, p.decode_id))),
-                );
+        }
+    }
+
+    #[inline]
+    fn remember_decode(self, lent: LentList<'_>, decided: &DecideOutcome) {
+        if !self.document.counts_ended || decided.lease.is_none() {
+            return;
+        }
+        let Some(pick) = decided.decision.pick() else {
+            return;
+        };
+        let cached = lent.cell.first_under(self.document.applied);
+        let epoch = self.members.epoch();
+        for target in pick.targets.as_slice() {
+            let Some(pair) = target.pair else {
+                continue;
+            };
+            let pos = pair.decode_position as usize;
+            if cached.is_none_or(|m| !m.remembered.contains(epoch, pos)) {
+                self.remember_target(cached, lent.workers, epoch, pos, pair.decode_id);
             }
-            WorkerLists::None => {}
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn remember_list_pick(
-        &self,
-        lent: LentList<'_>,
+    fn remember_target(
+        self,
         cached: Option<&PoolMembers>,
-        picked: impl Iterator<Item = (u32, WorkerId)>,
+        workers: &[Arc<dyn Worker>],
+        epoch: u64,
+        pos: usize,
+        id: WorkerId,
     ) {
         self.word_caught(|| {
-            if let Some(m) = cached.filter(|_| !self.members.forgot()) {
-                if m.remembered.load(Ordering::Acquire) == 1 {
-                    let entries = lent.workers.iter().enumerate().map(|(i, w)| {
-                        let id = lent.facts.and_then(|f| f.get(i)).map_or_else(
-                            || worker_id(w.as_ref()),
-                            |f| f.id_or(worker_id(w.as_ref())),
-                        );
-                        (id, Arc::downgrade(w))
-                    });
-                    if self.members.remember_all(entries) {
-                        m.remembered.store(2, Ordering::Release);
-                        return;
-                    }
-                } else {
-                    for (pos, id) in picked {
-                        if let Some(w) = lent.workers.get(pos as usize) {
-                            self.members.remember(id, w);
-                        }
-                    }
-                    let _ =
-                        m.remembered
-                            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
-                    return;
-                }
-            }
-            for (pos, id) in picked {
-                if let Some(w) = lent.workers.get(pos as usize) {
-                    self.members.remember(id, w);
+            if let Some(worker) = workers.get(pos) {
+                self.members.remember(id, worker);
+                if let Some(members) = cached {
+                    members.remembered.mark(epoch, pos, workers.len());
                 }
             }
         });
@@ -2558,6 +2587,8 @@ impl Loaded<'_, '_> {
             if single::noted(self, pick, members, plain, text, now, whole) {
                 if let Some(made) = late {
                     made.pick_read(pick.place);
+                } else if let Some((decided, _)) = whole.as_ref() {
+                    self.remember_single(members, decided);
                 }
                 sample::noted(self, maker, now, whole.as_ref(), lent_at);
                 return Ok(None);
@@ -2598,6 +2629,9 @@ impl Loaded<'_, '_> {
                         "a road that leaves a word beside its decision is lent no room"
                     );
                     let decided = with_shadow::issued(self, decision, &request, now, said);
+                    if late.is_none() {
+                        self.remember_single(members, &decided);
+                    }
                     *whole = Some((decided, later));
                     sample::whole(self, maker, &request, now, whole.as_ref(), Some(said));
                     return Ok(None);
@@ -2608,6 +2642,9 @@ impl Loaded<'_, '_> {
                     single::kept_in(decision, later, whole)
                 };
                 single::issued_where_kept(self, &request, now, late, kept);
+                if late.is_none() {
+                    self.remember_single(members, &kept.0);
+                }
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
@@ -2650,6 +2687,8 @@ impl Loaded<'_, '_> {
                 );
                 if let Some(made) = late {
                     made.note_shed_over(&answer.decision, pair::shed_over);
+                } else {
+                    self.remember_decode(lists.decode, answer);
                 }
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
@@ -2806,7 +2845,7 @@ impl InProcess {
                         }
                         None => first,
                     };
-                    pair::decided_again::<DEFER>(
+                    let answer = pair::decided_again::<DEFER>(
                         own,
                         &lists,
                         &mut request,
@@ -2819,14 +2858,15 @@ impl InProcess {
                         counted,
                         &lends,
                         false,
-                    )
+                    );
+                    if !DEFER {
+                        own.remember_decode(lists.decode, &answer);
+                    }
+                    answer
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),
             })
         })?;
-        if !DEFER && document.counts_ended && answer.lease.is_some() {
-            self.remember_picked(document.applied, maker, &answer);
-        }
         Ok(answer)
     }
 
