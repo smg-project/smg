@@ -254,24 +254,29 @@ fn get_epoch() -> u64 {
     EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Prime period (<= 8) so alternating lookups and inserts cannot alias out of touches.
+/// Prime period (<= 8) so alternating lookups cannot alias out of sampled touches.
 const TOUCH_SAMPLE_PERIOD: u8 = 7;
 
 thread_local! {
     static LOOKUP_SAMPLE_COUNTER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// Ceiling for syncing `EPOCH_COUNTER` from snapshots; higher epochs are rebased.
+/// Exclusive cap for raw snapshot epochs synced into `EPOCH_COUNTER`; epochs at or above it rebase.
 const MAX_SYNCED_EPOCH: u64 = u64::MAX / 2;
 
 fn snapshot_epoch_plan(
     nodes: &[SnapshotNode],
     current_counter: u64,
-) -> (Option<Vec<u64>>, Option<u64>) {
+) -> (Option<(u64, Vec<u64>)>, Option<u64>) {
+    let ceiling = MAX_SYNCED_EPOCH.max(current_counter);
     let mut max_epoch: Option<u64> = None;
+    let mut max_ordinary: Option<u64> = None;
     for node in nodes {
         for &(_, epoch) in &node.tenants {
             max_epoch = Some(max_epoch.map_or(epoch, |cur| cur.max(epoch)));
+            if epoch < ceiling {
+                max_ordinary = Some(max_ordinary.map_or(epoch, |cur| cur.max(epoch)));
+            }
         }
     }
     let Some(max_epoch) = max_epoch else {
@@ -280,17 +285,22 @@ fn snapshot_epoch_plan(
     if max_epoch < current_counter {
         return (None, None);
     }
-    if max_epoch < MAX_SYNCED_EPOCH {
+    if max_epoch < ceiling {
         return (None, Some(max_epoch + 1));
     }
-    let mut unique: Vec<u64> = nodes
+    let mut oversized: Vec<u64> = nodes
         .iter()
-        .flat_map(|node| node.tenants.iter().map(|&(_, epoch)| epoch))
+        .flat_map(|node| {
+            node.tenants
+                .iter()
+                .filter_map(|&(_, epoch)| (epoch >= ceiling).then_some(epoch))
+        })
         .collect();
-    unique.sort_unstable();
-    unique.dedup();
-    let next_epoch = unique.len() as u64;
-    (Some(unique), Some(next_epoch))
+    oversized.sort_unstable();
+    oversized.dedup();
+    let base = current_counter.max(max_ordinary.map_or(0, |m| m + 1));
+    let next_epoch = base.saturating_add(oversized.len() as u64);
+    (Some((base, oversized)), Some(next_epoch))
 }
 
 struct Node {
@@ -1194,20 +1204,23 @@ impl Tree {
         result
     }
 
-    /// `enter` runs only on sampled hits and must prove a `MutationGuard` on this tree.
+    /// `enter` runs only on sampled non-empty lookups and must prove a `MutationGuard` on this tree.
     #[inline]
     fn touch_sampled<G: MutationProof>(
         node: &NodeRef,
         tenant: &TenantKey,
         enter: impl FnOnce() -> G,
     ) {
+        if tenant.as_ref() == "empty" {
+            return;
+        }
         let sample = LOOKUP_SAMPLE_COUNTER.with(|c| {
             let n = c.get();
             let next = n + 1;
             c.set(if next == TOUCH_SAMPLE_PERIOD { 0 } else { next });
             n
         });
-        if sample == 0 && tenant.as_ref() != "empty" {
+        if sample == 0 {
             let epoch = get_epoch();
             let _mutation = enter();
             if let Some(mut entry) = node.tenant_last_access_time.get_mut(tenant) {
@@ -2297,12 +2310,14 @@ impl Tree {
         let nodes = &snapshot.nodes;
         let (epoch_remap, next_epoch) =
             snapshot_epoch_plan(nodes, epoch_counter.load(Ordering::Relaxed));
+        let epoch_remap_ref = epoch_remap
+            .as_ref()
+            .map(|(base, oversized)| (*base, oversized.as_slice()));
         let mut idx = 0usize;
         #[expect(clippy::expect_used, reason = "a fresh tree's root is unshared")]
         let root = Arc::get_mut(&mut tree.root).expect("a fresh tree's root is unshared");
         root.text = RwLock::new(NodeText::new(&nodes[0].edge));
-        let root_children =
-            tree.populate_restored_node(&tree.root, &nodes[idx], epoch_remap.as_deref());
+        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx], epoch_remap_ref);
         idx += 1;
 
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
@@ -2338,8 +2353,7 @@ impl Tree {
                 tree.release_tenant_counts(&replaced);
             }
 
-            let child_count =
-                tree.populate_restored_node(&child_node, child_snap, epoch_remap.as_deref());
+            let child_count = tree.populate_restored_node(&child_node, child_snap, epoch_remap_ref);
             idx += 1;
 
             if child_count > 0 {
@@ -2358,12 +2372,15 @@ impl Tree {
         &self,
         target: &NodeRef,
         snap_node: &SnapshotNode,
-        epoch_remap: Option<&[u64]>,
+        epoch_remap: Option<(u64, &[u64])>,
     ) -> u32 {
         let edge_chars = target.text.read().char_count();
         for (tenant_str, epoch) in &snap_node.tenants {
             let stored_epoch = match epoch_remap {
-                Some(unique) => unique.partition_point(|&e| e < *epoch) as u64,
+                Some((base, oversized)) => match oversized.binary_search(epoch) {
+                    Ok(rank) => base.saturating_add(rank as u64),
+                    Err(_) => *epoch,
+                },
                 None => *epoch,
             };
             let tenant_id = intern_tenant(tenant_str);

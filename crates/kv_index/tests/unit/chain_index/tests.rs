@@ -2635,7 +2635,7 @@ fn split_run_and_writer_arrays_index_across_chunks_and_dir_blocks() {
             partials: marker + 5,
             forwards: marker + 6,
         };
-        run.reincarnate(writer, idx + 1, marker + 7, window);
+        run.reincarnate(writer, idx + 1, marker + 7, window, || {});
         set(cov, (idx as u32) * 3);
     }
 
@@ -4198,4 +4198,445 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(index.debug_blocks(), reference.blocks());
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
+}
+
+#[test]
+fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
+    let index = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let c = index.intern_worker("c").expect("c");
+    let d = index.intern_worker("d").expect("d");
+    let (mut ma, mut mb, mut mc) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(73, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut branch = chain[..3].to_vec();
+    branch.push(content(74, 3));
+    let branch_blocks = blocks_of(&branch);
+
+    index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+    reference.apply_stored(a, &blocks, None).expect("ref a");
+    index
+        .apply_stored(c, &branch_blocks, None, &mut mc)
+        .expect("c");
+    reference
+        .apply_stored(c, &branch_blocks, None)
+        .expect("ref c");
+    index
+        .apply_stored(b, &blocks[..2], None, &mut mb)
+        .expect("b");
+    reference
+        .apply_stored(b, &blocks[..2], None)
+        .expect("ref b");
+
+    let run_id = ma.get(blocks[0].seq_hash).expect("run").run;
+    let (run, writer, coverage) = index.slab.run_writer_and_coverage(run_id);
+    let (window, _) = run.snapshot_full(writer);
+    assert_eq!(index.held_in(coverage, &window, a), 4);
+    assert_eq!(index.held_in(coverage, &window, b), 2);
+    assert_eq!(index.held_in(coverage, &window, d), 0);
+    {
+        let mut meta = writer.meta.lock();
+        let mut pending = PendingRuns::Empty;
+        assert!(matches!(
+            index.store_in_run(
+                a,
+                run_id,
+                run,
+                writer,
+                coverage,
+                &mut meta,
+                0,
+                &blocks,
+                0,
+                &mut pending,
+            ),
+            InRun::Done
+        ));
+    }
+
+    let child_id = mc.get(branch_blocks[3].seq_hash).expect("child").run;
+    let (child_run, child_writer, child_cov) = index.slab.run_writer_and_coverage(child_id);
+    let (child_win, _) = child_run.snapshot_full(child_writer);
+    assert_eq!(index.held_in(child_cov, &child_win, d), 0);
+
+    let diverge_at_held = [StoredBlock {
+        seq_hash: blocks[2].seq_hash,
+        content_hash: content(75, 2),
+    }];
+    index
+        .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash), &mut mb)
+        .expect("b diverge at held");
+    reference
+        .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash))
+        .expect("ref b diverge at held");
+    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(scores(&index, &chain), vec![(a, 4), (b, 2), (c, 3)]);
+    assert_eq!(
+        scores(&index, &[chain[0], chain[1], content(75, 2)]),
+        vec![(a, 2), (b, 3), (c, 2)]
+    );
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    let chain2: Vec<ContentHash> = (0..4).map(|p| content(77, p)).collect();
+    let blocks2 = blocks_of(&chain2);
+    let mut branch2 = chain2[..3].to_vec();
+    branch2.push(content(78, 3));
+    let branch2_blocks = blocks_of(&branch2);
+    index.apply_stored(a, &blocks2, None, &mut ma).expect("a2");
+    reference.apply_stored(a, &blocks2, None).expect("ref a2");
+    index
+        .apply_stored(c, &branch2_blocks, None, &mut mc)
+        .expect("c2");
+    reference
+        .apply_stored(c, &branch2_blocks, None)
+        .expect("ref c2");
+    index
+        .apply_stored(b, &blocks2[..2], None, &mut mb)
+        .expect("b2");
+    reference
+        .apply_stored(b, &blocks2[..2], None)
+        .expect("ref b2");
+
+    let skip_impostor = [
+        blocks2[0],
+        StoredBlock {
+            seq_hash: blocks2[1].seq_hash,
+            content_hash: content(79, 1),
+        },
+    ];
+    index
+        .apply_stored(b, &skip_impostor, None, &mut mb)
+        .expect("b skip impostor");
+    reference
+        .apply_stored(b, &skip_impostor, None)
+        .expect("ref b skip impostor");
+    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(scores(&index, &chain2), vec![(a, 4), (b, 1), (c, 3)]);
+    assert_eq!(
+        scores(&index, &[chain2[0], content(79, 1)]),
+        vec![(a, 1), (b, 2), (c, 1)]
+    );
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn drop_worker_skips_recycled_slot_and_deduplicates_forwarded_suffix() {
+    use std::sync::atomic::AtomicBool;
+    let index = Arc::new(ChainIndex::with_max_workers(8));
+    let w = index.intern_worker("w").expect("w");
+    let u = index.intern_worker("u").expect("u");
+    let (mut mw, mut mu, mut other_mw) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..5).map(|p| content(81, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w, &blocks[..4], None, &mut mw)
+        .expect("w");
+    index
+        .apply_stored(u, &blocks[..4], None, &mut mu)
+        .expect("u");
+    index.apply_removed(u, &[blocks[1].seq_hash], &mut mu);
+    index.apply_removed(
+        u,
+        &[blocks[0].seq_hash, blocks[2].seq_hash, blocks[3].seq_hash],
+        &mut mu,
+    );
+    index
+        .apply_stored(w, &blocks[4..], Some(blocks[3].seq_hash), &mut mw)
+        .expect("w extend suffix");
+    let prefix_id = mw.get(blocks[0].seq_hash).expect("prefix").run;
+    let suffix_id = mw.get(blocks[4].seq_hash).expect("suffix").run;
+    assert_ne!(prefix_id, suffix_id);
+    let suffix_gen = index.slab.run(suffix_id).generation();
+
+    let probe_blocks = blocks_of(&[content(82, 0)]);
+    index
+        .apply_stored(w, &probe_blocks, None, &mut mw)
+        .expect("probe");
+    let probe_id = mw.get(probe_blocks[0].seq_hash).expect("probe id").run;
+
+    let blocker_blocks = blocks_of(&[content(83, 0)]);
+    index
+        .apply_stored(w, &blocker_blocks, None, &mut mw)
+        .expect("blocker");
+    let blocker_id = mw.get(blocker_blocks[0].seq_hash).expect("blocker id").run;
+
+    let other_chain: Vec<ContentHash> = (0..4).map(|p| content(84, p)).collect();
+    let other_blocks = blocks_of(&other_chain);
+    index
+        .apply_stored(u, &other_blocks, None, &mut mu)
+        .expect("u other");
+    index
+        .apply_stored(w, &other_blocks[..3], None, &mut other_mw)
+        .expect("w other partial");
+
+    let mut clear_map = ChainBlockMap::default();
+    for k in 1u64..=4 {
+        clear_map.insert(SequenceHash(k), BlockRef { run: 0, offset: 0 });
+    }
+    let keys: Vec<SequenceHash> = clear_map.iter().map(|(k, _)| k).collect();
+    assert_eq!(keys.len(), 4);
+    clear_map.insert(
+        keys[0],
+        BlockRef {
+            run: suffix_id,
+            offset: 0,
+        },
+    );
+    clear_map.insert(
+        keys[1],
+        BlockRef {
+            run: blocker_id,
+            offset: 0,
+        },
+    );
+    clear_map.insert(
+        keys[2],
+        BlockRef {
+            run: GONE,
+            offset: 0,
+        },
+    );
+    clear_map.insert(
+        keys[3],
+        BlockRef {
+            run: probe_id,
+            offset: 0,
+        },
+    );
+    let places: Vec<u32> = clear_map.places().map(|at| at.run).collect();
+    assert_eq!(places, vec![suffix_id, blocker_id, GONE, probe_id]);
+
+    let free_before = index.slab.free.len();
+    let done = Arc::new(AtomicBool::new(false));
+    let guard = index.slab.writer(blocker_id).meta.lock();
+    let t = {
+        let index = Arc::clone(&index);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            index.apply_cleared(w, &mut clear_map);
+            done.store(true, Ordering::Release);
+        })
+    };
+
+    for _ in 0..10_000_000 {
+        if index.slab.free.len() > free_before || done.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if index.slab.free.len() == free_before || done.load(Ordering::Acquire) {
+        drop(guard);
+        let _ = t.join();
+        panic!("clear thread did not park on blocker after freeing probe");
+    }
+
+    let filler_blocks = blocks_of(&[content(85, 0)]);
+    index
+        .apply_stored(u, &filler_blocks, None, &mut mu)
+        .expect("u filler");
+    assert_eq!(index.slab.free.len(), free_before);
+
+    index.apply_removed(
+        w,
+        &[blocks[2].seq_hash, blocks[3].seq_hash, blocks[4].seq_hash],
+        &mut mw,
+    );
+    assert!(index.slab.writer(suffix_id).meta.lock().dead);
+    assert_eq!(index.slab.free.len(), free_before + 1);
+
+    index.apply_removed(u, &[other_blocks[1].seq_hash], &mut mu);
+    let recycled_id = index
+        .resolve(mu.get(other_blocks[2].seq_hash).expect("d2"))
+        .expect("recycled live")
+        .0
+        .run;
+    assert_eq!(recycled_id, suffix_id);
+    assert_eq!(index.slab.run(suffix_id).generation(), suffix_gen + 1);
+    assert!(has(index.slab.coverage(suffix_id), u));
+    assert_eq!(scores(&index, &other_chain), vec![(w, 3), (u, 1)]);
+
+    let w_blocks_before = index.worker_block_count(w);
+    let distinct_before = index.entry_count();
+    drop(guard);
+    t.join().expect("clear thread");
+
+    assert!(has(index.slab.coverage(suffix_id), u));
+    assert_eq!(scores(&index, &other_chain), vec![(w, 3), (u, 1)]);
+    assert_eq!(index.worker_block_count(w), w_blocks_before - 1);
+    assert_eq!(index.entry_count(), distinct_before - 1);
+
+    let index2 = ChainIndex::with_max_workers(32);
+    let a = index2.intern_worker("a").expect("a");
+    let b = index2.intern_worker("b").expect("b");
+    let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain2: Vec<ContentHash> = (0..5).map(|p| content(86, p)).collect();
+    let blocks2 = blocks_of(&chain2);
+    index2
+        .apply_stored(a, &blocks2[..4], None, &mut ma)
+        .expect("a");
+    index2
+        .apply_stored(b, &blocks2[..4], None, &mut mb)
+        .expect("b");
+    index2.apply_removed(b, &[blocks2[1].seq_hash], &mut mb);
+    index2.apply_cleared(b, &mut mb);
+    index2
+        .apply_stored(a, &blocks2[4..], Some(blocks2[3].seq_hash), &mut ma)
+        .expect("a extend suffix");
+    assert_ne!(
+        ma.get(blocks2[0].seq_hash).expect("p2").run,
+        ma.get(blocks2[4].seq_hash).expect("s2").run
+    );
+    index2.apply_cleared(a, &mut ma);
+    assert_eq!(index2.worker_block_count(a), 0);
+    assert_eq!(index2.stats().runs_live, 0);
+    assert_eq!(index2.stats().blocks_live, 0);
+
+    let chain3: Vec<ContentHash> = (0..4).map(|p| content(87, p)).collect();
+    let blocks3 = blocks_of(&chain3);
+    index2.apply_stored(a, &blocks3, None, &mut ma).expect("a3");
+    index2.apply_removed(a, &[blocks3[2].seq_hash, blocks3[3].seq_hash], &mut ma);
+    let run3 = ma.get(blocks3[0].seq_hash).expect("run3").run;
+    let mut extra_maps = Vec::new();
+    for i in 0..PARTIAL_CAP {
+        let wi = index2
+            .intern_worker(&format!("p-{i}"))
+            .expect("partial worker");
+        let mut mi = ChainBlockMap::default();
+        index2
+            .apply_stored(wi, &blocks3[..2], None, &mut mi)
+            .expect("partial store");
+        extra_maps.push((wi, mi));
+    }
+    let forwards3 = index2.slab.writer(run3).forwards.load(Ordering::Relaxed);
+    assert!(index2
+        .arena
+        .forward_records(forwards3)
+        .iter()
+        .any(|&(_, suffix, _)| suffix == GONE));
+    index2.apply_cleared(a, &mut ma);
+    assert_eq!(index2.worker_block_count(a), 0);
+    for (wi, mut mi) in extra_maps {
+        index2.apply_cleared(wi, &mut mi);
+    }
+    assert_eq!(index2.stats().runs_live, 0);
+    assert_eq!(index2.stats().blocks_live, 0);
+}
+
+#[test]
+fn drop_worker_wraps_low_version_and_reincarnate_inits_coverage_in_step() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let u = index.intern_worker("u").expect("u");
+    let (mut mw, mut mu) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..3).map(|p| content(88, p)).collect();
+    let blocks = blocks_of(&chain);
+
+    index
+        .apply_stored(w, &blocks[..2], None, &mut mw)
+        .expect("w parent");
+    index
+        .apply_stored(u, &blocks[..2], None, &mut mu)
+        .expect("u parent");
+    index
+        .apply_stored(w, &blocks[2..], Some(blocks[1].seq_hash), &mut mw)
+        .expect("w child");
+    index.apply_cleared(u, &mut mu);
+
+    let parent_id = mw.get(blocks[0].seq_hash).expect("parent").run;
+    let child_id = mw.get(blocks[2].seq_hash).expect("child").run;
+    assert_ne!(parent_id, child_id);
+    assert_eq!(
+        index.slab.writer(child_id).parent.load(Ordering::Relaxed),
+        parent_id
+    );
+    assert_eq!(
+        index
+            .arena
+            .table_live(index.slab.run(parent_id).children.load(Ordering::Relaxed)),
+        1
+    );
+
+    index
+        .slab
+        .run(parent_id)
+        .version
+        .store((3u64 << 32) | 0xFFFF_FFFE, Ordering::Relaxed);
+
+    let mut clear_map = ChainBlockMap::default();
+    clear_map.insert(SequenceHash(1), BlockRef { run: 0, offset: 0 });
+    clear_map.insert(SequenceHash(2), BlockRef { run: 0, offset: 0 });
+    let keys: Vec<SequenceHash> = clear_map.iter().map(|(k, _)| k).collect();
+    assert_eq!(keys.len(), 2);
+    clear_map.insert(
+        keys[0],
+        BlockRef {
+            run: parent_id,
+            offset: 0,
+        },
+    );
+    clear_map.insert(
+        keys[1],
+        BlockRef {
+            run: child_id,
+            offset: 0,
+        },
+    );
+    let places: Vec<u32> = clear_map.places().map(|at| at.run).collect();
+    assert_eq!(places, vec![parent_id, child_id]);
+
+    index.apply_cleared(w, &mut clear_map);
+
+    assert_eq!(index.slab.run(parent_id).generation(), 3);
+    assert_eq!(
+        index.slab.run(parent_id).version.load(Ordering::Relaxed),
+        (3u64 << 32) | 2
+    );
+    assert!(index.slab.writer(parent_id).meta.lock().dead);
+    assert!(!has(index.slab.coverage(parent_id), w));
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(index.entry_count(), 0);
+    assert_eq!(index.stats().runs_live, 0);
+    assert_eq!(index.stats().blocks_live, 0);
+
+    let slab = RunSlab::new(1);
+    let window = Window {
+        block: 10,
+        base: 0,
+        engine: 20,
+        len: 3,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    let id = slab.alloc(0, ROOT, window).expect("fresh slot");
+    let (run, writer, _) = slab.run_writer_and_coverage(id);
+    run.version
+        .store((3u64 << 32) | 0xFFFF_FFFE, Ordering::Relaxed);
+    writer.meta.lock().dead = true;
+    slab.free.push(id);
+    let mut observed = None;
+    let recycled = slab
+        .alloc_with(1, ROOT, window, |cov| {
+            assert!(writer.meta.try_lock().is_none());
+            observed = Some(run.version.load(Ordering::Relaxed));
+            set(cov, 0);
+        })
+        .expect("recycled slot");
+    assert_eq!(recycled, id);
+    assert_eq!(observed, Some((4u64 << 32) | 0xFFFF_FFFF));
+    assert!(!writer.meta.lock().dead);
+    assert_eq!(run.version.load(Ordering::Relaxed), 4u64 << 32);
+    assert_eq!(run.generation(), 4);
+    assert!(has(slab.coverage(id), 0));
 }
