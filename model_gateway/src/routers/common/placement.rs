@@ -1750,10 +1750,11 @@ fn hold_full(retry_after: Option<NonZeroU16>, block: Option<&RefusalBlock>) -> R
 }
 
 pub(crate) const PREEMPTED_CODE: &str = "policy_preempted";
+pub(crate) const PREEMPTED_MESSAGE: &str =
+    "A request of a higher priority band took this request's place";
 
 pub(crate) fn preempted(retry_after: Option<NonZeroU16>) -> Response {
-    let put_out = "A request of a higher priority band took this request's place";
-    let mut refusal = error::service_unavailable(PREEMPTED_CODE, put_out);
+    let mut refusal = error::service_unavailable(PREEMPTED_CODE, PREEMPTED_MESSAGE);
     let marked = HeaderValue::from_static("true");
     refusal.headers_mut().insert(HEADER_X_SMG_PREEMPTED, marked);
     spec_refusal(refusal, retry_after)
@@ -1777,12 +1778,21 @@ enum DeferredOutcome {
     Error(&'static str, &'static str),
 }
 
-struct WatchedRoute {
+pub(crate) struct PreemptRoute {
     router_type: &'static str,
     backend_type: &'static str,
     connection_mode: &'static str,
     model: Arc<str>,
     endpoint: &'static str,
+}
+
+pub(crate) struct PreemptDuty {
+    pub(crate) wait: Preemptible,
+    pub(crate) route: Option<PreemptRoute>,
+}
+
+struct WatchedRoute {
+    labels: PreemptRoute,
     deferred: Option<DeferredOutcome>,
 }
 
@@ -1802,11 +1812,13 @@ pub(crate) fn note_router_request(
 ) {
     let _ = WATCHED_ROUTE.try_with(|route| {
         route.set(Some(WatchedRoute {
-            router_type,
-            backend_type,
-            connection_mode,
-            model: intern_model_label(model_id),
-            endpoint,
+            labels: PreemptRoute {
+                router_type,
+                backend_type,
+                connection_mode,
+                model: intern_model_label(model_id),
+                endpoint,
+            },
             deferred: None,
         }));
     });
@@ -1837,8 +1849,8 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
         .unwrap_or(false)
 }
 
-impl WatchedRoute {
-    fn emit(self, outcome: DeferredOutcome) {
+impl PreemptRoute {
+    fn emit(&self, outcome: DeferredOutcome) {
         match outcome {
             DeferredOutcome::Duration(d) => Metrics::record_router_duration(
                 self.router_type,
@@ -1859,19 +1871,27 @@ impl WatchedRoute {
             ),
         }
     }
+
+    pub(crate) fn record_preempted(self) {
+        self.emit(DeferredOutcome::Error(
+            metrics_labels::ERROR_UNAVAILABLE,
+            metrics_labels::REASON_OVERLOAD_SHED,
+        ));
+    }
 }
 
-fn emit_deferred_outcome() {
-    if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        if let Some(outcome) = route.deferred.take() {
-            route.emit(outcome);
-        }
+fn take_and_emit_deferred_outcome() -> Option<PreemptRoute> {
+    let mut route = WATCHED_ROUTE.try_with(std::cell::Cell::take).ok()??;
+    let errored = matches!(route.deferred, Some(DeferredOutcome::Error(..)));
+    if let Some(outcome) = route.deferred.take() {
+        route.labels.emit(outcome);
     }
+    (!errored).then_some(route.labels)
 }
 
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        route.emit(DeferredOutcome::Error(
+        route.labels.emit(DeferredOutcome::Error(
             error_type_for_response(answer),
             error_reason_for_response(answer),
         ));
@@ -1977,10 +1997,10 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
                     Poll::Ready(Watched::from_answer(answer))
                 }
                 (Poll::Pending, Poll::Ready(mut ended)) => {
+                    let route = take_and_emit_deferred_outcome();
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
-                        attach_preemptible(answer, wait);
+                        attach_preemptible_with_route(answer, wait, route);
                     }
-                    emit_deferred_outcome();
                     Poll::Ready(ended)
                 }
                 (Poll::Pending, Poll::Pending) => {
@@ -2019,7 +2039,17 @@ pub(crate) fn restore_preemptible(wait: Preemptible) -> Result<(), Preemptible> 
 }
 
 pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
-    BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
+    attach_preemptible_with_route(answer, wait, None);
+}
+
+fn attach_preemptible_with_route(
+    answer: &mut Response,
+    wait: Preemptible,
+    route: Option<PreemptRoute>,
+) {
+    BodyDuties::hand(answer, |duties| {
+        duties.placed = Some(PreemptDuty { wait, route });
+    });
 }
 
 pub(crate) fn poll_preemptible(

@@ -545,7 +545,7 @@ An SMG gateway keeps a held request in its route, with no byte sent, and asks ag
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+A stream put out behind its 200 head sends an error event with code `policy_preempted`, without `[DONE]`, and counts as a failed body.
 
 The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
 With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.

@@ -124,7 +124,7 @@ The error code and retry hint stay the same.
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
 | 501 | `no_policy_plan_for_model` | No binding takes the request: none matches it, or each that matches is passed over. A pair's request is refused too where a `single` binding matches it first. |
-| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its answer's head. The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. Behind the head it ends instead. |
+| 503 | `policy_preempted` | A `can_preempt` queue put this request out before its head, with `X-SMG-Preempted: true` and `Retry-After: 1`. Behind a 200 stream head it sends a `policy_preempted` error event. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 
 The gateway's own tenant rate limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell it from a spec's limit.

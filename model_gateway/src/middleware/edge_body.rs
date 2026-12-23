@@ -15,20 +15,77 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        StatusCode,
+    },
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use smg_grand_central::engine::Preemptible;
+use serde_json::json;
 
 use super::{
     logging::SpanDuty,
+    messages_errors::{is_messages_route, messages_error_type},
     metrics::{BodyProgress, ResponseOutcome},
-    sse_keepalive::KeepAlive,
+    sse_keepalive::{names_event_stream, KeepAlive},
 };
-use crate::observability::{
-    inflight_tracker::{InFlightGuard, InFlightRequestTracker},
-    metrics::Metrics,
+use crate::{
+    observability::{
+        inflight_tracker::{InFlightGuard, InFlightRequestTracker},
+        metrics::Metrics,
+    },
+    routers::{
+        common::placement::{PreemptDuty, PreemptRoute, PREEMPTED_CODE, PREEMPTED_MESSAGE},
+        grpc::utils::stream_failure::STREAM_ERROR_TYPE,
+    },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreemptStreamKind {
+    None,
+    OpenAi,
+    Messages,
+}
+
+impl PreemptStreamKind {
+    pub(super) fn of(response: &Response, path: &str) -> Self {
+        let is_sse = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(names_event_stream);
+        if !response.status().is_success()
+            || !is_sse
+            || response.headers().contains_key(CONTENT_LENGTH)
+            || response.body().size_hint().exact().is_some()
+        {
+            return Self::None;
+        }
+        if is_messages_route(path) {
+            Self::Messages
+        } else {
+            Self::OpenAi
+        }
+    }
+
+    fn error_event(self) -> Option<Bytes> {
+        let frame = match self {
+            Self::None => return None,
+            Self::OpenAi => format!(
+                "data: {}\n\n",
+                json!({"error": {"message": PREEMPTED_MESSAGE, "type": STREAM_ERROR_TYPE, "code": PREEMPTED_CODE}})
+            ),
+            Self::Messages => format!(
+                "event: error\ndata: {}\n\n",
+                json!({"type": "error", "error": {"type": messages_error_type(StatusCode::SERVICE_UNAVAILABLE), "message": PREEMPTED_MESSAGE, "details": {"error_code": PREEMPTED_CODE}}})
+            ),
+        };
+        Some(Bytes::from(frame))
+    }
+}
+
+type FramePoll = Poll<Option<Result<Frame<Bytes>, axum::Error>>>;
 
 pub(crate) trait Permit: Send {
     /// `false` ends the body here without the frame: the priority scheduler preempted the request
@@ -43,7 +100,7 @@ pub(crate) struct BodyDuties {
     pub(crate) permit: Option<Box<dyn Permit>>,
     /// A placed request's wait, which an arrival of the policy spec in force may preempt until
     /// the first data frame: asked at each quiet poll before it, `commit`ted ahead of the permit.
-    pub(crate) placed: Option<Preemptible>,
+    pub(crate) placed: Option<PreemptDuty>,
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
     pub(crate) span: Option<SpanDuty>,
@@ -138,9 +195,10 @@ pub(crate) struct EdgeBody {
     progress: BodyProgress,
     span: Option<SpanDuty>,
     permit: Option<Box<dyn Permit>>,
-    placed: Option<Preemptible>,
+    placed: Option<PreemptDuty>,
     keep_alive: Option<KeepAlive>,
     failure: Option<BodyFailure>,
+    preempt_stream: PreemptStreamKind,
     /// Whether a frame was ever asked for. A body dropped before any poll was never meant to
     /// be sent (the answer to a HEAD request), not cut short by the client.
     polled: bool,
@@ -156,6 +214,7 @@ impl EdgeBody {
         outcome: ResponseOutcome,
         progress: BodyProgress,
         mut duties: BodyDuties,
+        preempt_stream: PreemptStreamKind,
     ) -> Self {
         let mut body = Self {
             inner,
@@ -168,6 +227,7 @@ impl EdgeBody {
             placed: duties.placed.take(),
             keep_alive: duties.keep_alive.take(),
             failure: duties.failure.take(),
+            preempt_stream,
             polled: false,
             first_data_out: false,
             ended: false,
@@ -197,6 +257,7 @@ impl EdgeBody {
         if let Some(span) = &mut self.span {
             span.ended(self.progress.sent());
         }
+        self.placed = None;
         self.permit = None;
         self.keep_alive = None;
     }
@@ -207,6 +268,7 @@ impl EdgeBody {
         if let Some(span) = &mut self.span {
             span.unpolled();
         }
+        self.placed = None;
         self.permit = None;
         self.keep_alive = None;
     }
@@ -217,27 +279,65 @@ impl EdgeBody {
         if let Some(span) = &mut self.span {
             span.failed(error, self.progress.sent());
         }
+        self.placed = None;
         self.permit = None;
         self.keep_alive = None;
     }
 
-    fn data_frame_allowed(&mut self) -> bool {
+    fn check_first_frame(&mut self) -> Option<FramePoll> {
         if self.first_data_out {
-            return true;
+            return None;
         }
         self.first_data_out = true;
         if let Some(placed) = self.placed.take() {
-            if !placed.commit() {
-                self.inner = Body::empty();
-                return false;
+            if !placed.wait.commit() {
+                return Some(self.end_policy_preempted(placed.route));
             }
         }
-        self.permit
+        let allowed = self
+            .permit
             .as_mut()
-            .is_none_or(|permit| permit.first_data_frame())
+            .is_none_or(|permit| permit.first_data_frame());
+        (!allowed).then(|| self.end_before_first_byte())
     }
 
-    fn end_before_first_byte(&mut self) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+    fn poll_put_out(&mut self, cx: &mut Context<'_>) -> Option<FramePoll> {
+        let put_out = |placed: &PreemptDuty| pin!(placed.wait.preempted()).poll(cx).is_ready();
+        if !self.placed.as_ref().is_some_and(put_out) {
+            return None;
+        }
+        let route = self.placed.take().and_then(|placed| placed.route);
+        Some(self.end_policy_preempted(route))
+    }
+
+    fn end_policy_preempted(&mut self, route: Option<PreemptRoute>) -> FramePoll {
+        self.inner = Body::empty();
+        self.placed = None;
+        self.ended = true;
+        if let Some(route) = route {
+            route.record_preempted();
+        }
+        if let Some(event) = self.preempt_stream.error_event() {
+            let frame = Frame::data(event);
+            self.progress.frame_out(&frame, true);
+            self.release();
+            self.outcome.body_failed();
+            if let Some(span) = &mut self.span {
+                span.ended(self.progress.sent());
+            }
+            self.permit = None;
+            self.keep_alive = None;
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        let error = axum::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            PREEMPTED_MESSAGE,
+        ));
+        self.failed(&error);
+        Poll::Ready(Some(Err(error)))
+    }
+
+    fn end_before_first_byte(&mut self) -> FramePoll {
         self.ended = true;
         self.finished();
         Poll::Ready(None)
@@ -262,11 +362,17 @@ impl HttpBody for EdgeBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    if !this.data_frame_allowed() {
-                        return this.end_before_first_byte();
-                    }
-                    if let Some(keep_alive) = &mut this.keep_alive {
-                        keep_alive.frame_out(data);
+                    if data.is_empty() {
+                        if let Some(ended) = this.poll_put_out(cx) {
+                            return ended;
+                        }
+                    } else {
+                        if let Some(ended) = this.check_first_frame() {
+                            return ended;
+                        }
+                        if let Some(keep_alive) = &mut this.keep_alive {
+                            keep_alive.frame_out(data);
+                        }
                     }
                 }
                 // At its end a consumer may stop polling and never ask for the None, under the
@@ -285,18 +391,15 @@ impl HttpBody for EdgeBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
-                let put_out = |placed: &Preemptible| pin!(placed.preempted()).poll(cx).is_ready();
-                if this.placed.as_ref().is_some_and(put_out) {
-                    this.inner = Body::empty();
-                    this.placed = None;
-                    return this.end_before_first_byte();
+                if let Some(ended) = this.poll_put_out(cx) {
+                    return ended;
                 }
                 let Some(keep_alive) = &mut this.keep_alive else {
                     return Poll::Pending;
                 };
                 let frame = ready!(keep_alive.poll_silence(cx));
-                if !this.data_frame_allowed() {
-                    return this.end_before_first_byte();
+                if let Some(ended) = this.check_first_frame() {
+                    return ended;
                 }
                 let frame = Frame::data(frame);
                 if this.progress.frame_out(&frame, false) {
@@ -340,10 +443,17 @@ pub(crate) fn at_the_edge(mut response: Response) -> Response {
     let mut outcome = ResponseOutcome::pending(super::metrics::PathLabel::Static("/test"));
     outcome.head(&mut response);
     let progress = BodyProgress::new(&response);
+    let preempt_stream = PreemptStreamKind::of(&response, outcome.path());
     let duties = BodyDuties::take(&mut response);
     response.map(|body| {
         Body::new(EdgeBody::new(
-            body, guard, tracker, outcome, progress, duties,
+            body,
+            guard,
+            tracker,
+            outcome,
+            progress,
+            duties,
+            preempt_stream,
         ))
     })
 }

@@ -1,0 +1,101 @@
+shows: A streamed request put out behind its 200 head emits a policy_preempted SSE error event without [DONE], counts as a failed body and overload shed, and leaves the worker's circuit breaker closed.
+
+not_under:
+  - file: not-under-never.yaml
+    why: Without preemption nobody is put out, so high waits out ahead and no stream error is recorded.
+
+gateway:
+  # Threshold 1 proves preemption does not charge the worker's circuit breaker: a single
+  # false worker failure would open the breaker and block `high`.
+  args: [--cb-failure-threshold, "1"]
+
+workers:
+  # 10 prefill tokens/s, 5 tokens per pass: a 60-word prompt takes 12 passes (6 s) before its
+  # first SSE token, while the 200 text/event-stream head leaves immediately and abort takes <= 500 ms.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --prefill-tps, "10", --max-batched-tokens, "5", --decode-base-ms, "20", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Streamed bulk request: 200 head goes out immediately, then 6 seconds of prefill hold the
+  # first data frame so `high` puts it out behind its 200 head.
+  - send:
+      as: ahead
+      open: true
+      ends: [{ status: 200, code: policy_preempted }]
+      headers: { x-smg-priority: bulk }
+      body:
+        model: mock-model
+        max_tokens: 4
+        stream: true
+        messages:
+          - role: user
+            content: "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w46 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59 w60"
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # Interactive is band 100 in the upper queue: it puts `ahead` out and takes the room.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hi }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Served once `ahead` is put out, well before its 6-second prefill, proving the breaker stayed closed.
+  - answers:
+      of: high
+      status: 200
+      worker: { a: 1 }
+      took_ms: { max: 3000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_preempted_total
+      labels: { admission: gate, band: "-100", by_band: "100" }
+      is: 1
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200", error_code: stream_error }
+      is: 1
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+      is: 2
+  - metric:
+      name: smg_router_request_errors_total
+      labels:
+        router_type: http
+        backend_type: regular
+        connection_mode: http
+        model: mock-model
+        endpoint: chat
+        error_type: unavailable
+        reason: overload_shed
+      is: 1
+  - metric:
+      name: smg_router_request_errors_total
+      is: 1
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: policy_needs_text }
+      is: 3

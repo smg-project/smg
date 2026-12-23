@@ -542,6 +542,10 @@ impl SendStep {
         };
         ensure!(self.open, "a send with `ends` is open");
         ensure!(!ends.is_empty(), "`send.ends` names no outcome");
+        let streamed = self
+            .body
+            .as_ref()
+            .is_some_and(|body| body["stream"] == true);
         for ending in ends {
             let status = ending.status;
             ensure!(
@@ -549,15 +553,16 @@ impl SendStep {
                 "`send.ends` names status {status}, which is no HTTP status"
             );
             ensure!(
-                !(200..300).contains(&status),
-                "`send.ends` names success status {status}: a whole 2xx answer already ends cleanly"
-            );
-            ensure!(
                 ending
                     .code
                     .as_deref()
                     .is_none_or(|code| !code.trim().is_empty()),
                 "`send.ends` names an empty `code`"
+            );
+            let stream_error = streamed && status == 200 && ending.code.is_some();
+            ensure!(
+                !(200..300).contains(&status) || stream_error,
+                "`send.ends` names success status {status}: a whole 2xx answer already ends cleanly"
             );
         }
         Ok(())

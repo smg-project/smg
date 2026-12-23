@@ -46,6 +46,14 @@ fn is_pre_admission(code: &str) -> bool {
     )
 }
 
+fn event_error_code(event: &Value) -> Option<&str> {
+    let error = event.get("error")?.as_object()?;
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("details")?.get("error_code")?.as_str())
+}
+
 fn body_error_code(body: &[u8]) -> BodyCode {
     let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
         return BodyCode::Invalid;
@@ -203,11 +211,16 @@ async fn read_open(
         return Ok(Outcome::Completed);
     }
     let (mut events, mut reached, mut seen_events) = (Events::default(), false, 0_u64);
+    let mut matched_error = false;
     while let Some(part) = response.chunk().await.with_context(cut)? {
         for byte in part {
             let whole = events.read(byte).map_err(|how| anyhow!(ended(how)))?;
             let Some(data) = whole else { continue };
             if data == DONE.as_bytes() {
+                ensure!(
+                    !matched_error,
+                    ended(&format!("a `{DONE}` event after an error event"))
+                );
                 if last == Some(Last::Done) {
                     reached = true;
                     fail_short(seen_events)?;
@@ -216,7 +229,18 @@ async fn read_open(
             }
             let event: Value = serde_json::from_slice(&data)
                 .map_err(|_| anyhow!(ended("an event that is no JSON")))?;
-            ensure!(!fails(&event), ended("an error event"));
+            if fails(&event) {
+                let code = event_error_code(&event);
+                let allowed = ends.iter().any(|e| {
+                    e.status == status.as_u16()
+                        && e.code.as_deref().is_some_and(|want| code == Some(want))
+                });
+                ensure!(allowed, ended("an error event"));
+                ensure!(!matched_error, ended("more than one error event"));
+                matched_error = true;
+                continue;
+            }
+            ensure!(!matched_error, ended("an event after an error event"));
             if matches!(last, Some(Last::OfType(kind)) if event["type"] == kind) {
                 reached = true;
                 fail_short(seen_events)?;
@@ -229,6 +253,10 @@ async fn read_open(
         }
     }
     ensure!(!events.begun(), cut());
+    if matched_error {
+        fail_short(seen_events)?;
+        return Ok(Outcome::Completed);
+    }
     match last {
         Some(Last::Done) => ensure!(reached, ended(&format!("no `{DONE}` event"))),
         Some(Last::OfType(kind)) => ensure!(reached, ended(&format!("no `{kind}` event"))),

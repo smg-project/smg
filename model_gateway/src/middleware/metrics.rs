@@ -16,7 +16,7 @@ use tower::{Layer, Service};
 
 use super::{
     duty::{Duty, DutyFuture},
-    edge_body::{BodyDuties, EdgeBody},
+    edge_body::{BodyDuties, EdgeBody, PreemptStreamKind},
     request_start::{clock_now, RequestStarted},
 };
 use crate::{
@@ -198,6 +198,7 @@ impl Duty for EdgeDuty {
         // The in-flight guard is held for the response body's lifetime: streaming handlers return
         // at once, and the guard is what `wait_for_drain()` and the age histogram observe.
         let progress = BodyProgress::new(&response);
+        let preempt_stream = PreemptStreamKind::of(&response, outcome.path());
         let duties = BodyDuties::take(&mut response);
         let head_at = duties.head_at.unwrap_or_else(clock_now);
         Metrics::record_http_duration(
@@ -207,7 +208,13 @@ impl Duty for EdgeDuty {
         );
         let (parts, body) = response.into_parts();
         let body = Body::new(EdgeBody::new(
-            body, guard, tracker, outcome, progress, duties,
+            body,
+            guard,
+            tracker,
+            outcome,
+            progress,
+            duties,
+            preempt_stream,
         ));
         Ok(Response::from_parts(parts, body))
     }

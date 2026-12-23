@@ -4319,6 +4319,12 @@ fn send_ends_parses_and_refuses_where_it_does_not_apply() {
     .unwrap();
     assert!(matches!(direct.script[0], Step::Send(_)));
 
+    let streamed = parse(&cell(
+        "{ as: s, open: true, body: { stream: true }, ends: [{ status: 200, code: policy_preempted }] }",
+    ))
+    .unwrap();
+    assert!(matches!(streamed.script[0], Step::Send(_)));
+
     for (text, want) in [
         (
             cell("{ as: s, open: true, ends: ~ }"),
@@ -4342,6 +4348,14 @@ fn send_ends_parses_and_refuses_where_it_does_not_apply() {
         ),
         (
             cell("{ as: s, open: true, ends: [{ status: 200 }] }"),
+            "step 1 of the script: `send.ends` names success status 200",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 200, code: policy_preempted }] }"),
+            "step 1 of the script: `send.ends` names success status 200",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, ends: [{ status: 200 }] }"),
             "step 1 of the script: `send.ends` names success status 200",
         ),
         (

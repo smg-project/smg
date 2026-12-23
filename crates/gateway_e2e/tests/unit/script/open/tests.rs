@@ -960,3 +960,80 @@ async fn held_open_records_valid_echoed_id_on_success_and_ignores_invalid_ids() 
         vec![("ok_send".to_string(), 0, "gw-1".to_string())]
     );
 }
+
+#[tokio::test]
+async fn held_open_matches_a_listed_stream_error_event_without_done() {
+    let client = http::client().unwrap();
+    let ends = vec![Ending {
+        status: 200,
+        code: Some("policy_preempted".to_string()),
+    }];
+    let post = |reply: &'static str, path: &'static str| {
+        let addr = hanging_up(reply);
+        let url = format!("{addr}{path}");
+        client
+            .post(url)
+            .body(json!({ "model": "m", "stream": true }).to_string())
+    };
+
+    let openai = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+                  data: {\"error\":{\"message\":\"put out\",\"type\":\"stream_error\",\"code\":\"policy_preempted\"}}\n\n";
+    let outcome = held_open(
+        "stream".to_string(),
+        0,
+        post(openai, "/v1/chat/completions"),
+        None,
+        ends.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Completed);
+
+    let messages = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+                    event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"put out\",\"details\":{\"error_code\":\"policy_preempted\"}}}\n\n";
+    let outcome = held_open(
+        "stream".to_string(),
+        0,
+        post(messages, "/v1/messages"),
+        None,
+        ends.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Completed);
+
+    for (reply, want) in [
+        (
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+             data: {\"error\":{\"message\":\"put out\",\"type\":\"stream_error\",\"code\":\"policy_preempted\"}}\n\n\
+             data: [DONE]\n\n",
+            "a `[DONE]` event after an error event",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+             data: {\"error\":{\"message\":\"other\",\"type\":\"stream_error\",\"code\":\"other\"}}\n\n",
+            "an error event",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+            "no `[DONE]` event",
+        ),
+    ] {
+        let got = format!(
+            "{:#}",
+            held_open(
+                "stream".to_string(),
+                0,
+                post(reply, "/v1/chat/completions"),
+                None,
+                ends.clone(),
+                None,
+            )
+            .await
+            .unwrap_err()
+        );
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}

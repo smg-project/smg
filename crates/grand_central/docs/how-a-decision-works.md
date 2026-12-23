@@ -135,7 +135,7 @@ The gateway's answers:
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-  An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+  A stream put out behind its 200 head sends an error event with code `policy_preempted`, without `[DONE]`, and counts as a failed body.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
   A request that asks more than its limit states gets no `Retry-After`: no retry helps it.
 - A request that names a profile its binding cannot take answers 400 `unknown_policy_profile`.
