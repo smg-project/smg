@@ -13,10 +13,12 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
 
+#[cfg(test)]
+use super::common::MATCHED_TENANTS_CAP;
 use super::{
     common::{
-        credit_size_row, ensure_root_rows, intern_tenant, MatchResult, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        credit_size_row, ensure_root_rows, intern_tenant, MatchResult, NodeTenants, SizeMap,
+        TenantBitset, TenantHashBuilder, TenantId, TenantKey,
     },
     RadixTree,
 };
@@ -37,8 +39,8 @@ fn new_children_map() -> DashMap<char, NodeRef, CharHasherBuilder> {
 }
 
 #[inline]
-fn new_tenant_map() -> TenantMap<u64> {
-    DashMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), NODE_SHARD_COUNT)
+fn new_tenant_map() -> NodeTenants {
+    NodeTenants::new()
 }
 
 /// Result of a prefix match: the tenant to route to, the matched and input character counts and
@@ -256,7 +258,7 @@ struct Node {
     /// Using custom hasher optimized for char keys.
     children: DashMap<char, NodeRef, CharHasherBuilder>,
     text: RwLock<NodeText>,
-    tenant_last_access_time: TenantMap<u64>,
+    tenant_last_access_time: NodeTenants,
     parent: RwLock<Option<Weak<Node>>>,
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
     parent_ptr: AtomicUsize,
@@ -290,23 +292,14 @@ impl Drop for Node {
 
 impl Node {
     fn matched_tenants(&self) -> Vec<TenantId> {
-        self.tenant_last_access_time
-            .iter()
-            .take(MATCHED_TENANTS_CAP)
-            .map(|entry| Arc::clone(entry.key()))
-            .collect()
+        self.tenant_last_access_time.matched_tenants()
     }
 
     /// Returns true when this call newly attached the tenant, the atomic winner under concurrency,
     /// so char accounting tied to it is exact.
     fn attach_tenant_if_absent(&self, tenant: &TenantKey, timestamp: u64) -> bool {
-        match self.tenant_last_access_time.entry(TenantKey::clone(tenant)) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(timestamp);
-                true
-            }
-        }
+        self.tenant_last_access_time
+            .upsert(tenant, timestamp, |_| {})
     }
 
     fn is_empty(&self) -> bool {
@@ -514,10 +507,7 @@ impl Tree {
                     ROOT_SHARD_COUNT,
                 ),
                 text: RwLock::new(NodeText::empty()),
-                tenant_last_access_time: DashMap::with_hasher_and_shard_amount(
-                    TenantHashBuilder::default(),
-                    ROOT_SHARD_COUNT,
-                ),
+                tenant_last_access_time: NodeTenants::new(),
                 parent: RwLock::new(None),
                 parent_ptr: AtomicUsize::new(0),
                 last_tenant: RwLock::new(None),
@@ -1156,9 +1146,9 @@ impl Tree {
         // tenant so it never enters the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            if let Some(mut entry) = match_node.tenant_last_access_time.get_mut(&tenant) {
-                *entry = epoch;
-            }
+            match_node
+                .tenant_last_access_time
+                .touch_existing(&tenant, epoch);
         }
 
         PrefixMatchResult {
@@ -1230,9 +1220,8 @@ impl Tree {
         if let Some(hook) = BEFORE_LOOKUP_TOUCH_HOOK.with(|cell| cell.borrow_mut().take()) {
             hook();
         }
-        if let Some(mut entry) = curr.tenant_last_access_time.get_mut(&tenant_id) {
-            *entry = get_epoch();
-        }
+        curr.tenant_last_access_time
+            .touch_existing(&tenant_id, get_epoch());
 
         take_chars(text, matched_chars)
     }

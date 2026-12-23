@@ -5,7 +5,11 @@ use std::{
     cell::Cell,
 };
 
-use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
+use kv_index::{
+    ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree, Tree,
+};
+
+const MATCHED_TENANTS_CAP: usize = 8;
 
 const LARGE: usize = 1024;
 
@@ -396,5 +400,64 @@ fn a_lookup_sizes_its_score_map_once() {
     assert_eq!(
         counted(|| drop(partials.find_matches(&request[..16], true))).0,
         1
+    );
+}
+
+#[test]
+fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
+    let tree = TokenTree::new();
+    let shared: Vec<u32> = (0..64).collect();
+    let mut leaf = shared.clone();
+    leaf.extend(100..116);
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_tokens(&shared, &format!("http://tok-pin-{i}:8000"));
+    }
+    let owner = "http://tok-pin-0:8000";
+    tree.insert_tokens(&leaf, owner);
+    let _ = tree.match_and_insert_with(&leaf, |_| Some(owner));
+    let _ = tree.match_and_insert_with(&shared, |_| Some(owner));
+
+    let single = counted(|| {
+        let res = tree.match_and_insert_with(&leaf, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), 1);
+    })
+    .0;
+    let capped = counted(|| {
+        let res = tree.match_and_insert_with(&shared, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    assert!(
+        single <= 2 && capped <= 2,
+        "token fused hit asked the heap ({single}, {capped}) times, expected <= 2"
+    );
+}
+
+#[test]
+fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
+    let tree = Tree::new();
+    let shared = "system prompt shared across tenants ";
+    let leaf = format!("{shared}unique turn suffix");
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_text(shared, &format!("http://str-pin-{i}:8000"));
+    }
+    let owner = "http://str-pin-0:8000";
+    tree.insert_text(&leaf, owner);
+    let _ = tree.match_and_insert_with(&leaf, |_| Some(owner));
+    let _ = tree.match_and_insert_with(shared, |_| Some(owner));
+
+    let single = counted(|| {
+        let res = tree.match_and_insert_with(&leaf, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), 1);
+    })
+    .0;
+    let capped = counted(|| {
+        let res = tree.match_and_insert_with(shared, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    assert!(
+        single <= 3 && capped <= 3,
+        "string fused hit asked the heap ({single}, {capped}) times, expected <= 3"
     );
 }

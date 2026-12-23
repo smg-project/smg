@@ -172,6 +172,189 @@ fn test_match_and_insert_with_populates_matched_tenants() {
 }
 
 #[test]
+fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    let mut expected: HashSet<String> = HashSet::new();
+    for count in 1..=(MATCHED_TENANTS_CAP + 4) {
+        let name = format!("card-tok-{count}");
+        tree.insert_tokens(&tokens, &name);
+        expected.insert(name);
+        let res = tree.match_prefix_with_counts(&tokens);
+        let got: HashSet<String> = res
+            .matched_tenants
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(got.len(), res.matched_tenants.len());
+        assert_eq!(got.len(), count.min(MATCHED_TENANTS_CAP));
+        assert!(got.is_subset(&expected));
+    }
+
+    let map = NodeTenants::new();
+    let t1 = intern_tenant("nt-tok-1");
+    let t2 = intern_tenant("nt-tok-2");
+    let t3 = intern_tenant("nt-tok-3");
+
+    assert!(map.is_empty());
+    assert!(!map.contains_key(&t1));
+    assert!(map.get(&t1).is_none());
+    assert!(!map.touch_existing(&t1, 5));
+    assert!(map.iter().next().is_none());
+    assert!(map.touch_first(5).is_none());
+    assert!(map.matched_tenants().is_empty());
+    let mut visited = Vec::new();
+    for e in &map {
+        visited.push((e.key().to_string(), *e.value()));
+    }
+    assert!(visited.is_empty());
+    let mut removed_cb = 0usize;
+    assert!(map
+        .remove_if(&t1, |_, _| {
+            removed_cb += 1;
+            true
+        })
+        .is_none());
+    assert_eq!(removed_cb, 0);
+
+    assert_eq!(map.insert(t1.clone(), 10), None);
+    assert!(!map.is_empty());
+    assert!(map.contains_key(&t1));
+    assert!(!map.contains_key(&t2));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(10));
+    assert!(map.get(&t2).is_none());
+    assert!(!map.touch_existing(&t2, 12));
+    assert!(map.touch_existing(&t1, 8));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(10));
+    assert!(map.touch_existing(&t1, 12));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(12));
+    assert_eq!(map.insert(t1.clone(), 12), Some(12));
+    assert_eq!(map.insert(t1.clone(), 15), Some(12));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(15));
+    assert!(!map.upsert(&t1, 11, |v| {
+        v.fetch_max(11, Ordering::Relaxed);
+    }));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(15));
+    assert!(!map.upsert(&t1, 20, |v| {
+        v.fetch_max(20, Ordering::Relaxed);
+    }));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(20));
+    assert_eq!(
+        map.iter().next().as_ref().map(|e| e.key().as_ref()),
+        Some("nt-tok-1")
+    );
+    assert_eq!(
+        map.touch_first(25).as_deref().map(AsRef::as_ref),
+        Some("nt-tok-1")
+    );
+    assert_eq!(map.get(&t1).map(|v| *v), Some(25));
+    assert!(map
+        .remove_if(&t2, |_, _| {
+            removed_cb += 1;
+            true
+        })
+        .is_none());
+    assert_eq!(removed_cb, 0);
+    assert!(map
+        .remove_if(&t1, |_, &v| {
+            assert_eq!(v, 25);
+            false
+        })
+        .is_none());
+    assert!(map.contains_key(&t1));
+    let cloned_one = map.clone();
+    assert_eq!(cloned_one.get(&t1).map(|v| *v), Some(25));
+    assert_eq!(
+        map.remove_if(&t1, |_, &v| {
+            assert_eq!(v, 25);
+            removed_cb += 1;
+            true
+        })
+        .map(|(_, v)| v),
+        Some(25)
+    );
+    assert_eq!(removed_cb, 1);
+    assert!(map.is_empty());
+    assert_eq!(cloned_one.get(&t1).map(|v| *v), Some(25));
+
+    assert!(map.upsert(&t1, 30, |_| {}));
+    assert!(map.upsert(&t2, 40, |_| {}));
+    assert_eq!(map.get(&t1).map(|v| *v), Some(30));
+    assert_eq!(map.get(&t2).map(|v| *v), Some(40));
+    assert!(map.get(&t3).is_none());
+    assert!(!map.touch_existing(&t3, 42));
+    assert!(map.touch_existing(&t2, 42));
+    assert_eq!(map.insert(t2.clone(), 45), Some(42));
+    assert_eq!(map.insert(t3.clone(), 50), None);
+    assert!(!map.upsert(&t3, 45, |v| {
+        v.fetch_max(45, Ordering::Relaxed);
+    }));
+    assert_eq!(map.get(&t3).map(|v| *v), Some(50));
+    assert!(!map.upsert(&t3, 55, |v| {
+        v.fetch_max(55, Ordering::Relaxed);
+    }));
+    assert_eq!(map.get(&t3).map(|v| *v), Some(55));
+    let first = TenantKey::clone(map.iter().next().expect("many first").key());
+    assert!(map.contains_key(&first));
+    let touched = map.touch_first(99).expect("many touch");
+    assert_eq!(map.get(&touched).map(|v| *v), Some(99));
+    let cloned_many = map.clone();
+    assert_eq!(cloned_many.get(&touched).map(|v| *v), Some(99));
+    let entries: Vec<_> = map
+        .iter()
+        .map(|e| (e.key().to_string(), *e.value()))
+        .collect();
+    assert_eq!(entries.len(), 3);
+    assert!(map
+        .remove_if("absent", |_, _| {
+            removed_cb += 1;
+            true
+        })
+        .is_none());
+    assert_eq!(removed_cb, 1);
+    assert!(map
+        .remove_if(&t1, |_, &v| {
+            assert!(v >= 30);
+            false
+        })
+        .is_none());
+    assert!(map.contains_key(&t1));
+    assert!(map
+        .remove_if(&t1, |_, _| {
+            removed_cb += 1;
+            true
+        })
+        .is_some());
+    assert!(!map.is_empty());
+    assert!(map
+        .remove_if(&t2, |_, _| {
+            removed_cb += 1;
+            true
+        })
+        .is_some());
+    assert!(!map.is_empty());
+    assert!(map
+        .remove_if(&t3, |_, _| {
+            removed_cb += 1;
+            true
+        })
+        .is_some());
+    assert_eq!(removed_cb, 4);
+    assert!(map.is_empty());
+    assert!(map.matched_tenants().is_empty());
+    assert!(!cloned_many.is_empty());
+    cloned_many.clear();
+    assert!(cloned_many.is_empty());
+
+    let node = Node::new(make_tokens(1, 1));
+    assert!(!node.touch_existing_tenant(&t1, 10, true));
+    assert!(node.touch_tenant(&t1, 10, false));
+    assert!(node.touch_existing_tenant(&t1, 20, true));
+    assert_eq!(*node.tenant_last_access_time.get(&t1).expect("t1"), 20);
+    assert_eq!(node.hit_count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn test_no_match() {
     let tree = TokenTree::new();
 
@@ -1820,7 +2003,7 @@ fn a_collection_that_waits_below_the_root_leaves_its_edges_free() {
     let until = Instant::now() + Duration::from_secs(60);
 
     let (reached, free, leaves) = thread::scope(|scope| {
-        let held = parent.tenant_last_access_time.get_mut("tenant1").unwrap();
+        let held = parent.tenant_last_access_time.write_lock();
         let collector = scope.spawn(|| {
             let mut leaves = Vec::new();
             let mut witnesses = HashMap::with_hasher(FxBuildHasher);
@@ -3808,7 +3991,7 @@ fn evict_by_size_does_not_exit_early_on_in_flight_credit_under_size_guard() {
     let max_size = 3 * PAGE_SIZE;
     let writer_done = AtomicBool::new(false);
     thread::scope(|scope| {
-        let root_guard = tree.root.tenant_last_access_time.entry(t1.clone());
+        let root_guard = tree.root.tenant_last_access_time.write_lock();
         let writer = scope.spawn(|| {
             tree.add_tenant_tokens(t1.clone(), added);
             writer_done.store(true, Ordering::Release);
@@ -6218,10 +6401,7 @@ fn remove_tenant_all_captures_edge_lengths_during_collection_across_concurrent_s
             assert_eq!(c_node.tokens.read().len(), 1);
 
             let (len, nodes) = thread::scope(|scope| {
-                let c_tenant_guard = c_node
-                    .tenant_last_access_time
-                    .get_mut("t1")
-                    .expect("t1 on child C");
+                let c_tenant_guard = c_node.tenant_last_access_time.write_lock();
                 let collector = scope.spawn(|| {
                     let mut nodes = Vec::new();
                     let len = collect(&probe.root, &tenant("t1"), &mut nodes);
@@ -7983,10 +8163,7 @@ fn remove_tenant_all_clears_root_filter_after_full_fallback_discovers_root() {
         ev_ready_rx
             .recv_timeout(timeout)
             .expect("evictor collected C before A");
-        let a_tenant_guard = a_node
-            .tenant_last_access_time
-            .get_mut("t1")
-            .expect("t1 on root A");
+        let a_tenant_guard = a_node.tenant_last_access_time.write_lock();
         p2_go_tx.send(()).expect("release pass 2");
 
         let deadline = Instant::now() + timeout;

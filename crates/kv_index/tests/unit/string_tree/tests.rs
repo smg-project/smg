@@ -77,6 +77,56 @@ fn test_match_and_insert_with_populates_matched_tenants() {
 }
 
 #[test]
+fn test_matched_tenants_across_cardinalities() {
+    let tree = Tree::new();
+    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for count in 1..=(MATCHED_TENANTS_CAP + 4) {
+        let name = format!("card-str-{count}");
+        tree.insert_text("shared prefix node", &name);
+        expected.insert(name);
+        let res = tree.match_prefix_with_counts("shared prefix node");
+        let got: std::collections::HashSet<String> = res
+            .matched_tenants
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(got.len(), res.matched_tenants.len());
+        assert_eq!(got.len(), count.min(MATCHED_TENANTS_CAP));
+        assert!(got.is_subset(&expected));
+    }
+    let mut printed = String::new();
+    Tree::append_subtree(&tree.root, true, &mut printed);
+    assert!(printed.contains("shared prefix node") && printed.contains("card-str-1"));
+
+    let rate_tree = Tree::new();
+    rate_tree.insert_text("stamp-rate-probe", "rate-tenant");
+    let node = Arc::clone(
+        rate_tree
+            .root
+            .children
+            .get(&'s')
+            .expect("rate node")
+            .value(),
+    );
+    let mut prev = *node.tenant_last_access_time.get("rate-tenant").expect("ts");
+    let (mut changed, mut unchanged) = (0usize, 0usize);
+    for _ in 0..64 {
+        let _ = rate_tree.match_prefix_with_counts("stamp-rate-probe");
+        let now = *node.tenant_last_access_time.get("rate-tenant").expect("ts");
+        if now == prev {
+            unchanged += 1;
+        } else {
+            changed += 1;
+            prev = now;
+        }
+    }
+    assert!(
+        changed > 0 && unchanged > changed,
+        "expected sampled touch rate, got changed={changed} unchanged={unchanged}"
+    );
+}
+
+#[test]
 fn test_tenant_char_count() {
     let tree = Tree::new();
 
@@ -4892,14 +4942,19 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
             drop(hold_leaf);
             panic!("remove_tenant_all never stripped ancestors before pausing on leaf");
         }
-        assert!(leaf.tenant_last_access_time.contains_key("T"));
+        assert!(hold_leaf.contains_key("T"));
+        let hold_count = remote
+            .tenant_char_count
+            .get_mut("T")
+            .expect("T must have a char count row");
         drop(hold_z);
+        drop(hold_leaf);
 
         if !wait_until(|| remote.quiesce.quiesce_waiters.load(Ordering::Acquire) > 0) {
-            drop(hold_leaf);
+            drop(hold_count);
             panic!("clone never waited on active purge");
         }
-        drop(hold_leaf);
+        drop(hold_count);
 
         purge_rx
             .recv_timeout(Duration::from_secs(10))
@@ -5282,7 +5337,7 @@ fn merge_tree_drops_depth3_mid_clone_insert_when_purge_strips_root_and_ancestor(
             drop(hold_leaf);
             panic!("remove_tenant_all never stripped root and ancestors before pausing on leaf");
         }
-        assert!(leaf.tenant_last_access_time.contains_key("T"));
+        assert!(hold_leaf.contains_key("T"));
         drop(hold_4);
         if !wait_until(|| {
             !r_3.children.try_get_mut(&'4').is_locked()
@@ -5474,7 +5529,7 @@ fn merge_tree_waits_for_in_flight_remove_tenant_all_without_orphans() {
         drop(hold_b);
         panic!("remove_tenant_all never stripped root and `a` before pausing on `b`");
     }
-    assert!(r_b.tenant_last_access_time.contains_key("T"));
+    assert!(hold_b.contains_key("T"));
 
     let merge_handle = {
         let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
