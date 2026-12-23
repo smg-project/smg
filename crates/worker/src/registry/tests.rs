@@ -8734,3 +8734,58 @@ fn stale_with_current_worker_drops_rejected_callback_after_unlocking() {
         "rejected callback capture must drop after releasing mutation lock"
     );
 }
+
+#[test]
+fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promotion() {
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let reg = WorkerRegistry::new();
+
+    // Returning None from f leaves a deferred Ready promotion intact.
+    let old_a = make("http://apply-contract-a:8080", "m-old-a");
+    let id_a = reg.register(Arc::clone(&old_a)).expect("register a");
+    reg.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+    let rep_a = make("http://apply-contract-a:8080", "m-new-a");
+    let w_b = make("http://apply-contract-b:8080", "m-b");
+    reg.batch_membership_atomic(2, || {
+        assert!(reg.replace_claiming_local_unless_draining(&id_a, Arc::clone(&rep_a), rev_a));
+        assert!(reg.register(w_b).is_some());
+        let outcome = reg.apply_if_revision(&id_a, rep_a.revision(), |_| ("kept", None));
+        assert_eq!(outcome, Some(("kept", None)));
+    });
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "returning None from apply_if_revision must preserve deferred Ready promotion"
+    );
+
+    // Returning Some of the current status cancels a deferred Ready promotion.
+    let old_c = make("http://apply-contract-c:8080", "m-old-c");
+    let id_c = reg.register(Arc::clone(&old_c)).expect("register c");
+    reg.transition_status(&id_c, WorkerStatus::Failed);
+    let rev_c = old_c.revision();
+    let rep_c = make("http://apply-contract-c:8080", "m-new-c");
+    let w_d = make("http://apply-contract-d:8080", "m-d");
+    reg.batch_membership_atomic(2, || {
+        assert!(reg.replace_claiming_local_unless_draining(&id_c, Arc::clone(&rep_c), rev_c));
+        assert!(reg.register(w_d).is_some());
+        let outcome = reg.apply_if_revision(&id_c, rep_c.revision(), |w| {
+            ("reasserted", Some(w.status()))
+        });
+        assert_eq!(outcome, Some(("reasserted", None)));
+    });
+    assert_eq!(
+        rep_c.status(),
+        WorkerStatus::Failed,
+        "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
+    );
+}

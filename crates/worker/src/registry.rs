@@ -2317,7 +2317,8 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Set a worker's lifecycle status under its lock and announce `StatusChanged`; `Some((old,
-    /// new))` only when the status changed.
+    /// new))` only when the status changed. Writing the current status still cancels a deferred
+    /// Ready promotion.
     pub fn transition_status(
         &self,
         worker_id: &WorkerId,
@@ -2338,8 +2339,9 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Run `f` on the worker under its lock and set the status `f` returns; `None` when the worker
-    /// is gone or its revision is not `expected_revision`. `f` must not perform membership writes
-    /// or start [`Self::batch_membership_atomic`] on this registry.
+    /// is gone or its revision is not `expected_revision`. Return `None` from `f` to leave the
+    /// status alone: `Some` of the current status cancels a deferred Ready promotion. `f` must not
+    /// perform membership writes or start [`Self::batch_membership_atomic`] on this registry.
     pub fn apply_if_revision<T, F>(
         &self,
         worker_id: &WorkerId,
