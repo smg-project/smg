@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     rc::Rc,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{atomic::Ordering::Relaxed, Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -42,7 +42,7 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
-mod index;
+pub(super) mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
@@ -65,7 +65,46 @@ const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
+type StaffedList<'a> = (
+    &'a super::Workers,
+    Option<Weak<()>>,
+    &'a [WorkerId],
+    Option<&'a [u32]>,
+);
+
 impl Admitted {
+    pub(crate) fn staffed_into(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        listed: StaffedList<'_>,
+        loads: Option<&LoadSnapshot>,
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut super::DeferredDrops,
+    ) -> (bool, u64) {
+        let cut_id = listed.3.map_or(0, |cut| {
+            let h = cut.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+            });
+            if h == 0 {
+                1
+            } else {
+                h
+            }
+        });
+        let live = listed.1.as_ref().and_then(Weak::upgrade);
+        let list = (listed.0, live.as_ref(), listed.2, listed.3, cut_id);
+        let loads = loads.map(|l| Arc::new(l.clone()));
+        self.staffed_into_pools(
+            load_limits,
+            &[Some((pool, list))],
+            loads.as_ref(),
+            (clock, now),
+            deferred,
+            (|_| true, |_| {}),
+        )
+    }
+
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -83,6 +122,28 @@ impl Admitted {
             loads,
             (clock, now),
             &mut deferred,
+        )
+        .0
+    }
+
+    pub(crate) fn staffed_published(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        list: super::JoinList<'_>,
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let mut deferred = super::DeferredDrops::default();
+        let loads = loads.map(|l| Arc::new(l.clone()));
+        self.staffed_into_pools(
+            load_limits,
+            &[Some((pool, list))],
+            loads.as_ref(),
+            (clock, now),
+            &mut deferred,
+            (|_| true, |_| {}),
         )
         .0
     }

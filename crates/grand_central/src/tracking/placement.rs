@@ -60,6 +60,7 @@ pub struct Encoders(Option<Box<Named>>);
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
+    overload_lifted: bool,
     send: Option<Owed>,
     #[cfg(feature = "follower")]
     host_placed: Option<Box<HostPlaced>>,
@@ -81,7 +82,7 @@ fn take_room() -> Box<Named> {
 #[cold]
 #[inline(never)]
 fn take_room_slow() -> Box<Named> {
-    Encoders::room(Box::default(), false, None)
+    Encoders::room(Box::default(), false, false, None)
 }
 
 impl Named {
@@ -90,6 +91,7 @@ impl Named {
         let Self {
             workers,
             one,
+            overload_lifted,
             send,
             #[cfg(feature = "follower")]
             host_placed,
@@ -102,6 +104,7 @@ impl Named {
             return false;
         }
         *one = false;
+        *overload_lifted = false;
         *send = None;
         true
     }
@@ -111,6 +114,7 @@ impl Named {
         let Self {
             workers,
             one,
+            overload_lifted,
             send,
             #[cfg(feature = "follower")]
             host_placed,
@@ -119,7 +123,7 @@ impl Named {
         if host_placed.is_some() {
             return false;
         }
-        workers.is_empty() && !*one && send.is_none()
+        workers.is_empty() && !*one && !*overload_lifted && send.is_none()
     }
 }
 
@@ -287,16 +291,27 @@ enum Owed {
 impl Encoders {
     #[cfg(feature = "follower")]
     #[must_use]
-    pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool) -> Self {
-        Self(Some(Self::room(workers.into_boxed_slice(), one, None)))
+    pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool, overload_lifted: bool) -> Self {
+        Self(Some(Self::room(
+            workers.into_boxed_slice(),
+            one,
+            overload_lifted,
+            None,
+        )))
     }
 
-    pub(crate) fn set_workers(&mut self, workers: Vec<Arc<dyn Worker>>, one: bool) {
+    pub(crate) fn set_workers(
+        &mut self,
+        workers: Vec<Arc<dyn Worker>>,
+        one: bool,
+        overload_lifted: bool,
+    ) {
         let named = self
             .0
-            .get_or_insert_with(|| Self::room(Box::default(), false, None));
+            .get_or_insert_with(|| Self::room(Box::default(), false, false, None));
         named.workers = workers.into_boxed_slice();
         named.one = one;
+        named.overload_lifted = overload_lifted;
     }
 
     #[cold]
@@ -307,10 +322,16 @@ impl Encoders {
         Self(Some(named))
     }
 
-    fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<Owed>) -> Box<Named> {
+    fn room(
+        workers: Box<[Arc<dyn Worker>]>,
+        one: bool,
+        overload_lifted: bool,
+        send: Option<Owed>,
+    ) -> Box<Named> {
         Box::new(Named {
             workers,
             one,
+            overload_lifted,
             send,
             #[cfg(feature = "follower")]
             host_placed: None,
@@ -321,7 +342,7 @@ impl Encoders {
     fn host_placed(&mut self) -> &mut HostPlaced {
         let named = self
             .0
-            .get_or_insert_with(|| Self::room(Box::default(), false, None));
+            .get_or_insert_with(|| Self::room(Box::default(), false, false, None));
         named.host_placed.get_or_insert_with(Box::default)
     }
 
@@ -361,6 +382,7 @@ impl Encoders {
         Self(Some(Self::room(
             Box::default(),
             false,
+            false,
             Some(Owed::Counts(send)),
         )))
     }
@@ -386,6 +408,7 @@ impl Encoders {
             _ => return None,
         };
         named.one = false;
+        named.overload_lifted = false;
         let _ = ROOM.try_with(|slot| slot.replace(Some(named)));
         Some(send)
     }
@@ -533,6 +556,14 @@ impl Encoders {
     #[must_use]
     pub fn one(&self) -> bool {
         self.0.as_deref().is_some_and(|named| named.one)
+    }
+
+    /// Whether this decision lifted the overload veto to pick the encoders: false where the
+    /// caller's constraints had already lifted it
+    /// ([`EncodePlaced::overload_lifted`](crate::engine::EncodePlaced::overload_lifted)).
+    #[must_use]
+    pub fn overload_lifted(&self) -> bool {
+        self.0.as_deref().is_some_and(|named| named.overload_lifted)
     }
 }
 
@@ -976,7 +1007,9 @@ impl Placement<'_> {
         // than the pair's first decision read.
         let first = held.decode_session();
         let prefill = &self.worker;
-        let (decode, key) = InProcess::decode_placed(held, request, prefill, self.named, counted)?;
+        let encode_overload = self.encoders.overload_lifted();
+        let (decode, key) =
+            InProcess::decode_placed(held, request, prefill, self.named, counted, encode_overload)?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row: the taken decode's end is told nobody unless the
         // call's holder reads its row (`Self::tells_decode`).

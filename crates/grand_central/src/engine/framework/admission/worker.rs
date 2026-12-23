@@ -393,17 +393,20 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    /// Returns whether any enforced queue level gained free room.
+    /// Returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
-            let free = self.pools[pool].free.iter().enumerate();
+            let room = &self.pools[pool];
+            let free = room.free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    gained |= has;
+                    let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                        gained = true;
+                    }
                 }
             }
         }
@@ -1097,9 +1100,9 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload mark or
-    /// restored queue room.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
+    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1107,10 +1110,10 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
-                    let mut opened = cleared;
+                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut gained = false;
                     if was != next {
-                        opened |= self.load_limits.moved(self.pool, was, next);
+                        gained = self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
@@ -1118,9 +1121,9 @@ impl Since {
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        opened |= self.rejudged();
+                        cleared |= self.rejudged();
                     }
-                    return opened;
+                    return (cleared, gained);
                 }
                 Err(now) => was = now,
             }
@@ -1181,14 +1184,21 @@ impl Since {
     }
 
     /// Clears `RETIRED` while preserving overload marks for the first restate under
-    /// `Admitted::kept`, balancing retired-member accounting.
+    /// `Admitted::kept`, balancing retired-member accounting. Stores provisional `memberships = 2`
+    /// so a booked send reaches live peers until `sync_senders` sets the exact count.
     pub(super) fn revive(&self) {
         let _room = self.load.room_lock.as_deref().map(|l| l.lock());
         let _turn = Turn::begin(&self.load.restating);
+        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &*self.load.stated {
+            stated.load.store(0.0_f64.to_bits(), SeqCst);
+            stated.sends.store(0.0_f64.to_bits(), SeqCst);
+            stated.reported.store(0.0_f64.to_bits(), SeqCst);
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
         }
-        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        self.load.report_at.store(0, SeqCst);
+        self.load.load_panicked.store(false, SeqCst);
+        self.last_unobservable_in_flight.store(0, SeqCst);
         let mut was = self.load.over.load(SeqCst);
         loop {
             let next = (was & OVER_MASK) | UNCOUNTED;
@@ -1204,7 +1214,7 @@ impl Since {
         if _room.is_some() {
             self.invalidate_rooms();
         }
-        self.last_unobservable_in_flight.store(0, SeqCst);
+        self.memberships.store(2, SeqCst);
     }
 }
 
