@@ -300,6 +300,169 @@ fn partial_flush_preserves_queued_writes_of_unflushed_workers() {
 }
 
 #[test]
+fn model_scoped_flush_preserves_queued_writes_of_other_models_on_same_worker() {
+    const OTHER_MODEL: &str = "model-b";
+
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let other_workers = [
+        ready_worker(&address(0), OTHER_MODEL),
+        ready_worker(&address(1), OTHER_MODEL),
+    ];
+    let other_ids = [bed.ids[0], bed.ids[1]];
+    let other_pool = PoolAffinity::default();
+
+    let decide_other = |asked: &PromptHashes, target: u32| {
+        let mut facts = request(asked, 7, NOW);
+        facts.model = OTHER_MODEL;
+        decide(
+            &bed.affinity,
+            &other_pool,
+            &bed.spec,
+            &other_workers,
+            &other_ids,
+            &mut facts,
+            None,
+            |_| None,
+            || None,
+            |_| true,
+            |_| picked(target, other_ids[target as usize]),
+        );
+    };
+    let holders_other = |asked: &PromptHashes| {
+        let mut facts = request(asked, 7, NOW);
+        facts.model = OTHER_MODEL;
+        let mut found = Vec::new();
+        decide(
+            &bed.affinity,
+            &other_pool,
+            &bed.spec,
+            &other_workers,
+            &other_ids,
+            &mut facts,
+            None,
+            |_| None,
+            || None,
+            |_| true,
+            |facts| {
+                if let Some(named) = facts.named {
+                    found = Named::of(named).holders;
+                }
+                shed()
+            },
+        );
+        found
+    };
+    let elsewhere_other = |asked: &PromptHashes| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| holders_other(asked))
+                .join()
+                .expect("a reader")
+        })
+    };
+    let elsewhere_m1 = |asked: &PromptHashes| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| bed.holders(asked, NOW))
+                .join()
+                .expect("a reader")
+        })
+    };
+
+    let m1_queued = prompt(1_000, 4);
+    let m2_queued = prompt(2_000, 4);
+    let m1_trigger = prompt(3_000, 4);
+    let m2_trigger = prompt(4_000, 4);
+    assert!(bed.holders(&m1_queued, NOW).is_empty());
+    assert!(holders_other(&m2_queued).is_empty());
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (seen_m1, seen_m2) = bed.affinity.while_held(|| {
+                    bed.decide(&request(&m1_queued, 7, NOW), Some(0));
+                    decide_other(&m2_queued, 0);
+                    bed.affinity
+                        .forget_prefixes_for_model(Some(MODEL), &[bed.ids[0]]);
+                    (bed.holders(&m1_queued, NOW), holders_other(&m2_queued))
+                });
+                assert!(
+                    seen_m1.is_empty(),
+                    "flushed model's queued write on shared worker must leave Waiting::standing"
+                );
+                assert_eq!(
+                    seen_m2,
+                    [(0, 0, 4)],
+                    "other model's queued write on same worker must stay visible in Waiting::standing"
+                );
+                bed.decide(&request(&m1_trigger, 7, NOW), Some(1));
+                decide_other(&m2_trigger, 1);
+            })
+            .join()
+            .expect("worker thread");
+    });
+    assert!(
+        elsewhere_m1(&m1_queued).is_empty(),
+        "flushed model's queued write must not commit"
+    );
+    assert_eq!(
+        elsewhere_other(&m2_queued),
+        [(0, 0, 4)],
+        "other model's queued write on same worker must commit after retry"
+    );
+
+    let m1_behind = prompt(5_000, 4);
+    let m2_behind = prompt(6_000, 4);
+    let seen = bed.affinity.epochs();
+    bed.affinity
+        .forget_prefixes_for_model(Some(MODEL), &[bed.ids[0]]);
+    let dropped = decide_behind(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&m1_behind, 7, NOW),
+        |_| None,
+        || None,
+        |_| true,
+        || None,
+        Instant::now,
+        seen,
+        picked(0, bed.ids[0]),
+    );
+    assert!(dropped.pick().is_some());
+    assert!(
+        bed.holders(&m1_behind, NOW).is_empty(),
+        "flushed model's in-flight decision must not record"
+    );
+    let mut m2_facts = request(&m2_behind, 7, NOW);
+    m2_facts.model = OTHER_MODEL;
+    let kept = decide_behind(
+        &bed.affinity,
+        &other_pool,
+        &bed.spec,
+        &other_workers,
+        &other_ids,
+        &mut m2_facts,
+        |_| None,
+        || None,
+        |_| true,
+        || None,
+        Instant::now,
+        seen,
+        picked(0, other_ids[0]),
+    );
+    assert!(kept.pick().is_some());
+    assert_eq!(
+        holders_other(&m2_behind),
+        [(0, 0, 4)],
+        "other model's in-flight decision on same worker must still record"
+    );
+}
+
+#[test]
 fn decide_behind_does_not_spill_flushed_first_target_onto_fallback() {
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, recorded("cache_aware"), 4);
@@ -841,4 +1004,71 @@ fn delayed_old_generation_lookup_preserves_newer_generation_holder() {
         [(0, 0, 3)],
         "delayed intermediate generation must not replace record kept by newer generation"
     );
+}
+
+#[test]
+fn snapshot_at_survives_other_model_flushes_past_record_epoch() {
+    const OTHER_MODEL: &str = "model-b";
+
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let other_workers = [
+        ready_worker(&address(0), OTHER_MODEL),
+        ready_worker(&address(1), OTHER_MODEL),
+    ];
+    let other_ids = [bed.ids[0], bed.ids[1]];
+    let other_pool = PoolAffinity::default();
+    let asked = prompt(1_000, 4);
+    assert!(bed.holders(&asked, NOW).is_empty());
+    let mut other_facts = request(&asked, 7, NOW);
+    other_facts.model = OTHER_MODEL;
+    decide(
+        &bed.affinity,
+        &other_pool,
+        &bed.spec,
+        &other_workers,
+        &other_ids,
+        &mut other_facts,
+        None,
+        |_| None,
+        || None,
+        |_| true,
+        |_| shed(),
+    );
+    let record_b = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(OTHER_MODEL).expect("other model's record"))
+    };
+    let epochs = record_b.epochs();
+    let left = epochs.left;
+    let mut waiting = Waiting::new();
+    let read = RecordRead {
+        tick: 0,
+        blocks: 0,
+        depth: 0,
+        whole: false,
+        fresh: false,
+        epochs,
+        committed: 0,
+        reader: Reader::ALONE,
+    };
+    let mut k0 = vec![11, 22, 33, 44];
+    let mut k1 = vec![55, 66, 77, 88];
+    waiting.keep(&record_b, &mut k0, 0, bed.ids[0], read, (None, Vec::new()));
+    waiting.keep(&record_b, &mut k1, 0, bed.ids[1], read, (None, Vec::new()));
+
+    bed.affinity
+        .forget_prefixes_for_model(Some(OTHER_MODEL), &[bed.ids[1]]);
+    bed.affinity
+        .forget_prefixes_for_model(Some(MODEL), &[bed.ids[0]]);
+    bed.affinity
+        .forget_prefixes_for_model(Some(MODEL), &[bed.ids[1]]);
+
+    assert!(record_b.stands(bed.ids[0], epochs));
+    assert!(!record_b.stands(bed.ids[1], epochs));
+    let standing: Vec<WorkerId> = waiting
+        .standing(&record_b, left)
+        .map(|(_, w)| w.target)
+        .collect();
+    assert_eq!(standing, [bed.ids[0]]);
 }

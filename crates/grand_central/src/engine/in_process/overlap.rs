@@ -276,6 +276,11 @@ pub trait CacheIndexes: Send + Sync {
         None
     }
 
+    /// Generation of the host's lent token trees; advances when fresh trees replace earlier ones.
+    fn tree_generation(&self) -> u64 {
+        0
+    }
+
     /// The host's string tree of the prompts sent as text to `model`'s workers at `phase`, or
     /// `None` (the default) where it keeps none.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
@@ -338,10 +343,30 @@ struct RecordEpochs {
     flush: u64,
 }
 
+type WorkerEpochs = FxHashMap<WorkerId, u64>;
+
+#[derive(Clone, Default)]
+struct FlushedEpochs {
+    all_epoch: u64,
+    all: WorkerEpochs,
+    by_model: FxHashMap<Box<str>, (u64, WorkerEpochs)>,
+}
+
+impl FlushedEpochs {
+    fn latest_for(&self, model: &str) -> u64 {
+        self.all_epoch
+            .max(self.by_model.get(model).map_or(0, |&(at, _)| at))
+    }
+
+    fn flushed_after(&self, model: &str, worker: WorkerId, since: u64) -> bool {
+        let after = |e: &WorkerEpochs| e.get(&worker).is_some_and(|&at| at > since);
+        after(&self.all) || self.by_model.get(model).is_some_and(|(_, e)| after(e))
+    }
+}
+
 struct FlushHistory {
-    epoch: u64,
-    cur: Arc<FxHashMap<WorkerId, u64>>,
-    prev: Option<Arc<FxHashMap<WorkerId, u64>>>,
+    cur: Arc<FlushedEpochs>,
+    prev: Option<Arc<FlushedEpochs>>,
 }
 
 #[derive(Default)]
@@ -354,23 +379,23 @@ struct FlushEpochs {
 impl FlushEpochs {
     #[cold]
     #[inline(never)]
-    fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
+    fn flushed_after(&self, model: &str, worker: WorkerId, since: u64) -> bool {
         let guard = self.by_worker.load();
         guard
             .as_deref()
-            .is_some_and(|h| h.cur.get(&worker).is_some_and(|&at| at > since))
+            .is_some_and(|h| h.cur.flushed_after(model, worker, since))
     }
 
     #[cold]
     #[inline(never)]
-    fn snapshot_at(&self, applied: u64) -> Result<Option<Arc<FxHashMap<WorkerId, u64>>>, ()> {
+    fn snapshot_at(&self, model: &str, applied: u64) -> Result<Option<Arc<FlushedEpochs>>, ()> {
         let guard = self.by_worker.load();
         let Some(hist) = guard.as_deref() else {
             return Ok(None);
         };
-        if applied >= hist.epoch {
+        if applied >= hist.cur.latest_for(model) {
             Ok(Some(Arc::clone(&hist.cur)))
-        } else if applied + 1 == hist.epoch {
+        } else if applied >= hist.prev.as_deref().map_or(0, |p| p.latest_for(model)) {
             Ok(hist.prev.as_ref().map(Arc::clone))
         } else {
             Err(())
@@ -384,14 +409,24 @@ impl FlushEpochs {
     /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
     /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
     /// stored ahead of the epoch, which a reader checks first.
-    fn advance(&self, workers: &[WorkerId]) -> u64 {
+    fn advance(&self, model: Option<&str>, workers: &[WorkerId]) -> u64 {
         let next = self.epoch.load(Ordering::Relaxed) + 1;
         let prev_hist = self.by_worker.load();
         let prev = prev_hist.as_deref().map(|h| Arc::clone(&h.cur));
         let mut map = prev.as_deref().cloned().unwrap_or_default();
-        map.extend(workers.iter().map(|&w| (w, next)));
+        let target = match model {
+            Some(name) => {
+                let entry = map.by_model.entry(name.into()).or_default();
+                entry.0 = next;
+                &mut entry.1
+            }
+            None => {
+                map.all_epoch = next;
+                &mut map.all
+            }
+        };
+        target.extend(workers.iter().map(|&w| (w, next)));
         self.by_worker.store(Some(Arc::new(FlushHistory {
-            epoch: next,
             cur: Arc::new(map),
             prev,
         })));
@@ -514,10 +549,10 @@ impl Affinity {
 
     /// `leaves` is read again after the flush map; see [`PrefixRecord::stands`].
     #[inline(always)]
-    fn stands(&self, worker: WorkerId, epochs: AffinityEpochs) -> bool {
+    fn stands(&self, model: &str, worker: WorkerId, epochs: AffinityEpochs) -> bool {
         self.leaves.load(Ordering::Acquire) == epochs.leaves
             && (self.flushes.epoch.load(Ordering::Acquire) == epochs.flush
-                || (!self.flushes.flushed_after(worker, epochs.flush)
+                || (!self.flushes.flushed_after(model, worker, epochs.flush)
                     && self.leaves.load(Ordering::Acquire) == epochs.leaves))
     }
 
@@ -535,19 +570,38 @@ impl Affinity {
     /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
     /// queued writes of other workers.
     pub fn forget_prefixes(&self, workers: &[WorkerId]) {
+        self.forget_prefixes_for_model(None, workers);
+    }
+
+    /// Like [`Self::forget_prefixes`], scoped to `model` when `Some`.
+    pub(crate) fn forget_prefixes_for_model(&self, model: Option<&str>, workers: &[WorkerId]) {
         if workers.is_empty() {
             return;
         }
         let _updating = self.flushes.updating.lock();
-        let epoch = self.flushes.advance(workers);
-        for record in self.records.lock().values() {
-            record.forget_many(workers, Some(epoch));
+        let epoch = self.flushes.advance(model, workers);
+        for (recorded, record) in self.records.lock().iter() {
+            if model.is_none_or(|name| recorded.as_ref() == name) {
+                record.forget_many(workers, Some(epoch));
+            }
         }
     }
 
     pub(super) fn keep(&self, standing: &[WorkerId]) {
         let _updating = self.flushes.updating.lock();
         self.leaves.fetch_add(1, Ordering::Release);
+        if standing.is_empty() {
+            let mut records = self.records.lock();
+            let gone: Vec<_> = records.drain().map(|(_, r)| r).collect();
+            for r in &gone {
+                r.retired.store(true, Ordering::Release);
+                r.left.fetch_add(1, Ordering::Release);
+            }
+            self.count_gone(gone.iter());
+            drop(records);
+            self.flushes.clear();
+            return;
+        }
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
@@ -658,6 +712,7 @@ impl Affinity {
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
                 let record = Arc::new(PrefixRecord::new(
+                    model.into(),
                     bound(size),
                     left,
                     generation,
@@ -680,6 +735,7 @@ impl Affinity {
 }
 
 struct PrefixRecord {
+    model: Box<str>,
     predictor: RwLock<PrefixPredictor>,
     boundaries: Option<Box<[u32]>>,
     bound: AtomicUsize,
@@ -814,6 +870,7 @@ impl PrefixRecord {
     const SWEEP: usize = 64;
 
     fn new(
+        model: Box<str>,
         bound: usize,
         left: u64,
         generation: u64,
@@ -822,6 +879,7 @@ impl PrefixRecord {
     ) -> Self {
         let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
+            model,
             predictor: RwLock::new(PrefixPredictor::new(bound)),
             boundaries: boundaries.map(Into::into),
             bound: AtomicUsize::new(bound),
@@ -864,11 +922,11 @@ impl PrefixRecord {
             if flushed == epochs.flush {
                 return true;
             }
-            match self.flushes.snapshot_at(flushed) {
+            match self.flushes.snapshot_at(&self.model, flushed) {
                 Ok(flushes) => {
                     let flushed_since = flushes
                         .as_deref()
-                        .is_some_and(|m| m.get(&target).is_some_and(|&at| at > epochs.flush));
+                        .is_some_and(|m| m.flushed_after(&self.model, target, epochs.flush));
                     return !flushed_since && self.left.load(Ordering::Acquire) == epochs.left;
                 }
                 Err(()) => {
@@ -1069,6 +1127,7 @@ struct Placed {
 
 struct Table {
     model: Box<str>,
+    canonical: Option<Box<str>>,
     phase: Phase,
     read_at: u64,
     cap: usize,
@@ -1100,6 +1159,7 @@ struct Table {
     boundaries: Option<Box<[u32]>>,
     names: bool,
     sent: [Option<Arc<TokenTree>>; 2],
+    tree_generation: u64,
     sent_text: Option<Arc<StringTree>>,
     placed: Option<Placed>,
     /// The spec's block size, in tokens: what a tree's match is counted by
@@ -1207,6 +1267,7 @@ impl Table {
         let draw_asks = !LATER && engine.affinity_rows_join(model, phase, workers.len());
         let mut table = Self {
             model: model.into(),
+            canonical: None,
             phase,
             read_at: now,
             cap,
@@ -1238,6 +1299,7 @@ impl Table {
             hashes: false,
             boundaries: None,
             sent: [None, None],
+            tree_generation: 0,
             sent_text: None,
             placed: None,
             block: spec.block_size(),
@@ -1265,6 +1327,7 @@ impl Table {
             id
         });
         let named = named.as_deref().unwrap_or(registered);
+        table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
         let hash = settings.kind == IndexKind::Hash;
         let record = by.map_or_else(
@@ -1378,6 +1441,7 @@ impl Table {
                     |by| by.tree_alone,
                 );
             }
+            table.tree_generation = lent.map_or(0, |indexes| indexes.tree_generation());
             let lends = single || table.side_lent || table.column_lent;
             if lends && (!table.holds || table.tree_alone) {
                 let tree = lent.and_then(|indexes| indexes.token_tree(named, phase));
@@ -1461,6 +1525,14 @@ impl Table {
         self.record
             .as_deref()
             .is_none_or(|record| !record.retired())
+    }
+
+    fn stands_by_trees(&self, affinity: &Affinity) -> bool {
+        (self.sent[0].is_none() && self.sent[1].is_none())
+            || affinity
+                .indexes
+                .get()
+                .is_none_or(|indexes| indexes.tree_generation() == self.tree_generation)
     }
 
     fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
@@ -2667,7 +2739,7 @@ impl Waiting {
             if same == 0 || !check {
                 return same;
             }
-            let flushes = match record.flushes.snapshot_at(flushed) {
+            let flushes = match record.flushes.snapshot_at(&record.model, flushed) {
                 Ok(flushes) => flushes,
                 Err(()) => {
                     if record.retired() || record.left.load(Ordering::Acquire) != left {
@@ -2685,9 +2757,7 @@ impl Waiting {
             let mut mask = 0u8;
             for (idx, w) in self.writes.iter().enumerate() {
                 if (same & (1u8 << idx)) != 0
-                    && !flushes
-                        .get(&w.target)
-                        .is_some_and(|&at| at > w.epochs.flush)
+                    && !flushes.flushed_after(&record.model, w.target, w.epochs.flush)
                 {
                     mask |= 1u8 << idx;
                 }
@@ -5227,8 +5297,9 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
     now: impl FnOnce() -> Instant,
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
+    let sends = |t: &Target, _: &str| sends_to(t);
     decide_hashed_lent::<A>(
-        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends_to, hashed,
+        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends, hashed,
         kept, now, decide,
     )
 }
@@ -5244,7 +5315,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     places: Option<&[u32]>,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
-    sends_to: impl Fn(&Target) -> bool,
+    sends_to: impl Fn(&Target, &str) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     kept: &impl Keeps<'r>,
     now: impl FnOnce() -> Instant,
@@ -5280,9 +5351,11 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
+            let model = table.canonical.as_deref().unwrap_or(&table.model);
+            let sends = |t: &Target| sends_to(t, model);
             let keys = (token_key, text_key);
             table.decide::<A>(
-                workers, facts, places, buffers, keys, sends_to, hashed, kept, now, decide,
+                workers, facts, places, buffers, keys, sends, hashed, kept, now, decide,
             )
         })
     })
@@ -5308,7 +5381,7 @@ pub(super) fn decide_behind<'p, 'h>(
     made: Decision,
 ) -> Decision {
     let refused = Cell::new(false);
-    decide_hashed::<Never>(
+    decide_hashed_lent::<Never>(
         affinity,
         pool,
         spec,
@@ -5318,19 +5391,19 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| {
+        |target, model| {
             if refused.get()
                 || affinity.leaves.load(Ordering::Acquire) != epochs.leaves
                 || !sends_to(target)
             {
                 return false;
             }
-            let stands = affinity.stands(target.id, epochs);
+            let stands = affinity.stands(model, target.id, epochs);
             refused.set(!stands);
             stands
         },
         hashed,
-        &|_, _, _| None,
+        &|_: &RequestFacts<'_>, _: &[AffinityHolder], _: bool| None,
         now,
         |_, _| made,
     )
@@ -5887,10 +5960,13 @@ impl PoolAffinity {
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {
         let standing = self.table.load();
         let table = standing.as_deref();
-        if let Some(table) = table.filter(|table| table.is_of(asked.model, asked.phase)) {
+        if let Some(table) = table.filter(|t| {
+            t.is_of(asked.model, asked.phase)
+                && t.stands_by_record()
+                && t.stands_by_trees(asked.affinity)
+        }) {
             let stands = asked.now.saturating_sub(table.read_at) < TABLE_STANDS_MICROS
-                && table.stands_by_index()
-                && table.stands_by_record();
+                && table.stands_by_index();
             // One decision reads a new table; meanwhile the others use the current one.
             if stands || self.reading.swap(true, Ordering::AcqRel) {
                 return with(table);

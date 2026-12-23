@@ -30,6 +30,7 @@ pub enum TimingModel {
         pass_intercept_ms: f64,
         pass_ms_per_token: f64,
         decode: [f64; 3],
+        decode_table: Option<Vec<(f64, f64)>>,
     },
 }
 
@@ -57,8 +58,12 @@ impl TimingModel {
             (Some(table), pass) if table.len() >= 2 => {
                 let (pass_intercept_ms, pass_ms_per_token) = pass.unwrap_or_else(|| {
                     let n = table.len();
-                    let slope =
-                        (table[n - 1].1 - table[n - 2].1) / (table[n - 1].0 - table[n - 2].0);
+                    let dx = table[n - 1].0 - table[n - 2].0;
+                    let slope = if dx > 0.0 {
+                        (table[n - 1].1 - table[n - 2].1) / dx
+                    } else {
+                        0.0
+                    };
                     (table[0].1, slope.max(0.0))
                 });
                 Self::Calibrated {
@@ -66,6 +71,7 @@ impl TimingModel {
                     pass_intercept_ms,
                     pass_ms_per_token,
                     decode: c.decode,
+                    decode_table: c.decode_table.clone(),
                 }
             }
             _ => Self::Polynomial {
@@ -75,23 +81,31 @@ impl TimingModel {
         }
     }
 
-    fn table_ms(table: &[(f64, f64)], tokens: f64) -> f64 {
+    pub(crate) fn reads_utilisation(&self) -> bool {
+        match self {
+            Self::Polynomial { .. } => true,
+            Self::Linear { .. } => false,
+            Self::Calibrated { decode_table, .. } => decode_table.is_none(),
+        }
+    }
+
+    fn table_ms(table: &[(f64, f64)], x: f64) -> f64 {
         let Some(first) = table.first() else {
             return 0.0;
         };
-        if tokens <= first.0 || table.len() == 1 {
+        if x <= first.0 || table.len() == 1 {
             return first.1;
         }
         for w in table.windows(2) {
             let ((x0, y0), (x1, y1)) = (w[0], w[1]);
-            if tokens <= x1 {
-                return y0 + (y1 - y0) * (tokens - x0) / (x1 - x0).max(f64::EPSILON);
+            if x <= x1 {
+                return y0 + (y1 - y0) * (x - x0) / (x1 - x0).max(f64::EPSILON);
             }
         }
         let n = table.len();
         let ((x0, y0), (x1, y1)) = (table[n - 2], table[n - 1]);
         let slope = ((y1 - y0) / (x1 - x0).max(f64::EPSILON)).max(0.0);
-        y1 + slope * (tokens - x1)
+        y1 + slope * (x - x1)
     }
 
     fn prefill_pass_ms(&self, total: u32, largest: u32) -> f64 {
@@ -150,8 +164,13 @@ impl TimingModel {
                 ..
             } => decode_base_ms + decode_per_req_ms * batch as f64,
             Self::Calibrated {
-                decode: [a, b, c], ..
+                decode: [a, b, c],
+                decode_table,
+                ..
             } => {
+                if let Some(table) = decode_table.as_deref() {
+                    return Self::table_ms(table, batch as f64).max(0.0);
+                }
                 let u = (active_tokens as f64 / capacity_tokens.max(1) as f64).min(1.0);
                 (a + b * u + c * u * u).max(1.0)
             }
@@ -165,6 +184,7 @@ pub(crate) struct Calibration {
     pub decode: [f64; 3],
     pub prefill_table: Option<Vec<(f64, f64)>>,
     pub prefill_pass: Option<(f64, f64)>,
+    pub decode_table: Option<Vec<(f64, f64)>>,
     pub kv_capacity_tokens: Option<u64>,
     pub block_size: Option<u32>,
     pub request_overhead_ms: f64,
@@ -201,7 +221,15 @@ impl Calibration {
             }
             Ok(out)
         };
-        let prefill_table = Self::table_of(v);
+        let prefill_table = Self::table_of(v)?;
+        let decode_table = Self::decode_table_of(v)?;
+        if decode_table.is_some() && prefill_table.is_none() {
+            return Err(
+                "decode_table_vs_batch_ms requires a prefill point table (prefill_table_ms) \
+                 with at least two points"
+                    .to_string(),
+            );
+        }
         let prefill_pass = v
             .get("prefill_pass_ms")
             .or_else(|| v.get("batched_prefill_ms"))
@@ -226,7 +254,15 @@ impl Calibration {
         let decode_keys = ["decode_fit_vs_utilisation_ms", "decode_ms", "decode"];
         let decode = poly(decode_keys, ["d_ms", "e_ms_per_u", "f_ms_per_u2"])
             .or_else(|_| poly(decode_keys, ["d", "e", "f"]))
-            .or_else(|_| poly(decode_keys, ["a", "b", "c"]))?;
+            .or_else(|_| poly(decode_keys, ["a", "b", "c"]))
+            .or_else(|e| {
+                let absent = decode_keys.iter().all(|k| v.get(*k).is_none());
+                if decode_table.is_some() && absent {
+                    Ok([0.0; 3])
+                } else {
+                    Err(e)
+                }
+            })?;
         let block_size = v
             .get("block_size")
             .and_then(serde_json::Value::as_u64)
@@ -248,18 +284,56 @@ impl Calibration {
             decode,
             prefill_table,
             prefill_pass,
+            decode_table,
             kv_capacity_tokens,
             block_size,
             request_overhead_ms,
         })
     }
 
-    fn table_of(v: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
+    fn decode_table_of(v: &serde_json::Value) -> Result<Option<Vec<(f64, f64)>>, String> {
+        const KEY: &str = "decode_table_vs_batch_ms";
+        let Some(node) = v.get(KEY) else {
+            return Ok(None);
+        };
+        let rows = node
+            .as_array()
+            .ok_or_else(|| format!("{KEY} must be an array of [batch, ms] pairs"))?;
+        let mut points = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let pair = row
+                .as_array()
+                .filter(|pair| pair.len() == 2)
+                .ok_or_else(|| format!("{KEY}[{i}] must be a two-number [batch, ms] pair"))?;
+            let (Some(batch), Some(ms)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+                return Err(format!("{KEY}[{i}] must be two finite numbers"));
+            };
+            if !(batch.is_finite() && batch >= 1.0) {
+                return Err(format!("{KEY}[{i}] batch must be >= 1, got {batch}"));
+            }
+            if !(ms.is_finite() && ms >= 0.0) {
+                return Err(format!("{KEY}[{i}] time must be >= 0, got {ms}"));
+            }
+            points.push((batch, ms + 0.0));
+        }
+        if points.len() < 2 {
+            return Err(format!("{KEY} needs at least two [batch, ms] points"));
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(dup) = points.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!("{KEY} has repeated batch {}", dup[0].0));
+        }
+        Ok(Some(points))
+    }
+
+    fn table_of(v: &serde_json::Value) -> Result<Option<Vec<(f64, f64)>>, String> {
         let mut points: Vec<(f64, f64)> = Vec::new();
+        let key;
         if let Some(rows) = v
             .get("prefill_table_ms")
             .and_then(serde_json::Value::as_array)
         {
+            key = "prefill_table_ms";
             for row in rows {
                 if let (Some(t), Some(ms)) = (
                     row.get(0).and_then(serde_json::Value::as_f64),
@@ -272,6 +346,7 @@ impl Calibration {
             .get("prefill_points")
             .and_then(serde_json::Value::as_array)
         {
+            key = "prefill_points";
             for row in rows {
                 let ms = ["ms", "prefill_ms", "median_ms"]
                     .iter()
@@ -286,21 +361,29 @@ impl Calibration {
             .get("prefill_points_ms")
             .and_then(serde_json::Value::as_object)
         {
+            key = "prefill_points_ms";
             for (tokens, entry) in map {
                 let ms = entry
                     .get("median_ms")
                     .and_then(serde_json::Value::as_f64)
                     .or_else(|| entry.as_f64());
-                if let (Ok(t), Some(ms)) = (tokens.parse::<f64>(), ms) {
+                if let (Some(t), Some(ms)) =
+                    (tokens.parse::<f64>().ok().filter(|t| t.is_finite()), ms)
+                {
                     points.push((t, ms));
                 }
             }
+        } else {
+            return Ok(None);
         }
         if points.len() < 2 {
-            return None;
+            return Ok(None);
         }
-        points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        Some(points)
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(dup) = points.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!("{key} has repeated token count {}", dup[0].0 + 0.0));
+        }
+        Ok(Some(points))
     }
 }
 
@@ -321,6 +404,7 @@ pub struct EngineParams {
     pub block_size: u32,
     pub prefix_cache: bool,
     pub prefill_first: bool,
+    pub prefill_plan_ahead: bool,
     pub reserve_full_isl: bool,
     pub output_seed: OutputSeed,
     pub request_overhead_ms: f64,
@@ -392,6 +476,7 @@ impl Default for EngineParams {
             block_size: 16,
             prefix_cache: true,
             prefill_first: false,
+            prefill_plan_ahead: false,
             reserve_full_isl: true,
             output_seed: OutputSeed::default(),
             request_overhead_ms: 0.0,
@@ -1466,8 +1551,9 @@ async fn run(
             }
         }
 
-        let cold_shape_ms = shared.faults.cold_shape_ms.load(Ordering::Relaxed);
-        if let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
+        while let Some(hold) =
+            state.cold_shape_hold(shared.faults.cold_shape_ms.load(Ordering::Relaxed))
+        {
             schedule.reset();
             tokio::time::sleep(hold).await;
         }
@@ -1759,6 +1845,7 @@ struct WaitingReq {
     uncached_tokens: u32,
     oracle_tokens: u32,
     enqueued_at: Instant,
+    arrival_seq: u64,
     resume: Option<Resume>,
 }
 
@@ -1904,7 +1991,9 @@ impl BlockPool {
     }
 }
 
-/// `running` stays in admission order, which is what LIFO preemption relies on.
+/// `running` stays in admission order, which is what LIFO preemption relies on; `waiting` stays
+/// in arrival order (resumed entries first, at `arrival_seq` 0), which the plan-ahead cutoff's
+/// head-of-line stop relies on.
 struct SchedulerState {
     running: Vec<RunningReq>,
     waiting: VecDeque<WaitingReq>,
@@ -1918,6 +2007,8 @@ struct SchedulerState {
     preemptions: u64,
     reset_pending: bool,
     longest_run: u32,
+    next_arrival_seq: u64,
+    planned_cutoff: Option<u64>,
     spare_sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
 }
 
@@ -1972,15 +2063,31 @@ impl SchedulerState {
             preemptions: 0,
             reset_pending: false,
             longest_run: 0,
+            next_arrival_seq: 1,
+            planned_cutoff: None,
             spare_sends: Vec::new(),
         }
     }
 
+    fn effective_cutoff(&self) -> Option<u64> {
+        let cutoff = self.planned_cutoff?;
+        let has_running = self
+            .running
+            .iter()
+            .any(|r| !r.events.is_closed() && !r.finished());
+        let has_planned = self
+            .waiting
+            .iter()
+            .any(|w| !w.req.events.is_closed() && w.arrival_seq < cutoff);
+        (has_running || has_planned).then_some(cutoff)
+    }
+
     fn cold_shape_hold(&mut self, hold_ms: u64) -> Option<Duration> {
+        let cutoff = self.effective_cutoff();
         let longest_queued = self
             .waiting
             .iter()
-            .filter(|w| !w.req.events.is_closed())
+            .filter(|w| !w.req.events.is_closed() && cutoff.is_none_or(|c| w.arrival_seq < c))
             .map(|w| w.prompt_tokens)
             .max()
             .unwrap_or(0);
@@ -2113,6 +2220,8 @@ impl SchedulerState {
             .held_ids
             .entry(fnv_hash_str(&req.request_id))
             .or_default() += 1;
+        let arrival_seq = self.next_arrival_seq;
+        self.next_arrival_seq += 1;
         self.waiting.push_back(WaitingReq {
             req,
             key_ids,
@@ -2122,6 +2231,7 @@ impl SchedulerState {
             uncached_tokens: prompt_tokens - cached,
             oracle_tokens,
             enqueued_at: Instant::now(),
+            arrival_seq,
             resume: None,
         });
     }
@@ -2195,6 +2305,13 @@ impl SchedulerState {
         let mut sends = std::mem::take(&mut self.spare_sends);
         let mut admitted: Vec<Admitted> = Vec::new();
         let bs = p.block_size.max(1);
+
+        let admit_cutoff = if p.prefill_first && p.prefill_plan_ahead {
+            self.effective_cutoff()
+        } else {
+            None
+        };
+        self.planned_cutoff = None;
 
         let cleared = std::mem::take(&mut self.reset_pending);
         if cleared {
@@ -2285,6 +2402,9 @@ impl SchedulerState {
             let Some(front) = self.waiting.front() else {
                 break;
             };
+            if admit_cutoff.is_some_and(|cutoff| front.arrival_seq >= cutoff) {
+                break;
+            }
             let prompt_len = front.req.prompt_token_ids.len() as u32;
             let mut cached_blocks = if p.prefix_cache {
                 self.pool.match_prefix(&front.keys, p)
@@ -2395,6 +2515,9 @@ impl SchedulerState {
                         (cached + restored, 0, 0, Vec::new(), seed as u32)
                     }
                 };
+            if p.prefill_first && p.prefill_plan_ahead {
+                self.longest_run = self.longest_run.max(w.prompt_tokens);
+            }
             self.running.push(RunningReq {
                 request_id,
                 events,
@@ -2477,6 +2600,14 @@ impl SchedulerState {
             }
         });
         self.running = running;
+        let prefill_left = self.waiting.iter().any(|w| !w.req.events.is_closed())
+            || self.running.iter().any(RunningReq::prefilling);
+        if p.prefill_first
+            && p.prefill_plan_ahead
+            && (prefill_left || (prefill_pass && !self.running.is_empty()))
+        {
+            self.planned_cutoff = Some(self.next_arrival_seq);
+        }
         debug_assert_eq!(
             self.held_ids.values().sum::<usize>(),
             self.in_flight(),
@@ -2630,6 +2761,7 @@ impl SchedulerState {
             uncached_tokens: len - cached,
             oracle_tokens: 0,
             enqueued_at: Instant::now(),
+            arrival_seq: 0,
             resume: Some(Resume {
                 generated: r.generated,
                 output_ids: r.output_ids,
@@ -4586,6 +4718,7 @@ mod tests {
             pass_intercept_ms: 35.0,
             pass_ms_per_token: 0.0095,
             decode: TimingModel::POLY_DECODE,
+            decode_table: None,
         };
         let close = |a: f64, b: f64| (a - b).abs() < 0.5;
         assert!(close(model.prefill_pass_ms(1024, 1024), 75.0));
@@ -4653,6 +4786,307 @@ mod tests {
             TimingModel::fitted(&c),
             TimingModel::Calibrated { .. }
         ));
+    }
+
+    #[test]
+    fn calibration_prefill_table_rejects_repeated_token_counts() {
+        let repeated = [
+            (
+                r#"{"prefill_table_ms": [[1, 20], [4096, 100], [4096, 104]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "4096",
+            ),
+            (
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20], [4096, 104]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "4096",
+            ),
+            (
+                r#"{"prefill_table_ms": [[16, 10], [16, 11]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "16",
+            ),
+            (
+                r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}, {"tokens": 512, "median_ms": 55}], "decode_ms": [5, 20, -4]}"#,
+                "prefill_points",
+                "512",
+            ),
+            (
+                r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20, "1024.0": {"median_ms": 75}}, "decode_ms": [5, 20, -4]}"#,
+                "prefill_points_ms",
+                "1024",
+            ),
+        ];
+        for (raw, key, count) in repeated {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let err = Calibration::from_value(&v).expect_err(raw);
+            assert_eq!(
+                err,
+                format!("{key} has repeated token count {count}"),
+                "{raw}"
+            );
+        }
+
+        let valid = [
+            (
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20], [512, 50]], "decode_ms": [5, 20, -4]}"#,
+                50.0 / 3584.0,
+            ),
+            (
+                r#"{"prefill_table_ms": [[1, 20], [512, 50], [4096, 45]], "decode_ms": [5, 20, -4]}"#,
+                0.0,
+            ),
+            (
+                r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}], "decode_ms": [5, 20, -4]}"#,
+                30.0 / 511.0,
+            ),
+            (
+                r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20}, "decode_ms": [5, 20, -4]}"#,
+                50.0 / 1023.0,
+            ),
+        ];
+        for (raw, want_slope) in valid {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let c = Calibration::from_value(&v).expect(raw);
+            let TimingModel::Calibrated {
+                pass_intercept_ms,
+                pass_ms_per_token,
+                ..
+            } = TimingModel::fitted(&c)
+            else {
+                panic!("expected Calibrated for {raw}");
+            };
+            assert!(
+                (pass_intercept_ms - 20.0).abs() < 1e-9
+                    && (pass_ms_per_token - want_slope).abs() < 1e-9,
+                "got ({pass_intercept_ms}, {pass_ms_per_token}), want (20.0, {want_slope})"
+            );
+        }
+
+        let non_finite: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_points_ms": {"1": 20, "NaN": 30, "inf": 35, "1024": 70}, "decode_ms": [5, 20, -4]}"#,
+        )
+        .unwrap();
+        let filtered = Calibration::from_value(&non_finite).unwrap();
+        assert_eq!(
+            filtered.prefill_table.as_deref(),
+            Some(&[(1.0, 20.0), (1024.0, 70.0)][..])
+        );
+
+        let skipped: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], ["bad", 30]], "prefill_ms": [20, 0.01, 0], "decode_ms": [5, 20, -4]}"#,
+        )
+        .unwrap();
+        let fallback = Calibration::from_value(&skipped).unwrap();
+        assert_eq!(fallback.prefill_table, None);
+        assert!(matches!(
+            TimingModel::fitted(&fallback),
+            TimingModel::Polynomial { .. }
+        ));
+    }
+
+    #[test]
+    fn calibration_decode_table_is_read_sorted_and_validated() {
+        let with_table: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[128, 14], [1, 6], [32, 10], [8, 7]]}"#,
+        )
+        .unwrap();
+        let c = Calibration::from_value(&with_table).unwrap();
+        assert_eq!(
+            c.decode_table.as_deref(),
+            Some(&[(1.0, 6.0), (8.0, 7.0), (32.0, 10.0), (128.0, 14.0)][..]),
+            "sorted by batch"
+        );
+        assert_eq!(
+            c.decode, [0.0; 3],
+            "a decode table alone is a complete decode model"
+        );
+        let fitted = TimingModel::fitted(&c);
+        assert!(!fitted.reads_utilisation());
+        assert!(matches!(
+            fitted,
+            TimingModel::Calibrated {
+                decode_table: Some(ref rows),
+                ..
+            } if rows == &[(1.0, 6.0), (8.0, 7.0), (32.0, 10.0), (128.0, 14.0)]
+        ));
+
+        let with_both: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_fit_vs_utilisation_ms": {"d_ms": 5.0, "e_ms_per_u": 20.0, "f_ms_per_u2": -4.0},
+                "decode_table_vs_batch_ms": [[1, -0.0], [8, 0.0]]}"#,
+        )
+        .unwrap();
+        let both = Calibration::from_value(&with_both).unwrap();
+        assert_eq!(both.decode, [5.0, 20.0, -4.0]);
+        let zero_rows = both.decode_table.as_deref().unwrap();
+        assert_eq!(zero_rows, &[(1.0, 0.0), (8.0, 0.0)]);
+        assert_eq!(zero_rows[0].1.to_bits(), 0.0_f64.to_bits());
+
+        let without_key: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "prefill_pass_ms": {"intercept_ms": 25.0, "ms_per_token": 0.01},
+                "decode_ms": [5.0, 20.0, -4.0]}"#,
+        )
+        .unwrap();
+        let plain = Calibration::from_value(&without_key).unwrap();
+        assert_eq!(plain.decode_table, None);
+        let plain_model = TimingModel::fitted(&plain);
+        assert!(plain_model.reads_utilisation());
+        assert_eq!(
+            plain_model,
+            TimingModel::Calibrated {
+                table: vec![(1.0, 20.0), (1024.0, 70.0)],
+                pass_intercept_ms: 25.0,
+                pass_ms_per_token: 0.01,
+                decode: [5.0, 20.0, -4.0],
+                decode_table: None,
+            }
+        );
+
+        let malformed = [
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": null}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": {}}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": []}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], {"batch": 8, "ms": 7}]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], [8]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], [8, 7, 9]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], ["8", 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, 6], [8, null]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[0, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[-2, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[0.5, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[1, -0.5], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]], "decode_table_vs_batch_ms": [[8, 7], [1, 6], [8, 7.5]]}"#,
+            r#"{"prefill_ms": [20, 0.01, 0], "decode_table_vs_batch_ms": [[1, 6], [8, 7]]}"#,
+            r#"{"prefill_table_ms": [[1, 20]], "prefill_ms": [20, 0, 0], "decode_table_vs_batch_ms": [[1, 6], [8, 7]]}"#,
+        ];
+        for raw in malformed {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let err = Calibration::from_value(&v).expect_err(raw);
+            assert!(
+                err.contains("decode_table_vs_batch_ms"),
+                "error should name the key for {raw}: {err}"
+            );
+        }
+
+        let bad_poly: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[1, 6], [8, 7]],
+                "decode_ms": [5, 20]}"#,
+        )
+        .unwrap();
+        let err = Calibration::from_value(&bad_poly).expect_err("malformed decode poly fails");
+        assert!(err.contains("decode"), "{err}");
+    }
+
+    #[test]
+    fn calibrated_decode_table_interpolates_extrapolates_and_ignores_utilisation() {
+        let model = TimingModel::Calibrated {
+            table: vec![(1.0, 20.0), (1024.0, 70.0)],
+            pass_intercept_ms: 20.0,
+            pass_ms_per_token: 0.05,
+            decode: [5.0, 50.0, -20.0],
+            decode_table: Some(vec![(4.0, 6.0), (8.0, 7.0), (32.0, 10.0), (128.0, 14.0)]),
+        };
+        let close = |got: f64, want: f64| {
+            assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
+        };
+        close(model.decode_ms(0, 2048, 4096), 0.0);
+        close(model.decode_ms(1, 16, 4096), 6.0);
+        close(model.decode_ms(2, 16, 4096), 6.0);
+        close(model.decode_ms(4, 16, 4096), 6.0);
+        close(model.decode_ms(6, 16, 4096), 6.5);
+        close(model.decode_ms(8, 16, 4096), 7.0);
+        close(model.decode_ms(20, 16, 4096), 8.5);
+        close(model.decode_ms(32, 16, 4096), 10.0);
+        close(model.decode_ms(80, 16, 4096), 12.0);
+        close(model.decode_ms(128, 16, 4096), 14.0);
+        let extra = 14.0 + (14.0 - 10.0) / (128.0 - 32.0) * (256.0 - 128.0);
+        close(model.decode_ms(256, 16, 4096), extra);
+        close(
+            model.decode_ms(20, 64, 1_000_000),
+            model.decode_ms(20, 500_000, 4096),
+        );
+
+        let downward = TimingModel::Calibrated {
+            table: vec![(1.0, 20.0), (1024.0, 70.0)],
+            pass_intercept_ms: 20.0,
+            pass_ms_per_token: 0.05,
+            decode: [0.0; 3],
+            decode_table: Some(vec![(1.0, 10.0), (4.0, 8.0)]),
+        };
+        close(downward.decode_ms(16, 16, 4096), 8.0);
+
+        let without_table = TimingModel::Calibrated {
+            table: vec![(1.0, 20.0), (1024.0, 70.0)],
+            pass_intercept_ms: 20.0,
+            pass_ms_per_token: 0.05,
+            decode: [5.0, 50.0, -20.0],
+            decode_table: None,
+        };
+        close(without_table.decode_ms(1, 0, 4096), 5.0);
+        close(without_table.decode_ms(1, 2048, 4096), 25.0);
+        close(without_table.decode_ms(64, 2048, 4096), 25.0);
+    }
+
+    #[test]
+    fn scheduler_decode_pass_uses_calibrated_batch_table_and_pass_time_scale() {
+        let raw = r#"{
+            "prefill_table_ms": [[1, 20], [1024, 70], [4096, 100]],
+            "decode_fit_vs_utilisation_ms": {"d_ms": 5.0, "e_ms_per_u": 50.0, "f_ms_per_u2": -20.0},
+            "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
+            "kv_capacity_tokens": 65536
+        }"#;
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cal = Calibration::from_value(&v).unwrap();
+        let timing = TimingModel::fitted(&cal);
+
+        let base = EngineParams {
+            timing,
+            kv_capacity_tokens: 65536,
+            block_size: 16,
+            prefix_cache: false,
+            ..Default::default()
+        };
+        let decode_pass_ms = |p: &EngineParams, k: usize, prompt_len: usize| -> f64 {
+            let mut st = SchedulerState::new();
+            let mut rxs = Vec::with_capacity(k);
+            for i in 0..k {
+                let (r, rx) = req(&format!("r{i}"), vec![1; prompt_len], 4);
+                st.enqueue(r, p);
+                rxs.push(rx);
+            }
+            st.step(p);
+            let ms = st.step(p).duration.as_secs_f64() * 1000.0;
+            drop(rxs);
+            ms
+        };
+
+        let one = decode_pass_ms(&base, 1, 16);
+        assert!((one - 6.0).abs() < 1e-6, "k=1: {one}");
+        let twenty = decode_pass_ms(&base, 20, 16);
+        assert!((twenty - 8.5).abs() < 1e-6, "k=20: {twenty}");
+
+        let long_prompt = EngineParams {
+            kv_capacity_tokens: 4096,
+            decode_reference_tokens: Some(4096),
+            ..base.clone()
+        };
+        let high_u = decode_pass_ms(&long_prompt, 1, 2048);
+        assert!((high_u - 6.0).abs() < 1e-6, "high u k=1: {high_u}");
+
+        let scaled = EngineParams {
+            pass_time_scale: 2.0,
+            ..base
+        };
+        let scaled_twenty = decode_pass_ms(&scaled, 20, 16);
+        assert!(
+            (scaled_twenty - 17.0).abs() < 1e-6,
+            "scaled k=20: {scaled_twenty}"
+        );
     }
 
     #[test]
@@ -4757,6 +5191,7 @@ mod tests {
             pass_intercept_ms: 36.12,
             pass_ms_per_token: 0.01028,
             decode: [3.7646, 15.2448, -2.8663],
+            decode_table: None,
         };
         let within = |value: f64, lo: f64, hi: f64| (lo..=hi).contains(&value);
         assert!(within(model.prefill_pass_ms(4096, 1024), 74.0, 86.0));
@@ -5612,9 +6047,14 @@ mod tests {
 
     #[test]
     fn ensure_and_preemption_keep_events_mirror_and_pool_in_sync() {
-        for (prefill_first, reserve_full_isl) in
-            [(false, true), (false, false), (true, true), (true, false)]
-        {
+        for (prefill_first, prefill_plan_ahead, reserve_full_isl) in [
+            (false, false, true),
+            (false, false, false),
+            (true, false, true),
+            (true, false, false),
+            (true, true, true),
+            (true, true, false),
+        ] {
             let p = EngineParams {
                 block_size: 4,
                 kv_capacity_tokens: 16,
@@ -5622,6 +6062,7 @@ mod tests {
                 max_running: 4,
                 prefix_cache: true,
                 prefill_first,
+                prefill_plan_ahead,
                 reserve_full_isl,
                 ..Default::default()
             };
@@ -6910,6 +7351,542 @@ mod tests {
         assert!(rx1.try_recv().is_ok(), "the decoder resumes afterwards");
     }
 
+    fn push_req(
+        st: &mut SchedulerState,
+        p: &EngineParams,
+        id: &str,
+        tok: u32,
+        len: usize,
+        max_new: u32,
+    ) -> mpsc::UnboundedReceiver<GenEvent> {
+        let (r, rx) = req(id, vec![tok; len], max_new);
+        st.enqueue(r, p);
+        rx
+    }
+
+    fn run_step(st: &mut SchedulerState, p: &EngineParams) -> (Vec<String>, Duration) {
+        let step = st.step(p);
+        let out = (
+            step.admitted.iter().map(|a| a.request_id.clone()).collect(),
+            step.duration,
+        );
+        for (tx, ev) in step.sends {
+            let _ = tx.send(ev);
+        }
+        out
+    }
+
+    fn plan_ahead(budget: u32) -> EngineParams {
+        EngineParams {
+            prefill_first: true,
+            prefill_plan_ahead: true,
+            ..base_params(16, 524_288, budget, 256)
+        }
+    }
+
+    fn with_decoder(p: &EngineParams) -> (SchedulerState, mpsc::UnboundedReceiver<GenEvent>) {
+        let mut st = SchedulerState::new();
+        let mut rxd = push_req(&mut st, p, "d0", 1, 16, 8);
+        run_step(&mut st, p);
+        run_step(&mut st, p);
+        drain_events(&mut rxd);
+        (st, rxd)
+    }
+
+    #[test]
+    fn prefill_plan_ahead_holds_late_arrival_across_decode_and_admits_idle_and_during_decode() {
+        let (p, mut st) = (plan_ahead(8192), SchedulerState::new());
+        let mut rx0 = push_req(&mut st, &p, "d0", 1, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["d0"]);
+        assert_eq!(drain_events(&mut rx0).0, 1);
+        let mut rxl = push_req(&mut st, &p, "late", 2, 32, 4);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!((drain_events(&mut rx0).0, drain_events(&mut rxl).0), (1, 0));
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!((drain_events(&mut rx0).0, drain_events(&mut rxl).0), (0, 1));
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!((drain_events(&mut rx0).0, drain_events(&mut rxl).0), (1, 1));
+        assert!(st.planned_cutoff.is_none());
+        let _ad = push_req(&mut st, &p, "after_decode", 3, 32, 2);
+        assert_eq!(run_step(&mut st, &p).0, ["after_decode"]);
+
+        let off = EngineParams {
+            prefill_plan_ahead: true,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let _a = push_req(&mut st, &off, "a", 1, 32, 4);
+        assert_eq!(run_step(&mut st, &off).0, ["a"]);
+        let _b = push_req(&mut st, &off, "b", 2, 32, 4);
+        assert_eq!(run_step(&mut st, &off).0, ["b"]);
+    }
+
+    #[test]
+    fn prefill_plan_ahead_chains_planned_prefill_passes_ahead_of_late_arrival() {
+        let p = plan_ahead(64);
+        let (mut st, mut rxd) = with_decoder(&p);
+        let _r1 = push_req(&mut st, &p, "p1", 2, 64, 4);
+        let _r2 = push_req(&mut st, &p, "p2", 3, 32, 4);
+        assert_eq!(run_step(&mut st, &p).0, ["p1"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+        let _rxl = push_req(&mut st, &p, "late", 4, 16, 4);
+        assert_eq!(run_step(&mut st, &p).0, ["p2"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!(drain_events(&mut rxd).0, 1);
+    }
+
+    #[test]
+    fn prefill_plan_ahead_decode_pass_with_waiting_prompts_fixes_following_prefill_pass() {
+        let p = plan_ahead(256);
+        let (mut st, mut rxd) = with_decoder(&p);
+        let mut rx1 = push_req(&mut st, &p, "p1", 2, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["p1"]);
+        assert_eq!((drain_events(&mut rxd).0, drain_events(&mut rx1).0), (0, 1));
+
+        let mut rx2 = push_req(&mut st, &p, "p2", 3, 32, 8);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx1).0,
+                drain_events(&mut rx2).0
+            ),
+            (1, 1, 0)
+        );
+
+        let mut rx3 = push_req(&mut st, &p, "p3", 4, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["p2"]);
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx1).0,
+                drain_events(&mut rx2).0,
+                drain_events(&mut rx3).0
+            ),
+            (0, 0, 1, 0)
+        );
+
+        let mut rx4 = push_req(&mut st, &p, "p4", 5, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["p3"]);
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx2).0,
+                drain_events(&mut rx3).0,
+                drain_events(&mut rx4).0
+            ),
+            (0, 0, 1, 0)
+        );
+
+        assert_eq!(run_step(&mut st, &p).0, ["p4"]);
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx3).0,
+                drain_events(&mut rx4).0
+            ),
+            (0, 0, 1)
+        );
+
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx1).0,
+                drain_events(&mut rx2).0,
+                drain_events(&mut rx3).0,
+                drain_events(&mut rx4).0
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(st.planned_cutoff.is_none());
+    }
+
+    #[test]
+    fn prefill_plan_ahead_empty_following_pass_admits_late_prompt_without_floor() {
+        let p = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1000.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..plan_ahead(32)
+        };
+        let want = Duration::from_millis(32);
+        for case in 0..6u8 {
+            let mut st = SchedulerState::new();
+            let max_new = match case {
+                0 | 3 => 1,
+                5 => 2,
+                _ => 4,
+            };
+            let rx0 = push_req(&mut st, &p, "r0", 1, 32, max_new);
+            let _rxp = (case == 3).then(|| push_req(&mut st, &p, "p0", 3, 32, 2));
+            assert_eq!(run_step(&mut st, &p).0, ["r0"]);
+            let _rxp5 = (case == 5).then(|| {
+                let rx = push_req(&mut st, &p, "p0", 3, 32, 2);
+                assert!(run_step(&mut st, &p).0.is_empty());
+                assert!(st.running.is_empty() && st.planned_cutoff.is_some());
+                rx
+            });
+            match case {
+                1 => assert_eq!(st.abort("r0", &p).len(), 1),
+                2 => drop(rx0),
+                3 | 5 => assert_eq!(st.abort("p0", &p).len(), 1),
+                _ => {}
+            }
+            let _rxl = push_req(&mut st, &p, "late", 2, 32, 2);
+            let (admitted, dur) = run_step(&mut st, &p);
+            if case == 4 {
+                assert!(admitted.is_empty(), "non-empty control decodes r0");
+            } else {
+                assert_eq!(admitted, ["late"], "case={case}");
+                assert_eq!(dur, want, "case={case}");
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_plan_ahead_blocked_planned_prompt_does_not_open_pass_to_late_arrival() {
+        let p_run = EngineParams {
+            max_running: 1,
+            ..plan_ahead(8192)
+        };
+        let p_kv = EngineParams {
+            prefill_first: true,
+            prefill_plan_ahead: true,
+            ..base_params(4, 20, 8192, 4)
+        };
+        for (p, r0_len, p1_len, late_len) in [(p_run, 16, 16, 16), (p_kv, 12, 8, 2)] {
+            let mut st = SchedulerState::new();
+            let mut rx0 = push_req(&mut st, &p, "r0", 1, r0_len, 2);
+            let _rxp1 = push_req(&mut st, &p, "p1", 2, p1_len, 4);
+            run_step(&mut st, &p);
+            drain_events(&mut rx0);
+            let _rxl = push_req(&mut st, &p, "late", 3, late_len, 1);
+            assert!(run_step(&mut st, &p).0.is_empty());
+            assert_eq!((st.waiting.len(), drain_events(&mut rx0).0), (2, 1));
+            assert!(st.planned_cutoff.is_some());
+            let _rxd = push_req(&mut st, &p, "during_decode", 4, 2, 2);
+            let admitted = run_step(&mut st, &p).0;
+            if p.max_running == 1 {
+                assert_eq!(admitted, ["p1"]);
+            } else {
+                assert_eq!(admitted, ["p1", "late"]);
+                assert_eq!(run_step(&mut st, &p).0, ["during_decode"]);
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_plan_ahead_chunked_prefill_remainder_counts_as_waiting() {
+        let p = plan_ahead(64);
+        let (mut st, mut rxd) = with_decoder(&p);
+        let mut rxb = push_req(&mut st, &p, "big", 2, 96, 4);
+        assert_eq!(run_step(&mut st, &p).0, ["big"]);
+        assert_eq!((drain_events(&mut rxd).0, drain_events(&mut rxb).0), (0, 0));
+        let _rxl = push_req(&mut st, &p, "late", 3, 16, 4);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!((drain_events(&mut rxd).0, drain_events(&mut rxb).0), (0, 1));
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!((drain_events(&mut rxd).0, drain_events(&mut rxb).0), (1, 1));
+    }
+
+    #[test]
+    fn prefill_plan_ahead_preemption_resume_and_abort_of_planned_prompts() {
+        let p = plan_ahead(64);
+        let mut st = SchedulerState::new();
+        let _rx0 = push_req(&mut st, &p, "r0", 1, 16, 4);
+        run_step(&mut st, &p);
+        st.reset();
+        let _rxl = push_req(&mut st, &p, "late", 2, 16, 2);
+        let step1 = st.step(&p);
+        assert!(step1.cleared && step1.admitted.is_empty());
+        assert_eq!(
+            (
+                st.running.len(),
+                st.running[0].request_id.as_str(),
+                st.waiting.len()
+            ),
+            (1, "r0", 1)
+        );
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+
+        let p_sp = EngineParams {
+            prefill_first: true,
+            prefill_plan_ahead: true,
+            reserve_full_isl: false,
+            prefix_cache: false,
+            ..base_params(4, 16, 4, 2)
+        };
+        let mut st = SchedulerState::new();
+        let mut rxa0 = push_req(&mut st, &p_sp, "a0", 1, 8, 4);
+        let _rxa1 = push_req(&mut st, &p_sp, "a1", 2, 8, 4);
+        for _ in 0..3 {
+            run_step(&mut st, &p_sp);
+        }
+        drain_events(&mut rxa0);
+        run_step(&mut st, &p_sp);
+        assert_eq!((st.preemptions, drain_events(&mut rxa0).0), (1, 1));
+        let sp_cutoff = st.planned_cutoff.expect("resumed victim fixes next pass");
+        let _rxs = push_req(&mut st, &p_sp, "during_sp", 3, 2, 2);
+        assert_eq!(st.effective_cutoff(), Some(sp_cutoff));
+        assert!(run_step(&mut st, &p_sp).0.is_empty());
+        assert_eq!(
+            st.waiting.front().expect("held").req.request_id,
+            "during_sp"
+        );
+
+        let (mut st, mut rxd) = with_decoder(&p);
+        let _p0 = push_req(&mut st, &p, "p0", 2, 64, 4);
+        let _p1 = push_req(&mut st, &p, "p1", 3, 16, 4);
+        run_step(&mut st, &p);
+        assert_eq!(st.abort("p1", &p).len(), 1);
+        let _rxl = push_req(&mut st, &p, "late", 4, 16, 2);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!(drain_events(&mut rxd).0, 1);
+        let _rxdd = push_req(&mut st, &p, "during_decode", 5, 16, 2);
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+        assert_eq!(run_step(&mut st, &p).0, ["during_decode"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+
+        let mut st = SchedulerState::new();
+        let _p0 = push_req(&mut st, &p, "p0", 2, 64, 4);
+        let _p1 = push_req(&mut st, &p, "p1", 3, 16, 4);
+        let _p2 = push_req(&mut st, &p, "p2", 4, 16, 4);
+        assert_eq!(run_step(&mut st, &p).0, ["p0"]);
+        assert_eq!(st.abort("p1", &p).len(), 1);
+        let _rxl = push_req(&mut st, &p, "late", 5, 16, 2);
+        assert_eq!(run_step(&mut st, &p).0, ["p2"]);
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+    }
+
+    #[test]
+    fn prefill_plan_ahead_cold_shape_hold_defers_until_admitting_pass() {
+        let (p, p32, hold) = (
+            plan_ahead(128),
+            plan_ahead(32),
+            Some(Duration::from_millis(100)),
+        );
+        let mut st = SchedulerState::new();
+        let _rx0 = push_req(&mut st, &p, "r0", 1, 32, 4);
+        assert_eq!(st.cold_shape_hold(100), hold);
+        st.step(&p);
+        let _rxl = push_req(&mut st, &p, "late", 2, 64, 2);
+        assert_eq!((st.cold_shape_hold(100), st.longest_run), (None, 32));
+        assert!(run_step(&mut st, &p).0.is_empty());
+        let _rxl2 = push_req(&mut st, &p, "late2", 3, 96, 2);
+        assert_eq!((st.cold_shape_hold(100), st.longest_run), (hold, 64));
+        assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!((st.cold_shape_hold(100), st.longest_run), (hold, 96));
+        assert_eq!(run_step(&mut st, &p).0, ["late2"]);
+
+        let mut st = SchedulerState::new();
+        let _a0 = push_req(&mut st, &p32, "a0", 1, 32, 4);
+        st.cold_shape_hold(0);
+        let _p1 = push_req(&mut st, &p32, "p1", 2, 64, 2);
+        assert_eq!(run_step(&mut st, &p32).0, ["a0"]);
+        assert_eq!(st.cold_shape_hold(100), hold);
+
+        let mut st = SchedulerState::new();
+        let _b0 = push_req(&mut st, &p32, "b0", 1, 32, 4);
+        st.cold_shape_hold(0);
+        st.step(&p32);
+        assert_eq!(st.abort("b0", &p32).len(), 1);
+        let _e = push_req(&mut st, &p32, "late_empty", 2, 64, 2);
+        assert_eq!(st.cold_shape_hold(100), hold);
+        assert_eq!(run_step(&mut st, &p32).0, ["late_empty"]);
+
+        let mut st = SchedulerState::new();
+        let _c0 = push_req(&mut st, &p, "c0", 1, 32, 2);
+        st.cold_shape_hold(0);
+        run_step(&mut st, &p);
+        let rx_p = push_req(&mut st, &p, "planned", 2, 64, 1);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        let _rx_l = push_req(&mut st, &p, "late_96", 3, 96, 1);
+        assert_eq!((st.cold_shape_hold(100), st.longest_run), (hold, 64));
+        drop(rx_p);
+        assert_eq!(run_step(&mut st, &p).0, ["late_96"]);
+        assert_eq!(st.longest_run, 96);
+        let _rx_a = push_req(&mut st, &p, "after_96", 4, 96, 1);
+        assert_eq!(st.cold_shape_hold(100), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_plan_ahead_cancellation_during_cold_shape_hold_holds_late_prompt_once() {
+        let ms = Duration::from_millis;
+        for clear_before_cancel in [false, true] {
+            let engine = Engine::spawn(EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1000.0,
+                    decode_base_ms: 10.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..plan_ahead(128)
+            });
+            engine.fault_cold_shape_ms(100);
+            let t0 = tokio::time::Instant::now();
+            let (r0, mut rx0) = req("r0", vec![1; 32], 2);
+            engine.submit(r0);
+            tokio::time::sleep(ms(110)).await;
+            let (p1, rx_p1) = req("p1", vec![2; 64], 1);
+            engine.submit(p1);
+            assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+            assert_eq!(t0.elapsed(), ms(132));
+
+            tokio::time::sleep(ms(3)).await;
+            let (late, mut rx_late) = req("late", vec![3; 96], 1);
+            engine.submit(late);
+            assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+            assert!(matches!(rx0.recv().await, Some(GenEvent::Done { .. })));
+            assert_eq!(t0.elapsed(), ms(142));
+
+            tokio::time::sleep(ms(50)).await;
+            if clear_before_cancel {
+                engine.fault_cold_shape_ms(0);
+            }
+            drop(rx_p1);
+            assert!(matches!(rx_late.recv().await, Some(GenEvent::Token { .. })));
+            assert!(matches!(rx_late.recv().await, Some(GenEvent::Done { .. })));
+            let want_late = if clear_before_cancel {
+                ms(338)
+            } else {
+                ms(438)
+            };
+            assert_eq!(
+                t0.elapsed(),
+                want_late,
+                "clear_before_cancel={clear_before_cancel}"
+            );
+
+            engine.fault_cold_shape_ms(100);
+            let t_after = tokio::time::Instant::now();
+            let (after, mut rx_after) = req("after", vec![4; 96], 1);
+            engine.submit(after);
+            assert!(matches!(
+                rx_after.recv().await,
+                Some(GenEvent::Token { .. })
+            ));
+            assert!(matches!(rx_after.recv().await, Some(GenEvent::Done { .. })));
+            assert_eq!(
+                t_after.elapsed(),
+                ms(96),
+                "clear_before_cancel={clear_before_cancel}: 96-token shape already ran"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_plan_ahead_pause_between_passes_keeps_plan() {
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1000.0,
+                decode_base_ms: 80.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..plan_ahead(100)
+        });
+        let (r0, mut rx0) = req("r0", vec![1; 100], 4);
+        engine.submit(r0);
+        tokio::task::yield_now().await;
+        engine.pause();
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+
+        let (late, mut rxl) = req("late", vec![2; 40], 2);
+        engine.submit(late);
+        tokio::time::sleep(ms(500)).await;
+        assert!(rx0.try_recv().is_err() && rxl.try_recv().is_err());
+
+        let resumed = tokio::time::Instant::now();
+        engine.resume();
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(resumed.elapsed(), ms(80));
+        assert!(rxl.try_recv().is_err());
+        assert!(matches!(rxl.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(resumed.elapsed(), ms(120));
+        assert!(rx0.try_recv().is_err());
+    }
+
+    #[test]
+    fn prefill_plan_ahead_bounded_to_at_most_one_extra_pass_on_seeded_sweep() {
+        let run = |p: &EngineParams, arr: &[(usize, Vec<u32>, u32)]| -> Vec<(usize, usize)> {
+            let (mut st, mut rxs, mut next) = (SchedulerState::new(), Vec::new(), 0);
+            let (mut admit, mut first) = (vec![usize::MAX; arr.len()], vec![usize::MAX; arr.len()]);
+            for pass in 0..800 {
+                while next < arr.len() && arr[next].0 == pass {
+                    let (r, rx) = req(&format!("r{next}"), arr[next].1.clone(), arr[next].2);
+                    st.enqueue(r, p);
+                    rxs.push((next, rx));
+                    next += 1;
+                }
+                for id in run_step(&mut st, p).0 {
+                    admit[id[1..].parse::<usize>().expect("index")] = pass;
+                }
+                for (idx, rx) in &mut rxs {
+                    if first[*idx] == usize::MAX && drain_events(rx).0 > 0 {
+                        first[*idx] = pass;
+                    }
+                }
+                if next == arr.len() && st.is_idle() {
+                    break;
+                }
+            }
+            assert!(st.is_idle());
+            admit.into_iter().zip(first).collect()
+        };
+        for prefix_cache in [false, true] {
+            for budget in [4u32, 12, 32] {
+                let off = EngineParams {
+                    prefix_cache,
+                    prefill_first: true,
+                    ..base_params(4, 4096, budget, 64)
+                };
+                let on = EngineParams {
+                    prefill_plan_ahead: true,
+                    ..off.clone()
+                };
+                let mut delayed = 0usize;
+                for seed in 0..60u64 {
+                    let mut s = seed ^ (u64::from(budget) << 16) ^ u64::from(prefix_cache);
+                    let mut arr: Vec<_> = (0..4 + rng_next(&mut s, 8))
+                        .map(|i| {
+                            let len = 1 + rng_next(&mut s, (budget as usize) * 2);
+                            let sh = prefix_cache && rng_next(&mut s, 2) == 0;
+                            let pr = (0..len as u32)
+                                .map(|k| {
+                                    if sh && k < 8 {
+                                        100 + k
+                                    } else {
+                                        10_000 * (i as u32 + 1) + k
+                                    }
+                                })
+                                .collect();
+                            (rng_next(&mut s, 10), pr, 1 + rng_next(&mut s, 5) as u32)
+                        })
+                        .collect();
+                    arr.sort_by_key(|a| a.0);
+                    for (i, ((admit_off, first_off), (admit_on, first_on))) in
+                        run(&off, &arr).into_iter().zip(run(&on, &arr)).enumerate()
+                    {
+                        assert!(
+                            admit_on <= admit_off + 1 && first_on <= first_off + 1,
+                            "cache={prefix_cache} budget={budget} seed={seed} req={i}: ({admit_off},{first_off}) -> ({admit_on},{first_on})"
+                        );
+                        delayed += usize::from(admit_on == admit_off + 1);
+                    }
+                }
+                assert!(delayed > 0, "cache={prefix_cache} budget={budget}");
+            }
+        }
+    }
+
     fn run_and_verify(
         st: &mut SchedulerState,
         p: &EngineParams,
@@ -7118,9 +8095,21 @@ mod tests {
             (8, 32, 8, 4, false),
         ];
 
+        let configs: Vec<_> = configs
+            .into_iter()
+            .flat_map(|(b, k, m, r, c)| [(b, k, m, r, c, false), (b, k, m, r, c, true)])
+            .collect();
+
         for (
             cfg_idx,
-            &(block_size, kv_capacity_tokens, max_batched_tokens, max_running, prefix_cache),
+            &(
+                block_size,
+                kv_capacity_tokens,
+                max_batched_tokens,
+                max_running,
+                prefix_cache,
+                prefill_plan_ahead,
+            ),
         ) in configs.iter().enumerate()
         {
             let p = EngineParams {
@@ -7129,6 +8118,7 @@ mod tests {
                 max_batched_tokens,
                 max_running,
                 prefill_first: true,
+                prefill_plan_ahead,
                 reserve_full_isl: false,
                 prefix_cache,
                 ..Default::default()
@@ -7838,6 +8828,7 @@ mod tests {
         let mut st = SchedulerState::new();
         let mut sets = vec![BTreeSet::<u64>::new(); p.kv_cache_groups.len().clamp(1, 8)];
         let mut mirror: KeyMap<u8> = KeyMap::default();
+        let mut cutoff_withheld: HashMap<String, usize> = HashMap::new();
         let (mut seq, mut eid, mut passes, mut cov) = (0u64, 0u64, 0, 0u16);
         let (mut batches, mut deliveries) = (Vec::new(), Vec::new());
 
@@ -7898,8 +8889,30 @@ mod tests {
                 .filter(|w| !w.req.events.is_closed())
                 .map(|w| w.req.request_id.clone())
                 .collect();
+            let withheld_before: Vec<String> = st
+                .effective_cutoff()
+                .map(|cutoff| {
+                    st.waiting
+                        .iter()
+                        .filter(|w| !w.req.events.is_closed() && w.arrival_seq >= cutoff)
+                        .map(|w| w.req.request_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let preempts_before = st.preemptions;
             let step = st.step(p);
+            for id in withheld_before {
+                assert!(
+                    st.waiting.iter().any(|w| w.req.request_id == id),
+                    "{ctx}: plan-ahead cutoff admitted late arrival {id}"
+                );
+                let count = cutoff_withheld.entry(id.clone()).or_default();
+                *count += 1;
+                assert!(
+                    *count <= 1,
+                    "{ctx}: plan-ahead cutoff withheld {id} {count} times"
+                );
+            }
             let pressure_preempted = !step.cleared && st.preemptions > preempts_before;
             if pressure_preempted {
                 cov |= COV_PREEMPT;
@@ -8171,6 +9184,23 @@ mod tests {
             ),
             ("tiny_bs16", base_params(16, 64, 20, 4), (36, 12, 600)),
         ];
+        let configs: Vec<_> = configs
+            .into_iter()
+            .flat_map(|(n, p, s)| {
+                let mut v = vec![(n.to_string(), p.clone(), s)];
+                if p.prefill_first {
+                    v.push((
+                        format!("{n}_plan_ahead"),
+                        EngineParams {
+                            prefill_plan_ahead: true,
+                            ..p
+                        },
+                        s,
+                    ));
+                }
+                v
+            })
+            .collect();
         let mut all = 0u16;
         for (name, p, shape) in &configs {
             let mut cov = 0u16;
@@ -8179,7 +9209,7 @@ mod tests {
             }
             let per_cfg = COV_CACHED
                 | COV_EMPTY_PROMPT
-                | if *name == "roomy" {
+                | if name == "roomy" {
                     0
                 } else {
                     COV_PREEMPT | COV_REMOVED
@@ -8219,6 +9249,16 @@ mod tests {
                 EngineParams {
                     max_running: 1,
                     prefill_first: true,
+                    reserve_full_isl: false,
+                    ..tiny.clone()
+                },
+            ),
+            (
+                "single_slot_plan_ahead",
+                EngineParams {
+                    max_running: 1,
+                    prefill_first: true,
+                    prefill_plan_ahead: true,
                     reserve_full_isl: false,
                     ..tiny.clone()
                 },
@@ -8307,6 +9347,14 @@ mod tests {
                 "det_prefill_first",
                 EngineParams {
                     prefill_first: true,
+                    ..tiny.clone()
+                },
+            ),
+            (
+                "det_prefill_first_plan_ahead",
+                EngineParams {
+                    prefill_first: true,
+                    prefill_plan_ahead: true,
                     ..tiny.clone()
                 },
             ),

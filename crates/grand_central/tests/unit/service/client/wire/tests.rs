@@ -1201,35 +1201,39 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
     let each = proto::EncodePlaced {
         encoders: vec![encoder(9, 2), encoder(4, 0), encoder(9, 1)],
         one: false,
+        overload_lifted: false,
     };
     placed(Some(&each), &picked, &items, &mut room).expect("an encoder a key");
     assert_eq!(room.encoders(), [named(9, 2), named(4, 0), named(9, 1)]);
-    assert!(!room.one());
+    assert!(!room.one() && !room.overload_lifted());
 
     let chunks = proto::EncodePlaced {
         encoders: vec![encoder(9, 2), encoder(4, 0)],
         one: false,
+        overload_lifted: true,
     };
     placed(Some(&chunks), &picked, &items, &mut room).expect("an encoder a chunk");
     let runs: Vec<_> = room.runs(keys.len()).collect();
     assert_eq!(runs, [(&named(9, 2), 0..2), (&named(4, 0), 2..3)]);
-    assert!(!room.one());
+    assert!(!room.one() && room.overload_lifted());
 
     let one = proto::EncodePlaced {
         encoders: vec![encoder(4, 6)],
         one: true,
+        overload_lifted: true,
     };
     placed(Some(&one), &picked, &items, &mut room).expect("the one key's encoder");
     assert_eq!(room.encoders(), [named(4, 6)]);
-    assert!(room.one());
+    assert!(room.one() && room.overload_lifted());
     let formless = EncodeItems {
         one: Some(Identity::NONE),
         ..items
     };
     placed(Some(&each), &picked, &formless, &mut room).expect("an encoder a key");
+    assert!(!room.overload_lifted());
     placed(Some(&one), &picked, &formless, &mut room).expect("the one key's encoder");
     assert_eq!(room.encoders(), [named(4, 6)]);
-    assert!(room.one());
+    assert!(room.one() && room.overload_lifted());
 
     let shed = Decision::Shed(Shed {
         reason: ShedReason::NoEndpoints,
@@ -1241,12 +1245,12 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
         trace: trace(Survivors::counted(0)),
     });
     placed(Some(&one), &shed, &items, &mut room).expect("a shed places nothing");
-    assert!(room.encoders().is_empty() && !room.one());
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
 
     placed(Some(&one), &picked, &items, &mut room).expect("the one key's encoder");
     let keyless = EncodeItems::default();
     placed(None, &picked, &keyless, &mut room).expect("no key, no encoder");
-    assert!(room.encoders().is_empty() && !room.one());
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
 }
 
 #[test]
@@ -1262,6 +1266,7 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
     let told = |ids: &[u64], one| proto::EncodePlaced {
         encoders: ids.iter().map(|&id| encoder(id, 0)).collect(),
         one,
+        overload_lifted: false,
     };
     let paired = proto::EncodePlaced {
         encoders: vec![
@@ -1272,10 +1277,12 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
             },
         ],
         one: false,
+        overload_lifted: false,
     };
     let ranked = proto::EncodePlaced {
         encoders: vec![encoder(9, 0), encoder(4, 65_536)],
         one: false,
+        overload_lifted: false,
     };
     let cases = [
         (None, items, "encode"),
@@ -1291,20 +1298,35 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
         let whole = proto::EncodePlaced {
             encoders: vec![encoder(9, 0), encoder(4, 0)],
             one: false,
+            overload_lifted: true,
         };
         placed(Some(&whole), &picked, &items, &mut room).expect("an encoder a key");
         let error = placed(told.as_ref(), &picked, &items, &mut room)
             .expect_err("the answer does not fit its request");
         assert_eq!(error.path, path, "{told:?}");
         assert!(!error.why.is_empty());
-        assert!(room.encoders().is_empty() && !room.one(), "{path}");
+        assert!(
+            room.encoders().is_empty() && !room.one() && !room.overload_lifted(),
+            "{path}"
+        );
     }
     let keyless = EncodeItems { keys: &[], ..items };
     placed(Some(&told(&[9, 4], false)), &picked, &items, &mut room).expect("an encoder a key");
     let error = placed(Some(&told(&[9], true)), &picked, &keyless, &mut room)
         .expect_err("the one key stands for no item");
     assert_eq!(error.path, "encode.one");
-    assert!(room.encoders().is_empty() && !room.one());
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
+
+    let keyless_lifted = proto::EncodePlaced {
+        encoders: Vec::new(),
+        one: false,
+        overload_lifted: true,
+    };
+    placed(Some(&told(&[9, 4], false)), &picked, &items, &mut room).expect("an encoder a key");
+    let error = placed(Some(&keyless_lifted), &picked, &keyless, &mut room)
+        .expect_err("overload_lifted stands for no item");
+    assert_eq!(error.path, "encode.overload_lifted");
+    assert!(room.encoders().is_empty() && !room.one() && !room.overload_lifted());
 }
 
 #[test]

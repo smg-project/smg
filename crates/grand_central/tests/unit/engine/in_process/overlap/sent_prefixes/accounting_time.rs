@@ -1626,7 +1626,7 @@ fn under_an_accounting_time_in_flight_flush_keeps_matching_epoch_queued_extensio
                 bed.affinity.forget_prefixes(&[bed.ids[1]]);
                 let epoch = bed.affinity.while_held(|| {
                     bed.decide(&request(&two, 7, NOW), Some(0));
-                    let epoch = bed.affinity.flushes.advance(&[bed.ids[0]]);
+                    let epoch = bed.affinity.flushes.advance(None, &[bed.ids[0]]);
                     assert_eq!(bed.holders(&two, NOW), [(0, 0, 2)]);
                     epoch
                 });
@@ -2121,7 +2121,10 @@ fn under_an_accounting_time_joint_flush_uses_record_applied_snapshot_for_all_slo
                 bed.affinity.forget_prefixes(&[bed.ids[2]]);
                 let epoch = bed.affinity.while_held(|| {
                     bed.decide(&request(&two, 7, NOW), Some(1));
-                    let epoch = bed.affinity.flushes.advance(&[bed.ids[0], bed.ids[1]]);
+                    let epoch = bed
+                        .affinity
+                        .flushes
+                        .advance(None, &[bed.ids[0], bed.ids[1]]);
                     assert_eq!(bed.holders(&two, NOW), [(0, 0, 2), (1, 0, 2)]);
                     epoch
                 });
