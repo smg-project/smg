@@ -2695,72 +2695,92 @@ pub(crate) mod avx2 {
     }
 
     #[inline(always)]
-    fn load_tail16(mut src: &[u8]) -> [u8; 16] {
+    fn load_tail16(src: &[u8]) -> [u8; 16] {
         let mut buf = [0u8; 16];
-        let mut off = 0;
-        if let Some((&[a, b, c, d, e, f, g, h], t)) = src.split_first_chunk::<8>() {
-            buf[0] = a;
-            buf[1] = b;
-            buf[2] = c;
-            buf[3] = d;
-            buf[4] = e;
-            buf[5] = f;
-            buf[6] = g;
-            buf[7] = h;
-            src = t;
-            off = 8;
-        }
-        if let Some((&[a, b, c, d], t)) = src.split_first_chunk::<4>() {
-            buf[off] = a;
-            buf[off + 1] = b;
-            buf[off + 2] = c;
-            buf[off + 3] = d;
-            src = t;
-            off += 4;
-        }
-        if let Some((&[a, b], t)) = src.split_first_chunk::<2>() {
-            buf[off] = a;
-            buf[off + 1] = b;
-            src = t;
-            off += 2;
-        }
-        if let Some(&last) = src.first() {
-            buf[off] = last;
+        let len = src.len().min(16);
+        if len >= 8 {
+            let tail = len - 8;
+            if let (Some(s), Ok(d)) = (
+                src.first_chunk::<8>(),
+                <&mut [u8; 8]>::try_from(&mut buf[..8]),
+            ) {
+                *d = *s;
+            }
+            if let (Some(s), Ok(d)) = (
+                src[tail..len].first_chunk::<8>(),
+                <&mut [u8; 8]>::try_from(&mut buf[tail..len]),
+            ) {
+                *d = *s;
+            }
+        } else if len >= 4 {
+            let tail = len - 4;
+            if let (Some(s), Ok(d)) = (
+                src.first_chunk::<4>(),
+                <&mut [u8; 4]>::try_from(&mut buf[..4]),
+            ) {
+                *d = *s;
+            }
+            if let (Some(s), Ok(d)) = (
+                src[tail..len].first_chunk::<4>(),
+                <&mut [u8; 4]>::try_from(&mut buf[tail..len]),
+            ) {
+                *d = *s;
+            }
+        } else if len >= 2 {
+            if let (Some(s), Ok(d)) = (
+                src.first_chunk::<2>(),
+                <&mut [u8; 2]>::try_from(&mut buf[..2]),
+            ) {
+                *d = *s;
+            }
+            buf[len - 1] = src[len - 1];
+        } else if len == 1 {
+            buf[0] = src[0];
         }
         buf
     }
 
     #[inline(always)]
-    fn copy_tail_words<const W: usize>(mut dst: &mut [[u8; W]], src: &[[u8; W]; 16]) {
-        let mut off = 0;
-        if dst.len() >= 8 {
-            let (h, t) = dst.split_at_mut(8);
-            if let Ok(a) = <&mut [[u8; W]; 8]>::try_from(h) {
-                *a = [
-                    src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-                ];
+    fn copy_tail_words<const W: usize>(dst: &mut [[u8; W]], src: &[[u8; W]; 16]) {
+        let len = dst.len().min(16);
+        if len >= 8 {
+            let tail = len - 8;
+            if let (Some(s), Ok(d)) = (
+                src.first_chunk::<8>(),
+                <&mut [[u8; W]; 8]>::try_from(&mut dst[..8]),
+            ) {
+                *d = *s;
             }
-            dst = t;
-            off = 8;
-        }
-        if dst.len() >= 4 {
-            let (h, t) = dst.split_at_mut(4);
-            if let Ok(a) = <&mut [[u8; W]; 4]>::try_from(h) {
-                *a = [src[off], src[off + 1], src[off + 2], src[off + 3]];
+            if let (Some(s), Ok(d)) = (
+                src[tail..len].first_chunk::<8>(),
+                <&mut [[u8; W]; 8]>::try_from(&mut dst[tail..len]),
+            ) {
+                *d = *s;
             }
-            dst = t;
-            off += 4;
-        }
-        if dst.len() >= 2 {
-            let (h, t) = dst.split_at_mut(2);
-            if let Ok(a) = <&mut [[u8; W]; 2]>::try_from(h) {
-                *a = [src[off], src[off + 1]];
+        } else if len >= 4 {
+            let tail = len - 4;
+            if let (Some(s), Ok(d)) = (
+                src.first_chunk::<4>(),
+                <&mut [[u8; W]; 4]>::try_from(&mut dst[..4]),
+            ) {
+                *d = *s;
             }
-            dst = t;
-            off += 2;
-        }
-        if let Some(last) = dst.first_mut() {
-            *last = src[off];
+            if let (Some(s), Ok(d)) = (
+                src[tail..len].first_chunk::<4>(),
+                <&mut [[u8; W]; 4]>::try_from(&mut dst[tail..len]),
+            ) {
+                *d = *s;
+            }
+        } else if len >= 2 {
+            if let (Some(s), Ok(d)) = (
+                src.first_chunk::<2>(),
+                <&mut [[u8; W]; 2]>::try_from(&mut dst[..2]),
+            ) {
+                *d = *s;
+            }
+            dst[len - 1] = src[len - 1];
+        } else if len == 1 {
+            dst[0] = src[0];
         }
     }
 
