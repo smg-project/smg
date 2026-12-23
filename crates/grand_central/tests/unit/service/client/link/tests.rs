@@ -972,6 +972,7 @@ async fn an_ask_hands_where_an_encode_requests_items_go() {
     let placed = EncodePlaced {
         encoders: vec![encoder(9), encoder(4)],
         one: false,
+        overload_lifted: true,
     };
     let pair = [Side::Prefill, Side::Decode];
     let mut asked = Box::pin(peer.link.ask(request(1), WAIT));

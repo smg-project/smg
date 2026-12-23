@@ -285,8 +285,9 @@ Where none of those 32 fits, the queue's earliest request goes if it fits, as un
 Under `tenant-fair` the queue's tenants take turns.
 The next tenant whose earliest request fits goes, and requests of no tenant take turns as one.
 
-Under every order, no request passes one that has waited half of the queue's `timeout_ms`, rounded up to a whole millisecond.
-No request of a lower queue passes this way, and `starvation_threshold_ms` keeps its own job of promoting ahead of higher bands.
+Under `first-fit`, `best-fit` and `tenant-fair`, no request passes one that has waited half of the queue's `timeout_ms`, rounded up to a whole millisecond.
+Under `smallest-first`, once the queue's earliest request reaches `starvation_threshold_ms` or half of `timeout_ms`, it goes first and up to 3 smaller requests may interleave before the next arrival-order turn.
+No request of a lower queue passes this way, and `starvation_threshold_ms` still promotes ahead of higher bands.
 A request that arrives takes its place behind the waiting requests in its queue, and the order may then choose it.
 [Admissions](policy-spec.md#admissions) has a queue's fields and rules.
 
@@ -628,8 +629,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
-| A request of a queue with `can_preempt` put this placed request out, before the head of its answer. | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
-| The same, behind the head of a stream and before its first data frame. | The stream ends with no event behind its 200 head. No header marks it: the head has left. |
+| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
@@ -772,7 +772,7 @@ It writes one warning for each worker that states no running window under `limit
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
 | One request is larger than a worker's whole ceiling. | It can pass on arrival. Under `first-fit` and `best-fit` its ticket needs a worker at or below the reopen mark until it starves. |
-| A large held request stands first in its queue, with smaller ones behind it. | Under `fifo` it goes first. Until half of `timeout_ms`, `order: first-fit` tries the first 32 against one worker's capacity, and `order: smallest-first` its 32 smallest. |
+| A large held request stands first in its queue, with smaller ones behind it. | Under `fifo` it goes first. Until half of `timeout_ms`, `order: first-fit` tries the first 32 against one worker's capacity. `order: smallest-first` tries its 32 smallest, then [interleaves it 1:3](#which-requests-it-holds). |
 | Work that nobody marked floods the workers. | Unmarked work takes its tenant's `priority`, else the table's `default`. Raise the highest queue priority to that band, or mark the batch work `bulk` with it at -100 or above. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. It files old tickets by queue priority, then by number, ahead of new tickets in the same queue. |
