@@ -204,7 +204,8 @@ impl MemoryStore {
     }
 
     /// `after` runs while every lease turn, `restoring_leases`, and the holder turn are held, so it
-    /// must take no lease turn, holder turn, or notifying store write.
+    /// must take no lease turn, holder turn, or notifying store write. A caller passing
+    /// `RestoredSpec::Apply` calls `announce_generation` after reconciling and draining keepers.
     #[cfg(any(all(test, feature = "worker-host"), feature = "controller"))]
     pub(crate) fn restore_handed(
         &self,
@@ -298,12 +299,8 @@ impl MemoryStore {
                 let standing = self.world.load().spec().generation();
                 let offered = match &spec {
                     RestoredSpec::Unchanged(g) if standing > *g => Some(*g),
-                    RestoredSpec::Apply(next) if next.generation() <= standing => {
-                        Some(next.generation())
-                    }
-                    RestoredSpec::None | RestoredSpec::Unchanged(_) | RestoredSpec::Apply(_) => {
-                        None
-                    }
+                    RestoredSpec::Apply(n) if n.generation() <= standing => Some(n.generation()),
+                    _ => None,
                 };
                 if let Some(offered) = offered {
                     return Err(StaleGeneration { standing, offered });
@@ -426,13 +423,8 @@ impl MemoryStore {
             Self::tell_members(&workers, |list| {
                 self.tell_engine_revised(list, RevisionChange::Snapshot(revs));
             });
-            if let Some(generation) = journaled {
-                self.generations.send_if_modified(|cur| {
-                    (generation > *cur).then(|| *cur = generation).is_some()
-                });
-                if let Some(journal) = &self.journal {
-                    journal.generation(None, generation);
-                }
+            if let (Some(generation), Some(journal)) = (journaled, &self.journal) {
+                journal.generation(None, generation);
             }
         }
         #[cfg(not(feature = "controller"))]
@@ -820,6 +812,12 @@ impl MemoryStore {
     #[cfg(feature = "controller")]
     pub(crate) fn drain_keepers(&self) {
         self.world.load().applied().drain_keepers();
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn announce_generation(&self, generation: u64) {
+        self.generations
+            .send_if_modified(|cur| (generation > *cur).then(|| *cur = generation).is_some());
     }
 
     fn apply_at(

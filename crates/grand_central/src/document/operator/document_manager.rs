@@ -1294,7 +1294,7 @@ impl DocumentManager {
 pub(crate) struct FollowerTurn<'a> {
     door: &'a DocumentManager,
     applying: MutexGuard<'a, Option<SpecStore>>,
-    restored: Option<bool>,
+    restored: Option<(u64, bool)>,
 }
 
 #[cfg(feature = "controller")]
@@ -1336,11 +1336,8 @@ impl FollowerTurn<'_> {
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<bool, StaleGeneration> {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
-        let (bytes, previous, needs_ring) = (
-            kept.document.len(),
-            self.door.standing().1,
-            next.needs().ring,
-        );
+        let (bytes, previous) = (kept.document.len(), self.door.standing().1);
+        let needs_ring = next.needs().ring;
         let mut held = self.door.held.lock();
         let landed = self.door.store.restore_handed(
             cut,
@@ -1355,15 +1352,16 @@ impl FollowerTurn<'_> {
         if landed {
             self.door
                 .after_entry(previous, generation, digest, format, bytes);
-            self.restored = Some(needs_ring);
+            self.restored = Some((generation, needs_ring));
         }
         Ok(landed)
     }
 
     pub(crate) fn finish_restored(self, before_entered: impl FnOnce(bool)) -> bool {
-        let Some(needs_ring) = self.restored else {
+        let Some((generation, needs_ring)) = self.restored else {
             return false;
         };
+        self.door.store.announce_generation(generation);
         before_entered(needs_ring);
         if let Some(entered) = &self.door.entered {
             entered(&self.door.store);
