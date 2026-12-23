@@ -372,6 +372,15 @@ pub(super) fn decide(
     Ok((alone, dated.get()))
 }
 
+#[inline]
+fn now_std() -> Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
+    }
+}
+
 #[inline(never)]
 fn decide_pass(
     engine: Loaded<'_, '_>,
@@ -381,7 +390,7 @@ fn decide_pass(
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> Result<Option<AlonePick>, DecisionRefused> {
     let clock = || {
-        let now = Instant::now();
+        let now = now_std();
         dated.set(Some(now));
         now
     };

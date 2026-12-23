@@ -52,6 +52,15 @@ pub(crate) type DecodeParts<'p> = (
     Option<&'p mut DecisionGuard<&'static InProcess>>,
 );
 
+#[inline]
+fn now_std() -> Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
+    }
+}
+
 /// The encoders of an encode request's items, as the host's own worker objects.
 #[derive(Debug, Default)]
 pub struct Encoders(Option<Box<Named>>);
@@ -442,7 +451,7 @@ impl Encoders {
             return;
         };
         if let Some(Owed::Counts(send)) = named.send.as_mut() {
-            send.sent(Instant::now());
+            send.sent(now_std());
         } else if let Some(Owed::Table(pin)) = named.send.as_mut() {
             pin.sent();
         }
@@ -1072,9 +1081,9 @@ impl Placement<'_> {
                     "a pair's decode is sent behind the end of both its sides: where it stood \
                      chosen, its send or its second ask is said before the prefill's end"
                 );
-                held.dispatched_decode(Instant::now());
+                held.dispatched_decode(now_std());
             }
-            Side::Single | Side::Prefill | Side::Decode => held.dispatched(Instant::now()),
+            Side::Single | Side::Prefill | Side::Decode => held.dispatched(now_std()),
         }
     }
 
@@ -1184,7 +1193,7 @@ impl Placement<'_> {
 
     /// An end said of a side whose send was never said says the send first, at the same instant.
     pub fn ended(&mut self, side: Side, outcome: Outcome) {
-        self.end(side, outcome, Instant::now);
+        self.end(side, outcome, now_std);
     }
 
     pub(super) fn reported(&mut self, side: Side, outcome: Outcome, at: Instant) {

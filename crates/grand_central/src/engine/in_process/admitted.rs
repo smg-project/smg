@@ -1080,16 +1080,25 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn woken(&self, document: &InForce) {
-        let now = tokio::time::Instant::now().into_std();
+        let now = now_std();
         pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
-        let now = tokio::time::Instant::now().into_std();
+        let now = now_std();
         let wake = || self.tickets.wake_one((room, model), document, now);
         pair::keeping_turns(document.spec.engine(), wake);
+    }
+}
+
+#[inline]
+fn now_std() -> Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
     }
 }
 

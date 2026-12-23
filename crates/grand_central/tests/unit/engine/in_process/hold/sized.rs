@@ -1455,6 +1455,7 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
     let members = PublishedList::new(Arc::clone(&list));
     let start = tokio::time::Instant::now().into_std();
     publish_reports(engine, &idle(&[start, start]));
+    tokio::time::advance(Duration::from_millis(1)).await;
     let place = |priority: i32, ticket: Option<Ticket>, first: u32| {
         let tokens = prompt(first);
         let entry = Entry(&tokens);
@@ -1504,7 +1505,7 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
     );
     assert_eq!(counted(engine, AdmissionResult::Full), 1);
     drop((booked, unsized_one));
-    engine.sweep(Instant::now());
+    engine.sweep(tokio::time::Instant::now().into_std());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let turned = send(
         place(-100, Some(ticket), 2_000_000).expect("its turn"),

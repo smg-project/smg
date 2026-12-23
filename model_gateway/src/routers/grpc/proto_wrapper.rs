@@ -1184,9 +1184,18 @@ pub(crate) struct DispatchBooking {
     ttft_from: Option<Instant>,
 }
 
+#[inline]
+fn now_std() -> Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
+    }
+}
+
 impl DispatchBooking {
     pub(crate) fn book(worker: &Arc<dyn Worker>, prompt_tokens: u64, streaming: bool) -> Self {
-        Self::book_at(worker, prompt_tokens, streaming, Instant::now())
+        Self::book_at(worker, prompt_tokens, streaming, now_std())
     }
 
     pub(crate) fn book_at(

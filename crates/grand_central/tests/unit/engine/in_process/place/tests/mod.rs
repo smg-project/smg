@@ -967,3 +967,252 @@ fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn rescoring_same_snapshot_after_paused_advance_preserves_dispatch_credit() {
+    use crate::policies::power_of_two::PowerOfTwoMetric;
+
+    let doc = PolicySpec::power_of_two(PowerOfTwoMetric::ResidentTokens {
+        request_tokens: 1_000,
+    })
+    .expect("resident-work preset");
+    let engine = hosted(engine_of(&doc));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let report = |resident: i64| {
+        let mut r = one_rank_load(0, 0.1, 1_000.0);
+        r.loads[0].num_resident_tokens = Some(resident);
+        r
+    };
+    let reports: HashMap<_, _> = [
+        ("http://worker-0:8000".to_owned(), report(100)),
+        ("http://worker-1:8000".to_owned(), report(500)),
+    ]
+    .into_iter()
+    .collect();
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    tokio::task::yield_now().await;
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    feed.publish(&reports);
+    sleep(Duration::from_millis(1)).await;
+    assert!(engine.loads.newest().is_some());
+
+    let tokens = vec![1_u32; 2_000];
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+
+    let mut first = engine.place(&request).expect("first placement");
+    assert!(Arc::ptr_eq(&first.worker, &list[0]));
+    tokio::time::advance(Duration::from_millis(2)).await;
+    first.sent(Side::Single);
+
+    let second = engine.place(&request).expect("second placement");
+    assert!(
+        Arc::ptr_eq(&second.worker, &list[1]),
+        "rescoring the older snapshot must preserve worker-0 dispatch credit"
+    );
+
+    let prev = Arc::clone(engine.loads.newest().as_ref().expect("snapshot"));
+    feed.publish(&reports);
+    for _ in 0..8 {
+        if engine
+            .loads
+            .newest()
+            .as_ref()
+            .is_some_and(|s| !Arc::ptr_eq(s, &prev))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!Arc::ptr_eq(
+        engine.loads.newest().as_ref().expect("snapshot"),
+        &prev
+    ));
+
+    let mut boundary = engine.place(&request).expect("boundary placement");
+    assert!(Arc::ptr_eq(&boundary.worker, &list[0]));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    boundary.sent(Side::Single);
+
+    let after_boundary = engine.place(&request).expect("after-boundary placement");
+    assert!(
+        Arc::ptr_eq(&after_boundary.worker, &list[1]),
+        "dispatch after paused advance must outlive a snapshot stamped at decision time"
+    );
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    feed.publish(&reports);
+    sleep(Duration::from_millis(1)).await;
+    let released = engine.place(&request).expect("released placement");
+    assert!(
+        Arc::ptr_eq(&released.worker, &list[0]),
+        "a newer report must release the earlier dispatch credit"
+    );
+    task.abort();
+
+    #[derive(Debug)]
+    struct DispatchLag(Arc<Mutex<Vec<(Side, u32)>>>);
+
+    impl Lifecycle for DispatchLag {
+        fn hears(&self) -> EventSet {
+            EventSet::NONE.with(crate::tracking::EventKind::Dispatched)
+        }
+
+        fn on_dispatched(&self, _: &Lease, _: &Target, side: Side, since_decision_micros: u32) {
+            self.0.lock().push((side, since_decision_micros));
+        }
+    }
+
+    impl Picker for DispatchLag {
+        fn name(&self) -> &'static str {
+            "dispatch-lag"
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            push_drawn(candidates, kept, out);
+        }
+    }
+
+    let lags = Arc::new(Mutex::new(Vec::new()));
+    let kept_lags = Arc::clone(&lags);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .picker("dispatch-lag", move || {
+            Box::new(DispatchLag(Arc::clone(&kept_lags)))
+        })
+        .expect("free picker name");
+    let mut pair_doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset");
+    pair_doc
+        .profiles
+        .values_mut()
+        .next()
+        .expect("pair profile")
+        .pick = "dispatch-lag".into();
+    let pair_spec = AppliedSpec::validate_in(&pair_doc, &stages, &[]).expect("pair spec");
+    let pair_engine = hosted(InProcess::new(pair_spec));
+    let decodes = PublishedList::new(
+        (0..2)
+            .map(|at| ready_worker(&format!("http://decode-{at}:8000"), MODEL))
+            .collect(),
+    );
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..]; 2]);
+    let pair_lists = PairLists {
+        decode: decodes.lent(),
+        ..pair_of(&members, &classes)
+    };
+    let pair_req = PlaceRequest::of(MODEL, WorkerLists::Pair(pair_lists));
+    let mut placed_pair = pair_engine.place(&pair_req).expect("pair placement");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    placed_pair.sent(Side::Prefill);
+    tokio::time::advance(Duration::from_millis(3)).await;
+    placed_pair.sent(Side::Decode);
+    assert_eq!(
+        lags.lock().as_slice(),
+        &[(Side::Prefill, 2_000), (Side::Decode, 5_000)]
+    );
+
+    let ll_engine = hosted(preset("least_load"));
+    let ll_reports: HashMap<_, _> = [
+        (
+            "http://worker-0:8000".to_owned(),
+            one_rank_load(0, 0.1, 1_000.0),
+        ),
+        (
+            "http://worker-1:8000".to_owned(),
+            one_rank_load(500, 0.1, 1_000.0),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let mut ll_channel = None;
+    let ll_feed = TestFeed::attached_to(|loads| ll_channel = loads);
+    ll_feed.publish(&ll_reports);
+    ll_engine.set_loads(ll_channel.expect("least-load feed"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let ll_task = tokio::spawn(ll_engine.run());
+    for _ in 0..8 {
+        if ll_engine.loads.newest().is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(ll_engine.loads.newest().is_some());
+    let mut ll_first = ll_engine.place(&request).expect("least-load placement");
+    assert!(Arc::ptr_eq(&ll_first.worker, &list[0]));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    ll_first.sent(Side::Single);
+    let ll_second = ll_engine
+        .place(&request)
+        .expect("least-load rescore placement");
+    assert!(
+        Arc::ptr_eq(&ll_second.worker, &list[1]),
+        "unleased send_said dispatch credit must survive rescoring the same snapshot"
+    );
+    ll_task.abort();
+}
+
+#[test]
+fn in_process_place_and_sent_do_not_panic_outside_tokio_runtime() {
+    use crate::policies::power_of_two::PowerOfTwoMetric;
+
+    thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime");
+        rt.block_on(async {
+            tokio::time::advance(Duration::from_secs(10)).await;
+        });
+    })
+    .join()
+    .expect("paused thread");
+
+    let doc = PolicySpec::power_of_two(PowerOfTwoMetric::ResidentTokens {
+        request_tokens: 1_000,
+    })
+    .expect("resident-work preset");
+    let engine = hosted(engine_of(&doc));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let mut placement = engine.place(&request).expect("sync placement");
+    placement.sent(Side::Single);
+    placement.ended(
+        Side::Single,
+        Outcome::reported(200, crate::tracking::TransportClass::Ok),
+    );
+
+    let ll_engine = hosted(preset("least_load"));
+    let mut unleased = ll_engine.place(&request).expect("sync unleased placement");
+    unleased.sent(Side::Single);
+    unleased.ended(
+        Side::Single,
+        Outcome::reported(200, crate::tracking::TransportClass::Ok),
+    );
+}

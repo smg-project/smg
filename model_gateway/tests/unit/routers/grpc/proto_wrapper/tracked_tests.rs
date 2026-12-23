@@ -991,3 +991,53 @@ async fn tracked_stream_stamps_captured_activity_across_removal_and_replacement(
     );
     drop(old_stream);
 }
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_booking_book_follows_paused_tokio_clock() {
+    use std::time::Duration;
+
+    use smg_worker::health::liveness;
+
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w-clock:30000").build());
+    let rt = worker.runtime_state().expect("runtime state");
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let expected_at = tokio::time::Instant::now().into_std();
+    let expected_ms = liveness::now_ms();
+    let booking = DispatchBooking::book(&worker, 4_096, true);
+
+    assert_eq!(booking.ttft_from, Some(expected_at));
+    assert_eq!(rt.progress_reference_ms(), expected_ms);
+    assert_eq!(rt.token_progress_age(), Duration::ZERO);
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    assert_eq!(rt.token_progress_age(), Duration::from_millis(250));
+    drop(booking);
+}
+
+#[test]
+fn dispatch_booking_book_works_synchronously_outside_tokio_runtime() {
+    use std::time::Duration;
+
+    std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime");
+        rt.block_on(async {
+            tokio::time::advance(Duration::from_secs(10)).await;
+        });
+    })
+    .join()
+    .expect("paused thread");
+
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w-sync:30000").build());
+    let booking = DispatchBooking::book(&worker, 4_096, true);
+    assert!(booking.ttft_from.is_some());
+    assert_eq!(
+        worker.runtime_state().expect("runtime").prefill_backlog(),
+        Duration::from_millis(409)
+    );
+    drop(booking);
+}

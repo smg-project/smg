@@ -23,6 +23,20 @@ fn closed() -> Status {
     Status::unavailable("ZMQ engine connection is closed")
 }
 
+#[inline]
+fn now_std() -> Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
+    }
+}
+
+fn age_ms_since(received_at: Instant) -> u32 {
+    let elapsed = now_std().saturating_duration_since(received_at);
+    u32::try_from(elapsed.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
+}
+
 pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
     if client.is_alive() {
         Ok(())
@@ -68,8 +82,7 @@ impl ZmqLoads {
                             u32::try_from(self.client.prefill_pending_tokens()).unwrap_or(u32::MAX),
                         ),
                         // Include time in the queue and round up to avoid dating the sample too late.
-                        age_ms: u32::try_from(received_at.elapsed().as_nanos().div_ceil(1_000_000))
-                            .unwrap_or(u32::MAX),
+                        age_ms: age_ms_since(received_at),
                         sample: self.sample,
                         load_only: true,
                         ..Default::default()
@@ -199,5 +212,104 @@ mod tests {
             assert_eq!(load.dp_rank_count, Some(2));
             assert_eq!(load.dp_rank_mask, Some(0b11));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_zmq_load_age_ms_advances_with_paused_tokio_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(0),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 1,
+                    data_parallel_rank: 0,
+                    ..default_ready_response()
+                },
+            ),
+        );
+        let client = client.expect("connect");
+        let mut engine = engine.expect("engine");
+        let mut updates = client.load_updates();
+
+        let msg = BatchTokenIDOutSlim {
+            engine_index: 0,
+            kv_total_pages: 1,
+            ..Default::default()
+        };
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
+            .await
+            .unwrap();
+        updates.changed().await.expect("first load update");
+
+        let (_, received_at) = client
+            .engine_load_observation(0)
+            .expect("recorded load observation");
+        tokio::time::advance(Duration::from_micros(250_100)).await;
+        let expected_age = u32::try_from(
+            tokio::time::Instant::now()
+                .into_std()
+                .saturating_duration_since(received_at)
+                .as_nanos()
+                .div_ceil(1_000_000),
+        )
+        .unwrap_or(u32::MAX);
+        assert!(expected_age >= 251);
+
+        let mut stream = records(&client, None).expect("load stream");
+        let batch = stream
+            .next()
+            .await
+            .expect("first batch")
+            .expect("ok first batch");
+        assert!(batch.timestamp > 1_000_000_000.0 && batch.timestamp < 10_000_000_000.0);
+        let load = batch.load.expect("EngineLoad");
+        assert_eq!(load.sample, 1);
+        assert_eq!(load.age_ms, expected_age);
+
+        tokio::time::advance(Duration::from_millis(5)).await;
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
+            .await
+            .unwrap();
+        let second = stream
+            .next()
+            .await
+            .expect("second batch")
+            .expect("ok second batch");
+        assert_eq!(second.load.expect("second EngineLoad").sample, 2);
+    }
+
+    #[test]
+    fn age_ms_since_works_synchronously_outside_tokio_runtime() {
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+            });
+        })
+        .join()
+        .expect("paused thread");
+
+        let past = Instant::now() - Duration::from_micros(1_500);
+        let age = age_ms_since(past);
+        assert!((2..60_000).contains(&age), "unexpected sync age_ms={age}");
     }
 }
