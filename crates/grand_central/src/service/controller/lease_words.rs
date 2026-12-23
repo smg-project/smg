@@ -461,7 +461,7 @@ fn issued_again(
         Said::Dispatched(d, _) if d.side == Side::Decode && d.target_index == 0
     );
     // The counts first, whoever hears: a stage that unwinds below leaves
-    // the decode counted, and its dispatch enters no count.
+    // the decode counted, and `CountOnUnwind` tells the counts its dispatch.
     again.with_issues(|lease, decision| {
         if lease.side != Side::Decode || !lease_events::stages_hear(decision, Side::Decode) {
             return;
